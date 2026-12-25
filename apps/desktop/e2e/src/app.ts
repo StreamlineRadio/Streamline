@@ -18,6 +18,7 @@ const appPath = path.join(
 );
 
 const OUTPUT_KEPT_CHARS = 20_000;
+const SECOND_LAUNCH_TIMEOUT_MS = 30_000;
 
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
@@ -219,3 +220,41 @@ export const startApp = async ({
 	}
 	return { ui, inspect, dataDir, stop };
 };
+
+export interface SecondLaunch {
+	/** Null when the process was killed. */
+	exitCode: number | null;
+	output: string;
+}
+
+/**
+ * Starts the app again on the data folder of a running one, as a double-click on a file or a
+ * link does, and waits for it to exit. `cwd` is the folder it runs in, which a relative path in
+ * `args` is relative to.
+ */
+export const launchAgain = (dataDir: string, args: string[], cwd: string): Promise<SecondLaunch> =>
+	new Promise((resolve, reject) => {
+		const launch = spawn(appPath, args, {
+			cwd,
+			env: appEnvironment(dataDir),
+			stdio: ['ignore', 'pipe', 'pipe']
+		});
+		let output = '';
+		for (const stream of [launch.stdout, launch.stderr]) {
+			stream.on('data', (chunk) => (output = (output + chunk).slice(-OUTPUT_KEPT_CHARS)));
+		}
+		const timer = setTimeout(() => {
+			launch.kill();
+			reject(
+				new Error(`the second launch did not exit in ${SECOND_LAUNCH_TIMEOUT_MS} ms\n${output}`)
+			);
+		}, SECOND_LAUNCH_TIMEOUT_MS);
+		launch.once('error', (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+		launch.once('exit', (exitCode) => {
+			clearTimeout(timer);
+			resolve({ exitCode, output });
+		});
+	});

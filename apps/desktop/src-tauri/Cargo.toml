@@ -22,6 +22,7 @@ streamline-media = { path = "../../../crates/media" }
 streamline-plugin-host = { path = "../../../crates/plugin-host" }
 streamline-stream = { path = "../../../crates/stream" }
 os_info = "3"
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
 same-file = "1"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

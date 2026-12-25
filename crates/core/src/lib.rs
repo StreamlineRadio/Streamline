@@ -1,7 +1,9 @@
-//! Host core: state store, worker pools, shutdown, health, secrets and settings.
+//! Host core: state store, worker pools, shutdown, health, secrets, settings and the single running
+//! instance.
 
 pub mod dialogs;
 pub mod health;
+pub mod launch;
 pub mod layouts;
 pub mod lifecycle;
 pub mod logging;
@@ -13,6 +15,7 @@ pub mod priority;
 pub mod quit;
 pub mod secrets;
 pub mod settings;
+pub mod single_instance;
 pub mod store;
 pub mod toasts;
 pub mod window_defaults;

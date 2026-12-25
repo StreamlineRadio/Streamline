@@ -19,6 +19,7 @@ mod native_quit;
 mod navigation;
 mod plugin_discovery;
 mod plugins;
+mod second_launch;
 mod secrets;
 #[cfg(test)]
 mod security_tests;
@@ -41,6 +42,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use streamline_audio::backend::Backend;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
+use streamline_core::launch::LaunchRequests;
 use streamline_core::layouts::{Layouts, SAVE_DEBOUNCE};
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
@@ -84,6 +86,9 @@ fn main() {
     };
     let paths =
         AppPaths::resolve(&context.config().identifier).expect("no app data folder for this user");
+    // Never dropped: `exit` below skips destructors, so the data folder stays locked until the
+    // process is gone.
+    let instance = second_launch::claim_data_folder(&paths);
     #[cfg(target_os = "linux")]
     graphics::keep_dmabuf_off(&paths.db());
     let log_guard = logging::init(&paths.logs())
@@ -232,6 +237,7 @@ fn main() {
     );
 
     let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+    let launch_requests = Arc::new(LaunchRequests::default());
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
     let builder = tauri::Builder::default()
@@ -260,6 +266,7 @@ fn main() {
         encoders.audio_engine(),
         encoders.slow_sink(),
         Arc::clone(&dropped_files),
+        Arc::clone(&launch_requests),
     );
     #[cfg(debug_assertions)]
     let builder = builder.on_page_load(dev_inspect_hooks.load_timings.on_page_load());
@@ -271,6 +278,8 @@ fn main() {
     let builder = builder.activate_ignoring_other_apps(!in_background);
     let library_at_start = Arc::clone(&library);
     let settings_at_start = Arc::clone(&settings);
+    let instance_at_start = Arc::clone(&instance);
+    let launch_requests_at_start = Arc::clone(&launch_requests);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -287,6 +296,7 @@ fn main() {
         .manage(encoder_configs)
         .manage(decks)
         .manage(dropped_files)
+        .manage(launch_requests)
         .manage(Arc::new(system::PickedPaths::default()))
         .manage(settings)
         .manage(layouts)
@@ -305,6 +315,9 @@ fn main() {
             app.manage(Arc::new(clipboard::SystemClipboard(app.handle().clone()))
                 as Arc<dyn clipboard::TextClipboard>);
             lifecycle::start(app, in_background)?;
+            second_launch::listen(&instance_at_start, app.handle(), move |handover| {
+                launch_requests_at_start.receive(&handover);
+            })?;
             if let Err(err) = plugin_discovery.scan() {
                 tracing::warn!(%err, "can't look for plugins");
             }
@@ -373,6 +386,7 @@ fn dev_inspect_hooks(
     audio_engine: Option<Arc<AudioEngine>>,
     slow_sink: SlowSink,
     dropped_files: Arc<DroppedFiles>,
+    launch_requests: Arc<LaunchRequests>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
     let dragged_files = Arc::clone(&dropped_files);
@@ -400,6 +414,20 @@ fn dev_inspect_hooks(
                 dropped_files.dropped(paths, x, y, shift);
             }
             None => dropped_files.set(paths),
+        })),
+        launch_requests: Some(Box::new(move || {
+            launch_requests
+                .pending()
+                .iter()
+                .map(|request| {
+                    let files: Vec<_> = request
+                        .files
+                        .iter()
+                        .map(|file| file.to_string_lossy())
+                        .collect();
+                    serde_json::json!({"files": files, "links": request.links})
+                })
+                .collect()
         })),
         ..streamline_dev_inspect::Hooks::default()
     }
@@ -519,7 +547,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn dev_inspect_reads_the_engine_and_breaks_its_device_and_the_stream_sinks() {
         let slow_sink = SlowSink::default();
-        let hooks = dev_inspect_hooks(null_engine(), slow_sink, dropped_files());
+        let hooks = dev_inspect_hooks(null_engine(), slow_sink, dropped_files(), Arc::default());
 
         let stats = hooks.engine_stats.unwrap()();
         let dropped = hooks.drop_device.unwrap()("alsa:hw:0,0");
@@ -538,7 +566,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn without_an_engine_dev_inspect_has_no_stats_and_no_device_to_drop() {
-        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files());
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files(), Arc::default());
 
         assert_eq!(hooks.engine_stats.unwrap()(), serde_json::Value::Null);
         assert_eq!(
@@ -554,9 +582,53 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    fn dev_inspect_reports_the_launch_requests_that_wait_for_something_to_act_on_them() {
+        let launch_requests = Arc::new(LaunchRequests::default());
+        launch_requests.receive(&streamline_core::single_instance::Handover {
+            arguments: vec!["streamline".into(), "streamline://add-repo?x=1".into()],
+            working_dir: "/".into(),
+        });
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files(), launch_requests);
+
+        assert_eq!(
+            hooks.launch_requests.unwrap()(),
+            serde_json::json!([{"files": [], "links": ["streamline://add-repo?x=1"]}])
+        );
+    }
+
+    #[test]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    fn dev_inspect_reports_a_waiting_file_whose_name_is_not_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsString::from_vec(b"caf\xe9.wav".to_vec());
+        std::fs::write(folder.path().join(&name), b"x").unwrap();
+        let launch_requests = Arc::new(LaunchRequests::default());
+        launch_requests.receive(&streamline_core::single_instance::Handover {
+            arguments: vec!["streamline".into(), name],
+            working_dir: folder.path().into(),
+        });
+        let hooks = dev_inspect_hooks(None, SlowSink::default(), dropped_files(), launch_requests);
+
+        let reported = hooks.launch_requests.unwrap()();
+
+        assert_eq!(
+            reported[0]["files"][0],
+            format!("{}/caf\u{fffd}.wav", folder.path().display())
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn dev_inspect_drops_files_as_the_user_would() {
         let dropped_files = dropped_files();
-        let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
+        let hooks = dev_inspect_hooks(
+            None,
+            SlowSink::default(),
+            Arc::clone(&dropped_files),
+            Arc::default(),
+        );
 
         hooks.drop_files.unwrap()(vec!["/music/a.wav".into()], None);
 
@@ -568,7 +640,12 @@ mod tests {
     fn dev_inspect_drops_files_where_the_webview_hears_of_them_when_told_where() {
         let store = Arc::new(Store::new(1));
         let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
-        let hooks = dev_inspect_hooks(None, SlowSink::default(), Arc::clone(&dropped_files));
+        let hooks = dev_inspect_hooks(
+            None,
+            SlowSink::default(),
+            Arc::clone(&dropped_files),
+            Arc::default(),
+        );
         let subscription = store.subscribe(16);
         let at = streamline_dev_inspect::DropAt {
             x: 40.0,

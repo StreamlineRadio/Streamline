@@ -1,5 +1,5 @@
 import { clearMocks, mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModuleState, StopReason, StoreUpdate } from '../lib/bindings';
@@ -31,6 +31,8 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 			moduleId: MODULE_ID,
 			available: false,
 			stopReason: null,
+			interface: null,
+			otherModule: null,
 			run,
 			name: null,
 			...state
@@ -224,6 +226,32 @@ describe('ModuleWindow', () => {
 
 		expect(frame()).toBeInTheDocument();
 		expect(screen.queryByText(MODULE_ID)).not.toBeInTheDocument();
+		expect(screen.queryByRole('group')).not.toBeInTheDocument();
+	});
+
+	it.each<[Partial<ModuleState>, string]>([
+		[
+			{ stopReason: 'interfaceMissing', interface: 'com.alice:playlist@1' },
+			'This module needs a module that offers com.alice:playlist@1, and none is on. It starts by itself once there is one.'
+		],
+		[
+			{
+				stopReason: 'interfaceClash',
+				interface: 'com.alice:playlist@1',
+				otherModule: 'com.alice.setlist'
+			},
+			"This module can't run next to com.alice.setlist, which was installed first: they have different versions of com.alice:playlist@1."
+		]
+	])('keeps a placeholder for a module that waits for others: %o', async (state, message) => {
+		const { becomes } = await renderWindow({ status: 'stopped', ...state });
+
+		const placeholder = screen.getByRole('group', { name: message });
+		expect(within(placeholder).getByRole('status')).toHaveTextContent(message);
+		expect(screen.queryByRole('button')).not.toBeInTheDocument();
+		expect(frame()).not.toBeInTheDocument();
+
+		await becomes({ status: 'running', available: true });
+		expect(frame()).toBeInTheDocument();
 		expect(screen.queryByRole('group')).not.toBeInTheDocument();
 	});
 

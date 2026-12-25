@@ -7,7 +7,8 @@
 
 	/**
 	 * The web UI of a module that is not part of the app, or why there is none. The window of a
-	 * module that is not installed stays as its placeholder, with its name and id.
+	 * module that is not installed stays as its placeholder, with its name and id, and so does that
+	 * of one that other modules keep from running.
 	 */
 	let {
 		windowId,
@@ -22,13 +23,32 @@
 	);
 	const name = $derived(moduleState?.name?.[getLocale()] ?? moduleState?.name?.en);
 
-	const stoppedMessages: Record<Exclude<StopReason, 'notInstalled'>, () => string> = {
+	const stoppedMessages: Record<
+		StopReason,
+		(names: { interface: string; module: string }) => string
+	> = {
 		crashed: m.module_crashed,
 		hung: m.module_hung,
 		changed: m.module_changed,
 		failed: m.module_load_failed,
-		untested: m.module_untested
+		untested: m.module_untested,
+		notInstalled: m.module_not_installed,
+		interfaceMissing: m.module_interface_missing,
+		interfaceClash: m.module_interface_clash
 	};
+	/** A module that is stopped for one of these starts by itself once that is over. */
+	const waitingReasons: StopReason[] = ['notInstalled', 'interfaceMissing', 'interfaceClash'];
+
+	const stopReason = $derived(
+		moduleState?.status === 'stopped' ? (moduleState.stopReason ?? 'failed') : null
+	);
+	const message = $derived(
+		stopReason &&
+			stoppedMessages[stopReason]({
+				interface: moduleState?.interface ?? '',
+				module: moduleState?.otherModule ?? ''
+			})
+	);
 
 	function loadAgain() {
 		commands
@@ -37,7 +57,7 @@
 	}
 </script>
 
-{#if moduleState?.stopReason === 'notInstalled'}
+{#if stopReason && waitingReasons.includes(stopReason)}
 	<!-- In the tab order although it does nothing: the keyboard then brings its window to the front,
 	and scrolls it with the arrows when the window is small. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -51,19 +71,19 @@
 			role="status"
 			class="m-auto flex max-w-full flex-col gap-2 text-center text-sm select-text"
 		>
-			<p id={messageId} class="text-primary-300">{m.module_not_installed()}</p>
-			{#if name}
-				<p class="wrap-anywhere text-primary-100">{name}</p>
+			<p id={messageId} class="wrap-anywhere text-primary-300">{message}</p>
+			{#if stopReason === 'notInstalled'}
+				{#if name}
+					<p class="wrap-anywhere text-primary-100">{name}</p>
+				{/if}
+				<p class="font-mono text-xs break-all text-primary-300" translate="no">{moduleId}</p>
 			{/if}
-			<p class="font-mono text-xs break-all text-primary-300" translate="no">{moduleId}</p>
 		</div>
 	</div>
-{:else if moduleState?.status === 'stopped'}
+{:else if stopReason}
 	<div class="absolute inset-0 flex overflow-auto p-4">
 		<div class="m-auto flex flex-col items-center gap-3 text-center text-sm">
-			<p role="status" class="text-primary-300">
-				{stoppedMessages[moduleState.stopReason ?? 'failed']()}
-			</p>
+			<p role="status" class="text-primary-300">{message}</p>
 			<button
 				type="button"
 				class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"

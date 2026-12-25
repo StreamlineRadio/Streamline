@@ -20,6 +20,19 @@ const focused = (markup: string): HTMLElement => {
 	return element;
 };
 
+/**
+ * The element inside the shadow root of a web component, as a plugin may build its page. A real key
+ * event leaves a shadow root (`composed`), and on the way out names only the outer element.
+ */
+const focusedInShadowRoot = (markup: string): HTMLElement => {
+	const component = document.body.appendChild(document.createElement('div'));
+	const shadowRoot = component.attachShadow({ mode: 'open' });
+	shadowRoot.innerHTML = markup;
+	const element = shadowRoot.firstElementChild as HTMLElement;
+	element.focus();
+	return element;
+};
+
 describe('isCapturedKey', () => {
 	it.each(['F1', 'F5', 'F9', 'F10', 'F12', 'F13', 'F24'])('takes %s', (code) => {
 		expect(isCapturedKey(new KeyboardEvent('keydown', { code }))).toBe(true);
@@ -162,6 +175,13 @@ describe('captureAppKeys', () => {
 		}
 	});
 
+	it('leaves Space and Ctrl+A to a text field in a web component', () => {
+		const field = focusedInShadowRoot('<input type="text" />');
+
+		expect(pressKey(field, 'Space', { composed: true })).toBe(false);
+		expect(pressKey(field, 'KeyA', { key: 'a', ctrlKey: true, composed: true })).toBe(false);
+	});
+
 	it('takes Ctrl+A and Cmd+A from the page, so the page selects no text', () => {
 		const button = focused('<button type="button">Play</button>');
 
@@ -290,6 +310,18 @@ describe('captureAppKeys and Enter', () => {
 
 		expect(control.checked).toBe(false);
 		expect(changed.mock.results.map(({ value }) => value)).toEqual([true, false]);
+	});
+
+	it.each([
+		['checkbox', CHECKBOX],
+		['switch', SWITCH],
+		['radio button', RADIO]
+	])('operates a %s in a web component', (_name, markup) => {
+		const control = focusedInShadowRoot(markup) as HTMLInputElement;
+
+		expect(pressEnter(control, { composed: true })).toBe(true);
+
+		expect(control.checked).toBe(true);
 	});
 
 	it('chooses a radio button', () => {

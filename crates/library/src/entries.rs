@@ -172,17 +172,9 @@ impl Library {
         songs::get_many(&self.reader(), song_ids)
     }
 
-    /// A page of a list, as [`song_search::search`] finds it: All media for the whole library.
-    /// It reads on the library's read connection, never the writer's, so it works while the
-    /// writer is busy.
-    ///
-    /// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
+    /// [`read_page`] on the library's read connection.
     pub fn page(&self, query: &SearchQuery) -> Result<SearchPage, Error> {
-        let query = SearchQuery {
-            text: cut_search_text(&query.text),
-            ..query.clone()
-        };
-        song_search::search(&self.reader(), &query)
+        read_page(&self.reader(), query)
     }
 
     /// The ids of the entries that [`Library::page`] finds for `text`, from the `offset`th on and
@@ -269,6 +261,18 @@ impl Library {
         }
         Ok(())
     }
+}
+
+/// A page of a list, as [`song_search::search`] finds it: All media for the whole library. Any
+/// connection but the writer's does, so it works while the writer is busy.
+///
+/// Text past [`MAX_SEARCH_TERMS`] terms of [`MAX_SEARCH_TERM_CHARS`] characters is left out.
+pub fn read_page(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Error> {
+    let query = SearchQuery {
+        text: cut_search_text(&query.text),
+        ..query.clone()
+    };
+    song_search::search(conn, &query)
 }
 
 /// The text with the terms past [`MAX_SEARCH_TERMS`] left out, and each term cut to

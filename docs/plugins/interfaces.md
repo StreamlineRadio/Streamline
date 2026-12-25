@@ -2,7 +2,7 @@
 
 A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. The types of their commands are WIT packages in `crates/plugin-api/wit/interfaces`, and `crates/plugin-api/src/interfaces.rs` has the fields and events. A plugin can also bring [interfaces of its own](./own-interfaces.md).
 
-Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
+Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
 
 ## Using one
 
@@ -49,7 +49,8 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 - `playing`: `load` and `loadIfIdle` don't replace a song that plays.
 - `unknownSong`: the library doesn't have this song.
 - `internal`: the app couldn't look up the song. The log of the app has the cause.
-- Any other text says which argument is out of range. It is for a person to read.
+
+More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell. An argument that is out of range has no fixed reason yet. The text says which one it is, and is for a person to read.
 
 `busy` means that modules have too many loads waiting at this moment.
 
@@ -90,6 +91,83 @@ Subtract `position` from `duration` for the time that is left.
 There is no `ended` after `stop`, `eject` or a load that replaces the song. A load that was ejected, or that a newer load replaced before it was ready, has no event at all.
 
 The `loadId` goes up with every load of a deck, also with those of the user. Keep the one that `load` gave you to know your own song again. A higher one in the state or in an event means that another load took its place. It starts at 1 again when the window comes back after it was gone, and when the app starts.
+
+## streamline:library@1
+
+The songs of the user, in lists. There is one library, and it always runs. The id of its instance is `library`.
+
+When the app starts, your plugin can be there before the library is. A command is `unavailable` then. Subscribe to the interface, and send your first command once you get the state of `library`.
+
+A list is `all-media`, which has every song, or a folder. The folders are in the state. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
+
+### Commands
+
+| Command                           | What it does                                                                                                                                                                                                                                         |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readList(query)`                 | Reads a page of a list. The query is `{folderId, text, offset, limit}`. A page has at most 200 entries, and that many when you leave out `limit`. With a `text` it has only the songs with all of those words in their title, artist, album or path. |
+| `findSongs(songs)`                | Looks up at most 200 songs, each by `{id}` or `{path}`. The answer has them in the same order, with `null` for one that isn't in the library.                                                                                                        |
+| `addFiles(request)`               | Adds at most 200 files and folders to the bottom of a list. The request is `{paths, folderId}`. It gives the `importId`, and the paths that it refused.                                                                                              |
+| `stopAdding(importId)`            | Stops an add, also one that waits. What it added stays.                                                                                                                                                                                              |
+| `removeSongs(songs)`              | Takes at most 1000 songs out of every list, by their ids. The files stay on the disk.                                                                                                                                                                |
+| `deleteFiles(songs, permanently)` | Deletes the files of at most 200 songs from the disk, and takes the songs out of the library. The files go to the trash, or are gone for good when `permanently` is true.                                                                            |
+
+The user isn't asked before any of these, also not before files are deleted. Ask it yourself when your plugin should.
+
+A song is `{id, title, artist, album, duration, path, missing}`. The `id` is the one that `load` of a deck takes. A song gets another id when its file changes, for example when someone edits its tags. The `path` stays the same then, so keep that one when you want to find the song again later. When the file moves, both are new. A folder can have the same song twice. That's why each entry of a page has an `id` of its own next to its `song`.
+
+`addFiles` answers before the files are in the library. Look at `imports` in the state for how far it is. A path has to be whole and can't have `..` in it. A refused path has one of these reasons: `relative`, `networkPath`, `notFound` or `unreadable`. `importId` is `null` when every path was refused.
+
+`deleteFiles` gives `{deleted, failed, removalFailed}`. A song in `failed` keeps its file, for one of these reasons:
+
+- `inDeck`: the song is in a deck, or loads into one.
+- `gone`: there is no file any more.
+- `inUse`: another program has the file open.
+- `noTrash`: the drive has no trash. It works with `permanently`.
+- `unknownSong`: the library doesn't have this song.
+- `failed`: anything else.
+
+When `removalFailed` is true, the files are deleted but the songs are still in the library. `removeSongs` takes them out.
+
+A command can fail with one of the errors of `call-error`. `failed` comes with one of these reasons:
+
+- `folderGone`: there is no list with this id.
+- `internal`: something went wrong in the app. The log of the app has the cause.
+- `tooMany`: you gave more songs or paths than the command takes. Nothing is done then.
+
+More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell.
+
+### Limits
+
+- A plugin can have 16 reads and 16 changes waiting. The next one is `busy`. This counts for each plugin, so one that sends too much doesn't hold up the others.
+- A plugin can have 8 adds in `imports`. The next one is `busy`.
+- A change is also `busy` when the database has too much to write. Nothing is changed then, so you can send it again.
+- After a change the app waits for as long as that change took, up to 250 ms, before it does your next one. So give all songs in one command instead of one command per song.
+- Changes are done in the order in which you send them. So are reads, but a read doesn't wait for your changes. Wait for the answer of a change before you read what it did.
+- Changes and adds that wait are dropped when your plugin stops, is turned off or crashes, and when the app quits. The one that runs is finished. An add that the quit cuts off goes on at the next start.
+- A title, artist or album is cut to 1000 characters. A page can still be over the 1 MiB that fits in an answer. It is `too-large` then, so ask for it with a smaller `limit`.
+- A search looks at the first 20 words, and at 100 characters of each.
+
+### State
+
+| Field              | Type             | What it is                                                                                                                                                 |
+| ------------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `folders`          | array            | The folders of the user as a tree, each `{id, name, children}`, in the order of the user.                                                                  |
+| `revision`         | number           | Goes up with every change of a folder or a list.                                                                                                           |
+| `imports`          | array            | The adds that run or wait, each `{id, state, total, done, alreadyThere, unreadable}`, in the order in which they are done. Those of the user are here too. |
+| `undoSortFolderId` | string or `null` | For the app itself.                                                                                                                                        |
+| `undoFolders`      | string or `null` | For the app itself.                                                                                                                                        |
+
+The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. The app tries the last two again at its next start. `total` is `null` until the files are counted. `alreadyThere` counts the files that were in the list before, and `unreadable` has the folders that couldn't be read. An add that is done is no longer in `imports`.
+
+### Events
+
+| Event          | Payload                 | When it comes                                                                                                                                                                                                          |
+| -------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `listsChanged` | `{revision, folderIds}` | Songs came into these lists, left them or got another place, or a song in them changed, such as one whose file is missing now. `folderIds` is `null` when more than 200 lists changed, and then it can be any of them. |
+
+The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
+
+A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
 
 ## streamline:now-playing-source@1
 

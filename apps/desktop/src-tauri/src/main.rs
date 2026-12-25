@@ -13,6 +13,7 @@ mod graphics;
 mod ipc;
 mod layouts;
 mod library;
+mod library_interface;
 mod lifecycle;
 mod module_commands;
 mod module_switches;
@@ -202,16 +203,13 @@ fn main() {
 
     // The decks and the library share the gate, so scans yield to any deck.
     let read_gate = Arc::new(ReadGate::new());
-    let library = Arc::new(
-        Library::new(
-            streamline_db::open(&paths.db()).expect("the database opens"),
-            db_writer,
-            Arc::clone(&store),
-            background_pool.clone(),
-            Arc::clone(&read_gate),
-        )
-        .expect("the library loads"),
-    );
+    let library = Arc::new(Library::new(
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        db_writer,
+        Arc::clone(&store),
+        background_pool.clone(),
+        Arc::clone(&read_gate),
+    ));
     let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
@@ -254,6 +252,19 @@ fn main() {
     if let Some(decks) = &decks {
         deck_interface::provide(&modules, Arc::clone(decks));
     }
+    let library_desk = library_interface::provide(
+        &modules,
+        Arc::clone(&library),
+        decks.clone(),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    )
+    .expect("the library loads");
+    // Well before the database, so what the last change did is saved.
+    lifecycle.on_shutdown(
+        ShutdownStage::Jobs,
+        "library changes of modules",
+        move || library_desk.close(),
+    );
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(

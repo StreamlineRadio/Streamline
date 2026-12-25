@@ -74,8 +74,8 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         Arc::clone(&store),
         BackgroundPool::new(),
         Arc::new(ReadGate::new()),
-    )
-    .unwrap();
+    );
+    library.publish().unwrap();
     let page_limit = Duration::from_millis(20);
 
     for (place, offset) in [("top", 0), ("middle", SIZE / 2), ("end", SIZE - PAGE_SIZE)] {
@@ -145,6 +145,15 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     assert_eq!(added.len(), 200);
     assert_eq!(library.page(&query("", 0)).unwrap().total, SIZE + 200);
 
+    let most_at_once: Vec<String> = (0..1_000).map(|number| format!("s{number}")).collect();
+    timed(
+        "remove 1,000 items, the most that a module can at once",
+        sort_limit,
+        || library.remove_from_library(&most_at_once).unwrap(),
+    );
+    let left = library.page(&query("", 0)).unwrap().total;
+    assert_eq!(left, SIZE + 200 - 1_000);
+
     let music = dir.path().join("music");
     fs::create_dir(&music).unwrap();
     for number in 0..200 {
@@ -173,7 +182,7 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         },
     );
     let below = library.page(&query("", 200)).unwrap();
-    assert_eq!(below.total, SIZE + 400);
+    assert_eq!(below.total, left + 200);
     assert_eq!(below.items[0].entry_id, top);
 }
 

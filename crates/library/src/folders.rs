@@ -329,6 +329,7 @@ fn merge(conn: &Connection, source: Folder, target_id: &str) -> Result<MergedFol
         .zip(new_ids)
         .map(|(before, after)| MovedEntry { before, after })
         .collect();
+    merged_adds::follow_merge(conn, &entries)?;
     let mut subfolders = Vec::new();
     for subfolder_id in folders::level_ids(conn, Some(source_id))? {
         let subfolder = existing(conn, &subfolder_id)?;

@@ -73,7 +73,7 @@ interface DragsContext {
 		line: number | null,
 		add: boolean
 	): Promise<void>;
-	moveSelected(folderId: string, entryIds: number[], line: number): Promise<boolean>;
+	moveSelected(folderId: string, entryIds: number[], line: number): Promise<void>;
 }
 
 /** What is dragged in or over the Library, where it would land, and what a drop does. */

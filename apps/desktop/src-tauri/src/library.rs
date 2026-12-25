@@ -1,9 +1,9 @@
 //! The library (LIB-05, LIB-13, LIB-09, LIB-14): the commands of the Library window. They page
 //! through a list with search, add the files and folders the user picked or dropped to a list, at
 //! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
-//! undo), move or add entries to another list, remove entries from a list or the library, create,
-//! rename, move, order (also sorted by name, with undo) and delete folders, undo the last sort or
-//! move of folders, check the files of items, locate a file that moved, and delete files from the
+//! undo), move or add entries to another list, remove entries from a list or the library, undo the
+//! last change to what is in a list, create, rename, move, order (also sorted by name, with undo) and
+//! delete folders, undo the last sort or move of folders, check the files of items, locate a file that moved, and delete files from the
 //! device. An add and a locate only take the paths of the last pick or the last drops, so the
 //! webview can't have the library open a path the user didn't hand it. The folders
 //! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
@@ -21,7 +21,7 @@ use streamline_db::songs::Song;
 use streamline_library::{
     DeleteFailure, DeleteMode, FolderChoice, FolderClash, FolderLine, GoBackProblem, ImportError,
     ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE, PickedPath,
-    SearchQuery, SortDirection, SortField, Spot, Transfer,
+    SearchQuery, SortDirection, SortField, Spot, Transfer, UndoneSongs,
 };
 use tauri::State;
 
@@ -60,7 +60,7 @@ pub enum LibraryError {
     /// The list is not as long as the webview thought, because it changed meanwhile. Nothing
     /// changed.
     ListChanged,
-    /// The list was not the last one sorted, or it changed since.
+    /// There is no change that can be undone, or not any more.
     NothingToUndo,
     /// A folder there has this name already, ignoring capitals. Nothing changed.
     FolderNameTaken {
@@ -115,6 +115,16 @@ pub enum LibraryGoBackProblem {
 pub struct LibraryMissingSongs {
     folder_name: String,
     count: u32,
+}
+
+/// What the undo of a change to what is in a list did.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryUndoneSongs {
+    /// How many songs can't go back, as they are not in the library any more.
+    missing: u32,
+    /// The list that songs were taken out of: the one they had moved to, or were added to.
+    left_folder_id: Option<String>,
 }
 
 /// What an add did: it added every path but these.
@@ -419,7 +429,8 @@ pub async fn library_entry_ids(
 /// is above the first item and the number of items is below the last, as the list was when the
 /// webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
 /// media the items are added, since they stay in the library. The entries keep their order among
-/// themselves. An id that is not an entry of that list any more is skipped.
+/// themselves. An id that is not an entry of that list any more is skipped. [`library_undo_songs`]
+/// undoes it.
 #[tauri::command]
 pub async fn library_move(
     library: State<'_, Arc<Library>>,
@@ -439,9 +450,30 @@ pub async fn library_move(
     .await
 }
 
+/// Moves the entries within their list to a line, as [`library_move`] does, for a press of the keys
+/// that move songs. The moves of one `key_row` that come right after each other are one change for
+/// [`library_undo_songs`].
+#[tauri::command]
+pub async fn library_move_by_keys(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+    line: u32,
+    key_row: String,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .move_by_keys(&folder_id, &raw_ids(entry_ids), i64::from(line), &key_row)
+            .map(drop)
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
 /// line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
-/// may then hold an item more than once.
+/// may then hold an item more than once. [`library_undo_songs`] undoes it.
 #[tauri::command]
 pub async fn library_add_to(
     library: State<'_, Arc<Library>>,
@@ -583,9 +615,26 @@ pub async fn library_undo_sort(
     blocking(move || library.undo_sort(&folder_id).map_err(db_error)).await
 }
 
+/// "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
+/// removed from a folder go back to their places, and songs that were added to a folder leave it
+/// again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+#[tauri::command]
+pub async fn library_undo_songs(
+    library: State<'_, Arc<Library>>,
+) -> Result<LibraryUndoneSongs, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .undo_songs()
+            .map(LibraryUndoneSongs::from)
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// "Remove from this folder": takes the entries out of the list. The items stay in the library,
 /// except when the list is All media: there this is "Remove from the library". An id that is not
-/// an entry any more is skipped.
+/// an entry any more is skipped. [`library_undo_songs`] undoes a removal from a folder.
 #[tauri::command]
 pub async fn library_remove(
     library: State<'_, Arc<Library>>,
@@ -1015,6 +1064,15 @@ impl From<MissingSongs> for LibraryMissingSongs {
         Self {
             folder_name: missing.folder_name,
             count: missing.count as u32,
+        }
+    }
+}
+
+impl From<UndoneSongs> for LibraryUndoneSongs {
+    fn from(undone: UndoneSongs) -> Self {
+        Self {
+            missing: undone.missing as u32,
+            left_folder_id: undone.left_folder_id,
         }
     }
 }
@@ -2632,6 +2690,65 @@ mod tests {
             ),
             json!({"kind": "folderGone"})
         );
+    }
+
+    #[test]
+    fn undo_of_songs_undoes_a_move_an_add_a_removal_and_a_row_of_key_presses() {
+        let app = TestApp::new();
+        let all = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let (show, news) = (
+            app.create_folder(None, "Show"),
+            app.create_folder(None, "News"),
+        );
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": all, "toFolderId": show, "line": null}),
+        );
+        let shown = entry_ids(&app.page_of(&show, "", 0));
+        let undo = || app.invoke("library_undo_songs", json!({}));
+        let press = |line: u32| {
+            app.invoke(
+                "library_move_by_keys",
+                json!({"folderId": show, "entryIds": [shown[0]], "line": line, "keyRow": "one"}),
+            )
+        };
+
+        assert_eq!(press(2), Value::Null);
+        assert_eq!(press(3), Value::Null);
+        assert_eq!(app.titles_of(&show), ["b", "c", "a"]);
+        assert_eq!(undo(), json!({"missing": 0, "leftFolderId": null}));
+        assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
+
+        for command in ["library_move", "library_add_to"] {
+            app.invoke(
+                command,
+                json!({"fromFolderId": show, "entryIds": [shown[1]], "toFolderId": news, "line": null}),
+            );
+            assert_eq!(app.titles_of(&news), ["b"]);
+            assert_eq!(undo(), json!({"missing": 0, "leftFolderId": news}));
+            assert_eq!(app.titles_of(&news), Vec::<String>::new());
+            assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
+        }
+
+        app.invoke(
+            "library_remove",
+            json!({"folderId": show, "entryIds": shown}),
+        );
+        app.invoke(
+            "library_remove_from_library",
+            json!({"folderId": ALL_MEDIA, "entryIds": [all[1]]}),
+        );
+        assert_eq!(undo(), json!({"missing": 1, "leftFolderId": null}));
+        assert_eq!(app.titles_of(&show), ["a", "c"]);
+        assert_eq!(undo(), json!({"kind": "nothingToUndo"}));
+
+        app.invoke(
+            "library_move",
+            json!({"fromFolderId": show, "entryIds": [shown[0]], "toFolderId": news, "line": null}),
+        );
+        app.invoke("library_delete_folder", json!({"folderId": show}));
+        assert_eq!(undo(), json!({"kind": "folderGone"}));
+        assert_eq!(app.titles_of(&news), ["a"]);
     }
 
     #[test]

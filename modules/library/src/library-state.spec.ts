@@ -8,6 +8,7 @@ describe('readLibrary', () => {
 			imports: [],
 			undoSortFolderId: null,
 			undoFolders: null,
+			undoSongs: null,
 			folders: undefined
 		});
 	});
@@ -25,6 +26,7 @@ describe('readLibrary', () => {
 			revision: 3,
 			undoSortFolderId: null,
 			undoFolders: null,
+			undoSongs: null,
 			folders: [],
 			imports: [
 				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },
@@ -62,6 +64,15 @@ describe('readLibrary', () => {
 		expect(readLibrary({ undoFolders: 'move' }).undoFolders).toBe('move');
 		expect(readLibrary({ undoFolders: 'yes' }).undoFolders).toBeNull();
 		expect(readLibrary({}).undoFolders).toBeNull();
+	});
+
+	it('reads which change to the songs of a list can be undone, if there is one', () => {
+		for (const change of ['order', 'move', 'add', 'remove']) {
+			expect(readLibrary({ undoSongs: change }).undoSongs).toBe(change);
+		}
+		expect(readLibrary({ undoSongs: 'yes' }).undoSongs).toBeNull();
+		expect(readLibrary({ undoSongs: null }).undoSongs).toBeNull();
+		expect(readLibrary({}).undoSongs).toBeNull();
 	});
 
 	it('reads the list whose sort can be undone, if there is one', () => {

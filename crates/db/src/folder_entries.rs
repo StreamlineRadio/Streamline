@@ -7,14 +7,14 @@
 //! them that way, so run them inside a transaction, as the writer does.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
 use rand::Rng;
 use rand::seq::SliceRandom;
 use rusqlite::types::FromSql;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::Error;
 use crate::folders::NameSortKey;
@@ -253,12 +253,7 @@ pub fn move_back(
             Ok((row.get("id")?, row.get("song_id")?))
         })?
         .collect::<Result<_, _>>()?;
-    let wanted = merged_adds::wanted_in(conn, from_folder_id)?;
-    let leaving: Vec<i64> = entry_ids
-        .into_iter()
-        .filter(|entry_id| !wanted.contains(entry_id))
-        .collect();
-    remove(conn, from_folder_id, &leaving)?;
+    take_back(conn, from_folder_id, &entry_ids)?;
     let mut insert = conn.prepare(
         "INSERT INTO folder_entries (id, folder_id, song_id, position) VALUES (?1, ?2, ?3, ?4)",
     )?;
@@ -269,6 +264,134 @@ pub fn move_back(
         insert.execute(params![entry_id, to_folder_id, song_id, position as i64])?;
     }
     Ok(moved.len() - song_ids.len())
+}
+
+/// Takes entries that came into the folder out of it again, and returns how many it took out. One
+/// that an add wanted in the folder too since then stays.
+pub fn take_back(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<usize, Error> {
+    let wanted = merged_adds::wanted_in(conn, folder_id)?;
+    let leaving: Vec<i64> = entry_ids
+        .iter()
+        .copied()
+        .filter(|entry_id| !wanted.contains(entry_id))
+        .collect();
+    remove(conn, folder_id, &leaving)
+}
+
+/// An entry that leaves its folder, with what [`put_back`] needs to make it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeavingEntry {
+    pub id: i64,
+    pub song_id: String,
+    /// The entry of the song in `all-media`. It tells which song it is once the file changed on disk
+    /// or was located, which gives the song another id.
+    pub library_entry_id: i64,
+}
+
+/// The entries of folder `?1` with the ids in the JSON list `?2`, each with the entry of its song in
+/// `all-media`. The unary pluses make SQLite look both up, instead of reading whole folders for each.
+const LEAVING: &str = "SELECT entry.id, entry.song_id, library.id AS library_entry_id
+     FROM folder_entries AS entry JOIN folder_entries AS library ON library.song_id = entry.song_id
+     WHERE entry.id IN (SELECT value FROM json_each(?2)) AND +entry.folder_id = ?1
+         AND +library.folder_id = 'all-media'
+     ORDER BY entry.position";
+
+/// The entries of the folder with these ids, in the order of the folder, for before they leave it.
+/// An id that is not an entry of this folder is skipped.
+pub fn leaving(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+) -> Result<Vec<LeavingEntry>, Error> {
+    let entries = conn
+        .prepare(LEAVING)?
+        .query_map(params![folder_id, ids_json(entry_ids)], |row| {
+            Ok(LeavingEntry {
+                id: row.get("id")?,
+                song_id: row.get("song_id")?,
+                library_entry_id: row.get("library_entry_id")?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(entries)
+}
+
+/// The song that a [`LeavingEntry`] with library entry `?1` and song `?2` is now, if the library has
+/// it. The unary plus makes SQLite look both up, instead of reading all of `all-media`.
+const SONG_NOW: &str = "SELECT song_id FROM folder_entries
+     WHERE (id = ?1 OR song_id = ?2) AND +folder_id = 'all-media'
+     ORDER BY id = ?1 DESC LIMIT 1";
+
+/// Makes entries that left the folder again, each with the id it had and at its place in `before`,
+/// as [`restore_places`] does. When the song got another entry in the folder since, from an add or a
+/// merge, this one replaces it. Returns how many don't come back, as their song is not in the library
+/// any more.
+pub fn put_back(
+    conn: &Connection,
+    folder_id: &str,
+    entries: &[LeavingEntry],
+    before: &[i64],
+) -> Result<usize, Error> {
+    let mut song_now = conn.prepare(SONG_NOW)?;
+    let mut since = merged_adds::made_or_came_in(conn, folder_id)?;
+    let mut coming_back = Vec::with_capacity(entries.len());
+    let mut replaced = Vec::new();
+    for entry in entries {
+        let song_id: Option<String> = song_now
+            .query_row(params![entry.library_entry_id, entry.song_id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(song_id) = song_id {
+            replaced.extend(since.get_mut(&song_id).and_then(Vec::pop));
+            coming_back.push((entry.id, song_id));
+        }
+    }
+    remove(conn, folder_id, &replaced)?;
+    let bottom = count(conn, folder_id)?;
+    let mut insert = conn.prepare(
+        "INSERT INTO folder_entries (id, folder_id, song_id, position) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (index, (entry_id, song_id)) in coming_back.iter().enumerate() {
+        insert.execute(params![entry_id, folder_id, song_id, bottom + index as i64])?;
+    }
+    let back = coming_back.iter().map(|(entry_id, _)| *entry_id).collect();
+    restore_places(conn, folder_id, &back, before)?;
+    Ok(entries.len() - coming_back.len())
+}
+
+/// Puts entries back at their places in `before`, the order the folder had. Each goes below the
+/// nearest entry above it there that the folder still has, or to the top without one, and the other
+/// entries keep the order they have now. Returns how many of the entries the folder doesn't have any
+/// more.
+pub fn restore_places(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &HashSet<i64>,
+    before: &[i64],
+) -> Result<usize, Error> {
+    let current = order(conn, folder_id)?;
+    let there: HashSet<i64> = current.iter().copied().collect();
+    let mut placed: HashSet<i64> = HashSet::with_capacity(entry_ids.len());
+    let mut placed_below: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
+    let mut above = None;
+    for entry_id in before.iter().filter(|entry_id| there.contains(entry_id)) {
+        if entry_ids.contains(entry_id) {
+            placed.insert(*entry_id);
+            placed_below.entry(above).or_default().push(*entry_id);
+        } else {
+            above = Some(*entry_id);
+        }
+    }
+    let mut restored = placed_below.remove(&None).unwrap_or_default();
+    for entry_id in current {
+        if !placed.contains(&entry_id) {
+            restored.push(entry_id);
+            restored.extend(placed_below.remove(&Some(entry_id)).unwrap_or_default());
+        }
+    }
+    set_order(conn, folder_id, &restored)?;
+    Ok(entry_ids.len() - placed.len())
 }
 
 /// Removes the entries with these ids from the folder, and returns how many were removed. An
@@ -437,7 +560,7 @@ pub fn sort(
 /// Puts every entry of the folder in a random order that `rng` gives, and returns the order
 /// before and after. Every entry keeps its id.
 pub fn shuffle(conn: &Connection, folder_id: &str, rng: &mut impl Rng) -> Result<Sorted, Error> {
-    let before = current_order(conn, folder_id)?;
+    let before = order(conn, folder_id)?;
     let mut after = before.clone();
     after.shuffle(rng);
     set_order(conn, folder_id, &after)?;
@@ -453,14 +576,15 @@ pub fn restore_order(
     sorted: &[i64],
     before: &[i64],
 ) -> Result<bool, Error> {
-    if current_order(conn, folder_id)? != sorted {
+    if order(conn, folder_id)? != sorted {
         return Ok(false);
     }
     set_order(conn, folder_id, before)?;
     Ok(true)
 }
 
-fn current_order(conn: &Connection, folder_id: &str) -> Result<Vec<i64>, Error> {
+/// The ids of the folder's entries, in order.
+pub fn order(conn: &Connection, folder_id: &str) -> Result<Vec<i64>, Error> {
     Ok(conn
         .prepare("SELECT id FROM folder_entries WHERE folder_id = ?1 ORDER BY position")?
         .query_map([folder_id], |row| row.get(0))?
@@ -1064,17 +1188,20 @@ mod tests {
         assert_no_gaps(&conn, "pop");
     }
 
+    fn plan_of(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(params, |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     #[test]
     fn setting_the_order_looks_each_entry_up_by_its_id() {
         let (_dir, conn) = test_db();
 
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {SET_ORDER}"))
-            .unwrap()
-            .query_map(params![ALL_MEDIA, "[1, 2]"], |row| row.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let plan = plan_of(&conn, SET_ORDER, params![ALL_MEDIA, "[1, 2]"]);
 
         assert_eq!(plan.len(), 2, "{plan:?}");
         assert!(plan[0].starts_with("SCAN wanted"), "{plan:?}");
@@ -1082,6 +1209,24 @@ mod tests {
             plan[1].starts_with("SEARCH folder_entries USING INTEGER PRIMARY KEY"),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn entries_that_leave_or_come_back_are_looked_up_and_no_list_is_read_for_each() {
+        let (_dir, conn) = test_db();
+
+        for plan in [
+            plan_of(&conn, LEAVING, params!["pop", "[1, 2]"]),
+            plan_of(&conn, SONG_NOW, params![1, "a"]),
+        ] {
+            assert!(
+                !plan.iter().any(|step| step.contains("folder_id=?")
+                    || step.starts_with("SCAN entry")
+                    || step.starts_with("SCAN library")
+                    || step.starts_with("SCAN folder_entries")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]
@@ -1133,6 +1278,53 @@ mod tests {
         assert!(!restore_order(&conn, "rock", &sorted.after, &sorted.before).unwrap());
 
         assert_eq!(entry_ids_of(&conn, "rock"), rock);
+    }
+
+    #[test]
+    fn entries_go_back_to_their_places_around_what_came_and_went_since() {
+        let (_dir, conn) = test_db();
+        let (pop, _) = pop_and_rock(&conn);
+        let before = order(&conn, "pop").unwrap();
+        let moved = HashSet::from([pop[0], pop[2]]);
+        move_to(&conn, "pop", &[pop[0], pop[2]], 4).unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["b", "d", "a", "c"]);
+
+        assert_eq!(restore_places(&conn, "pop", &moved, &before).unwrap(), 0);
+        assert_eq!(order(&conn, "pop").unwrap(), before);
+
+        move_to(&conn, "pop", &[pop[0], pop[2]], 4).unwrap();
+        insert(&conn, "pop", 1, &["x"]).unwrap();
+        remove(&conn, "pop", &[pop[1], pop[2]]).unwrap();
+        assert_eq!(songs_of(&conn, "pop"), ["x", "d", "a"]);
+
+        assert_eq!(restore_places(&conn, "pop", &moved, &before).unwrap(), 1);
+        assert_eq!(songs_of(&conn, "pop"), ["a", "x", "d"]);
+        assert_no_gaps(&conn, "pop");
+    }
+
+    #[test]
+    fn entries_that_left_come_back_with_their_ids_when_their_song_is_still_in_the_library() {
+        let (_dir, conn) = test_db();
+        let (pop, _) = pop_and_rock(&conn);
+        insert(&conn, ALL_MEDIA, 0, &["d", "c", "b", "a"]).unwrap();
+        let entries = leaving(&conn, "pop", &[pop[2], pop[0], pop[1], 999]).unwrap();
+        let ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, pop[..3]);
+        remove(&conn, "pop", &ids).unwrap();
+
+        // The file of a changed on disk, and b left the library.
+        conn.execute("UPDATE songs SET id = 'a2' WHERE id = 'a'", [])
+            .unwrap();
+        remove_songs(&conn, &["b"]).unwrap();
+        // c left it too, and came back.
+        remove_songs(&conn, &["c"]).unwrap();
+        insert(&conn, ALL_MEDIA, 0, &["c"]).unwrap();
+
+        assert_eq!(put_back(&conn, "pop", &entries, &pop).unwrap(), 1);
+
+        assert_eq!(songs_of(&conn, "pop"), ["a2", "c", "d"]);
+        assert_eq!(order(&conn, "pop").unwrap(), [pop[0], pop[2], pop[3]]);
+        assert_no_gaps(&conn, "pop");
     }
 
     #[test]

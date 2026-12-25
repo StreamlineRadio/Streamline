@@ -37,7 +37,12 @@ describe('Library', () => {
 
 			const allowed = await altArrow(await songRow(3), 'ArrowUp');
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 2);
+			expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+				'all-media',
+				[4],
+				2,
+				expect.any(String)
+			);
 			expect(allowed).toBe(false);
 		});
 
@@ -47,7 +52,12 @@ describe('Library', () => {
 
 			await altArrow(await songRow(3), 'ArrowDown');
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
+			expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+				'all-media',
+				[4],
+				5,
+				expect.any(String)
+			);
 		});
 
 		it('moves songs that sit together as one block', async () => {
@@ -55,12 +65,24 @@ describe('Library', () => {
 			await select(2, 3, 4);
 
 			await altArrow(await songRow(3), 'ArrowUp');
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(1));
+			await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(1));
 			await altArrow(await songRow(3), 'ArrowDown');
 
-			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3, 4, 5], 1);
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(
+				1,
+				'all-media',
+				[3, 4, 5],
+				1,
+				expect.any(String)
+			);
 			await vi.waitFor(() =>
-				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [3, 4, 5], 6)
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(
+					2,
+					'all-media',
+					[3, 4, 5],
+					6,
+					expect.any(String)
+				)
 			);
 		});
 
@@ -70,9 +92,9 @@ describe('Library', () => {
 
 			await altArrow(await songRow(2), 'ArrowDown');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4);
-			expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 8);
+			await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(2));
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(1, 'all-media', [3], 4, expect.any(String));
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(2, 'all-media', [7], 8, expect.any(String));
 		});
 
 		it('moves each block of songs one place up on its own, with the gaps kept', async () => {
@@ -81,10 +103,22 @@ describe('Library', () => {
 
 			await altArrow(await songRow(2), 'ArrowUp');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(3));
-			expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [3, 4], 1);
-			expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [6], 4);
-			expect(host.move).toHaveBeenNthCalledWith(3, 'all-media', [9, 10], 7);
+			await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(3));
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(
+				1,
+				'all-media',
+				[3, 4],
+				1,
+				expect.any(String)
+			);
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(2, 'all-media', [6], 4, expect.any(String));
+			expect(host.moveByKeys).toHaveBeenNthCalledWith(
+				3,
+				'all-media',
+				[9, 10],
+				7,
+				expect.any(String)
+			);
 		});
 
 		it('leaves the songs at the top where they are and moves the others up', async () => {
@@ -94,7 +128,12 @@ describe('Library', () => {
 			await altArrow(await songRow(0), 'ArrowUp');
 
 			await vi.waitFor(() =>
-				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [5], 3)
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
+					[5],
+					3,
+					expect.any(String)
+				)
 			);
 		});
 
@@ -105,7 +144,12 @@ describe('Library', () => {
 			await altArrow(await songRow(5), 'ArrowDown');
 
 			await vi.waitFor(() =>
-				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [6], 7)
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
+					[6],
+					7,
+					expect.any(String)
+				)
 			);
 		});
 
@@ -115,12 +159,12 @@ describe('Library', () => {
 
 			await altArrow(await songRow(0), 'ArrowUp');
 
-			expect(host.move).not.toHaveBeenCalled();
+			expect(host.moveByKeys).not.toHaveBeenCalled();
 		});
 
 		it('stops at the first move that fails', async () => {
-			const move = vi.fn<LibraryHost['move']>().mockRejectedValue({ kind: 'listChanged' });
-			renderLibrary({ total: 10, first: [], move });
+			const move = vi.fn<LibraryHost['moveByKeys']>().mockRejectedValue({ kind: 'listChanged' });
+			renderLibrary({ total: 10, first: [], moveByKeys: move });
 			await select(2, 6);
 
 			await altArrow(await songRow(2), 'ArrowUp');
@@ -152,7 +196,7 @@ describe('Library', () => {
 
 			await altArrow(await songRow(5), 'ArrowDown');
 
-			expect(host.move).not.toHaveBeenCalled();
+			expect(host.moveByKeys).not.toHaveBeenCalled();
 		});
 
 		it('does nothing while there is search text', async () => {
@@ -163,7 +207,7 @@ describe('Library', () => {
 
 			await altArrow(await songRow(3), 'ArrowUp');
 
-			expect(host.move).not.toHaveBeenCalled();
+			expect(host.moveByKeys).not.toHaveBeenCalled();
 		});
 
 		it('finds the places of a selection that is not all in the pages from the host', async () => {
@@ -177,10 +221,11 @@ describe('Library', () => {
 			await altArrow(await songRow(450), 'ArrowDown');
 
 			await vi.waitFor(() =>
-				expect(host.move).toHaveBeenCalledExactlyOnceWith(
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
 					'all-media',
 					Array.from({ length: 451 }, (_, index) => index + 1),
-					452
+					452,
+					expect.any(String)
 				)
 			);
 			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 2 ** 32 - 1);
@@ -188,19 +233,19 @@ describe('Library', () => {
 
 		it('moves the song back when the list does not show the first move yet', async () => {
 			const list = Array.from({ length: 10 }, (_, index) => index + 1);
-			const move = vi.fn<LibraryHost['move']>(async () => {
+			const move = vi.fn<LibraryHost['moveByKeys']>(async () => {
 				list.splice(2, 2, 4, 3);
 				return null;
 			});
-			renderLibrary({ total: 10, first: [], move, entryIds: async () => [...list] });
+			renderLibrary({ total: 10, first: [], moveByKeys: move, entryIds: async () => [...list] });
 			await select(2);
 
 			await altArrow(await songRow(2), 'ArrowDown');
 			await altArrow(await songRow(2), 'ArrowUp');
 
 			expect(move).toHaveBeenCalledTimes(2);
-			expect(move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4);
-			expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 2);
+			expect(move).toHaveBeenNthCalledWith(1, 'all-media', [3], 4, expect.any(String));
+			expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 2, expect.any(String));
 		});
 
 		it('moves the songs that were selected at the press, and leaves the focus on a song that was clicked since', async () => {
@@ -217,7 +262,12 @@ describe('Library', () => {
 			answer(Array.from({ length: 10 }, (_, index) => index + 1));
 			await pause();
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
+			expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+				'all-media',
+				[4],
+				5,
+				expect.any(String)
+			);
 			expect(await songRow(7)).toHaveFocus();
 		});
 
@@ -236,7 +286,7 @@ describe('Library', () => {
 				toastWith('warning', 'The list changed while you did that. Try again.'),
 				toastWith('warning', 'The list changed while you did that. Try again.')
 			]);
-			expect(host.move).not.toHaveBeenCalled();
+			expect(host.moveByKeys).not.toHaveBeenCalled();
 		});
 
 		describe('when a key is pressed while songs are moving', () => {
@@ -371,7 +421,7 @@ describe('Library', () => {
 				await pause();
 
 				expect(entryIds).toHaveBeenCalledOnce();
-				expect(host.move).not.toHaveBeenCalled();
+				expect(host.moveByKeys).not.toHaveBeenCalled();
 				expect(openToasts()).toEqual([toastWith('warning', LIST_CHANGED)]);
 			});
 
@@ -439,16 +489,15 @@ describe('Library', () => {
 					expect(move).toHaveBeenCalledOnce();
 				});
 
-				it('keeps the presses that wait when the user undoes a sort of the folders', async () => {
-					const { move, finishMove } = await pressTwiceThen(
+				it('drops the presses that wait when a sort of the folders is undone', async () => {
+					const { move } = await pressTwiceThen(
 						async () => {
 							await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
 						},
 						{ undoableFolders: 'sort' }
 					);
-					await finishMove(2);
 
-					expect(move).toHaveBeenCalledTimes(2);
+					expect(move).toHaveBeenCalledOnce();
 				});
 
 				it('keeps the presses that wait in a folder when another folder is sorted', async () => {
@@ -485,7 +534,7 @@ describe('Library', () => {
 			renderLibrary({
 				total: 10,
 				first: [],
-				move: vi.fn<LibraryHost['move']>().mockRejectedValue({ kind: 'listChanged' })
+				moveByKeys: vi.fn<LibraryHost['moveByKeys']>().mockRejectedValue({ kind: 'listChanged' })
 			});
 			await select(3);
 
@@ -531,14 +580,14 @@ describe('Library', () => {
 			function renderWithListChange(change: (list: number[]) => void) {
 				const list = Array.from({ length: 100 }, (_, index) => index + 1);
 				let moves = 0;
-				const move = vi.fn<LibraryHost['move']>(async () => {
+				const move = vi.fn<LibraryHost['moveByKeys']>(async () => {
 					if (++moves === 1) change(list);
 					return null;
 				});
 				const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 					list.slice(offset, offset + count)
 				);
-				return renderLibrary({ total: 100, first: [], move, entryIds });
+				return renderLibrary({ total: 100, first: [], moveByKeys: move, entryIds });
 			}
 
 			it('moves the next block one place from where it is now, after songs came in above it', async () => {
@@ -549,9 +598,15 @@ describe('Library', () => {
 
 				await altArrow(await songRow(3), 'ArrowDown');
 
-				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [4], 5);
-				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 28);
+				await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(2));
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(1, 'all-media', [4], 5, expect.any(String));
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(
+					2,
+					'all-media',
+					[7],
+					28,
+					expect.any(String)
+				);
 			});
 
 			it('moves the next block one place from where it is now, after the list was sorted', async () => {
@@ -560,8 +615,14 @@ describe('Library', () => {
 
 				await altArrow(await songRow(3), 'ArrowDown');
 
-				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [7], 95);
+				await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(2));
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(
+					2,
+					'all-media',
+					[7],
+					95,
+					expect.any(String)
+				);
 			});
 
 			it('leaves a block where it is when its songs are no longer next to each other', async () => {
@@ -572,7 +633,12 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
-				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [3], 1);
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
+					[3],
+					1,
+					expect.any(String)
+				);
 			});
 
 			it('leaves a block where it is when one of its songs left the list', async () => {
@@ -583,7 +649,12 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(2));
 				await tick();
-				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [3], 1);
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
+					[3],
+					1,
+					expect.any(String)
+				);
 			});
 
 			it('leaves a block where it is when the song it would pass is selected too', async () => {
@@ -593,18 +664,18 @@ describe('Library', () => {
 				await altArrow(await songRow(3), 'ArrowDown');
 
 				await vi.waitFor(() => expect(host.entryIds).toHaveBeenCalledTimes(3));
-				await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
-				expect(host.move).toHaveBeenNthCalledWith(1, 'all-media', [4], 5);
-				expect(host.move).toHaveBeenNthCalledWith(2, 'all-media', [8], 8);
+				await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(2));
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(1, 'all-media', [4], 5, expect.any(String));
+				expect(host.moveByKeys).toHaveBeenNthCalledWith(2, 'all-media', [8], 8, expect.any(String));
 			});
 
 			it('stops when the list can not be read again, and says so', async () => {
-				const move = vi.fn<LibraryHost['move']>(async () => null);
+				const move = vi.fn<LibraryHost['moveByKeys']>(async () => null);
 				const entryIds = vi
 					.fn<LibraryHost['entryIds']>()
 					.mockResolvedValueOnce(Array.from({ length: 100 }, (_, index) => index + 1))
 					.mockRejectedValue({ kind: 'listChanged' });
-				renderLibrary({ total: 100, first: [], move, entryIds });
+				renderLibrary({ total: 100, first: [], moveByKeys: move, entryIds });
 				await select(3, 6);
 
 				await altArrow(await songRow(3), 'ArrowDown');
@@ -612,7 +683,74 @@ describe('Library', () => {
 				await vi.waitFor(() =>
 					expect(messages()).toHaveTextContent('The list changed while you did that. Try again.')
 				);
-				expect(move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5);
+				expect(move).toHaveBeenCalledExactlyOnceWith('all-media', [4], 5, expect.any(String));
+			});
+		});
+
+		describe('what "Undo" takes as one move', () => {
+			/** The key row of each move, as a number for each row in the order they first come. */
+			const keyRows = (host: LibraryHost) => {
+				const rows = vi.mocked(host.moveByKeys).mock.calls.map(([, , , keyRow]) => keyRow);
+				return rows.map((keyRow) => [...new Set(rows)].indexOf(keyRow));
+			};
+			const pressAt = async (time: number, index: number, key: 'ArrowUp' | 'ArrowDown') => {
+				vi.spyOn(performance, 'now').mockReturnValue(time);
+				await altArrow(await songRow(index), key);
+			};
+
+			it('is a row of quick presses, up and down, with every block that each of them moves', async () => {
+				const { host } = renderLibrary({ total: 10, first: [] });
+				await select(2, 6);
+
+				await pressAt(5_000, 2, 'ArrowDown');
+				await pressAt(5_900, 2, 'ArrowDown');
+				await pressAt(6_800, 2, 'ArrowUp');
+
+				await vi.waitFor(() => expect(keyRows(host)).toEqual([0, 0, 0, 0, 0, 0]));
+			});
+
+			it('ends when the next press comes a second later', async () => {
+				const { host } = renderLibrary({ total: 10, first: [] });
+				await select(2);
+
+				await pressAt(5_000, 2, 'ArrowDown');
+				await pressAt(6_000, 2, 'ArrowDown');
+				await pressAt(6_900, 2, 'ArrowDown');
+
+				expect(keyRows(host)).toEqual([0, 1, 1]);
+			});
+
+			it('ends when other songs are selected', async () => {
+				const { host } = renderLibrary({ total: 10, first: [] });
+				await select(2);
+
+				await pressAt(5_000, 2, 'ArrowDown');
+				await select(6);
+				await pressAt(5_100, 6, 'ArrowDown');
+
+				expect(keyRows(host)).toEqual([0, 1]);
+			});
+
+			it('goes on while a held key waits for a slow move', async () => {
+				const { moveByKeys, finishMove } = renderWithSlowMoves();
+				const time = vi.spyOn(performance, 'now');
+				const hold = async (at: number) => {
+					time.mockReturnValue(at);
+					await fireEvent.keyDown(await songRow(2), {
+						key: 'ArrowDown',
+						altKey: true,
+						repeat: true
+					});
+				};
+				await select(2);
+
+				for (const at of [5_000, 5_700, 6_400]) await hold(at);
+				await finishMove(1);
+				await hold(7_100);
+				await finishMove(2);
+
+				expect(new Set(moveByKeys.mock.calls.map(([, , , keyRow]) => keyRow)).size).toBe(1);
+				expect(moveByKeys).toHaveBeenCalledTimes(2);
 			});
 		});
 
@@ -622,7 +760,7 @@ describe('Library', () => {
 
 			await altArrow(await songRow(0), 'ArrowUp');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledTimes(2));
+			await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledTimes(2));
 			await vi.waitFor(() =>
 				expect(document.querySelector('li[data-index="3"] button')).toHaveFocus()
 			);
@@ -634,7 +772,7 @@ describe('Library', () => {
 
 			await altArrow(await songRow(3), 'ArrowUp');
 
-			await vi.waitFor(() => expect(host.move).toHaveBeenCalledOnce());
+			await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalledOnce());
 			await vi.waitFor(() =>
 				expect(document.querySelector('li[data-index="2"] button')).toHaveFocus()
 			);

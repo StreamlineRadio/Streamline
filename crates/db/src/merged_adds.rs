@@ -1,9 +1,12 @@
-//! What adds did with a folder that others merged into since that merge, for its undo.
+//! What adds did with a folder that others merged into since that merge, for its undo. Also with a
+//! folder that songs were moved or added to: those are entries that came into it as well. And which
+//! entries they made in a folder that songs left, as those songs may come back to it.
 //!
 //! The tables are temporary ones of the writer's connection. They change in the transactions of the
-//! merge, the batches of the adds and the undo, and they are gone after a restart, as the undo is.
+//! merge or move, the batches of the adds and the undo, and they are gone after a restart, as the
+//! undo is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, params};
 
@@ -13,7 +16,7 @@ use crate::pending_imports::FollowedImports;
 
 pub(crate) const TABLES: &str = "
     CREATE TEMP TABLE merged_entries (
-        -- An entry that came into its folder with the merge.
+        -- An entry that came into its folder with the merge or move.
         id INTEGER PRIMARY KEY,
         -- An add into that folder found its file there already, as this entry.
         wanted INTEGER NOT NULL DEFAULT 0
@@ -25,11 +28,22 @@ pub(crate) const TABLES: &str = "
         -- The add brought something for the folder that merged.
         has_added INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (import_id, disk_path)
+    );
+    CREATE TEMP TABLE left_folder (
+        -- The folder that songs left, when the undo puts songs back.
+        folder_id TEXT NOT NULL
+    );
+    CREATE TEMP TABLE made_entries (
+        -- An entry that an add made in that folder.
+        id INTEGER PRIMARY KEY
     );";
 
-/// Forgets the merge that was watched, for the next one.
+/// Forgets the merge or the change of songs that was watched, for the next one.
 pub fn forget(conn: &Connection) -> Result<(), Error> {
-    conn.execute_batch("DELETE FROM merged_entries; DELETE FROM followed_adds;")?;
+    conn.execute_batch(
+        "DELETE FROM merged_entries; DELETE FROM followed_adds;
+         DELETE FROM left_folder; DELETE FROM made_entries;",
+    )?;
     Ok(())
 }
 
@@ -40,10 +54,7 @@ pub fn watch(
     entries: &[MovedEntry],
     imports: &FollowedImports,
 ) -> Result<(), Error> {
-    let mut insert_entry = conn.prepare("INSERT INTO merged_entries (id) VALUES (?1)")?;
-    for entry in entries {
-        insert_entry.execute([entry.after])?;
-    }
+    watch_entries(conn, entries.iter().map(|entry| entry.after))?;
     let mut insert_add =
         conn.prepare("INSERT INTO followed_adds (import_id, disk_path) VALUES (?1, ?2)")?;
     for spot in &imports.target_of {
@@ -51,6 +62,59 @@ pub fn watch(
     }
     for (import_id, disk_path) in &imports.made_from {
         insert_add.execute(params![import_id, disk_path])?;
+    }
+    Ok(())
+}
+
+/// Watches what adds do from now on with the entries `came_in`, which songs got in the list they were
+/// moved or added to, and with the folder that songs left. It forgets what was watched.
+pub fn watch_songs(
+    conn: &Connection,
+    came_in: &[i64],
+    left_folder_id: Option<&str>,
+) -> Result<(), Error> {
+    forget(conn)?;
+    watch_entries(conn, came_in.iter().copied())?;
+    if let Some(folder_id) = left_folder_id {
+        conn.execute(
+            "INSERT INTO left_folder (folder_id) VALUES (?1)",
+            [folder_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// The entries that came into a list and are still there, with that list. A merge takes them all to
+/// one other list. `None` when they are all gone.
+pub fn came_in(conn: &Connection) -> Result<Option<(String, Vec<i64>)>, Error> {
+    let mut entries = conn.prepare(
+        "SELECT id, entry.folder_id FROM merged_entries JOIN folder_entries AS entry USING (id)",
+    )?;
+    let mut rows = entries.query([])?;
+    let mut found: Option<(String, Vec<i64>)> = None;
+    while let Some(row) = rows.next()? {
+        let entry_id = row.get("id")?;
+        match &mut found {
+            Some((_, entry_ids)) => entry_ids.push(entry_id),
+            None => found = Some((row.get("folder_id")?, vec![entry_id])),
+        }
+    }
+    Ok(found)
+}
+
+/// Goes on with the entries that a merge gave other ids.
+pub fn follow_merge(conn: &Connection, moved: &[MovedEntry]) -> Result<(), Error> {
+    let mut follow = conn.prepare("UPDATE merged_entries SET id = ?2 WHERE id = ?1")?;
+    for entry in moved {
+        follow.execute([entry.before, entry.after])?;
+    }
+    Ok(())
+}
+
+fn watch_entries(conn: &Connection, entry_ids: impl Iterator<Item = i64>) -> Result<(), Error> {
+    let mut insert_entry = conn.prepare("INSERT INTO merged_entries (id) VALUES (?1)")?;
+    for entry_id in entry_ids {
+        insert_entry.execute([entry_id])?;
     }
     Ok(())
 }
@@ -92,6 +156,45 @@ pub fn note_song(
     Ok(())
 }
 
+/// Notes the entries that an add made in the list, when that is the folder that songs left.
+pub fn note_entries(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<(), Error> {
+    let is_left_folder: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM left_folder WHERE folder_id = ?1)",
+        [folder_id],
+        |row| row.get(0),
+    )?;
+    if is_left_folder {
+        let mut insert = conn.prepare("INSERT INTO made_entries (id) VALUES (?1)")?;
+        for entry_id in entry_ids {
+            insert.execute([entry_id])?;
+        }
+    }
+    Ok(())
+}
+
+/// The entries that adds made in the folder since songs left it, by song. Also the ones that came
+/// into it with those songs, when the folder they moved to merged into this one.
+pub(crate) fn made_or_came_in(
+    conn: &Connection,
+    folder_id: &str,
+) -> Result<HashMap<String, Vec<i64>>, Error> {
+    let mut made = conn.prepare(
+        "SELECT entry.id, entry.song_id FROM folder_entries AS entry
+         WHERE entry.folder_id = ?1 AND entry.id IN (
+             SELECT id FROM made_entries UNION ALL SELECT id FROM merged_entries
+         )",
+    )?;
+    let mut rows = made.query([folder_id])?;
+    let mut entries: HashMap<String, Vec<i64>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        entries
+            .entry(row.get("song_id")?)
+            .or_default()
+            .push(row.get("id")?);
+    }
+    Ok(entries)
+}
+
 /// Notes that the add brings something new for the folder that `disk_path` became, or for its target
 /// for `None`: a song, or a folder in it.
 pub fn note_addition(
@@ -115,8 +218,8 @@ pub fn any_added(conn: &Connection) -> Result<bool, Error> {
     )?)
 }
 
-/// The entries that came into the folder with the merge and that it keeps after the undo: one for
-/// each song that an add found there and that the folder has no entry of its own for.
+/// The entries that came into the folder with the merge or move and that it keeps after the undo:
+/// one for each song that an add found there and that the folder has no entry of its own for.
 pub(crate) fn wanted_in(conn: &Connection, folder_id: &str) -> Result<HashSet<i64>, Error> {
     let entry_ids = conn
         .prepare(

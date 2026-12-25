@@ -18,10 +18,12 @@ const { commands, subscriptions } = vi.hoisted(() => ({
 		libraryStopImport: vi.fn(),
 		libraryEntryIds: vi.fn(),
 		libraryMove: vi.fn(),
+		libraryMoveByKeys: vi.fn(),
 		librarySort: vi.fn(),
 		libraryShuffle: vi.fn(),
 		libraryCopy: vi.fn(),
 		libraryUndoSort: vi.fn(),
+		libraryUndoSongs: vi.fn(),
 		libraryRemove: vi.fn(),
 		libraryCheckAdd: vi.fn(),
 		libraryAddTo: vi.fn(),
@@ -521,6 +523,43 @@ describe('LibraryWindow', () => {
 
 		await vi.waitFor(() =>
 			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+		);
+	});
+
+	it('shows "Undo" while the host says songs that moved can go back, and puts them back', async () => {
+		commands.libraryUndoSongs.mockResolvedValue({ missing: 0, leftFolderId: null });
+		const { store, send, libraryPatch } = await connectedStore();
+		renderWindow(store);
+		await screen.findByRole('button', { name: /So What/ });
+
+		send(libraryPatch({ undoSongs: 'move' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+		await vi.waitFor(() => expect(commands.libraryUndoSongs).toHaveBeenCalledOnce());
+		expect(commands.libraryUndoSort).not.toHaveBeenCalled();
+		send(libraryPatch({ undoSongs: null }));
+
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+		);
+	});
+
+	it('moves the selected song with Alt+Up in the host, as part of a row of presses', async () => {
+		commands.libraryMoveByKeys.mockResolvedValue(null);
+		commands.libraryEntryIds.mockResolvedValue([1, 2]);
+		const { store } = await connectedStore();
+		renderWindow(store);
+		const song = await screen.findByRole('button', { name: /So What/ });
+		await fireEvent.click(song);
+
+		await fireEvent.keyDown(song, { key: 'ArrowUp', altKey: true });
+
+		await vi.waitFor(() =>
+			expect(commands.libraryMoveByKeys).toHaveBeenCalledExactlyOnceWith(
+				'all-media',
+				[2],
+				0,
+				expect.any(String)
+			)
 		);
 	});
 

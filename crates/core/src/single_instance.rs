@@ -246,7 +246,8 @@ fn not_answering(root: &Path, may_have_the_arguments: bool) -> ClaimError {
 
 /// A launch that reads what a gone app left only finds a port that nothing, or another program,
 /// has, and the proofs keep its arguments from that program. So a file that stays is no reason to
-/// stop: `Instance::listen` logs it, and replaces the file.
+/// stop: `Instance::listen` logs it, and replaces the file. When it can't, the app runs without it,
+/// and later launches don't reach it.
 fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
     until_let_go(|| match fs::remove_file(root.join(ENDPOINT_FILE)) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -578,7 +579,7 @@ fn write_endpoint(root: &Path, port: u16, token: &str) -> io::Result<()> {
         options.mode(0o600);
     }
     options.open(&temporary)?.write_all(&contents)?;
-    fs::rename(temporary, root.join(ENDPOINT_FILE))
+    until_let_go(|| fs::rename(&temporary, root.join(ENDPOINT_FILE)))
 }
 
 fn accept(listener: &TcpListener, stopped: &AtomicBool, serve: &dyn Fn(TcpStream, Instant)) {
@@ -1078,6 +1079,40 @@ mod tests {
 
         assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
         assert!(instance.stale_endpoint.is_some(), "kept for the log");
+    }
+
+    #[test]
+    fn an_endpoint_file_that_cannot_be_replaced_is_tried_again_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+        let started = Instant::now();
+
+        let listening = instance.listen(|_| {}, shows_at_once);
+
+        assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
+        assert!(listening.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_endpoint_file_that_another_program_has_open_is_replaced_once_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        let held = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(folder.path().join(ENDPOINT_FILE))
+            .unwrap();
+
+        assert!(instance.listen(|_| {}, shows_at_once).is_err());
+        drop(held);
+
+        instance.listen(|_| {}, shows_at_once).unwrap();
+        endpoint_of(folder.path());
     }
 
     #[test]

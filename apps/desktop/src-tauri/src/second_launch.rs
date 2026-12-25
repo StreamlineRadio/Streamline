@@ -243,10 +243,12 @@ pub fn listen<R: Runtime>(
 ) -> io::Result<()> {
     let intake = LaunchIntake::start(check)?;
     let app_handle = app.clone();
-    instance.listen(
+    if let Err(err) = instance.listen(
         move |handover| intake.push(handover),
         move |waiting| bring_to_front(&app_handle, waiting),
-    )?;
+    ) {
+        tracing::warn!(%err, "later launches cannot reach this app");
+    }
     let app_handle = app.clone();
     single_instance::on_stop_request(stops_within(), move || {
         tracing::info!("asked to stop, quitting");
@@ -305,12 +307,18 @@ mod tests {
 
     struct RunningApp {
         app: tauri::App<MockRuntime>,
-        _instance: Arc<Instance>,
+        instance: Arc<Instance>,
         folder: tempfile::TempDir,
     }
 
     impl RunningApp {
         fn start(check: impl Fn(Handover) + Send + 'static) -> Self {
+            let running = Self::before_it_listens();
+            listen(&running.instance, running.app.handle(), check).unwrap();
+            running
+        }
+
+        fn before_it_listens() -> Self {
             let folder = tempfile::tempdir().unwrap();
             let app = tauri::test::mock_builder()
                 .manage(Lifecycle::new())
@@ -322,10 +330,9 @@ mod tests {
                 Claim::First(instance) => Arc::new(instance),
                 _ => panic!("the folder was empty"),
             };
-            listen(&instance, app.handle(), check).unwrap();
             Self {
                 app,
-                _instance: instance,
+                instance,
                 folder,
             }
         }
@@ -565,6 +572,16 @@ mod tests {
             named_by_linux,
             "that is its real name"
         );
+    }
+
+    #[test]
+    fn an_app_starts_when_its_endpoint_file_cannot_be_written() {
+        let running = RunningApp::before_it_listens();
+        std::fs::create_dir(running.folder.path().join(ENDPOINT_FILE)).unwrap();
+
+        let listening = listen(&running.instance, running.app.handle(), |_| {});
+
+        assert!(listening.is_ok(), "{listening:?}");
     }
 
     #[test]

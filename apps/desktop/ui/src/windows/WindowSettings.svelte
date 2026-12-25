@@ -57,6 +57,17 @@
 		return save(onreset(key));
 	}
 
+	// Both buttons take what the window has, which is not what a field with a wrong entry shows. So
+	// they wait, and that field gets the focus.
+	function unlessWrong(event: MouseEvent, action: () => Promise<unknown>) {
+		if (!(event.currentTarget instanceof Element)) return;
+		const wrong = event.currentTarget
+			.closest('[role="dialog"]')
+			?.querySelector<HTMLElement>('[aria-invalid="true"]');
+		if (wrong) wrong.focus();
+		else void save(action());
+	}
+
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
 
@@ -130,14 +141,14 @@
 		<button
 			type="button"
 			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-			onclick={() => save(onmakedefault())}
+			onclick={(event) => unlessWrong(event, onmakedefault)}
 		>
 			{m.window_settings_make_default()}
 		</button>
 		<button
 			type="button"
 			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-			onclick={() => save(onuseforall())}
+			onclick={(event) => unlessWrong(event, onuseforall)}
 		>
 			{m.window_settings_use_for_all()}
 		</button>

@@ -1133,6 +1133,44 @@ describe('WindowModel', () => {
 			expect(saved('b')).toEqual({});
 		});
 
+		/** A later update of the module may take the old value again, and it would be back then. */
+		it('takes a value that its setting no longer takes off every window, with "every window"', async () => {
+			const volume = {
+				kind: 'number' as const,
+				key: 'volume',
+				label: 'Volume',
+				value: 0,
+				minimum: 0,
+				maximum: 60,
+				step: 1
+			};
+			const model = await modelWith(
+				library('a', '{"volume":30,"showTips":"no","folderId":"pop"}'),
+				library('b', '{"volume":99}'),
+				library('c', '{"folderId":"rock"}')
+			);
+
+			await model.makeDefault('a', [volume, ...switches('showTips')], true);
+
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith('library', '{"volume":30}');
+			expect(saved('a')).toEqual({ folderId: 'pop' });
+			expect(saved('b')).toEqual({});
+			expect(savedWindows()).not.toContain('c');
+		});
+
+		it('takes such a value off also when no window has one that fits', async () => {
+			const model = await modelWith(
+				library('a', '{"showTips":"no"}'),
+				library('b', '{"showTips":1}')
+			);
+
+			await model.makeDefault('a', switches('showTips'), true);
+
+			expect(windowDefaultsMerge).not.toHaveBeenCalled();
+			expect(saved('a')).toEqual({});
+			expect(saved('b')).toEqual({});
+		});
+
 		it('shows the new default at once, before Rust has answered', async () => {
 			const model = await modelWith(library('a', '{"showTips":true}'));
 			unansweredDefaults();

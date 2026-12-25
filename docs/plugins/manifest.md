@@ -66,7 +66,7 @@ When an update of your module changes a setting, a value the user saved may no l
 
 ### No passwords
 
-A `text` setting is not for a password or a token. The app keeps it as plain text and shows it on screen. Passwords belong to the secrets API of the host, which keeps them away from plugins. The host API doesn't have a secrets API yet.
+A `text` setting is not for a password or a token. The app keeps it as plain text and shows it on screen. Passwords belong to the secrets API of the host, which keeps them away from plugins. The host API doesn't have a secrets API yet (#836).
 
 ## Host API versions
 

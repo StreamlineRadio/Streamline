@@ -3,6 +3,7 @@ import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings'
 import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import {
+	parseSettings,
 	savedValue,
 	SettingsSaves,
 	type SettingValue,
@@ -157,12 +158,16 @@ export class WindowModel {
 	 * Makes the values the window has of its own for `settings` the default of its module, and
 	 * takes them off the window, which then follows the default. A value the window got while the
 	 * default was saved stays. With `everyWindow` the other windows of the module lose their own
-	 * value of `settings` too. The default is saved first: when that fails, no window is reset. A window that
-	 * cannot be reset gets its value back, the others stay reset, and the first failure is thrown.
+	 * value of `settings` too, and every window also loses a value that its setting no longer takes,
+	 * which a later update of the module could bring back. The default is saved first: when that
+	 * fails, no window is reset. A window that cannot be reset gets its value back, the others stay
+	 * reset, and the first failure is thrown.
 	 */
 	async makeDefault(instanceId: string, settings: WindowSetting[], everyWindow: boolean) {
 		const source = this.#find(instanceId);
 		if (!source) return;
+		const keys = settings.map(({ key }) => key);
+		const before = parseSettings(source.settingsJson);
 		const made: Record<string, SettingValue> = {};
 		for (const setting of settings) {
 			const value = savedValue(source.settingsJson, setting);
@@ -171,23 +176,22 @@ export class WindowModel {
 		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
 		const resets = (resetKeys: string[]) =>
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
-		const unchanged = settings.flatMap((setting) =>
-			setting.key in made && savedValue(source.settingsJson, setting) === made[setting.key]
-				? [setting.key]
-				: []
+		const after = parseSettings(source.settingsJson);
+		const unchanged = (everyWindow ? keys : Object.keys(made)).filter(
+			(key) => Object.hasOwn(after, key) && after[key] === before[key]
 		);
 		const others = this.windows.filter(
 			(candidate) =>
 				everyWindow &&
 				candidate.id !== instanceId &&
 				candidate.moduleId === source.moduleId &&
-				settings.some((setting) => savedValue(candidate.settingsJson, setting) !== undefined)
+				keys.some((key) => Object.hasOwn(parseSettings(candidate.settingsJson), key))
 		);
 		const saves = await Promise.allSettled([
 			this.saveSettings(unchanged.length > 0 ? [instanceId] : [], resets(unchanged)),
 			this.saveSettings(
 				others.map(({ id }) => id),
-				resets(settings.map((setting) => setting.key))
+				resets(keys)
 			)
 		]);
 		const failed = saves.find((save) => save.status === 'rejected');

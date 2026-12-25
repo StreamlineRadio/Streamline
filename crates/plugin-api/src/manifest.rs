@@ -29,11 +29,10 @@ const MAX_CHOICES: usize = 50;
 /// In characters, and in every language.
 const MAX_UNIT_LENGTH: usize = 16;
 const MAX_TEXT_LENGTH: u32 = 1000;
-/// Of the minimum and the maximum of a number. Far from where a number gets imprecise.
+/// Of the minimum and the maximum of a number. Within it a float still tells two values apart that
+/// are the smallest step apart.
 const NUMBER_RANGE: RangeInclusive<f64> = -1e9..=1e9;
 const STEP_RANGE: RangeInclusive<f64> = 1e-6..=1e9;
-/// How far from a whole step a number may be, in steps: binary fractions such as 0.1 round.
-const STEP_TOLERANCE: f64 = 1e-6;
 
 /// From the size below which the window manager doesn't let a window shrink.
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
@@ -281,8 +280,7 @@ impl SettingInManifest {
             _ => return Err(self.wrong_default("a number")),
         };
         let default = in_range("default", default, minimum..=maximum)?;
-        let steps = (default - minimum) / step;
-        if (steps - steps.round()).abs() > STEP_TOLERANCE {
+        if !is_on_step(default, minimum, step) {
             return Err(format!(
                 "`default` is {default}, which steps of {step} from {minimum} don't reach"
             ));
@@ -357,6 +355,14 @@ impl SettingInManifest {
 
 fn needed<T>(field: &str, value: Option<T>) -> Result<T, String> {
     value.ok_or_else(|| format!("`{field}` is missing"))
+}
+
+/// Whether `value` is `minimum` plus a whole number of steps, as close as a float can tell. A
+/// decimal such as 0.1 isn't exact in binary, and the error grows with the size of the numbers.
+fn is_on_step(value: f64, minimum: f64, step: f64) -> bool {
+    let steps = (value - minimum) / step;
+    let float_error = 4.0 * f64::EPSILON * value.abs().max(minimum.abs()) / step;
+    (steps - steps.round()).abs() <= float_error
 }
 
 /// Also refuses what is not a number, and the infinite ones.
@@ -1061,6 +1067,54 @@ default = ""
                 Manifest::parse(&with_setting(&fields)).err(),
                 None,
                 "{fields}"
+            );
+        }
+    }
+
+    /// A float holds about 15 digits, so a value seems further from its step the larger it is.
+    #[test]
+    fn a_default_on_a_step_is_taken_whatever_the_size_of_the_numbers() {
+        let typed = |count: u64, decimals: usize| {
+            let one = 10u64.pow(decimals as u32);
+            format!("{}.{:0decimals$}", count / one, count % one)
+        };
+        let all_over = (1..=100).flat_map(|i| {
+            let count = i * 997_654_321;
+            [
+                ("0", "1000000000", "0.01", typed(count, 2)),
+                ("0", "100000", "0.000001", typed(count, 6)),
+            ]
+        });
+        let far_from_the_minimum = ("-1000000000", "1000000000", "0.01", "0.05".to_owned());
+        let of_the_review = [
+            ("0", "1000000000", "0.01", "635339284.79".to_owned()),
+            ("0", "100000", "0.000001", "91034.074636".to_owned()),
+        ];
+        for (minimum, maximum, step, default) in
+            all_over.chain(of_the_review).chain([far_from_the_minimum])
+        {
+            let fields = format!(
+                "type = \"number\"\nminimum = {minimum}\nmaximum = {maximum}\nstep = {step}\ndefault = {default}"
+            );
+
+            assert_eq!(
+                Manifest::parse(&with_setting(&fields)).err(),
+                None,
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_between_steps_is_refused_however_large_the_step() {
+        for default in ["1", "999999"] {
+            let fields = format!(
+                "type = \"number\"\nminimum = 0\nmaximum = 1000000\nstep = 1000000\ndefault = {default}"
+            );
+
+            assert_setting_refused(
+                &fields,
+                &format!("`default` is {default}, which steps of 1000000 from 0 don't reach"),
             );
         }
     }

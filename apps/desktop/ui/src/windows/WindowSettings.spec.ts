@@ -453,6 +453,20 @@ describe('WindowSettings with numbers, choices and texts', () => {
 	const fields = [gain, order, greeting];
 	const numberError = 'Enter a number from -12 to 12, in steps of 0.5.';
 	const textError = 'Use at most 8 characters.';
+	const groupedError = {
+		en: 'Type the number without a thousands sign: 1000, not 1,000.',
+		nl: 'Typ het getal zonder duizendtalteken: 1000, niet 1.000.'
+	};
+	const delay: ShownSetting = {
+		kind: 'number',
+		key: 'delay',
+		label: 'Delay',
+		value: 5,
+		minimum: 0,
+		maximum: 100_000,
+		step: 0.001,
+		own: false
+	};
 
 	const field = (name: string) => screen.getByRole('textbox', { name }) as HTMLInputElement;
 	const list = (name: string) => screen.getByRole('combobox', { name }) as HTMLSelectElement;
@@ -473,6 +487,10 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		onchange.mockResolvedValue(undefined);
 		onreset.mockReset();
 		onreset.mockResolvedValue(undefined);
+		onmakedefault.mockReset();
+		onmakedefault.mockResolvedValue(undefined);
+		onuseforall.mockReset();
+		onuseforall.mockResolvedValue(undefined);
 	});
 	afterEach(() => overwriteGetLocale(() => 'en'));
 
@@ -549,6 +567,44 @@ describe('WindowSettings with numbers, choices and texts', () => {
 			expect(onchange).not.toHaveBeenCalled();
 		}
 	);
+
+	it.each([
+		['en', '1,000'],
+		['en', '10,000'],
+		['en', ' -2,500 '],
+		['nl', '1.000'],
+		['nl', '+12.500']
+	] as const)(
+		'does not read the thousands sign of %s in %j as a decimal sign',
+		async (locale, text) => {
+			overwriteGetLocale(() => locale);
+			open({ settings: [delay] });
+
+			await enter(field('Delay'), text);
+
+			expect(errorOf(field('Delay'))).toBe(groupedError[locale]);
+			expect(field('Delay')).toHaveAttribute('aria-invalid', 'true');
+			expect(field('Delay')).toHaveValue(text);
+			expect(onchange).not.toHaveBeenCalled();
+		}
+	);
+
+	// Only a 0 before the sign, or nothing, or other than three digits after it: no thousands.
+	it.each([
+		['en', '0,125', 0.125],
+		['en', ',125', 0.125],
+		['en', '1.000', 1],
+		['en', '2,5000', 2.5],
+		['nl', '0.125', 0.125],
+		['nl', '1,000', 1]
+	] as const)('saves in %s the decimals of %j', async (locale, text, value) => {
+		overwriteGetLocale(() => locale);
+		open({ settings: [delay] });
+
+		await enter(field('Delay'), text);
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('delay', value);
+	});
 
 	it('takes the error away when the user types on', async () => {
 		open({ settings: fields });
@@ -685,26 +741,51 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		expect(errorOf(field('Gain'))).toBe('');
 	});
 
-	it('keeps a place for the error under a field, so it moves nothing when it shows', async () => {
+	it('keeps a place for every error under a field, so it moves nothing when one shows', async () => {
 		open({ settings: fields });
-		for (const [input, text, message] of [
-			[field('Gain'), '13', numberError],
-			[field('Greeting'), 'Good day!', textError]
+		for (const [input, text, messages] of [
+			[field('Gain'), '13', [numberError, groupedError.en]],
+			[field('Greeting'), 'Good day!', [textError]]
 		] as const) {
 			const alert = within(rowOfControl(input)).getByRole('alert');
 			const place = alert.parentElement as HTMLElement;
 			const parts = Array.from(place.children);
+			const hidden = parts.filter((part) => part !== alert);
 			// The same words, not shown, hold the room at any width of the dialog.
 			expect(place).toHaveClass('grid');
-			expect(parts[0]).toHaveClass('invisible');
-			expect(parts[0]).toHaveTextContent(message);
-			expect(parts[0]).toHaveAttribute('aria-hidden', 'true');
+			expect(hidden.map((part) => part.textContent)).toEqual(messages);
+			for (const part of hidden) {
+				expect(part).toHaveClass('invisible');
+				expect(part).toHaveAttribute('aria-hidden', 'true');
+			}
 
 			await enter(input, text);
 
 			expect(within(rowOfControl(input)).getByRole('alert')).toBe(alert);
 			expect(Array.from(place.children)).toEqual(parts);
 		}
+	});
+
+	// The buttons take what the window has, which is not what a wrong entry shows.
+	it.each([
+		['Make this the default', onmakedefault],
+		['Use for all windows', onuseforall]
+	])('does nothing with "%s" while a field is wrong, and goes to it', async (name, action) => {
+		open({ settings: fields });
+		await enter(field('Greeting'), 'Good day!');
+		field('Gain').focus();
+
+		await fireEvent.click(screen.getByRole('button', { name }));
+
+		expect(action).not.toHaveBeenCalled();
+		expect(field('Greeting')).toHaveFocus();
+		expect(field('Greeting')).toHaveValue('Good day!');
+		expect(errorOf(field('Greeting'))).toBe(textError);
+
+		await enter(field('Greeting'), 'Hi');
+		await fireEvent.click(screen.getByRole('button', { name }));
+
+		expect(action).toHaveBeenCalledOnce();
 	});
 
 	it('writes numbers the way of the language, in the field and in the error', async () => {

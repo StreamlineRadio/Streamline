@@ -43,8 +43,16 @@ export interface WindowSaves {
 	saveSingletonSetting(key: SettingKey, value: boolean): Promise<void>;
 }
 
-/** How far from a whole step a number may be, in steps, as the host has it: fractions round. */
-const STEP_TOLERANCE = 1e-6;
+/**
+ * Whether the value is the minimum plus a whole number of steps, as close as a float can tell, as
+ * the host has it. A decimal such as 0.1 isn't exact in binary, and the error grows with the size
+ * of the numbers.
+ */
+function isOnStep(value: number, minimum: number, step: number) {
+	const steps = (value - minimum) / step;
+	const floatError = (4 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(minimum))) / step;
+	return Math.abs(steps - Math.round(steps)) <= floatError;
+}
 
 /**
  * Whether the setting takes the value. It counts for what the user enters, and for what was saved
@@ -52,15 +60,13 @@ const STEP_TOLERANCE = 1e-6;
  */
 export function takes(setting: WindowSetting, value: unknown): value is SettingValue {
 	switch (setting.kind) {
-		case 'number': {
-			if (typeof value !== 'number') return false;
-			const steps = (value - setting.minimum) / setting.step;
+		case 'number':
 			return (
+				typeof value === 'number' &&
 				value >= setting.minimum &&
 				value <= setting.maximum &&
-				Math.abs(steps - Math.round(steps)) <= STEP_TOLERANCE
+				isOnStep(value, setting.minimum, setting.step)
 			);
-		}
 		case 'choice':
 			return setting.choices.some((choice) => choice.value === value);
 		case 'text':

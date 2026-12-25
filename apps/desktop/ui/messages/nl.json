@@ -97,6 +97,7 @@
 	"window_settings_make_default": "Maak dit de standaard",
 	"window_settings_use_for_all": "Gebruik voor alle vensters",
 	"window_settings_save_failed": "De instelling kon niet worden opgeslagen. Probeer het opnieuw.",
+	"window_settings_number_grouped": "Typ het getal zonder duizendtalteken: 1000, niet 1.000.",
 	"window_settings_number_invalid": "Vul een getal van {minimum} tot en met {maximum} in, in stappen van {step}.",
 	"window_settings_text_too_long": [
 		{

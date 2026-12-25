@@ -35,7 +35,17 @@
 		return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(typed) ? Number(typed) : undefined;
 	}
 
-	const problem = $derived(
+	/**
+	 * Whether the sign in the text is the one the language groups thousands with, as in 1,000 in
+	 * English. Read as a decimal sign that would be 1. After a 0 it can only be a decimal sign.
+	 */
+	function isGrouped(text: string) {
+		const sign = /^\s*[+-]?(?!0[.,])\d+([.,])\d{3}\s*$/.exec(text)?.[1];
+		const parts = new Intl.NumberFormat(getLocale()).formatToParts(1_000_000);
+		return sign !== undefined && sign === parts.find((part) => part.type === 'group')?.value;
+	}
+
+	const invalid = $derived(
 		setting.kind === 'number'
 			? m.window_settings_number_invalid({
 					minimum: formatNumber(setting.minimum),
@@ -46,6 +56,9 @@
 				? m.window_settings_text_too_long({ maximum: setting.maxLength })
 				: ''
 	);
+	const grouped = $derived(
+		setting.kind === 'number' ? m.window_settings_number_grouped() : undefined
+	);
 	const unit = $derived(setting.kind === 'number' ? setting.unit : undefined);
 
 	// Each on its own, so a change to another setting does not take what is being typed.
@@ -53,27 +66,31 @@
 	const own = $derived(setting.own);
 	const saved = $derived({ value, own });
 	/** What the field holds: the saved value, until the user types over it. */
-	let field = $derived({ text: format(saved.value), isWrong: false });
+	let field = $derived({ text: format(saved.value), error: '' });
 	let isTyped = false;
 
 	function type(text: string) {
 		isTyped = true;
-		field = { text, isWrong: false };
+		field = { text, error: '' };
 	}
 
 	async function save(entered: SettingValue) {
 		if (entered === setting.value || (await onchange(entered))) return;
-		field = { text: format(setting.value), isWrong: false };
+		field = { text: format(setting.value), error: '' };
 	}
 
 	function commit(text: string) {
 		isTyped = false;
-		const entered = setting.kind === 'number' ? parseNumber(text) : text;
-		if (!takes(setting, entered)) {
-			field = { text, isWrong: true };
+		if (grouped && isGrouped(text)) {
+			field = { text, error: grouped };
 			return;
 		}
-		field = { text: format(entered), isWrong: false };
+		const entered = setting.kind === 'number' ? parseNumber(text) : text;
+		if (!takes(setting, entered)) {
+			field = { text, error: invalid };
+			return;
+		}
+		field = { text: format(entered), error: '' };
 		void save(entered);
 	}
 
@@ -84,7 +101,7 @@
 
 	/** What a screen reader says after the label: the unit, and what is wrong with the entry. */
 	const describedBy = $derived(
-		[unit && unitId, field.isWrong && errorId].filter(Boolean).join(' ') || undefined
+		[unit && unitId, field.error && errorId].filter(Boolean).join(' ') || undefined
 	);
 
 	async function choose(select: HTMLSelectElement) {
@@ -118,7 +135,7 @@
 				]}
 				bind:value={() => field.text, type}
 				onchange={(event) => commit(event.currentTarget.value)}
-				aria-invalid={field.isWrong ? true : undefined}
+				aria-invalid={field.error ? true : undefined}
 				aria-describedby={describedBy}
 				{@attach focusOnShow}
 				{@attach saveWhenGone}
@@ -127,11 +144,14 @@
 				<span id={unitId} class="min-w-0 wrap-anywhere text-primary-400">{unit}</span>
 			{/if}
 		</div>
-		<!-- The same words, not shown, hold the room for the error at any width. -->
+		<!-- The same words, not shown, hold the room for each error at any width. -->
 		<div class="grid text-xs">
-			<span class="invisible [grid-area:1/1]" aria-hidden="true">{problem}</span>
+			<span class="invisible [grid-area:1/1]" aria-hidden="true">{invalid}</span>
+			{#if grouped}
+				<span class="invisible [grid-area:1/1]" aria-hidden="true">{grouped}</span>
+			{/if}
 			<span id={errorId} class="text-danger-300 select-text [grid-area:1/1]" role="alert">
-				{field.isWrong ? problem : ''}
+				{field.error}
 			</span>
 		</div>
 	{/if}

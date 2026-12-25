@@ -97,6 +97,7 @@
 	"window_settings_make_default": "Make this the default",
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_settings_number_grouped": "Type the number without a thousands sign: 1000, not 1,000.",
 	"window_settings_number_invalid": "Enter a number from {minimum} to {maximum}, in steps of {step}.",
 	"window_settings_text_too_long": [
 		{

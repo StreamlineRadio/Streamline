@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeSettings, shownSettings, type WindowSetting } from './window-settings';
+import { mergeSettings, shownSettings, takes, type WindowSetting } from './window-settings';
 
 const askBeforeRemoving: WindowSetting = {
 	key: 'askBeforeRemoving',
@@ -215,6 +215,31 @@ describe('the stored value of a number, a choice or a text', () => {
 
 		expect(ofModule).toMatchObject({ value: setting.value, own: false });
 		expect(standard).toMatchObject({ value: setting.value, own: false });
+	});
+
+	// A float holds about 15 digits, so a value seems further from its step the larger it is.
+	it('takes every value on a step, whatever the size of the numbers', () => {
+		const hundredths: WindowSetting = { ...volume, minimum: 0, maximum: 1e9, step: 0.01 };
+		const millionths: WindowSetting = { ...volume, minimum: 0, maximum: 1e5, step: 0.000001 };
+		const typed = (count: number, decimals: number) =>
+			Number(
+				`${Math.floor(count / 10 ** decimals)}.${String(count % 10 ** decimals).padStart(decimals, '0')}`
+			);
+		const counts = Array.from({ length: 100 }, (_, index) => (index + 1) * 997_654_321);
+
+		expect(counts.filter((count) => !takes(hundredths, typed(count, 2)))).toEqual([]);
+		expect(counts.filter((count) => !takes(millionths, typed(count, 6)))).toEqual([]);
+		expect(takes(hundredths, 635339284.79)).toBe(true);
+		expect(takes(millionths, 91034.074636)).toBe(true);
+		expect(takes({ ...hundredths, minimum: -1e9 }, 0.05)).toBe(true);
+	});
+
+	it('takes nothing between two steps, however large they are', () => {
+		const millions: WindowSetting = { ...volume, minimum: 0, maximum: 1e6, step: 1e6 };
+
+		expect(takes(millions, 1)).toBe(false);
+		expect(takes(millions, 999_999)).toBe(false);
+		expect(takes(millions, 1e6)).toBe(true);
 	});
 
 	it('takes the default of the module, when that fits and the value of the window does not', () => {

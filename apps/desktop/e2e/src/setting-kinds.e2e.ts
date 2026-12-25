@@ -14,6 +14,7 @@ const TEST_MODULE = 'com.example.settings';
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const NUMBER_ERROR = 'Enter a number from 0 to 60, in steps of 0.5.';
+const THOUSANDS_ERROR = 'Type the number without a thousands sign: 1000, not 1,000.';
 const TEXT_ERROR = 'Use at most 20 characters.';
 
 const SECTION_A = 'section[data-window-id="settings-a"]';
@@ -216,6 +217,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			try {
 				for (const [label, wrong, error, description] of [
 					['A number', '99', NUMBER_ERROR, `seconds ${NUMBER_ERROR}`],
+					['A number', '1,000', THOUSANDS_ERROR, `seconds ${THOUSANDS_ERROR}`],
 					['A text', 'x'.repeat(21), TEXT_ERROR, TEXT_ERROR]
 				]) {
 					await focus(label);
@@ -292,6 +294,24 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			'the text on disk',
 			async () => (await settingsOfWindows())['settings-a'].text === 'Bye'
 		);
+	});
+
+	it('does nothing with a button while a field is wrong, and goes back to that field', async () => {
+		await openDialog();
+		const saved = await settingsOfWindows();
+		await focus('A number');
+		await typeOver('99');
+
+		await clickButton('Use for all windows');
+
+		await waitUntil('the focus back on the field', async () => (await control('A number')).focused);
+		assert.deepEqual(await control('A number'), {
+			value: '99',
+			focused: true,
+			invalid: true,
+			description: `seconds ${NUMBER_ERROR}`
+		});
+		assert.deepEqual(await settingsOfWindows(), saved);
 	});
 
 	it('gives every window what was just typed, with "Use for all windows"', async () => {

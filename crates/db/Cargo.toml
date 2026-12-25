@@ -14,7 +14,7 @@ test-hooks = []
 
 [dependencies]
 # refinery 0.10 supports rusqlite up to 0.43, and both must resolve to the same rusqlite.
-rand = "0.9"
+rand = "0.10"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "collation"] }
 refinery = { version = "0.10", features = ["rusqlite"] }
 # Already in the tree through refinery and url.

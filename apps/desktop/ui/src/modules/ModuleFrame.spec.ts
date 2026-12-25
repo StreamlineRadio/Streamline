@@ -2,7 +2,9 @@ import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HostStore } from '../lib/store.svelte';
 import type { PageMessage } from '../module-page/page-message';
+import type { HostMessage } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import ModuleFrame from './ModuleFrame.svelte';
 
@@ -10,9 +12,35 @@ const MODULE_ID = 'com.alice.jingles';
 const FAILURE = "This module can't be loaded.";
 
 function renderFrame({ resizable = false } = {}) {
-	const { container } = render(ModuleFrame, { moduleId: MODULE_ID, run: 1, resizable });
-	return { container, frame: screen.getByTitle<HTMLIFrameElement>(MODULE_ID) };
+	const showToast = vi.fn(() => closeToast);
+	const closeToast = vi.fn();
+	const { container, rerender } = render(ModuleFrame, {
+		windowId: 'jingles-1',
+		moduleId: MODULE_ID,
+		run: 1,
+		instanceId: 'jingles-1',
+		store: new HostStore(),
+		showToast,
+		resizable
+	});
+	const frame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
+	return { container, rerender, frame, showToast, closeToast };
 }
+
+/** The page of the module opens with a port of its own, and gives its end of that. */
+async function opensWithPort(frame: HTMLIFrameElement) {
+	const { port1, port2 } = new MessageChannel();
+	const received: HostMessage[] = [];
+	port1.onmessage = ({ data }) => received.push(data);
+	const data = { moduleId: MODULE_ID, event: 'opened' };
+	const source = frame.contentWindow;
+	window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+	await tick();
+	return { port: port1, received };
+}
+
+const showsToast = (port: MessagePort, text: string) =>
+	port.postMessage(JSON.stringify({ id: 1, kind: 'showToast', toast: { kind: 'info', text } }));
 
 async function receive(source: Window | null, data: unknown) {
 	window.dispatchEvent(new MessageEvent('message', { source, data }));
@@ -168,5 +196,37 @@ describe('ModuleFrame', () => {
 		const { container } = renderFrame();
 
 		expect(container.querySelector('[data-resize-edge]')).toBeNull();
+	});
+
+	it('connects the page of the module, for as long as its run lasts', async () => {
+		const { frame, rerender, showToast, closeToast } = renderFrame();
+
+		const { port, received } = await opensWithPort(frame);
+		showsToast(port, 'Hello');
+
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+		expect(received).toEqual([{ kind: 'connected', instanceId: 'jingles-1' }]);
+		expect(closeToast).not.toHaveBeenCalled();
+
+		await rerender({ run: 2 });
+		expect(closeToast).toHaveBeenCalledOnce();
+		const next = await opensWithPort(screen.getByTitle<HTMLIFrameElement>(MODULE_ID));
+		await vi.waitFor(() => expect(next.received).toHaveLength(1));
+
+		await rerender({ run: null, instanceId: null });
+		showsToast(next.port, 'Too late');
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(showToast).toHaveBeenCalledOnce();
+	});
+
+	it('disconnects a module that takes its frame to the page of another one', async () => {
+		const { frame, closeToast, showToast } = renderFrame();
+		const { port } = await opensWithPort(frame);
+		showsToast(port, 'Hello');
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+
+		await says(frame, 'opened', 'com.alice.other');
+
+		expect(closeToast).toHaveBeenCalledOnce();
 	});
 });

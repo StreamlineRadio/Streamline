@@ -252,16 +252,25 @@ export const commands = {
 	 */
 	libraryDeleteFromDevice: (items: LibraryDeleteItems, permanently: boolean, options?: InvokeOptions) => __TAURI_INVOKE<DeleteOutcome>("library_delete_from_device", { items, permanently }, options),
 	/**
-	 * Sends a command to the instance `instance_id` for the UI of the instance `sender_id`. The
-	 * payload has the arguments by their names, and the answer comes once the module is done.
-	 * 
-	 * The main window holds the UIs of all docked modules, so there the shell says which instance
-	 * asks. A pop-out can only ask for its own.
+	 * Sends a command to the instance `instance_id` for the UI in the window `window_id`. The payload
+	 * has the arguments by their names, and the answer comes once the module is done.
 	 * 
 	 * An instance does its commands in the order in which they arrive here. Like any two commands of
 	 * a webview, two that are sent without waiting for the first answer can arrive in either order.
 	 */
-	moduleRpc: (senderId: string, instanceId: string, _interface: string, method: string, payload: Json, options?: InvokeOptions) => __TAURI_INVOKE<Json>("module_rpc", { senderId, instanceId, interface: _interface, method, payload }, options),
+	moduleRpc: (windowId: string, instanceId: string, _interface: string, method: string, payload: Json, options?: InvokeOptions) => __TAURI_INVOKE<Json>("module_rpc", { windowId, instanceId, interface: _interface, method, payload }, options),
+	/**
+	 * Follows these interfaces for the UI in the window `window_id`, as far as its module may read
+	 * them. `on_update` gets a snapshot, then every patch, removal and event, and the latest live
+	 * values, until the module stops. Each update waits for the `module_ack` of the one before it.
+	 * 
+	 * The page chooses the number `subscription`. With one that it has already, this one takes the
+	 * place of the other, which is how it resyncs after a gap.
+	 */
+	moduleSubscribe: (windowId: string, subscription: number, interfaces: string[], onUpdate: Channel<StoreUpdate>, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_subscribe", { windowId, subscription, interfaces, onUpdate }, options),
+	/** Tells that the module has applied the last update of this subscription. */
+	moduleAck: (subscription: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_ack", { subscription }, options),
+	moduleUnsubscribe: (subscription: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_unsubscribe", { subscription }, options),
 	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
 	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
@@ -337,6 +346,9 @@ export const commands = {
 	 * Sends a snapshot and then every patch, removal and event over `on_update`, with the latest
 	 * live values. It waits for `store_ack` after each update before it sends the next. Call it
 	 * again after a gap or a new epoch to resync.
+	 * 
+	 * A page that calls it is new or missed something, so what the modules in it followed ends too.
+	 * They subscribe again after this.
 	 */
 	storeSubscribe: (onUpdate: Channel<StoreUpdate>, options?: InvokeOptions) => __TAURI_INVOKE<void>("store_subscribe", { onUpdate }, options),
 	/** Opens an http or https link in the default browser. */
@@ -1004,6 +1016,11 @@ export type ModuleState_Deserialize = {
 	 *  opened for an earlier run is not for this one.
 	 */
 	run?: number | null,
+	/**
+	 *  Only of a plugin that runs: the instance behind the window. The windows of a singleton have
+	 *  the same one.
+	 */
+	instanceId?: string | null,
 	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
 	name?: { [key in string]: string } | null,
 };
@@ -1025,6 +1042,11 @@ export type ModuleState_Serialize = {
 	 *  opened for an earlier run is not for this one.
 	 */
 	run: number | null,
+	/**
+	 *  Only of a plugin that runs: the instance behind the window. The windows of a singleton have
+	 *  the same one.
+	 */
+	instanceId: string | null,
 	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
 	name: { [key in string]: string } | null,
 };

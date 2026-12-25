@@ -18,10 +18,13 @@ new BroadcastChannel('modules').addEventListener('message', ({ data }) => (overh
 window.addEventListener('keydown', ({ code, defaultPrevented }) =>
 	keys.push({ code, prevented: defaultPrevented })
 );
-document.querySelector('#module')!.append(greeting(), icon, field, list);
-document.head.append(style);
+export function mount(element: HTMLElement): void {
+	element.append(greeting(), icon, field, list);
+	document.head.append(style);
+	setInterval(tellWhatIsShown, 50);
+}
 
-setInterval(() => {
+function tellWhatIsShown() {
 	const shown = {
 		text: document.querySelector('h1')!.textContent,
 		color: getComputedStyle(document.querySelector('h1')!).color,
@@ -35,4 +38,4 @@ setInterval(() => {
 		keys
 	};
 	parent.postMessage({ shown }, '*');
-}, 50);
+}

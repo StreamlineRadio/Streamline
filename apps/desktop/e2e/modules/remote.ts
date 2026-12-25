@@ -1,0 +1,59 @@
+/** The web UI of a module that does with `hostApi` what `host-api.e2e.ts` asks, and shows the state. */
+
+import type { HostApi, HostError } from '../../../../sdk/js/components/src/host-api.ts';
+
+const DECK_INTERFACE = 'streamline:deck@1';
+
+const errors: string[] = [];
+console.error = (_message: string, error: HostError) => errors.push(error.kind);
+
+/** The size of the picture as the page shows it. */
+async function showCover(hostApi: HostApi, songId: string) {
+	const cover = await hostApi.coverArt(songId, 64);
+	if (!cover) return null;
+	const image = Object.assign(new Image(), { src: URL.createObjectURL(cover) });
+	await image.decode();
+	return { type: cover.type, width: image.naturalWidth, height: image.naturalHeight };
+}
+
+export function mount(element: HTMLElement, hostApi: HostApi): void {
+	const decks: Record<string, Record<string, unknown>> = {};
+	const kinds = new Set<string>();
+	hostApi.state.subscribe([DECK_INTERFACE], (message) => {
+		kinds.add(message.kind);
+		if (message.kind === 'snapshot') {
+			for (const { instance, state } of message.entries) decks[instance] = { ...state };
+		} else if (message.kind === 'patch' || message.kind === 'live') {
+			decks[message.instance] = { ...decks[message.instance], ...message.changes };
+		}
+	});
+	hostApi.state.subscribe(['streamline:settings@1'], () => {});
+
+	let closeToast = () => {};
+	const actions: Record<string, (...args: never[]) => unknown> = {
+		rpc: (...args: Parameters<HostApi['rpc']>) => hostApi.rpc(...args),
+		seekInOrder: (deck: string, places: number[]) =>
+			Promise.all(places.map((seconds) => hostApi.rpc(deck, DECK_INTERFACE, 'seek', { seconds }))),
+		showCover: (songId: string) => showCover(hostApi, songId),
+		showToast: (toast: Parameters<HostApi['showToast']>[0]) => {
+			closeToast = hostApi.showToast(toast);
+		},
+		closeToast: () => closeToast()
+	};
+	const answers: Record<string, unknown> = {};
+	window.addEventListener('message', async ({ data }) => {
+		const { id, action, args } = data ?? {};
+		if (!Object.hasOwn(actions, action)) return;
+		try {
+			answers[id] = { value: (await actions[action](...(args as never[]))) ?? null };
+		} catch (err) {
+			answers[id] = { error: { ...(err as HostError) } };
+		}
+	});
+
+	element.textContent = 'remote';
+	setInterval(() => {
+		const { instanceId } = hostApi;
+		parent.postMessage({ shown: { instanceId, decks, kinds: [...kinds], errors, answers } }, '*');
+	}, 50);
+}

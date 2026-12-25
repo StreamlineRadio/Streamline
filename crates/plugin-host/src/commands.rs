@@ -184,13 +184,8 @@ impl Modules {
         command: &str,
         payload: &Value,
     ) -> impl Future<Output = Result<Value, CommandError>> + Send + use<> {
-        let sender = self
-            .running()
-            .get(sender_id)
-            .map(|running| (Arc::clone(&running.contract), running.sender()))
-            .ok_or(CommandError::Unavailable);
-        let sent = sender.and_then(|(contract, sender)| {
-            match self.target(sender_id, &contract, target_id, interface, command)? {
+        let sent = self.sender(sender_id).and_then(|sender| {
+            match self.target(sender_id, &sender.contract, target_id, interface, command)? {
                 Target::Module(target) => {
                     let arguments = target.command.signature.read(payload)?;
                     let answer = self.call(target_id, &target, arguments)?;

@@ -1,0 +1,137 @@
+import type { HostApi, HostError, StateMessage, StateSource } from '@streamline/components';
+import type { CommandError, StoreUpdate } from '../lib/bindings';
+import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
+
+interface Asked {
+	resolve: (value: unknown) => void;
+	reject: (error: Error) => void;
+}
+
+/** The `hostApi` of a module, once the window around its page has answered on the port. */
+export function connectHostApi(port: MessagePort): Promise<HostApi> {
+	let lastId = 0;
+	const asked = new Map<number, Asked>();
+	const listeners = new Map<number, (message: StateMessage) => void>();
+
+	function send(id: number, question: PageQuestion) {
+		const request = writeRequest({ id, ...question });
+		if (request === undefined) throw hostError({ kind: 'tooLarge' });
+		port.postMessage(request);
+	}
+
+	const ask = (question: PageQuestion) =>
+		new Promise<unknown>((resolve, reject) => {
+			const id = ++lastId;
+			send(id, question);
+			asked.set(id, { resolve, reject });
+		});
+
+	/** The answer to a question that is still open. */
+	function take(id: number): Asked | undefined {
+		const waiting = asked.get(id);
+		asked.delete(id);
+		return waiting;
+	}
+
+	function update(id: number, storeUpdate: StoreUpdate) {
+		for (const message of stateMessages(storeUpdate)) {
+			try {
+				// Looked up each time: the module can stop halfway.
+				listeners.get(id)?.(message);
+			} catch (err) {
+				console.error('a listener of hostApi.state threw', err);
+			}
+		}
+		if (listeners.has(id)) send(id, { kind: 'acknowledge' });
+	}
+
+	const hostApi = (instanceId: string): HostApi => ({
+		instanceId,
+		rpc: (target, interfaceName, command, payload = {}) =>
+			ask({ kind: 'rpc', instanceId: target, interface: interfaceName, command, payload }),
+		state: {
+			subscribe(interfaces, listener) {
+				const id = ++lastId;
+				send(id, { kind: 'subscribe', interfaces });
+				listeners.set(id, listener);
+				return () => {
+					if (listeners.delete(id)) send(id, { kind: 'unsubscribe' });
+				};
+			}
+		},
+		showToast(toast) {
+			const id = ++lastId;
+			send(id, { kind: 'showToast', toast });
+			return () => send(id, { kind: 'closeToast' });
+		},
+		async coverArt(songId, size) {
+			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
+			return jpeg && new Blob([jpeg], { type: 'image/jpeg' });
+		}
+	});
+
+	return new Promise((connected) => {
+		port.onmessage = ({ data }: MessageEvent<HostMessage>) => {
+			switch (data.kind) {
+				case 'connected':
+					connected(hostApi(data.instanceId));
+					break;
+				case 'answered':
+					take(data.id)?.resolve(data.value);
+					break;
+				case 'refused':
+					if (listeners.delete(data.id)) {
+						console.error('hostApi.state.subscribe was refused', hostError(data.error));
+					} else {
+						take(data.id)?.reject(hostError(data.error));
+					}
+					break;
+				case 'updated':
+					update(data.id, data.update);
+			}
+		};
+	});
+}
+
+function hostError(error: CommandError): HostError {
+	const { kind } = error;
+	const name = 'HostError';
+	if (kind === 'failed') {
+		return Object.assign(new Error(error.reason), { name, kind, reason: error.reason });
+	}
+	const message = kind === 'wrongPayload' ? error.problem : kind;
+	return Object.assign(new Error(message), { name, kind });
+}
+
+/** The update for a module: without the numbers that the host checks the order by. */
+function stateMessages({ messages, live }: StoreUpdate): StateMessage[] {
+	return [...messages.map(stateMessage), ...liveMessages(live)];
+}
+
+function stateMessage(message: StoreUpdate['messages'][number]): StateMessage {
+	if (message.kind === 'snapshot') return { kind: 'snapshot', entries: message.entries };
+	const source: StateSource = { instance: message.instance, interface: message.interface };
+	switch (message.kind) {
+		case 'patch':
+			return { kind: 'patch', ...source, changes: message.changes };
+		case 'removed':
+			return { kind: 'removed', ...source };
+		case 'event':
+			return { kind: 'event', ...source, event: message.event, payload: message.payload };
+	}
+}
+
+/** One message for all live fields of a source. */
+function liveMessages(live: StoreUpdate['live']): StateMessage[] {
+	const bySource = new Map<string, Extract<StateMessage, { kind: 'live' }>>();
+	for (const { instance, interface: interfaceName, field, value } of live) {
+		const key = JSON.stringify([instance, interfaceName]);
+		const message = bySource.get(key);
+		if (message) message.changes[field] = value;
+		else {
+			const changes = { [field]: value };
+			bySource.set(key, { kind: 'live', instance, interface: interfaceName, changes });
+		}
+	}
+	return [...bySource.values()];
+}

@@ -4,13 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::json;
 use streamline_core::store::Store;
 use streamline_plugin_host::Modules;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{Config, Csp, CspDirectiveSources};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Context, Manager, WebviewWindowBuilder};
+use tauri::{App, Context, Manager, WebviewWindow, WebviewWindowBuilder};
+
+use crate::module_switches;
+use crate::state::StoreSubscriptions;
 
 fn app() -> App<MockRuntime> {
     mock_builder()
@@ -44,8 +48,17 @@ fn invoke_in(
     let webview = WebviewWindowBuilder::new(app, window_label, Default::default())
         .build()
         .expect("mock webview builds");
+    send_from(&webview, url, command, body)
+}
+
+fn send_from(
+    webview: &WebviewWindow<MockRuntime>,
+    url: &str,
+    command: &str,
+    body: InvokeBody,
+) -> Result<InvokeResponseBody, serde_json::Value> {
     get_ipc_response(
-        &webview,
+        webview,
         InvokeRequest {
             cmd: command.into(),
             callback: CallbackFn(0),
@@ -283,38 +296,55 @@ fn only_the_main_window_answers_dialogs() {
     }
 }
 
-/// What a command from the UI of `sender_id` comes to, in an app without modules.
-fn module_rpc_from(window_label: &str, sender_id: &str) -> serde_json::Value {
+/// What these commands for the UI in the window `window_id` come to, in an app without plugins.
+fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 2] {
+    let data_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::new(1));
     let app = app();
-    app.manage(Arc::new(Modules::new(Arc::new(Store::new(1)), [])));
-    let body = serde_json::json!({
-        "senderId": sender_id,
+    app.manage(Arc::new(Modules::new(Arc::clone(&store), [])));
+    app.manage(module_switches::tests::lifecycle(&store, data_dir.path()));
+    app.manage(StoreSubscriptions::default());
+    let rpc = json!({
+        "windowId": window_id,
         "instanceId": "deck-2",
         "interface": "test:notes@1",
         "method": "count",
         "payload": {},
     });
-    let origin = crate::ipc::WEBVIEW_ORIGIN;
-    invoke_in(&app, window_label, origin, "module_rpc", body.into())
-        .expect_err("no module is running")
+    let subscribe = json!({
+        "windowId": window_id,
+        "subscription": 1,
+        "interfaces": [],
+        "onUpdate": "__CHANNEL__:1",
+    });
+    let webview = WebviewWindowBuilder::new(&app, webview_label, Default::default())
+        .build()
+        .expect("mock webview builds");
+    [("module_rpc", rpc), ("module_subscribe", subscribe)].map(|(command, body)| {
+        send_from(&webview, crate::ipc::WEBVIEW_ORIGIN, command, body.into())
+            .expect_err("no module is running")
+    })
 }
 
 #[test]
-fn popout_window_sends_commands_only_for_its_own_instance() {
-    let own = module_rpc_from("module-deck-1", "deck-1");
-    assert_eq!(own["kind"], "unavailable", "{own}");
+fn popout_window_asks_only_for_its_own_module() {
+    for own in ask_for("module-deck-1", "deck-1") {
+        assert_eq!(own["kind"], "unavailable", "{own}");
+    }
 
     for other in ["deck-2", "module-deck-1", ""] {
-        let denied = module_rpc_from("module-deck-1", other);
-        assert_eq!(denied["kind"], "denied", "{denied}");
+        for denied in ask_for("module-deck-1", other) {
+            assert_eq!(denied["kind"], "denied", "{denied}");
+        }
     }
 }
 
 #[test]
-fn main_window_sends_commands_for_every_instance_in_it() {
-    for sender_id in ["deck-1", "deck-2"] {
-        let answer = module_rpc_from("main", sender_id);
-        assert_eq!(answer["kind"], "unavailable", "{answer}");
+fn main_window_asks_for_every_module_in_it() {
+    for window_id in ["deck-1", "deck-2"] {
+        for answer in ask_for("main", window_id) {
+            assert_eq!(answer["kind"], "unavailable", "{answer}");
+        }
     }
 }
 

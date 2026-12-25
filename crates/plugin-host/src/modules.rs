@@ -11,13 +11,14 @@ use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
-use streamline_core::store::{QUEUE_CAPACITY, Store, Subscription, SubscriptionHandle};
+use streamline_core::store::{Store, Subscription};
 use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
 use tokio::sync::watch;
 use wasmtime::component::Linker;
 
 use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
+use crate::host_api::streamline::host::state::StateError;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
 use crate::payload::{PayloadError, TypeReader};
@@ -34,8 +35,6 @@ pub struct Modules {
     app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
     /// The instances by their id.
     running: Mutex<HashMap<String, Running>>,
-    /// The subscriptions of UIs. Locked after `running` and before the store.
-    uis: Mutex<Vec<Ui>>,
     pub(crate) waits: Waits,
 }
 
@@ -70,14 +69,6 @@ pub(crate) struct Contract {
     in_wit: HashMap<InterfaceId, String>,
 }
 
-/// The UI of an instance that follows the state.
-struct Ui {
-    instance_id: String,
-    /// That of the instance, as long as it runs.
-    contract: Arc<Mutex<Option<Arc<Contract>>>>,
-    subscription: SubscriptionHandle,
-}
-
 pub(crate) struct Running {
     pub(crate) contract: Arc<Contract>,
     pub(crate) commands: Arc<Commands>,
@@ -96,10 +87,10 @@ impl Running {
     }
 }
 
-/// The instance that sends a command to the app.
+/// The instance that sends a command to the app, or whose UI follows the state.
 #[derive(Clone)]
 pub struct Sender {
-    contract: Arc<Contract>,
+    pub(crate) contract: Arc<Contract>,
     stopped: watch::Receiver<()>,
     ended: Ended,
 }
@@ -140,7 +131,6 @@ impl Modules {
             described: Mutex::default(),
             app_commands: Mutex::default(),
             running: Mutex::default(),
-            uis: Mutex::default(),
             waits: Waits::default(),
         }
     }
@@ -286,16 +276,13 @@ impl Modules {
             instance,
             stopped: watch::channel(()).0,
         };
-        running.insert(instance_id.clone(), started);
-        self.update_uis(&running, &instance_id);
+        running.insert(instance_id, started);
         ended
     }
 
     /// Stops an instance, whatever it is doing, and takes its state away.
     pub fn stop(&self, instance_id: &str) {
-        let mut running = self.running();
-        self.remove(&mut running, instance_id);
-        self.update_uis(&running, instance_id);
+        self.remove(&mut self.running(), instance_id);
     }
 
     fn remove(&self, running: &mut HashMap<String, Running>, instance_id: &str) {
@@ -306,41 +293,28 @@ impl Modules {
         }
     }
 
-    /// What the UI of an instance may read: the state of the instance itself and, as long as it
-    /// runs, of those with an interface that its module requires. When the instance starts or
-    /// stops, the subscription starts over with a snapshot of what the UI may read then.
-    pub fn subscribe(&self, instance_id: &str) -> Subscription {
-        // Until the UI is in the list, so no start or stop goes past it.
-        let running = self.running();
-        let contract = Arc::new(Mutex::new(contract_of(&running, instance_id)));
-        let own_id = instance_id.to_owned();
-        let subscription = self.store.subscribe_to(QUEUE_CAPACITY, {
-            let contract = Arc::clone(&contract);
-            move |instance, interface| {
-                instance == own_id
-                    || lock(&contract)
-                        .as_ref()
-                        .is_some_and(|contract| contract.reads(interface))
-            }
-        });
-        let mut uis = lock(&self.uis);
-        uis.retain(|ui| ui.subscription.is_subscribed());
-        uis.push(Ui {
-            instance_id: instance_id.to_owned(),
-            contract,
-            subscription: subscription.handle(),
-        });
-        subscription
+    /// What the UI of an instance gets of these interfaces: the same as its logic. It is over when
+    /// the instance ends, and the second value tells when that is.
+    pub fn subscribe(
+        &self,
+        instance_id: &str,
+        interfaces: Vec<String>,
+    ) -> Result<(Subscription, Sender), CommandError> {
+        let instance = self.sender(instance_id)?;
+        let subscription = self
+            .read(instance_id, &instance.contract, interfaces)
+            .map_err(|error| match error {
+                StateError::Denied(_) => CommandError::Denied,
+                _ => CommandError::UnknownInterface,
+            })?;
+        Ok((subscription, instance))
     }
 
-    /// Has the UIs of an instance go by the contract that it has now.
-    fn update_uis(&self, running: &HashMap<String, Running>, instance_id: &str) {
-        for ui in lock(&self.uis).iter() {
-            if ui.instance_id == instance_id {
-                *lock(&ui.contract) = contract_of(running, instance_id);
-                self.store.start_over(&ui.subscription);
-            }
-        }
+    pub(crate) fn sender(&self, instance_id: &str) -> Result<Sender, CommandError> {
+        self.running()
+            .get(instance_id)
+            .map(Running::sender)
+            .ok_or(CommandError::Unavailable)
     }
 
     /// Has an instance end as if it crashed.
@@ -435,11 +409,6 @@ impl Module {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn contract_of(running: &HashMap<String, Running>, instance_id: &str) -> Option<Arc<Contract>> {
-    let running = running.get(instance_id)?;
-    Some(Arc::clone(&running.contract))
 }
 
 fn names<'a>(interfaces: impl Iterator<Item = &'a InterfaceId>) -> HashSet<String> {

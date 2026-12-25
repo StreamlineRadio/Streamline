@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { moduleScript, packModule } from './module-package.ts';
+import { silentWav } from './silent-wav.ts';
+import { waitUntil } from './wait.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+const SONG_SECONDS = 60;
+const DECK = 'streamline.deck';
+const DECK_INTERFACE = 'streamline:deck@1';
+const REMOTE = 'com.example.remote';
+const SONG_WITH_COVER = 'd2cb26a4358f79c069d3542f5dfec22b';
+const SONG_WITHOUT_COVER = '00000000000000000000000000000000';
+/** An orange JPEG, 3 pixels wide and 2 high. */
+const COVER =
+	'/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////2wBDAVVaWnhpeOuCguv/////////////////////////////////////////////////////////////////////////wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAP/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwT/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCoCYr/2Q==';
+
+const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex: number) => ({
+	id,
+	moduleId,
+	title: '',
+	x,
+	y,
+	width: 420,
+	height: 240,
+	zIndex,
+	minimized: false,
+	settingsJson: '{}'
+});
+
+interface Shown {
+	instanceId: string;
+	decks: Record<string, Record<string, unknown>>;
+	kinds: string[];
+	errors: string[];
+	answers: Record<string, Answer>;
+}
+
+type Answer = { value: unknown } | { error: { name: string; kind?: string; reason?: string } };
+
+describe('what a module does with hostApi, in the real app', () => {
+	let dataDir: string;
+	let app: RunningApp;
+	let lastId = 0;
+
+	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
+
+	/** Keeps what the module in each window told the window around it last. */
+	const listenToModules = () =>
+		run(
+			`window.shownIn = {};
+			window.addEventListener('message', ({ source, data }) => {
+				const frame = [...document.querySelectorAll('iframe')].find(
+					(candidate) => candidate.contentWindow === source
+				);
+				const windowId = frame?.closest('[data-window-id]').dataset.windowId;
+				if (windowId && data.shown) window.shownIn[windowId] = data.shown;
+			});
+			return null;`
+		);
+	const shownIn = (windowId: string) =>
+		waitUntil(
+			`the module in ${windowId}`,
+			() => run<Shown | null>('return window.shownIn[arguments[0]] ?? null;', windowId),
+			SHELL_TIMEOUT_MS
+		);
+
+	/** Has the module in the window do something with its `hostApi`. */
+	const ask = async (windowId: string, action: string, ...args: unknown[]): Promise<Answer> => {
+		const id = ++lastId;
+		await run(
+			`document
+				.querySelector('[data-window-id="' + arguments[0] + '"] iframe')
+				.contentWindow.postMessage(arguments[1], '*');
+			return null;`,
+			windowId,
+			{ id, action, args }
+		);
+		return waitUntil(`the answer to ${action}`, async () => (await shownIn(windowId)).answers[id]);
+	};
+	const rpc = (windowId: string, command: string, payload?: object, instanceId = 'deck-1') =>
+		ask(windowId, 'rpc', instanceId, DECK_INTERFACE, command, payload);
+	const refused = (kind: string, reason?: string): Answer => ({
+		error: { name: 'HostError', kind, ...(reason && { reason }) }
+	});
+
+	const deckIn = async (windowId: string) => (await shownIn(windowId)).decks['deck-1'] ?? {};
+	const toastsIn = (windowId: string) =>
+		run<string[]>(
+			`const toasts = '[data-window-id="' + arguments[0] + '"] [data-toast-id]:not([inert])';
+			return [...document.querySelectorAll(toasts)].map(({ textContent }) => textContent.trim());`,
+			windowId
+		);
+
+	before(
+		async () => {
+			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
+			const covers = path.join(dataDir, 'cache/art/64');
+			await mkdir(covers, { recursive: true });
+			await writeFile(path.join(covers, `${SONG_WITH_COVER}.jpg`), Buffer.from(COVER, 'base64'));
+			const packageFile = path.join(dataDir, 'remote.slplugin');
+			const ui = { 'index.js': moduleScript('remote') };
+			await writeFile(
+				packageFile,
+				packModule(REMOTE, ui, { controls: [DECK_INTERFACE], isSingleton: true })
+			);
+			app = await startApp({
+				dataDir,
+				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
+			});
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			await app.inspect.call('load_module', { path: packageFile });
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'e2e',
+						name: 'E2E',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [
+							moduleWindow('deck-1', DECK, 16, 16, 1),
+							moduleWindow('remote-1', REMOTE, 16, 270, 2),
+							moduleWindow('remote-2', REMOTE, 450, 270, 3)
+						]
+					}
+				}
+			});
+			await app.ui.reload();
+			await listenToModules();
+			await shownIn('remote-1');
+			await shownIn('remote-2');
+			const [x, y] = await run<[number, number]>(
+				`const { x, y, width, height } = document
+					.querySelector('[data-window-id="deck-1"] [data-testid="deck-duration"]')
+					.getBoundingClientRect();
+				return [x + width / 2, y + height / 2];`
+			);
+			await app.inspect.call('drop_files', {
+				paths: [path.join(dataDir, 'song.wav')],
+				at: { x, y, shift: false }
+			});
+			await waitUntil('the song', async () => (await deckIn('remote-1')).isReady === true);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	/** All of it, in a window of the app and in one of its own. */
+	const testsIn = (windowId: string) => {
+		it('knows its instance, which is the same one in every window of a singleton', async () => {
+			assert.equal((await shownIn(windowId)).instanceId, REMOTE);
+		});
+
+		it('controls the deck and follows it', async () => {
+			assert.deepEqual(await rpc(windowId, 'play'), { value: null });
+			await waitUntil('the deck to play', async () => {
+				const { isPlaying, position } = await deckIn(windowId);
+				return isPlaying === true && (position as number) > 0.2;
+			});
+
+			assert.deepEqual(await rpc(windowId, 'pause'), { value: null });
+			await waitUntil(
+				'the deck to pause',
+				async () => (await deckIn(windowId)).isPlaying === false
+			);
+			const { kinds } = await shownIn(windowId);
+			assert.ok(kinds.includes('live') && kinds.includes('patch'), String(kinds));
+		});
+
+		it('has its commands done in the order in which it sent them', async () => {
+			const places = [31, 7, 42, 3, 28, 11, 50, 5, 19];
+			for (const last of [12, 34, 23]) {
+				await ask(windowId, 'seekInOrder', 'deck-1', [...places, last]);
+				await waitUntil(
+					`the deck at ${last} seconds`,
+					async () => (await deckIn(windowId)).position === last
+				);
+			}
+		});
+
+		it('hears why a command is refused', async () => {
+			assert.deepEqual(
+				await rpc(windowId, 'load', { song: 'none' }),
+				refused('failed', 'unknownSong')
+			);
+			assert.deepEqual(await rpc(windowId, 'play', {}, 'deck-9'), refused('unavailable'));
+			assert.deepEqual(await rpc(windowId, 'explode'), refused('unknownCommand'));
+			const tooLarge = { song: 'x'.repeat(2 ** 20) };
+			assert.deepEqual(await rpc(windowId, 'load', tooLarge), refused('tooLarge'));
+			assert.deepEqual((await shownIn(windowId)).errors, ['unknownInterface']);
+		});
+
+		it('gets the cover of a song', async () => {
+			assert.deepEqual(await ask(windowId, 'showCover', SONG_WITH_COVER), {
+				value: { type: 'image/jpeg', width: 3, height: 2 }
+			});
+			assert.deepEqual(await ask(windowId, 'showCover', SONG_WITHOUT_COVER), { value: null });
+			const outside = await ask(windowId, 'showCover', '../../../streamline.db');
+			assert.equal('error' in outside && outside.error.kind, 'failed');
+		});
+
+		it('shows a message in its own window, and closes it', async () => {
+			const toast = { kind: 'warning', text: 'No <b>jingles</b>.', lasting: true };
+			await ask(windowId, 'showToast', toast);
+			await waitUntil('the message', async () =>
+				(await toastsIn(windowId)).some((text) => text.startsWith(toast.text))
+			);
+
+			await ask(windowId, 'closeToast');
+			await waitUntil('no message', async () => (await toastsIn(windowId)).length === 0);
+		});
+	};
+
+	describe('docked', () => testsIn('remote-1'));
+
+	it('shows a message in no other window of the module', async () => {
+		await ask('remote-1', 'showToast', { kind: 'info', text: 'Only here.', lasting: true });
+		await waitUntil('the message', async () => (await toastsIn('remote-1')).length === 1);
+		assert.deepEqual(await toastsIn('remote-2'), []);
+		await ask('remote-1', 'closeToast');
+	});
+
+	describe('popped out', () => {
+		let mainWindow: string;
+		let ownWindow: string;
+
+		before(async () => {
+			[mainWindow] = await app.ui.windows();
+			await app.inspect.call('pop_out_module', { instanceId: 'remote-2', moduleId: REMOTE });
+			ownWindow = await waitUntil('its window', async () =>
+				(await app.ui.windows()).find((handle) => handle !== mainWindow)
+			);
+			await app.ui.switchToWindow(ownWindow);
+			await waitUntil('its page', () => run<boolean>(`return document.readyState === 'complete';`));
+			await listenToModules();
+			await waitUntil('the deck', async () => (await deckIn('remote-2')).isReady === true);
+		});
+
+		after(() => app.ui.switchToWindow(mainWindow));
+
+		testsIn('remote-2');
+	});
+});

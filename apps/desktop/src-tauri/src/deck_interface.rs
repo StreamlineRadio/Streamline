@@ -372,7 +372,8 @@ mod tests {
     #[test]
     fn the_window_of_a_plugin_sees_the_state_the_live_values_and_the_events_of_a_deck() {
         let studio = Studio::new();
-        let subscription = studio.modules.subscribe(PLUGIN);
+        let interfaces = [DECK_INTERFACE, NOW_PLAYING_SOURCE, REMOTE].map(str::to_owned);
+        let (subscription, _) = studio.modules.subscribe(PLUGIN, interfaces.into()).unwrap();
         let next = || {
             let update =
                 async { tokio::time::timeout(WAIT, subscription.next(Instant::now())).await };

@@ -11,6 +11,7 @@ export class HostStore {
 	#mirror = new StoreMirror();
 	#listeners: { eventKey: string; listener: EventListener }[] = [];
 	#stateListeners: { entryKey: string; listener: StateListener }[] = [];
+	#connectListeners: (() => void)[] = [];
 
 	state(instance: string, storeInterface: string): StoreState | undefined {
 		return this.#mirror.state(instance, storeInterface);
@@ -46,6 +47,17 @@ export class HostStore {
 		};
 	}
 
+	/**
+	 * Calls `listener` each time the store is subscribed again. The host then ended what the modules
+	 * in this page followed. Returns the function that stops listening.
+	 */
+	onConnect(listener: () => void) {
+		this.#connectListeners.push(listener);
+		return () => {
+			this.#connectListeners = this.#connectListeners.filter((other) => other !== listener);
+		};
+	}
+
 	/** Subscribes, and again after a gap or a new epoch, which replaces the subscription. */
 	async connect() {
 		const onUpdate = new Channel<StoreUpdate>();
@@ -56,6 +68,7 @@ export class HostStore {
 			next.catch((err) => console.warn('the store stopped answering', err));
 		};
 		await commands.storeSubscribe(onUpdate);
+		for (const listener of this.#connectListeners) listener();
 	}
 
 	#apply(message: StoreMessage): boolean {

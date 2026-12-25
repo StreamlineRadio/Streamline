@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use streamline_core::store::{
-    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, StoreUpdate,
+    LiveValue, PublishError, QUEUE_CAPACITY, StoreEntry, StoreMessage, StoreUpdate, Subscription,
 };
 use wasmtime::component::Linker;
 
@@ -73,6 +73,18 @@ impl Modules {
         contract: &Arc<Contract>,
         interfaces: Vec<String>,
     ) -> Result<(), StateError> {
+        let subscription = self.read(caller.instance_id(), contract, interfaces)?;
+        caller.subscription = Some(subscription);
+        Ok(())
+    }
+
+    /// A subscription to these interfaces, for the instance `own_id`, which has this contract.
+    pub(crate) fn read(
+        &self,
+        own_id: &str,
+        contract: &Arc<Contract>,
+        interfaces: Vec<String>,
+    ) -> Result<Subscription, StateError> {
         for interface in &interfaces {
             // A plugin that brings it may come later.
             if !contract.implements(interface) && !contract.reads(interface) {
@@ -80,14 +92,13 @@ impl Modules {
                 return Err(StateError::Denied(interface.clone()));
             }
         }
-        let own_id = caller.instance_id().to_owned();
+        let own_id = own_id.to_owned();
         let contract = Arc::clone(contract);
         let interfaces: HashSet<_> = interfaces.into_iter().collect();
         let sees = move |instance: &str, interface: &str| {
             interfaces.contains(interface) && contract.may_read(&own_id, instance, interface)
         };
-        caller.subscription = Some(self.store().subscribe_to(QUEUE_CAPACITY, sees));
-        Ok(())
+        Ok(self.store().subscribe_to(QUEUE_CAPACITY, sees))
     }
 
     fn publish(

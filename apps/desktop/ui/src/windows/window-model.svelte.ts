@@ -2,7 +2,12 @@ import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
 import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
-import { savedBoolean, SettingsSaves } from './window-settings';
+import {
+	savedValue,
+	SettingsSaves,
+	type SettingValue,
+	type WindowSetting
+} from './window-settings';
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
@@ -149,38 +154,40 @@ export class WindowModel {
 	}
 
 	/**
-	 * Makes the values the window has of its own for `keys` the default of its module, and takes
-	 * them off the window, which then follows the default. A value the window got while the default
-	 * was saved stays. With `everyWindow` the other windows of the module lose their own value of
-	 * `keys` too. The default is saved first: when that fails, no window is reset. A window that
+	 * Makes the values the window has of its own for `settings` the default of its module, and
+	 * takes them off the window, which then follows the default. A value the window got while the
+	 * default was saved stays. With `everyWindow` the other windows of the module lose their own
+	 * value of `settings` too. The default is saved first: when that fails, no window is reset. A window that
 	 * cannot be reset gets its value back, the others stay reset, and the first failure is thrown.
 	 */
-	async makeDefault(instanceId: string, keys: string[], everyWindow: boolean) {
+	async makeDefault(instanceId: string, settings: WindowSetting[], everyWindow: boolean) {
 		const source = this.#find(instanceId);
 		if (!source) return;
-		const made: Record<string, boolean | undefined> = {};
-		for (const key of keys) {
-			const value = savedBoolean(source.settingsJson, key);
-			if (value !== undefined) made[key] = value;
+		const made: Record<string, SettingValue> = {};
+		for (const setting of settings) {
+			const value = savedValue(source.settingsJson, setting);
+			if (value !== undefined) made[setting.key] = value;
 		}
 		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
 		const resets = (resetKeys: string[]) =>
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
-		const unchanged = Object.keys(made).filter(
-			(key) => savedBoolean(source.settingsJson, key) === made[key]
+		const unchanged = settings.flatMap((setting) =>
+			setting.key in made && savedValue(source.settingsJson, setting) === made[setting.key]
+				? [setting.key]
+				: []
 		);
 		const others = this.windows.filter(
 			(candidate) =>
 				everyWindow &&
 				candidate.id !== instanceId &&
 				candidate.moduleId === source.moduleId &&
-				keys.some((key) => savedBoolean(candidate.settingsJson, key) !== undefined)
+				settings.some((setting) => savedValue(candidate.settingsJson, setting) !== undefined)
 		);
 		const saves = await Promise.allSettled([
 			this.saveSettings(unchanged.length > 0 ? [instanceId] : [], resets(unchanged)),
 			this.saveSettings(
 				others.map(({ id }) => id),
-				resets(keys)
+				resets(settings.map((setting) => setting.key))
 			)
 		]);
 		const failed = saves.find((save) => save.status === 'rejected');

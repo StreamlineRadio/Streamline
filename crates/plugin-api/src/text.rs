@@ -31,6 +31,15 @@ impl Text {
             .get(language)
             .unwrap_or(&self.by_language[FALLBACK_LANGUAGE])
     }
+
+    /// The most characters it has in any language.
+    pub(crate) fn longest(&self) -> usize {
+        self.by_language
+            .values()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or_default()
+    }
 }
 
 impl TryFrom<TextInManifest> for Text {
@@ -78,7 +87,7 @@ pub(crate) fn check_line(text: &str) -> Result<(), String> {
 /// Joiners are invisible too, but Persian, Hindi and many emoji can't be written without them.
 /// They only count between two characters that show, and a selector, which picks the form of the
 /// character before it, only after one. Latin text needs neither, so there they only hide.
-fn shows_every_character(text: &str) -> bool {
+pub(crate) fn shows_every_character(text: &str) -> bool {
     let mut last_shown: Option<char> = None;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {

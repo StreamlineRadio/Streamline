@@ -1,15 +1,34 @@
 import type { SettingKey } from '../lib/bindings';
 
+export type SettingValue = boolean | number | string;
+
 /**
- * An on/off setting a module gives to the settings dialog of its windows. A shared setting is one
- * that all windows of the module share, which the app keeps under the keys of the app settings,
- * and `value` is what is stored now. Any other setting has a default for the module and may have
- * a value of its own in each window, and `value` is the standard value, which the default
- * replaces once the user makes one.
+ * What a setting takes, by its kind, with its standard value in `value`. A setting without a kind
+ * is a switch.
+ */
+type Kind =
+	| { kind?: 'switch'; value: boolean }
+	| {
+			kind: 'number';
+			value: number;
+			minimum: number;
+			maximum: number;
+			step: number;
+			unit?: string;
+	  }
+	| { kind: 'choice'; value: string; choices: { value: string; label: string }[] }
+	| { kind: 'text'; value: string; maxLength: number };
+
+/**
+ * A setting a module gives to the settings dialog of its windows. A shared setting is one that all
+ * windows of the module share, which the app keeps under the keys of the app settings, and `value`
+ * is what is stored now. Those are all switches. Any other setting has a default for the module
+ * and may have a value of its own in each window, and `value` is the standard value, which the
+ * default replaces once the user makes one.
  */
 export type WindowSetting =
-	| { shared: true; key: SettingKey; label: string; value: boolean }
-	| { shared?: false; key: string; label: string; value: boolean };
+	| { shared: true; key: SettingKey; label: string; kind?: 'switch'; value: boolean }
+	| ({ shared?: false; key: string; label: string } & Kind);
 
 /** A setting as the dialog shows it. `own` is true when the window has a value of its own. */
 export type ShownSetting = WindowSetting & { own: boolean };
@@ -17,11 +36,41 @@ export type ShownSetting = WindowSetting & { own: boolean };
 /** What the content of a module window can read and save. */
 export interface WindowSaves {
 	/** What this window shows for a setting of its module that is not shared: its own value, else the default of its module. */
-	settingValue(key: string): boolean | undefined;
+	settingValue(key: string): SettingValue | undefined;
 	/** Merges the changes into the settings of this window, such as what it shows. */
 	saveSettings(changes: Record<string, unknown>): Promise<void>;
 	/** Saves a setting that all windows of a module share, as the settings dialog does. */
 	saveSingletonSetting(key: SettingKey, value: boolean): Promise<void>;
+}
+
+/** How far from a whole step a number may be, in steps, as the host has it: fractions round. */
+const STEP_TOLERANCE = 1e-6;
+
+/**
+ * Whether the setting takes the value. It counts for what the user enters, and for what was saved
+ * before an update of the module changed what the setting takes.
+ */
+export function takes(setting: WindowSetting, value: unknown): value is SettingValue {
+	switch (setting.kind) {
+		case 'number': {
+			if (typeof value !== 'number') return false;
+			const steps = (value - setting.minimum) / setting.step;
+			return (
+				value >= setting.minimum &&
+				value <= setting.maximum &&
+				Math.abs(steps - Math.round(steps)) <= STEP_TOLERANCE
+			);
+		}
+		case 'choice':
+			return setting.choices.some((choice) => choice.value === value);
+		case 'text':
+			// The maximum is in characters, not in the UTF-16 units of `length`.
+			return (
+				typeof value === 'string' && !/[\n\r]/.test(value) && [...value].length <= setting.maxLength
+			);
+		default:
+			return typeof value === 'boolean';
+	}
 }
 
 export function parseSettings(settingsJson: string): Record<string, unknown> {
@@ -35,10 +84,10 @@ export function parseSettings(settingsJson: string): Record<string, unknown> {
 	}
 }
 
-/** The on/off value saved under `key`, or undefined when there is none, or it is not on/off. */
-export function savedBoolean(settingsJson: string, key: string): boolean | undefined {
-	const value = parseSettings(settingsJson)[key];
-	return typeof value === 'boolean' ? value : undefined;
+/** The value saved for the setting, or undefined when there is none the setting takes. */
+export function savedValue(settingsJson: string, setting: WindowSetting): SettingValue | undefined {
+	const value = parseSettings(settingsJson)[setting.key];
+	return takes(setting, value) ? value : undefined;
 }
 
 /** A change to `undefined` removes the key. */
@@ -56,19 +105,13 @@ export function shownSettings(
 	saved: { window: string; defaults: string; shared: string }
 ): ShownSetting[] {
 	return declared.map((setting) => {
-		if (setting.shared) {
-			return {
-				...setting,
-				value: savedBoolean(saved.shared, setting.key) ?? setting.value,
-				own: false
-			};
-		}
-		const own = savedBoolean(saved.window, setting.key);
+		const own = setting.shared ? undefined : savedValue(saved.window, setting);
+		const fallback = savedValue(setting.shared ? saved.shared : saved.defaults, setting);
 		return {
 			...setting,
-			value: own ?? savedBoolean(saved.defaults, setting.key) ?? setting.value,
+			value: own ?? fallback ?? setting.value,
 			own: own !== undefined
-		};
+		} as ShownSetting;
 	});
 }
 

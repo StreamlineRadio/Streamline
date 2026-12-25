@@ -11,7 +11,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
-use crate::text::check_line;
+use crate::text::{check_line, shows_every_character};
 use crate::{Access, HOST_API_VERSION, InterfaceId, ModuleId, Text};
 
 /// The most a manifest may hold. Who reads one from a package has to stop there too.
@@ -23,6 +23,17 @@ const MAX_MESSAGE_LENGTH: usize = 500;
 
 const MAX_VERSION_LENGTH: usize = 100;
 const MAX_KEY_LENGTH: usize = 100;
+
+const MAX_SETTINGS: usize = 50;
+const MAX_CHOICES: usize = 50;
+/// In characters, and in every language.
+const MAX_UNIT_LENGTH: usize = 16;
+const MAX_TEXT_LENGTH: u32 = 1000;
+/// Of the minimum and the maximum of a number. Far from where a number gets imprecise.
+const NUMBER_RANGE: RangeInclusive<f64> = -1e9..=1e9;
+const STEP_RANGE: RangeInclusive<f64> = 1e-6..=1e9;
+/// How far from a whole step a number may be, in steps: binary fractions such as 0.1 round.
+const STEP_TOLERANCE: f64 = 1e-6;
 
 /// From the size below which the window manager doesn't let a window shrink.
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
@@ -41,8 +52,7 @@ pub struct Manifest {
     pub author: String,
     #[serde(default, deserialize_with = "web_address")]
     pub homepage: Option<Url>,
-    /// The versions of the host API it works with. The one of this host is among them, and the
-    /// next major version is not.
+    /// The versions of the host API it works with. The one of this host is among them.
     #[serde(deserialize_with = "version_range")]
     pub host_api: VersionReq,
     pub kind: Kind,
@@ -101,26 +111,265 @@ pub struct Requirement {
 }
 
 /// A setting that the app shows in the settings dialog of the module and keeps for it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "SettingInManifest")]
 pub struct Setting {
     /// The name the module reads the value by.
-    #[serde(deserialize_with = "setting_key")]
     pub key: String,
     pub label: Text,
-    #[serde(rename = "type")]
-    pub setting_type: SettingType,
-    /// The value until the user chooses another.
-    pub default: bool,
+    /// What its values can be, and the one until the user chooses another.
+    pub kind: SettingKind,
     /// See [`Manifest::shares`].
     shared: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingKind {
+    /// On or off.
+    Switch { default: bool },
+    /// From `minimum` to `maximum`, a whole number of times `step` above `minimum`.
+    Number {
+        default: f64,
+        minimum: f64,
+        maximum: f64,
+        step: f64,
+        unit: Option<Text>,
+    },
+    /// The `value` of one of the choices.
+    Choice {
+        default: String,
+        choices: Vec<Choice>,
+    },
+    /// One line of `max_length` characters at most. It is not for a password: the app keeps and
+    /// shows it as it is.
+    Text { default: String, max_length: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    /// What the module reads.
+    #[serde(deserialize_with = "line")]
+    pub value: String,
+    /// What the user sees.
+    pub label: Text,
+}
+
+/// A setting as it is written. Which fields it may have depends on its `type`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingInManifest {
+    #[serde(deserialize_with = "setting_key")]
+    key: String,
+    label: Text,
+    #[serde(rename = "type")]
+    setting_type: SettingType,
+    default: DefaultInManifest,
+    shared: Option<bool>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    step: Option<f64>,
+    unit: Option<Text>,
+    choices: Option<Vec<Choice>>,
+    max_length: Option<u32>,
+}
+
+/// A default as it is written, before it is known what the setting takes.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected `default` to be true or false, a number or a text"
+)]
+enum DefaultInManifest {
+    Switch(bool),
+    Whole(i64),
+    Number(f64),
+    Text(String),
+}
+
+impl fmt::Display for DefaultInManifest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DefaultInManifest::Switch(default) => write!(formatter, "{default}"),
+            DefaultInManifest::Whole(default) => write!(formatter, "{default}"),
+            DefaultInManifest::Number(default) => write!(formatter, "{default}"),
+            DefaultInManifest::Text(default) => write!(formatter, "{default:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SettingType {
-    /// On or off.
+enum SettingType {
     Switch,
+    Number,
+    Choice,
+    Text,
+}
+
+impl TryFrom<SettingInManifest> for Setting {
+    type Error = String;
+
+    fn try_from(mut setting: SettingInManifest) -> Result<Self, Self::Error> {
+        let kind = setting
+            .kind()
+            .map_err(|problem| format!("the setting {}: {problem}", setting.key))?;
+        Ok(Setting {
+            key: setting.key,
+            label: setting.label,
+            kind,
+            shared: setting.shared,
+        })
+    }
+}
+
+impl SettingInManifest {
+    fn kind(&mut self) -> Result<SettingKind, String> {
+        self.check_fields()?;
+        match self.setting_type {
+            SettingType::Switch => match self.default {
+                DefaultInManifest::Switch(default) => Ok(SettingKind::Switch { default }),
+                _ => Err(self.wrong_default("true or false")),
+            },
+            SettingType::Number => self.number(),
+            SettingType::Choice => self.choice(),
+            SettingType::Text => self.text(),
+        }
+    }
+
+    /// A field of another kind is a mistake, and not one to read over.
+    fn check_fields(&self) -> Result<(), String> {
+        let (kind, its_fields): (_, &[&str]) = match self.setting_type {
+            SettingType::Switch => ("a switch", &[]),
+            SettingType::Number => ("a number", &["minimum", "maximum", "step", "unit"]),
+            SettingType::Choice => ("a choice", &["choices"]),
+            SettingType::Text => ("a text", &["maxLength"]),
+        };
+        let given = [
+            ("minimum", self.minimum.is_some()),
+            ("maximum", self.maximum.is_some()),
+            ("step", self.step.is_some()),
+            ("unit", self.unit.is_some()),
+            ("choices", self.choices.is_some()),
+            ("maxLength", self.max_length.is_some()),
+        ];
+        let stray = given
+            .iter()
+            .find(|(field, is_given)| *is_given && !its_fields.contains(field));
+        match stray {
+            Some((field, _)) => Err(format!("`{field}` is not a field of {kind}")),
+            None => Ok(()),
+        }
+    }
+
+    fn wrong_default(&self, expected: &str) -> String {
+        format!("`default` is {}, and it has to be {expected}", self.default)
+    }
+
+    fn number(&mut self) -> Result<SettingKind, String> {
+        let minimum = in_range("minimum", needed("minimum", self.minimum)?, NUMBER_RANGE)?;
+        let maximum = in_range("maximum", needed("maximum", self.maximum)?, NUMBER_RANGE)?;
+        let step = in_range("step", needed("step", self.step)?, STEP_RANGE)?;
+        if minimum > maximum {
+            return Err(format!(
+                "`minimum` is {minimum}, above `maximum`, which is {maximum}"
+            ));
+        }
+        let default = match self.default {
+            DefaultInManifest::Whole(default) => default as f64,
+            DefaultInManifest::Number(default) => default,
+            _ => return Err(self.wrong_default("a number")),
+        };
+        let default = in_range("default", default, minimum..=maximum)?;
+        let steps = (default - minimum) / step;
+        if (steps - steps.round()).abs() > STEP_TOLERANCE {
+            return Err(format!(
+                "`default` is {default}, which steps of {step} from {minimum} don't reach"
+            ));
+        }
+        let unit = self.unit.take();
+        if let Some(length) = unit.as_ref().map(Text::longest)
+            && length > MAX_UNIT_LENGTH
+        {
+            return Err(format!(
+                "`unit` has {length} characters, and {MAX_UNIT_LENGTH} is the most"
+            ));
+        }
+        Ok(SettingKind::Number {
+            default,
+            minimum,
+            maximum,
+            step,
+            unit,
+        })
+    }
+
+    fn choice(&mut self) -> Result<SettingKind, String> {
+        let choices = needed("choices", self.choices.take())?;
+        if !(1..=MAX_CHOICES).contains(&choices.len()) {
+            return Err(format!(
+                "`choices` has {}, and a choice has 1 to {MAX_CHOICES}",
+                choices.len()
+            ));
+        }
+        check_unique("choices", choices.iter().map(|choice| &choice.value))?;
+        let DefaultInManifest::Text(default) = &self.default else {
+            return Err(self.wrong_default("a text"));
+        };
+        if !choices.iter().any(|choice| choice.value == *default) {
+            return Err(format!(
+                "`default` is {default:?}, which is not the `value` of a choice"
+            ));
+        }
+        Ok(SettingKind::Choice {
+            default: default.clone(),
+            choices,
+        })
+    }
+
+    fn text(&self) -> Result<SettingKind, String> {
+        let max_length = needed("maxLength", self.max_length)?;
+        if !(1..=MAX_TEXT_LENGTH).contains(&max_length) {
+            return Err(format!(
+                "`maxLength` is {max_length}, and it has to be from 1 to {MAX_TEXT_LENGTH}"
+            ));
+        }
+        let DefaultInManifest::Text(default) = &self.default else {
+            return Err(self.wrong_default("a text"));
+        };
+        let length = default.chars().count();
+        if length > max_length as usize {
+            return Err(format!(
+                "`default` has {length} characters, and `maxLength` is {max_length}"
+            ));
+        }
+        if !shows_every_character(default) {
+            return Err(
+                "`default` may not have more than one line, or a character nobody sees".to_owned(),
+            );
+        }
+        Ok(SettingKind::Text {
+            default: default.clone(),
+            max_length,
+        })
+    }
+}
+
+fn needed<T>(field: &str, value: Option<T>) -> Result<T, String> {
+    value.ok_or_else(|| format!("`{field}` is missing"))
+}
+
+/// Also refuses what is not a number, and the infinite ones.
+fn in_range(field: &str, number: f64, range: RangeInclusive<f64>) -> Result<f64, String> {
+    if range.contains(&number) {
+        Ok(number)
+    } else {
+        Err(format!(
+            "`{field}` is {number}, and it has to be from {} to {}",
+            range.start(),
+            range.end()
+        ))
+    }
 }
 
 /// Why a manifest is refused, in words for the author of the module.
@@ -133,6 +382,10 @@ pub enum ManifestError {
         "the module needs host API {needed}, and this version of Streamline has {HOST_API_VERSION}"
     )]
     HostApi { needed: VersionReq },
+    /// The module goes on to this version of the host API without having been tried with it, and
+    /// can't be read.
+    #[error("the module was never tested with host API {host_api}: {problem}")]
+    NeverTested { host_api: Version, problem: String },
     #[error("{0}")]
     Invalid(String),
 }
@@ -140,26 +393,39 @@ pub enum ManifestError {
 impl Manifest {
     /// Reads the text of a `manifest.toml` and checks it.
     pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
+        Manifest::parse_for(text, &HOST_API_VERSION)
+    }
+
+    fn parse_for(text: &str, host_api: &Version) -> Result<Manifest, ManifestError> {
         if text.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge(text.len()));
         }
         // On its own and first: a manifest for a later host API may have fields that this one
         // doesn't know, and then the version is what is wrong.
-        let NeededHostApi { host_api } = read(text)?;
-        if !host_api.matches(&HOST_API_VERSION) {
-            return Err(ManifestError::HostApi { needed: host_api });
+        let NeededHostApi { host_api: needed } = read(text)?;
+        if !needed.matches(host_api) {
+            return Err(ManifestError::HostApi { needed });
         }
-        // No author can have tried the next major version yet, and it may take things away.
-        let next_major = Version::new(HOST_API_VERSION.major + 1, 0, 0);
-        if host_api.matches(&next_major) {
-            return Err(invalid(format!(
-                "`hostApi` is \"{host_api}\", which goes on to host API {next_major}, and that one \
-                 may break the module: write a range such as \"^{HOST_API_VERSION}\""
-            )));
-        }
-        let manifest: Manifest = read(text)?;
-        manifest.check().map_err(invalid)?;
-        Ok(manifest)
+        read(text)
+            .and_then(|manifest: Manifest| {
+                manifest.check().map_err(invalid)?;
+                Ok(manifest)
+            })
+            .map_err(|err| match err {
+                ManifestError::Invalid(problem) if never_tested(&needed, host_api) => {
+                    ManifestError::NeverTested {
+                        host_api: host_api.clone(),
+                        problem,
+                    }
+                }
+                err => err,
+            })
+    }
+
+    /// Whether nobody can have tried the module with this host API: its `hostApi` has no end, and
+    /// started at an earlier major version, such as `>=1.0` on host API 2.
+    pub fn never_tested(&self, host_api: &Version) -> bool {
+        never_tested(&self.host_api, host_api)
     }
 
     /// Whether a setting has one value for all windows of the module. Otherwise the user can
@@ -182,6 +448,12 @@ impl Manifest {
                 .iter()
                 .map(|requirement| &requirement.interface),
         )?;
+        if self.settings.len() > MAX_SETTINGS {
+            return Err(format!(
+                "`settings` has {}, and {MAX_SETTINGS} is the most",
+                self.settings.len()
+            ));
+        }
         check_unique("settings", self.settings.iter().map(|setting| &setting.key))?;
         match (self.kind, &self.ui) {
             (Kind::Window, Some(ui)) => ui.check(),
@@ -283,6 +555,12 @@ fn read<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, ManifestError> {
         };
         invalid(format!("{place}{message}{hint}"))
     })
+}
+
+fn never_tested(range: &VersionReq, host_api: &Version) -> bool {
+    host_api.major > 1
+        && range.matches(&Version::new(u64::MAX, 0, 0))
+        && range.matches(&Version::new(host_api.major - 1, u64::MAX, u64::MAX))
 }
 
 fn invalid(message: String) -> ManifestError {
@@ -539,9 +817,368 @@ default = false
         };
         assert_eq!(show_titles.key, "showTitles");
         assert_eq!(show_titles.label.in_language("nl"), "Titels tonen");
-        assert_eq!(show_titles.setting_type, SettingType::Switch);
-        assert!(show_titles.default);
-        assert!(!ask_first.default);
+        assert_eq!(show_titles.kind, SettingKind::Switch { default: true });
+        assert_eq!(ask_first.kind, SettingKind::Switch { default: false });
+    }
+
+    const SWITCH: &str = "type = \"switch\"\ndefault = true";
+    const NUMBER: &str = "type = \"number\"\nminimum = -12\nmaximum = 12\nstep = 0.5\ndefault = 0";
+    const CHOICE: &str = "type = \"choice\"\n\
+        choices = [{ value = \"title\", label = \"Title\" }, { value = \"artist\", label = \"Artist\" }]\n\
+        default = \"title\"";
+    const TEXT: &str = "type = \"text\"\nmaxLength = 5\ndefault = \"Hello\"";
+
+    /// A manifest with one setting, of which `fields` are those after the key and the label.
+    fn with_setting(fields: &str) -> String {
+        format!("{WINDOW}\n[[settings]]\nkey = \"volume\"\nlabel = \"Volume\"\n{fields}\n")
+    }
+
+    /// The fields without the line of `field`.
+    fn without(fields: &str, field: &str) -> String {
+        fields
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{field} =")))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    /// The fields with `value` for `field`.
+    fn changed(fields: &str, field: &str, value: &str) -> String {
+        format!("{}{field} = {value}", without(fields, field))
+    }
+
+    fn assert_setting_refused(fields: &str, expected: &str) {
+        assert_refused(
+            &with_setting(fields),
+            &["settings", &format!("the setting volume: {expected}")],
+        );
+    }
+
+    #[test]
+    fn a_setting_can_be_a_number_a_choice_or_a_text() {
+        let manifest = Manifest::parse(&format!(
+            "{WINDOW}{}",
+            r#"
+[[settings]]
+key = "gain"
+label = "Gain"
+type = "number"
+minimum = -12
+maximum = 12.5
+step = 0.5
+unit = "dB"
+default = 0
+
+[[settings]]
+key = "wait"
+label = "Wait"
+type = "number"
+minimum = 0
+maximum = 1
+step = 0.1
+unit = { en = "seconds", nl = "seconden" }
+default = 0.7
+
+[[settings]]
+key = "order"
+label = "Order"
+type = "choice"
+choices = [
+    { value = "title", label = { en = "Title", nl = "Titel" } },
+    { value = "artist", label = "Artist" },
+]
+default = "artist"
+
+[[settings]]
+key = "greeting"
+label = { en = "Greeting", nl = "Groet" }
+type = "text"
+maxLength = 40
+default = ""
+"#
+        ))
+        .unwrap();
+
+        let [gain, wait, order, greeting] = &manifest.settings[..] else {
+            panic!("four settings");
+        };
+        let SettingKind::Number {
+            default,
+            minimum,
+            maximum,
+            step,
+            unit,
+        } = &gain.kind
+        else {
+            panic!("a number: {:?}", gain.kind);
+        };
+        assert_eq!(
+            (*default, *minimum, *maximum, *step),
+            (0.0, -12.0, 12.5, 0.5)
+        );
+        assert_eq!(unit.as_ref().unwrap().in_language("nl"), "dB");
+        let SettingKind::Number { default, unit, .. } = &wait.kind else {
+            panic!("a number: {:?}", wait.kind);
+        };
+        assert_eq!(*default, 0.7);
+        assert_eq!(unit.as_ref().unwrap().in_language("nl"), "seconden");
+        let SettingKind::Choice { default, choices } = &order.kind else {
+            panic!("a choice: {:?}", order.kind);
+        };
+        assert_eq!(default, "artist");
+        let shown: Vec<_> = choices
+            .iter()
+            .map(|choice| (choice.value.as_str(), choice.label.in_language("nl")))
+            .collect();
+        assert_eq!(shown, [("title", "Titel"), ("artist", "Artist")]);
+        assert_eq!(
+            greeting.kind,
+            SettingKind::Text {
+                default: String::new(),
+                max_length: 40
+            }
+        );
+    }
+
+    #[test]
+    fn a_setting_needs_the_fields_of_its_kind() {
+        for (fields, needed) in [
+            (NUMBER, &["minimum", "maximum", "step"][..]),
+            (CHOICE, &["choices"]),
+            (TEXT, &["maxLength"]),
+        ] {
+            for field in needed {
+                assert_setting_refused(&without(fields, field), &format!("`{field}` is missing"));
+            }
+        }
+        assert_refused(
+            &with_setting(&without(SWITCH, "default")),
+            &["missing field `default`"],
+        );
+    }
+
+    #[test]
+    fn a_field_of_another_kind_is_refused() {
+        for (fields, field, value, kind) in [
+            (SWITCH, "minimum", "1", "a switch"),
+            (SWITCH, "maxLength", "1", "a switch"),
+            (NUMBER, "choices", "[]", "a number"),
+            (NUMBER, "maxLength", "4", "a number"),
+            (CHOICE, "unit", "\"dB\"", "a choice"),
+            (TEXT, "maximum", "4", "a text"),
+            (TEXT, "step", "4", "a text"),
+        ] {
+            assert_setting_refused(
+                &changed(fields, field, value),
+                &format!("`{field}` is not a field of {kind}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_has_to_fit_its_setting() {
+        for (fields, default, expected) in [
+            (
+                SWITCH,
+                "1",
+                "`default` is 1, and it has to be true or false",
+            ),
+            (
+                NUMBER,
+                "\"0\"",
+                "`default` is \"0\", and it has to be a number",
+            ),
+            (
+                NUMBER,
+                "13",
+                "`default` is 13, and it has to be from -12 to 12",
+            ),
+            (
+                NUMBER,
+                "-12.5",
+                "`default` is -12.5, and it has to be from -12 to 12",
+            ),
+            (
+                NUMBER,
+                "nan",
+                "`default` is NaN, and it has to be from -12 to 12",
+            ),
+            (
+                NUMBER,
+                "0.25",
+                "`default` is 0.25, which steps of 0.5 from -12 don't reach",
+            ),
+            (CHOICE, "true", "`default` is true, and it has to be a text"),
+            (
+                CHOICE,
+                "\"album\"",
+                "`default` is \"album\", which is not the `value` of a choice",
+            ),
+            (TEXT, "5", "`default` is 5, and it has to be a text"),
+            (
+                TEXT,
+                "\"Hello!\"",
+                "`default` has 6 characters, and `maxLength` is 5",
+            ),
+            (
+                TEXT,
+                "\"a\\nb\"",
+                "`default` may not have more than one line, or a character nobody sees",
+            ),
+            (
+                TEXT,
+                "\"a\\u202Eb\"",
+                "`default` may not have more than one line, or a character nobody sees",
+            ),
+        ] {
+            assert_setting_refused(&changed(fields, "default", default), expected);
+        }
+    }
+
+    /// A character is one, however many bytes it takes.
+    #[test]
+    fn the_length_of_a_text_is_in_characters() {
+        let fields = changed(TEXT, "default", "\"h\u{e9}l\u{e8}n\"");
+
+        assert!(Manifest::parse(&with_setting(&fields)).is_ok());
+    }
+
+    #[test]
+    fn a_default_may_be_at_the_ends_of_its_range_and_on_a_step_of_a_fraction() {
+        for (minimum, maximum, step, default) in [
+            ("-12", "12", "0.5", "-12"),
+            ("-12", "12", "0.5", "12"),
+            ("0", "1", "0.1", "0.3"),
+            ("0.1", "100", "0.1", "99.9"),
+            ("5", "5", "1", "5"),
+            ("0", "10", "3", "9"),
+        ] {
+            let fields = format!(
+                "type = \"number\"\nminimum = {minimum}\nmaximum = {maximum}\nstep = {step}\ndefault = {default}"
+            );
+
+            assert_eq!(
+                Manifest::parse(&with_setting(&fields)).err(),
+                None,
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_has_limits_that_make_sense() {
+        let range = "and it has to be from -1000000000 to 1000000000";
+        let steps = "and it has to be from 0.000001 to 1000000000";
+        for (field, value, expected) in [
+            ("minimum", "nan", format!("`minimum` is NaN, {range}")),
+            ("minimum", "-inf", format!("`minimum` is -inf, {range}")),
+            ("maximum", "inf", format!("`maximum` is inf, {range}")),
+            (
+                "maximum",
+                "2000000000",
+                format!("`maximum` is 2000000000, {range}"),
+            ),
+            (
+                "minimum",
+                "13",
+                "`minimum` is 13, above `maximum`, which is 12".to_owned(),
+            ),
+            ("step", "0", format!("`step` is 0, {steps}")),
+            ("step", "-1", format!("`step` is -1, {steps}")),
+            ("step", "nan", format!("`step` is NaN, {steps}")),
+            ("step", "inf", format!("`step` is inf, {steps}")),
+            ("step", "0.0000001", format!("`step` is 0.0000001, {steps}")),
+        ] {
+            assert_setting_refused(&changed(NUMBER, field, value), &expected);
+        }
+    }
+
+    #[test]
+    fn a_unit_is_short() {
+        let unit = |length| changed(NUMBER, "unit", &format!("\"{}\"", "s".repeat(length)));
+        assert!(Manifest::parse(&with_setting(&unit(16))).is_ok());
+        assert_setting_refused(&unit(17), "`unit` has 17 characters, and 16 is the most");
+        assert_setting_refused(
+            &changed(
+                NUMBER,
+                "unit",
+                "{ en = \"s\", nl = \"seconden-en-meer-dan-dat\" }",
+            ),
+            "`unit` has 24 characters, and 16 is the most",
+        );
+    }
+
+    #[test]
+    fn a_choice_has_a_few_choices_with_values_of_their_own() {
+        let choices = |count: usize| {
+            let list: Vec<_> = (0..count)
+                .map(|index| format!("{{ value = \"c{index}\", label = \"Choice\" }}"))
+                .collect();
+            changed(
+                &changed(CHOICE, "default", "\"c0\""),
+                "choices",
+                &format!("[{}]", list.join(", ")),
+            )
+        };
+        assert!(Manifest::parse(&with_setting(&choices(50))).is_ok());
+        assert_setting_refused(&choices(0), "`choices` has 0, and a choice has 1 to 50");
+        assert_setting_refused(&choices(51), "`choices` has 51, and a choice has 1 to 50");
+        assert_setting_refused(
+            &changed(
+                CHOICE,
+                "choices",
+                "[{ value = \"title\", label = \"Title\" }, { value = \"title\", label = \"Name\" }]",
+            ),
+            "`choices` has title twice",
+        );
+        for (choice, expected) in [
+            (
+                "{ value = \"\", label = \"Title\" }",
+                "is not a text the app can show",
+            ),
+            (
+                "{ value = \"title\", label = \"\" }",
+                "is not a text the app can show",
+            ),
+            ("{ value = \"title\" }", "missing field `label`"),
+            (
+                "{ value = \"title\", label = \"Title\", icon = \"x\" }",
+                "unknown field `icon`",
+            ),
+        ] {
+            assert_refused(
+                &with_setting(&changed(CHOICE, "choices", &format!("[{choice}]"))),
+                &["settings", expected],
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_has_a_maximum_length_that_makes_sense() {
+        let max_length =
+            |length: &str| changed(&changed(TEXT, "default", "\"\""), "maxLength", length);
+        for length in ["1", "1000"] {
+            assert!(Manifest::parse(&with_setting(&max_length(length))).is_ok());
+        }
+        for length in ["0", "1001"] {
+            assert_setting_refused(
+                &max_length(length),
+                &format!("`maxLength` is {length}, and it has to be from 1 to 1000"),
+            );
+        }
+        assert_refused(&with_setting(&max_length("-1")), &["settings", "-1"]);
+    }
+
+    #[test]
+    fn a_module_has_so_many_settings_at_most() {
+        let settings = |count: usize| {
+            let all: String = (0..count)
+                .map(|index| setting(&format!("s{index}")))
+                .collect();
+            format!("{WINDOW}{all}")
+        };
+        assert!(Manifest::parse(&settings(50)).is_ok());
+        assert_refused(&settings(51), &["`settings` has 51, and 50 is the most"]);
     }
 
     #[test]
@@ -603,7 +1240,7 @@ default = false
             format!("{WINDOW}resizable = true"),
             format!(
                 "{WINDOW}{}",
-                setting("speed").replace("\"switch\"", "\"number\"")
+                setting("speed").replace("\"switch\"", "\"color\"")
             ),
         ] {
             let message = refusal(&text);
@@ -633,25 +1270,22 @@ default = false
         );
     }
 
+    /// A module may say that it works with every version from some point on.
     #[test]
-    fn a_range_that_reaches_the_next_major_host_api_is_refused() {
-        for range in ["*", ">=1.0.0", ">0.9", "<=2", ">=1.0.0, <3.0.0", "<2.0.1"] {
-            let manifest = WINDOW.replace("^1.0.0", range);
-            for text in [
-                &manifest,
-                &format!("{manifest}\n[[ports]]\nname = \"out\"\n"),
-            ] {
-                assert_refused(text, &["`hostApi`", range, "2.0.0", "such as \"^1.0.0\""]);
-            }
-        }
+    fn every_range_that_holds_this_host_api_is_accepted() {
         for range in [
+            "*",
+            ">=1.0",
+            ">=1.0.0",
+            ">0.9",
+            "<=2",
+            ">=1.0.0, <3.0.0",
             "1",
             "1.*",
             "~1.0",
             "=1.0.0",
             "<=1",
             "<2",
-            ">=1.0.0, <2.0.0",
             ">=0.9.0, <2.0.0",
         ] {
             assert_eq!(
@@ -660,6 +1294,56 @@ default = false
                 "{range}"
             );
         }
+    }
+
+    #[test]
+    fn a_range_without_end_was_never_tested_with_a_later_major_host_api() {
+        let never_tested = |range: &str, host_api: &str| {
+            Manifest::parse(&WINDOW.replace("^1.0.0", range))
+                .map(|manifest| manifest.never_tested(&host_api.parse().unwrap()))
+                .unwrap()
+        };
+        for range in ["*", ">=1.0", ">=1.0.0", ">0.9"] {
+            assert!(never_tested(range, "2.0.0"), "{range}");
+            assert!(never_tested(range, "3.1.0"), "{range}");
+            assert!(!never_tested(range, "1.0.0"), "{range}");
+            assert!(!never_tested(range, "1.4.0"), "{range}");
+        }
+        // It ends, so the author counted on the versions in it.
+        for range in ["^1.0", "<=2", ">=1.0.0, <3.0.0"] {
+            assert!(!never_tested(range, "2.0.0"), "{range}");
+        }
+    }
+
+    #[test]
+    fn a_module_that_starts_at_the_new_major_host_api_counts_as_tried_with_it() {
+        let second = Version::new(2, 0, 0);
+        for range in [">=2.0", ">1"] {
+            let manifest = Manifest::parse_for(&WINDOW.replace("^1.0.0", range), &second).unwrap();
+
+            assert!(!manifest.never_tested(&second), "{range}");
+        }
+    }
+
+    #[test]
+    fn a_module_that_was_never_tested_is_told_so_when_it_is_refused() {
+        let second = Version::new(2, 0, 0);
+        let refused = |range: &str| {
+            let text = format!(
+                "{}\n[[ports]]\nname = \"out\"\n",
+                WINDOW.replace("^1.0.0", range)
+            );
+            Manifest::parse_for(&text, &second).unwrap_err()
+        };
+
+        let err = refused(">=1.0");
+        assert!(matches!(err, ManifestError::NeverTested { .. }), "{err:?}");
+        let message = err.to_string();
+        for part in ["never tested with host API 2.0.0", "unknown field `ports`"] {
+            assert!(message.contains(part), "no {part:?} in: {message}");
+        }
+
+        assert!(matches!(refused(">=2.0"), ManifestError::Invalid(_)));
     }
 
     #[test]
@@ -888,12 +1572,15 @@ default = false
             );
         }
         assert_refused(
-            &with_setting("\"switch\"", "\"number\""),
-            &["line 15", "`number`", "`switch`"],
+            &with_setting("\"switch\"", "\"color\""),
+            &["line 15", "`color`", "`switch`"],
         );
         assert_refused(
             &with_setting("default = true", "default = 1"),
-            &["line 16", "a boolean"],
+            &[
+                "line 12",
+                "the setting askFirst: `default` is 1, and it has to be true or false",
+            ],
         );
         for (field, line) in [
             ("key", "key = \"askFirst\"\n"),

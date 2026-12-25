@@ -989,6 +989,8 @@ describe('WindowModel', () => {
 				.filter(([, patch]) => 'settingsJson' in patch)
 				.map(([instanceId]) => instanceId);
 
+		const switches = (...keys: string[]) => keys.map((key) => ({ key, label: key, value: false }));
+
 		/** The next call to window_defaults_merge waits for the answer that the test gives. */
 		function unansweredDefaults() {
 			let answer: { succeed: () => void; fail: () => void } = { succeed() {}, fail() {} };
@@ -1002,7 +1004,7 @@ describe('WindowModel', () => {
 		it('makes the own values of the window the default of its module', async () => {
 			const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
 
-			await model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
+			await model.makeDefault('a', switches('showTips', 'askBeforeRemoving'), false);
 
 			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
 				'library',
@@ -1017,7 +1019,7 @@ describe('WindowModel', () => {
 		it('takes the values off the window, which then follows the default, and keeps what else it saved', async () => {
 			const model = await modelWith(library('a', '{"folderId":"pop","showTips":true}'));
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(saved('a')).toEqual({ folderId: 'pop' });
 			expect(JSON.parse(windowOf(model, 'a').settingsJson)).toEqual({ folderId: 'pop' });
@@ -1029,7 +1031,7 @@ describe('WindowModel', () => {
 				library('a', '{"showTips":true}')
 			);
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(JSON.parse(model.defaultsOf('library'))).toEqual({
 				showTips: true,
@@ -1043,7 +1045,7 @@ describe('WindowModel', () => {
 			windowDefaults.mockRejectedValue(new Error('no IPC'));
 			const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(model.defaultsOf('library')).toBe('{"showTips":true}');
 			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
@@ -1056,7 +1058,7 @@ describe('WindowModel', () => {
 				library('c')
 			);
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(savedWindows()).toEqual(['a']);
 			expect(windowOf(model, 'b').settingsJson).toBe('{"showTips":false}');
@@ -1065,7 +1067,7 @@ describe('WindowModel', () => {
 		it('takes only the settings it is asked for', async () => {
 			const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(JSON.parse(windowDefaultsMerge.mock.calls[0][1])).toEqual({ showTips: true });
 			expect(saved('a')).toEqual({ askBeforeRemoving: false });
@@ -1074,17 +1076,68 @@ describe('WindowModel', () => {
 		it('saves nothing when the window has no value of its own for those settings', async () => {
 			const model = await modelWith(library('a', '{"folderId":"pop"}'), library('b'));
 
-			await model.makeDefault('a', ['showTips'], false);
+			await model.makeDefault('a', switches('showTips'), false);
 
 			expect(windowDefaultsMerge).not.toHaveBeenCalled();
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
+		});
+
+		/** As after an update of a module, which narrowed what a setting takes. */
+		it('does not make a value the default that its setting no longer takes', async () => {
+			const volume = {
+				kind: 'number' as const,
+				key: 'volume',
+				label: 'Volume',
+				value: 0,
+				minimum: 0,
+				maximum: 10,
+				step: 1
+			};
+			const model = await modelWithDefaults(
+				{ library: '{"volume":5}' },
+				library('a', '{"volume":50,"showTips":true}')
+			);
+
+			await model.makeDefault('a', [volume, ...switches('showTips')], false);
+
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith('library', '{"showTips":true}');
+			expect(JSON.parse(model.defaultsOf('library'))).toEqual({ volume: 5, showTips: true });
+		});
+
+		it('makes a number and an empty text the default too', async () => {
+			const volume = {
+				kind: 'number' as const,
+				key: 'volume',
+				label: 'Volume',
+				value: 3,
+				minimum: 0,
+				maximum: 10,
+				step: 1
+			};
+			const greeting = {
+				kind: 'text' as const,
+				key: 'greeting',
+				label: 'Greeting',
+				value: 'Hi',
+				maxLength: 5
+			};
+			const model = await modelWith(
+				library('a', '{"volume":0,"greeting":""}'),
+				library('b', '{"volume":2}')
+			);
+
+			await model.makeDefault('a', [volume, greeting], true);
+
+			expect(JSON.parse(model.defaultsOf('library'))).toEqual({ volume: 0, greeting: '' });
+			expect(saved('a')).toEqual({});
+			expect(saved('b')).toEqual({});
 		});
 
 		it('shows the new default at once, before Rust has answered', async () => {
 			const model = await modelWith(library('a', '{"showTips":true}'));
 			unansweredDefaults();
 
-			void model.makeDefault('a', ['showTips'], false);
+			void model.makeDefault('a', switches('showTips'), false);
 
 			expect(JSON.parse(model.defaultsOf('library'))).toEqual({ showTips: true });
 		});
@@ -1093,7 +1146,7 @@ describe('WindowModel', () => {
 			const model = await modelWith(library('a', '{"showTips":true}'));
 			const answer = unansweredDefaults();
 
-			const making = model.makeDefault('a', ['showTips'], false);
+			const making = model.makeDefault('a', switches('showTips'), false);
 			await Promise.resolve();
 
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
@@ -1111,7 +1164,7 @@ describe('WindowModel', () => {
 			);
 			windowDefaultsMerge.mockRejectedValueOnce(new Error('no IPC'));
 
-			await expect(model.makeDefault('a', ['showTips'], true)).rejects.toThrow('no IPC');
+			await expect(model.makeDefault('a', switches('showTips'), true)).rejects.toThrow('no IPC');
 
 			expect(JSON.parse(model.defaultsOf('library'))).toEqual({ askBeforeRemoving: true });
 			expect(layoutUpdateInstance).not.toHaveBeenCalled();
@@ -1123,8 +1176,8 @@ describe('WindowModel', () => {
 			const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
 			const first = unansweredDefaults();
 
-			const firstMaking = model.makeDefault('a', ['showTips'], false);
-			const secondMaking = model.makeDefault('a', ['askBeforeRemoving'], false);
+			const firstMaking = model.makeDefault('a', switches('showTips'), false);
+			const secondMaking = model.makeDefault('a', switches('askBeforeRemoving'), false);
 			await Promise.resolve();
 			expect(windowDefaultsMerge).toHaveBeenCalledTimes(1);
 			first.succeed();
@@ -1145,7 +1198,7 @@ describe('WindowModel', () => {
 				const model = await modelWith(library('a', '{"showTips":true}'));
 				const answer = unansweredDefaults();
 
-				const making = model.makeDefault('a', ['showTips'], false);
+				const making = model.makeDefault('a', switches('showTips'), false);
 				await model.saveSettings(['a'], { showTips: false });
 				answer.succeed();
 				await making;
@@ -1160,7 +1213,7 @@ describe('WindowModel', () => {
 				);
 				const answer = unansweredDefaults();
 
-				const making = model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
+				const making = model.makeDefault('a', switches('showTips', 'askBeforeRemoving'), false);
 				await model.saveSettings(['a'], { showTips: false });
 				answer.succeed();
 				await making;
@@ -1176,7 +1229,7 @@ describe('WindowModel', () => {
 				const model = await modelWith(library('a', '{"showTips":true,"askBeforeRemoving":false}'));
 				const answer = unansweredDefaults();
 
-				const making = model.makeDefault('a', ['showTips', 'askBeforeRemoving'], false);
+				const making = model.makeDefault('a', switches('showTips', 'askBeforeRemoving'), false);
 				await model.saveSettings(['a'], { showTips: false, askBeforeRemoving: undefined });
 				layoutUpdateInstance.mockClear();
 				answer.succeed();
@@ -1190,7 +1243,7 @@ describe('WindowModel', () => {
 				const model = await modelWith(library('a', '{"showTips":true}'));
 				const answer = unansweredDefaults();
 
-				const making = model.makeDefault('a', ['showTips'], false);
+				const making = model.makeDefault('a', switches('showTips'), false);
 				await model.saveSettings(['a'], { showTips: false });
 				await model.saveSettings(['a'], { showTips: true });
 				answer.succeed();
@@ -1209,7 +1262,7 @@ describe('WindowModel', () => {
 					instance('d', { moduleId: 'deck', settingsJson: '{"showTips":false}' })
 				);
 
-				await model.makeDefault('a', ['showTips'], true);
+				await model.makeDefault('a', switches('showTips'), true);
 
 				expect(saved('b')).toEqual({ folderId: 'rock' });
 				expect([...savedWindows()].sort()).toEqual(['a', 'b']);
@@ -1223,7 +1276,7 @@ describe('WindowModel', () => {
 					library('b', '{"showTips":false}')
 				);
 
-				await model.makeDefault('a', ['showTips'], true);
+				await model.makeDefault('a', switches('showTips'), true);
 
 				expect(windowDefaultsMerge).not.toHaveBeenCalled();
 				expect(saved('b')).toEqual({});
@@ -1236,7 +1289,7 @@ describe('WindowModel', () => {
 					library('b', '{"showTips":false,"askBeforeRemoving":false}')
 				);
 
-				await model.makeDefault('a', ['showTips'], true);
+				await model.makeDefault('a', switches('showTips'), true);
 
 				expect(saved('b')).toEqual({ askBeforeRemoving: false });
 			});
@@ -1252,7 +1305,7 @@ describe('WindowModel', () => {
 					order.push(instanceId);
 				});
 
-				await model.makeDefault('a', ['showTips'], true);
+				await model.makeDefault('a', switches('showTips'), true);
 
 				expect(order[0]).toBe('default');
 				expect(order.slice(1).sort()).toEqual(['a', 'b']);
@@ -1269,7 +1322,7 @@ describe('WindowModel', () => {
 					if (instanceId === 'b') throw new Error('no IPC');
 				});
 
-				await expect(model.makeDefault('a', ['showTips'], true)).rejects.toThrow('no IPC');
+				await expect(model.makeDefault('a', switches('showTips'), true)).rejects.toThrow('no IPC');
 
 				expect(JSON.parse(model.defaultsOf('library'))).toEqual({ showTips: true });
 				expect(windowOf(model, 'b').settingsJson).toBe('{"showTips":false}');

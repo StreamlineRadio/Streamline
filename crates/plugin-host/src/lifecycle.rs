@@ -13,13 +13,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
 use streamline_core::pool::{BackgroundPool, Lane};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{Kind, Manifest, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, Kind, Manifest, ManifestError, ModuleId};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
@@ -107,6 +108,9 @@ pub enum StopReason {
     Changed,
     /// The package is gone or damaged, or this version of the app can't run it.
     Failed,
+    /// This version of the app can't run it, and its `hostApi` goes on to this host API without
+    /// its maker having been able to try it.
+    Untested,
     NotInstalled,
 }
 
@@ -149,6 +153,7 @@ pub struct ModuleLifecycle {
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
     start_limit: Duration,
+    host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
     switching: Mutex<()>,
     /// Locked before anything of [`Modules`] and the store.
@@ -299,6 +304,7 @@ impl ModuleLifecycle {
             parts,
             runtime: OnceLock::new(),
             start_limit,
+            host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
             state: Mutex::new(State {
                 switches: switches::load(conn)?,
@@ -600,7 +606,14 @@ impl ModuleLifecycle {
                 host_functions(linker)
             })
             .await
-            .map_err(|err: LoadError| failed(&module_id, &err))?;
+            .map_err(|err: LoadError| {
+                let reason = failed(&module_id, &err);
+                if manifest.never_tested(&self.host_api) {
+                    StopReason::Untested
+                } else {
+                    reason
+                }
+            })?;
         let loaded = Loaded {
             module_id: module_id.to_string(),
             module,
@@ -774,7 +787,13 @@ fn fields(module_state: &ModuleState) -> Map<String, Value> {
 /// were compared, whatever happens to the file after that.
 fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage, StopReason> {
     let failed = |err: PackageError| failed(&installed.id, &err);
-    let package = Package::read(&installed.path).map_err(failed)?;
+    let package = Package::read(&installed.path).map_err(|err| match err {
+        PackageError::Manifest(ManifestError::NeverTested { .. }) => {
+            failed(err);
+            StopReason::Untested
+        }
+        err => failed(err),
+    })?;
     if package.sha256() != installed.sha256 || package.manifest().id != installed.id {
         tracing::warn!(module = %installed.id, sha256 = package.sha256(), "the package of a module is not the one that was installed");
         return Err(StopReason::Changed);
@@ -1241,6 +1260,24 @@ defaultSize = { width = 480, height = 320 }
         rig.until("a", stopped("failed"));
 
         assert!(!rig.may_load_the_ui());
+    }
+
+    /// The host is one major version further than the one the modules are written for.
+    #[test]
+    fn a_module_that_was_never_tested_with_this_host_api_says_so_when_it_cant_be_loaded() {
+        for (range, reason) in [(">=1.0", "untested"), ("^1.0.0", "failed")] {
+            let mut rig = Rig::new();
+            Arc::get_mut(&mut rig.lifecycle)
+                .expect("nothing runs yet")
+                .host_api = Version::new(2, 0, 0);
+            let manifest = PLAIN_MANIFEST.replace("^1.0.0", range);
+
+            rig.lifecycle
+                .installed([rig.package(&manifest, b"no wasm")]);
+            rig.follow(&[("a", JINGLES)]);
+
+            rig.until("a", stopped(reason));
+        }
     }
 
     #[test]

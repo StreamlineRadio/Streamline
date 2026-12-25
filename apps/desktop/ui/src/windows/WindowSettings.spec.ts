@@ -1,12 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
 import WindowSettings from './WindowSettings.svelte';
-import type { ShownSetting } from './window-settings';
+import type { SettingValue, ShownSetting } from './window-settings';
 
-const settings: ShownSetting[] = [
+const settings = [
 	{ key: 'askBeforeRemoving', label: 'Ask before removing', value: true, own: false },
 	{ key: 'showTips', label: 'Show tips', value: false, own: false }
-];
+] satisfies ShownSetting[];
 const sharedSetting: ShownSetting = {
 	shared: true,
 	key: 'ui.snapWindows',
@@ -17,7 +18,7 @@ const sharedSetting: ShownSetting = {
 const withOwn = (...keys: string[]) =>
 	settings.map((setting) => ({ ...setting, own: keys.includes(setting.key) }));
 
-const onchange = vi.fn<(key: string, value: boolean) => Promise<void>>();
+const onchange = vi.fn<(key: string, value: SettingValue) => Promise<void>>();
 const onreset = vi.fn<(key: string) => Promise<void>>();
 const onmakedefault = vi.fn<() => Promise<void>>();
 const onuseforall = vi.fn<() => Promise<void>>();
@@ -415,5 +416,306 @@ describe('WindowSettings', () => {
 			expect(screen.getByRole('button', { name: 'Make this the default' })).not.toBeDisabled();
 			expect(screen.getByRole('button', { name: 'Use for all windows' })).not.toBeDisabled();
 		});
+	});
+});
+
+describe('WindowSettings with numbers, choices and texts', () => {
+	const gain: ShownSetting = {
+		kind: 'number',
+		key: 'gain',
+		label: 'Gain',
+		value: 0,
+		minimum: -12,
+		maximum: 12,
+		step: 0.5,
+		unit: 'dB',
+		own: false
+	};
+	const order: ShownSetting = {
+		kind: 'choice',
+		key: 'order',
+		label: 'Order',
+		value: 'title',
+		choices: [
+			{ value: 'title', label: 'Title' },
+			{ value: 'artist', label: 'Artist' }
+		],
+		own: false
+	};
+	const greeting: ShownSetting = {
+		kind: 'text',
+		key: 'greeting',
+		label: 'Greeting',
+		value: 'Hello',
+		maxLength: 8,
+		own: false
+	};
+	const fields = [gain, order, greeting];
+	const numberError = 'Enter a number from -12 to 12, in steps of 0.5.';
+	const textError = 'Use at most 8 characters.';
+
+	const field = (name: string) => screen.getByRole('textbox', { name }) as HTMLInputElement;
+	const list = (name: string) => screen.getByRole('combobox', { name }) as HTMLSelectElement;
+	const rowOfControl = (control: HTMLElement) => control.closest('li') as HTMLElement;
+	/** What the field says is wrong, which a screen reader hears when it shows. */
+	const errorOf = (input: HTMLInputElement) =>
+		(within(rowOfControl(input)).getByRole('alert').textContent ?? '').trim();
+
+	/** What a browser does for typing and then Enter, or leaving the field. */
+	async function enter(input: HTMLInputElement, text: string) {
+		await fireEvent.input(input, { target: { value: text } });
+		await fireEvent.change(input);
+	}
+
+	beforeEach(() => {
+		overwriteGetLocale(() => 'en');
+		onchange.mockReset();
+		onchange.mockResolvedValue(undefined);
+		onreset.mockReset();
+		onreset.mockResolvedValue(undefined);
+	});
+	afterEach(() => overwriteGetLocale(() => 'en'));
+
+	it('shows a number with its unit, a choice as a list and a text as one line, each under its label', () => {
+		open({ settings: fields });
+
+		expect(field('Gain')).toHaveValue('0');
+		expect(field('Gain')).toHaveAttribute('inputmode', 'decimal');
+		expect(field('Gain')).toHaveAccessibleDescription('dB');
+		expect(list('Order')).toHaveValue('title');
+		expect(
+			within(list('Order'))
+				.getAllByRole('option')
+				.map((option) => option.textContent)
+		).toEqual(['Title', 'Artist']);
+		expect(field('Greeting')).toHaveValue('Hello');
+		expect(screen.getByText('dB')).toBeInTheDocument();
+	});
+
+	it('moves focus to the first field', () => {
+		open({ settings: fields });
+
+		expect(field('Gain')).toHaveFocus();
+	});
+
+	it('moves focus to the list when that comes first', () => {
+		open({ settings: [order, gain] });
+
+		expect(list('Order')).toHaveFocus();
+	});
+
+	it.each([
+		['-11.5', -11.5],
+		['12', 12],
+		[' +3,5 ', 3.5],
+		['.5', 0.5]
+	])('saves the number typed as %j', async (text, value) => {
+		open({ settings: fields });
+
+		await enter(field('Gain'), text);
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('gain', value);
+		expect(errorOf(field('Gain'))).toBe('');
+	});
+
+	it('writes a saved number back in its short form', async () => {
+		open({ settings: fields });
+
+		await enter(field('Gain'), '3,50');
+
+		expect(field('Gain')).toHaveValue('3.5');
+	});
+
+	it('saves nothing for the number that is there already', async () => {
+		open({ settings: fields });
+
+		await enter(field('Gain'), '0,0');
+
+		expect(onchange).not.toHaveBeenCalled();
+		expect(field('Gain')).toHaveValue('0');
+	});
+
+	it.each(['13', '-12.5', '0.25', 'loud', '', '1e1', '1.000,5'])(
+		'says what is wrong with %j at the field, and saves nothing',
+		async (text) => {
+			open({ settings: fields });
+
+			await enter(field('Gain'), text);
+
+			expect(errorOf(field('Gain'))).toBe(numberError);
+			expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
+			expect(field('Gain')).toHaveAccessibleDescription(`dB ${numberError}`);
+			expect(field('Gain')).toHaveValue(text);
+			expect(onchange).not.toHaveBeenCalled();
+		}
+	);
+
+	it('takes the error away when the user types on', async () => {
+		open({ settings: fields });
+		await enter(field('Gain'), '13');
+
+		await fireEvent.input(field('Gain'), { target: { value: '1' } });
+
+		expect(errorOf(field('Gain'))).toBe('');
+		expect(field('Gain')).not.toHaveAttribute('aria-invalid', 'true');
+	});
+
+	it('saves a text, also an empty one', async () => {
+		open({ settings: fields });
+
+		await enter(field('Greeting'), '');
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', '');
+	});
+
+	it('says that a text is too long, and saves nothing', async () => {
+		open({ settings: fields });
+
+		await enter(field('Greeting'), 'Good day!');
+
+		expect(errorOf(field('Greeting'))).toBe(textError);
+		expect(field('Greeting')).toHaveAttribute('aria-invalid', 'true');
+		expect(field('Greeting')).toHaveValue('Good day!');
+		expect(onchange).not.toHaveBeenCalled();
+	});
+
+	it('does not cut off what is typed or pasted, which would lose it without a word', () => {
+		open({ settings: fields });
+
+		expect(field('Greeting')).not.toHaveAttribute('maxlength');
+	});
+
+	it('saves a choice at once', async () => {
+		open({ settings: fields });
+
+		await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('order', 'artist');
+	});
+
+	it('puts a field back and says it could not be saved when the save fails', async () => {
+		onchange.mockRejectedValue(new Error('no IPC'));
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		open({ settings: fields });
+
+		await enter(field('Gain'), '3');
+		await enter(field('Greeting'), 'Hi');
+		await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+
+		await waitFor(() => expect(field('Gain')).toHaveValue('0'));
+		expect(field('Greeting')).toHaveValue('Hello');
+		expect(list('Order')).toHaveValue('title');
+		expect(screen.getByText("Couldn't save the setting. Try again.")).toBeInTheDocument();
+	});
+
+	it('shows a value that changes while it is open, and drops an error for what was typed before', async () => {
+		const { rerender } = open({ settings: fields });
+		await enter(field('Gain'), '13');
+
+		await rerender({
+			settings: [
+				{ ...gain, value: 6 },
+				{ ...order, value: 'artist' },
+				{ ...greeting, value: 'Hey' }
+			]
+		});
+
+		expect(field('Gain')).toHaveValue('6');
+		expect(errorOf(field('Gain'))).toBe('');
+		expect(list('Order')).toHaveValue('artist');
+		expect(field('Greeting')).toHaveValue('Hey');
+	});
+
+	it('keeps what is being typed when another setting changes', async () => {
+		const { rerender } = open({ settings: fields });
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
+
+		await rerender({ settings: [{ ...gain, value: 6 }, { ...order }, { ...greeting }] });
+
+		expect(field('Greeting')).toHaveValue('Hey');
+	});
+
+	it('saves what was typed when the dialog closes before the field is left', async () => {
+		const { unmount } = open({ settings: fields });
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
+
+		unmount();
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+	});
+
+	it('saves nothing when the dialog closes on an entry that does not fit, or on nothing typed', async () => {
+		const { unmount } = open({ settings: fields });
+		await fireEvent.input(field('Gain'), { target: { value: '99' } });
+
+		unmount();
+
+		expect(onchange).not.toHaveBeenCalled();
+	});
+
+	it('saves once when the field is left and the dialog then closes', async () => {
+		const { unmount } = open({ settings: fields });
+		await enter(field('Greeting'), 'Hey');
+
+		unmount();
+
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+	});
+
+	it('resets a field like a switch, shows the default and keeps the focus in its row', async () => {
+		const owned = [{ ...gain, value: 6, own: true }, order, greeting];
+		const { rerender } = open({ settings: owned });
+		const reset = screen.getByRole('button', { name: 'Reset to default: Gain' });
+
+		await fireEvent.click(reset);
+		await rerender({ settings: fields });
+
+		expect(onreset).toHaveBeenCalledExactlyOnceWith('gain');
+		expect(field('Gain')).toHaveValue('0');
+		expect(field('Gain')).toHaveFocus();
+	});
+
+	it('drops what was wrong when a reset makes the window follow an equal default', async () => {
+		const { rerender } = open({ settings: [{ ...gain, own: true }] });
+		await enter(field('Gain'), '99');
+
+		await rerender({ settings: [gain] });
+
+		expect(field('Gain')).toHaveValue('0');
+		expect(errorOf(field('Gain'))).toBe('');
+	});
+
+	it('keeps a place for the error under a field, so it moves nothing when it shows', async () => {
+		open({ settings: fields });
+		for (const [input, text, message] of [
+			[field('Gain'), '13', numberError],
+			[field('Greeting'), 'Good day!', textError]
+		] as const) {
+			const alert = within(rowOfControl(input)).getByRole('alert');
+			const place = alert.parentElement as HTMLElement;
+			const parts = Array.from(place.children);
+			// The same words, not shown, hold the room at any width of the dialog.
+			expect(place).toHaveClass('grid');
+			expect(parts[0]).toHaveClass('invisible');
+			expect(parts[0]).toHaveTextContent(message);
+			expect(parts[0]).toHaveAttribute('aria-hidden', 'true');
+
+			await enter(input, text);
+
+			expect(within(rowOfControl(input)).getByRole('alert')).toBe(alert);
+			expect(Array.from(place.children)).toEqual(parts);
+		}
+	});
+
+	it('writes numbers the way of the language, in the field and in the error', async () => {
+		overwriteGetLocale(() => 'nl');
+		open({ settings: [{ ...gain, value: -0.5 }] });
+		expect(field('Gain')).toHaveValue('-0,5');
+
+		await enter(field('Gain'), '0,25');
+
+		expect(errorOf(field('Gain'))).toBe(
+			'Vul een getal van -12 tot en met 12 in, in stappen van 0,5.'
+		);
 	});
 });

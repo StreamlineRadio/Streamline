@@ -141,3 +141,88 @@ describe('shownSettings', () => {
 		expect(shown.map(({ key }) => key)).toEqual(['ui.snapWindows', 'askBeforeRemoving']);
 	});
 });
+
+const volume: WindowSetting = {
+	kind: 'number',
+	key: 'volume',
+	label: 'Volume',
+	value: 0,
+	minimum: -12,
+	maximum: 12,
+	step: 0.5
+};
+const wait: WindowSetting = {
+	kind: 'number',
+	key: 'wait',
+	label: 'Wait',
+	value: 0,
+	minimum: 0,
+	maximum: 1,
+	step: 0.1
+};
+const order: WindowSetting = {
+	kind: 'choice',
+	key: 'order',
+	label: 'Order',
+	value: 'title',
+	choices: [
+		{ value: 'title', label: 'Title' },
+		{ value: 'artist', label: 'Artist' }
+	]
+};
+const greeting: WindowSetting = {
+	kind: 'text',
+	key: 'greeting',
+	label: 'Greeting',
+	value: 'Hi',
+	maxLength: 5
+};
+
+describe('the stored value of a number, a choice or a text', () => {
+	const stored = (setting: WindowSetting, value: unknown) =>
+		JSON.stringify({ [setting.key]: value });
+
+	it.each<[string, WindowSetting, unknown]>([
+		['a number on a step', volume, -11.5],
+		['a number at an end of the range', volume, 12],
+		['a number on a step that binary fractions round', wait, 0.7],
+		['another choice', order, 'artist'],
+		['an empty text', greeting, ''],
+		['a text of as many characters as may be, however long they are', greeting, '🎵🎵🎵🎵🎵']
+	])('shows: %s', (_what, setting, value) => {
+		const [shown] = shownSettings([setting], saved({ window: stored(setting, value) }));
+
+		expect(shown).toMatchObject({ value, own: true });
+	});
+
+	it.each<[string, WindowSetting, unknown]>([
+		['a number above the range', volume, 12.5],
+		['a number below the range', volume, -13],
+		['a number between two steps', volume, 0.25],
+		['a number written as text', volume, '3'],
+		['nothing where a number is', volume, null],
+		['a choice that is gone', order, 'album'],
+		['a switch value where a choice is', order, true],
+		['a text that is too long', greeting, 'Hello!'],
+		['a text of more than one line', greeting, 'a\nb'],
+		['a number where a text is', greeting, 5]
+	])('falls back to the default when it no longer fits: %s', (_what, setting, value) => {
+		const [ofModule] = shownSettings([setting], saved({ window: stored(setting, value) }));
+		const [standard] = shownSettings(
+			[setting],
+			saved({ window: stored(setting, value), defaults: stored(setting, value) })
+		);
+
+		expect(ofModule).toMatchObject({ value: setting.value, own: false });
+		expect(standard).toMatchObject({ value: setting.value, own: false });
+	});
+
+	it('takes the default of the module, when that fits and the value of the window does not', () => {
+		const [shown] = shownSettings(
+			[volume],
+			saved({ window: stored(volume, 99), defaults: stored(volume, 3) })
+		);
+
+		expect(shown).toMatchObject({ value: 3, own: false });
+	});
+});

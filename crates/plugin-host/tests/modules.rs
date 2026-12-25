@@ -631,8 +631,8 @@ fn a_ui_reads_no_more_than_the_module_that_runs_now() {
     host.modules.stop("reader");
     publish(6);
     assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
-    let none =
-        within_time(async { tokio::time::timeout(LIVE_INTERVAL * 3, ui.live_values()).await });
+    let next = ui.next(Instant::now());
+    let none = within_time(async { tokio::time::timeout(LIVE_INTERVAL * 3, next).await });
     assert!(none.is_err(), "{none:?}");
     // The UI of another module saw all of it.
     let seen = within_time(other_ui.messages());

@@ -498,18 +498,6 @@ impl Subscription {
         }
     }
 
-    /// Waits at least `LIVE_INTERVAL`, then until a live value changed, and returns the latest
-    /// value of each live field that changed.
-    pub async fn live_values(&self) -> Vec<LiveValue> {
-        loop {
-            tokio::time::sleep(LIVE_INTERVAL).await;
-            let live = self.queue.lock().take_live();
-            if !live.is_empty() {
-                return live;
-            }
-        }
-    }
-
     /// Waits for messages, and from `live_from` on for live values too. Whoever calls it has to
     /// leave `LIVE_INTERVAL` between live values.
     ///
@@ -675,6 +663,18 @@ mod tests {
 
     fn drain(subscription: &Subscription) -> Vec<StoreMessage> {
         block_on(subscription.messages())
+    }
+
+    /// The live values that come next. The messages that come along are dropped.
+    fn next_live(subscription: &Subscription) -> Vec<LiveValue> {
+        block_on(async {
+            loop {
+                let live = subscription.next(Instant::now()).await.live;
+                if !live.is_empty() {
+                    return live;
+                }
+            }
+        })
     }
 
     #[test]
@@ -1023,6 +1023,8 @@ mod tests {
         let update = block_on(subscription.next(live_from));
         assert_eq!((update.messages.len(), update.live.len()), (0, 1));
         assert!(Instant::now() >= live_from);
+        // So live values come 30 times a second at most.
+        assert!(LIVE_INTERVAL >= Duration::from_secs(1) / 30);
     }
 
     #[test]
@@ -1058,7 +1060,7 @@ mod tests {
             [StoreMessage::Snapshot { .. }, StoreMessage::Patch { .. }]
         ));
         assert_eq!(mirror.state("deck-b", DECK), None);
-        let live = block_on(subscription.live_values());
+        let live = next_live(&subscription);
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].instance, "deck-a");
 
@@ -1111,7 +1113,7 @@ mod tests {
                 .unwrap();
         }
 
-        let live = block_on(subscription.live_values());
+        let live = next_live(&subscription);
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].instance, "deck-a");
     }
@@ -1184,14 +1186,15 @@ mod tests {
         store
             .publish("deck-a", DECK, changes(json!({"position": 1.0})))
             .unwrap();
-        let stale_live_values = block_on(subscription.live_values());
+        let before = block_on(subscription.next(Instant::now()));
+        assert!(!before.live.is_empty());
         store.remove("deck-a", DECK);
 
         let mut mirror = StoreMirror::default();
-        for message in drain(&subscription) {
-            mirror.apply(&message).unwrap();
+        for message in before.messages.iter().chain(&drain(&subscription)) {
+            mirror.apply(message).unwrap();
         }
-        mirror.apply_live(&stale_live_values);
+        mirror.apply_live(&before.live);
 
         assert_eq!(mirror.state("deck-a", DECK), None);
     }
@@ -1278,8 +1281,9 @@ mod tests {
                 .unwrap();
         }
 
+        let update = block_on(subscription.next(Instant::now()));
         assert_eq!(
-            block_on(subscription.live_values()),
+            update.live,
             [LiveValue {
                 instance: "deck-a".into(),
                 interface: DECK.into(),
@@ -1287,15 +1291,7 @@ mod tests {
                 value: json!(3.0),
             }]
         );
-        assert!(
-            subscription
-                .queue
-                .pending
-                .lock()
-                .unwrap()
-                .messages
-                .is_empty()
-        );
+        assert_eq!(update.messages, []);
         let late_subscriber = store.subscribe(QUEUE_CAPACITY);
         assert_eq!(
             drain(&late_subscriber),
@@ -1309,23 +1305,6 @@ mod tests {
                 }],
             }]
         );
-    }
-
-    #[test]
-    fn live_values_arrive_at_most_30_times_a_second() {
-        let store = deck_store();
-        let subscription = store.subscribe(QUEUE_CAPACITY);
-        let started = Instant::now();
-
-        for position in [1.0, 2.0] {
-            store
-                .publish("deck-a", DECK, changes(json!({"position": position})))
-                .unwrap();
-            block_on(subscription.live_values());
-        }
-
-        assert!(started.elapsed() >= LIVE_INTERVAL * 2);
-        assert!(LIVE_INTERVAL >= Duration::from_secs(1) / 30);
     }
 
     #[test]

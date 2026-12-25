@@ -75,8 +75,11 @@ fn the_levels_of_a_running_engine_reach_a_store_subscriber() {
         let wait = deadline.saturating_duration_since(Instant::now());
         seen.extend(
             runtime
-                .block_on(async { tokio::time::timeout(wait, subscription.live_values()).await })
-                .expect("the meters never reached the store"),
+                .block_on(async {
+                    tokio::time::timeout(wait, subscription.next(Instant::now())).await
+                })
+                .expect("the meters never reached the store")
+                .live,
         );
     }
 
@@ -140,8 +143,11 @@ fn a_node_that_leaves_the_graph_loses_its_meter_and_the_others_keep_theirs() {
         let wait = deadline.saturating_duration_since(Instant::now());
         seen.extend(
             runtime
-                .block_on(async { tokio::time::timeout(wait, subscription.live_values()).await })
-                .expect("the meters never reached the store"),
+                .block_on(async {
+                    tokio::time::timeout(wait, subscription.next(Instant::now())).await
+                })
+                .expect("the meters never reached the store")
+                .live,
         );
     }
 

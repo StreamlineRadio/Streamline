@@ -348,7 +348,7 @@ mod tests {
         dropped.start_drag(10.0, 20.0);
         dropped.start_drag(120.5, 80.0);
 
-        let live = tauri::async_runtime::block_on(subscription.live_values());
+        let live = tauri::async_runtime::block_on(subscription.next(Instant::now())).live;
         assert_eq!(live.len(), 1, "only the latest position goes out");
         assert_eq!(live[0].field, "over");
         let over = json!({"x": 120.5, "y": 80.0, "dragged": null});

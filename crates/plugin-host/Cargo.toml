@@ -12,6 +12,8 @@ publish.workspace = true
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+http = "1"
+percent-encoding = "2"
 rayon = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

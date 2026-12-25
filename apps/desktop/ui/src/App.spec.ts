@@ -72,7 +72,8 @@ vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({
 	Channel: class {
 		onmessage: (payload: unknown) => void = () => {};
-	}
+	},
+	convertFileSrc: (path: string, scheme: string) => `${scheme}://localhost/${path}`
 }));
 
 const deckLayout = {
@@ -251,6 +252,21 @@ describe('App', () => {
 		expect(
 			await within(moduleWindow).findByText('The server refused the user name or password.')
 		).toBeInTheDocument();
+	});
+
+	it('shows the web UI of a module that the app has no window for of its own', async () => {
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			instances: [{ ...deckLayout.instances[0], moduleId: 'com.alice.jingles', title: '' }]
+		});
+		render(App);
+
+		const moduleWindow = await screen.findByRole('region', { name: 'com.alice.jingles' });
+
+		expect(within(moduleWindow).getByTitle<HTMLIFrameElement>('com.alice.jingles').src).toBe(
+			'streamline-module://localhost/com.alice.jingles/'
+		);
+		expect(moduleWindow.querySelector('[data-resize-edge]')).toBeInTheDocument();
 	});
 
 	describe('windows of one module', () => {

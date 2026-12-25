@@ -1,0 +1,80 @@
+<script lang="ts">
+	import { convertFileSrc } from '@tauri-apps/api/core';
+	import { fade } from 'svelte/transition';
+	import { isPageMessage } from '../module-page/page-message';
+	import { m } from '../paraglide/messages.js';
+
+	/** `resizable` is for a window that the user resizes by its edges, in the page of the app. */
+	let { moduleId, resizable = false }: { moduleId: string; resizable?: boolean } = $props();
+
+	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
+	let frame = $state<HTMLIFrameElement>();
+	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
+	let hasOwnPage = $state(true);
+	let pageOpened = false;
+	let pointerIsDown = $state(false);
+
+	function onMessage({ source, data }: MessageEvent<unknown>) {
+		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
+		if (data.moduleId !== moduleId) {
+			// The module took its frame to the page of another one, which would pass for it here.
+			hasOwnPage = false;
+			progress = 'failed';
+		} else if (data.event === 'opened') {
+			pageOpened = true;
+			progress = 'loading';
+		} else if (data.event === 'used') {
+			// The page of the app hears nothing of a press or the focus in a frame.
+			if (document.activeElement === frame) {
+				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+			}
+		} else {
+			progress = data.event;
+		}
+	}
+
+	/** A frame does not tell an error from a page, but only the page of a module says it is there. */
+	function onLoad() {
+		if (!pageOpened) progress = 'failed';
+	}
+</script>
+
+<svelte:window
+	onmessage={onMessage}
+	onpointerdowncapture={() => (pointerIsDown = true)}
+	onpointerupcapture={() => (pointerIsDown = false)}
+	onpointercancelcapture={() => (pointerIsDown = false)}
+/>
+
+{#if hasOwnPage}
+	<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
+	<iframe
+		bind:this={frame}
+		class={[
+			'absolute inset-0 size-full',
+			progress !== 'loaded' && 'invisible',
+			pointerIsDown && 'pointer-events-none'
+		]}
+		title={moduleId}
+		sandbox="allow-scripts allow-forms"
+		src={pageUrl}
+		onload={onLoad}
+	></iframe>
+{/if}
+<div
+	role="status"
+	class="pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-primary-300"
+>
+	{#if progress === 'loading'}
+		<!-- Not at once: most modules are there before anyone can read it. -->
+		<span in:fade={{ delay: 500, duration: 100 }}>{m.module_loading()}</span>
+	{:else if progress === 'failed'}
+		<span>{m.module_load_failed()}</span>
+	{/if}
+</div>
+{#if resizable}
+	<!-- As wide as RESIZE_MARGIN. The frame would take the pointer here. -->
+	<div class="absolute inset-y-0 left-0 w-2" data-resize-edge></div>
+	<div class="absolute inset-y-0 right-0 w-2" data-resize-edge></div>
+	<div class="absolute inset-x-0 bottom-0 h-2" data-resize-edge></div>
+{/if}

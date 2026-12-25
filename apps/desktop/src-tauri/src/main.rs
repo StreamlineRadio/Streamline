@@ -14,6 +14,7 @@ mod layouts;
 mod library;
 mod lifecycle;
 mod module_commands;
+mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
@@ -63,7 +64,9 @@ use streamline_core::window_defaults::WindowDefaults;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
-use streamline_plugin_host::Modules;
+#[cfg(debug_assertions)]
+use streamline_plugin_host::UnpackCache;
+use streamline_plugin_host::{ModuleUis, Modules, ui_protocol};
 use tauri::Manager;
 
 use crate::deck::DeckShared;
@@ -248,6 +251,8 @@ fn main() {
     let launch_requests = Arc::new(LaunchRequests::default());
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
+    // Whoever starts and stops modules lets the webviews load their UI here.
+    let module_uis = Arc::new(ModuleUis::default());
     let builder = tauri::Builder::default()
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
@@ -266,11 +271,19 @@ fn main() {
                     ));
                 });
             },
-        );
+        )
+        .register_asynchronous_uri_scheme_protocol(ui_protocol::SCHEME, {
+            let module_uis = Arc::clone(&module_uis);
+            move |webview, request, responder| {
+                module_ui::respond(webview.app_handle(), &module_uis, &request, |response| {
+                    responder.respond(response)
+                });
+            }
+        });
     #[cfg(debug_assertions)]
     let builder = builder.plugin(plugins::mcp_bridge());
     #[cfg(debug_assertions)]
-    let dev_inspect_hooks = dev_inspect_hooks(
+    let mut dev_inspect_hooks = dev_inspect_hooks(
         encoders.audio_engine(),
         encoders.slow_sink(),
         Arc::clone(&dropped_files),
@@ -336,6 +349,16 @@ fn main() {
             });
             #[cfg(debug_assertions)]
             {
+                let cache = UnpackCache::new(app.state::<AppPaths>().plugin_unpack_cache());
+                dev_inspect_hooks.load_module_ui = Some(Box::new(move |path| {
+                    module_ui::load_package(&module_uis, &cache, path)
+                        .map_err(|err| err.to_string())
+                }));
+                let app_handle = app.handle().clone();
+                dev_inspect_hooks.pop_out_module = Some(Box::new(move |instance_id, module_id| {
+                    module_ui::open_pop_out(&app_handle, instance_id, module_id)
+                        .map_err(|err| err.to_string())
+                }));
                 let dev_inspect = streamline_dev_inspect::start(
                     app.handle().clone(),
                     app.state::<AppPaths>().root(),

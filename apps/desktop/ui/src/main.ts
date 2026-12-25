@@ -4,8 +4,17 @@ import App from './App.svelte';
 import './app.css';
 import { captureAppKeys } from './lib/key-capture';
 import { refuseOtherDrags } from './lib/other-drags';
+import { reloadWhenBroughtBack } from './lib/page-cache';
 import { passFileDragsToHost } from './lib/webview2-file-drag';
 import { getLocale } from './paraglide/runtime.js';
+import PopOut from './PopOut.svelte';
+
+declare global {
+	interface Window {
+		/** The module that a pop-out window is for. The host sets it before the page (module_ui.rs). */
+		popOutModuleId?: string;
+	}
+}
 
 const target = document.getElementById('app');
 if (!target) throw new Error('#app element missing from index.html');
@@ -16,5 +25,8 @@ document.documentElement.lang = getLocale();
 captureAppKeys();
 passFileDragsToHost();
 refuseOtherDrags();
+reloadWhenBroughtBack();
 
-export default mount(App, { target });
+const moduleId = window.popOutModuleId;
+
+export default moduleId ? mount(PopOut, { target, props: { moduleId } }) : mount(App, { target });

@@ -20,6 +20,7 @@
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
+	import ModuleFrame from './modules/ModuleFrame.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 	import type { WindowSetting } from './windows/window-settings';
@@ -117,6 +118,8 @@
 					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
+				{:else}
+					<ModuleFrame moduleId={moduleWindow.moduleId} resizable />
 				{/if}
 			{/snippet}
 		</WindowManager>

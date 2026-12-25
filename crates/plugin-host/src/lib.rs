@@ -4,7 +4,8 @@
 //! its files go for a module to run from. [`discover`] finds the packages in the drop-in folder,
 //! the plugins that are installed and the built-in modules. The [`ModuleRuntime`] runs the logic
 //! of modules, [`Modules`] is how they read each other's state and send each other commands, and
-//! the [`ModuleStorage`] is what they keep their data in.
+//! the [`ModuleStorage`] is what they keep their data in. The [`ui_protocol`] gives the webview the
+//! [`UiFiles`] of the modules in [`ModuleUis`].
 
 mod arguments;
 mod bundled;
@@ -24,6 +25,9 @@ mod storage;
 #[cfg(test)]
 mod test_package;
 mod thread_time;
+mod ui_files;
+pub mod ui_protocol;
+mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
@@ -39,6 +43,8 @@ pub use payload::MAX_PAYLOAD_BYTES;
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
+pub use ui_files::UiFiles;
+pub use ui_protocol::ModuleUis;
 pub use unpack_cache::UnpackCache;
 /// What goes in and out of a call, and what host functions are put in.
 pub use wasmtime::component::{Linker, Val};

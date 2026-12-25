@@ -181,6 +181,8 @@ await app.stop();
 
 `smoke.e2e.ts` is the smoke test. It starts the app with `STREAMLINE_AUDIO_BACKEND=null` (no audio device) and checks that the shell shows, a fixture lands in the test library, the deck plays that fixture (state goes to playing and the position moves), a setting changed over IPC reaches the store and the store keeps getting health frames without a warning. It runs in the `E2E (Linux)` job with the other WebDriver tests.
 
+`module-ui.e2e.ts` opens the web UI of two modules in the app. Their sources are in `apps/desktop/e2e/modules`. One behaves, the other one (`hostile.ts`) tries to get out of its frame. If you find another way out, add it there.
+
 `stream.e2e.ts` and `onair-hold.e2e.ts` run a real encoder in the app and stream it to the Icecast test server. While a listener hears the mount, they stall the main thread and the DB writer for 10 s, slow the sink down, and keep the quit dialog open for 60 s while the app is on air. They need `pnpm test-servers:up`. Without the servers they skip. With `STREAMLINE_TEST_SERVERS=required`, as in CI, they fail. They run side by side with `encoder-password.e2e.ts` and the `encoders*.e2e.ts` files, which stream too, and the server takes 10 sources at a time. One of the Rust streaming tests fills the server, so don't run those at the same moment: the streams of the e2e would be refused. A suite stores the stream password the way the window does and deletes it again, from the OS keychain too, as soon as the stream is live.
 
 ---

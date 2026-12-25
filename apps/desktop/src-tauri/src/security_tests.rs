@@ -359,6 +359,8 @@ fn no_window_reaches_the_opener_dialog_and_clipboard_plugins_except_through_app_
 
 const MEDIA_SCHEME: &str = "streamline-media:";
 const MEDIA_ORIGIN: &str = "http://streamline-media.localhost";
+const MODULE_SCHEME: &str = "streamline-module:";
+const MODULE_ORIGIN: &str = "http://streamline-module.localhost";
 
 fn config() -> Config {
     let context: Context<MockRuntime> = tauri::generate_context!(test = true);
@@ -381,6 +383,8 @@ fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_al
         "http://ipc.localhost",
         MEDIA_SCHEME,
         MEDIA_ORIGIN,
+        MODULE_SCHEME,
+        MODULE_ORIGIN,
     ];
     for (directive, sources) in directives {
         for source in sources.iter().filter(|source| !source.is_empty()) {
@@ -394,7 +398,7 @@ fn assert_only_local_sources(directives: &HashMap<String, Vec<String>>, extra_al
 
 #[test]
 fn the_release_csp_is_exactly_the_shipped_policy() {
-    let shipped: [(&str, &[&str]); 9] = [
+    let shipped: [(&str, &[&str]); 10] = [
         ("default-src", &["'self'"]),
         ("script-src", &["'self'"]),
         ("style-src", &["'self'"]),
@@ -404,6 +408,7 @@ fn the_release_csp_is_exactly_the_shipped_policy() {
             "connect-src",
             &["ipc:", "http://ipc.localhost", MEDIA_SCHEME, MEDIA_ORIGIN],
         ),
+        ("frame-src", &[MODULE_SCHEME, MODULE_ORIGIN]),
         ("object-src", &["'none'"]),
         ("base-uri", &["'none'"]),
         ("form-action", &["'none'"]),
@@ -444,6 +449,20 @@ fn only_images_and_fetch_may_load_media() {
                 assert!(!sources.contains(&MEDIA_SCHEME.to_owned()), "{directive}");
                 assert!(!sources.contains(&MEDIA_ORIGIN.to_owned()), "{directive}");
             }
+        }
+    }
+}
+
+/// Nothing of a module runs in a page of the app, and a frame of a module can't open the app.
+#[test]
+fn modules_are_in_frames_and_nothing_else_is() {
+    for csp in [config().app.security.csp, config().app.security.dev_csp] {
+        let mut directives = directives(csp);
+        let frames = directives.remove("frame-src").expect("frame-src is set");
+        assert_eq!(frames, [MODULE_SCHEME, MODULE_ORIGIN]);
+        for (directive, sources) in directives {
+            assert!(!sources.contains(&MODULE_SCHEME.to_owned()), "{directive}");
+            assert!(!sources.contains(&MODULE_ORIGIN.to_owned()), "{directive}");
         }
     }
 }

@@ -1,3 +1,4 @@
+import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import { screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,6 +17,9 @@ function launchWithSystemLanguages(languages: string[]) {
 
 describe('main', () => {
 	afterEach(() => {
+		clearMocks();
+		history.replaceState(null, '', '/');
+		delete window.popOutModuleId;
 		localStorage.clear();
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
@@ -29,6 +33,28 @@ describe('main', () => {
 
 		expect(document.documentElement.lang).toBe('nl');
 		expect(screen.getByText('0 encoders actief')).toBeInTheDocument();
+	});
+
+	it('shows the one module that a pop-out window is for, and nothing of the app', async () => {
+		mockConvertFileSrc('linux');
+		window.popOutModuleId = 'com.alice.jingles';
+
+		await launchWithSystemLanguages(['nl-NL']);
+
+		expect(screen.getByTitle<HTMLIFrameElement>('com.alice.jingles').src).toBe(
+			'streamline-module://localhost/com.alice.jingles/'
+		);
+		expect(screen.queryByRole('menubar')).not.toBeInTheDocument();
+		expect(document.querySelector('[data-resize-edge]')).toBeNull();
+	});
+
+	it('stays the app whatever its URL says', async () => {
+		history.replaceState(null, '', '/?module=com.alice.jingles');
+
+		await launchWithSystemLanguages(['en-US']);
+
+		expect(screen.getByRole('menubar')).toBeInTheDocument();
+		expect(screen.queryByTitle('com.alice.jingles')).not.toBeInTheDocument();
 	});
 
 	it('keeps the product name untranslated', async () => {

@@ -90,6 +90,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_check,
             crate::library::library_locate,
             crate::library::library_delete_from_device,
+            crate::module_commands::module_rpc::<R>,
             crate::secrets::secret_store,
             crate::secrets::secret_choose_fallback,
             crate::secrets::secret_keep_in_memory,

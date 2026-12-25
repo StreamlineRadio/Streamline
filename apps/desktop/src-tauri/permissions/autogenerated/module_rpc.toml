@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-rpc"
+description = "Enables the module_rpc command without any pre-configured scope."
+commands.allow = ["module_rpc"]
+
+[[permission]]
+identifier = "deny-module-rpc"
+description = "Denies the module_rpc command without any pre-configured scope."
+commands.deny = ["module_rpc"]

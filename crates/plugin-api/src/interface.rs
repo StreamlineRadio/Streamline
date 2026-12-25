@@ -1,14 +1,20 @@
 use std::fmt;
 use std::str::FromStr;
 
+use semver::Version;
 use serde::Deserialize;
 
-/// An interface between modules with its major version, such as `streamline:deck@1`. Within a
-/// major version an interface only grows.
+/// An interface between modules with its major version, such as `streamline:deck@1`.
 ///
 /// Its calls are a WIT package of the same name (ADR 0002) with plain data only. The module that
 /// implements it exports `commands`. A module that calls it imports `client`: the same functions,
-/// with the instance to call as their first parameter.
+/// with the instance to call as their first parameter. All of them give a `result` with the
+/// `call-error` of `streamline:host/types`.
+///
+/// Within a major version an interface only grows, so a manifest names no minor version and
+/// modules of every minor version work together. What the newer one has and the older one doesn't
+/// is missing: a command of it is unsupported, and a field of it is not in the state. Another
+/// major version is another interface.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub struct InterfaceId {
@@ -38,6 +44,18 @@ impl InterfaceId {
     /// version with the same major for it.
     pub fn client_import(&self) -> String {
         format!("{}/client@{}.0.0", self.package, self.major)
+    }
+
+    /// The interface whose client a module imports under this name, in any minor version.
+    pub fn of_client_import(name: &str) -> Option<InterfaceId> {
+        let (package, version) = name.split_once("/client@")?;
+        let major = Version::parse(version).ok()?.major;
+        format!("{package}@{major}").parse().ok()
+    }
+
+    /// Whether they are major versions of the same interface.
+    pub fn is_version_of(&self, other: &InterfaceId) -> bool {
+        self.package == other.package
     }
 }
 
@@ -170,6 +188,33 @@ mod tests {
 
         assert_eq!(deck.commands_export(), "streamline:deck/commands@2.0.0");
         assert_eq!(deck.client_import(), "streamline:deck/client@2.0.0");
+    }
+
+    #[test]
+    fn the_name_of_a_client_import_tells_its_interface() {
+        let deck: InterfaceId = "streamline:deck@2".parse().unwrap();
+
+        for name in [&deck.client_import(), "streamline:deck/client@2.7.1"] {
+            assert_eq!(InterfaceId::of_client_import(name), Some(deck.clone()));
+        }
+        for name in [
+            "streamline:deck/commands@2.0.0",
+            "streamline:deck/client",
+            "streamline:deck/client@2",
+            "streamline:deck/client@0.1.0",
+            "wasi:cli/exit@0.2.0",
+        ] {
+            assert_eq!(InterfaceId::of_client_import(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn major_versions_of_an_interface_belong_together() {
+        let interface = |text: &str| text.parse::<InterfaceId>().unwrap();
+        let deck = interface("streamline:deck@1");
+
+        assert!(deck.is_version_of(&interface("streamline:deck@2")));
+        assert!(!deck.is_version_of(&interface("acme:deck@1")));
     }
 
     #[test]

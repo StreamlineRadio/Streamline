@@ -4,17 +4,22 @@
 //! Each channel sends one batch, then waits for the webview to acknowledge it with `store_ack`.
 //! A webview that is slow, or stuck behind a stalled main thread, falls behind in the store's
 //! bounded queue and gets a fresh snapshot, instead of a backlog piling up in the event loop.
+//!
+//! The main window gets all of the store. The window of a module gets what its instance may read.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Deserialize;
 use specta::Type;
-use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Store, StoreMessage};
+use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Store, StoreMessage, Subscription};
+use streamline_plugin_host::Modules;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview, Window, WindowEvent};
 use tokio::sync::Notify;
+
+use crate::module_commands::popped_out_instance;
 
 /// One subscription per webview. A reload, or a resync, subscribes again and replaces it.
 #[derive(Default)]
@@ -52,7 +57,11 @@ pub async fn store_subscribe<R: Runtime>(
     on_live: Channel<Vec<LiveValue>>,
 ) {
     subscribe(
-        &webview.state::<Arc<Store>>(),
+        readable_state(
+            webview.label(),
+            &webview.state::<Arc<Store>>(),
+            &webview.state::<Arc<Modules>>(),
+        ),
         &webview.state::<StoreSubscriptions>(),
         webview.label(),
         on_message,
@@ -93,14 +102,21 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     }
 }
 
+fn readable_state(webview_label: &str, store: &Store, modules: &Modules) -> Subscription {
+    match popped_out_instance(webview_label) {
+        Some(instance_id) => modules.subscribe(instance_id),
+        None => store.subscribe(QUEUE_CAPACITY),
+    }
+}
+
 fn subscribe(
-    store: &Store,
+    subscription: Subscription,
     subscriptions: &StoreSubscriptions,
     webview_label: &str,
     on_message: Channel<Vec<StoreMessage>>,
     on_live: Channel<Vec<LiveValue>>,
 ) {
-    let subscription = Arc::new(store.subscribe(QUEUE_CAPACITY));
+    let subscription = Arc::new(subscription);
     let messages_acknowledged = Arc::new(Notify::new());
     let live_acknowledged = Arc::new(Notify::new());
     let message_task = tauri::async_runtime::spawn({
@@ -156,6 +172,10 @@ mod tests {
         store
     }
 
+    fn everything(store: &Store) -> Subscription {
+        store.subscribe(QUEUE_CAPACITY)
+    }
+
     fn collecting_channel<T: tauri::ipc::IpcResponse>() -> (Channel<T>, mpsc::Receiver<Value>) {
         let (sender, received) = mpsc::channel();
         let channel = Channel::new(move |body| {
@@ -173,13 +193,44 @@ mod tests {
     }
 
     #[test]
+    fn a_popout_reads_only_the_state_of_its_own_instance() {
+        let store = Arc::new(deck_store());
+        for instance in ["deck-a", "deck-b"] {
+            store
+                .publish(instance, DECK, change(json!({"isPlaying": true})))
+                .unwrap();
+        }
+        let modules = Modules::new(Arc::clone(&store), []);
+        let instances = |webview_label: &str| {
+            let subscription = readable_state(webview_label, &store, &modules);
+            let messages = tauri::async_runtime::block_on(subscription.messages());
+            let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
+                panic!("{messages:?} is not a snapshot");
+            };
+            entries
+                .iter()
+                .map(|entry| entry.instance.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(instances("module-deck-a"), ["deck-a"]);
+        assert_eq!(instances("main"), ["deck-a", "deck-b"]);
+    }
+
+    #[test]
     fn webview_gets_the_snapshot_patches_and_live_values() {
         let store = deck_store();
         let subscriptions = StoreSubscriptions::default();
         let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
         let (on_live, live) = collecting_channel::<Vec<LiveValue>>();
 
-        subscribe(&store, &subscriptions, "main", on_message, on_live);
+        subscribe(
+            everything(&store),
+            &subscriptions,
+            "main",
+            on_message,
+            on_live,
+        );
         assert_eq!(
             messages.recv_timeout(WAIT).unwrap(),
             json!([{"kind": "snapshot", "epoch": 3, "seq": 0, "entries": []}])
@@ -212,7 +263,7 @@ mod tests {
         let (first_on_message, first_messages) = collecting_channel::<Vec<StoreMessage>>();
         let (first_on_live, _) = collecting_channel::<Vec<LiveValue>>();
         subscribe(
-            &store,
+            everything(&store),
             &subscriptions,
             "main",
             first_on_message,
@@ -223,7 +274,7 @@ mod tests {
         let (second_on_message, second_messages) = collecting_channel::<Vec<StoreMessage>>();
         let (second_on_live, _) = collecting_channel::<Vec<LiveValue>>();
         subscribe(
-            &store,
+            everything(&store),
             &subscriptions,
             "main",
             second_on_message,
@@ -245,7 +296,13 @@ mod tests {
         let subscriptions = StoreSubscriptions::default();
         let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
         let (on_live, _) = collecting_channel::<Vec<LiveValue>>();
-        subscribe(&store, &subscriptions, "main", on_message, on_live);
+        subscribe(
+            everything(&store),
+            &subscriptions,
+            "main",
+            on_message,
+            on_live,
+        );
         messages.recv_timeout(WAIT).unwrap();
 
         for step in 0..=QUEUE_CAPACITY {
@@ -280,7 +337,7 @@ mod tests {
         let (on_message, messages) = collecting_channel::<Vec<StoreMessage>>();
         let (on_live, _) = collecting_channel::<Vec<LiveValue>>();
         subscribe(
-            &store,
+            everything(&store),
             &app.state::<StoreSubscriptions>(),
             "main",
             on_message,
@@ -302,7 +359,13 @@ mod tests {
         let subscriptions = StoreSubscriptions::default();
         let (on_message, _) = collecting_channel::<Vec<StoreMessage>>();
         let (on_live, live) = collecting_channel::<Vec<LiveValue>>();
-        subscribe(&store, &subscriptions, "main", on_message, on_live);
+        subscribe(
+            everything(&store),
+            &subscriptions,
+            "main",
+            on_message,
+            on_live,
+        );
         store
             .publish("deck-a", DECK, change(json!({"position": 1.0})))
             .unwrap();

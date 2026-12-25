@@ -1,0 +1,33 @@
+package test:notes@1.0.0;
+
+/// Shows state and reads that of others. The tests tell it what to do.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	record note {
+		note-id: u32,
+		text: string,
+		tags: list<string>,
+		pinned-by: option<string>,
+	}
+
+	/// Gives the note back with its text in capitals. It refuses one without a text.
+	shout-note: func(note: note) -> result<note, call-error>;
+	/// How often this was called in this instance.
+	count: func() -> result<u32, call-error>;
+	/// Says how many notes it got.
+	count-notes: func(notes: list<option<note>>) -> result<u32, call-error>;
+	/// Gives a text of this many bytes.
+	fill: func(bytes: u32) -> result<string, call-error>;
+	/// Waits in the host until the gate opens.
+	wait: func() -> result<_, call-error>;
+	trap: func() -> result<_, call-error>;
+
+	/// These four do what the function of the host does, and fail with its error.
+	publish: func(%interface: string, field: string, value: string) -> result<_, call-error>;
+	emit: func(%interface: string, event: string, payload: string) -> result<_, call-error>;
+	subscribe: func(interfaces: list<string>) -> result<_, call-error>;
+	%list: func() -> result<list<string>, call-error>;
+	/// The messages it got since the last time, each in a few words.
+	received: func() -> result<list<string>, call-error>;
+}

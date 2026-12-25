@@ -1,4 +1,4 @@
-//! Builds the logic of the test module as a WASM component, like a plugin author would.
+//! Builds the logic of the test modules as WASM components, like a plugin author would.
 
 use std::env;
 use std::path::PathBuf;
@@ -6,17 +6,28 @@ use std::process::Command;
 
 const TARGET: &str = "wasm32-wasip2";
 
+/// The folder of each test module, with the variable that says where its component is.
+const MODULES: [(&str, &str); 2] = [("guest", "TEST_MODULE_WASM"), ("peer", "TEST_PEER_WASM")];
+
 fn main() {
-    println!("cargo::rerun-if-changed=guest");
     println!("cargo::rerun-if-changed=../../Cargo.lock");
-    let guest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("guest");
+    println!("cargo::rerun-if-changed=../../crates/plugin-api/wit");
+    for (module, variable) in MODULES {
+        println!("cargo::rerun-if-changed={module}");
+        let component = build(module);
+        println!("cargo::rustc-env={variable}={}", component.display());
+    }
+}
+
+fn build(module: &str) -> PathBuf {
+    let folder = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(module);
     // Not the usual one, because the cargo that runs this script holds its lock.
     let target_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     let status = Command::new(env::var_os("CARGO").unwrap())
         .args(["build", "--release", "--locked", "--target", TARGET])
         .arg("--manifest-path")
-        .arg(guest.join("Cargo.toml"))
+        .arg(folder.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir)
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
@@ -31,12 +42,10 @@ fn main() {
         .expect("cargo starts");
     assert!(
         status.success(),
-        "the test module doesn't build. If the target {TARGET} is missing: \
+        "the test module {module} doesn't build. If the target {TARGET} is missing: \
          rustup target add {TARGET}"
     );
-
-    let component = target_dir
+    target_dir
         .join(TARGET)
-        .join("release/streamline_test_guest.wasm");
-    println!("cargo::rustc-env=TEST_MODULE_WASM={}", component.display());
+        .join(format!("release/streamline_test_{module}.wasm"))
 }

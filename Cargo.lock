@@ -5346,6 +5346,7 @@ dependencies = [
  "specta",
  "specta-typescript",
  "streamline-db",
+ "streamline-plugin-api",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -5466,7 +5467,9 @@ dependencies = [
  "rayon",
  "semver",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
+ "specta",
  "streamline-core",
  "streamline-db",
  "streamline-plugin-api",
@@ -5516,6 +5519,13 @@ dependencies = [
 [[package]]
 name = "streamline-test-module"
 version = "0.0.1"
+
+[[package]]
+name = "streamline-test-peer"
+version = "0.0.1"
+dependencies = [
+ "wit-bindgen 0.64.1",
+]
 
 [[package]]
 name = "streamline-test-servers"

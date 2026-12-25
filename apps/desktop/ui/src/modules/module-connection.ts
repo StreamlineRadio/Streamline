@@ -3,7 +3,9 @@ import { Channel, convertFileSrc } from '@tauri-apps/api/core';
 import { commands, type CommandError, type Json, type StoreUpdate } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
 import { follows, type StorePosition } from '../lib/store-mirror';
+import { onThemeChange, readTheme } from '../lib/theme';
 import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
+import { getLocale } from '../paraglide/runtime.js';
 
 export interface ModuleHost {
 	/** The host knows by this who asks. The page never says it, so it can't pass for another one. */
@@ -31,7 +33,7 @@ type Tell = (message: HostMessage) => void;
  */
 export class ModuleConnection {
 	readonly #host: ModuleHost;
-	readonly #stopFollowing: () => void;
+	readonly #stopFollowing: (() => void)[];
 	#port: MessagePort | undefined;
 	/** By the id of the request. */
 	readonly #subscriptions = new Map<number, StateSubscription>();
@@ -48,9 +50,14 @@ export class ModuleConnection {
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
-		this.#stopFollowing = host.store.onConnect(() => {
-			for (const subscription of this.#subscriptions.values()) subscription.start();
-		});
+		this.#stopFollowing = [
+			host.store.onConnect(() => {
+				for (const subscription of this.#subscriptions.values()) subscription.start();
+			}),
+			onThemeChange((theme) =>
+				this.#port?.postMessage({ kind: 'themed', theme } satisfies HostMessage)
+			)
+		];
 	}
 
 	/** Answers the page that just opened. What the one before it had here ends. */
@@ -62,11 +69,12 @@ export class ModuleConnection {
 			const request = readRequest(data);
 			if (request) this.#take(request, tell);
 		};
-		tell({ kind: 'connected', instanceId: this.#host.instanceId });
+		const { instanceId } = this.#host;
+		tell({ kind: 'connected', instanceId, language: getLocale(), theme: readTheme() });
 	}
 
 	close() {
-		this.#stopFollowing();
+		for (const stop of this.#stopFollowing) stop();
 		this.#end();
 	}
 

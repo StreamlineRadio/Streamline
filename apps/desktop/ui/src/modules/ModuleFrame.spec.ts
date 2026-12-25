@@ -205,7 +205,7 @@ describe('ModuleFrame', () => {
 		showsToast(port, 'Hello');
 
 		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
-		expect(received).toEqual([{ kind: 'connected', instanceId: 'jingles-1' }]);
+		expect(received).toEqual([expect.objectContaining({ instanceId: 'jingles-1' })]);
 		expect(closeToast).not.toHaveBeenCalled();
 
 		await rerender({ run: 2 });

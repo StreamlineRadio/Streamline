@@ -1,6 +1,7 @@
 import type { HostApi, Mount } from '@streamline/components';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openModulePage, type ModulePage } from './module-page';
+import type { HostMessage } from './port-messages';
 
 const MODULE_ID = 'com.alice.jingles';
 const NO_MOUNT = "abc123/index.js doesn't export mount(element, hostApi)";
@@ -17,14 +18,23 @@ const moduleThat =
 		return { mount: () => {} };
 	};
 
-function openPage(importModule: ModulePage['importModule'] = moduleThat(() => {})) {
+function openPage(
+	importModule: ModulePage['importModule'] = moduleThat(() => {}),
+	languages?: string
+) {
 	document.body.innerHTML = '<div id="module"></div>';
 	const postMessage = vi.fn((_message: { event: string }, _target: string, ports: MessagePort[]) =>
-		ports[0]?.postMessage({ kind: 'connected', instanceId: 'jingles-1' })
+		ports[0]?.postMessage({
+			kind: 'connected',
+			instanceId: 'jingles-1',
+			language: 'nl',
+			theme: { '--color-primary-900': '#243741' }
+		} satisfies HostMessage)
 	);
 	const opened = openModulePage({
 		moduleId: MODULE_ID,
 		entry: 'abc123/index.js',
+		languages,
 		host: { postMessage } as unknown as Window,
 		importModule
 	});
@@ -54,6 +64,9 @@ describe('openModulePage', () => {
 		stopListening.forEach((stop) => stop());
 		stopListening.clear();
 		document.body.innerHTML = '';
+		document.documentElement.removeAttribute('style');
+		document.documentElement.removeAttribute('lang');
+		vi.unstubAllGlobals();
 		vi.restoreAllMocks();
 	});
 
@@ -78,6 +91,31 @@ describe('openModulePage', () => {
 		isDone();
 		await opened;
 		expect(postMessage).toHaveBeenLastCalledWith({ moduleId: MODULE_ID, event: 'loaded' }, '*', []);
+	});
+
+	it('has the theme and the texts of the module in place before it mounts', async () => {
+		const files = vi.fn(async () => new Response('{"play":"Afspelen"}'));
+		vi.stubGlobal('fetch', files);
+		const seen: string[] = [];
+		const mount: Mount = (_element, hostApi) => {
+			const { style, lang } = document.documentElement;
+			seen.push(style.getPropertyValue('--color-primary-900'), lang, hostApi.text('play'));
+		};
+
+		await openPage(async () => ({ mount }), 'en nl').opened;
+
+		expect(seen).toEqual(['#243741', 'nl', 'Afspelen']);
+		const folder = new URL('abc123/messages/', document.baseURI).href;
+		expect(files.mock.calls).toEqual([[`${folder}nl.json`], [`${folder}en.json`]]);
+	});
+
+	it('looks for no texts when the module has no files for them', async () => {
+		const files = vi.fn();
+		vi.stubGlobal('fetch', files);
+
+		await openPage(undefined, '').opened;
+
+		expect(files).not.toHaveBeenCalled();
 	});
 
 	const failure = new Error('no such file');

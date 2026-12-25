@@ -15,6 +15,16 @@ export interface HostApi {
 	 */
 	readonly instanceId: string;
 	/**
+	 * The language of the app, such as `nl`. It stays the same for as long as the page is open.
+	 */
+	readonly language: string;
+	/**
+	 * A text of the module in the language of the app, from `ui/messages/<language>.json`. When that
+	 * doesn't have it, it is the one from `en.json`, and otherwise the key. Each `{name}` in the text
+	 * becomes the value with that name.
+	 */
+	text(key: string, values?: Record<string, string | number>): string;
+	/**
 	 * Sends a command to an instance. The names of the command and of the arguments in the payload are
 	 * in camelCase. Commands to one instance are done one at a time, in the order in which they were
 	 * sent. Rejects with a `HostError`.

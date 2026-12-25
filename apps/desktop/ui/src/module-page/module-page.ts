@@ -3,12 +3,15 @@ import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
 import { connectHostApi } from './host-api';
 import type { PageMessage } from './page-message';
+import { loadTexts } from './texts';
 
 export interface ModulePage {
 	/** What the page is for. The page of an error is for no module. */
 	moduleId?: string;
 	/** The script of the module, from the page. */
 	entry?: string;
+	/** Those that the module has a file with messages for, with a space in between. */
+	languages?: string;
 	/** The window around the frame that the page is in. */
 	host: Window;
 	importModule: (url: string) => Promise<{ mount?: Mount }>;
@@ -21,7 +24,7 @@ export interface ModulePage {
  * and what has to hold against that one is in the host (ADR 0005).
  */
 export async function openModulePage(page: ModulePage): Promise<void> {
-	const { moduleId, entry, host, importModule } = page;
+	const { moduleId, entry, languages = '', host, importModule } = page;
 	// Not in a frame: then the page has the place of the app, and with it the rights of its window.
 	// That is where a link leads that the user drags out of a module and drops on the app.
 	if (host === window) return history.back();
@@ -37,10 +40,13 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	const { port1: port, port2: portOfHost } = new MessageChannel();
-	const hostApi = connectHostApi(port);
+	const entryUrl = new URL(entry, document.baseURI).href;
+	const hostApi = connectHostApi(port, (language) =>
+		loadTexts(language, languages.split(' ').filter(Boolean), entryUrl)
+	);
 	tell('opened', [portOfHost]);
 	try {
-		const { mount } = await importModule(new URL(entry, document.baseURI).href);
+		const { mount } = await importModule(entryUrl);
 		if (!mount) throw new Error(`${entry} doesn't export mount(element, hostApi)`);
 		await mount(document.querySelector<HTMLElement>('#module')!, await hostApi);
 		tell('loaded');

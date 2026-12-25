@@ -6,15 +6,25 @@ import type {
 	StateSource
 } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
+import type { Theme } from '../lib/theme';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
+import type { Texts } from './texts';
+
+type Connected = Extract<HostMessage, { kind: 'connected' }>;
 
 interface Asked {
 	resolve: (value: unknown) => void;
 	reject: (error: Error) => void;
 }
 
-/** The `hostApi` of a module, once the window around its page has answered on the port. */
-export function connectHostApi(port: MessagePort): Promise<HostApi> {
+/**
+ * The `hostApi` of a module, once the window around its page has answered on the port and the texts
+ * are there. By then the page has the theme and the language as well.
+ */
+export function connectHostApi(
+	port: MessagePort,
+	loadTexts: (language: string) => Promise<Texts>
+): Promise<HostApi> {
 	let lastId = 0;
 	const asked = new Map<number, Asked>();
 	const listeners = new Map<number, (message: StateMessage) => void>();
@@ -51,8 +61,8 @@ export function connectHostApi(port: MessagePort): Promise<HostApi> {
 		if (listeners.has(id)) send(id, { kind: 'acknowledge' });
 	}
 
-	const hostApi = (instanceId: string): HostApi => ({
-		instanceId,
+	const hostApi = (own: Pick<HostApi, 'instanceId' | 'language' | 'text'>): HostApi => ({
+		...own,
 		rpc: (target, interfaceName, command, payload = {}) =>
 			ask({ kind: 'rpc', instanceId: target, interface: interfaceName, command, payload }),
 		state: {
@@ -76,11 +86,21 @@ export function connectHostApi(port: MessagePort): Promise<HostApi> {
 		}
 	});
 
+	async function connect({ instanceId, language, theme }: Connected): Promise<HostApi> {
+		applyTheme(theme);
+		const texts = await loadTexts(language);
+		if (texts.language) document.documentElement.lang = texts.language;
+		return hostApi({ instanceId, language, text: texts.text });
+	}
+
 	return new Promise((connected) => {
 		port.onmessage = ({ data }: MessageEvent<HostMessage>) => {
 			switch (data.kind) {
 				case 'connected':
-					connected(hostApi(data.instanceId));
+					connected(connect(data));
+					break;
+				case 'themed':
+					applyTheme(data.theme);
 					break;
 				case 'answered':
 					take(data.id)?.resolve(data.value);
@@ -97,6 +117,13 @@ export function connectHostApi(port: MessagePort): Promise<HostApi> {
 			}
 		};
 	});
+}
+
+/** On the element itself, so a stylesheet of the module with the same names doesn't hide the theme. */
+function applyTheme(theme: Theme) {
+	for (const [name, value] of Object.entries(theme)) {
+		document.documentElement.style.setProperty(name, value);
+	}
 }
 
 function hostError(error: CommandError): HostError {

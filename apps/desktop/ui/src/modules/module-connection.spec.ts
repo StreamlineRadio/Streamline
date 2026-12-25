@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StoreMessage, StoreUpdate } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
 import { ModuleConnection } from './module-connection';
 
 const { commands, FakeChannel } = vi.hoisted(() => ({
@@ -95,12 +96,43 @@ describe('ModuleConnection', () => {
 
 	afterEach(() => {
 		page.connection.close();
+		document.documentElement.removeAttribute('style');
+		overwriteGetLocale(() => 'en');
 		clearMocks();
 		vi.unstubAllGlobals();
 	});
 
-	it('tells the page which instance it is', () => {
-		expect(page.received).toEqual([{ kind: 'connected', instanceId: 'com.alice.jingles' }]);
+	it('tells the page which instance it is, and the theme and the language of the app', async () => {
+		document.documentElement.style.setProperty('--color-primary-900', '#243741');
+		overwriteGetLocale(() => 'nl');
+		await settled();
+
+		page.open();
+		await settled();
+
+		expect(page.received).toEqual([
+			{
+				kind: 'connected',
+				instanceId: 'com.alice.jingles',
+				language: 'nl',
+				theme: { '--color-primary-900': '#243741' }
+			}
+		]);
+	});
+
+	it('tells the page the theme again when that changes, until it closes', async () => {
+		const { style } = document.documentElement;
+		page.received.length = 0;
+
+		style.setProperty('--color-primary-900', 'white');
+		await settled();
+		const theme = { '--color-primary-900': 'white' };
+		expect(page.received).toEqual([{ kind: 'themed', theme }]);
+
+		page.connection.close();
+		style.setProperty('--color-primary-900', 'black');
+		await settled();
+		expect(page.received).toHaveLength(1);
 	});
 
 	describe('commands', () => {

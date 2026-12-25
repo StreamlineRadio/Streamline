@@ -3,7 +3,7 @@
 - Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`) and #300 (hostApi), which are built, #301 (theme), #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme) and #336 (messages), which are built, #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
 
 ## Context
 
@@ -126,6 +126,16 @@ The state doesn't go through the store of the page of the app. Every subscriptio
 
 `streamline-media://` keeps refusing the origin `null`. The window reads the cover and sends the bytes over the port. So a module can get covers and no other files, at most one at a time.
 
+### The page gets the theme and the language before `mount`
+
+The CSS variables of the app don't reach the page. So the first message over the port (`connected`) has the values of the colors in the theme, and the language of the app. The script of the host puts the colors on the root element of the page, as the app has them. When the values change in the window around it, the page gets them again (`themed`). A docked window and a pop-out each read them from their own page. There is no switch for the theme yet. It has to change an attribute of the root element, such as `class`, because that is what the window watches (`lib/theme.ts`).
+
+The names of the variables are in `sdk/js/components/src/theme.css`, which the app itself uses too. Modules write these names in their CSS, so they stay for a whole major version of the host API.
+
+The messages of a module are files in `ui/messages/`, one per language. The page that the host writes names the languages that the package has, so nothing asks for a file that isn't there and the manifest needs no list. The script of the host loads the file for the language of the app and the English one, and `mount` waits for them. It runs in the page of the module, and that is fine: what goes wrong there only changes the texts of that module. A file that can't be used never keeps the module from loading.
+
+The language doesn't change while a page is open, because `mount` has put the texts in the page by then. A language picker has to open the pages of the modules again.
+
 ### The windows of the app stay on the app
 
 They open one page, that of the app, and no new window. The sandbox already keeps a module from doing either, but a user can drag a link out of a module and drop it on a window. On Windows and macOS we don't know yet what the webview does with that. So:
@@ -146,7 +156,6 @@ This needs WebKitGTK 2.42 or newer.
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
-- The theme (#301) has to be sent to the page. The CSS variables of the app don't reach it. The first message over the port (`connected`) has what a page must know before `mount`, so the theme can go in there.
 - The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#361).
 - Dragging a song in or out of a frame (#302) is not measured.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.

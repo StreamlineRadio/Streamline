@@ -1,5 +1,6 @@
 import type { CoverSize, ModuleToast } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
+import type { Theme } from '../lib/theme';
 
 /**
  * What the page of a module asks the window around it, over the port that only they have. The page
@@ -20,7 +21,8 @@ export type PageQuestion =
 
 export type HostMessage =
 	/** The first one. Whatever else a page has to know from its start goes in here. */
-	| { kind: 'connected'; instanceId: string }
+	| { kind: 'connected'; instanceId: string; language: string; theme: Theme }
+	| { kind: 'themed'; theme: Theme }
 	| { kind: 'answered'; id: number; value: unknown }
 	| { kind: 'refused'; id: number; error: CommandError }
 	| { kind: 'updated'; id: number; update: StoreUpdate };

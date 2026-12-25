@@ -649,11 +649,11 @@ mod tests {
             .iter()
             .find(|window| window.label == MAIN_WINDOW)
             .expect("tauri.conf.json has no main window");
-        let stylesheet = include_str!("../../ui/src/app.css");
-        let background_hex = stylesheet
+        let theme = include_str!("../../../../sdk/js/components/src/theme.css");
+        let background_hex = theme
             .lines()
             .find_map(|line| line.trim().strip_prefix("--color-primary-950:"))
-            .expect("app.css has no --color-primary-950")
+            .expect("theme.css has no --color-primary-950")
             .trim()
             .trim_end_matches(';');
 

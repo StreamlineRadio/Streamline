@@ -105,7 +105,7 @@ pub fn respond(
             }
         }),
         Some(Asked::Page(module_id, ui)) => {
-            let page = page(&module_id, ui.files().package_sha256());
+            let page = page(&module_id, ui.files());
             answer(response(HTML, &page_policy(&module_id), page.into_bytes()));
         }
         Some(Asked::File(module_id, ui, name)) => ui.read(name.clone(), move |file| {
@@ -150,9 +150,11 @@ fn find(uis: &ModuleUis, uri: &Uri) -> Option<Asked> {
     Some(Asked::File(module_id, ui, name))
 }
 
-/// The script of the page mounts the module in `#module`. Its colors are those of the window
-/// around it.
-fn page(module_id: &ModuleId, package_sha256: &str) -> String {
+/// The script of the page mounts the module in `#module`. Before that it gets the variables of the
+/// theme from the window around it.
+fn page(module_id: &ModuleId, files: &UiFiles) -> String {
+    let package_sha256 = files.package_sha256();
+    let languages = files.message_languages().join(" ");
     format!(
         r#"<!doctype html>
 <html>
@@ -161,12 +163,12 @@ fn page(module_id: &ModuleId, package_sha256: &str) -> String {
 <title>{module_id}</title>
 <style>
 html, body, #module {{ height: 100% }}
-body {{ margin: 0; color: #e1ebef; font: 14px system-ui, sans-serif }}
+body {{ margin: 0; color: var(--color-primary-100); font: 14px system-ui, sans-serif }}
 </style>
 </head>
 <body>
 <div id="module"></div>
-<script src="{PAGE_SCRIPT}" data-module="{module_id}" data-entry="{package_sha256}/{ENTRY}"></script>
+<script src="{PAGE_SCRIPT}" data-module="{module_id}" data-entry="{package_sha256}/{ENTRY}" data-languages="{languages}"></script>
 </body>
 </html>
 "#
@@ -353,6 +355,34 @@ mod tests {
             "text/javascript; charset=utf-8"
         );
         assert_eq!(script.body(), b"the script");
+    }
+
+    #[test]
+    fn the_page_names_the_languages_that_the_module_has_messages_in() {
+        let mut entries = window_module();
+        entries.extend(
+            [
+                "messages/nl.json",
+                "messages/en.json",
+                "messages/pt-BR.json",
+                "messages/Dutch.json",
+                "messages/fr &quot;.json",
+                "messages/de.txt",
+                "messages/more/es.json",
+                "it.json",
+            ]
+            .map(|name| file(format!("ui/{name}"), "{}")),
+        );
+
+        let languages_of = |entries: &[TestEntry]| {
+            let page = Test::new(entries).get("streamline-module://localhost/com.alice.jingles/");
+            let html = String::from_utf8(page.into_body()).unwrap();
+            let (_, rest) = html.split_once("data-languages=\"").unwrap();
+            rest.split_once("\"></script>").unwrap().0.to_owned()
+        };
+
+        assert_eq!(languages_of(&entries), "en nl pt-BR");
+        assert_eq!(languages_of(&window_module()), "");
     }
 
     #[test]

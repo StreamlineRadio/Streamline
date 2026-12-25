@@ -520,6 +520,7 @@ describe('Library', () => {
 				await tick();
 				expect(pressedNames()).toEqual(['Song 3']);
 				expect(host.move).not.toHaveBeenCalled();
+				expect(host.moveByKeys).not.toHaveBeenCalled();
 				expect(host.undoSort).not.toHaveBeenCalled();
 				pointer.end(atLine(3));
 			});
@@ -1838,7 +1839,7 @@ describe('Library', () => {
 
 					await tick();
 					expect(pressedNames()).toEqual(['Song 3']);
-					expect(host.move).not.toHaveBeenCalled();
+					expect(host.moveByKeys).not.toHaveBeenCalled();
 					expect(host.undoSort).not.toHaveBeenCalled();
 					pointer.end(over);
 				});

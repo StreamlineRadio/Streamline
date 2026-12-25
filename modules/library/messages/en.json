@@ -87,6 +87,9 @@
 	"library_undo_title": "Put the list back in the order it had before the sort or shuffle",
 	"library_undo_folders_title": "Put the folders back in the order they had before the sort",
 	"library_undo_folder_move_title": "Put the folder back where it was",
+	"library_undo_songs_move_title": "Put the songs back where they were",
+	"library_undo_songs_add_title": "Take the added songs out of the folder again",
+	"library_undo_songs_remove_title": "Put the songs back in the folder",
 	"library_sort_folders": "Sort folders by name",
 	"library_sort_subfolders": "Sort subfolders by name",
 	"library_sort_folders_failed": "Couldn't sort the folders.",
@@ -186,6 +189,18 @@
 		}
 	],
 	"library_undo_folder_move_failed": "Couldn't put the folder back.",
+	"library_songs_back_without": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "1 song couldn't go back, because it isn't in the library any more.",
+				"countPlural=*": "{total} songs couldn't go back, because they aren't in the library any more."
+			}
+		}
+	],
+	"library_undo_songs_folder_gone": "The songs can't go back, because the folder they were in isn't there any more.",
+	"library_undo_songs_failed": "Couldn't undo the last change to the songs.",
 	"library_delete_folder_failed": "Couldn't delete the folder.",
 	"library_add_folders_title": [
 		{

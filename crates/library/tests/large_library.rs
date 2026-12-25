@@ -121,6 +121,45 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         library.undo_sort(ALL_MEDIA).unwrap()
     });
 
+    let folder = |name: &str| library.create_folder(None, name).unwrap();
+    let (pop, rock) = (folder("Pop"), folder("Rock"));
+    let order = |folder_id: &str| library.entry_ids(folder_id, "", 0, u32::MAX).unwrap();
+    // Moving items writes the place of about every item, as a sort does, so it has the same limit.
+    let change_and_undo = |what: &str, change: &dyn Fn()| {
+        let before = [ALL_MEDIA, &pop, &rock].map(order);
+        timed(what, sort_limit, change);
+        assert_ne!([ALL_MEDIA, &pop, &rock].map(order), before);
+        let undone = timed("  and undo it", sort_limit, || {
+            library.undo_songs().unwrap()
+        });
+        assert_eq!(undone.missing, 0);
+        assert_eq!([ALL_MEDIA, &pop, &rock].map(order), before);
+    };
+    // Every 20th, so no two are next to each other.
+    let some: Vec<i64> = order(ALL_MEDIA).into_iter().step_by(20).collect();
+    assert_eq!(some.len(), 5_000);
+    let send = |from: &str, entry_ids: &[i64], to: &str, line| {
+        library.move_entries(from, entry_ids, to, line).unwrap();
+    };
+    change_and_undo("move 5,000 items within the library", &|| {
+        send(ALL_MEDIA, &some, ALL_MEDIA, i64::from(SIZE / 2));
+    });
+    change_and_undo("add 5,000 items to a folder", &|| {
+        send(ALL_MEDIA, &some, &pop, 0);
+    });
+    send(ALL_MEDIA, &order(ALL_MEDIA)[..10_000], &pop, 0);
+    send(ALL_MEDIA, &order(ALL_MEDIA)[..10_000], &rock, 0);
+    let half: Vec<i64> = order(&pop).into_iter().step_by(2).collect();
+    change_and_undo("move 5,000 items of a folder of 10,000", &|| {
+        send(&pop, &half, &pop, 0);
+    });
+    change_and_undo("move 5,000 items to another folder", &|| {
+        send(&pop, &half, &rock, 5_000);
+    });
+    change_and_undo("remove 5,000 items from a folder", &|| {
+        library.remove_entries(&pop, &half).unwrap();
+    });
+
     let last = library.page(&query("", SIZE - 1)).unwrap().items[0].entry_id;
     let moved = timed(
         "move the last item to the top",

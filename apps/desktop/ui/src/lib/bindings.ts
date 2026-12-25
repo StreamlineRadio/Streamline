@@ -150,9 +150,16 @@ export const commands = {
 	 * is above the first item and the number of items is below the last, as the list was when the
 	 * webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
 	 * media the items are added, since they stay in the library. The entries keep their order among
-	 * themselves. An id that is not an entry of that list any more is skipped.
+	 * themselves. An id that is not an entry of that list any more is skipped. [`library_undo_songs`]
+	 * undoes it.
 	 */
 	libraryMove: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { fromFolderId, entryIds, toFolderId, line }, options),
+	/**
+	 * Moves the entries within their list to a line, as [`library_move`] does, for a press of the keys
+	 * that move songs. The moves of one `key_row` that come right after each other are one change for
+	 * [`library_undo_songs`].
+	 */
+	libraryMoveByKeys: (folderId: string, entryIds: LibraryId[], line: number, keyRow: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move_by_keys", { folderId, entryIds, line, keyRow }, options),
 	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
 	librarySort: (folderId: string, field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { folderId, field, direction }, options),
 	/**
@@ -172,9 +179,15 @@ export const commands = {
 	 */
 	libraryUndoSort: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", { folderId }, options),
 	/**
+	 * "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
+	 * removed from a folder go back to their places, and songs that were added to a folder leave it
+	 * again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+	 */
+	libraryUndoSongs: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryUndoneSongs_Serialize>("library_undo_songs", undefined, options),
+	/**
 	 * "Remove from this folder": takes the entries out of the list. The items stay in the library,
 	 * except when the list is All media: there this is "Remove from the library". An id that is not
-	 * an entry any more is skipped.
+	 * an entry any more is skipped. [`library_undo_songs`] undoes a removal from a folder.
 	 */
 	libraryRemove: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { folderId, entryIds }, options),
 	/**
@@ -186,7 +199,7 @@ export const commands = {
 	/**
 	 * Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
 	 * line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
-	 * may then hold an item more than once.
+	 * may then hold an item more than once. [`library_undo_songs`] undoes it.
 	 */
 	libraryAddTo: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_to", { fromFolderId, entryIds, toFolderId, line }, options),
 	/**
@@ -798,7 +811,7 @@ export type LibraryError =
  *  changed.
  */
 { kind: "listChanged" } | 
-/**  The list was not the last one sorted, or it changed since. */
+/**  There is no change that can be undone, or not any more. */
 { kind: "nothingToUndo" } | 
 /**  A folder there has this name already, ignoring capitals. Nothing changed. */
 { kind: "folderNameTaken"; 
@@ -937,6 +950,25 @@ export type LibrarySortDirection = "ascending" | "descending";
 
 /**  What "Sort all" sorts by. */
 export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs = LibraryUndoneSongs_Serialize | LibraryUndoneSongs_Deserialize;
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Deserialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId?: string | null,
+};
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Serialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId: string | null,
+};
 
 export type LiveValue = {
 	instance: string,

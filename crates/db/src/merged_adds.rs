@@ -1,7 +1,9 @@
-//! What adds did with a folder that others merged into since that merge, for its undo.
+//! What adds did with a folder that others merged into since that merge, for its undo. Also with a
+//! folder that songs were moved or added to: those are entries that came into it as well.
 //!
 //! The tables are temporary ones of the writer's connection. They change in the transactions of the
-//! merge, the batches of the adds and the undo, and they are gone after a restart, as the undo is.
+//! merge or move, the batches of the adds and the undo, and they are gone after a restart, as the
+//! undo is.
 
 use std::collections::HashSet;
 
@@ -13,7 +15,7 @@ use crate::pending_imports::FollowedImports;
 
 pub(crate) const TABLES: &str = "
     CREATE TEMP TABLE merged_entries (
-        -- An entry that came into its folder with the merge.
+        -- An entry that came into its folder with the merge or move.
         id INTEGER PRIMARY KEY,
         -- An add into that folder found its file there already, as this entry.
         wanted INTEGER NOT NULL DEFAULT 0
@@ -40,10 +42,7 @@ pub fn watch(
     entries: &[MovedEntry],
     imports: &FollowedImports,
 ) -> Result<(), Error> {
-    let mut insert_entry = conn.prepare("INSERT INTO merged_entries (id) VALUES (?1)")?;
-    for entry in entries {
-        insert_entry.execute([entry.after])?;
-    }
+    watch_entries(conn, entries.iter().map(|entry| entry.after))?;
     let mut insert_add =
         conn.prepare("INSERT INTO followed_adds (import_id, disk_path) VALUES (?1, ?2)")?;
     for spot in &imports.target_of {
@@ -51,6 +50,21 @@ pub fn watch(
     }
     for (import_id, disk_path) in &imports.made_from {
         insert_add.execute(params![import_id, disk_path])?;
+    }
+    Ok(())
+}
+
+/// Watches what adds do from now on with the entries that songs got in the folder they were moved or
+/// added to. It forgets the merge or move that was watched.
+pub fn watch_songs(conn: &Connection, entry_ids: &[i64]) -> Result<(), Error> {
+    forget(conn)?;
+    watch_entries(conn, entry_ids.iter().copied())
+}
+
+fn watch_entries(conn: &Connection, entry_ids: impl Iterator<Item = i64>) -> Result<(), Error> {
+    let mut insert_entry = conn.prepare("INSERT INTO merged_entries (id) VALUES (?1)")?;
+    for entry_id in entry_ids {
+        insert_entry.execute([entry_id])?;
     }
     Ok(())
 }
@@ -115,8 +129,8 @@ pub fn any_added(conn: &Connection) -> Result<bool, Error> {
     )?)
 }
 
-/// The entries that came into the folder with the merge and that it keeps after the undo: one for
-/// each song that an add found there and that the folder has no entry of its own for.
+/// The entries that came into the folder with the merge or move and that it keeps after the undo:
+/// one for each song that an add found there and that the folder has no entry of its own for.
 pub(crate) fn wanted_in(conn: &Connection, folder_id: &str) -> Result<HashSet<i64>, Error> {
     let entry_ids = conn
         .prepare(

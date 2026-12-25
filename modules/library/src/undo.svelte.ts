@@ -1,0 +1,107 @@
+import type { KeyMoves } from './key-moves';
+import type { FolderChange, SongChange } from './library-state';
+import { m } from './paraglide/messages.js';
+import type { Selection } from './selection.svelte';
+import type { LibraryHost } from './types';
+import {
+	changeErrorToast,
+	folderErrorToast,
+	information,
+	undoSongsErrorToast,
+	type Said
+} from './words';
+
+/** What "Undo" does to the last change to the songs of a list. */
+const SONG_TITLES: Record<SongChange, () => string> = {
+	order: () => m.library_undo_songs_move_title(),
+	move: () => m.library_undo_songs_move_title(),
+	add: () => m.library_undo_songs_add_title(),
+	remove: () => m.library_undo_songs_remove_title()
+};
+
+/** What "Undo" uses of the Library. */
+interface UndoContext {
+	readonly host: LibraryHost;
+	readonly shownFolderId: string;
+	readonly undoSortFolderId: string | null;
+	readonly undoFolders: FolderChange | null;
+	readonly undoSongs: SongChange | null;
+	selection: Selection;
+	numbers: Intl.NumberFormat;
+	keyMoves: Pick<KeyMoves, 'dropWaitingKeyMoves' | 'dropAllWaitingKeyMoves' | 'settled'>;
+	say(toasts: Said[]): void;
+}
+
+/** One button and Ctrl+Z, which undo the last change of songs or folders, or else the last sort of the list that shows. */
+export function createUndo(library: UndoContext) {
+	const { selection, numbers, keyMoves, say } = library;
+
+	const canUndoSort = $derived(
+		library.undoSortFolderId !== null && library.undoSortFolderId === library.shownFolderId
+	);
+	const canUndo = $derived(
+		canUndoSort || library.undoFolders !== null || library.undoSongs !== null
+	);
+	const title = $derived.by(() => {
+		if (library.undoSongs !== null) return SONG_TITLES[library.undoSongs]();
+		if (library.undoFolders === 'move') return m.library_undo_folder_move_title();
+		return library.undoFolders === 'sort' ? m.library_undo_folders_title() : m.library_undo_title();
+	});
+
+	async function undoLast() {
+		if (library.undoSongs !== null) await undoSongs();
+		else if (library.undoFolders !== null) await undoFolders(library.undoFolders);
+		else await undoSort();
+	}
+
+	/** A press of Alt+Up or Down that still moves songs ends first, so its songs go back too. */
+	async function undoSongs() {
+		keyMoves.dropAllWaitingKeyMoves();
+		await keyMoves.settled();
+		try {
+			const { missing, leftFolderId } = await library.host.undoSongs();
+			if (leftFolderId === library.shownFolderId) selection.clear();
+			if (missing > 0) {
+				say([
+					information(
+						m.library_songs_back_without({ count: missing, total: numbers.format(missing) })
+					)
+				]);
+			}
+		} catch (err) {
+			say([undoSongsErrorToast(err)]);
+		}
+	}
+
+	async function undoFolders(change: FolderChange) {
+		const fallback =
+			change === 'move' ? m.library_undo_folder_move_failed() : m.library_undo_failed();
+		try {
+			const missing = await library.host.undoFolders();
+			if (!missing) return;
+			const { folderName: name, count } = missing;
+			say([
+				information(m.library_folder_back_without({ name, count, total: numbers.format(count) }))
+			]);
+		} catch (err) {
+			say([folderErrorToast(err, fallback)]);
+		}
+	}
+
+	async function undoSort() {
+		keyMoves.dropWaitingKeyMoves(library.shownFolderId);
+		await library.host.undoSort(library.shownFolderId).catch((err) => {
+			say([changeErrorToast(err, m.library_undo_failed())]);
+		});
+	}
+
+	return {
+		get canUndo() {
+			return canUndo;
+		},
+		get title() {
+			return title;
+		},
+		undoLast
+	};
+}

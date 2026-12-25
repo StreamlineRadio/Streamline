@@ -7,10 +7,21 @@ import { changeErrorToast, type Said } from './words';
 /** More entries than a list holds: the host answers with the ones there are. */
 const EVERY_ENTRY = 2 ** 32 - 1;
 
+/** Presses of Alt+Up and Down that come sooner after each other than this are one move for "Undo". */
+const KEY_ROW_PAUSE_MS = 1_000;
+
 /** A selected song and the row it is in. */
 type SelectedRow = { index: number; entryId: number };
+/** Quick presses of Alt+Up and Down after each other, which move the same songs of a list. */
+type KeyRow = { id: string; folderId: string; version: number; lastPressAt: number };
 /** A press of Alt+Up or Down, with the list and the songs selected at the press. */
-type KeyMove = { folderId: string; selected: Set<number>; step: 1 | -1; version: number };
+type KeyMove = {
+	folderId: string;
+	selected: Set<number>;
+	step: 1 | -1;
+	version: number;
+	keyRowId: string;
+};
 
 /** What the moves with the keys use of the Library. */
 interface KeyMovesContext {
@@ -20,18 +31,21 @@ interface KeyMovesContext {
 	readonly listElement: HTMLElement | undefined;
 	selection: Selection;
 	say(toasts: Said[]): void;
-	moveSelected(folderId: string, entryIds: number[], line: number): Promise<boolean>;
 	revealRow(index: number): void;
 }
 
 /** Moves the selected songs one place with Alt+Up and Down, one press after the other. */
 export function createKeyMoves(library: KeyMovesContext) {
-	const { selection, say, moveSelected, revealRow } = library;
+	const { selection, say, revealRow } = library;
 
 	/** A move with the keys runs or waits. A key held down must not add to them. */
 	let isMovingWithKeys = false;
 	/** The presses of Alt+Up and Down that wait for the move before them. */
 	let waitingKeyMoves: KeyMove[] = [];
+	/** Ends when the moves that run and wait are done. */
+	let running = Promise.resolve();
+	/** The row that the last press belongs to. */
+	let keyRow: KeyRow | undefined;
 
 	/** The rows that sit next to each other, as one group each. */
 	function groupsOf(rows: SelectedRow[]): SelectedRow[][] {
@@ -74,20 +88,41 @@ export function createKeyMoves(library: KeyMovesContext) {
 		return passed === undefined || selected.has(passed) ? undefined : { first, last };
 	}
 
+	/** The row of a press that comes now: the one of the press before it, or a new one after a pause or for other songs. */
+	function keyRowOfPress(): KeyRow {
+		const { shownFolderId: folderId } = library;
+		const { version } = selection;
+		const now = performance.now();
+		const goesOn =
+			keyRow !== undefined &&
+			keyRow.folderId === folderId &&
+			keyRow.version === version &&
+			now - keyRow.lastPressAt < KEY_ROW_PAUSE_MS;
+		return {
+			id: keyRow && goesOn ? keyRow.id : crypto.randomUUID(),
+			folderId,
+			version,
+			lastPressAt: now
+		};
+	}
+
 	/**
 	 * Alt+Up or Down moves the selected songs one place. Every press counts: one that comes while songs
 	 * move waits for its turn. A key held down does not, so it stops when it is let go. A move that fails
 	 * drops the presses that wait, and so does closing the library.
 	 */
 	function pressToMoveByOne(step: 1 | -1, isHeldDown: boolean) {
-		if (library.hasSearchText || selection.size === 0 || (isHeldDown && isMovingWithKeys)) return;
+		if (library.hasSearchText || selection.size === 0) return;
+		keyRow = keyRowOfPress();
+		if (isHeldDown && isMovingWithKeys) return;
 		waitingKeyMoves.push({
-			folderId: library.shownFolderId,
+			folderId: keyRow.folderId,
 			selected: new Set(selection.ids),
 			step,
-			version: selection.version
+			version: keyRow.version,
+			keyRowId: keyRow.id
 		});
-		if (!isMovingWithKeys) void runKeyMoves();
+		if (!isMovingWithKeys) running = runKeyMoves();
 	}
 
 	/** A sort, a shuffle, an undo or a drop that orders a list was meant for the list as it is after the presses before it, so those presses give up. */
@@ -95,7 +130,7 @@ export function createKeyMoves(library: KeyMovesContext) {
 		waitingKeyMoves = waitingKeyMoves.filter((waiting) => waiting.folderId !== folderId);
 	}
 
-	/** For when the Library closes. */
+	/** For when the Library closes, and for the undo of the moves. */
 	function dropAllWaitingKeyMoves() {
 		waitingKeyMoves = [];
 	}
@@ -118,7 +153,8 @@ export function createKeyMoves(library: KeyMovesContext) {
 	 * where each block is: the list may change between two moves, and the rows on screen may still be
 	 * from before the last one. False when a move failed, so the presses that wait are dropped.
 	 */
-	async function moveByOne({ folderId, selected, step, version }: KeyMove): Promise<boolean> {
+	async function moveByOne(keyMove: KeyMove): Promise<boolean> {
+		const { folderId, selected, step, version, keyRowId } = keyMove;
 		const everyEntry = await currentEntryIds(folderId);
 		if (!everyEntry) return false;
 		const rows = everyEntry.flatMap((entryId, index) =>
@@ -140,7 +176,11 @@ export function createKeyMoves(library: KeyMovesContext) {
 				span = spanToMove(entryIds, current, selected, step);
 			}
 			if (!span) continue;
-			if (!(await moveSelected(folderId, entryIds, step === -1 ? span.first - 1 : span.last + 2))) {
+			const line = step === -1 ? span.first - 1 : span.last + 2;
+			try {
+				await library.host.moveByKeys(folderId, entryIds, line, keyRowId);
+			} catch (err) {
+				say([changeErrorToast(err, m.library_move_failed())]);
 				return false;
 			}
 			moved.push(span);
@@ -153,7 +193,12 @@ export function createKeyMoves(library: KeyMovesContext) {
 		return true;
 	}
 
-	return { pressToMoveByOne, dropWaitingKeyMoves, dropAllWaitingKeyMoves };
+	return {
+		pressToMoveByOne,
+		dropWaitingKeyMoves,
+		dropAllWaitingKeyMoves,
+		settled: () => running
+	};
 }
 
 export type KeyMoves = ReturnType<typeof createKeyMoves>;

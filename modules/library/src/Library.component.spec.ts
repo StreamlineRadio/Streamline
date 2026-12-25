@@ -2211,7 +2211,7 @@ describe('Library', () => {
 		async function expectUntouched(host: LibraryHost) {
 			await tick();
 			expect(selectedTitles()).toEqual(['Song 3']);
-			expect(host.move).not.toHaveBeenCalled();
+			expect(host.moveByKeys).not.toHaveBeenCalled();
 			expect(host.undoSort).not.toHaveBeenCalled();
 		}
 
@@ -2243,8 +2243,13 @@ describe('Library', () => {
 
 				await fireEvent.keyDown(document.body, { key, altKey: true });
 
-				await vi.waitFor(() => expect(host.move).toHaveBeenCalled());
-				expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', [4], line);
+				await vi.waitFor(() => expect(host.moveByKeys).toHaveBeenCalled());
+				expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
+					'all-media',
+					[4],
+					line,
+					expect.any(String)
+				);
 			}
 		);
 
@@ -3808,10 +3813,11 @@ describe('Library in the compact view', () => {
 			await fireEvent.keyDown(await songRow(lastInView), { key: 'ArrowDown', altKey: true });
 			await pause();
 
-			expect(host.move).toHaveBeenCalledExactlyOnceWith(
+			expect(host.moveByKeys).toHaveBeenCalledExactlyOnceWith(
 				'all-media',
 				[lastInView + 1],
-				lastInView + 2
+				lastInView + 2,
+				expect.any(String)
 			);
 			await vi.waitFor(() =>
 				expect(list().scrollTop).toBe((lastInView + 2) * COMPACT - LIST_HEIGHT)

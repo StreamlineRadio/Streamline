@@ -26,7 +26,7 @@
 	import { ImportTracker, type FinishedImport } from './import-tracker';
 	import { ItemPages } from './item-pages.svelte';
 	import { createKeyMoves } from './key-moves';
-	import type { FolderChange } from './library-state';
+	import type { FolderChange, SongChange } from './library-state';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import Question from './Question.svelte';
@@ -44,12 +44,12 @@
 		type SortDirection,
 		type SortField
 	} from './types';
+	import { createUndo } from './undo.svelte';
 	import { ViewChecks } from './view-checks';
 	import {
 		addErrorToasts,
 		changeErrorToast,
 		failure,
-		folderErrorToast,
 		information,
 		loadErrorToast,
 		locateErrorToasts,
@@ -65,8 +65,10 @@
 		imports: ImportProgress[];
 		/** The list whose last sort can be undone, if there is one. */
 		undoSortFolderId: string | null;
-		/** The last change of the folders that can be undone. This and `undoSortFolderId` are never both set. */
+		/** The last change of the folders that can be undone. */
 		undoFolders: FolderChange | null;
+		/** The last change to the songs of a list that can be undone. At most one of these three is set. */
+		undoSongs: SongChange | null;
 		/** The folder tree without All media. `undefined` until the host has it. */
 		folders: FolderNode[] | undefined;
 		/** "Remove from this folder" asks first. */
@@ -92,6 +94,7 @@
 		imports,
 		undoSortFolderId,
 		undoFolders,
+		undoSongs,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -194,13 +197,6 @@
 	const shownFolderId = $derived(
 		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
 	);
-	const canUndoSort = $derived(undoSortFolderId !== null && undoSortFolderId === shownFolderId);
-	/** One button and Ctrl+Z undo the last sort or move of folders, or else the last sort of this list. */
-	const canUndo = $derived(canUndoSort || undoFolders !== null);
-	const undoTitle = $derived.by(() => {
-		if (undoFolders === 'move') return m.library_undo_folder_move_title();
-		return undoFolders === 'sort' ? m.library_undo_folders_title() : m.library_undo_title();
-	});
 	/** The one height every place that works with rows reads: the rows in view, the line and the drag. */
 	const rowHeight = $derived(rowHeightOf(compact));
 	const firstRow = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN));
@@ -320,8 +316,29 @@
 		},
 		selection,
 		say,
-		moveSelected,
 		revealRow
+	});
+
+	const undo = createUndo({
+		get host() {
+			return host;
+		},
+		get shownFolderId() {
+			return shownFolderId;
+		},
+		get undoSortFolderId() {
+			return undoSortFolderId;
+		},
+		get undoFolders() {
+			return undoFolders;
+		},
+		get undoSongs() {
+			return undoSongs;
+		},
+		selection,
+		numbers,
+		keyMoves,
+		say
 	});
 
 	const drags = createDrags({
@@ -811,9 +828,9 @@
 			event.preventDefault();
 			void selectAll();
 		} else if (hasCommandKey && letter === 'z' && !event.shiftKey && !event.altKey) {
-			if (!canUndo) return;
+			if (!undo.canUndo) return;
 			event.preventDefault();
-			void undo();
+			void undo.undoLast();
 		} else if (event.key === 'Escape') {
 			selection.clear();
 		} else if (isInFolders) {
@@ -895,30 +912,6 @@
 		});
 	}
 
-	/** "Undo": of the last sort or move of folders, or else of the last sort of the list that shows. */
-	async function undo() {
-		const change = undoFolders;
-		if (change === null) {
-			keyMoves.dropWaitingKeyMoves(shownFolderId);
-			await host.undoSort(shownFolderId).catch((err) => {
-				say([changeErrorToast(err, m.library_undo_failed())]);
-			});
-			return;
-		}
-		const fallback =
-			change === 'move' ? m.library_undo_folder_move_failed() : m.library_undo_failed();
-		try {
-			const missing = await host.undoFolders();
-			if (!missing) return;
-			const { folderName: name, count } = missing;
-			say([
-				information(m.library_folder_back_without({ name, count, total: numbers.format(count) }))
-			]);
-		} catch (err) {
-			say([folderErrorToast(err, fallback)]);
-		}
-	}
-
 	/**
 	 * "Locate file": the user picks the file of the song of the entry. Other missing songs that moved
 	 * along with it are fixed too.
@@ -981,18 +974,10 @@
 		folderMenu = { at, folderId };
 	}
 
-	async function moveSelected(
-		folderId: string,
-		entryIds: number[],
-		line: number
-	): Promise<boolean> {
-		try {
-			await host.move(folderId, entryIds, line);
-			return true;
-		} catch (err) {
+	async function moveSelected(folderId: string, entryIds: number[], line: number) {
+		await host.move(folderId, entryIds, line).catch((err) => {
 			say([changeErrorToast(err, m.library_move_failed())]);
-			return false;
-		}
+		});
 	}
 
 	function revealRow(index: number) {
@@ -1234,12 +1219,12 @@
 			{/if}
 		</div>
 		<div class="flex h-6 w-16 shrink-0 items-center justify-end">
-			{#if canUndo}
+			{#if undo.canUndo}
 				<button
 					type="button"
-					title={undoTitle}
+					title={undo.title}
 					class="h-6 rounded border border-primary-700 bg-primary-800 px-2 text-xs text-primary-100 hover:bg-primary-700 focus-visible:ring-2 focus-visible:ring-secondary-400 focus-visible:outline-none"
-					onclick={undo}
+					onclick={undo.undoLast}
 				>
 					{m.library_undo()}
 				</button>

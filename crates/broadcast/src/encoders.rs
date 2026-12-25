@@ -1,6 +1,6 @@
 //! The encoders the app runs. Each reads a tap on the engine's out, encodes MP3 on its own
-//! thread and streams it to an Icecast server. `encoder_start` carries the whole config: the app
-//! starts no encoder by itself. The status of each encoder is in the store, under
+//! thread and streams it to an Icecast server. A start carries the whole config: the app starts no
+//! encoder by itself. The status of each encoder is in the store, under
 //! [`STATUS_INTERFACE`] with the encoder id as the instance.
 
 use std::collections::HashMap;
@@ -27,7 +27,6 @@ use streamline_encode::{
     Mp3Codec, PcmFormat, PcmWriter, validate_config,
 };
 use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
-use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -281,46 +280,6 @@ pub struct EnteredPassword {
     remember: bool,
 }
 
-/// Starts the stream of `config`, in place of a running one with the same encoder id. A stream
-/// that the server refuses for good (a wrong password, a forbidden source, no such mount) stops
-/// its encoder and is gone.
-///
-/// `entered` is what the user entered for this start. A reconnect and a restart of the running
-/// encoder use it again, and it goes when the encoder stops or another password is saved. Without
-/// it the stream reads the stored password. When that gives none, the encoder stops and the answer
-/// is `noPassword`: ask the user, and start with what they enter.
-///
-/// Returns whether the encoder started. It did not when it was stopped while the keychain waited
-/// on its unlock prompt.
-#[tauri::command]
-pub async fn encoder_start(
-    encoders: State<'_, Arc<Encoders>>,
-    config: StreamConfig,
-    entered: Option<EnteredPassword>,
-) -> Result<bool, EncoderError> {
-    let encoders = Arc::clone(&encoders);
-    let has_password = blocking(move || encoders.start(config, entered)).await?;
-    match has_password.await {
-        Ok(true) => Ok(true),
-        Ok(false) => Err(EncoderError::NoPassword),
-        Err(_) => Ok(false),
-    }
-}
-
-/// Stops the stream and the encoder. An id that isn't running is left alone.
-#[tauri::command]
-pub async fn encoder_stop<R: Runtime>(app: AppHandle<R>, encoder_id: String) {
-    let encoders = Arc::clone(&app.state::<Arc<Encoders>>());
-    blocking(move || encoders.stop(&encoder_id)).await
-}
-
-/// Stopping an encoder waits for its thread to flush.
-pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .expect("the encoder work does not panic")
-}
-
 pub struct Encoders {
     audio_engine: Option<Arc<AudioEngine>>,
     secrets: Arc<Secrets>,
@@ -424,6 +383,27 @@ impl Encoders {
         let codec =
             Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
         self.start_with(config, entered, Box::new(codec))
+    }
+
+    /// Starts like `start`, and waits until the stream has its password: without one the answer is
+    /// `NoPassword`. Returns whether the encoder started. It did not when it was stopped while the
+    /// keychain waited on its unlock prompt.
+    pub async fn start_and_wait(
+        self: &Arc<Self>,
+        config: StreamConfig,
+        entered: Option<EnteredPassword>,
+    ) -> Result<bool, EncoderError> {
+        let encoders = Arc::clone(self);
+        let has_password = self
+            .runtime
+            .spawn_blocking(move || encoders.start(config, entered))
+            .await
+            .expect("the encoder work does not panic")?;
+        match has_password.await {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(EncoderError::NoPassword),
+            Err(_) => Ok(false),
+        }
     }
 
     fn start_with(
@@ -732,8 +712,8 @@ impl Encoders {
         lock(&self.running)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_running(&self, encoder_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_running(&self, encoder_id: &str) -> bool {
         self.lock().encoders.contains_key(encoder_id)
     }
 }
@@ -784,7 +764,7 @@ fn status_fields(status: &EncoderStatusView) -> Map<String, Value> {
     fields
 }
 
-pub(crate) fn failed(err: impl ToString) -> EncoderError {
+pub fn failed(err: impl ToString) -> EncoderError {
     EncoderError::Failed {
         message: err.to_string(),
     }
@@ -849,7 +829,7 @@ fn check(config: &StreamConfig) -> Result<(), EncoderError> {
 }
 
 /// The row of `config` in the `encoder_configs` table.
-pub(crate) fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
+pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
     EncoderConfig {
         id: config.encoder_id.clone(),
         name,
@@ -876,7 +856,7 @@ pub(crate) fn encoder_config(config: &StreamConfig, name: String) -> EncoderConf
     }
 }
 
-pub(crate) fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
+pub fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
     let mut fields = Vec::new();
     if !valid_encoder_id(&config.encoder_id) {
         fields.push(encoder_field(
@@ -904,7 +884,7 @@ pub(crate) fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
     fields
 }
 
-pub(crate) fn encoder_field(field: &str, error: EncoderFieldError) -> InvalidField {
+pub fn encoder_field(field: &str, error: EncoderFieldError) -> InvalidField {
     InvalidField {
         field: field.to_owned(),
         error: FieldError::Encoder(error),
@@ -927,7 +907,7 @@ fn field_name(field: ConfigField) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -935,40 +915,15 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     use serde_json::{Value, json};
-    use streamline_audio::backend::Backend;
-    use streamline_core::lifecycle::Lifecycle;
     use streamline_core::secrets::{Keychain, KeychainError};
-    use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage, Subscription};
-    use streamline_db::Writer;
     use streamline_encode::CodecError;
-    use tauri::ipc::{CallbackFn, InvokeBody};
-    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
-    use tauri::webview::InvokeRequest;
-    use tempfile::TempDir;
 
     use super::*;
-
-    pub(crate) const PASSWORD_REF: &str = "encoder:main";
-    /// The user `source` with the password `hackme`.
-    const HACKME_HEADER: &str = "Authorization: Basic c291cmNlOmhhY2ttZQ==\r\n";
-
-    /// A keychain that is always locked, so a stored password stays in memory.
-    struct LockedKeychain;
-
-    impl Keychain for LockedKeychain {
-        fn set(&self, _secret_ref: &str, _password: &SecretString) -> Result<(), KeychainError> {
-            Err(KeychainError::Locked)
-        }
-
-        fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
-            Err(KeychainError::Locked)
-        }
-
-        fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
-            Ok(())
-        }
-    }
+    use crate::test_host::{
+        HACKME_HEADER, PASSWORD_REF, SOURCE_TIMEOUT, config, fake_icecast, host, host_with,
+        host_with_keychain, open_toasts, snapshot, status,
+    };
 
     /// A keychain that shows its unlock prompt until the test drops the sender.
     struct PromptingKeychain(Mutex<mpsc::Receiver<()>>);
@@ -985,180 +940,6 @@ pub(crate) mod tests {
 
         fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
             Ok(())
-        }
-    }
-
-    pub(crate) struct Host {
-        pub(crate) encoders: Arc<Encoders>,
-        pub(crate) secrets: Arc<Secrets>,
-        pub(crate) store: Arc<Store>,
-        on_air: Arc<OnAir>,
-        pub(crate) runtime: tokio::runtime::Runtime,
-        pub(crate) db_writer: Arc<Writer>,
-        pub(crate) db_path: std::path::PathBuf,
-        _dir: TempDir,
-    }
-
-    pub(crate) fn host() -> Host {
-        host_with(true)
-    }
-
-    fn host_with(with_engine: bool) -> Host {
-        host_with_keychain(with_engine, Box::new(LockedKeychain))
-    }
-
-    fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Host {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("streamline.db");
-        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
-        let secrets = Arc::new(
-            Secrets::open(
-                keychain,
-                Arc::clone(&db_writer),
-                streamline_db::open(&db_path).unwrap(),
-            )
-            .unwrap(),
-        );
-        let store = Arc::new(Store::new(1));
-        let health = Arc::new(Health::new(Arc::clone(&store)));
-        let audio_engine = with_engine
-            .then(|| {
-                crate::audio::start(
-                    Ok(Backend::Null),
-                    AudioHost::Auto,
-                    None,
-                    &store,
-                    &Arc::new(Toasts::new(Arc::clone(&store))),
-                    &health,
-                )
-            })
-            .flatten();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
-        let encoders = Arc::new(Encoders::new(
-            audio_engine,
-            Arc::clone(&secrets),
-            health,
-            Arc::new(Toasts::new(Arc::clone(&store))),
-            Arc::clone(&on_air),
-            Arc::clone(&store),
-            runtime.handle().clone(),
-        ));
-        Host {
-            encoders,
-            secrets,
-            store,
-            on_air,
-            runtime,
-            db_writer,
-            db_path,
-            _dir: dir,
-        }
-    }
-
-    /// A mock app never frees what it manages, so without this the engine of every test that
-    /// sends a command renders on until the test program ends. macOS runs those threads at
-    /// real-time priority, and enough of them leave no core for the other tests.
-    impl Drop for Host {
-        fn drop(&mut self) {
-            self.encoders.stop_all();
-            if let Some(audio_engine) = &self.encoders.audio_engine {
-                audio_engine.stop();
-            }
-        }
-    }
-
-    impl Host {
-        pub(crate) fn store_password(&self, password: &str) {
-            self.secrets
-                .store(PASSWORD_REF, SecretString::from(password))
-                .unwrap();
-        }
-
-        pub(crate) fn start(&self, config: StreamConfig) -> Result<(), EncoderError> {
-            self.begin(config, None).map(drop)
-        }
-
-        /// What `encoder_start` does before it waits for the stream to have its password.
-        fn begin(
-            &self,
-            config: StreamConfig,
-            entered_password: Option<&str>,
-        ) -> Result<oneshot::Receiver<bool>, EncoderError> {
-            let _entered = self.runtime.enter();
-            let entered = entered_password.map(|password| EnteredPassword {
-                password: SecretString::from(password),
-                remember: false,
-            });
-            self.encoders.start(config, entered)
-        }
-
-        /// Starts the encoder as the webview does, and gives its answer.
-        fn start_and_wait(
-            &self,
-            config: StreamConfig,
-            entered_password: Option<&str>,
-        ) -> Result<Value, Value> {
-            let entered =
-                entered_password.map(|password| json!({ "password": password, "remember": false }));
-            self.invoke(
-                "encoder_start",
-                json!({ "config": config, "entered": entered }),
-            )
-        }
-
-        /// Starts the encoder with the password of the user, who ticks "Remember".
-        fn start_and_remember(&self, config: StreamConfig, password: &str) {
-            let answer = self.invoke(
-                "encoder_start",
-                json!({ "config": config, "entered": { "password": password, "remember": true } }),
-            );
-            assert_eq!(answer, Ok(json!(true)));
-        }
-
-        /// Saves a password in the edit dialog of the encoder.
-        fn save_password(&self, password: &str) {
-            self.invoke(
-                "secret_store",
-                json!({ "secretRef": PASSWORD_REF, "password": password }),
-            )
-            .unwrap();
-        }
-
-        fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
-            let app = mock_builder()
-                .manage(Arc::clone(&self.encoders))
-                .manage(Arc::clone(&self.secrets))
-                .manage(Arc::new(Toasts::new(Arc::clone(&self.store))))
-                .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
-                .build(mock_context(tauri::test::noop_assets()))
-                .expect("mock app builds");
-            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-                .build()
-                .expect("mock webview builds");
-            let request = InvokeRequest {
-                cmd: command.into(),
-                callback: CallbackFn(0),
-                error: CallbackFn(1),
-                url: crate::ipc::WEBVIEW_ORIGIN.parse().unwrap(),
-                body: InvokeBody::Json(args),
-                headers: Default::default(),
-                invoke_key: INVOKE_KEY.to_string(),
-            };
-            // `get_ipc_response` itself waits without a limit.
-            let (answered, answer) = mpsc::channel();
-            thread::spawn(move || answered.send(get_ipc_response(&window, request)));
-            answer
-                .recv_timeout(ANSWER_TIMEOUT)
-                .unwrap_or_else(|err| panic!("no answer from {command}: {err}"))
-                .map(|body| body.deserialize::<Value>().unwrap())
-        }
-
-        fn tap_ids(&self) -> Vec<u64> {
-            self.encoders.audio_engine.as_ref().unwrap().tap_ids()
         }
     }
 
@@ -1184,74 +965,6 @@ pub(crate) mod tests {
         fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
             Ok(())
         }
-    }
-
-    pub(crate) fn config(port: u16, mount: &str) -> StreamConfig {
-        StreamConfig {
-            encoder_id: "main".to_owned(),
-            bitrate_kbps: 128,
-            sample_rate: 44_100,
-            channels: 2,
-            host: "127.0.0.1".to_owned(),
-            port,
-            tls: false,
-            mount: mount.to_owned(),
-            username: None,
-            password_ref: PASSWORD_REF.to_owned(),
-            public_listing: false,
-            stream_name: Some("Test FM".to_owned()),
-            description: None,
-            genre: None,
-            url: None,
-        }
-    }
-
-    /// A source connection to a fake Icecast server: its request head, then the audio.
-    struct Source {
-        head: String,
-        reader: BufReader<TcpStream>,
-    }
-
-    impl Source {
-        fn read(&mut self, count: usize) -> Vec<u8> {
-            let mut bytes = vec![0; count];
-            self.reader.read_exact(&mut bytes).unwrap();
-            bytes
-        }
-
-        /// Whether the source hung up within the read timeout. A source that closes before it read
-        /// the response resets the connection.
-        fn hung_up(mut self) -> bool {
-            let mut rest = Vec::new();
-            match self.reader.read_to_end(&mut rest) {
-                Ok(_) => true,
-                Err(err) => err.kind() == std::io::ErrorKind::ConnectionReset,
-            }
-        }
-    }
-
-    /// Answers the first source with `status_line` and hands it over.
-    fn fake_icecast(status_line: &'static str) -> (u16, mpsc::Receiver<Source>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (sources, accepted) = mpsc::channel();
-        thread::spawn(move || {
-            let (connection, _) = listener.accept().unwrap();
-            // Set while the connection is open: macOS refuses it on one the peer has closed.
-            connection
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(connection);
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                if reader.read_line(&mut head).unwrap() == 0 {
-                    return;
-                }
-            }
-            write!(reader.get_mut(), "{status_line}\r\n\r\n").unwrap();
-            let _ = sources.send(Source { head, reader });
-        });
-        (port, accepted)
     }
 
     /// Answers the first source with `first` and hangs up on it, and every later one with `later`.
@@ -1291,9 +1004,6 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(10));
         }
     }
-
-    const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
-    const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The next messages that are not the meters of the deck, which the engine publishes on its own.
     async fn encoder_messages(subscription: &Subscription) -> Vec<StoreMessage> {
@@ -1408,8 +1118,8 @@ pub(crate) mod tests {
     #[test]
     fn the_too_many_toast_has_its_text_in_every_language() {
         for messages in [
-            include_str!("../../ui/messages/en.json"),
-            include_str!("../../ui/messages/nl.json"),
+            include_str!("../../../apps/desktop/ui/messages/en.json"),
+            include_str!("../../../apps/desktop/ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
             assert!(
@@ -1419,15 +1129,6 @@ pub(crate) mod tests {
                     .contains("{max}")
             );
         }
-    }
-
-    pub(crate) fn open_toasts(store: &Store) -> Value {
-        snapshot_entry(
-            store,
-            streamline_core::toasts::INSTANCE,
-            streamline_core::toasts::INTERFACE,
-        )["open"]
-            .clone()
     }
 
     #[test]
@@ -1700,73 +1401,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// The request head of the stream after a start.
-    fn head_of_a_start(host: &Host, entered_password: Option<&str>) -> String {
-        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
-        host.begin(config(port, "/live"), entered_password).unwrap();
-        sources.recv_timeout(SOURCE_TIMEOUT).unwrap().head
-    }
-
-    #[test]
-    fn a_restart_goes_on_with_the_entered_password_until_another_is_saved() {
-        let host = host();
-        head_of_a_start(&host, Some("hackme"));
-
-        for restart in ["the first restart", "the second restart"] {
-            let head = head_of_a_start(&host, None);
-            assert!(head.contains(HACKME_HEADER), "{restart}: {head}");
-        }
-        host.save_password("hackme-saved");
-
-        assert!(!head_of_a_start(&host, None).contains(HACKME_HEADER));
-    }
-
-    #[test]
-    fn a_restart_goes_on_with_the_entered_password_until_another_is_kept_in_memory() {
-        let host = host();
-        head_of_a_start(&host, Some("hackme"));
-
-        host.invoke(
-            "secret_keep_in_memory",
-            json!({ "secretRef": PASSWORD_REF, "password": "hackme-kept" }),
-        )
-        .unwrap();
-
-        assert!(!head_of_a_start(&host, None).contains(HACKME_HEADER));
-    }
-
-    #[test]
-    fn a_password_that_is_saved_for_another_encoder_leaves_the_entered_one_alone() {
-        let host = host();
-        head_of_a_start(&host, Some("hackme"));
-
-        host.invoke(
-            "secret_store",
-            json!({ "secretRef": "encoder:second", "password": "hackme-second" }),
-        )
-        .unwrap();
-
-        assert!(head_of_a_start(&host, None).contains(HACKME_HEADER));
-    }
-
     #[test]
     fn a_restart_with_an_entered_password_does_not_wait_on_the_keychain() {
         let (unlock, prompt) = mpsc::channel();
         let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
         // Dropped before the host, which waits for a stream that hangs on the prompt.
         let _unlock = unlock;
-        head_of_a_start(&host, Some("hackme"));
+        host.head_of_a_start(Some("hackme"));
 
-        assert!(head_of_a_start(&host, None).contains(HACKME_HEADER));
+        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
     }
 
     #[test]
     fn a_restart_goes_on_with_the_entered_password_when_an_older_one_is_stored() {
         let host = host();
         host.store_password("hackme-old");
-        head_of_a_start(&host, Some("hackme"));
+        host.head_of_a_start(Some("hackme"));
 
-        assert!(head_of_a_start(&host, None).contains(HACKME_HEADER));
+        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
     }
 
     #[test]
@@ -1777,7 +1429,7 @@ pub(crate) mod tests {
         sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
         host.encoders.stop("main");
 
-        assert!(head_of_a_start(&host, None).contains(HACKME_HEADER));
+        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
         let second = StreamConfig {
             encoder_id: "second".to_owned(),
             password_ref: "encoder:second".to_owned(),
@@ -1800,20 +1452,6 @@ pub(crate) mod tests {
         let open = open_toasts(&host.store).to_string();
         assert!(!open.contains("secret_not_stored"), "{open}");
         assert!(!format!("{:?}", snapshot(&host.store)).contains("hackme"));
-    }
-
-    #[test]
-    fn a_password_that_is_saved_replaces_the_remembered_one() {
-        let host = host();
-        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
-        host.start_and_remember(config(port, "/live"), "hackme");
-        sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
-
-        host.save_password("hackme-saved");
-
-        assert!(!head_of_a_start(&host, None).contains(HACKME_HEADER));
-        host.encoders.stop("main");
-        assert!(!head_of_a_start(&host, None).contains(HACKME_HEADER));
     }
 
     #[test]
@@ -1857,7 +1495,7 @@ pub(crate) mod tests {
             status(&host.store, "main")["state"] == "failed"
         });
 
-        assert!(head_of_a_start(&host, None).contains(HACKME_HEADER));
+        assert!(host.head_of_a_start(None).contains(HACKME_HEADER));
     }
 
     #[test]
@@ -1906,30 +1544,6 @@ pub(crate) mod tests {
         assert_eq!(answer, Ok(json!(false)), "it did not start");
         assert_eq!(status(&host.store, "main")["state"], "stopped");
         assert_eq!(status(&host.store, "main")["lastError"], Value::Null);
-    }
-
-    /// The `streamline:encoder@1` state of an encoder, from a new subscriber's snapshot.
-    pub(crate) fn status(store: &Store, encoder_id: &str) -> Value {
-        snapshot_entry(store, encoder_id, STATUS_INTERFACE)
-    }
-
-    fn snapshot(store: &Store) -> Option<StoreMessage> {
-        let messages = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(store.subscribe(1).messages());
-        messages.into_iter().next()
-    }
-
-    fn snapshot_entry(store: &Store, instance: &str, interface: &str) -> Value {
-        match snapshot(store) {
-            Some(StoreMessage::Snapshot { entries, .. }) => entries
-                .into_iter()
-                .find(|entry| entry.instance == instance && entry.interface == interface)
-                .map(|entry| Value::Object(entry.state))
-                .unwrap_or_default(),
-            other => panic!("expected a snapshot, got {other:?}"),
-        }
     }
 
     #[test]
@@ -2170,59 +1784,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn at_quit_the_app_stops_its_encoders_and_its_engine() {
-        let host = host_with(false);
-        host.store_password("hackme");
-        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = silent_server.local_addr().unwrap().port();
-        let store = Arc::new(Store::new(1));
-        let lifecycle = Lifecycle::new();
-        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let health = Arc::new(Health::new(Arc::clone(&store)));
-        let audio_engine = crate::audio::start(
-            Ok(Backend::Null),
-            AudioHost::Auto,
-            None,
-            &store,
-            &toasts,
-            &health,
-        );
-        crate::stop_audio_at_quit(&lifecycle, audio_engine.clone());
-        let encoders = crate::start_encoders(
-            &lifecycle,
-            Encoders::new(
-                audio_engine,
-                Arc::clone(&host.secrets),
-                health,
-                toasts,
-                Arc::new(OnAir::new(Arc::clone(&store))),
-                store,
-                host.runtime.handle().clone(),
-            ),
-        );
-        let _entered = host.runtime.enter();
-        encoders.start(config(port, "/live"), None).unwrap();
-
-        lifecycle.shutdown();
-
-        assert!(!encoders.is_running("main"));
-        assert_eq!(
-            encoders.start(config(port, "/live"), None).err(),
-            Some(EncoderError::Quitting)
-        );
-        assert_eq!(
-            encoders
-                .audio_engine
-                .as_ref()
-                .unwrap()
-                .add_tap(99)
-                .err()
-                .unwrap(),
-            "the audio engine has stopped"
-        );
-    }
-
     /// The mounts the Icecast test server lists with a live source.
     fn live_mounts(icecast: &streamline_test_servers::Icecast) -> Vec<String> {
         let mut connection = TcpStream::connect((icecast.host.as_str(), icecast.port)).unwrap();
@@ -2267,41 +1828,5 @@ pub(crate) mod tests {
         wait_until("the mount to go away", || {
             !live_mounts(&icecast).contains(&mount)
         });
-    }
-
-    #[test]
-    fn the_webview_starts_and_stops_a_stream_and_reads_why_it_was_refused() {
-        let host = host();
-        host.store_password("hackme");
-        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
-        let mut config = json!({
-            "encoderId": "main",
-            "bitrateKbps": 128,
-            "sampleRate": 48000,
-            "channels": 2,
-            "host": "127.0.0.1",
-            "port": port,
-            "tls": false,
-            "mount": "no-slash",
-            "passwordRef": PASSWORD_REF,
-            "publicListing": false
-        });
-
-        let refused = host.invoke("encoder_start", json!({ "config": config }));
-        config["mount"] = json!("/live");
-        let started = host.invoke("encoder_start", json!({ "config": config }));
-        let running = host.encoders.is_running("main");
-        let stopped = host.invoke("encoder_stop", json!({ "encoderId": "main" }));
-
-        assert_eq!(
-            refused.unwrap_err(),
-            json!({"kind": "invalid", "fields": [
-                {"field": "mount", "error": {"kind": "invalidMount"}}
-            ]})
-        );
-        assert_eq!(started, Ok(json!(true)));
-        assert!(running);
-        assert_eq!(stopped, Ok(Value::Null));
-        assert!(!host.encoders.is_running("main"));
     }
 }

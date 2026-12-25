@@ -5,15 +5,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use streamline_broadcast::encoders::{
+    EncoderError, EncoderFieldError, Encoders, StreamConfig, encoder_config, encoder_field, failed,
+    invalid_fields,
+};
 use streamline_core::secrets::Secrets;
 use streamline_db::encoder_configs::{self, EncoderConfig};
 use streamline_db::{Connection, Writer};
 use tauri::State;
 
-use crate::encoders::{
-    EncoderError, EncoderFieldError, Encoders, StreamConfig, blocking, encoder_config,
-    encoder_field, failed, invalid_fields,
-};
+use crate::encoder_commands::blocking;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -156,12 +157,12 @@ mod tests {
     use std::net::TcpListener;
 
     use serde_json::{Value, json};
+    use streamline_broadcast::test_host::{Host, PASSWORD_REF, config, host, status};
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
 
     use super::*;
-    use crate::encoders::tests::{Host, PASSWORD_REF, config, host, status};
 
     fn configs(host: &Host) -> EncoderConfigs {
         EncoderConfigs::new(

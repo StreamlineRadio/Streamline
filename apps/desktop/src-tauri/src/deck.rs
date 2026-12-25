@@ -924,15 +924,13 @@ fn now_ms() -> u64 {
 pub(crate) mod tests {
     use std::time::Instant;
 
-    use streamline_audio::backend::Backend;
-    use streamline_core::health::Health;
-    use streamline_core::settings::AudioHost;
+    use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::test_host::null_engine;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
     use streamline_media::{Clock, ReadGate};
 
     use super::*;
-    use crate::audio::{self, AudioEngine};
 
     /// The id of the deck's window, which is its instance in the store.
     const INSTANCE: &str = "deck-a";
@@ -1017,7 +1015,7 @@ pub(crate) mod tests {
         runtime: tokio::runtime::Runtime,
         store: Arc<Store>,
         deck: Arc<DeckControl>,
-        engine: Arc<AudioEngine>,
+        engine: RunningEngine,
         subscription: Subscription,
     }
 
@@ -1034,7 +1032,6 @@ pub(crate) mod tests {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::new(1));
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-            let health = Health::new(Arc::clone(&store));
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_time()
@@ -1049,15 +1046,7 @@ pub(crate) mod tests {
                 cache_dir: directory.path().join("cache"),
             });
             let deck = Arc::new(DeckControl::new(shared, INSTANCE, "A", media_deck));
-            let engine = audio::start(
-                Ok(Backend::Null),
-                AudioHost::Auto,
-                None,
-                &store,
-                &toasts,
-                &health,
-            )
-            .unwrap();
+            let engine = null_engine(&store, &toasts);
             let player = engine.new_player(INSTANCE, deck.player());
             engine.set_players(vec![player.clone()]);
             let subscription = store.subscribe(QUEUE_CAPACITY);

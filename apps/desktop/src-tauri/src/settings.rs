@@ -4,11 +4,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use streamline_broadcast::audio::{self, AudioEngine};
 use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
 use streamline_core::toasts::Toasts;
 use tauri::State;
-
-use crate::audio::{self, AudioEngine};
 
 /// The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered.
 #[tauri::command]
@@ -86,8 +85,8 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use streamline_audio::backend::Backend;
-    use streamline_core::health::Health;
+    use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::test_host::null_engine;
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage};
     use streamline_core::toasts::{self, Toasts};
@@ -113,18 +112,13 @@ mod tests {
         )
     }
 
-    fn main_window(dir: &TempDir) -> WebviewWindow<MockRuntime> {
+    /// The engine runs until the test drops it.
+    fn main_window(dir: &TempDir) -> (WebviewWindow<MockRuntime>, RunningEngine) {
         let store = Arc::new(Store::new(1));
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let audio_engine = crate::audio::start(
-            Ok(Backend::Null),
-            AudioHost::Auto,
-            None,
-            &store,
-            &toasts,
-            &Health::new(Arc::clone(&store)),
-        );
-        window_with(dir, audio_engine, toasts)
+        let audio_engine = null_engine(&store, &toasts);
+        let window = window_with(dir, Some(Arc::clone(&audio_engine)), toasts);
+        (window, audio_engine)
     }
 
     fn window_with(
@@ -167,7 +161,7 @@ mod tests {
     #[test]
     fn the_webview_reads_the_defaults_and_its_own_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let window = main_window(&dir);
+        let (window, _audio_engine) = main_window(&dir);
 
         let clock = invoke(&window, "settings_get", json!({"key": "audio.clock"}));
         let answer = invoke(
@@ -195,7 +189,7 @@ mod tests {
     #[test]
     fn only_linux_offers_a_choice_of_audio_hosts() {
         let dir = tempfile::tempdir().unwrap();
-        let window = main_window(&dir);
+        let (window, _audio_engine) = main_window(&dir);
 
         let hosts = invoke(&window, "audio_hosts", json!({}));
 
@@ -209,7 +203,7 @@ mod tests {
     #[test]
     fn the_webview_picks_an_audio_host_and_reads_it_back() {
         let dir = tempfile::tempdir().unwrap();
-        let window = main_window(&dir);
+        let (window, _audio_engine) = main_window(&dir);
 
         let default = invoke(&window, "settings_get", json!({"key": "audio.host"}));
         let set = invoke(
@@ -311,7 +305,7 @@ mod tests {
     #[test]
     fn the_webview_gets_a_typed_error_for_a_value_outside_the_range() {
         let dir = tempfile::tempdir().unwrap();
-        let window = main_window(&dir);
+        let (window, _audio_engine) = main_window(&dir);
 
         let too_small = invoke(
             &window,
@@ -352,7 +346,7 @@ mod tests {
     #[test]
     fn the_webview_cannot_name_a_key_outside_the_list_or_send_a_value_that_is_no_setting() {
         let dir = tempfile::tempdir().unwrap();
-        let window = main_window(&dir);
+        let (window, _audio_engine) = main_window(&dir);
 
         for (command, args) in [
             ("settings_get", json!({"key": "firstRunComplete"})),

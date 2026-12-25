@@ -1,11 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod audio;
 mod clipboard;
 mod deck;
 mod decks;
+mod encoder_commands;
 mod encoder_configs;
-mod encoders;
 mod file_drop;
 mod first_run;
 #[cfg(target_os = "linux")]
@@ -14,9 +13,9 @@ mod ipc;
 mod layouts;
 mod library;
 mod lifecycle;
-mod local_output;
 mod native_quit;
 mod navigation;
+mod output_commands;
 mod plugin_discovery;
 mod plugins;
 mod second_launch;
@@ -26,8 +25,6 @@ mod security_tests;
 #[cfg(target_os = "linux")]
 mod select_popup;
 mod settings;
-#[cfg(debug_assertions)]
-mod slow_sink;
 mod state;
 mod system;
 mod ui_messages;
@@ -40,6 +37,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_audio::backend::Backend;
+#[cfg(debug_assertions)]
+use streamline_broadcast::audio::AudioEngine;
+use streamline_broadcast::audio::{self, RunningEngine};
+use streamline_broadcast::encoders::Encoders;
+#[cfg(debug_assertions)]
+use streamline_broadcast::slow_sink::SlowSink;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::launch::LaunchRequests;
@@ -61,15 +64,11 @@ use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
 use tauri::Manager;
 
-use crate::audio::AudioEngine;
 use crate::deck::DeckShared;
 use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
-use crate::encoders::Encoders;
 use crate::file_drop::DroppedFiles;
 use crate::plugin_discovery::PluginDiscovery;
-#[cfg(debug_assertions)]
-use crate::slow_sink::SlowSink;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -183,7 +182,7 @@ fn main() {
         )
         .expect("the library loads"),
     );
-    let audio_engine = audio::start(
+    let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
         settings
@@ -194,9 +193,15 @@ fn main() {
         &toasts,
         &health,
     );
-    stop_audio_at_quit(&lifecycle, audio_engine.clone());
+    let audio_engine = running_engine.as_deref().cloned();
+    stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
-        audio::follow_output(&lifecycle, audio_engine, Arc::clone(&settings));
+        audio::follow_output(
+            &lifecycle,
+            audio_engine,
+            Arc::clone(&settings),
+            runtime.handle(),
+        );
     }
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {
@@ -350,11 +355,9 @@ fn main() {
 }
 
 /// Stops the engine at quit, after the encoders.
-fn stop_audio_at_quit(lifecycle: &Lifecycle, audio_engine: Option<Arc<AudioEngine>>) {
+fn stop_audio_at_quit(lifecycle: &Lifecycle, running_engine: Option<RunningEngine>) {
     lifecycle.on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", move || {
-        if let Some(audio_engine) = audio_engine {
-            audio_engine.stop();
-        }
+        drop(running_engine)
     });
 }
 
@@ -487,6 +490,9 @@ fn store_epoch() -> u32 {
 mod tests {
     use std::sync::mpsc;
 
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_host::null_engine;
+
     use super::*;
 
     #[test]
@@ -528,26 +534,17 @@ mod tests {
         assert!(assert_no_alloc::violation_count() > before);
     }
 
-    #[cfg(debug_assertions)]
-    fn null_engine() -> Option<Arc<AudioEngine>> {
-        use streamline_core::toasts::Toasts;
-
-        let store = Arc::new(Store::new(1));
-        audio::start(
-            Ok(Backend::Null),
-            streamline_core::settings::AudioHost::Auto,
-            None,
-            &store,
-            &Arc::new(Toasts::new(Arc::clone(&store))),
-            &Health::new(Arc::clone(&store)),
-        )
-    }
-
     #[test]
     #[cfg(debug_assertions)]
     fn dev_inspect_reads_the_engine_and_breaks_its_device_and_the_stream_sinks() {
-        let slow_sink = SlowSink::default();
-        let hooks = dev_inspect_hooks(null_engine(), slow_sink, dropped_files(), Arc::default());
+        let store = Arc::new(Store::new(1));
+        let audio_engine = null_engine(&store, &Arc::new(Toasts::new(Arc::clone(&store))));
+        let hooks = dev_inspect_hooks(
+            Some(Arc::clone(&audio_engine)),
+            SlowSink::default(),
+            dropped_files(),
+            Arc::default(),
+        );
 
         let stats = hooks.engine_stats.unwrap()();
         let dropped = hooks.drop_device.unwrap()("alsa:hw:0,0");

@@ -5,6 +5,7 @@
 
 use std::io;
 use std::mem;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -32,6 +33,7 @@ use streamline_core::lifecycle::Lifecycle;
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
+use tokio::runtime::Handle;
 
 use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToStore};
 
@@ -62,6 +64,26 @@ pub struct AudioEngine {
     output_volume: OutputVolume,
     toasts: Arc<Toasts>,
     parts: Mutex<Option<Parts>>,
+}
+
+/// The engine as `start` returns it. Dropping it stops the engine, also while others still hold the
+/// `Arc`. A test can't leave its engine running that way, not even when it fails: a mock Tauri app
+/// never frees what it manages, and on macOS the real-time threads of enough engines leave no core
+/// for the other tests.
+pub struct RunningEngine(Arc<AudioEngine>);
+
+impl Deref for RunningEngine {
+    type Target = Arc<AudioEngine>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for RunningEngine {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 struct Parts {
@@ -170,7 +192,7 @@ pub fn start(
     store: &Arc<Store>,
     toasts: &Arc<Toasts>,
     health: &Health,
-) -> Option<Arc<AudioEngine>> {
+) -> Option<RunningEngine> {
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
         AudioEngine::start(backend, host, output_device, store, Arc::clone(toasts))
     });
@@ -181,7 +203,7 @@ fn report_start(
     started: Result<(AudioEngine, Option<HostFallback>), StartFailure>,
     toasts: &Toasts,
     health: &Health,
-) -> Option<Arc<AudioEngine>> {
+) -> Option<RunningEngine> {
     match started {
         Ok((audio_engine, host_fallback)) => {
             if let Some(host_fallback) = host_fallback {
@@ -189,7 +211,7 @@ fn report_start(
             }
             let stats = audio_engine.stats.clone();
             health.set_engine(move || stats.snapshot().into());
-            Some(Arc::new(audio_engine))
+            Some(RunningEngine(Arc::new(audio_engine)))
         }
         Err(failure) => {
             tracing::error!(
@@ -237,6 +259,7 @@ pub fn follow_output(
     lifecycle: &Lifecycle,
     audio_engine: &Arc<AudioEngine>,
     settings: Arc<Settings>,
+    runtime: &Handle,
 ) {
     let stored_volume = settings.audio_output_volume().expect("the settings load");
     audio_engine
@@ -253,7 +276,7 @@ pub fn follow_output(
     let mut volume_to_store = VolumeToStore::new(stored_volume);
     let mut store_failed = false;
     let audio_engine = Arc::downgrade(audio_engine);
-    tauri::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -267,7 +290,7 @@ pub fn follow_output(
                 OutputLook::Retry(lost) => {
                     let retrying = Arc::clone(&audio_engine);
                     // Listing and opening devices wait on the audio host.
-                    let retried = tauri::async_runtime::spawn_blocking(move || {
+                    let retried = tokio::task::spawn_blocking(move || {
                         retrying.retry_output(lost.as_ref(), Instant::now());
                     })
                     .await;
@@ -278,8 +301,7 @@ pub fn follow_output(
             }
             if volume_to_store.after(audio_engine.output_volume.get()) {
                 let volume_store = Arc::clone(&volume_store);
-                let stored =
-                    tauri::async_runtime::spawn_blocking(move || volume_store.store()).await;
+                let stored = tokio::task::spawn_blocking(move || volume_store.store()).await;
                 match stored {
                     Ok(Ok(volume)) => {
                         volume_to_store.stored(volume);
@@ -685,12 +707,12 @@ impl AudioEngine {
         self.lock()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn host(&self) -> Option<AudioHost> {
         self.lock().as_ref().map(|parts| parts.host)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn tap_ids(&self) -> Vec<u64> {
         self.lock()
             .as_ref()
@@ -844,7 +866,7 @@ mod tests {
         }
     }
 
-    fn start_on(host: &Host, backend: Result<Backend, UnknownBackend>) -> Option<Arc<AudioEngine>> {
+    fn start_on(host: &Host, backend: Result<Backend, UnknownBackend>) -> Option<RunningEngine> {
         start(
             backend,
             AudioHost::Auto,
@@ -868,8 +890,8 @@ mod tests {
 
     fn messages(language: &str) -> Value {
         let messages = match language {
-            "en" => include_str!("../../ui/messages/en.json"),
-            "nl" => include_str!("../../ui/messages/nl.json"),
+            "en" => include_str!("../../../apps/desktop/ui/messages/en.json"),
+            "nl" => include_str!("../../../apps/desktop/ui/messages/nl.json"),
             _ => unreachable!(),
         };
         serde_json::from_str(messages).unwrap()
@@ -1077,7 +1099,7 @@ mod tests {
 
     /// The null backend has no devices, so a device opened by hand and failed through the clock
     /// stands in for a card the system reported gone, and it is never listed again.
-    fn engine_with_a_gone_device(host: &Host, lost_at: Instant) -> Arc<AudioEngine> {
+    fn engine_with_a_gone_device(host: &Host, lost_at: Instant) -> RunningEngine {
         let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
         audio_engine
             .lock()
@@ -1157,7 +1179,7 @@ mod tests {
     }
 
     /// The null backend opens no device, so this stands in for a start that found none.
-    fn engine_without_a_device_at_start(host: &Host, started_at: Instant) -> Arc<AudioEngine> {
+    fn engine_without_a_device_at_start(host: &Host, started_at: Instant) -> RunningEngine {
         let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
         audio_engine
             .lock()
@@ -1472,7 +1494,7 @@ mod tests {
         assert_eq!(open_toasts(&host.store)[0]["messageKey"], REOPEN_FAILED);
     }
 
-    fn engine_with_a_playing_headset(host: &Host) -> Arc<AudioEngine> {
+    fn engine_with_a_playing_headset(host: &Host) -> RunningEngine {
         let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
         audio_engine
             .lock()
@@ -1561,7 +1583,7 @@ mod tests {
     }
 
     /// A device that has gone quiet, which is all PipeWire shows of one that was unplugged.
-    fn engine_with_a_stalled_device(host: &Host) -> Arc<AudioEngine> {
+    fn engine_with_a_stalled_device(host: &Host) -> RunningEngine {
         let audio_engine = start_on(host, Ok(Backend::Null)).unwrap();
         audio_engine
             .lock()
@@ -1986,7 +2008,7 @@ mod tests {
     }
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
-    fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> AudioEngine {
+    fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
         let master = MasterHandle::default();
         let positions = Positions::default();
         let (fan_out, levels) = start_fan_out(&host.store, &positions).unwrap();
@@ -2000,7 +2022,7 @@ mod tests {
         let sink = engine
             .output_sink(Backend::Null, Arc::clone(&clock_state))
             .unwrap();
-        AudioEngine {
+        RunningEngine(Arc::new(AudioEngine {
             backend: Backend::Null,
             store: Arc::clone(&host.store),
             stats: engine.stats_handle(),
@@ -2021,7 +2043,7 @@ mod tests {
                 positions,
                 taps: Vec::new(),
             })),
-        }
+        }))
     }
 
     #[test]
@@ -2370,6 +2392,33 @@ mod tests {
         let after_it_left = audio_engine.new_player("deck-a", silent_player());
 
         assert_eq!(after_it_left.meter(), "node-2");
+    }
+
+    #[test]
+    fn the_engine_stops_when_what_start_returned_goes_also_while_others_hold_the_engine() {
+        let host = host();
+        let running_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let audio_engine = Arc::clone(&running_engine);
+        wait_until("blocks", || blocks(&audio_engine) > 10);
+
+        drop(running_engine);
+
+        assert_eq!(audio_engine.add_tap(0).err(), Some(STOPPED.to_owned()));
+    }
+
+    #[test]
+    fn a_test_that_fails_stops_its_engine() {
+        let (hold, held) = std::sync::mpsc::channel();
+
+        let failed_test = thread::spawn(move || {
+            let running_engine = start_on(&host(), Ok(Backend::Null)).unwrap();
+            hold.send(Arc::clone(&running_engine)).unwrap();
+            std::panic::resume_unwind(Box::new("the test failed"));
+        });
+
+        assert!(failed_test.join().is_err());
+        let audio_engine: Arc<AudioEngine> = held.recv().unwrap();
+        assert_eq!(audio_engine.add_tap(0).err(), Some(STOPPED.to_owned()));
     }
 
     #[test]

@@ -1,0 +1,38 @@
+[package]
+name = "streamline-broadcast"
+description = "What puts the sound on air: the audio engine, the Local Output and the encoders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Adds `test_host`, the engine, encoders and fake server that the tests here and in the app start.
+# The app turns it on through its dev-dependency, and never ships it.
+test-hooks = ["dep:tempfile"]
+
+[dependencies]
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+specta-typescript = "=0.0.16"
+streamline-audio = { path = "../audio" }
+streamline-core = { path = "../core" }
+streamline-db = { path = "../db" }
+streamline-encode = { path = "../encode" }
+streamline-stream = { path = "../stream" }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+streamline-media = { path = "../media" }
+streamline-test-servers = { path = "../../dev/test-servers" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

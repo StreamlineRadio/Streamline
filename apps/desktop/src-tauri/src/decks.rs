@@ -6,11 +6,11 @@ use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use streamline_audio::playhead::DECK_INTERFACE;
+use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
 use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
-use crate::audio::{AudioEngine, EnginePlayer};
 use crate::deck::{self, DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
 
 /// The letters from A to Z.
@@ -249,10 +249,9 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value, json};
-    use streamline_audio::backend::Backend;
-    use streamline_core::health::Health;
+    use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
-    use streamline_core::settings::AudioHost;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
@@ -260,7 +259,6 @@ pub(crate) mod tests {
     use tokio::sync::oneshot::{self, error::RecvError};
 
     use super::*;
-    use crate::audio;
     use crate::deck::tests::{add_song, fixture, long_song};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -273,7 +271,7 @@ pub(crate) mod tests {
         runtime: tokio::runtime::Runtime,
         store: Arc<Store>,
         pub(crate) layouts: Layouts,
-        engine: Arc<AudioEngine>,
+        engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
         subscription: Subscription,
     }
@@ -331,15 +329,7 @@ pub(crate) mod tests {
                 SAVE_DEBOUNCE,
             )
             .unwrap();
-            let engine = audio::start(
-                Ok(Backend::Null),
-                AudioHost::Auto,
-                None,
-                &store,
-                &toasts,
-                &Health::new(Arc::clone(&store)),
-            )
-            .unwrap();
+            let engine = null_engine(&store, &toasts);
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),
                 toasts,

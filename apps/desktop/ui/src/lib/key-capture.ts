@@ -15,6 +15,9 @@ const NON_TEXT_INPUT_TYPES = new Set([
 /** Space and F1 to F24. */
 const CAPTURED_CODES = /^(Space|F([1-9]|1\d|2[0-4]))$/;
 
+/** The controls that a browser only operates with Space, so without it they need Enter. */
+const SPACE_ONLY_INPUT_TYPES = new Set(['checkbox', 'radio']);
+
 /** Whether the user types text into `element`, or into an element around it. */
 export function isTextField(element: EventTarget | null): boolean {
 	if (!(element instanceof HTMLElement)) return false;
@@ -25,10 +28,13 @@ export function isTextField(element: EventTarget | null): boolean {
 	return editable !== null && editable.getAttribute('contenteditable') !== 'false';
 }
 
+function hasModifier(event: KeyboardEvent): boolean {
+	return event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+}
+
 /** Space and the F-keys, without a modifier: Shift+F10 stays the key for a context menu. */
 export function isCapturedKey(event: KeyboardEvent): boolean {
-	const hasModifier = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
-	return !hasModifier && CAPTURED_CODES.test(event.code);
+	return !hasModifier(event) && CAPTURED_CODES.test(event.code);
 }
 
 /** Ctrl+A, or Cmd+A on a Mac, which selects all the text of the page. */
@@ -41,11 +47,21 @@ export function isSelectAllKey(event: KeyboardEvent): boolean {
 	);
 }
 
+/** Enter on a focused checkbox, switch or radio button clicks it, as Space does in a browser. */
+function clickOnEnter(event: KeyboardEvent) {
+	const { key, target } = event;
+	if (key !== 'Enter' || hasModifier(event) || event.defaultPrevented) return;
+	if (!(target instanceof HTMLInputElement) || !SPACE_ONLY_INPUT_TYPES.has(target.type)) return;
+	// Also while the key is held, or Enter would submit the form around the control.
+	event.preventDefault();
+	if (!event.repeat) target.click();
+}
+
 /**
  * Keeps Space, the F-keys and Ctrl or Cmd+A from the page, in this window, unless a text field has
  * the focus: the webview then does not reload on F5, a focused button does not press on Space and
- * the page does not select its text. The hotkeys of the app (HK) take the keys from here. Returns
- * the function that stops it.
+ * the page does not select its text. The hotkeys of the app (HK) take the keys from here. What only
+ * Space would operate takes Enter instead. Returns the function that stops it.
  */
 export function captureAppKeys(): () => void {
 	const capture = (event: KeyboardEvent) => {
@@ -54,5 +70,10 @@ export function captureAppKeys(): () => void {
 		}
 	};
 	window.addEventListener('keydown', capture, { capture: true });
-	return () => window.removeEventListener('keydown', capture, { capture: true });
+	// Not in the capture phase: a control that does something of its own with Enter comes first.
+	window.addEventListener('keydown', clickOnEnter);
+	return () => {
+		window.removeEventListener('keydown', capture, { capture: true });
+		window.removeEventListener('keydown', clickOnEnter);
+	};
 }

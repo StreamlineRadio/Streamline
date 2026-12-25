@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureAppKeys, isCapturedKey, isSelectAllKey, isTextField } from './key-capture';
 
 /** Whether the app took the key: dispatching returns false when something prevented the default. */
@@ -254,5 +254,101 @@ describe('captureAppKeys', () => {
 
 		expect(pressKey(document.body, 'Space')).toBe(false);
 		expect(pressKey(document.body, 'F5')).toBe(false);
+	});
+});
+
+describe('captureAppKeys and Enter', () => {
+	let stopCapturing: () => void;
+
+	beforeEach(() => {
+		stopCapturing = captureAppKeys();
+	});
+
+	afterEach(() => {
+		stopCapturing();
+		document.body.innerHTML = '';
+	});
+
+	const CHECKBOX = '<input type="checkbox" />';
+	const SWITCH = '<input type="checkbox" role="switch" />';
+	const RADIO = '<input type="radio" name="choice" />';
+
+	const pressEnter = (target: EventTarget, init: KeyboardEventInit = {}) =>
+		pressKey(target, 'Enter', { key: 'Enter', ...init });
+
+	it.each([
+		['a checkbox', CHECKBOX],
+		['a switch', SWITCH]
+	])('turns %s on and off again, as a click does', (_name, markup) => {
+		const control = focused(markup) as HTMLInputElement;
+		const changed = vi.fn(() => control.checked);
+		control.addEventListener('change', changed);
+
+		expect(pressEnter(control)).toBe(true);
+		expect(control.checked).toBe(true);
+		expect(pressEnter(control)).toBe(true);
+
+		expect(control.checked).toBe(false);
+		expect(changed.mock.results.map(({ value }) => value)).toEqual([true, false]);
+	});
+
+	it('chooses a radio button', () => {
+		const radio = focused(RADIO) as HTMLInputElement;
+
+		expect(pressEnter(radio)).toBe(true);
+
+		expect(radio.checked).toBe(true);
+	});
+
+	/** A held Enter must not flip it on and off, and must not submit the form around it either. */
+	it('switches once for a key that is held', () => {
+		const control = focused(SWITCH) as HTMLInputElement;
+
+		pressEnter(control);
+		expect(pressEnter(control, { repeat: true })).toBe(true);
+
+		expect(control.checked).toBe(true);
+	});
+
+	it.each([
+		['Ctrl', { ctrlKey: true }],
+		['Alt', { altKey: true }],
+		['Shift', { shiftKey: true }],
+		['Meta', { metaKey: true }]
+	])('leaves Enter to the page while %s is held', (_name, modifiers) => {
+		const control = focused(CHECKBOX) as HTMLInputElement;
+
+		expect(pressEnter(control, modifiers)).toBe(false);
+
+		expect(control.checked).toBe(false);
+	});
+
+	it.each([
+		['a button', '<button type="button">Play</button>'],
+		['a text field', '<input type="text" />'],
+		['a link', '<a href="#a">a</a>'],
+		['a list to choose from', '<select><option>a</option></select>'],
+		['a slider', '<input type="range" />'],
+		['a part of the page', '<div tabindex="0"></div>']
+	])('leaves Enter on %s to the page', (_name, markup) => {
+		expect(pressEnter(focused(markup))).toBe(false);
+	});
+
+	it('leaves a switch alone when the page did something else with Enter', () => {
+		const control = focused(SWITCH) as HTMLInputElement;
+		control.addEventListener('keydown', (event) => event.preventDefault());
+
+		pressEnter(control);
+
+		expect(control.checked).toBe(false);
+	});
+
+	it('does nothing any more once it stops', () => {
+		const control = focused(SWITCH) as HTMLInputElement;
+		stopCapturing();
+
+		expect(pressEnter(control)).toBe(false);
+
+		expect(control.checked).toBe(false);
 	});
 });

@@ -6,10 +6,12 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** The values WebDriver gives these keys. */
-const KEYS = { space: '\uE00D', f5: '\uE035', escape: '\uE00C' };
+const KEYS = { enter: '\uE007', space: '\uE00D', f5: '\uE035', escape: '\uE00C' };
 const VIEW_MENU = '[data-testid="menu-view"]';
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const DIALOG_INPUT = '[role="dialog"] input[type="text"]';
+const SWITCH = '[data-dialog-of="settings-1"] input[role="switch"]';
+const CHECKBOX = '[data-dialog-of="encoders-1"] input[type="checkbox"]';
 
 interface KeyDown {
 	code: string;
@@ -72,6 +74,18 @@ describe('the keys the app captures', () => {
 								zIndex: 1,
 								minimized: false,
 								settingsJson: '{}'
+							},
+							{
+								id: 'settings-1',
+								moduleId: 'com.example.settings',
+								title: '',
+								x: 620,
+								y: 40,
+								width: 320,
+								height: 240,
+								zIndex: 1,
+								minimized: false,
+								settingsJson: '{}'
 							}
 						]
 					}
@@ -129,6 +143,87 @@ describe('the keys the app captures', () => {
 		await waitUntil('the menu to close', () =>
 			run<boolean>(`return document.querySelector('[role="menu"]') === null;`)
 		);
+	});
+
+	describe('a control that a browser operates with Space', () => {
+		const isThere = (selector: string) =>
+			run<boolean>(`return document.querySelector(arguments[0]) !== null;`, selector);
+		const focus = (selector: string) =>
+			run<null>(`document.querySelector(arguments[0]).focus(); return null;`, selector);
+		const isChecked = (selector: string) =>
+			run<boolean>(`return document.querySelector(arguments[0]).checked;`, selector);
+
+		/** Space leaves it as it is, and Enter turns it on and off again. */
+		const takesEnter = async (selector: string) => {
+			await focus(selector);
+			const atFirst = await isChecked(selector);
+
+			await app.ui.typeInFocused(KEYS.space);
+			assert.equal(await isChecked(selector), atFirst, 'Space stays free for hotkeys');
+			await app.ui.typeInFocused(KEYS.enter);
+			assert.equal(await isChecked(selector), !atFirst);
+			await app.ui.typeInFocused(KEYS.enter);
+			assert.equal(await isChecked(selector), atFirst);
+		};
+
+		const closeDialog = async (selector: string) => {
+			await app.ui.typeInFocused(KEYS.escape);
+			await waitUntil('the dialog to close', async () => !(await isThere(selector)));
+		};
+
+		const settingsSay = (line: string) =>
+			waitUntil(`"${line}"`, () =>
+				run<boolean>(
+					`return [...document.querySelectorAll('[data-window-id="settings-1"] li')]
+						.some((item) => item.textContent.trim() === arguments[0]);`,
+					line
+				)
+			);
+
+		it('turns a switch of the settings on and off with Enter, and saves it', async () => {
+			await app.ui.click('[data-window-id="settings-1"] button[title="Settings"]');
+			await waitUntil('the switch', () => isThere(SWITCH));
+
+			await takesEnter(SWITCH);
+			await app.ui.typeInFocused(KEYS.enter);
+			await settingsSay('A switch: true');
+
+			await closeDialog(SWITCH);
+		});
+
+		it('ticks and clears a checkbox with Enter', async () => {
+			await clickButton('Add encoder');
+			await waitUntil('the checkbox', () => isThere(CHECKBOX));
+
+			await takesEnter(CHECKBOX);
+
+			await closeDialog(CHECKBOX);
+		});
+
+		/** No radio button or form with a checkbox is on screen without a server, so the page gets them. */
+		it('chooses a radio button with Enter, and ticks a checkbox without sending its form', async () => {
+			await run(
+				`window.__sent = 0;
+				document.body.insertAdjacentHTML('beforeend',
+					'<form id="probe"><input type="radio"><input type="checkbox"><button>Send</button></form>');
+				document.querySelector('#probe').addEventListener('submit', (event) => {
+					event.preventDefault();
+					window.__sent += 1;
+				});
+				return null;`
+			);
+			try {
+				await focus('#probe input[type="radio"]');
+				await app.ui.typeInFocused(KEYS.enter);
+				assert.equal(await isChecked('#probe input[type="radio"]'), true);
+
+				await takesEnter('#probe input[type="checkbox"]');
+
+				assert.equal(await run<number>('return window.__sent;'), 0);
+			} finally {
+				await run(`document.querySelector('#probe').remove(); return null;`);
+			}
+		});
 	});
 
 	describe('while a text field has the focus', () => {

@@ -79,7 +79,7 @@ struct Entry {
 
 impl Package {
     /// Reads the file and leaves it as it is. That takes as long as the disk does, so it is work
-    /// for the background pool.
+    /// for a background thread.
     pub fn read(path: &Path) -> Result<Package, PackageError> {
         // To open a pipe waits for someone to write to it.
         if !fs::metadata(path).map_err(PackageError::Read)?.is_file() {

@@ -17,6 +17,8 @@ const NUMBER_ERROR = 'Enter a number from 0 to 60, in steps of 0.5.';
 const THOUSANDS_ERROR = 'Type the number without a thousands sign: 1000, not 1,000.';
 const TEXT_ERROR = 'Use at most 20 characters.';
 
+const BACKSPACE = '\uE003';
+
 const SECTION_A = 'section[data-window-id="settings-a"]';
 const DIALOG = dialogsOf('settings-a');
 
@@ -311,6 +313,32 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			invalid: true,
 			description: `seconds ${NUMBER_ERROR}`
 		});
+		assert.deepEqual(await settingsOfWindows(), saved);
+	});
+
+	/** WebKit sends no change event for a text that is back to what the last one had. */
+	it('checks an entry typed back to the same text before a button goes ahead', async () => {
+		await openDialog();
+		const saved = await settingsOfWindows();
+		await focus('A number');
+		await typeOver('99');
+		await app.ui.press(KEYS.tab);
+		await waitUntil(NUMBER_ERROR, async () => (await control('A number')).invalid);
+		await focus('A number');
+		await app.ui.press(KEYS.end);
+		await app.ui.press('9');
+		await app.ui.press(BACKSPACE);
+		assert.deepEqual(await control('A number'), {
+			value: '99',
+			focused: true,
+			invalid: false,
+			description: 'seconds'
+		});
+
+		await clickButton('Use for all windows');
+
+		await waitUntil('the focus back on the field', async () => (await control('A number')).focused);
+		assert.equal((await control('A number')).invalid, true);
 		assert.deepEqual(await settingsOfWindows(), saved);
 	});
 

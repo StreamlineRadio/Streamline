@@ -58,7 +58,7 @@ The other fields depend on the type. A field of another type is refused.
 | `choice` | `choices`: 1 to 50 tables with a `value` of their own and a `label` |
 | `text`   | `maxLength`: 1 to 1000 characters. `default` is one line            |
 
-For a number, `minimum` and `maximum` are from -1000000000 to 1000000000 and `step` is from 0.000001 to 1000000000. `nan` and `inf` are refused. A value has to be `minimum` plus a whole number of steps, so with `minimum = 1` and `step = 2` the values are 1, 3, 5 and so on. A `unit` has 16 characters at most.
+For a number, `minimum` and `maximum` are from -1000000000 to 1000000000 and `step` is from 0.000001 to 1000000000. `nan` and `inf` are refused. The `step` can't be tiny next to the numbers: `minimum` and `maximum` are at most 1000000000000 steps away from 0. With a `maximum` of 1000000000 the smallest `step` is 0.001. A value has to be `minimum` plus a whole number of steps, so with `minimum = 1` and `step = 2` the values are 1, 3, 5 and so on. A `unit` has 16 characters at most.
 
 A module has 50 settings at most.
 

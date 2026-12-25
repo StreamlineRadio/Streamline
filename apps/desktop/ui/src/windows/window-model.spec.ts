@@ -1158,6 +1158,16 @@ describe('WindowModel', () => {
 			expect(savedWindows()).not.toContain('c');
 		});
 
+		it('takes a list and an object that no setting takes off the window it is asked from too', async () => {
+			const model = await modelWith(
+				library('a', '{"showTips":[true],"askBeforeRemoving":{"a":1}}')
+			);
+
+			await model.makeDefault('a', switches('showTips', 'askBeforeRemoving'), true);
+
+			expect(saved('a')).toEqual({});
+		});
+
 		it('takes such a value off also when no window has one that fits', async () => {
 			const model = await modelWith(
 				library('a', '{"showTips":"no"}'),

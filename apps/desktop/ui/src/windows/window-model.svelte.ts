@@ -178,7 +178,8 @@ export class WindowModel {
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
 		const after = parseSettings(source.settingsJson);
 		const unchanged = (everyWindow ? keys : Object.keys(made)).filter(
-			(key) => Object.hasOwn(after, key) && after[key] === before[key]
+			(key) =>
+				Object.hasOwn(after, key) && JSON.stringify(after[key]) === JSON.stringify(before[key])
 		);
 		const others = this.windows.filter(
 			(candidate) =>

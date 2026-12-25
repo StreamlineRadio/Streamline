@@ -46,7 +46,8 @@ export interface WindowSaves {
 /**
  * Whether the value is the minimum plus a whole number of steps, as close as a float can tell, as
  * the host has it. A decimal such as 0.1 isn't exact in binary, and the error grows with the size
- * of the numbers.
+ * of the numbers. The host takes no step so small for its numbers that what is allowed for that
+ * comes near half a step.
  */
 function isOnStep(value: number, minimum: number, step: number) {
 	const steps = (value - minimum) / step;

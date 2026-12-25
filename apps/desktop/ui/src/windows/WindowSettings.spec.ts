@@ -712,6 +712,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 	it('saves once when the field is left and the dialog then closes', async () => {
 		const { unmount } = open({ settings: fields });
 		await enter(field('Greeting'), 'Hey');
+		await fireEvent.blur(field('Greeting'));
 
 		unmount();
 
@@ -786,6 +787,22 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		await fireEvent.click(screen.getByRole('button', { name }));
 
 		expect(action).toHaveBeenCalledOnce();
+	});
+
+	// A browser sends no change event for a text that is back to what the last one had.
+	it('says again what is wrong with an entry typed back to the same text, when the field is left', async () => {
+		open({ settings: fields });
+		await enter(field('Gain'), '99');
+		await fireEvent.input(field('Gain'), { target: { value: '999' } });
+		await fireEvent.input(field('Gain'), { target: { value: '99' } });
+
+		await fireEvent.blur(field('Gain'));
+
+		expect(errorOf(field('Gain'))).toBe(numberError);
+		expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.click(screen.getByRole('button', { name: 'Use for all windows' }));
+		expect(onuseforall).not.toHaveBeenCalled();
+		expect(onchange).not.toHaveBeenCalled();
 	});
 
 	it('writes numbers the way of the language, in the field and in the error', async () => {

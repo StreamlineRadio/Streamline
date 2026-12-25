@@ -29,10 +29,12 @@ const MAX_CHOICES: usize = 50;
 /// In characters, and in every language.
 const MAX_UNIT_LENGTH: usize = 16;
 const MAX_TEXT_LENGTH: u32 = 1000;
-/// Of the minimum and the maximum of a number. Within it a float still tells two values apart that
-/// are the smallest step apart.
+/// Of the minimum and the maximum of a number.
 const NUMBER_RANGE: RangeInclusive<f64> = -1e9..=1e9;
 const STEP_RANGE: RangeInclusive<f64> = 1e-6..=1e9;
+/// The most steps between 0 and the minimum or maximum that is further from it. A float holds about
+/// 15 digits: with many more steps it can't tell a value between two steps from one on a step.
+const MAX_STEPS: f64 = 1e12;
 
 /// From the size below which the window manager doesn't let a window shrink.
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
@@ -274,6 +276,13 @@ impl SettingInManifest {
                 "`minimum` is {minimum}, above `maximum`, which is {maximum}"
             ));
         }
+        let largest = minimum.abs().max(maximum.abs());
+        let least = largest / MAX_STEPS;
+        if step < least {
+            return Err(format!(
+                "`step` is {step}, too small for numbers as large as {largest}: it has to be at least {least}"
+            ));
+        }
         let default = match self.default {
             DefaultInManifest::Whole(default) => default as f64,
             DefaultInManifest::Number(default) => default,
@@ -359,6 +368,7 @@ fn needed<T>(field: &str, value: Option<T>) -> Result<T, String> {
 
 /// Whether `value` is `minimum` plus a whole number of steps, as close as a float can tell. A
 /// decimal such as 0.1 isn't exact in binary, and the error grows with the size of the numbers.
+/// [`MAX_STEPS`] keeps what is allowed for that far below half a step.
 fn is_on_step(value: f64, minimum: f64, step: f64) -> bool {
     let steps = (value - minimum) / step;
     let float_error = 4.0 * f64::EPSILON * value.abs().max(minimum.abs()) / step;
@@ -1058,6 +1068,8 @@ default = ""
             ("0.1", "100", "0.1", "99.9"),
             ("5", "5", "1", "5"),
             ("0", "10", "3", "9"),
+            ("0", "1000000000", "0.001", "611140851.308"),
+            ("-1000000", "1000000", "0.000001", "0"),
         ] {
             let fields = format!(
                 "type = \"number\"\nminimum = {minimum}\nmaximum = {maximum}\nstep = {step}\ndefault = {default}"
@@ -1117,6 +1129,37 @@ default = ""
                 &format!("`default` is {default}, which steps of 1000000 from 0 don't reach"),
             );
         }
+    }
+
+    /// With many more steps a float can't tell a value between two steps from one on a step.
+    #[test]
+    fn a_step_too_small_for_the_numbers_is_refused() {
+        for (minimum, maximum, step, largest, least) in [
+            ("0", "1000000000", "0.000001", "1000000000", "0.001"),
+            ("-1000000000", "0", "0.000999", "1000000000", "0.001"),
+            ("0", "2000000", "0.000001", "2000000", "0.000002"),
+        ] {
+            let fields = format!(
+                "type = \"number\"\nminimum = {minimum}\nmaximum = {maximum}\nstep = {step}\ndefault = {minimum}"
+            );
+
+            assert_setting_refused(
+                &fields,
+                &format!(
+                    "`step` is {step}, too small for numbers as large as {largest}: it has to be at least {least}"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_between_two_steps_is_refused_with_the_smallest_step_for_the_numbers() {
+        let fields = "type = \"number\"\nminimum = 0\nmaximum = 1000000000\nstep = 0.001\ndefault = 611140851.3085";
+
+        assert_setting_refused(
+            fields,
+            "`default` is 611140851.3085, which steps of 0.001 from 0 don't reach",
+        );
     }
 
     #[test]

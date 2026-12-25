@@ -135,6 +135,10 @@
 				]}
 				bind:value={() => field.text, type}
 				onchange={(event) => commit(event.currentTarget.value)}
+				onblur={(event) => {
+					// No change event comes for a text that is back to what the last one had.
+					if (isTyped) commit(event.currentTarget.value);
+				}}
 				aria-invalid={field.error ? true : undefined}
 				aria-describedby={describedBy}
 				{@attach focusOnShow}

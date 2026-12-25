@@ -44,7 +44,8 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 			.resizable({
 				edges: { left: true, right: true, bottom: true, top: false },
 				margin: RESIZE_MARGIN,
-				ignoreFrom: '[data-dimmed]',
+				// To interact.js any place past an edge is on that edge, also in a menu next to the window.
+				ignoreFrom: '[data-dimmed], [role="menu"]',
 				modifiers: [
 					interact.modifiers.restrictEdges({ outer: reach }),
 					interact.modifiers.restrictSize({ min: MINIMUM_WINDOW_SIZE })

@@ -878,6 +878,21 @@ describe('the library in the app', () => {
 		assert.deepEqual(await places(), before);
 	});
 
+	it('keeps the size of its window when the pointer moves during a press on a menu that sticks out of it', async () => {
+		const before = await places();
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		const item = await waitUntil('the menu', () => middleOfText('[role="menuitem"]', 'Sort all'));
+		assert.ok(item.x > before.list.x + before.list.width, 'the item is over the window');
+
+		await app.ui.drag(item, { x: item.x + 40, y: item.y });
+
+		await waitUntil('the submenu', () => middleOfText('[role="menuitem"]', 'Shuffle'));
+		await app.ui.press(ESCAPE);
+		await app.ui.press(ESCAPE);
+		await waitUntil('the menu to close', async () => (await texts(MENU_ITEMS)).length === 0);
+		assert.deepEqual(await places(), before);
+	});
+
 	it('keeps a shuffled order when the app is started again', async () => {
 		await scrollListTo(0);
 		const { total } = await page('', 0);

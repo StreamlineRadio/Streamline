@@ -61,10 +61,11 @@ impl Playhead {
         PlayheadReading { playing, frames }
     }
 
-    /// Whether the player stopped because its song ended or faded out, and has not played since.
-    /// Read after `reading`, which says whether it stopped.
-    fn song_over(&self) -> bool {
+    /// Whether the player rests at the start: its song ended or faded out, or it was stopped and is
+    /// on its way there. Read after `reading`, which says whether it plays.
+    fn at_start(&self) -> bool {
         self.state.song_over.load(Ordering::Relaxed)
+            || self.state.going_back.load(Ordering::Relaxed)
     }
 
     fn frames_before_the_speakers(&self) -> u64 {
@@ -77,8 +78,9 @@ impl Playhead {
 /// A consumer for `FanOut::start`, which runs it at 30 Hz. Publishes the player's position in
 /// seconds as the live field `position` of `instance`, on `DECK_INTERFACE`, while the player
 /// plays. When it stops for a pause, it publishes the position it rests at once more. When the
-/// song ended or faded out, the deck is empty, and it publishes 0 once more. A seek or a load while
-/// stopped doesn't publish: the deck reports those.
+/// song ended or faded out, the deck is empty, and it publishes 0 once more, and so it does for a
+/// stop, which goes back to the start. A seek or a load while stopped doesn't publish: the deck
+/// reports those.
 pub fn playhead_publisher(
     store: Arc<Store>,
     instance: impl Into<String>,
@@ -94,7 +96,7 @@ pub fn playhead_publisher(
         if !publish {
             return;
         }
-        let frames = if !playing && playhead.song_over() {
+        let frames = if !playing && playhead.at_start() {
             0
         } else {
             frames
@@ -552,6 +554,78 @@ mod tests {
 
         rig.player.fade_out(Duration::from_millis(1));
         rig.render(2);
+        publish(&[]);
+
+        assert_eq!(published_position(&subscription), Some(0.0));
+    }
+
+    #[test]
+    fn a_stopped_deck_is_at_its_start_until_a_seek_lands() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 12_000));
+        let store = store_with_position();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        rig.player.play();
+        rig.render(6);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some());
+
+        rig.player.stop();
+        rig.render(1);
+        publish(&[]);
+        assert_eq!(published_position(&subscription), Some(0.0));
+
+        rig.player.play();
+        rig.render(6);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some());
+        rig.player.stop();
+        rig.render(1);
+        rig.deck.seek(Duration::from_millis(100), SeekMode::Exact);
+        rig.render_until_seeked();
+        publish(&[]);
+        assert_eq!(published_position(&subscription), Some(0.1));
+    }
+
+    #[test]
+    fn a_seek_that_lands_in_the_block_of_a_stop_moves_the_resting_position() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 12_000));
+        let store = store_with_position();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        rig.player.play();
+        rig.render(2);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some());
+
+        rig.deck.seek(Duration::from_millis(100), SeekMode::Exact);
+        // The seek waits for the next block to switch to its audio.
+        std::thread::sleep(Duration::from_millis(100));
+        rig.player.stop();
+        rig.render_until_seeked();
+        publish(&[]);
+
+        assert_eq!(published_position(&subscription), Some(0.1));
+    }
+
+    /// The deck is empty by then, and nothing says so again.
+    #[test]
+    fn a_seek_that_lands_after_the_end_leaves_the_position_at_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
+        let store = store_with_position();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        rig.player.play();
+        rig.render(6);
+        publish(&[]);
+        assert!(published_position(&subscription).is_some());
+
+        rig.render(8);
+        rig.deck.seek(Duration::from_millis(10), SeekMode::Exact);
+        rig.render_until_seeked();
         publish(&[]);
 
         assert_eq!(published_position(&subscription), Some(0.0));

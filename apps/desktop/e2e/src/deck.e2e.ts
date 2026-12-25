@@ -271,6 +271,13 @@ describe('the deck in the app', () => {
 			`return [...document.querySelectorAll('[data-deck-window] button:enabled')].map(({ title }) => title);`
 		);
 		assert.deepEqual(enabled, ['Reset volume to 0 dB']);
+		assert.equal(
+			await app.ui.executeScript<boolean>(
+				`return document.activeElement.closest('[data-deck-window]') !== null;`
+			),
+			true,
+			'the deck keeps the focus'
+		);
 	});
 
 	it('refuses a load onto a playing deck, and replaces the song when asked to', async () => {

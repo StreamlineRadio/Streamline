@@ -34,9 +34,10 @@ const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex
 	settingsJson: '{}'
 });
 
-/** Modules that the user turns off, hides, and loads again after a crash. */
+/** Modules that the user turns off, hides, loads again after a crash, and misses. */
 describe('the modules in the app', () => {
 	let dataDir: string;
+	let packageFile: string;
 	let app: RunningApp;
 
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
@@ -137,6 +138,14 @@ describe('the modules in the app', () => {
 			scope
 		);
 	const inApp = '[data-window-id="jingles-1"]';
+	const installJingles = () => app.inspect.call('load_module', { path: packageFile });
+	/** The lines of the placeholder, when that is what the window of the jingles shows. */
+	const placeholder = () =>
+		run<string[] | null>(
+			`const status = document.querySelector(arguments[0] + ' [role="group"] [role="status"]');
+			return status && [...status.querySelectorAll('p')].map((line) => line.textContent.trim());`,
+			inApp
+		);
 	const jinglesRun = (scope: string) =>
 		waitUntil('the jingles', async () => {
 			const shown = await jingles(scope);
@@ -180,11 +189,11 @@ describe('the modules in the app', () => {
 		async () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
-			const packageFile = path.join(dataDir, 'jingles.slplugin');
+			packageFile = path.join(dataDir, 'jingles.slplugin');
 			const script = `document.querySelector('#module').textContent = 'jingles';`;
 			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }, [DECK_INTERFACE]));
 			await start();
-			await app.inspect.call('load_module', { path: packageFile });
+			await installJingles();
 			await rpc('layout_save', {
 				layout: {
 					id: 'e2e',
@@ -355,6 +364,33 @@ describe('the modules in the app', () => {
 			await waitUntil('the message of the module that is gone', async () =>
 				(await jingles(inApp)).text.includes("isn't installed")
 			);
+		}
+	);
+
+	it(
+		'keeps the place of a module that is gone, also one that was turned off, until it is back',
+		{ timeout: 90_000 },
+		async () => {
+			await installJingles();
+			await jinglesRun(inApp);
+			const before = await places();
+			await setEnabled(JINGLES, false);
+			await app.stop();
+
+			await start();
+
+			await windowsAre('every window', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+			const lines = await waitUntil('the placeholder', placeholder);
+			assert.deepEqual(lines, ["This module isn't installed.", 'E2E', JINGLES]);
+			assert.deepEqual(await places(), before);
+
+			await installJingles();
+			await windowsAre('the jingles to go', 'deck-1', 'encoders-1', 'library-1');
+			await setEnabled(JINGLES, true);
+
+			await jinglesRun(inApp);
+			assert.equal(await placeholder(), null);
+			assert.deepEqual(await places(), before);
 		}
 	);
 });

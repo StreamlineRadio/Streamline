@@ -138,8 +138,9 @@ impl Rig {
         let everything = self
             .tasks
             .block_on(self.store.subscribe(QUEUE_CAPACITY).messages());
-        let [StoreMessage::Snapshot { entries, .. }] = &everything[..] else {
-            panic!("{everything:?} is not a snapshot");
+        // What the lifecycle publishes from its own threads meanwhile comes after the snapshot.
+        let [StoreMessage::Snapshot { entries, .. }, ..] = &everything[..] else {
+            panic!("{everything:?} does not start with a snapshot");
         };
         entries
             .iter()

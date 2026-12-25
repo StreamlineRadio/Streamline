@@ -34,11 +34,11 @@ Plays one song at a time.
 | `pause()`             | Stops where the song is.                                                                                                                                                                                 |
 | `stop()`              | Stops and goes back to the start, also during a fade-out. The song stays in the deck.                                                                                                                    |
 | `eject()`             | Takes the song out at once, also one that plays or is still loading.                                                                                                                                     |
-| `seek(seconds)`       | Goes to this many seconds into the song. At the end or past it, the song ends.                                                                                                                           |
+| `seek(seconds)`       | Goes to this many seconds into the song. At the end or past it, a song that plays ends, and a paused one ends at the next `play`.                                                                        |
 | `setVolume(volume)`   | Sets the linear gain. 1 is 0 dB, and the most is 1.4125, which is +3 dB.                                                                                                                                 |
 | `fadeOut(durationMs)` | Fades a playing song to silence in 1 to 60000 ms, and then takes it out.                                                                                                                                 |
 
-To load a song and play it, send `load` and then `play`.
+To load a song and play it, send `load` and then `play`. If the load fails, that `play` starts the song that was in the deck before. To play only your own song, wait until `loadId` in the state is the one that `load` gave you, and send `play` then.
 
 There is no question to the user before any of these, also not when the deck is on air. A command that doesn't apply does nothing and gives no error, such as `pause` on an empty deck.
 
@@ -79,13 +79,13 @@ Subtract `position` from `duration` for the time that is left.
 
 ### Events
 
-| Event        | Payload                  | When it comes                                                                                                                                              |
-| ------------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nearEnd`    | `{loadId, remaining}`    | A playing song has 10 seconds or less left. It comes once, and again when the song went back and gets there another time.                                  |
-| `ended`      | `{loadId}`               | The song played to its end, or was faded out. The deck is empty by then.                                                                                   |
-| `loadFailed` | `{loadId, reason, file}` | A file couldn't be loaded. `reason` is `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`. |
+| Event        | Payload                  | When it comes                                                                                                                                                             |
+| ------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nearEnd`    | `{loadId, remaining}`    | A playing song has 10 seconds or less left. It comes once, and again when the song went back and gets there another time. It never comes for a song without a `duration`. |
+| `ended`      | `{loadId}`               | The song played to its end, or was faded out. The deck is empty by then.                                                                                                  |
+| `loadFailed` | `{loadId, reason, file}` | A file couldn't be loaded. `reason` is `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`.                |
 
-There is no `ended` after `stop`, `eject` or a load that replaces the song.
+There is no `ended` after `stop`, `eject` or a load that replaces the song. A load that was ejected, or that a newer load replaced before it was ready, has no event at all.
 
 The `loadId` goes up with every load of a deck, also with those of the user. Keep the one that `load` gave you to know your own song again. A higher one in the state or in an event means that another load took its place. It starts at 1 again when the window comes back after it was gone, and when the app starts.
 

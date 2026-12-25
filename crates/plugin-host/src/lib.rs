@@ -22,6 +22,7 @@ mod lifecycle;
 mod logic;
 mod module_state;
 mod modules;
+mod names;
 mod offers;
 mod one_line;
 mod package;

@@ -694,6 +694,9 @@ impl DeckControl {
         cancel_starts(&mut inner);
         let was_playing = self.player.is_playing();
         self.player.stop();
+        if let Some(song) = &mut inner.song {
+            song.near_end = false;
+        }
         if let (Some(deck), Some(song)) = (&inner.deck, &inner.song) {
             deck.rewind_song(song.load_id);
             // The playhead publishes the position of a player until its last block, and then 0.
@@ -797,8 +800,12 @@ impl DeckControl {
     /// Says it once when the song that plays comes near its end, and again when it does after it
     /// went back.
     fn look_for_the_end(&self, inner: &mut Inner) {
+        // Until the song is back at its start, its position is the one from before.
+        if !self.player.is_playing() || is_rewinding(inner) {
+            return;
+        }
         let Some(song) = &mut inner.song else { return };
-        let Some(duration_sec) = song.duration_sec.filter(|_| self.player.is_playing()) else {
+        let Some(duration_sec) = song.duration_sec else {
             return;
         };
         let remaining = (duration_sec - self.player.position().as_secs_f64()).max(0.0);
@@ -879,9 +886,12 @@ impl DeckControl {
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
             // One from before a stop is over too: the song is on its way to its start.
             DeckEvent::Seeked { position } => {
-                let rewinding = inner.deck.as_ref().is_some_and(Deck::is_rewinding);
-                if inner.song.is_some() && (position.is_zero() || !rewinding) {
-                    self.publish_position(inner, position.as_secs_f64());
+                let Some(song) = &inner.song else { return };
+                if position.is_zero() || !is_rewinding(inner) {
+                    let position_sec = position.as_secs_f64();
+                    // A seek past the end lands where it asked for.
+                    let end_sec = song.duration_sec.unwrap_or(position_sec);
+                    self.publish_position(inner, position_sec.min(end_sec));
                 }
             }
         }
@@ -986,6 +996,11 @@ fn changes(published: &mut Map<String, Value>, state: Value) -> Map<String, Valu
     fields.retain(|field, value| published.get(field) != Some(value));
     published.extend(fields.clone());
     fields
+}
+
+/// Whether the song is on its way back to its start after a stop.
+fn is_rewinding(inner: &Inner) -> bool {
+    inner.deck.as_ref().is_some_and(Deck::is_rewinding)
 }
 
 /// The user stopped the deck: what is on its way loads, but waits at its start.
@@ -2276,6 +2291,70 @@ pub(crate) mod tests {
             !rig.deck.lock().song.as_ref().unwrap().near_end
         });
         near_end(22, 8.0);
+    }
+
+    #[test]
+    fn a_short_song_that_is_stopped_and_played_again_is_near_its_end_again() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        rig.wait_until_loaded("wav");
+        rig.deck.play();
+        rig.wait_for_event("nearEnd");
+
+        rig.deck.stop_song();
+        rig.deck.play();
+
+        let remaining = rig.wait_for_event("nearEnd")["remaining"].as_f64();
+        assert!(remaining > Some(2.0), "{remaining:?}");
+    }
+
+    #[test]
+    fn a_song_on_its_way_back_to_the_start_is_not_near_its_end() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.seek(Duration::from_secs(25));
+        rig.wait_for_event("nearEnd");
+        rig.stop_the_pump();
+
+        rig.deck.stop_song();
+        rig.deck.play();
+        assert!(rig.deck.lock().deck.as_ref().unwrap().is_rewinding());
+        rig.deck.tick();
+
+        rig.tick_until("the start of the song", || {
+            let position = rig.deck.player.position().as_secs_f64();
+            position > 0.0 && position < 5.0
+        });
+        let events = rig.events_within(Duration::from_millis(100));
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn a_seek_past_the_end_shows_the_end_of_the_song() {
+        let rig = Rig::new();
+        rig.drop_file(&long_song(rig.directory.path(), "long"), false)
+            .unwrap();
+        rig.wait_until_loaded("long");
+        rig.deck.seek(Duration::from_secs(1_000_000));
+        rig.wait_for("the end", |state| state["position"] == 30.0);
+    }
+
+    #[test]
+    fn a_seek_right_after_a_stop_shows_where_it_lands() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+
+        for seconds in [20, 21, 22, 23, 24] {
+            rig.deck.stop_song();
+            rig.deck.seek(Duration::from_secs(seconds));
+            rig.wait_for("the seek", |state| state["position"] == seconds as f64);
+            rig.wait_past_the_next_position_publish();
+            assert_eq!(rig.position(), seconds as f64);
+            rig.deck.play();
+            rig.wait_for("play", |state| {
+                state["position"].as_f64() > Some(seconds as f64)
+            });
+        }
     }
 
     #[test]

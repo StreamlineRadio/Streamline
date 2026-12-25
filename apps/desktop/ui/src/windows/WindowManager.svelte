@@ -12,7 +12,12 @@
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
 	import WindowDialogs from './WindowDialogs.svelte';
-	import { shownSettings, type WindowSaves, type WindowSetting } from './window-settings';
+	import {
+		shownSettings,
+		type SettingValue,
+		type WindowSaves,
+		type WindowSetting
+	} from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
 
@@ -73,10 +78,10 @@
 		moduleWindow: ModuleInstance,
 		declared: WindowSetting[],
 		key: string,
-		value: boolean
+		value: SettingValue
 	) {
 		return declared.find((setting) => setting.key === key)?.shared
-			? model.saveSingletonSetting(key as SettingKey, value)
+			? model.saveSingletonSetting(key as SettingKey, value as boolean)
 			: model.saveSettings([moduleWindow.id], { [key]: value });
 	}
 
@@ -95,8 +100,7 @@
 		};
 	}
 
-	const windowKeys = (declared: WindowSetting[]) =>
-		declared.filter((setting) => !setting.shared).map(({ key }) => key);
+	const ofWindow = (declared: WindowSetting[]) => declared.filter((setting) => !setting.shared);
 
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
@@ -221,8 +225,8 @@
 						settings={shownIn(moduleWindow, declared)}
 						onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
 						onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
-						onmakedefault={() => model.makeDefault(moduleWindow.id, windowKeys(declared), false)}
-						onuseforall={() => model.makeDefault(moduleWindow.id, windowKeys(declared), true)}
+						onmakedefault={() => model.makeDefault(moduleWindow.id, ofWindow(declared), false)}
+						onuseforall={() => model.makeDefault(moduleWindow.id, ofWindow(declared), true)}
 						onclose={() => settingsOpenIn.delete(moduleWindow.id)}
 					/>
 				{/if}

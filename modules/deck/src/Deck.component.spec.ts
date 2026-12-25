@@ -143,6 +143,55 @@ describe('Deck', () => {
 		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
 	});
 
+	describe('a control that turns off while it has the focus', () => {
+		const playing = { ...loaded, isPlaying: true };
+
+		it.each(['Play', 'Stop', 'Eject'])(
+			'leaves the focus in the deck: %s of a deck that is emptied',
+			async (name) => {
+				const { container, rerender } = renderDeck(loaded);
+				screen.getByRole('button', { name }).focus();
+
+				await rerender({ deck: empty });
+
+				expect(container.firstElementChild).toHaveFocus();
+			}
+		);
+
+		it('leaves the focus in the deck: Fade out once it is pressed', async () => {
+			const { container } = renderDeck(playing);
+			const button = screen.getByRole('button', { name: 'Fade out' });
+			button.focus();
+
+			await fireEvent.click(button);
+
+			expect(button).toBeDisabled();
+			expect(container.firstElementChild).toHaveFocus();
+		});
+
+		it('leaves the focus in the deck: the slider of a song without a known length', async () => {
+			const { container, rerender } = renderDeck(loaded);
+			screen.getByRole('slider', { name: 'Position in the song' }).focus();
+
+			await rerender({ deck: { ...loaded, duration: 0, loadId: 2 } });
+
+			expect(container.firstElementChild).toHaveFocus();
+		});
+
+		it('takes no focus from elsewhere', async () => {
+			const { rerender } = renderDeck(playing);
+			const volume = screen.getByRole('slider', { name: 'Volume' });
+			volume.focus();
+			await rerender({ deck: empty });
+			expect(volume).toHaveFocus();
+
+			volume.blur();
+			await rerender({ deck: playing });
+			await rerender({ deck: empty });
+			expect(document.body).toHaveFocus();
+		});
+	});
+
 	it('shows where a drag of the position would go, and seeks once it is let go', async () => {
 		const { onseek } = renderDeck(loaded);
 		const slider = screen.getByRole('slider', { name: 'Position in the song' });
@@ -255,10 +304,10 @@ describe('Deck', () => {
 		it('keeps showing the last seek when the earlier one lands while the position stood still', async () => {
 			vi.useFakeTimers();
 			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
-			await deckGoesTo(60.1);
+			await deckGoesTo(60.1, false);
 
 			await pass(500);
-			await deckGoesTo(65);
+			await deckGoesTo(65, false);
 			expect(shownPosition()).toHaveTextContent('1:00.0');
 			await deckGoesTo(60.1);
 			expect(shownPosition()).toHaveTextContent('1:00.1');
@@ -267,6 +316,7 @@ describe('Deck', () => {
 		it('keeps showing the last seek for as long as a slow earlier seek takes while no load runs', async () => {
 			vi.useFakeTimers();
 			const deckGoesTo = await seekAwayAndBack(65, { isPlaying: true });
+			await deckGoesTo(60, false);
 
 			for (const position of [60.1, 60.6, 61.1, 61.6, 62.1]) {
 				await pass(500);
@@ -333,6 +383,29 @@ describe('Deck', () => {
 		await fireEvent.change(slider, { target: { value: '30' } });
 
 		await vi.waitFor(() => expect(screen.getByTestId('deck-position')).toHaveTextContent('1:05.4'));
+	});
+
+	it('follows the deck again half a second after it is ready, wherever it is then', async () => {
+		vi.useFakeTimers();
+		const { rerender } = renderDeck(loaded);
+		const shownPosition = screen.getByTestId('deck-position');
+		const pass = async (milliseconds: number) => {
+			await vi.advanceTimersByTimeAsync(milliseconds);
+			await tick();
+		};
+		const slider = screen.getByRole('slider', { name: 'Position in the song' });
+		await fireEvent.input(slider, { target: { value: '30' } });
+		await fireEvent.change(slider, { target: { value: '30' } });
+
+		await rerender({ deck: { ...loaded, isReady: false } });
+		await pass(5000);
+		expect(shownPosition).toHaveTextContent('0:30.0');
+
+		await rerender({ deck: { ...loaded, position: 0 } });
+		await pass(400);
+		expect(shownPosition).toHaveTextContent('0:30.0');
+		await pass(100);
+		expect(shownPosition).toHaveTextContent('0:00.0');
 	});
 
 	it('stops waiting for a seek when the song is gone', async () => {

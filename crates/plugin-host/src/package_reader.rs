@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use streamline_core::priority::lower_to_lowest;
-use streamline_plugin_api::Manifest;
+use streamline_plugin_api::{Manifest, ManifestError};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 
@@ -87,7 +87,13 @@ impl PackageReader {
 /// What runs comes from the bytes that were compared, whatever happens to the file after that.
 fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage, StopReason> {
     let failed = |err: PackageError| failed(&installed.id, &err);
-    let package = Package::read(&installed.path).map_err(failed)?;
+    let package = Package::read(&installed.path).map_err(|err| match err {
+        PackageError::Manifest(ManifestError::NeverTested { .. }) => {
+            failed(err);
+            StopReason::Untested
+        }
+        err => failed(err),
+    })?;
     if package.sha256() != installed.sha256 || package.manifest().id != installed.id {
         tracing::warn!(module = %installed.id, sha256 = package.sha256(), "the package of a module is not the one that was installed");
         return Err(StopReason::Changed);

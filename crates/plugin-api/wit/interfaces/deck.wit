@@ -30,7 +30,8 @@ interface commands {
 	stop: func() -> result<_, call-error>;
 	/// Takes the song out of the deck at once, also one that plays or is on its way.
 	eject: func() -> result<_, call-error>;
-	/// Goes to this many seconds into the song. At the end or past it, the song ends.
+	/// Goes to this many seconds into the song. At the end or past it, a song that plays ends, and a
+	/// paused one ends at the next `play`.
 	seek: func(seconds: f64) -> result<_, call-error>;
 	/// Sets the linear gain: 1 is 0 dB and 1.4125, the most there is, is +3 dB.
 	set-volume: func(volume: f64) -> result<_, call-error>;

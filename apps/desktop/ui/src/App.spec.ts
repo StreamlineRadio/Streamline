@@ -3,12 +3,14 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
-import type { ModuleSwitch } from './lib/bindings';
+import type { ModuleInstance, ModuleSwitch } from './lib/bindings';
 
 const {
 	appVersion,
 	audioHosts,
 	layoutActive,
+	layoutAddInstance,
+	layoutRemoveInstance,
 	encoderList,
 	encoderSave,
 	encoderStart,
@@ -29,6 +31,8 @@ const {
 	appVersion: vi.fn(),
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
+	layoutAddInstance: vi.fn(),
+	layoutRemoveInstance: vi.fn(async () => null),
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
@@ -52,6 +56,8 @@ vi.mock('./lib/bindings', () => ({
 		appVersion,
 		audioHosts,
 		layoutActive,
+		layoutAddInstance,
+		layoutRemoveInstance,
 		encoderList,
 		encoderSave,
 		encoderStart,
@@ -143,14 +149,14 @@ describe('App', () => {
 		expect(menuBar.nextElementSibling).toBe(screen.getByRole('main'));
 	});
 
-	it('has the three menus of the bar, in this order: Settings, View and Help', async () => {
+	it('has the menus of the bar, in this order', async () => {
 		render(App);
 
 		expect(
 			within(screen.getByRole('menubar'))
 				.getAllByRole('menuitem')
 				.map((entry) => entry.textContent?.trim())
-		).toEqual(['Settings', 'View', 'Help']);
+		).toEqual(['Settings', 'View', 'Modules', 'Help']);
 	});
 
 	it('shows the version from Rust in the status bar', async () => {
@@ -334,6 +340,146 @@ describe('App', () => {
 
 		expect(windowOf('Local Output')).toBe(output);
 		expect(output?.getAttribute('style')).toBe(outputPlace);
+	});
+
+	describe('adding and closing windows', () => {
+		const size = { width: 480, height: 208 };
+		const installed = {
+			'streamline.deck': { builtIn: true, enabled: true, hidden: false, windowSize: size },
+			'com.alice.jingles': {
+				builtIn: false,
+				enabled: true,
+				hidden: false,
+				name: { en: 'Jingles' },
+				windowSize: size
+			}
+		};
+		const window = (id: string, moduleId: string): ModuleInstance => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId,
+			title: ''
+		});
+		const entry = (instance: string, name: string, state: object) => ({
+			instance,
+			interface: `streamline:${name}@1`,
+			state
+		});
+		let seq: number;
+
+		async function open(windows: ModuleInstance[], ...entries: object[]) {
+			seq = 1;
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: windows });
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([
+				{ kind: 'snapshot', epoch: 1, seq, entries: [switches(installed), ...entries] }
+			]);
+			await tick();
+		}
+
+		async function askToClose(name: string) {
+			const moduleWindow = await screen.findByRole('region', { name });
+			await fireEvent.click(within(moduleWindow).getByRole('button', { name: 'Close window' }));
+			return screen.findByRole('dialog', { name: 'Close this window?' });
+		}
+
+		beforeEach(() => {
+			layoutRemoveInstance.mockClear();
+			layoutAddInstance.mockReset();
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: object) => ({
+				...window('new', moduleId),
+				...place
+			}));
+		});
+
+		it('adds a window of an installed module from the Modules menu, with the name of the module', async () => {
+			await open([]);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Modules' }));
+			const menu = screen.getByRole('menu', { name: 'Modules' });
+			expect(
+				within(menu)
+					.getAllByRole('menuitem')
+					.map((item) => item.textContent?.trim())
+			).toEqual(['Deck', 'Jingles']);
+
+			await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Jingles' }));
+
+			expect(await screen.findByRole('region', { name: 'Jingles' })).toBeInTheDocument();
+			expect(layoutAddInstance).toHaveBeenCalledExactlyOnceWith(
+				'com.alice.jingles',
+				expect.objectContaining(size)
+			);
+		});
+
+		it('has the name of a module that is not installed any more in the title of its window', async () => {
+			const gone = { status: 'stopped', stopReason: 'notInstalled', name: { en: 'Clock' } };
+			await open([window('a', 'com.bob.clock')], entry('a', 'module', gone));
+
+			expect(await screen.findByRole('region', { name: 'Clock' })).toBeInTheDocument();
+		});
+
+		it('warns in red about a deck that plays, also with the question turned off', async () => {
+			const settings = entry('host', 'settings', { 'ui.askBeforeClosingWindow': false });
+			await open(
+				[window('a', 'streamline.deck')],
+				settings,
+				entry('a', 'deck', { isPlaying: true })
+			);
+
+			const dialog = await askToClose('Deck');
+
+			expect(within(dialog).getByRole('alert')).toHaveTextContent(
+				'This deck is playing. If you close the window, it stops at once.'
+			);
+		});
+
+		it('closes a deck that does not play without a question once that is turned off', async () => {
+			const settings = entry('host', 'settings', { 'ui.askBeforeClosingWindow': false });
+			await open(
+				[window('a', 'streamline.deck')],
+				settings,
+				entry('a', 'deck', { isPlaying: false })
+			);
+			const moduleWindow = await screen.findByRole('region', { name: 'Deck' });
+
+			await fireEvent.click(within(moduleWindow).getByRole('button', { name: 'Close window' }));
+
+			await vi.waitFor(() => expect(layoutRemoveInstance).toHaveBeenCalledWith('a'));
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		});
+
+		it('warns in red about the last Local Output window, and not about one of two', async () => {
+			const output = 'streamline.local-output';
+			await open([window('a', output), { ...window('b', output), title: 'Second' }]);
+
+			const first = await askToClose('Local Output');
+			expect(within(first).getByRole('alert').textContent).toBe('');
+			await fireEvent.click(within(first).getByRole('button', { name: 'Close window' }));
+
+			const last = await askToClose('Local Output: Second');
+			expect(within(last).getByRole('alert')).toHaveTextContent(
+				'the sound on this computer stops. The stream goes on.'
+			);
+		});
+
+		it.each([
+			[true, 1],
+			[false, 0]
+		])(
+			'says that the stream goes on without the last Encoders window, on air (%s)',
+			async (active, times) => {
+				await open([window('a', 'streamline.encoders')], entry('host', 'on-air', { active }));
+
+				const dialog = await askToClose('Encoders');
+
+				const texts = within(dialog).queryAllByText(
+					'You are on air. The stream goes on without this window.'
+				);
+				expect(texts).toHaveLength(times);
+				expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+			}
+		);
 	});
 
 	it('shows no window before the host has said which modules are off', async () => {

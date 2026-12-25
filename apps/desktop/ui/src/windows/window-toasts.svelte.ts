@@ -27,6 +27,13 @@ export class WindowToasts {
 		return this.in(windowId).filter((toast) => toast.folded).length;
 	}
 
+	/** How many problems a window without room for toasts has: also those that only wait to be seen. */
+	problemsIn(windowId: string): number {
+		return this.in(windowId).filter(
+			({ kind, folded }) => folded || kind === 'warning' || kind === 'error'
+		).length;
+	}
+
 	/** Tells how many toasts the window draws at once, as it gets its size. */
 	setFit(windowId: string, fits: number) {
 		this.#fits[windowId] = fits;

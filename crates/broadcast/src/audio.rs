@@ -584,6 +584,10 @@ impl AudioEngine {
         self.output_volume.silence(!enabled);
     }
 
+    pub fn is_output_enabled(&self) -> bool {
+        !self.output_volume.is_silenced()
+    }
+
     /// Lets the Local Output follow the clock and the volume, and frees the graphs that were
     /// replaced, with the audio of the players that left. Skips the look while a device opens,
     /// since that holds the lock for up to seconds.
@@ -753,6 +757,7 @@ impl AudioEngine {
             "renderNanos": stats.render_nanos,
             "realtimePriority": stats.realtime_priority,
             "outputDevice": output_device,
+            "outputEnabled": self.is_output_enabled(),
         })
     }
 

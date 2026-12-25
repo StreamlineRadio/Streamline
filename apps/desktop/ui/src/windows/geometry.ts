@@ -16,6 +16,9 @@ export const RESIZE_MARGIN = 8;
 /** From the top of a window, its border included, to the bottom of the title bar that takes hold of it. */
 export const TITLE_BAR_HEIGHT = 33;
 
+/** What is left of a minimized window: the title bar, and the border below it. */
+export const MINIMIZED_HEIGHT = TITLE_BAR_HEIGHT + 1;
+
 /** How much of a title bar has to show, across and down, to take hold of it. */
 const GRAB_SIZE = 16;
 

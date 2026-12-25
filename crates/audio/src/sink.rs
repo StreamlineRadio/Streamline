@@ -144,6 +144,10 @@ impl OutputVolume {
         self.play(&chosen);
     }
 
+    pub fn is_silenced(&self) -> bool {
+        self.lock().is_silenced
+    }
+
     fn play(&self, chosen: &ChosenVolume) {
         self.played.set(if chosen.is_silenced {
             0.0

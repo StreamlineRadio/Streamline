@@ -273,6 +273,7 @@ fn main() {
         audio_engine.clone(),
         Arc::clone(&on_air),
         Arc::clone(&dialogs),
+        layouts.clone(),
     ));
 
     let plugin_discovery = PluginDiscovery::new(

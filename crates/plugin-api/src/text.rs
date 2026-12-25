@@ -89,14 +89,21 @@ pub(crate) fn check_line(text: &str) -> Result<(), String> {
     })
 }
 
+pub(crate) fn shows_every_character(text: &str) -> bool {
+    without_hidden_characters(text).len() == text.len()
+}
+
+/// The text without the characters that a user can't see and those that turn its direction.
+///
 /// Joiners are invisible too, but Persian, Hindi and many emoji can't be written without them.
 /// They only count between two characters that show, and a selector, which picks the form of the
 /// character before it, only after one. Latin text needs neither, so there they only hide.
-pub(crate) fn shows_every_character(text: &str) -> bool {
+pub fn without_hidden_characters(text: &str) -> String {
     let mut last_shown: Option<char> = None;
+    let mut shown = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
-        let is_fine = match character {
+        let stays = match character {
             '\u{200c}' | '\u{200d}' => match (last_shown, characters.peek()) {
                 (Some(before), Some(&after)) => {
                     !after.is_whitespace()
@@ -108,16 +115,17 @@ pub(crate) fn shows_every_character(text: &str) -> bool {
             '\u{fe00}'..='\u{fe0f}' => {
                 last_shown.is_some_and(|before| !is_latin(before) || is_latin_emoji(before))
             }
+            _ if is_invisible(character) => false,
             _ => {
                 last_shown = (!character.is_whitespace()).then_some(character);
-                !is_invisible(character)
+                true
             }
         };
-        if !is_fine {
-            return false;
+        if stays {
+            shown.push(character);
         }
     }
-    true
+    shown
 }
 
 /// ASCII, the letters of the Latin script and the accents that go on them.
@@ -236,6 +244,23 @@ mod tests {
             "1\u{fe0f}\u{200d}2",
         ] {
             assert!(check_line(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_hides_is_taken_out_of_a_text() {
+        for (text, shown) in [
+            ("\u{202e}ecila\u{202c}", "ecila"),
+            ("Al\u{200b}ice\u{2028}", "Alice"),
+            ("\u{fe0f}Al\u{200d}ice\u{200c}", "Alice"),
+            ("\u{200b}\u{2060}\u{200d}", ""),
+            ("👩\u{200d}\u{202e}", "👩"),
+            (
+                "می\u{200c}خواهم 👩\u{200d}🚀",
+                "می\u{200c}خواهم 👩\u{200d}🚀",
+            ),
+        ] {
+            assert_eq!(without_hidden_characters(text), shown, "{text:?}");
         }
     }
 

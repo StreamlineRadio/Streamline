@@ -46,6 +46,14 @@ describe('windowTitle', () => {
 		expect(names).toEqual(['Deck', 'Bibliotheek', 'Lokale uitvoer', 'Encoders']);
 	});
 
+	it('shows the name of a plugin in the language of the app, or else in English', () => {
+		const jingles = { moduleId: 'com.alice.jingles', title: 'Wide' };
+		overwriteGetLocale(() => 'nl');
+
+		expect(windowTitle(jingles, { en: 'Jingles', nl: 'Deuntjes' })).toBe('Deuntjes: Wide');
+		expect(windowTitle(jingles, { en: 'Jingles' })).toBe('Jingles: Wide');
+	});
+
 	it('shows the id of a module the app has no name for', () => {
 		expect(windowTitle({ moduleId: 'acme.visualizer', title: NO_TITLE })).toBe('acme.visualizer');
 		expect(windowTitle({ moduleId: 'acme.visualizer', title: 'Wide' })).toBe(

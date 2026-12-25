@@ -23,7 +23,7 @@ pub use manifest::{
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use schema::{Field, FieldType, InterfaceSchema};
-pub use text::Text;
+pub use text::{Text, without_hidden_characters};
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works
 /// with. Within a major version the host API only grows.

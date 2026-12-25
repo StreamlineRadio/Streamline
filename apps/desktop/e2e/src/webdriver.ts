@@ -6,6 +6,7 @@ const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 /** The values WebDriver gives keys that have no character. */
 export const KEYS = {
 	alt: '\uE00A',
+	backspace: '\uE003',
 	ctrl: '\uE009',
 	enter: '\uE007',
 	escape: '\uE00C',
@@ -17,6 +18,7 @@ export const KEYS = {
 	end: '\uE010',
 	home: '\uE011',
 	up: '\uE013',
+	right: '\uE014',
 	down: '\uE015',
 	f10: '\uE03A'
 };

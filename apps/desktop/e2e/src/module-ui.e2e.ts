@@ -21,14 +21,15 @@ const HOSTILE = 'com.example.hostile';
 /** A module that is in the layout, but not in the app. */
 const MISSING = 'com.example.missing';
 const FAILURE = "This module can't be loaded.";
+const NOT_INSTALLED = "This module isn't installed.";
 /** Where the module starts in its window: under the title bar, inside the border. */
 const CONTENT_TOP = 33;
 const TITLE_BAR = 16;
 /** A window may end up this much from where it is dragged to, against another one. */
 const SNAP_DISTANCE = 8;
 
-const instance = (moduleId: string, x: number, y: number, zIndex: number) => ({
-	id: moduleId,
+const instance = (id: string, moduleId: string, x: number, y: number, zIndex: number) => ({
+	id,
 	moduleId,
 	title: '',
 	x,
@@ -40,9 +41,9 @@ const instance = (moduleId: string, x: number, y: number, zIndex: number) => ({
 	settingsJson: '{}'
 });
 const WINDOWS = {
-	hostile: instance(HOSTILE, 440, 20, 1),
-	missing: instance(MISSING, 20, 300, 2),
-	friendly: instance(FRIENDLY, 20, 20, 3)
+	hostile: instance('hostile', HOSTILE, 440, 20, 1),
+	missing: instance('missing', MISSING, 20, 300, 2),
+	friendly: instance('friendly', FRIENDLY, 20, 20, 3)
 };
 
 /**
@@ -175,7 +176,7 @@ describe('the web UI of a module, in the real app', () => {
 		const packageFile = path.join(app.dataDir, `${moduleId}.slplugin`);
 		const packed = packModule(moduleId, ui);
 		await writeFile(packageFile, packed);
-		assert.deepEqual(await app.inspect.call('load_module_ui', { path: packageFile }), { moduleId });
+		assert.deepEqual(await app.inspect.call('load_module', { path: packageFile }), { moduleId });
 		const sha256 = createHash('sha256').update(packed).digest('hex');
 		return `streamline-module://localhost/${moduleId}/${sha256}/`;
 	};
@@ -199,19 +200,19 @@ describe('the web UI of a module, in the real app', () => {
 	const shown = () =>
 		waitUntil('the friendly module', () => heardFrom<Shown>(FRIENDLY, 'shown'), SHELL_TIMEOUT_MS);
 
-	const statusOf = (moduleId: string) =>
+	const statusOf = (windowId: string) =>
 		run<string>(
 			`return document.querySelector('[data-window-id="' + arguments[0] + '"] [role="status"]').textContent;`,
-			moduleId
+			windowId
 		);
 
-	const rectOf = (moduleId: string, part = '') =>
+	const rectOf = (windowId: string, part = '') =>
 		run<Rect>(
 			`const { x, y, width, height } = document
 				.querySelector('[data-window-id="' + arguments[0] + '"] ' + arguments[1])
 				.getBoundingClientRect();
 			return { x, y, width, height };`,
-			moduleId,
+			windowId,
 			part
 		);
 
@@ -291,11 +292,14 @@ describe('the web UI of a module, in the real app', () => {
 		assert.equal(iconWidth, 24, 'its image');
 		assert.equal(width, WINDOWS.friendly.width - 2, 'as wide as the window, inside the border');
 		assert.equal(height, WINDOWS.friendly.height - CONTENT_TOP - 1);
-		assert.equal(await statusOf(FRIENDLY), '');
+		assert.equal(await statusOf(WINDOWS.friendly.id), '');
 	});
 
 	it('is replaced by a message when the app does not have the module, and nothing moves', async () => {
-		await waitUntil('the message', async () => (await statusOf(MISSING)) === FAILURE);
+		await waitUntil(
+			'the message',
+			async () => (await statusOf(WINDOWS.missing.id)) === NOT_INSTALLED
+		);
 
 		for (const { id, x, y, width, height } of Object.values(WINDOWS)) {
 			const section = await rectOf(id);
@@ -303,6 +307,7 @@ describe('the web UI of a module, in the real app', () => {
 				`const { x, y } = document.querySelector('main > div').getBoundingClientRect(); return { x, y };`
 			);
 			assert.deepEqual(section, { x: workspace.x + x, y: workspace.y + y, width, height }, id);
+			if (id === WINDOWS.missing.id) continue;
 			assert.deepEqual(
 				await rectOf(id, 'iframe'),
 				{
@@ -334,25 +339,25 @@ describe('the web UI of a module, in the real app', () => {
 	});
 
 	/** A place in the frame of a module, in the page of the app. */
-	const inFrame = async (moduleId: string, { x, y }: { x: number; y: number }) => {
-		const frame = await rectOf(moduleId, 'iframe');
+	const inFrame = async (windowId: string, { x, y }: { x: number; y: number }) => {
+		const frame = await rectOf(windowId, 'iframe');
 		return { x: frame.x + x, y: frame.y + y };
 	};
 	/** A part of the friendly module without a control. */
 	const PLAIN_PART = { x: 200, y: 180 };
 
 	it('gets the window in focus and to the front by a press in the module', async () => {
-		const hostile = await rectOf(HOSTILE);
+		const hostile = await rectOf(WINDOWS.hostile.id);
 		await app.ui.clickAt({ x: hostile.x + 20, y: hostile.y + TITLE_BAR });
-		assert.equal(await windowInFocus(), HOSTILE);
+		assert.equal(await windowInFocus(), WINDOWS.hostile.id);
 
-		await app.ui.clickAt(await inFrame(FRIENDLY, PLAIN_PART));
+		await app.ui.clickAt(await inFrame(WINDOWS.friendly.id, PLAIN_PART));
 
-		await waitUntil('its window', async () => (await windowInFocus()) === FRIENDLY);
+		await waitUntil('its window', async () => (await windowInFocus()) === WINDOWS.friendly.id);
 	});
 
 	it('keeps Space and F5 from a module, except in a text field', async () => {
-		await app.ui.clickAt(await inFrame(FRIENDLY, PLAIN_PART));
+		await app.ui.clickAt(await inFrame(WINDOWS.friendly.id, PLAIN_PART));
 		await app.ui.press(KEYS.space);
 		await app.ui.press(KEYS.f5);
 
@@ -367,26 +372,26 @@ describe('the web UI of a module, in the real app', () => {
 		assert.equal(pressed.scrolled, 0, 'Space did not scroll the page of the module');
 
 		const { field } = pressed;
-		await app.ui.clickAt(await inFrame(FRIENDLY, { x: field.x + 10, y: field.y + 5 }));
+		await app.ui.clickAt(await inFrame(WINDOWS.friendly.id, { x: field.x + 10, y: field.y + 5 }));
 		for (const key of ['a', KEYS.space, 'b']) await app.ui.press(key);
 		await waitUntil('the text', async () => (await shown()).typed === 'a b');
 	});
 
 	it('lets the user resize its window and drag another one over it', async () => {
-		const before = await rectOf(FRIENDLY);
+		const before = await rectOf(WINDOWS.friendly.id);
 		const edge = { x: before.x + before.width - 4, y: before.y + 120 };
 		await app.ui.drag(edge, { x: edge.x - 60, y: edge.y });
-		const resized = await rectOf(FRIENDLY);
+		const resized = await rectOf(WINDOWS.friendly.id);
 		assert.equal(resized.width, before.width - 60);
 		await waitUntil(
 			'the module to follow',
 			async () => (await shown()).width === resized.width - 2
 		);
 
-		const hostile = await rectOf(HOSTILE);
+		const hostile = await rectOf(WINDOWS.hostile.id);
 		const grip = { x: hostile.x + 40, y: hostile.y + TITLE_BAR };
 		await app.ui.drag(grip, { x: grip.x - 260, y: grip.y + 90 });
-		const moved = await rectOf(HOSTILE);
+		const moved = await rectOf(WINDOWS.hostile.id);
 		const missedBy = Math.max(
 			Math.abs(moved.x - (hostile.x - 260)),
 			Math.abs(moved.y - (hostile.y + 90))
@@ -402,7 +407,7 @@ describe('the web UI of a module, in the real app', () => {
 			HOSTILE
 		);
 
-		await waitUntil('the message', async () => (await statusOf(HOSTILE)) === FAILURE);
+		await waitUntil('the message', async () => (await statusOf(WINDOWS.hostile.id)) === FAILURE);
 		assert.equal(
 			await run(`return document.querySelector('iframe[title="' + arguments[0] + '"]');`, HOSTILE),
 			null
@@ -515,7 +520,7 @@ describe('the web UI of a module, in the real app', () => {
 		afterEach(() => app.ui.switchToWindow(mainWindow));
 
 		it('fills the window', async () => {
-			await popOut('friendly', FRIENDLY);
+			await popOut(WINDOWS.friendly.id, FRIENDLY);
 
 			const { text, width, height } = await shown();
 
@@ -527,7 +532,7 @@ describe('the web UI of a module, in the real app', () => {
 		});
 
 		it('gives a hostile module nothing', { timeout: TEST_TIMEOUT_MS }, async () => {
-			await popOut('hostile', HOSTILE);
+			await popOut(WINDOWS.hostile.id, HOSTILE);
 
 			const outcomes = await waitUntil(
 				'the hostile module to have tried everything',

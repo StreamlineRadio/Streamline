@@ -569,6 +569,12 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Whether the device plays anything. Off, the clock and the encoders go on, and the volume
+    /// stays what it was.
+    pub fn set_output_enabled(&self, enabled: bool) {
+        self.output_volume.silence(!enabled);
+    }
+
     /// Lets the Local Output follow the clock and the volume, and frees the graphs that were
     /// replaced, with the audio of the players that left. Skips the look while a device opens,
     /// since that holds the lock for up to seconds.
@@ -1069,6 +1075,22 @@ mod tests {
             audio_engine.set_output_volume(0.25),
             Err(OutputError::NoEngine)
         );
+    }
+
+    #[test]
+    fn an_output_that_is_off_keeps_the_volume_that_the_user_sees_and_sets() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        audio_engine.set_output_volume(0.5).unwrap();
+
+        audio_engine.set_output_enabled(false);
+        audio_engine.check_output(Instant::now());
+        assert_eq!(output_state(&host.store)["volume"], 0.5);
+        audio_engine.set_output_volume(0.25).unwrap();
+        audio_engine.set_output_enabled(true);
+        audio_engine.check_output(Instant::now());
+
+        assert_eq!(output_state(&host.store)["volume"], 0.25);
     }
 
     /// A pick holds the parts for as long as the device takes to open.

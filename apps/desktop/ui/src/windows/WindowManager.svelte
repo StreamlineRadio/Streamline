@@ -19,6 +19,7 @@
 	let {
 		content,
 		windowSettings,
+		isShown = () => true,
 		snapWindows = true
 	}: {
 		/**
@@ -29,18 +30,24 @@
 		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
+		/** Whether a window is on screen. One that comes back has its place and size again. */
+		isShown?: (moduleWindow: ModuleInstance) => boolean;
 		snapWindows?: boolean;
 	} = $props();
 
-	const model = new WindowModel();
+	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
 	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
 
-	/** The toasts of a window go with it. */
-	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
-
 	/** The windows whose settings are open. */
 	const settingsOpenIn = new SvelteSet<string>();
+
+	/** The toasts and the settings of a window go with it, and so does the focus. */
+	const forgetWhenGone = (windowId: string) => () => () => {
+		windowToasts.forget(windowId);
+		settingsOpenIn.delete(windowId);
+		if (focusedId === windowId) focusedId = undefined;
+	};
 
 	function declaredSettings(moduleWindow: ModuleInstance) {
 		const declared = windowSettings?.(moduleWindow);
@@ -132,7 +139,7 @@
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >
-	{#each model.windows as moduleWindow (moduleWindow.id)}
+	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = windowTitle(moduleWindow)}
@@ -156,7 +163,7 @@
 					model.resizeBy(moduleWindow.id, delta, snapWindows && !bypassSnap ? edges : undefined),
 				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
-			{@attach forgetToastsWhenGone(moduleWindow.id)}
+			{@attach forgetWhenGone(moduleWindow.id)}
 		>
 			<WindowDialogs
 				layer={dialogLayer}

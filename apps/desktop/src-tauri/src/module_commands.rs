@@ -13,9 +13,11 @@ use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{CommandError, ModuleLifecycle, Modules, SwitchError};
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview};
+use tokio::sync::oneshot;
 
 use crate::module_switches::{self, ModuleSwitches};
 use crate::state::StoreSubscriptions;
+use crate::system_input::{self, HeldKeys, PointerPlace};
 
 /// The window of a module that popped out has this and the id of its instance as its label.
 const POPOUT_LABEL: &str = "module-";
@@ -116,10 +118,49 @@ pub async fn module_may_drag_songs<R: Runtime>(
     webview: Webview<R>,
     window_id: String,
 ) -> Result<(), CommandError> {
-    let instance_id = instance_in(&webview, &window_id)?;
+    check_may_drag_songs(&webview, &window_id)
+}
+
+fn check_may_drag_songs<R: Runtime>(
+    webview: &Webview<R>,
+    window_id: &str,
+) -> Result<(), CommandError> {
+    let instance_id = instance_in(webview, window_id)?;
     webview
         .state::<Arc<Modules>>()
         .check_read(&instance_id, interfaces::LIBRARY)
+}
+
+/// What the system says about the mouse and the keys right now.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DragInput {
+    /// Where the pointer is in the window that asks, while the main mouse button is down. Always
+    /// null on Linux and macOS, where the webview shows it.
+    pressed_at: Option<PointerPlace>,
+    /// Null where the system can't tell, as under Wayland.
+    keys: Option<HeldKeys>,
+}
+
+/// What the page of the app has to know to check a drag of songs out of the window `window_id`. The
+/// page of the module itself is never told. Refused when that module may not drag songs.
+#[tauri::command]
+pub async fn module_drag_input<R: Runtime>(
+    webview: Webview<R>,
+    window_id: String,
+) -> Result<DragInput, CommandError> {
+    check_may_drag_songs(&webview, &window_id)?;
+    let window = webview.window();
+    let (answer, asked) = oneshot::channel();
+    // GTK only answers there.
+    let sent = webview.run_on_main_thread(move || {
+        let _ = answer.send(DragInput {
+            pressed_at: system_input::pressed_at(&window),
+            keys: system_input::knows_held_keys().then(system_input::held_keys),
+        });
+    });
+    sent.map_err(|_| CommandError::Unavailable)?;
+    asked.await.map_err(|_| CommandError::Unavailable)
 }
 
 /// Turns a module on or off. Its windows go away and come back in their place. Returns false when

@@ -62,6 +62,7 @@ const APP_COMMANDS: &[&str] = &[
     "module_ack",
     "module_unsubscribe",
     "module_may_drag_songs",
+    "module_drag_input",
     "module_set_enabled",
     "module_set_hidden",
     "module_load_again",

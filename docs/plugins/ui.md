@@ -235,7 +235,7 @@ Both return the function that stops it. When Streamline refuses one, the console
 Keep in mind:
 
 - Your mark for `over` should not move anything. Draw it over your list, or keep the room for it free.
-- On Windows the user can't drag songs out of your window yet, also not to another place in it. Streamline refuses those drags with `denied`. Taking songs from the Library works.
+- On Windows the user can't drag songs out of your window with a finger or a pen, also not to another place in it. Streamline refuses those drags with `denied`. A mouse works.
 - Songs don't go from one window of your system to another. A window that popped out can only drag within itself, and dropping songs outside of it does nothing.
 - Don't call `preventDefault` for `pointermove` or `pointerup`, or stop them, in a listener of the window that comes first. Streamline needs them in your page.
 

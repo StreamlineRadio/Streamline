@@ -5285,6 +5285,7 @@ dependencies = [
  "webkit2gtk",
  "webkit2gtk-sys",
  "webview2-com",
+ "windows",
  "windows-core",
 ]
 

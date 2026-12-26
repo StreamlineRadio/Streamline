@@ -9,6 +9,7 @@
 		"allow-module-ack",
 		"allow-module-unsubscribe",
 		"allow-module-may-drag-songs",
+		"allow-module-drag-input",
 		"allow-module-load-again",
 		"allow-store-ack",
 		"allow-store-subscribe"

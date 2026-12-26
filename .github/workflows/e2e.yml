@@ -31,14 +31,14 @@ jobs:
 
       - run: rustup toolchain install --profile minimal
 
-      - name: Install Tauri, ALSA, PipeWire and CMake system packages, the WebKit WebDriver and Xvfb
+      - name: Install Tauri, ALSA, PipeWire and CMake system packages, the WebKit WebDriver, Xvfb and xdotool
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
             libpipewire-0.3-dev libspa-0.2-dev clang cmake \
-            webkitgtk-webdriver xvfb locales
+            webkitgtk-webdriver xvfb xdotool locales
 
       # The web view takes its language from the locale of the process, and falls back to English when that locale isn't
       # generated. first-run.e2e.ts starts the app in Dutch and in English, so both have to be.

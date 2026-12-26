@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SongDrag, addSongTarget } from '../lib/song-drag';
+import type { DragInput } from '../lib/bindings';
 import type { HostMessage, PageQuestion } from '../module-page/port-messages';
 import { PageSongDrags } from './page-song-drags';
 
-const { commands } = vi.hoisted(() => ({ commands: { moduleMayDragSongs: vi.fn() } }));
+const { commands } = vi.hoisted(() => ({
+	commands: { moduleMayDragSongs: vi.fn(), moduleDragInput: vi.fn() }
+}));
 vi.mock('../lib/bindings', () => ({ commands }));
 
 const SONG = 'd2cb26a4358f79c069d3542f5dfec22b';
@@ -20,6 +23,9 @@ const deck = { hover: vi.fn(), drop: vi.fn() };
 /** What only the browser says of the frame: the button is down in it, and the pointer is over it. */
 let isActive: boolean;
 let isHovered: boolean;
+
+/** What the system says. It doesn't know the keys under Wayland, and only Windows needs the place. */
+let input: DragInput;
 
 let drags: PageSongDrags;
 let told: HostMessage[];
@@ -70,8 +76,11 @@ describe('PageSongDrags', () => {
 			if (x >= 100 && x < 200) return [frame, moduleWindow];
 			return x >= 200 && x < 300 ? [deckWindow] : [];
 		};
+		document.elementFromPoint = (x, y) => document.elementsFromPoint(x, y)[0] ?? null;
 		[isActive, isHovered] = [true, true];
 		commands.moduleMayDragSongs.mockReset().mockResolvedValue(null);
+		input = { pressedAt: null, keys: null };
+		commands.moduleDragInput.mockReset().mockImplementation(async () => input);
 		deck.hover.mockReset();
 		deck.drop.mockReset();
 		removeDeck = addSongTarget({ element: deckWindow, ...deck });
@@ -136,6 +145,57 @@ describe('PageSongDrags', () => {
 			]);
 			expect(await dropsWith({ [key]: true }, {})).toEqual([[SONG], elsewhere(230)]);
 			expect(await dropsWith({}, held)).toEqual([[SONG], elsewhere(230)]);
+		});
+
+		it.each(['shift', 'copy'])(
+			'have %s only when the system says so too, once it knows the keys',
+			async (key) => {
+				const dropsWith = async (said: object, held: object) => {
+					[isActive, isHovered] = [true, true];
+					await dragsToDeck();
+					input.keys = { shift: false, copy: false, ...held };
+					// WebKitGTK keeps saying that a key is held until the next one.
+					letsGo(230, { shiftKey: true, ctrlKey: true });
+					asks({ kind: 'dropSongs', at: point(130, 0, said) });
+					await later();
+					return deck.drop.mock.lastCall;
+				};
+
+				expect(await dropsWith({ [key]: true }, { [key]: true })).toEqual([
+					[SONG],
+					elsewhere(230, 0, { [key]: true })
+				]);
+				expect(await dropsWith({ [key]: true }, {})).toEqual([[SONG], elsewhere(230)]);
+				expect(await dropsWith({}, { [key]: true })).toEqual([[SONG], elsewhere(230)]);
+			}
+		);
+
+		it('have the keys of when the button went up, however late the app hears of the pointer', async () => {
+			await dragsToDeck();
+			input.keys = { shift: true, copy: false };
+			isActive = false;
+			await nextFrame();
+			input.keys = { shift: false, copy: false };
+			asks({ kind: 'dropSongs', at: point(130, 0, { shift: true }) });
+			await later(200);
+
+			letsGo(230);
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230, 0, { shift: true }));
+			expect(commands.moduleDragInput).toHaveBeenCalledExactlyOnceWith('window-1');
+		});
+
+		it('have the keys that the app heard when it can not ask the system', async () => {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			await dragsToDeck();
+			commands.moduleDragInput.mockRejectedValue({ kind: 'unavailable' });
+
+			letsGo(230, { shiftKey: true });
+			asks({ kind: 'dropSongs', at: point(130, 0, { shift: true }) });
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230, 0, { shift: true }));
 		});
 
 		it('change something in the page once they are let go, without which WebKitGTK keeps silent about the pointer', async () => {
@@ -279,6 +339,208 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 
 			expect(deck.hover).toHaveBeenCalledExactlyOnceWith(elsewhere(259));
+		});
+	});
+
+	/** The system says whether the button is down and where the pointer is, in physical pixels. */
+	describe('out of a page in WebView2', () => {
+		const SCALE = 1.5;
+		const holdsAt = (x: number, y = 0) => (input.pressedAt = { x: x * SCALE, y: y * SCALE });
+
+		/** What the app hears when the pointer comes over an element. */
+		const comesOver = (element: Element, buttons = 0) =>
+			element.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, buttons }));
+
+		/** The system knows it first, and then the app hears of the pointer. */
+		function letsGoOnWindows(x: number) {
+			input.pressedAt = null;
+			isHovered = false;
+			window.dispatchEvent(new PointerEvent('pointerover', { clientX: x, clientY: 0 }));
+		}
+
+		async function dragsToDeckOnWindows() {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			holdsAt(220);
+			asks({ kind: 'moveSongs', at: point(120, 5) });
+			await nextFrame();
+		}
+
+		beforeEach(() => {
+			vi.stubGlobal('chrome', { webview: {} });
+			vi.stubGlobal('devicePixelRatio', SCALE);
+			isActive = false;
+			input = { pressedAt: null, keys: { shift: false, copy: false } };
+			comesOver(frame);
+		});
+
+		afterEach(() => vi.unstubAllGlobals());
+
+		it('go to the window where the user lets go of them, with the keys of the system', async () => {
+			await dragsToDeckOnWindows();
+			expect(deck.hover).toHaveBeenLastCalledWith(elsewhere(220, 5));
+
+			input.keys = { shift: true, copy: false };
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130, 5, { shift: true, copy: true }) });
+			await later();
+
+			const letGoAt = elsewhere(230, 5, { shift: true });
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], letGoAt);
+			expect(told).toEqual([]);
+		});
+
+		it('go on when the user is so quick that WebView2 takes `:hover` off the frame', async () => {
+			holdsAt(110);
+			asks(...starts());
+			isHovered = false;
+			holdsAt(220);
+			window.dispatchEvent(new PointerEvent('pointerover', { clientX: 220, buttons: 1 }));
+			await later(2000);
+
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+		});
+
+		it('wait for the system, which can answer after the page has said it all', async () => {
+			const answers: ((said: DragInput) => void)[] = [];
+			commands.moduleDragInput.mockImplementation(
+				() => new Promise((resolve) => answers.push(resolve))
+			);
+			asks({ kind: 'takeSongs' }, ...starts(), { kind: 'moveSongs', at: point(15) });
+			asks({ kind: 'dropSongs', at: point(20) });
+			await nextFrame();
+			expect(told).toEqual([]);
+
+			answers[0]({ pressedAt: { x: 110 * SCALE, y: 0 }, keys: null });
+			await later();
+
+			expect(told.at(-1)).toEqual({
+				kind: 'songsDragged',
+				drag: { kind: 'dropped', songIds: [SONG], fromHere: true, ...point(20) }
+			});
+		});
+
+		it.each([
+			['nobody presses', () => (input.pressedAt = null)],
+			[
+				'the user presses in another window, and goes over this one',
+				() => {
+					holdsAt(150);
+					isHovered = false;
+				}
+			],
+			[
+				'the user presses beside it, and is so quick that `:hover` comes along',
+				() => {
+					comesOver(deckWindow);
+					holdsAt(150);
+					comesOver(frame, 1);
+				}
+			]
+		])('are refused when %s', async (_name, prepare) => {
+			prepare();
+			asks(...starts());
+			await nextFrame();
+			holdsAt(220);
+			await nextFrame();
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later(1000);
+
+			expect(told).toEqual([refused]);
+			expect(deck.hover).not.toHaveBeenCalled();
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('are refused when the user goes on and presses elsewhere before the system answers', async () => {
+			let answer!: (said: DragInput) => void;
+			commands.moduleDragInput.mockImplementation(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			asks(...starts());
+			isHovered = false;
+			comesOver(deckWindow);
+			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			await nextFrame();
+
+			expect(told).toEqual([refused]);
+		});
+
+		it('are refused when the system can not be asked', async () => {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			commands.moduleDragInput.mockRejectedValue({ kind: 'denied' });
+			asks(...starts());
+			await nextFrame();
+
+			expect(told).toEqual([refused]);
+		});
+
+		it('do not go along with a click, also when the user presses elsewhere next', async () => {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			letsGoOnWindows(230);
+			holdsAt(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await nextFrame();
+			letsGoOnWindows(230);
+			await later();
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('do not go along with a click of which the app only sees the press after it', async () => {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			// The page of the app hung in between, and only hears of it now.
+			holdsAt(230);
+			window.dispatchEvent(new PointerEvent('pointerdown', { clientX: 230, buttons: 1 }));
+			await nextFrame();
+			asks({ kind: 'dropSongs', at: point(130) });
+			letsGoOnWindows(230);
+			await later();
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('do not go on with an answer that comes after the drag is over', async () => {
+			await dragsToDeckOnWindows();
+			let answer!: (said: DragInput) => void;
+			commands.moduleDragInput.mockImplementation(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			await nextFrame();
+			asks({ kind: 'cancelSongs' });
+			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			await nextFrame();
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.hover).toHaveBeenLastCalledWith(null);
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('ask the system once for each animation frame, however much the page sends, and no longer than the press', async () => {
+			holdsAt(110);
+			for (let press = 0; press < 100; press++) asks({ kind: 'pressSongs' });
+			expect(commands.moduleDragInput).toHaveBeenCalledOnce();
+			await later(16 * 10);
+			const asked = commands.moduleDragInput.mock.calls.length;
+			expect(asked).toBeGreaterThan(5);
+			expect(asked).toBeLessThanOrEqual(11);
+
+			input.pressedAt = null;
+			await nextFrame();
+			commands.moduleDragInput.mockClear();
+			await later(2000);
+			expect(commands.moduleDragInput).not.toHaveBeenCalled();
 		});
 	});
 

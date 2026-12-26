@@ -1,8 +1,9 @@
 import type { SongDragPoint } from '@streamline/components';
 import { elementUnderToasts } from '@streamline/components/internal';
-import { commands, type CommandError } from '../lib/bindings';
+import { commands, type CommandError, type HeldKeys } from '../lib/bindings';
 import { SongDrag, addSongTarget, songTargetAt, type SongsOver } from '../lib/song-drag';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
+import { FramePresses } from './frame-press';
 
 interface PageHost {
 	windowId: string;
@@ -22,12 +23,14 @@ const LET_GO_TIMEOUT = 1000;
 /** The songs that the user drags out of the page of a module, and those that the page takes. */
 export class PageSongDrags {
 	readonly #host: PageHost;
+	readonly #presses: FramePresses;
 	#press: PagePress | undefined;
 	#taking: { stop: () => void } | undefined;
 	#permission: Promise<unknown> | undefined;
 
 	constructor(host: PageHost) {
 		this.#host = host;
+		this.#presses = new FramePresses(host.windowId);
 	}
 
 	take(request: PageRequest, tell: (message: HostMessage) => void) {
@@ -64,12 +67,12 @@ export class PageSongDrags {
 	#startPress() {
 		this.#press?.end();
 		const frame = this.#host.frame();
-		if (frame?.matches(':active')) this.#press = new PagePress(frame);
+		if (frame) this.#press = new PagePress(frame, this.#presses);
 	}
 
-	#start({ songIds, at }: RequestOf<'dragSongs'>, refuse: Refuse) {
+	async #start({ songIds, at }: RequestOf<'dragSongs'>, refuse: Refuse) {
 		const press = this.#press;
-		if (!press || press.isOver) return refuse({ kind: 'denied' });
+		if (!press || !(await press.isReal) || !press.canStart) return refuse({ kind: 'denied' });
 		const allowed = this.#mayDragSongs();
 		allowed.catch((err) => {
 			press.end();
@@ -115,7 +118,10 @@ export class PageSongDrags {
  * For the drop the app itself knows that the user let go, over which window and with which keys.
  */
 class PagePress {
+	/** Whether the user pressed in the page at all. On Windows the system has to say so first. */
+	readonly isReal: Promise<boolean>;
 	readonly #frame: HTMLIFrameElement;
+	readonly #presses: FramePresses;
 	readonly #listening = new AbortController();
 	#drag: SongDrag | undefined;
 	/** Where the page says they are, for the next animation frame: it can send more than that. */
@@ -128,31 +134,42 @@ class PagePress {
 	#isOutside = false;
 	/** Where the app heard of the pointer again, and what is held with it. */
 	#heardAt: SongDragPoint | undefined;
+	/** What the system says was held when the app saw that the button is up. */
+	#heldKeys: Promise<HeldKeys | null> | undefined;
 
-	constructor(frame: HTMLIFrameElement) {
+	constructor(frame: HTMLIFrameElement, presses: FramePresses) {
 		this.#frame = frame;
+		this.#presses = presses;
 		const listening = { capture: true, signal: this.#listening.signal };
 		window.addEventListener('pointerover', (event) => this.#hearPointer(event), listening);
 		window.addEventListener('pointermove', (event) => this.#hearPointer(event), listening);
+		// The app hears nothing of the press itself, so this is another one.
+		window.addEventListener('pointerdown', () => this.end(), listening);
 		window.addEventListener('keydown', (event) => this.#cancelOnEscape(event), listening);
-		this.#watch();
+		this.isReal = presses.isIn(frame);
+		this.isReal.then((isReal) => (isReal ? this.#watch() : this.end()));
 	}
 
 	get isOver(): boolean {
 		return this.#listening.signal.aborted;
 	}
 
+	/** One drag for each press. */
+	get canStart(): boolean {
+		return !this.isOver && !this.#drag;
+	}
+
 	start(songIds: () => Promise<string[]>, at: SongDragPoint) {
-		if (this.#drag) return;
 		this.#drag = new SongDrag(songIds, this.#frame.parentElement);
-		this.move(at);
+		this.#movedTo ??= inApp(this.#frame, at);
 	}
 
 	move(at: SongDragPoint) {
 		if (!this.#isLetGo) this.#movedTo = inApp(this.#frame, at);
 	}
 
-	drop(at: SongDragPoint) {
+	async drop(at: SongDragPoint) {
+		if (!(await this.isReal)) return;
 		const point = inApp(this.#frame, at);
 		const ownWindow = this.#frame.parentElement;
 		// The app hears nothing of a pointer over the page, and these songs are of the page anyway.
@@ -167,14 +184,23 @@ class PagePress {
 		this.#drag?.cancel();
 	}
 
-	/** Every animation frame: the page can't change what the browser says about its frame. */
-	#watch() {
-		if (this.isOver) return;
-		if (this.#movedTo) this.#drag?.move(this.#movedTo);
+	/** Every animation frame, until the button is up. */
+	async #watch() {
+		const pointer = await this.#presses.pointer(this.#frame);
+		if (this.isOver || this.#isLetGo) return;
+		if (!pointer) return this.#letGo();
+		this.#isOutside = pointer === 'outside';
+		requestAnimationFrame(() => {
+			if (this.isOver) return;
+			this.#showMove();
+			this.#watch();
+		});
+	}
+
+	#showMove() {
+		if (!this.#drag || !this.#movedTo) return;
+		this.#drag.move(this.#movedTo);
 		this.#movedTo = undefined;
-		if (!this.#frame.matches(':active')) return this.#letGo();
-		this.#isOutside = !this.#frame.matches(':hover');
-		requestAnimationFrame(() => this.#watch());
 	}
 
 	#hearPointer(event: PointerEvent) {
@@ -202,19 +228,22 @@ class PagePress {
 	#letGo() {
 		if (this.#isLetGo) return;
 		this.#isLetGo = true;
+		this.#heldKeys = this.#presses.heldKeys();
 		layOutPage();
 		setTimeout(() => !this.isOver && this.end(), LET_GO_TIMEOUT);
 	}
 
 	/**
 	 * Once both the page and the app say so. After a click the pointer also goes elsewhere. A key
-	 * counts when both say that it is held: the page knows it best, but it could say anything.
+	 * counts when the page and the system say that it is held: the page knows it best, but it could
+	 * say anything. Where the system can't tell, the app goes by the keys that it heard.
 	 */
-	#finishOutside() {
+	async #finishOutside() {
 		const [dropped, heard] = [this.#droppedAt, this.#heardAt];
 		if (!dropped || !heard || !this.#isOutside) return;
 		if (songTargetAt(dropped.x, dropped.y) !== songTargetAt(heard.x, heard.y)) return this.end();
-		const [shift, copy] = [dropped.shift && heard.shift, dropped.copy && heard.copy];
+		const held = (await this.#heldKeys) ?? heard;
+		const [shift, copy] = [dropped.shift && held.shift, dropped.copy && held.copy];
 		this.#finish({ ...dropped, shift, copy });
 	}
 

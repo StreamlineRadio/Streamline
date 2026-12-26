@@ -695,6 +695,40 @@ export type FileFilter = {
 	extensions: string[],
 };
 
+export type FormChoice = {
+	value: string,
+	label: { [key in string]: string },
+};
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting = FormSetting_Serialize | FormSetting_Deserialize;
+
+export type FormSettingKind = FormSettingKind_Serialize | FormSettingKind_Deserialize;
+
+export type FormSettingKind_Deserialize = { kind: "switch"; default: boolean } | { kind: "number"; default: number; minimum: number; maximum: number; step: number; unit?: { [key in string]: string } | null } | { kind: "choice"; default: string; choices: FormChoice[] } | { kind: "text"; default: string; maxLength: number };
+
+export type FormSettingKind_Serialize = { kind: "switch"; default: boolean } | { kind: "number"; default: number; minimum: number; maximum: number; step: number; unit: { [key in string]: string } | null } | { kind: "choice"; default: string; choices: FormChoice[] } | { kind: "text"; default: string; maxLength: number };
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting_Deserialize = {
+	key: string,
+	label: { [key in string]: string },
+	/**  All windows of the plugin have the same value. */
+	shared: boolean,
+	/**  Whether the app draws a control for it. Otherwise it is for the page of the plugin. */
+	inForm: boolean,
+} & FormSettingKind_Deserialize;
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting_Serialize = {
+	key: string,
+	label: { [key in string]: string },
+	/**  All windows of the plugin have the same value. */
+	shared: boolean,
+	/**  Whether the app draws a control for it. Otherwise it is for the page of the plugin. */
+	inForm: boolean,
+} & FormSettingKind_Serialize;
+
 /**  One published frame. The counts are totals since the app started. */
 export type HealthFrame = {
 	/**
@@ -1332,6 +1366,28 @@ export type SettingValue = boolean | number | string;
 export type SettingsError = 
 /**  The value has the wrong type or is out of range. */
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
+
+export type SettingsForm = SettingsForm_Serialize | SettingsForm_Deserialize;
+
+export type SettingsForm_Deserialize = {
+	/**  The name of the plugin, by language. */
+	name: { [key in string]: string },
+	/**  It has no window with a gear, so the app has another place to open its settings from. */
+	isHeadless: boolean,
+	settings: FormSetting_Deserialize[],
+	/**  Of the page that the plugin draws below its settings, in CSS pixels. It is null without one. */
+	pageHeight?: number | null,
+};
+
+export type SettingsForm_Serialize = {
+	/**  The name of the plugin, by language. */
+	name: { [key in string]: string },
+	/**  It has no window with a gear, so the app has another place to open its settings from. */
+	isHeadless: boolean,
+	settings: FormSetting_Serialize[],
+	/**  Of the page that the plugin draws below its settings, in CSS pixels. It is null without one. */
+	pageHeight: number | null,
+};
 
 export type StopReason = "crashed" | 
 /**  It took too long or computed too much, or its start never ended. */

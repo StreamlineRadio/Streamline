@@ -40,6 +40,7 @@ mod package;
 mod package_reader;
 mod payload;
 mod runtime;
+mod settings_form;
 mod storage;
 mod switches;
 #[cfg(test)]
@@ -74,6 +75,7 @@ pub use modules::{Module, Modules, Sender};
 pub use package::{Package, PackageError};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
+pub use settings_form::{FormChoice, FormSetting, FormSettingKind, SettingsForm};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
 pub use ui_files::UiFiles;

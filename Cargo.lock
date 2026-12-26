@@ -5495,6 +5495,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "specta",
+ "specta-typescript",
  "streamline-core",
  "streamline-db",
  "streamline-plugin-api",

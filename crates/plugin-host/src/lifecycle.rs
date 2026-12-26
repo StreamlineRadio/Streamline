@@ -33,6 +33,7 @@ use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
 use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
+use crate::settings_form::SettingsForm;
 use crate::switches::{self, Switch};
 use crate::{
     Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
@@ -41,10 +42,12 @@ use crate::{
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
 pub const MODULE_INTERFACE: &str = "streamline:module@1";
-/// Has the [`ModuleSwitch`] of every module there is, by module id, in one field.
+/// Has the [`ModuleSwitch`] of every module there is, by module id, in one field, and in another the
+/// [`SettingsForm`] of every plugin that is loaded and has something to set.
 pub const MODULES_INTERFACE: &str = "streamline:modules@1";
 pub const MODULES_INSTANCE: &str = "host";
 const MODULES_FIELD: &str = "modules";
+const SETTINGS_FIELD: &str = "settings";
 
 /// How long a module may take before its window says that it stopped, and has the button.
 #[derive(Clone, Copy)]
@@ -244,6 +247,7 @@ struct State {
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
     published_switches: Value,
+    published_forms: Value,
     next_run: u32,
     is_quitting: bool,
 }
@@ -264,6 +268,7 @@ struct Loaded {
     /// All its windows show the same instance.
     is_singleton: bool,
     settings: ModuleSettings,
+    form: Option<SettingsForm>,
 }
 
 struct Instance {
@@ -390,7 +395,9 @@ impl ModuleLifecycle {
         );
         parts.store.register_interface(
             MODULES_INTERFACE,
-            InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
+            InterfaceSchema::new()
+                .field(MODULES_FIELD, FieldType::Json)
+                .field(SETTINGS_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
             reader: PackageReader::new(
@@ -603,6 +610,7 @@ impl ModuleLifecycle {
         self.update_instances(state);
         self.publish(state);
         self.publish_switches(state);
+        self.publish_forms(state);
     }
 
     fn update_loads(self: &Arc<Self>, state: &mut State) {
@@ -794,7 +802,11 @@ impl ModuleLifecycle {
         }
         let load = match loaded {
             Ok((loaded, ui_files)) => {
-                if !loaded.is_headless {
+                let has_page = loaded
+                    .form
+                    .as_ref()
+                    .is_some_and(|it| it.page_height.is_some());
+                if !loaded.is_headless || has_page {
                     let module_id = loaded.module_id.parse().expect("it is of a manifest");
                     self.parts.uis.allow(module_id, ui_files);
                 }
@@ -864,6 +876,7 @@ impl ModuleLifecycle {
             is_headless: manifest.kind == Kind::Headless,
             is_singleton: manifest.singleton,
             settings: ModuleSettings::new(&manifest),
+            form: SettingsForm::new(&manifest),
         };
         Ok((loaded, ui_files))
     }
@@ -1059,13 +1072,31 @@ impl ModuleLifecycle {
             .collect();
         let by_module = Value::Object(by_module);
         if state.published_switches != by_module {
-            let changes = Map::from_iter([(MODULES_FIELD.to_owned(), by_module.clone())]);
-            self.parts
-                .store
-                .publish(MODULES_INSTANCE, MODULES_INTERFACE, changes)
-                .expect("the interface has the field");
+            self.publish_modules(MODULES_FIELD, by_module.clone());
             state.published_switches = by_module;
         }
+    }
+
+    fn publish_forms(&self, state: &mut State) {
+        let forms = state.loads.iter().filter_map(|(module_id, load)| {
+            let Load::Ready(loaded) = load else {
+                return None;
+            };
+            Some((module_id.clone(), json!(loaded.form.as_ref()?)))
+        });
+        let forms = Value::Object(forms.collect());
+        if state.published_forms != forms {
+            self.publish_modules(SETTINGS_FIELD, forms.clone());
+            state.published_forms = forms;
+        }
+    }
+
+    fn publish_modules(&self, field: &str, by_module: Value) {
+        let changes = Map::from_iter([(field.to_owned(), by_module)]);
+        self.parts
+            .store
+            .publish(MODULES_INSTANCE, MODULES_INTERFACE, changes)
+            .expect("the interface has the field");
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1228,6 +1259,7 @@ mod tests {
                 stored_file("manifest.toml", manifest),
                 stored_file("logic.wasm", logic),
                 stored_file("ui/index.js", "the window"),
+                stored_file("ui/settings.js", "the settings"),
             ]);
             let read = Package::from_bytes(bytes.clone()).unwrap();
             let id = read.manifest().id.clone();
@@ -1331,8 +1363,16 @@ mod tests {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
         }
 
+        fn forms(&self) -> Value {
+            self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[SETTINGS_FIELD].clone()
+        }
+
         fn may_load_the_ui(&self) -> bool {
-            self.uis.has(&JINGLES.parse().unwrap())
+            self.may_load_the_ui_of(JINGLES)
+        }
+
+        fn may_load_the_ui_of(&self, module_id: &str) -> bool {
+            self.uis.has(&module_id.parse().unwrap())
         }
 
         fn until_at_gate(&self) {
@@ -1911,6 +1951,61 @@ defaultSize = { width = 480, height = 320 }
         rig.lifecycle.set_enabled(LOGGER, false).unwrap();
         assert_eq!(rig.state(LOGGER), None);
         assert_eq!(rig.tell(LOGGER, "count"), Err(CommandError::Unavailable));
+    }
+
+    #[test]
+    fn a_plugin_has_its_settings_in_the_store_for_as_long_as_it_is_loaded() {
+        const LOGGER: &str = "com.alice.logger";
+        let ask_first = "[[settings]]\nkey = \"askFirst\"\nlabel = \"Ask first\"\n\
+                         type = \"switch\"\ndefault = true\n";
+        let rig = Rig::new();
+        assert_eq!(rig.forms(), json!({}));
+        let window = window_manifest("") + ask_first;
+        let logger = manifest(LOGGER, "headless", "") + ask_first;
+
+        rig.lifecycle.installed([
+            rig.package(&window, PEER_WASM),
+            rig.package(&logger, PEER_WASM),
+        ]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.until(LOGGER, RUNNING);
+
+        let setting = |shared| {
+            json!([{
+                "key": "askFirst", "label": {"en": "Ask first"}, "shared": shared,
+                "inForm": true, "kind": "switch", "default": true
+            }])
+        };
+        let forms = rig.forms();
+        assert_eq!(forms[JINGLES]["settings"], setting(false));
+        assert_eq!(forms[JINGLES]["isHeadless"], json!(false));
+        assert_eq!(forms[LOGGER]["settings"], setting(true));
+        assert_eq!(forms[LOGGER]["isHeadless"], json!(true));
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        assert_eq!(rig.forms()[LOGGER], Value::Null);
+        assert_eq!(rig.forms()[JINGLES], forms[JINGLES]);
+    }
+
+    #[test]
+    fn a_headless_plugin_only_has_a_ui_to_load_with_a_page_for_its_settings() {
+        const LOGGER: &str = "com.alice.logger";
+        const MIXER: &str = "com.alice.mixer";
+        let rig = Rig::new();
+        let with_page = manifest(MIXER, "headless", "") + "[settingsPage]\nheight = 160\n";
+
+        rig.lifecycle.installed([
+            rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM),
+            rig.package(&with_page, PEER_WASM),
+        ]);
+        rig.until(LOGGER, RUNNING);
+        rig.until(MIXER, RUNNING);
+
+        assert!(!rig.may_load_the_ui_of(LOGGER));
+        assert!(rig.may_load_the_ui_of(MIXER));
+        assert_eq!(rig.forms()[MIXER]["pageHeight"], json!(160));
+        rig.lifecycle.set_enabled(MIXER, false).unwrap();
+        assert!(!rig.may_load_the_ui_of(MIXER));
     }
 
     #[test]

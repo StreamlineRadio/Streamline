@@ -222,6 +222,7 @@ From Inc 2, every module in Streamline is a plugin, built-ins included. They all
 - The SDKs and the `streamline-plugin` CLI arrive in Inc 2, with the built-in modules in `modules/` as working examples.
 - [docs/plugins/manifest.md](docs/plugins/manifest.md) describes the settings of a manifest and `hostApi`.
 - [docs/plugins/js-sdk.md](docs/plugins/js-sdk.md) shows how to write the web UI in Svelte, with `sdk/examples/hello-window` to start from.
+- [docs/plugins/rust-sdk.md](docs/plugins/rust-sdk.md) shows how to write the logic in Rust, with `sdk/examples/hello-module` to start from.
 - Inc 4 adds a template repo, plugin signing, index repos to publish plugins in, and the SDK docs on the wiki.
 - [Licensing](#licensing) explains what this means for plugin authors.
 

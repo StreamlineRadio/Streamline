@@ -1,6 +1,7 @@
 //! The commands of the modules. `module_rpc` is the way from the UI of a module to its logic, and to
 //! that of others: `hostApi.rpc`. `module_subscribe` is the way back: `hostApi.state.subscribe`. The
-//! others turn modules on and off, and load one again that stopped.
+//! others turn modules on and off, load one again that stopped, and close the messages of those
+//! without a window.
 
 use std::sync::Arc;
 
@@ -211,4 +212,17 @@ pub async fn module_load_again<R: Runtime>(
         .state::<Arc<ModuleLifecycle>>()
         .load_again(&window_id);
     Ok(())
+}
+
+/// Closes a message of a module without a window. The main window shows them, and does this when the
+/// user closes one or when its time is over.
+#[tauri::command]
+pub async fn module_message_close<R: Runtime>(
+    webview: Webview<R>,
+    module_id: String,
+    message_id: u32,
+) {
+    webview
+        .state::<Arc<Modules>>()
+        .close_message(&module_id, message_id);
 }

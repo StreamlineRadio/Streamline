@@ -66,6 +66,7 @@ const APP_COMMANDS: &[&str] = &[
     "module_set_enabled",
     "module_set_hidden",
     "module_load_again",
+    "module_message_close",
     "open_url",
     "open_help_link",
     "reveal_path",

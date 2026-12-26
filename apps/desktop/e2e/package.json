@@ -5,8 +5,9 @@
 	"license": "AGPL-3.0-only",
 	"type": "module",
 	"scripts": {
-		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle && pnpm build-examples",
+		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle && pnpm build-examples && pnpm build-modules",
 		"build-examples": "pnpm --filter hello-window build",
+		"build-modules": "cargo build --locked --release --target wasm32-wasip2 --package streamline-test-background",
 		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
 		"check": "tsc --noEmit",
 		"lint": "prettier --check . && eslint .",

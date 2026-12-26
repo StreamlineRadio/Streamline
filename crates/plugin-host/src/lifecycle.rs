@@ -22,18 +22,21 @@ use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
 use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
+use crate::compiler::{Attempt, Line, Place};
+use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
 use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
-    Bundled, CallError, Crash, Description, InstanceState, Limits, LoadError, Module,
-    ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
+    Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
+    LoadError, Module, ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -66,6 +69,8 @@ type HostFunctions = dyn Fn(&mut Linker<InstanceState>) -> wasmtime::Result<()> 
 pub struct ModuleWindow {
     pub id: String,
     pub module_id: String,
+    /// What the user chose for this window alone, as a JSON object.
+    pub settings_json: String,
 }
 
 /// A package that the user installed.
@@ -188,7 +193,9 @@ pub struct LifecycleParts {
     pub modules: Arc<Modules>,
     pub uis: Arc<ModuleUis>,
     pub built_ins: Bundled,
-    pub cache: Arc<UnpackCache>,
+    pub unpack_cache: Arc<UnpackCache>,
+    pub compile_program: CompileProgram,
+    pub compile_cache: Arc<CompileCache>,
     pub tasks: Handle,
     pub db_writer: Arc<Writer>,
     pub host_functions: Arc<HostFunctions>,
@@ -198,11 +205,14 @@ pub struct ModuleLifecycle {
     parts: LifecycleParts,
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
+    compile_line: Line,
     pub(crate) reader: PackageReader,
     start_limit: Duration,
     host_api: Version,
     /// Held while a switch goes to the database, so the last one there is also the last one here.
     switching: Mutex<()>,
+    /// Held while the defaults are read, so the last ones there are also the last ones here.
+    reading_defaults: Mutex<()>,
     /// Locked before anything of [`Modules`] and the store.
     state: Mutex<State>,
 }
@@ -216,9 +226,14 @@ struct State {
     order: Vec<String>,
     /// The plugins that are on, by module id.
     loads: HashMap<String, Load>,
+    /// The plugins that the user has turned on or has asked for again since their last load. One
+    /// that went over a limit is compiled again then.
+    asked_for: HashSet<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
     windows: Vec<ModuleWindow>,
+    /// What the user chose for all windows of a module, by module id, as a JSON object.
+    defaults: HashMap<String, String>,
     /// What keeps a plugin that is loaded from running, by module id.
     obstacles: HashMap<String, Obstacle>,
     /// The interfaces of the plugins that can run.
@@ -246,12 +261,14 @@ struct Loaded {
     is_headless: bool,
     /// All its windows show the same instance.
     is_singleton: bool,
+    settings: ModuleSettings,
 }
 
 struct Instance {
     module_id: String,
     status: InstanceStatus,
     task: Task,
+    settings: watch::Sender<SettingValues>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,6 +327,14 @@ impl State {
             .to_owned()
     }
 
+    fn settings(&self, loaded: &Loaded, instance_id: &str) -> SettingValues {
+        let of_window = self
+            .window(instance_id)
+            .map(|window| window.settings_json.as_str());
+        let of_module = self.defaults.get(&loaded.module_id).map(String::as_str);
+        loaded.settings.values(of_window, of_module)
+    }
+
     /// Whether the module may have this instance now. While others are being loaded, what it waits
     /// for may still come, and until then only an instance that is there stays.
     fn may_run(&self, module_id: &str, instance_id: &str) -> bool {
@@ -366,12 +391,14 @@ impl ModuleLifecycle {
             InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
-            reader: PackageReader::new(Arc::clone(&parts.cache), limits.read),
+            reader: PackageReader::new(Arc::clone(&parts.unpack_cache), limits.read),
             parts,
             runtime: OnceLock::new(),
+            compile_line: Line::default(),
             start_limit: limits.start,
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
+            reading_defaults: Mutex::new(()),
             state: Mutex::new(State {
                 switches: switches::load(conn)?,
                 names: names::load(conn)?,
@@ -384,7 +411,7 @@ impl ModuleLifecycle {
 
     /// The plugins that are installed, the first one first. Those that are new or have another
     /// package are loaded, and the others run on. A package can't take the place of a built-in
-    /// module.
+    /// module. The compiled code of plugins that no call has named since the start is deleted.
     pub fn installed(self: &Arc<Self>, packages: impl IntoIterator<Item = InstalledPackage>) {
         let mut state = self.lock();
         let mut installed = state.installed.take().unwrap_or_default();
@@ -414,15 +441,34 @@ impl ModuleLifecycle {
         }
         state.installed = Some(installed);
         self.update(&mut state);
+        let lifecycle = Arc::clone(self);
+        self.parts
+            .tasks
+            .spawn_blocking(move || lifecycle.forget_the_code_of_gone_plugins());
     }
 
-    /// Goes by the module windows of the active layout. A window that comes gets an instance, and
-    /// that of a window that left stops. `windows` runs under the lock, so whatever changed the
-    /// layout last is what counts.
+    /// Goes by the module windows of the active layout. A window that comes gets an instance, that
+    /// of a window that left stops, and one hears when the settings of its window changed. `windows`
+    /// runs under the lock, so whatever changed the layout last is what counts.
     pub fn follow(self: &Arc<Self>, windows: impl FnOnce() -> Vec<ModuleWindow>) {
         let mut state = self.lock();
         state.windows = windows();
         self.update(&mut state);
+    }
+
+    /// Goes by what the user chose for all windows of a module: a JSON object by the id of each
+    /// module that has any. A setting that windows share, and that of a module without a window, is
+    /// only in here. `read` gives them, one at a time, and nothing changes when it can't.
+    pub fn follow_defaults(
+        self: &Arc<Self>,
+        read: impl FnOnce() -> Option<HashMap<String, String>>,
+    ) {
+        let _reading = lock(&self.reading_defaults);
+        if let Some(defaults) = read() {
+            let mut state = self.lock();
+            state.defaults = defaults;
+            self.update(&mut state);
+        }
     }
 
     /// Turns a module on or off. One that is off doesn't run, and its windows are away. An
@@ -469,6 +515,7 @@ impl ModuleLifecycle {
             .map_or_else(|| id.to_owned(), |window| window.module_id.clone());
         if let Some(Load::Failed(_)) = state.loads.get(&module_id) {
             state.loads.remove(&module_id);
+            state.asked_for.insert(module_id);
         }
         let instance_id = state.instance_id(id);
         if let Some(Instance {
@@ -514,11 +561,15 @@ impl ModuleLifecycle {
             }
             state.switch(module_id)
         };
+        let was_enabled = switch.enabled;
         change(&mut switch);
         switches::save(&self.parts.db_writer, module_id, switch)
             .map_err(|err| SwitchError::Db(err.to_string()))?;
         let mut state = self.lock();
         state.switches.insert(module_id.to_owned(), switch);
+        if switch.enabled && !was_enabled {
+            state.asked_for.insert(module_id.to_owned());
+        }
         self.update(&mut state);
         Ok(())
     }
@@ -559,20 +610,21 @@ impl ModuleLifecycle {
             self.unload(state, &module_id);
         }
         let to_load: Vec<InstalledPackage> = state
-            .installed
+            .order
             .iter()
-            .flat_map(HashMap::values)
-            .filter(|package| {
-                let module_id = package.id.as_str();
-                state.switch(module_id).enabled && !state.loads.contains_key(module_id)
+            .filter(|module_id| {
+                state.switch(module_id).enabled && !state.loads.contains_key(*module_id)
             })
+            .filter_map(|module_id| state.package(module_id))
             .cloned()
             .collect();
         for package in to_load {
             let run = state.next_run();
+            let place = self.compile_line.place(run);
             let module_id = package.id.to_string();
-            let load = self.parts.tasks.spawn(Arc::clone(self).load(package, run));
-            let handle = load.abort_handle();
+            let is_asked_for = state.asked_for.remove(&module_id);
+            let load = Arc::clone(self).load(package, run, place, is_asked_for);
+            let handle = self.parts.tasks.spawn(load).abort_handle();
             state
                 .loads
                 .insert(module_id, Load::Busy(Task { run, handle }));
@@ -638,6 +690,13 @@ impl ModuleLifecycle {
         state.obstacles = obstacles;
     }
 
+    fn forget_the_code_of_gone_plugins(&self) {
+        let is_installed = |module_id: &str| self.lock().package(module_id).is_some();
+        if let Err(err) = self.parts.compile_cache.keep_only(is_installed) {
+            tracing::warn!(%err, "can't remove the compiled code of plugins that are gone");
+        }
+    }
+
     fn unload(&self, state: &mut State, module_id: &str) {
         state.loads.remove(module_id);
         state.obstacles.remove(module_id);
@@ -682,15 +741,23 @@ impl ModuleLifecycle {
             stays
         });
         for (instance_id, loaded) in wanted {
-            if state.instances.contains_key(&instance_id) {
+            let settings = state.settings(&loaded, &instance_id);
+            if let Some(instance) = state.instances.get(&instance_id) {
+                instance.settings.send_if_modified(|known| {
+                    let is_changed = *known != settings;
+                    *known = settings;
+                    is_changed
+                });
                 continue;
             }
+            let (settings, own_settings) = watch::channel(settings);
             let run = state.next_run();
             let module_id = loaded.module_id.clone();
             let instance = self.parts.tasks.spawn(Arc::clone(self).run_instance(
                 instance_id.clone(),
                 run,
                 loaded,
+                own_settings,
             ));
             let handle = instance.abort_handle();
             state.instances.insert(
@@ -699,14 +766,21 @@ impl ModuleLifecycle {
                     module_id,
                     status: InstanceStatus::Starting,
                     task: Task { run, handle },
+                    settings,
                 },
             );
         }
     }
 
-    async fn load(self: Arc<Self>, package: InstalledPackage, run: u32) {
+    async fn load(
+        self: Arc<Self>,
+        package: InstalledPackage,
+        run: u32,
+        place: Place,
+        is_asked_for: bool,
+    ) {
         let module_id = package.id.to_string();
-        let loaded = self.read_and_compile(package).await;
+        let loaded = self.read_and_compile(package, place, is_asked_for).await;
         let mut state = self.lock();
         match state.loads.get(&module_id) {
             Some(Load::Busy(task)) if task.run == run => {}
@@ -729,6 +803,8 @@ impl ModuleLifecycle {
     async fn read_and_compile(
         &self,
         package: InstalledPackage,
+        place: Place,
+        is_asked_for: bool,
     ) -> Result<(Loaded, UiFiles), StopReason> {
         let module_id = package.id.clone();
         let ReadPackage {
@@ -739,14 +815,22 @@ impl ModuleLifecycle {
         } = self.reader.read(package).await?;
         self.remember_name(module_id.as_str(), manifest.name.by_language());
         let host_functions = Arc::clone(&self.parts.host_functions);
+        // On a busy computer a module can take too long that is fine at another moment. Nothing
+        // shows that one without a window isn't there, so nobody would ask for it.
+        let ignores_refusal = is_asked_for || manifest.kind == Kind::Headless;
+        let attempt = Attempt {
+            place: Some(place),
+            ignores_refusal,
+        };
         let module = self
             .parts
             .modules
-            .load(
+            .try_to_load(
                 self.runtime(),
                 &manifest,
                 &descriptions,
                 logic,
+                attempt,
                 move |linker| host_functions(linker),
             )
             .await
@@ -769,6 +853,7 @@ impl ModuleLifecycle {
                 .collect(),
             is_headless: manifest.kind == Kind::Headless,
             is_singleton: manifest.singleton,
+            settings: ModuleSettings::new(&manifest),
         };
         Ok((loaded, ui_files))
     }
@@ -783,8 +868,16 @@ impl ModuleLifecycle {
     }
 
     /// Starts an instance and stays with it until it ends.
-    async fn run_instance(self: Arc<Self>, instance_id: String, run: u32, loaded: Arc<Loaded>) {
-        let starting = loaded.module.prepare(self.runtime(), &instance_id);
+    async fn run_instance(
+        self: Arc<Self>,
+        instance_id: String,
+        run: u32,
+        loaded: Arc<Loaded>,
+        settings: watch::Receiver<SettingValues>,
+    ) {
+        let starting = loaded
+            .module
+            .prepare(self.runtime(), &instance_id, settings);
         let started = timeout(self.start_limit, starting).await;
         drop(loaded);
         let reason = match started {
@@ -824,8 +917,14 @@ impl ModuleLifecycle {
     }
 
     fn runtime(&self) -> &ModuleRuntime {
-        self.runtime
-            .get_or_init(|| ModuleRuntime::start(Limits::default()))
+        self.runtime.get_or_init(|| {
+            let cache = Arc::clone(&self.parts.compile_cache);
+            ModuleRuntime::start(
+                Limits::default(),
+                self.parts.compile_program.clone(),
+                Some(cache),
+            )
+        })
     }
 
     fn publish(&self, state: &mut State) {
@@ -999,8 +1098,10 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+    use crate::compile_cache::{CodeKey, Saved};
+    use crate::runtime::engine;
     use crate::test_package::{package, stored_file};
-    use crate::{CommandError, Package};
+    use crate::{CommandError, CompileLimits, Package, greedy_logic, test_hooks};
 
     const NOTES: &str = "test:notes@1";
     const RELAY: &str = "test:relay@1";
@@ -1010,6 +1111,13 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(20);
     /// Less than anything here waits for a module, and enough for a busy computer.
     const SOON: Duration = Duration::from_secs(5);
+    fn compile_limits() -> CompileLimits {
+        CompileLimits {
+            memory_bytes: 200 << 20,
+            ..CompileLimits::default()
+        }
+    }
+
     const TRAPS_AT_START: &str = "(component
         (core module $module (func $start unreachable) (start $start))
         (core instance (instantiate $module)))";
@@ -1065,7 +1173,9 @@ mod tests {
                 modules: Arc::clone(&modules),
                 uis: Arc::clone(&uis),
                 built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
-                cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+                unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+                compile_program: test_hooks::compile_program().with_limits(compile_limits()),
+                compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
                 host_functions: peer_gate(&gate, &at_gate, waits_at_start),
@@ -1127,6 +1237,7 @@ mod tests {
             let windows = windows.iter().map(|(id, module_id)| ModuleWindow {
                 id: (*id).to_owned(),
                 module_id: (*module_id).to_owned(),
+                settings_json: "{}".to_owned(),
             });
             self.lifecycle.follow(|| windows.collect());
         }
@@ -1561,6 +1672,108 @@ defaultSize = { width = 480, height = 320 }
         rig.until("a", stopped("failed"));
 
         assert!(!rig.may_load_the_ui());
+    }
+
+    #[test]
+    fn a_module_that_takes_too_much_memory_to_compile_fails_and_the_others_run_on() {
+        let rig = Rig::new();
+        let greedy = greedy_logic::find("tables that start full").component(100);
+        let manifest = PLAIN_MANIFEST.replace(JINGLES, "com.mallory.jingles");
+        rig.run_jingles(&["a"]);
+        rig.lifecycle
+            .installed([rig.jingles(), rig.package(&manifest, &greedy)]);
+
+        rig.follow(&[("a", JINGLES), ("b", "com.mallory.jingles")]);
+
+        rig.until("b", stopped("failed"));
+        rig.assert_is("a", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+    }
+
+    /// Keeps that Jingles went over a limit, as an earlier start of the app would.
+    fn refuse_jingles(rig: &Rig) {
+        let key = CodeKey::new(&engine(), PEER_WASM, compile_limits());
+        let refusal = Saved::Refusal("it takes too long to compile".to_owned());
+        let cache = &rig.lifecycle.parts.compile_cache;
+        cache
+            .save(&JINGLES.parse().unwrap(), &key, &refusal)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_module_that_went_over_a_limit_compiles_again_when_the_user_asks_for_it() {
+        let load_again = |rig: &Rig| rig.lifecycle.load_again("a");
+        let turn_on = |rig: &Rig| {
+            rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+            rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        };
+        for ask in [load_again, turn_on] {
+            let rig = Rig::new();
+            refuse_jingles(&rig);
+            rig.lifecycle.installed([rig.jingles()]);
+            rig.follow(&[("a", JINGLES)]);
+            rig.until("a", stopped("failed"));
+
+            ask(&rig);
+
+            rig.until("a", RUNNING);
+        }
+    }
+
+    /// Nothing in the app shows that it isn't there, so nobody would ask for it.
+    #[test]
+    fn a_module_without_a_window_compiles_again_at_every_start() {
+        let rig = Rig::new();
+        refuse_jingles(&rig);
+
+        rig.lifecycle
+            .installed([rig.package(&manifest(JINGLES, "headless", ""), PEER_WASM)]);
+
+        rig.until(JINGLES, RUNNING);
+    }
+
+    #[test]
+    fn modules_compile_in_the_order_in_which_they_were_installed() {
+        let rig = Rig::new();
+        let logic = wat::parse_str("(component)").unwrap();
+        let module_ids = ["wall", "jingles", "timer", "clock", "voice", "notes", "ads"]
+            .map(|name| format!("com.alice.{name}"));
+        let packages = module_ids
+            .each_ref()
+            .map(|id| rig.package(&PLAIN_MANIFEST.replace(JINGLES, id), &logic));
+
+        rig.lifecycle.installed(packages);
+
+        let written = |id: &String| {
+            let code = rig.folder.path().join(format!("compiled/{id}.code"));
+            fs::metadata(code).ok()?.modified().ok()
+        };
+        let deadline = Instant::now() + WAIT;
+        while !module_ids.iter().all(|id| written(id).is_some()) {
+            assert!(Instant::now() < deadline, "they don't all compile");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(module_ids.iter().is_sorted_by_key(written));
+    }
+
+    #[test]
+    fn the_code_of_a_module_is_kept_until_the_app_starts_without_it() {
+        let rig = Rig::new();
+        let code = rig.folder.path().join(format!("compiled/{JINGLES}.code"));
+        rig.run_jingles(&["a"]);
+        assert!(code.exists());
+
+        let rig = rig.restart();
+        rig.run_jingles(&["a"]);
+        assert!(code.exists());
+
+        let rig = rig.restart();
+        rig.lifecycle.installed([]);
+        let deadline = Instant::now() + WAIT;
+        while code.exists() {
+            assert!(Instant::now() < deadline, "it is still there");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The host is one major version further than the one the modules are written for.

@@ -12,15 +12,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
 use streamline_core::store::{Store, Subscription};
-use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
+use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Kind, Manifest};
 use tokio::sync::watch;
 use wasmtime::component::Linker;
 
 use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
+use crate::compiler::Attempt;
 use crate::host_api::streamline::host::state::StateError;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
+use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
+use crate::module_settings::SettingValues;
 use crate::module_state;
+use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
 
@@ -35,6 +39,8 @@ pub struct Modules {
     app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
     /// The instances by their id.
     running: Mutex<HashMap<String, Running>>,
+    /// Locked after `running`.
+    pub(crate) messages: OpenMessages,
     pub(crate) waits: Waits,
 }
 
@@ -61,6 +67,8 @@ pub(crate) enum Interface<'a> {
 /// What a module may do with others: the names of the interfaces in its manifest.
 pub(crate) struct Contract {
     pub(crate) module_id: String,
+    pub(crate) name: Name,
+    pub(crate) has_window: bool,
     implements: HashSet<String>,
     /// Of an interface that comes with a plugin, which may not be there now.
     reads: HashSet<String>,
@@ -125,12 +133,14 @@ impl Modules {
         for (interface, schema) in &interfaces {
             store.register_interface(&interface.to_string(), schema.clone());
         }
+        store.register_interface(MODULE_MESSAGES_INTERFACE, OpenMessages::interface());
         Modules {
             store,
             interfaces,
             described: Mutex::default(),
             app_commands: Mutex::default(),
             running: Mutex::default(),
+            messages: OpenMessages::default(),
             waits: Waits::default(),
         }
     }
@@ -184,6 +194,28 @@ impl Modules {
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
+        let attempt = Attempt::default();
+        self.try_to_load(
+            runtime,
+            manifest,
+            descriptions,
+            wasm,
+            attempt,
+            host_functions,
+        )
+        .await
+    }
+
+    /// The same, for a module that has a place in the line or that was refused before.
+    pub(crate) async fn try_to_load(
+        self: &Arc<Self>,
+        runtime: &ModuleRuntime,
+        manifest: &Manifest,
+        descriptions: &[Arc<Description>],
+        wasm: impl AsRef<[u8]> + Send + 'static,
+        attempt: Attempt,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
+    ) -> Result<Module, LoadError> {
         let contract = Arc::new(self.contract(manifest));
         let modules = Arc::clone(self);
         let connect = {
@@ -191,11 +223,12 @@ impl Modules {
             move |linker: &mut Linker<InstanceState>, component: &_| {
                 module_state::link(linker, &modules, &contract)?;
                 commands::link(linker, component, &modules, &contract)?;
+                module_messages::link(linker, &modules, &contract)?;
                 host_functions(linker)
             }
         };
         let logic = runtime
-            .load_with(manifest.id.clone(), wasm, connect)
+            .load_with(manifest.id.clone(), wasm, attempt, connect)
             .await?;
         let mut commands = HashMap::new();
         let mut types = TypeReader::new();
@@ -222,7 +255,7 @@ impl Modules {
         })
     }
 
-    fn contract(&self, manifest: &Manifest) -> Contract {
+    pub(crate) fn contract(&self, manifest: &Manifest) -> Contract {
         // The app keeps state of its own under names that modules can't have.
         let known =
             |interface: &&InterfaceId| self.app_has(interface) || !interface.is_of_the_app();
@@ -235,6 +268,8 @@ impl Modules {
         };
         Contract {
             module_id: manifest.id.to_string(),
+            name: manifest.name.by_language().clone(),
+            has_window: manifest.kind == Kind::Window,
             implements: names(manifest.implements.iter().filter(known)),
             reads: names(required(Access::Read).filter(known)),
             controls: names(required(Access::Control)),
@@ -246,13 +281,15 @@ impl Modules {
 
     /// Starts an instance of a module under an id that the host chooses. From then on the others
     /// find it, with a state that is still empty. An instance that already has the id is stopped.
+    /// It has no settings: those come from the [`ModuleLifecycle`](crate::ModuleLifecycle).
     pub async fn start(
         &self,
         runtime: &ModuleRuntime,
         instance_id: &str,
         module: &Module,
     ) -> Result<(), CallError> {
-        self.run(module.prepare(runtime, instance_id).await?);
+        let (_, no_settings) = watch::channel(SettingValues::default());
+        self.run(module.prepare(runtime, instance_id, no_settings).await?);
         Ok(())
     }
 
@@ -290,6 +327,7 @@ impl Modules {
             for interface in &stopped.contract.implements {
                 self.store.remove(instance_id, interface);
             }
+            self.messages.close_all_of(&self.store, instance_id);
         }
     }
 
@@ -407,9 +445,11 @@ impl Module {
         &self,
         runtime: &ModuleRuntime,
         instance_id: &str,
+        settings: watch::Receiver<SettingValues>,
     ) -> Result<Starting, CallError> {
+        let instance = runtime.prepare(&self.logic, instance_id, settings);
         Ok(Starting {
-            instance: runtime.prepare(&self.logic, instance_id).await?,
+            instance: instance.await?,
             contract: Arc::clone(&self.contract),
             commands: Arc::clone(&self.commands),
         })
@@ -457,12 +497,13 @@ impl Contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_process::test_hooks::compile_program;
     use crate::runtime::Limits;
 
     /// It is at work on the thread of the runtime while another one stops it.
     #[test]
     fn an_instance_that_was_replaced_shows_nothing_any_more() {
-        let runtime = ModuleRuntime::start(Limits::default());
+        let runtime = ModuleRuntime::start(Limits::default(), compile_program(), None);
         let modules = Arc::new(Modules::new(Arc::new(Store::new(1)), []));
         let manifest = Manifest::parse(
             r#"

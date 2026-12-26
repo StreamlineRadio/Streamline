@@ -18,6 +18,7 @@ use wasmtime::component::Linker;
 
 use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
+use crate::compiler::Place;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
 use crate::module_settings::SettingValues;
@@ -203,6 +204,20 @@ impl Modules {
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
+        self.load_in_line(runtime, manifest, descriptions, wasm, None, host_functions)
+            .await
+    }
+
+    /// The same. With a `place` it is compiled after the ones that are before it.
+    pub(crate) async fn load_in_line(
+        self: &Arc<Self>,
+        runtime: &ModuleRuntime,
+        manifest: &Manifest,
+        descriptions: &[Arc<Description>],
+        wasm: impl AsRef<[u8]> + Send + 'static,
+        place: Option<Place>,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
+    ) -> Result<Module, LoadError> {
         let contract = Arc::new(self.contract(manifest));
         let modules = Arc::clone(self);
         let connect = {
@@ -215,7 +230,7 @@ impl Modules {
             }
         };
         let logic = runtime
-            .load_with(manifest.id.clone(), wasm, connect)
+            .load_with(manifest.id.clone(), wasm, place, connect)
             .await?;
         let mut commands = HashMap::new();
         let mut types = TypeReader::new();

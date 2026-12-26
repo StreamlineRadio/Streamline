@@ -609,7 +609,7 @@ fn a_load_does_no_other_work_of_the_pool_it_is_asked_from() {
     assert!(!nested.load(Ordering::SeqCst), "a job ran inside the load");
 }
 
-/// Holds up the compiler until the sender is dropped, as a big module would.
+/// Holds up the thread that loads modules until the sender is dropped.
 fn slow_load(
     runtime: &Arc<ModuleRuntime>,
 ) -> (
@@ -635,7 +635,7 @@ fn slow_load(
 }
 
 #[test]
-fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
+fn a_module_that_takes_long_to_load_only_holds_up_other_loads() {
     let host = Host::new(NO_LIMITS);
     let instance = host.instance();
     let runtime = Arc::new(host.runtime);
@@ -651,7 +651,7 @@ fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
     let early = has_loaded.recv_timeout(Duration::from_millis(100));
     drop(hold);
 
-    assert!(early.is_err(), "two modules compile at once");
+    assert!(early.is_err(), "two modules load at once");
     assert!(slow.join().unwrap().is_ok());
     assert_eq!(has_loaded.recv_timeout(WAIT), Ok(true));
     next.join().unwrap().unwrap();
@@ -719,7 +719,7 @@ fn a_module_also_loads_when_its_code_cant_be_kept() {
 }
 
 #[test]
-fn quitting_doesnt_wait_for_a_module_that_compiles() {
+fn quitting_doesnt_wait_for_a_module_that_loads() {
     let runtime = Arc::new(start(NO_LIMITS));
     let (hold, slow) = slow_load(&runtime);
     let compiled = Arc::new(AtomicBool::new(false));
@@ -750,7 +750,7 @@ fn quitting_doesnt_wait_for_a_module_that_compiles() {
     ));
     drop(hold);
     thread::sleep(Duration::from_millis(200));
-    assert!(!compiled.load(Ordering::SeqCst), "it still compiles");
+    assert!(!compiled.load(Ordering::SeqCst), "it still loads");
 }
 
 #[test]

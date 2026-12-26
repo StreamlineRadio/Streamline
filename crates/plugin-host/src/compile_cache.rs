@@ -5,6 +5,9 @@
 //! settings, while every byte is still what it was. That is against damage, and against a file
 //! that ends up in the wrong place. Someone who can write here as the user could make a file that
 //! passes, but can change the app itself just as well (ADR 0006). A module can't write any files.
+//!
+//! When a module went over a limit, that is kept in the place of its code. Otherwise it would take
+//! the same time and memory at every start of the app.
 
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
@@ -18,7 +21,7 @@ use streamline_plugin_api::ModuleId;
 use tempfile::NamedTempFile;
 use wasmtime::Engine;
 
-use crate::compile_process::MAX_CODE_BYTES;
+use crate::compile_process::{CompileLimits, MAX_CODE_BYTES};
 
 /// Hundreds of plugins of the usual size. When there is more, the plugins that were not loaded for
 /// the longest time have to be compiled again.
@@ -31,9 +34,21 @@ const HASH_BYTES: usize = 32;
 const HEADER_BYTES: usize = 2 * HASH_BYTES;
 const MAX_FILE_BYTES: u64 = (HEADER_BYTES + MAX_CODE_BYTES) as u64;
 
-/// Which component the code is of, and which wasmtime made it with which settings.
+/// Which component it is about, and which wasmtime compiled it with which settings.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CodeKey([u8; HASH_BYTES]);
+pub(crate) struct CodeKey {
+    code: [u8; HASH_BYTES],
+    /// Also for which limits and which version of the app, because another one can have room for it.
+    refusal: [u8; HASH_BYTES],
+}
+
+/// What came of compiling a module.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Saved {
+    Code(Vec<u8>),
+    /// It went over a limit, with what it says about that.
+    Refusal(String),
+}
 
 struct KeyHasher(Sha256);
 
@@ -48,11 +63,25 @@ impl Hasher for KeyHasher {
 }
 
 impl CodeKey {
-    pub fn new(engine: &Engine, wasm: &[u8]) -> Self {
+    pub fn new(engine: &Engine, wasm: &[u8], limits: CompileLimits) -> Self {
         let mut hasher = KeyHasher(Sha256::new());
         engine.precompile_compatibility_hash().hash(&mut hasher);
         hasher.write(&Sha256::digest(wasm));
-        CodeKey(hasher.0.finalize().into())
+        let code = hasher.0.finalize().into();
+        let app = concat!("refused by ", env!("CARGO_PKG_VERSION"));
+        let refusal = Sha256::new()
+            .chain_update(code)
+            .chain_update(format!("{app} with {limits:?}"))
+            .finalize()
+            .into();
+        CodeKey { code, refusal }
+    }
+
+    fn of(&self, saved: &Saved) -> &[u8; HASH_BYTES] {
+        match saved {
+            Saved::Code(_) => &self.code,
+            Saved::Refusal(_) => &self.refusal,
+        }
     }
 }
 
@@ -73,8 +102,8 @@ impl CompileCache {
         }
     }
 
-    /// The code that was saved with this key, when it is still what it was.
-    pub(crate) fn read(&self, module: &ModuleId, key: &CodeKey) -> Option<Vec<u8>> {
+    /// What was saved with this key, when it is still what it was.
+    pub(crate) fn read(&self, module: &ModuleId, key: &CodeKey) -> Option<Saved> {
         let mut file = File::options()
             .read(true)
             .write(true)
@@ -91,31 +120,51 @@ impl CompileCache {
             tracing::warn!(%module, "the compiled code of a module is damaged or was changed, so it is made again");
             return None;
         }
-        if found.get(HASH_BYTES..HEADER_BYTES) != Some(&key.0[..]) {
+        let found_key = found.get(HASH_BYTES..HEADER_BYTES)?;
+        let is_refusal = found_key == key.refusal;
+        if !is_refusal && found_key != key.code {
             return None;
         }
         // Without this it only seems to be unused for a longer time.
         let _ = file.set_modified(SystemTime::now());
         found.drain(..HEADER_BYTES);
-        Some(found)
+        Some(if is_refusal {
+            Saved::Refusal(String::from_utf8_lossy(&found).into_owned())
+        } else {
+            Saved::Code(found)
+        })
     }
 
-    /// Keeps the code, in the place of what there was of this module.
-    pub(crate) fn save(&self, module: &ModuleId, key: &CodeKey, code: &[u8]) -> io::Result<()> {
+    /// Keeps it, in the place of what there was of this module.
+    pub(crate) fn save(&self, module: &ModuleId, key: &CodeKey, saved: &Saved) -> io::Result<()> {
+        let content = match saved {
+            Saved::Code(code) => code,
+            Saved::Refusal(problem) => problem.as_bytes(),
+        };
+        let key = key.of(saved);
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         fs::create_dir_all(&self.folder)?;
         let file = self.file_of(module);
-        self.make_room((HEADER_BYTES + code.len()) as u64, &file)?;
-        let mut hasher = Sha256::new();
-        hasher.update(key.0);
-        hasher.update(code);
+        self.make_room((HEADER_BYTES + content.len()) as u64, &file)?;
+        let hash = Sha256::new()
+            .chain_update(key)
+            .chain_update(content)
+            .finalize();
         // Only the user can read or write it. A crash leaves nothing under the real name.
         let mut temporary = NamedTempFile::new_in(&self.folder)?;
-        temporary.write_all(&hasher.finalize())?;
-        temporary.write_all(&key.0)?;
-        temporary.write_all(code)?;
+        temporary.write_all(&hash)?;
+        temporary.write_all(key)?;
+        temporary.write_all(content)?;
         temporary.persist(file)?;
         Ok(())
+    }
+
+    /// Has the module compiled again at its next load.
+    pub(crate) fn forget(&self, module: &ModuleId) -> io::Result<()> {
+        match fs::remove_file(self.file_of(module)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
     }
 
     /// Deletes the code of the modules that are gone, and what a crash left.
@@ -198,7 +247,8 @@ mod tests {
         }
 
         fn save(&self, module: &str, wasm: &str) {
-            self.cache.save(&id(module), &key(wasm), CODE).unwrap();
+            let code = Saved::Code(CODE.to_vec());
+            self.cache.save(&id(module), &key(wasm), &code).unwrap();
         }
 
         fn has(&self, module: &str, wasm: &str) -> bool {
@@ -232,7 +282,7 @@ mod tests {
     }
 
     fn key(wasm: &str) -> CodeKey {
-        CodeKey::new(&engine(), wasm.as_bytes())
+        CodeKey::new(&engine(), wasm.as_bytes(), CompileLimits::default())
     }
 
     #[test]
@@ -243,7 +293,7 @@ mod tests {
         test.save("com.alice.jingles", "a");
 
         let found = test.cache.read(&id("com.alice.jingles"), &key("a"));
-        assert_eq!(found.as_deref(), Some(CODE));
+        assert_eq!(found, Some(Saved::Code(CODE.to_vec())));
         assert_eq!(test.files(), ["com.alice.jingles.code"]);
     }
 
@@ -262,17 +312,18 @@ mod tests {
 
     #[test]
     fn code_for_other_settings_or_of_another_wasmtime_has_another_key() {
-        let key = |change: fn(&mut Config)| {
+        let key_with = |change: fn(&mut Config)| {
             let mut config = Config::new();
             config.epoch_interruption(true).consume_fuel(true);
             change(&mut config);
-            CodeKey::new(&Engine::new(&config).unwrap(), b"a")
+            let engine = Engine::new(&config).unwrap();
+            CodeKey::new(&engine, b"a", CompileLimits::default())
         };
 
-        let ours = key(|_| {});
+        let ours = key_with(|_| {});
 
-        assert_eq!(ours, CodeKey::new(&engine(), b"a"));
-        assert_ne!(ours, CodeKey::new(&engine(), b"b"));
+        assert_eq!(ours, key("a"));
+        assert_ne!(ours.code, key("b").code);
         let without_fuel: fn(&mut Config) = |config| {
             config.consume_fuel(false);
         };
@@ -284,8 +335,43 @@ mod tests {
             config.module_version(version).unwrap();
         };
         for change in [without_fuel, without_simd, newer] {
-            assert_ne!(ours, key(change));
+            assert_ne!(ours.code, key_with(change).code);
         }
+    }
+
+    #[test]
+    fn a_refusal_comes_back_for_the_same_limits_until_it_is_forgotten() {
+        let test = Test::new();
+        let module = id("com.alice.jingles");
+        let refusal = Saved::Refusal("it takes too long".to_owned());
+        test.cache.save(&module, &key("a"), &refusal).unwrap();
+        let more = CompileLimits {
+            memory_bytes: 2 << 30,
+            ..CompileLimits::default()
+        };
+        let with_more = CodeKey::new(&engine(), b"a", more);
+
+        assert_eq!(test.cache.read(&module, &key("b")), None);
+        assert_eq!(test.cache.read(&module, &with_more), None);
+        assert_eq!(test.cache.read(&module, &key("a")), Some(refusal));
+
+        test.cache.forget(&module).unwrap();
+        assert_eq!(test.cache.read(&module, &key("a")), None);
+        test.cache.forget(&module).unwrap();
+    }
+
+    #[test]
+    fn code_is_of_use_with_other_limits_too() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+        let limits = CompileLimits {
+            time: Duration::from_secs(1),
+            ..CompileLimits::default()
+        };
+
+        let key = CodeKey::new(&engine(), b"a", limits);
+
+        assert!(test.cache.read(&id("com.alice.jingles"), &key).is_some());
     }
 
     /// Whatever happens to the file, the code comes out as it was saved or not at all.

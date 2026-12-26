@@ -21,14 +21,16 @@ Every plugin was also compiled again at every start, because there was no safe p
 The app starts its own program with `--compile-plugin`. `compile_if_asked()` is the first line of `main`, before the data folder, the single instance check, the database, the log, the audio and the window. That process compiles one component and ends.
 
 - The argument only counts when it is the only one. A link or a file that the system opens is an argument too, so a link can never start this.
-- It is the same program in every package, so an AppImage, a deb, the Windows installer and a macOS bundle need no extra file. On Linux the app starts `/proc/self/exe`. That is still the version that runs when an update has replaced the file.
+- It is the same program in every package, so an AppImage, a deb, the Windows installer and a macOS bundle need no extra file. On Linux the app starts `/proc/self/exe`. That is still the version that runs when an update has replaced the file. Windows and macOS have no such path, so a plugin that isn't in the cache can fail to load there after an update until the app restarts, because `current_exe` is the newer version then.
 - Tests run in a test program and not in the app. There the test program starts itself with the name of one test, `compiles_for_the_other_tests`, and all that test does is compile. `apps/desktop/src-tauri/tests/compile_process.rs` does it with the real app.
 
-The app writes the memory limit, the length and the component to stdin, and reads the code from stdout. It is one thread of the app that waits for this, `module-compiler`. It has the lowest priority and takes one plugin at a time, so there is never more than one such process. The process has at most 4 threads that compile, also at the lowest priority.
+The app writes the limits, the length and the component to stdin, and reads the code from stdout. It is one thread of the app that waits for this, `module-compiler`. It has the lowest priority and takes one plugin at a time, so there is never more than one such process. The process has at most 4 threads that compile, also at the lowest priority.
+
+Another thread, `module-loader`, reads the cache and connects plugins to the app. So a plugin with code in the cache never waits for one that compiles. The plugins that do have to be compiled go in the order in which they were installed, whichever was read first.
 
 ### The limits
 
-A plugin gets 1 GiB of memory and 120 seconds. When it goes over one, the process ends, the window of the plugin says that it couldn't be loaded, and the log has the reason.
+A plugin gets 1 GiB of memory and 120 seconds. When it goes over one, the process ends, the window of the plugin says that it couldn't be loaded, and the log has the reason. The app keeps that too, see The cache.
 
 | System  | Who holds it to the memory limit           | How                                                                                                                               |
 | ------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -57,6 +59,7 @@ The estimate of #797 stays, as the first check. It now runs in the process too, 
 
 - Code only goes in when a process of the app made it, and wasmtime could load it.
 - Before code is loaded, the app reads the whole file and checks the hash and the key over what it read. It loads those same bytes, so a change in between does nothing. When something is wrong, the plugin is compiled again and the file is replaced. wasmtime checks the version and the settings once more.
+- When a plugin goes over a limit, or the estimate refuses it, the reason goes in the file instead of code. The next start then refuses the plugin at once, and doesn't take the same 120 seconds again. That only counts for the same limits and the same version of the app. "Load again" in the window of the plugin removes the file and compiles for real, because a busy computer can be the cause too.
 - The cache can be 512 MiB. When there is more, the code that was not used for the longest time goes.
 - When the app starts, the code of plugins that are no longer installed goes. An update of a plugin replaces the file of the old version.
 - The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time.
@@ -71,7 +74,7 @@ The hash is there for damage, an old file and a file in the wrong place. Someone
 
 A signature with a key would only help when that program can't read the key. A key in a file has the same owner. The keychain gives it to every program of the user on Linux and Windows. So there is no key.
 
-The process isn't a sandbox either. It keeps a plugin from taking the memory or the time. When there is a bug in wasmtime that lets a plugin run code while it is compiled, that code has the rights of the user.
+The process isn't a sandbox either. It keeps a plugin from taking the memory or the time. When there is a bug in wasmtime that lets a plugin run code while it is compiled, that code has the rights of the user. A plugin that takes over the process this way also decides what it answers, and that answer runs in the app itself and stays in the cache.
 
 ## Measurements
 
@@ -88,7 +91,7 @@ The memory is the most that the program ever had, in a program that only loads t
 
 ### The estimate against the real memory
 
-A test compiles 16 components that each have a lot of one thing, with a limit of what the estimate says and 20 to 32 MB for the process itself. When one needs more, the test is red. So an update of wasmtime that needs more memory for something shows up there. On Linux it also checks that the estimate isn't more than 10 times too high.
+A test compiles 16 components that each have a lot of one thing, with a limit of what the estimate says and 20 to 32 MB for the process itself. It always uses 4 threads, because the estimate has room for the 4 largest functions at once, and with fewer it takes less. When one needs more, the test is red. So an update of wasmtime that needs more memory for something shows up there. On Linux it also checks that the estimate isn't more than 10 times too high.
 
 The test found that five numbers of #797 were too low, by 3 to 70%. They are higher now:
 

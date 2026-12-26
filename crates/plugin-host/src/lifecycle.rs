@@ -27,6 +27,7 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
+use crate::compiler::{Line, Place};
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -201,6 +202,7 @@ pub struct ModuleLifecycle {
     parts: LifecycleParts,
     /// Starts with the first plugin, so an app without any has no threads for them.
     runtime: OnceLock<ModuleRuntime>,
+    compile_line: Line,
     pub(crate) reader: PackageReader,
     start_limit: Duration,
     host_api: Version,
@@ -385,6 +387,7 @@ impl ModuleLifecycle {
             reader: PackageReader::new(Arc::clone(&parts.unpack_cache), limits.read),
             parts,
             runtime: OnceLock::new(),
+            compile_line: Line::default(),
             start_limit: limits.start,
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
@@ -498,8 +501,10 @@ impl ModuleLifecycle {
         let module_id = state
             .window(id)
             .map_or_else(|| id.to_owned(), |window| window.module_id.clone());
-        if let Some(Load::Failed(_)) = state.loads.get(&module_id) {
-            state.loads.remove(&module_id);
+        if let Some(Load::Failed(_)) = state.loads.get(&module_id)
+            && let Some(package) = state.package(&module_id).cloned()
+        {
+            self.start_load(&mut state, package, true);
         }
         let instance_id = state.instance_id(id);
         if let Some(Instance {
@@ -590,24 +595,33 @@ impl ModuleLifecycle {
             self.unload(state, &module_id);
         }
         let to_load: Vec<InstalledPackage> = state
-            .installed
+            .order
             .iter()
-            .flat_map(HashMap::values)
-            .filter(|package| {
-                let module_id = package.id.as_str();
-                state.switch(module_id).enabled && !state.loads.contains_key(module_id)
+            .filter(|module_id| {
+                state.switch(module_id).enabled && !state.loads.contains_key(*module_id)
             })
+            .filter_map(|module_id| state.package(module_id))
             .cloned()
             .collect();
         for package in to_load {
-            let run = state.next_run();
-            let module_id = package.id.to_string();
-            let load = self.parts.tasks.spawn(Arc::clone(self).load(package, run));
-            let handle = load.abort_handle();
-            state
-                .loads
-                .insert(module_id, Load::Busy(Task { run, handle }));
+            self.start_load(state, package, false);
         }
+    }
+
+    fn start_load(
+        self: &Arc<Self>,
+        state: &mut State,
+        package: InstalledPackage,
+        compiles_again: bool,
+    ) {
+        let run = state.next_run();
+        let place = self.compile_line.place(run);
+        let module_id = package.id.to_string();
+        let load = Arc::clone(self).load(package, run, place, compiles_again);
+        let handle = self.parts.tasks.spawn(load).abort_handle();
+        state
+            .loads
+            .insert(module_id, Load::Busy(Task { run, handle }));
     }
 
     /// Finds out which plugins can run together, and which interfaces that gives the modules.
@@ -751,9 +765,18 @@ impl ModuleLifecycle {
         }
     }
 
-    async fn load(self: Arc<Self>, package: InstalledPackage, run: u32) {
+    async fn load(
+        self: Arc<Self>,
+        package: InstalledPackage,
+        run: u32,
+        place: Place,
+        compiles_again: bool,
+    ) {
         let module_id = package.id.to_string();
-        let loaded = self.read_and_compile(package).await;
+        if compiles_again {
+            self.forget_the_code_of(package.id.clone()).await;
+        }
+        let loaded = self.read_and_compile(package, place).await;
         let mut state = self.lock();
         match state.loads.get(&module_id) {
             Some(Load::Busy(task)) if task.run == run => {}
@@ -773,9 +796,22 @@ impl ModuleLifecycle {
         self.update(&mut state);
     }
 
+    /// On a busy computer a module can take too long that is fine at another moment.
+    async fn forget_the_code_of(&self, module_id: ModuleId) {
+        let cache = Arc::clone(&self.parts.compile_cache);
+        let forget = move || {
+            if let Err(err) = cache.forget(&module_id) {
+                tracing::warn!(module = %module_id, %err, "can't remove the compiled code of a module");
+            }
+        };
+        // A panic was already reported.
+        let _ = self.parts.tasks.spawn_blocking(forget).await;
+    }
+
     async fn read_and_compile(
         &self,
         package: InstalledPackage,
+        place: Place,
     ) -> Result<(Loaded, UiFiles), StopReason> {
         let module_id = package.id.clone();
         let ReadPackage {
@@ -789,11 +825,12 @@ impl ModuleLifecycle {
         let module = self
             .parts
             .modules
-            .load(
+            .load_in_line(
                 self.runtime(),
                 &manifest,
                 &descriptions,
                 logic,
+                Some(place),
                 move |linker| host_functions(linker),
             )
             .await
@@ -1060,6 +1097,8 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+    use crate::compile_cache::{CodeKey, Saved};
+    use crate::runtime::engine;
     use crate::test_package::{package, stored_file};
     use crate::{CommandError, CompileLimits, Package, greedy_logic, test_hooks};
 
@@ -1071,6 +1110,13 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(20);
     /// Less than anything here waits for a module, and enough for a busy computer.
     const SOON: Duration = Duration::from_secs(5);
+    fn compile_limits() -> CompileLimits {
+        CompileLimits {
+            memory_bytes: 200 << 20,
+            ..CompileLimits::default()
+        }
+    }
+
     const TRAPS_AT_START: &str = "(component
         (core module $module (func $start unreachable) (start $start))
         (core instance (instantiate $module)))";
@@ -1127,10 +1173,7 @@ mod tests {
                 uis: Arc::clone(&uis),
                 built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
                 unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
-                compile_program: test_hooks::compile_program().with_limits(CompileLimits {
-                    memory_bytes: 200 << 20,
-                    ..CompileLimits::default()
-                }),
+                compile_program: test_hooks::compile_program().with_limits(compile_limits()),
                 compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
@@ -1641,6 +1684,48 @@ defaultSize = { width = 480, height = 320 }
         rig.until("b", stopped("failed"));
         rig.assert_is("a", RUNNING);
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+    }
+
+    #[test]
+    fn a_module_that_went_over_a_limit_compiles_again_when_the_user_asks_for_it() {
+        let rig = Rig::new();
+        let key = CodeKey::new(&engine(), PEER_WASM, compile_limits());
+        let refusal = Saved::Refusal("it takes too long to compile".to_owned());
+        let cache = &rig.lifecycle.parts.compile_cache;
+        cache
+            .save(&JINGLES.parse().unwrap(), &key, &refusal)
+            .unwrap();
+        rig.lifecycle.installed([rig.jingles()]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", stopped("failed"));
+
+        rig.lifecycle.load_again("a");
+
+        rig.until("a", RUNNING);
+    }
+
+    #[test]
+    fn modules_compile_in_the_order_in_which_they_were_installed() {
+        let rig = Rig::new();
+        let logic = wat::parse_str("(component)").unwrap();
+        let module_ids = ["wall", "jingles", "timer", "clock", "voice", "notes", "ads"]
+            .map(|name| format!("com.alice.{name}"));
+        let packages = module_ids
+            .each_ref()
+            .map(|id| rig.package(&PLAIN_MANIFEST.replace(JINGLES, id), &logic));
+
+        rig.lifecycle.installed(packages);
+
+        let written = |id: &String| {
+            let code = rig.folder.path().join(format!("compiled/{id}.code"));
+            fs::metadata(code).ok()?.modified().ok()
+        };
+        let deadline = Instant::now() + WAIT;
+        while !module_ids.iter().all(|id| written(id).is_some()) {
+            assert!(Instant::now() < deadline, "they don't all compile");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(module_ids.iter().is_sorted_by_key(written));
     }
 
     #[test]

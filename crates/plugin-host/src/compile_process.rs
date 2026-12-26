@@ -124,6 +124,10 @@ impl CompileProgram {
         CompileProgram { limits, ..self }
     }
 
+    pub(crate) fn limits(&self) -> CompileLimits {
+        self.limits
+    }
+
     /// Gives the code of a component. There is no process left when this comes back. Dropping the
     /// future ends it too.
     pub(crate) async fn compile(&self, wasm: &[u8]) -> Result<Vec<u8>, LoadError> {

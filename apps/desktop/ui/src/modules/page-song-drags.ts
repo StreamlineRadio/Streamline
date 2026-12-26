@@ -141,13 +141,18 @@ class PagePress {
 		this.#frame = frame;
 		this.#presses = presses;
 		const listening = { capture: true, signal: this.#listening.signal };
-		window.addEventListener('pointerover', (event) => this.#hearPointer(event), listening);
-		window.addEventListener('pointermove', (event) => this.#hearPointer(event), listening);
 		// The app hears nothing of the press itself, so this is another one.
 		window.addEventListener('pointerdown', () => this.end(), listening);
 		window.addEventListener('keydown', (event) => this.#cancelOnEscape(event), listening);
 		this.isReal = presses.isIn(frame);
-		this.isReal.then((isReal) => (isReal ? this.#watch() : this.end()));
+		this.isReal.then((isReal) => {
+			if (!isReal) return this.end();
+			// Not sooner: the app can hear only now that the pointer came over the page, before the press.
+			window.addEventListener('pointerover', (event) => this.#hearPointer(event), listening);
+			window.addEventListener('pointermove', (event) => this.#hearPointer(event), listening);
+			window.addEventListener('pointerout', (event) => this.#endWhenBefore(event), listening);
+			this.#watch();
+		});
 	}
 
 	get isOver(): boolean {
@@ -203,8 +208,15 @@ class PagePress {
 		this.#movedTo = undefined;
 	}
 
+	/** The user went on before the press, so it was not in this page. */
+	#endWhenBefore(event: PointerEvent): boolean {
+		const isBefore = this.#presses.isFromBefore(event);
+		if (isBefore) this.end();
+		return isBefore;
+	}
+
 	#hearPointer(event: PointerEvent) {
-		if (event.buttons !== 0) return;
+		if (event.buttons !== 0 || this.#endWhenBefore(event)) return;
 		// A drag of the browser itself, such as of text, leaves `:active` on the frame where it ended.
 		// Then nobody pressed there.
 		if (this.#frame.matches(':active')) return this.end();

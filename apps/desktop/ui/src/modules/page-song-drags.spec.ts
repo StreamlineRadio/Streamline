@@ -347,15 +347,18 @@ describe('PageSongDrags', () => {
 		const SCALE = 1.5;
 		const holdsAt = (x: number, y = 0) => (input.pressedAt = { x: x * SCALE, y: y * SCALE });
 
-		/** What the app hears when the pointer comes over an element. */
-		const comesOver = (element: Element, buttons = 0) =>
-			element.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, buttons }));
+		/** The app can hear of the pointer long after it was there. The event says when that was. */
+		function hears(type: string, target: EventTarget, init: PointerEventInit = {}, at?: number) {
+			const event = new PointerEvent(type, { bubbles: true, ...init });
+			Object.defineProperty(event, 'timeStamp', { value: at ?? performance.now() });
+			target.dispatchEvent(event);
+		}
+		const comesOver = (element: Element, buttons = 0) => hears('pointerover', element, { buttons });
 
 		/** The system knows it first, and then the app hears of the pointer. */
 		function letsGoOnWindows(x: number) {
 			input.pressedAt = null;
-			isHovered = false;
-			window.dispatchEvent(new PointerEvent('pointerover', { clientX: x, clientY: 0 }));
+			hears('pointerover', window, { clientX: x });
 		}
 
 		async function dragsToDeckOnWindows() {
@@ -370,7 +373,7 @@ describe('PageSongDrags', () => {
 		beforeEach(() => {
 			vi.stubGlobal('chrome', { webview: {} });
 			vi.stubGlobal('devicePixelRatio', SCALE);
-			isActive = false;
+			[isActive, isHovered] = [false, false];
 			input = { pressedAt: null, keys: { shift: false, copy: false } };
 			comesOver(frame);
 		});
@@ -382,6 +385,7 @@ describe('PageSongDrags', () => {
 			expect(deck.hover).toHaveBeenLastCalledWith(elsewhere(220, 5));
 
 			input.keys = { shift: true, copy: false };
+			await nextFrame();
 			letsGoOnWindows(230);
 			asks({ kind: 'dropSongs', at: point(130, 5, { shift: true, copy: true }) });
 			await later();
@@ -391,13 +395,34 @@ describe('PageSongDrags', () => {
 			expect(told).toEqual([]);
 		});
 
-		it('go on when the user is so quick that WebView2 takes `:hover` off the frame', async () => {
+		it.each(['before', 'after'])(
+			'go on when the user is so quick that the app hears of it %s the page says so',
+			async (when) => {
+				holdsAt(220);
+				if (when === 'after') asks(...starts());
+				hears('pointerout', frame, { clientX: 220, buttons: 1 });
+				hears('pointerover', window, { clientX: 220, buttons: 1 });
+				if (when === 'before') asks(...starts());
+				await later(2000);
+
+				letsGoOnWindows(230);
+				asks({ kind: 'dropSongs', at: point(130) });
+				await later();
+
+				expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+			}
+		);
+
+		it('go on when the app hears only after the press that the pointer came over the page', async () => {
+			comesOver(deckWindow);
+			await later(100);
+			const comesAt = performance.now();
+			await later(10);
 			holdsAt(110);
 			asks(...starts());
-			isHovered = false;
+			hears('pointerover', frame, {}, comesAt);
 			holdsAt(220);
-			window.dispatchEvent(new PointerEvent('pointerover', { clientX: 220, buttons: 1 }));
-			await later(2000);
+			await later();
 
 			letsGoOnWindows(230);
 			asks({ kind: 'dropSongs', at: point(130) });
@@ -430,16 +455,16 @@ describe('PageSongDrags', () => {
 			[
 				'the user presses in another window, and goes over this one',
 				() => {
-					holdsAt(150);
-					isHovered = false;
-				}
-			],
-			[
-				'the user presses beside it, and is so quick that `:hover` comes along',
-				() => {
 					comesOver(deckWindow);
 					holdsAt(150);
 					comesOver(frame, 1);
+				}
+			],
+			[
+				'the user presses in another program, after the pointer left the window',
+				() => {
+					hears('pointerout', frame);
+					holdsAt(150);
 				}
 			]
 		])('are refused when %s', async (_name, prepare) => {
@@ -457,18 +482,91 @@ describe('PageSongDrags', () => {
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
 
-		it('are refused when the user goes on and presses elsewhere before the system answers', async () => {
+		/**
+		 * The page says that the user presses in it while the pointer only rests there. Right then the
+		 * user goes on, presses elsewhere and lets go over the deck. This is what the app hears of that,
+		 * in this order. The answer of the system comes by another way, so it can be anywhere between.
+		 */
+		const pressesElsewhere: [where: string, hearing: (() => void)[]][] = [
+			[
+				'on the deck',
+				[
+					() => hears('pointerover', deckWindow, { clientX: 230 }, 1001),
+					() => hears('pointerdown', deckWindow, { clientX: 230, buttons: 1 }, 1002),
+					() => hears('pointermove', deckWindow, { clientX: 230 }, 1100)
+				]
+			],
+			[
+				'in the page of another module, of which the app hears nothing',
+				[
+					() => hears('pointerover', deckWindow, { clientX: 230 }, 1001),
+					() => hears('pointerover', deckWindow, { clientX: 230 }, 1100)
+				]
+			],
+			[
+				'in another program',
+				[
+					() => hears('pointerout', frame, {}, 1001),
+					() => hears('pointerover', deckWindow, { clientX: 230 }, 1100)
+				]
+			]
+		];
+		const orders = pressesElsewhere.flatMap(([where, hearing]) =>
+			[...hearing.keys(), hearing.length].flatMap((heardBefore) =>
+				['still holds it', 'has let go'].map((then) => [where, heardBefore, then, hearing] as const)
+			)
+		);
+
+		it.each(orders)(
+			'never go along with a press %s, with %i of its events before the answer, when the user %s by the next',
+			async (_where, heardBefore, then, hearing) => {
+				await later(1000 - performance.now());
+				let answer!: (said: DragInput) => void;
+				commands.moduleDragInput.mockImplementationOnce(
+					() => new Promise((resolve) => (answer = resolve))
+				);
+				holdsAt(230);
+				const drops = () => asks({ kind: 'dropSongs', at: point(130) });
+				asks(...starts());
+				drops();
+				for (const [index, hear] of [...hearing, () => {}].entries()) {
+					if (index === heardBefore) {
+						await later(3);
+						answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+						await later();
+						if (then === 'has let go') {
+							input.pressedAt = null;
+							await later(100);
+						}
+					}
+					if (index === hearing.length - 1) input.pressedAt = null;
+					hear();
+					drops();
+					await nextFrame();
+				}
+				await later(1000);
+
+				expect(deck.drop).not.toHaveBeenCalled();
+			}
+		);
+
+		it('go along when the user lets go right after the system said that the button is down', async () => {
+			await dragsToDeckOnWindows();
 			let answer!: (said: DragInput) => void;
-			commands.moduleDragInput.mockImplementation(
+			commands.moduleDragInput.mockImplementationOnce(
 				() => new Promise((resolve) => (answer = resolve))
 			);
-			asks(...starts());
-			isHovered = false;
-			comesOver(deckWindow);
-			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
 			await nextFrame();
+			const letGoAt = performance.now() + 1;
+			await later(5);
+			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			await later();
+			input.pressedAt = null;
+			hears('pointerover', window, { clientX: 230 }, letGoAt);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
 
-			expect(told).toEqual([refused]);
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
 		});
 
 		it('are refused when the system can not be asked', async () => {
@@ -500,11 +598,48 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			// The page of the app hung in between, and only hears of it now.
 			holdsAt(230);
-			window.dispatchEvent(new PointerEvent('pointerdown', { clientX: 230, buttons: 1 }));
+			hears('pointerdown', window, { clientX: 230, buttons: 1 });
 			await nextFrame();
 			asks({ kind: 'dropSongs', at: point(130) });
 			letsGoOnWindows(230);
 			await later();
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('do not go along with a click when the answer about the next press comes before all the app hears of it', async () => {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			// The page of the app hung in between, so it missed that the button was up.
+			const goesOnAt = performance.now();
+			holdsAt(230);
+			await later(100);
+			hears('pointerover', deckWindow, { clientX: 230 }, goesOnAt);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later(1000);
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('do not go along with a click elsewhere when the answer about it comes once the pointer is over the page', async () => {
+			let answer!: (said: DragInput) => void;
+			commands.moduleDragInput.mockImplementationOnce(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			comesOver(deckWindow);
+			asks(...starts());
+			// The page of the app hung in between, so all of this comes in one animation frame.
+			hears('pointerover', frame, {}, performance.now() + 100);
+			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			await later(100);
+			hears('pointerover', deckWindow, { clientX: 230 });
+			holdsAt(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later(100);
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later(1000);
 
 			expect(deck.drop).not.toHaveBeenCalled();
 		});

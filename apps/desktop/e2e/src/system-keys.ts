@@ -1,7 +1,16 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-const xdotool = (...args: string[]) => promisify(execFile)('xdotool', args);
+async function xdotool(...args: string[]): Promise<void> {
+	try {
+		await promisify(execFile)('xdotool', args);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+		throw new Error('This test needs xdotool to hold a key on X11. Install the xdotool package.', {
+			cause: err
+		});
+	}
+}
 
 /**
  * Holds Shift for the whole display while `action` runs. WebDriver only tells the webview about a

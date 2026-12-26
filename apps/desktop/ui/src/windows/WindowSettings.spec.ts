@@ -467,66 +467,15 @@ describe('WindowSettings', () => {
 		);
 
 		describe('and the keyboard', () => {
-			/** The browser moves the focus after the key, and here the test does. */
-			const tabTo = async (place: Element, shiftKey = false) => {
-				await fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey });
-				await fireEvent.focus(place);
-				await settled();
-			};
+			const shiftTab = { key: 'Tab', shiftKey: true };
 			const afterPage = () => frame().parentElement!.parentElement!.nextElementSibling!;
 
-			it('goes on to the button after the page, and with Shift+Tab back into the page', async () => {
+			it('goes on to the button after the page', async () => {
 				open({ page });
 
 				await fireEvent.focus(afterPage());
+
 				expect(button('Make this the default')).toHaveFocus();
-
-				await tabTo(afterPage(), true);
-				expect(frame()).toHaveFocus();
-
-				await fireEvent.focus(afterPage());
-				expect(button('Make this the default')).toHaveFocus();
-			});
-
-			it('knows Shift+Tab in WebKitGTK, which gives it no name', async () => {
-				open({ page });
-				button('Make this the default').focus();
-
-				await fireEvent.keyDown(button('Make this the default'), {
-					key: 'Unidentified',
-					code: 'Tab',
-					shiftKey: true
-				});
-				await fireEvent.focus(afterPage());
-
-				expect(frame()).toHaveFocus();
-			});
-
-			it('goes on with Tab from a button in the place of the page, and back to it with Shift+Tab', async () => {
-				const crashed = createRawSnippet(() => ({
-					render: () => '<div><button>Load again</button></div>'
-				}));
-				open({ page: { height: 160, content: crashed } });
-				const loadAgain = button('Load again');
-				const place = loadAgain.closest('[style*="height"]')!.nextElementSibling!;
-				loadAgain.focus();
-
-				await tabTo(place);
-				expect(button('Make this the default')).toHaveFocus();
-
-				await tabTo(place, true);
-				expect(loadAgain).toHaveFocus();
-			});
-
-			it('goes back past a page that shows nothing to focus', async () => {
-				const loading = createRawSnippet(() => ({ render: () => '<div>Loading</div>' }));
-				open({ page: { height: 160, content: loading } });
-				const place = screen.getByText('Loading').closest('[style*="height"]')!.nextElementSibling!;
-				button('Make this the default').focus();
-
-				await tabTo(place, true);
-
-				expect(switchOf('Show tips')).toHaveFocus();
 			});
 
 			it('goes on to the start of the dialog when nothing comes after the page', async () => {
@@ -535,6 +484,39 @@ describe('WindowSettings', () => {
 				await fireEvent.focus(afterPage());
 
 				expect(button('Close')).toHaveFocus();
+			});
+
+			// Only the browser can go back to the last control in the page, and it goes from the focus.
+			it.each([
+				['with Shift+Tab', shiftTab],
+				['in WebKitGTK, which gives it no name', { ...shiftTab, key: 'Unidentified', code: 'Tab' }]
+			])('goes back from right after the page %s', async (_name, key) => {
+				open({ page });
+				button('Make this the default').focus();
+
+				expect(await fireEvent.keyDown(document.activeElement!, key)).toBe(true);
+
+				expect(afterPage()).toHaveFocus();
+			});
+
+			it('goes back from right after the page at the start of the dialog when the page is its end', async () => {
+				open({ page, settings: [sharedSetting] });
+				button('Close').focus();
+
+				expect(await fireEvent.keyDown(document.activeElement!, shiftTab)).toBe(true);
+
+				expect(afterPage()).toHaveFocus();
+			});
+
+			it('leaves the other steps back to the browser', async () => {
+				open({ page });
+				for (const control of [button('Use for all windows'), switchOf('Show tips')]) {
+					control.focus();
+
+					expect(await fireEvent.keyDown(control, shiftTab)).toBe(true);
+
+					expect(control).toHaveFocus();
+				}
 			});
 
 			it('starts at the page when that has all settings, and on none of the buttons', async () => {

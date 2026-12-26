@@ -544,8 +544,8 @@ export type DragInput = DragInput_Serialize | DragInput_Deserialize;
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Deserialize = {
 	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
-	 *  null on Linux and macOS, where the webview shows it.
+	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
+	 *  in it. Always null on Linux and macOS, where the webview shows it.
 	 */
 	pressedAt?: PointerPlace | null,
 	/**  Null where the system can't tell, as under Wayland. */
@@ -555,8 +555,8 @@ export type DragInput_Deserialize = {
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Serialize = {
 	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
-	 *  null on Linux and macOS, where the webview shows it.
+	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
+	 *  in it. Always null on Linux and macOS, where the webview shows it.
 	 */
 	pressedAt: PointerPlace | null,
 	/**  Null where the system can't tell, as under Wayland. */
@@ -1281,6 +1281,8 @@ export type PathProblem =
 export type PointerPlace = {
 	x: number,
 	y: number,
+	/**  Another window is over it, such as an open list of a `<select>` in this one. */
+	isCovered: boolean,
 };
 
 export type RefusedPath = {

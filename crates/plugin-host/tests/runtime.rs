@@ -1,14 +1,16 @@
 //! The runtime with a real module, the one in `dev/test-module`.
 
 use std::cell::Cell;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_plugin_host::{
-    CallError, Crash, Instance, InstanceState, Limits, Linker, LoadError, Logic, MAX_LOGIC_BYTES,
-    ModuleRuntime, QUEUE_CAPACITY, Val,
+    CallError, CompileCache, CompileProgram, Crash, Instance, InstanceState, Limits, Linker,
+    LoadError, Logic, MAX_LOGIC_BYTES, ModuleRuntime, QUEUE_CAPACITY, Val, test_hooks,
 };
 use streamline_test_module::{COMMANDS, GATE, WASM};
 use tokio::sync::Notify;
@@ -62,6 +64,16 @@ fn returns_within(limit: Duration, blocks: impl FnOnce() + Send + 'static) {
     is_done.recv_timeout(limit).expect("it takes too long");
 }
 
+/// Compiles in a process of its own, for the tests here that load a module.
+#[test]
+fn compiles_for_the_other_tests() {
+    test_hooks::compile_if_asked();
+}
+
+fn start(limits: Limits) -> ModuleRuntime {
+    ModuleRuntime::start(limits, test_hooks::compile_program(), None)
+}
+
 fn load(
     runtime: &ModuleRuntime,
     wasm: impl AsRef<[u8]> + Send + 'static,
@@ -97,7 +109,7 @@ struct Host {
 
 impl Host {
     fn new(limits: Limits) -> Self {
-        let runtime = ModuleRuntime::start(limits);
+        let runtime = start(limits);
         let open = Arc::new(Notify::new());
         let logic = load(&runtime, WASM, gate(Arc::clone(&open))).unwrap();
         Host {
@@ -335,7 +347,7 @@ fn what_a_module_says_in_a_crash_is_short_and_on_one_line() {
         "a\\n2026-12-24 ERROR all is lost\\u{{202e}}{}",
         "b".repeat(50_000)
     );
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let text = format!(
         r#"(component
             (core module $m (func $inner (@name "{name}") unreachable)
@@ -364,7 +376,7 @@ fn what_a_module_says_in_a_crash_is_short_and_on_one_line() {
 /// The names of what a module imports are in the reason too, and the app shows that.
 #[test]
 fn what_a_module_says_when_it_doesnt_load_is_short_and_on_one_line() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let name = format!("a\\n{}", "b".repeat(50_000));
 
     let refused = load_text(
@@ -597,7 +609,7 @@ fn a_load_does_no_other_work_of_the_pool_it_is_asked_from() {
     assert!(!nested.load(Ordering::SeqCst), "a job ran inside the load");
 }
 
-/// Holds up the compiler until the sender is dropped, as a big module would.
+/// Holds up the thread that loads modules until the sender is dropped.
 fn slow_load(
     runtime: &Arc<ModuleRuntime>,
 ) -> (
@@ -623,7 +635,7 @@ fn slow_load(
 }
 
 #[test]
-fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
+fn a_module_that_takes_long_to_load_only_holds_up_other_loads() {
     let host = Host::new(NO_LIMITS);
     let instance = host.instance();
     let runtime = Arc::new(host.runtime);
@@ -639,15 +651,76 @@ fn a_module_that_takes_long_to_compile_only_holds_up_other_loads() {
     let early = has_loaded.recv_timeout(Duration::from_millis(100));
     drop(hold);
 
-    assert!(early.is_err(), "two modules compile at once");
+    assert!(early.is_err(), "two modules load at once");
     assert!(slow.join().unwrap().is_ok());
     assert_eq!(has_loaded.recv_timeout(WAIT), Ok(true));
     next.join().unwrap().unwrap();
 }
 
+/// Whether the module loads, and the code that is in the cache then.
+fn load_from(
+    cache: &Path,
+    program: CompileProgram,
+    wasm: &'static [u8],
+) -> (Result<Logic, LoadError>, Vec<u8>) {
+    let compile_cache = Arc::new(CompileCache::new(cache));
+    let runtime = ModuleRuntime::start(NO_LIMITS, program, Some(compile_cache));
+    let logic = load(&runtime, wasm, gate(Arc::default()));
+    let code = fs::read(cache.join("com.alice.jingles.code")).unwrap_or_default();
+    (logic, code)
+}
+
 #[test]
-fn quitting_doesnt_wait_for_a_module_that_compiles() {
-    let runtime = Arc::new(ModuleRuntime::start(NO_LIMITS));
+fn a_module_is_compiled_once_for_as_long_as_nothing_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let cache = folder.path().join("compiled");
+    let compiles = test_hooks::compile_program;
+    let compiles_nothing = || CompileProgram::app_at("/no/such/program");
+    assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
+
+    let (first, code) = load_from(&cache, compiles(), WASM);
+    first.unwrap();
+
+    // Only the cache can have it now.
+    let runtime = ModuleRuntime::start(
+        NO_LIMITS,
+        compiles_nothing(),
+        Some(Arc::new(CompileCache::new(&cache))),
+    );
+    let logic = load(&runtime, WASM, gate(Arc::default())).unwrap();
+    let instance = within_time(runtime.instantiate(&logic, "a")).unwrap();
+    assert_eq!(count(&instance), Ok(1));
+
+    // Another version of the module, code that somebody changed, and no code at all.
+    let other = b"\0asm\x0d\0\x01\0";
+    assert!(load_from(&cache, compiles_nothing(), other).0.is_err());
+    let mut changed = code.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(cache.join("com.alice.jingles.code"), &changed).unwrap();
+    assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
+    let (again, code_again) = load_from(&cache, compiles(), WASM);
+    again.unwrap();
+    assert!(code_again == code);
+    fs::remove_dir_all(&cache).unwrap();
+    assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
+    load_from(&cache, compiles(), WASM).0.unwrap();
+}
+
+/// A file in the place of the folder, as when the disk is full or nobody may write there.
+#[test]
+fn a_module_also_loads_when_its_code_cant_be_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let cache = folder.path().join("compiled");
+    fs::write(&cache, "in the way").unwrap();
+
+    load_from(&cache, test_hooks::compile_program(), WASM)
+        .0
+        .unwrap();
+}
+
+#[test]
+fn quitting_doesnt_wait_for_a_module_that_loads() {
+    let runtime = Arc::new(start(NO_LIMITS));
     let (hold, slow) = slow_load(&runtime);
     let compiled = Arc::new(AtomicBool::new(false));
     let waiting: Vec<_> = (0..3)
@@ -677,12 +750,12 @@ fn quitting_doesnt_wait_for_a_module_that_compiles() {
     ));
     drop(hold);
     thread::sleep(Duration::from_millis(200));
-    assert!(!compiled.load(Ordering::SeqCst), "it still compiles");
+    assert!(!compiled.load(Ordering::SeqCst), "it still loads");
 }
 
 #[test]
 fn a_load_that_nobody_waits_for_anymore_is_not_compiled() {
-    let runtime = Arc::new(ModuleRuntime::start(NO_LIMITS));
+    let runtime = Arc::new(start(NO_LIMITS));
     let (hold, slow) = slow_load(&runtime);
     let compiled = Arc::new(AtomicBool::new(false));
 
@@ -709,7 +782,7 @@ fn a_load_that_nobody_waits_for_anymore_is_not_compiled() {
 
 #[test]
 fn a_panic_while_it_loads_ends_only_that_load() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
 
     let failed = load(&runtime, WASM, |_| panic!("a bug in the host"));
 
@@ -720,7 +793,7 @@ fn a_panic_while_it_loads_ends_only_that_load() {
 #[cfg(target_os = "linux")]
 #[test]
 fn modules_compile_at_the_lowest_priority() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let (niceness, compiles_at) = mpsc::channel();
 
     load(
@@ -769,7 +842,7 @@ fn arguments_that_dont_fit_are_refused_and_the_instance_goes_on() {
 
 #[test]
 fn a_host_function_that_fails_or_panics_ends_only_its_caller() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let host_functions = |linker: &mut Linker<InstanceState>| {
         let mut gate = linker.instance(GATE)?;
         gate.func_wrap("wait", |_, ()| -> wasmtime::Result<()> {
@@ -803,7 +876,7 @@ fn a_host_function_that_waits_is_dropped_with_its_instance() {
             self.0.store(true, Ordering::SeqCst);
         }
     }
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let dropped = Arc::new(AtomicBool::new(false));
     let (entered, has_entered) = mpsc::channel();
     let in_host = Arc::clone(&dropped);
@@ -838,7 +911,7 @@ fn load_text(runtime: &ModuleRuntime, text: &str) -> Result<Logic, LoadError> {
 
 #[test]
 fn a_file_that_is_not_a_component_is_refused() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let core_module = wat::parse_str("(module)").unwrap();
     let whole = WASM;
 
@@ -857,7 +930,7 @@ fn a_file_that_is_not_a_component_is_refused() {
 
 #[test]
 fn logic_that_is_too_large_is_refused() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
 
     let too_large = load(&runtime, vec![0; MAX_LOGIC_BYTES + 1], |_| Ok(()));
     let nonsense = load(&runtime, vec![0; MAX_LOGIC_BYTES], |_| Ok(()));
@@ -887,7 +960,7 @@ fn a_small_file_that_becomes_huge_is_refused() {
         })
         .collect();
     let copies = r#"(instance (export "a" (instance $i13)))"#.repeat(80);
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
 
     for text in [
         format!("(component {twice_the_inner} (instance (instantiate $c)))"),
@@ -908,7 +981,7 @@ fn a_small_file_that_becomes_huge_is_refused() {
 /// refuses them.
 #[test]
 fn code_that_takes_too_much_memory_to_compile_is_refused() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let values = 1_000;
     let set: String = (1..values)
         .map(|local| format!("(local.set {local} (i32.mul (local.get 0) (i32.const {local})))"))
@@ -936,7 +1009,7 @@ fn code_that_takes_too_much_memory_to_compile_is_refused() {
 
 #[test]
 fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
 
     let unknown = load_text(
         &runtime,
@@ -956,7 +1029,7 @@ fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
 
 #[test]
 fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
-    let runtime = ModuleRuntime::start(Limits {
+    let runtime = start(Limits {
         time: Duration::from_millis(50),
         ..NO_LIMITS
     });
@@ -999,7 +1072,7 @@ fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
 /// A small list can point at the same megabyte many times.
 #[test]
 fn an_answer_that_is_far_bigger_than_the_module_is_refused() {
-    let runtime = ModuleRuntime::start(NO_LIMITS);
+    let runtime = start(NO_LIMITS);
     let logic = load_text(
         &runtime,
         r#"(component

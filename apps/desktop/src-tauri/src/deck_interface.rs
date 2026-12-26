@@ -141,7 +141,7 @@ mod tests {
     use streamline_core::store::{InterfaceSchema, StoreMessage};
     use streamline_plugin_api::Manifest;
     use streamline_plugin_api::interfaces::NOW_PLAYING_SOURCE;
-    use streamline_plugin_host::{Limits, ModuleRuntime};
+    use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
     use streamline_sdk::{deck, now_playing_source, state};
     use streamline_test_module::REMOTE_WASM;
 
@@ -189,7 +189,11 @@ mod tests {
             let studio = Self {
                 rig,
                 modules,
-                runtime: ModuleRuntime::start(Limits::default()),
+                runtime: ModuleRuntime::start(
+                    Limits::default(),
+                    test_hooks::compile_program(),
+                    None,
+                ),
             };
             studio.start_plugin();
             studio

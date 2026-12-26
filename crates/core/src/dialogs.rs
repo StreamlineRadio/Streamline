@@ -44,6 +44,8 @@ pub struct DialogButton {
     pub choice: String,
     /// A Paraglide message key.
     pub label_key: String,
+    /// The button is red.
+    pub is_danger: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,10 +82,20 @@ impl Dialog {
     }
 
     /// `label_key` is a Paraglide message key.
-    pub fn button(mut self, choice: impl Into<String>, label_key: impl Into<String>) -> Self {
+    pub fn button(self, choice: impl Into<String>, label_key: impl Into<String>) -> Self {
+        self.add_button(choice.into(), label_key.into(), false)
+    }
+
+    /// A [`Dialog::button`] in red, for the choice that takes something away.
+    pub fn danger_button(self, choice: impl Into<String>, label_key: impl Into<String>) -> Self {
+        self.add_button(choice.into(), label_key.into(), true)
+    }
+
+    fn add_button(mut self, choice: String, label_key: String, is_danger: bool) -> Self {
         self.buttons.push(DialogButton {
-            choice: choice.into(),
-            label_key: label_key.into(),
+            choice,
+            label_key,
+            is_danger,
         });
         self
     }
@@ -412,11 +424,13 @@ mod tests {
                 buttons: vec![
                     DialogButton {
                         choice: "quit".into(),
-                        label_key: "quit_button".into()
+                        label_key: "quit_button".into(),
+                        is_danger: false
                     },
                     DialogButton {
                         choice: "cancel".into(),
-                        label_key: "cancel_button".into()
+                        label_key: "cancel_button".into(),
+                        is_danger: false
                     },
                 ],
                 cancel_choice: "cancel".into(),
@@ -470,8 +484,8 @@ mod tests {
                 "titleKey": "quit_title",
                 "messageKey": "quit_message",
                 "buttons": [
-                    {"choice": "quit", "labelKey": "quit_button"},
-                    {"choice": "cancel", "labelKey": "cancel_button"}
+                    {"choice": "quit", "labelKey": "quit_button", "isDanger": false},
+                    {"choice": "cancel", "labelKey": "cancel_button", "isDanger": false}
                 ],
                 "cancelChoice": "cancel",
                 "isWarning": false

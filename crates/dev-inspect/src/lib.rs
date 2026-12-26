@@ -18,6 +18,7 @@
 //! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
+//! | `open_fake_device` | `{id}` | null: needs `Hooks::open_fake_device`. On the null backend, the Local Output shows `id` as its open device. Nothing plays on it |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
 //! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |
@@ -89,6 +90,7 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 
 type EngineStatsHook = Box<dyn Fn() -> Value + Send + Sync>;
 type DropDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+type OpenFakeDeviceHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>;
 type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
 type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<DropAt>) + Send + Sync>;
@@ -125,6 +127,8 @@ pub struct Hooks {
     pub engine_stats: Option<EngineStatsHook>,
     /// Makes the output device `id` fail like an unplugged one.
     pub drop_device: Option<DropDeviceHook>,
+    /// Opens a device that isn't there, on the null backend.
+    pub open_fake_device: Option<OpenFakeDeviceHook>,
     /// Limits the stream sinks to `kbps`, or lifts the limit on `None`. `Some(0)` stops them.
     pub slow_sink: Option<SlowSinkHook>,
     /// Drags the paths from the file manager over the main window.
@@ -406,6 +410,11 @@ struct DropDevice {
 }
 
 #[derive(Deserialize)]
+struct OpenFakeDevice {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct DragFiles {
     paths: Vec<PathBuf>,
     #[serde(flatten)]
@@ -542,6 +551,16 @@ impl<R: Runtime> Bridge<R> {
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
                 drop_device(&id)?;
+                Ok(Value::Null)
+            }
+            "open_fake_device" => {
+                let OpenFakeDevice { id } = parse(params)?;
+                let open_fake_device = self
+                    .hooks
+                    .open_fake_device
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                open_fake_device(&id)?;
                 Ok(Value::Null)
             }
             "slow_sink" => {
@@ -1714,6 +1733,29 @@ mod tests {
         let response = client.call("drop_device", json!({"id": "hw:9,9"}));
 
         assert_eq!(response["error"], "no device hw:9,9");
+    }
+
+    #[test]
+    fn open_fake_device_gives_its_hook_the_device_id() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let hook_opened = Arc::clone(&opened);
+        let open_fake_device: OpenFakeDeviceHook = Box::new(move |id| {
+            hook_opened.lock().unwrap().push(id.to_owned());
+            Ok(())
+        });
+        let running = start_bridge_with(
+            deck_store(),
+            with_hooks(Hooks {
+                open_fake_device: Some(open_fake_device),
+                ..Hooks::default()
+            }),
+        );
+        let mut client = Client::connect(running.data_dir.path());
+
+        let response = client.call("open_fake_device", json!({"id": "speakers"}));
+
+        assert_eq!(response, json!({"id": 1, "result": null}));
+        assert_eq!(*opened.lock().unwrap(), ["speakers"]);
     }
 
     #[test]

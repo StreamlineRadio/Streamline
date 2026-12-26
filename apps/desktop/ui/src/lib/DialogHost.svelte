@@ -40,7 +40,12 @@
 				{#each current.buttons as button (button.choice)}
 					<button
 						type="button"
-						class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+						class={[
+							'rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none',
+							button.isDanger
+								? 'border-danger-500 bg-danger-500 text-white hover:bg-danger-600'
+								: 'border-primary-700 bg-primary-800 text-primary-100 hover:bg-primary-700'
+						]}
 						onclick={() => answer(current, button.choice)}
 						{@attach button.choice === current.cancelChoice ? focusOnShow : undefined}
 					>

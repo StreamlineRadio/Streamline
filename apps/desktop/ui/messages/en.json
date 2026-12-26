@@ -83,6 +83,8 @@
 	"module_off_deck_message": "A deck is playing. If you turn the Deck off, it stops at once.",
 	"module_off_encoders_title": "Turn off the Encoders",
 	"module_off_encoders_message": "You are on air. If you turn the Encoders off, the stream stops.",
+	"module_off_local_output_title": "Turn off the Local Output",
+	"module_off_local_output_message": "If you turn the Local Output off, this computer goes silent. The stream goes on.",
 	"module_off_confirm": "Turn off",
 	"module_off_cancel": "Cancel",
 	"window_title": "{name}: {title}",

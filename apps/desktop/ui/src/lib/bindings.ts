@@ -498,6 +498,8 @@ export type DialogButton = {
 	choice: string,
 	/**  A Paraglide message key. */
 	labelKey: string,
+	/**  The button is red. */
+	isDanger: boolean,
 };
 
 export type EncoderError = 

@@ -68,6 +68,9 @@
 			})
 	);
 
+	/** The settings dialog may show a form below the message, so there it takes the room it needs. */
+	const messagePlace = $derived(settings ? 'h-full' : 'absolute inset-0');
+
 	// Without a reason there is a frame, which tells it itself.
 	$effect(() => {
 		if (stopReason) settings?.setMissing(true);
@@ -88,7 +91,10 @@
 		role="group"
 		aria-labelledby={messageId}
 		tabindex="0"
-		class="absolute inset-0 flex overflow-auto p-4 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset"
+		class={[
+			'flex overflow-auto p-4 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset',
+			messagePlace
+		]}
 	>
 		<div
 			role="status"
@@ -104,7 +110,7 @@
 		</div>
 	</div>
 {:else if stopReason}
-	<div class={['flex overflow-auto p-4', settings ? 'h-full' : 'absolute inset-0']}>
+	<div class={['flex overflow-auto p-4', messagePlace]}>
 		<div class="m-auto flex flex-col items-center gap-3 text-center text-sm">
 			<p role="status" class="text-primary-300">{message}</p>
 			<button

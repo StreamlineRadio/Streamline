@@ -309,7 +309,7 @@ Keep in mind:
 - Tab goes through your controls and on to the buttons of the dialog.
 - Escape closes the dialog. If you have a use for it yourself, such as a menu that is open, call `preventDefault`. The components of [the SDK](./js-sdk.md) do that.
 - A dialog that you draw covers your own frame, and nothing outside of it.
-- Only call `focus()` while the user works in your part. Streamline takes the focus back when the user is elsewhere, and closes your part when that happens more than 5 times in a second.
+- Only call `focus()` while the user works in your part. Streamline takes the focus back when the user is elsewhere, and closes your part when that happens more than 5 times in a second. For now it also takes the focus back from a screen reader that goes into your part without Tab (#881).
 
 ## Limits
 

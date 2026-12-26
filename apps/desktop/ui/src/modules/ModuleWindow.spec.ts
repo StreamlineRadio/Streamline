@@ -107,6 +107,31 @@ describe('ModuleWindow', () => {
 		expect(frame()).toBeInTheDocument();
 	});
 
+	it.each<StopReason>([
+		'crashed',
+		'hung',
+		'changed',
+		'failed',
+		'untested',
+		'notInstalled',
+		'interfaceMissing',
+		'interfaceClash',
+		'appTooOld'
+	])('has its own room for "%s" in the settings dialog, above the form', async (stopReason) => {
+		const settings = {
+			values: {},
+			save: async () => null,
+			setUnsaved: () => {},
+			setMissing: () => {},
+			close: () => {}
+		};
+		const names = { interface: 'com.alice:playlist@1', otherModule: 'com.bob.playlist' };
+
+		await renderWindow({ status: 'stopped', stopReason, ...names }, settings);
+
+		expect(screen.getByRole('status').closest('.absolute')).toBeNull();
+	});
+
 	it('tells the settings dialog when the module is stopped, and when it runs again', async () => {
 		const setMissing = vi.fn();
 		const settings = {

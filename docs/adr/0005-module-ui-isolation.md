@@ -216,7 +216,14 @@ The app doesn't hear Tab in a frame either. An empty stop after the page gives t
 
 In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So that stop doesn't go by it.
 
-A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab or has the pointer on the page. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab, has the pointer on the page or used touch last. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+
+The app can't always tell a user from a page that takes the focus. #881 settles the keyboard for all windows of modules, and with it these limits:
+
+- A page can still take the focus while the pointer rests on it, when the user used touch last, and right at a Tab.
+- A screen reader can move the focus into the page without Tab and without the pointer. That looks like a page that takes it, so the dialog takes the focus back. Tab does work.
+- The same goes for a user who goes from the mouse to touch with the first tap in the page. After a tap anywhere else in the app it works.
+- The page in the window of a module has no such check.
 
 A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves.
 

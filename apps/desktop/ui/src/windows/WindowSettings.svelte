@@ -1,3 +1,13 @@
+<script lang="ts" module>
+	/** From the start of the app on, because the tap that opens the dialog counts too. */
+	let worksByTouch = false;
+	window.addEventListener(
+		'pointerdown',
+		({ pointerType }) => (worksByTouch = pointerType === 'touch'),
+		true
+	);
+</script>
+
 <script lang="ts">
 	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton, Modal } from '@streamline/components';
@@ -113,7 +123,6 @@
 
 	/** WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too. */
 	let tabHeard: KeyboardEvent | undefined;
-	let worksByTouch = false;
 	let pointerIsOnPage = false;
 
 	/** The browser moves the focus right after the key. */
@@ -194,11 +203,7 @@
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
 
-<svelte:window
-	onkeydowncapture={hearTab}
-	onpointerdowncapture={({ pointerType }) => (worksByTouch = pointerType === 'touch')}
-	onfocusoutcapture={page && keepFocus}
-/>
+<svelte:window onkeydowncapture={hearTab} onfocusoutcapture={page && keepFocus} />
 
 <Modal
 	title={m.window_settings()}

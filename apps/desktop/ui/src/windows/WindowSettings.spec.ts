@@ -678,14 +678,41 @@ describe('WindowSettings', () => {
 				expect(button('Use for all windows')).toHaveFocus();
 			});
 
-			it('keeps it when the user works by touch, which the app hears nothing of in a page', async () => {
-				open({ page });
-				await fireEvent.pointerDown(switchOf('Show tips'), { pointerType: 'touch' });
+			describe('for a user who works by touch, which the app hears nothing of in a page', () => {
+				afterEach(() => fireEvent.pointerDown(document.body, { pointerType: 'mouse' }));
 
-				frame().focus();
-				await settled();
+				it('keeps it', async () => {
+					open({ page });
+					await fireEvent.pointerDown(switchOf('Show tips'), { pointerType: 'touch' });
 
-				expect(frame()).toHaveFocus();
+					frame().focus();
+					await settled();
+
+					expect(frame()).toHaveFocus();
+				});
+
+				it('keeps it when only the dialog was opened by touch', async () => {
+					await fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+					open({ page });
+					switchOf('Show tips').focus();
+
+					frame().focus();
+					await settled();
+
+					expect(frame()).toHaveFocus();
+				});
+
+				it('gives it back once the user has taken the mouse again', async () => {
+					await fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+					open({ page });
+					await fireEvent.pointerDown(switchOf('Show tips'), { pointerType: 'mouse' });
+					switchOf('Show tips').focus();
+
+					frame().focus();
+					await settled();
+
+					expect(switchOf('Show tips')).toHaveFocus();
+				});
 			});
 		});
 	});

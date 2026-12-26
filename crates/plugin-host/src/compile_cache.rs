@@ -159,14 +159,6 @@ impl CompileCache {
         Ok(())
     }
 
-    /// Has the module compiled again at its next load.
-    pub(crate) fn forget(&self, module: &ModuleId) -> io::Result<()> {
-        match fs::remove_file(self.file_of(module)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            removed => removed,
-        }
-    }
-
     /// Deletes the code of the modules that are gone, and what a crash left.
     pub(crate) fn keep_only(&self, is_there: impl Fn(&str) -> bool) -> io::Result<()> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -340,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_comes_back_for_the_same_limits_until_it_is_forgotten() {
+    fn a_refusal_comes_back_for_the_same_limits_until_there_is_code() {
         let test = Test::new();
         let module = id("com.alice.jingles");
         let refusal = Saved::Refusal("it takes too long".to_owned());
@@ -355,9 +347,9 @@ mod tests {
         assert_eq!(test.cache.read(&module, &with_more), None);
         assert_eq!(test.cache.read(&module, &key("a")), Some(refusal));
 
-        test.cache.forget(&module).unwrap();
-        assert_eq!(test.cache.read(&module, &key("a")), None);
-        test.cache.forget(&module).unwrap();
+        test.save("com.alice.jingles", "a");
+        let code = Saved::Code(CODE.to_vec());
+        assert_eq!(test.cache.read(&module, &key("a")), Some(code));
     }
 
     #[test]

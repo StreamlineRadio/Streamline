@@ -34,7 +34,7 @@ use crate::allowance::Allowance;
 use crate::arguments::fits;
 use crate::compile_cache::CompileCache;
 use crate::compile_process::CompileProgram;
-use crate::compiler::{Compiler, Place};
+use crate::compiler::{Attempt, Compiler};
 use crate::host_api::streamline::host::state::Message;
 use crate::log_budget::LogBudget;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
@@ -212,23 +212,23 @@ impl ModuleRuntime {
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Logic, LoadError> {
-        self.load_with(module, wasm, None, |linker, _| host_functions(linker))
+        let attempt = Attempt::default();
+        self.load_with(module, wasm, attempt, |linker, _| host_functions(linker))
             .await
     }
 
-    /// The same, for host functions that depend on what the module imports. With a `place` it is
-    /// compiled after the ones that are before it.
+    /// The same, for host functions that depend on what the module imports.
     pub(crate) async fn load_with(
         &self,
         module: ModuleId,
         wasm: impl AsRef<[u8]> + Send + 'static,
-        place: Option<Place>,
+        attempt: Attempt,
         host_functions: impl FnOnce(&mut Linker<InstanceState>, &Component) -> wasmtime::Result<()>
         + Send
         + 'static,
     ) -> Result<Logic, LoadError> {
         let load = async {
-            let component = self.compiler.component(&module, wasm, place).await?;
+            let component = self.compiler.component(&module, wasm, attempt).await?;
             self.compiler
                 .run(move || Logic::link(module, component, host_functions))
                 .await?

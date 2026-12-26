@@ -41,6 +41,15 @@ struct Queue {
     jobs: mpsc::Sender<Job>,
 }
 
+/// What matters for this load of a module, next to the module itself.
+#[derive(Default)]
+pub(crate) struct Attempt {
+    /// Without one it doesn't wait for the others.
+    pub place: Option<Place>,
+    /// Compiles it again when it went over a limit before.
+    pub ignores_refusal: bool,
+}
+
 /// The order in which modules are compiled, whichever is read first.
 #[derive(Clone, Default)]
 pub(crate) struct Line(Arc<watch::Sender<BTreeSet<u32>>>);
@@ -109,7 +118,7 @@ impl Compiler {
         &self,
         module: &ModuleId,
         wasm: impl AsRef<[u8]> + Send + 'static,
-        place: Option<Place>,
+        attempt: Attempt,
     ) -> Result<Component, LoadError> {
         if wasm.as_ref().len() > MAX_LOGIC_BYTES {
             return Err(LoadError::TooLarge);
@@ -121,17 +130,19 @@ impl Compiler {
             (wasm, key, saved)
         };
         let (wasm, key, saved) = answer(self.loading.add(look).await).await?;
-        if let Some(saved) = saved {
-            return saved;
+        match saved {
+            Some(Err(_)) if attempt.ignores_refusal => {}
+            Some(saved) => return saved,
+            None => {}
         }
-        if let Some(place) = &place {
+        if let Some(place) = &attempt.place {
             place.is_first().await;
         }
         let (source, module_id) = (Arc::clone(&self.source), module.clone());
         let compile = async move { source.compile(&module_id, wasm.as_ref(), &key).await };
         let compiled = self.compiling.add(compile).await;
         // From here the queue keeps the order.
-        drop(place);
+        drop(attempt);
         answer(compiled).await?
     }
 
@@ -307,7 +318,7 @@ mod tests {
             app: &Started,
             module: &str,
             wasm: &[u8],
-            place: Option<Place>,
+            attempt: Attempt,
         ) -> JoinHandle<Result<Component, LoadError>> {
             let (compiler, module, wasm) = (
                 Arc::clone(&app.compiler),
@@ -315,17 +326,25 @@ mod tests {
                 wasm.to_vec(),
             );
             self.tasks
-                .spawn(async move { compiler.component(&module, wasm, place).await })
+                .spawn(async move { compiler.component(&module, wasm, attempt).await })
         }
 
         fn load_slow(&self, app: &Started) -> JoinHandle<Result<Component, LoadError>> {
-            self.load(app, "com.mallory.slow", &greedy_logic::slow(), None)
+            let slow = greedy_logic::slow();
+            self.load(app, "com.mallory.slow", &slow, Attempt::default())
         }
 
         fn wait<T>(&self, work: impl Future<Output = T>) -> T {
             self.tasks
                 .block_on(async { timeout(WAIT, work).await })
                 .expect("it takes too long")
+        }
+    }
+
+    fn at(place: Place) -> Attempt {
+        Attempt {
+            place: Some(place),
+            ..Attempt::default()
         }
     }
 
@@ -374,7 +393,8 @@ mod tests {
     fn a_module_with_kept_code_waits_for_no_other_to_compile() {
         let test = Test::new();
         let first_start = test.start(compile_program());
-        let load = test.load(&first_start, "com.alice.jingles", WASM, None);
+        let attempt = Attempt::default();
+        let load = test.load(&first_start, "com.alice.jingles", WASM, attempt);
         test.wait(load).unwrap().unwrap();
         let app = test.start(slow_and_marked("--holds-up"));
         let line = Line::default();
@@ -383,10 +403,10 @@ mod tests {
             &app,
             "com.mallory.slow",
             &greedy_logic::slow(),
-            Some(line.place(1)),
+            at(line.place(1)),
         );
         wait_until("it never started", || runs("--holds-up"));
-        let load = test.load(&app, "com.alice.jingles", WASM, Some(line.place(2)));
+        let load = test.load(&app, "com.alice.jingles", WASM, at(line.place(2)));
 
         test.wait(load).unwrap().unwrap();
         assert!(runs("--holds-up"), "it was over already");
@@ -399,38 +419,56 @@ mod tests {
         let line = Line::default();
         let first = line.place(1);
 
-        let mut second = test.load(&app, "com.alice.jingles", WASM, Some(line.place(2)));
+        let mut second = test.load(&app, "com.alice.jingles", WASM, at(line.place(2)));
         let waits = async { timeout(Duration::from_millis(500), &mut second).await };
         assert!(test.wait(waits).is_err(), "it is not its turn");
         assert!(!test.folder.path().join("com.alice.jingles.code").exists());
 
-        let load = test.load(&app, "com.bob.wall", WASM, Some(first));
+        let load = test.load(&app, "com.bob.wall", WASM, at(first));
         test.wait(load).unwrap().unwrap();
         test.wait(second).unwrap().unwrap();
     }
 
     #[test]
-    fn a_module_that_went_over_a_limit_is_refused_at_once_until_that_is_forgotten() {
+    fn a_module_that_went_over_a_limit_is_refused_at_once_unless_that_is_ignored() {
         let test = Test::new();
         let limits = CompileLimits {
             time: Duration::from_millis(200),
             ..CompileLimits::default()
         };
-        let load = |program: CompileProgram| {
+        let load = |program: CompileProgram, ignores_refusal| {
             let app = test.start(program.with_limits(limits));
-            test.wait(test.load_slow(&app)).unwrap().map(|_| ())
+            let attempt = Attempt {
+                ignores_refusal,
+                ..Attempt::default()
+            };
+            let load = test.load(&app, "com.mallory.slow", &greedy_logic::slow(), attempt);
+            test.wait(load).unwrap().map(|_| ())
         };
-        let too_slow = load(compile_program()).unwrap_err().to_string();
-        assert!(too_slow.contains("too long"), "{too_slow}");
         let nothing = || CompileProgram::app_at("/no/such/program");
+        // That is not the module's own doing, so it is not kept.
+        assert!(matches!(load(nothing(), false), Err(LoadError::Compile(_))));
+        let too_slow = load(compile_program(), false).unwrap_err().to_string();
+        assert!(too_slow.contains("too long"), "{too_slow}");
 
-        assert_eq!(load(nothing()).unwrap_err().to_string(), too_slow);
+        assert_eq!(load(nothing(), false).unwrap_err().to_string(), too_slow);
+        assert!(matches!(load(nothing(), true), Err(LoadError::Compile(_))));
+    }
 
-        let module = "com.mallory.slow".parse().unwrap();
-        test.cache().forget(&module).unwrap();
-        assert!(matches!(load(nothing()), Err(LoadError::Compile(_))));
-        // That was not the module's own doing, so it is not kept.
-        let again = load(compile_program()).unwrap_err().to_string();
-        assert_eq!(again, too_slow);
+    #[test]
+    fn a_module_with_kept_code_is_not_compiled_again_when_a_refusal_is_ignored() {
+        let test = Test::new();
+        for program in [
+            compile_program(),
+            CompileProgram::app_at("/no/such/program"),
+        ] {
+            let attempt = Attempt {
+                ignores_refusal: true,
+                ..Attempt::default()
+            };
+            let app = test.start(program);
+            let load = test.load(&app, "com.alice.jingles", WASM, attempt);
+            test.wait(load).unwrap().unwrap();
+        }
     }
 }

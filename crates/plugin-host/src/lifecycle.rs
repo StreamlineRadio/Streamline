@@ -27,7 +27,7 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use wasmtime::component::Linker;
 
-use crate::compiler::{Line, Place};
+use crate::compiler::{Attempt, Line, Place};
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -223,6 +223,9 @@ struct State {
     order: Vec<String>,
     /// The plugins that are on, by module id.
     loads: HashMap<String, Load>,
+    /// The plugins that the user has turned on or has asked for again since their last load. One
+    /// that went over a limit is compiled again then.
+    asked_for: HashSet<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
     windows: Vec<ModuleWindow>,
@@ -501,10 +504,9 @@ impl ModuleLifecycle {
         let module_id = state
             .window(id)
             .map_or_else(|| id.to_owned(), |window| window.module_id.clone());
-        if let Some(Load::Failed(_)) = state.loads.get(&module_id)
-            && let Some(package) = state.package(&module_id).cloned()
-        {
-            self.start_load(&mut state, package, true);
+        if let Some(Load::Failed(_)) = state.loads.get(&module_id) {
+            state.loads.remove(&module_id);
+            state.asked_for.insert(module_id);
         }
         let instance_id = state.instance_id(id);
         if let Some(Instance {
@@ -550,11 +552,15 @@ impl ModuleLifecycle {
             }
             state.switch(module_id)
         };
+        let was_enabled = switch.enabled;
         change(&mut switch);
         switches::save(&self.parts.db_writer, module_id, switch)
             .map_err(|err| SwitchError::Db(err.to_string()))?;
         let mut state = self.lock();
         state.switches.insert(module_id.to_owned(), switch);
+        if switch.enabled && !was_enabled {
+            state.asked_for.insert(module_id.to_owned());
+        }
         self.update(&mut state);
         Ok(())
     }
@@ -604,24 +610,16 @@ impl ModuleLifecycle {
             .cloned()
             .collect();
         for package in to_load {
-            self.start_load(state, package, false);
+            let run = state.next_run();
+            let place = self.compile_line.place(run);
+            let module_id = package.id.to_string();
+            let is_asked_for = state.asked_for.remove(&module_id);
+            let load = Arc::clone(self).load(package, run, place, is_asked_for);
+            let handle = self.parts.tasks.spawn(load).abort_handle();
+            state
+                .loads
+                .insert(module_id, Load::Busy(Task { run, handle }));
         }
-    }
-
-    fn start_load(
-        self: &Arc<Self>,
-        state: &mut State,
-        package: InstalledPackage,
-        compiles_again: bool,
-    ) {
-        let run = state.next_run();
-        let place = self.compile_line.place(run);
-        let module_id = package.id.to_string();
-        let load = Arc::clone(self).load(package, run, place, compiles_again);
-        let handle = self.parts.tasks.spawn(load).abort_handle();
-        state
-            .loads
-            .insert(module_id, Load::Busy(Task { run, handle }));
     }
 
     /// Finds out which plugins can run together, and which interfaces that gives the modules.
@@ -770,13 +768,10 @@ impl ModuleLifecycle {
         package: InstalledPackage,
         run: u32,
         place: Place,
-        compiles_again: bool,
+        is_asked_for: bool,
     ) {
         let module_id = package.id.to_string();
-        if compiles_again {
-            self.forget_the_code_of(package.id.clone()).await;
-        }
-        let loaded = self.read_and_compile(package, place).await;
+        let loaded = self.read_and_compile(package, place, is_asked_for).await;
         let mut state = self.lock();
         match state.loads.get(&module_id) {
             Some(Load::Busy(task)) if task.run == run => {}
@@ -796,22 +791,11 @@ impl ModuleLifecycle {
         self.update(&mut state);
     }
 
-    /// On a busy computer a module can take too long that is fine at another moment.
-    async fn forget_the_code_of(&self, module_id: ModuleId) {
-        let cache = Arc::clone(&self.parts.compile_cache);
-        let forget = move || {
-            if let Err(err) = cache.forget(&module_id) {
-                tracing::warn!(module = %module_id, %err, "can't remove the compiled code of a module");
-            }
-        };
-        // A panic was already reported.
-        let _ = self.parts.tasks.spawn_blocking(forget).await;
-    }
-
     async fn read_and_compile(
         &self,
         package: InstalledPackage,
         place: Place,
+        is_asked_for: bool,
     ) -> Result<(Loaded, UiFiles), StopReason> {
         let module_id = package.id.clone();
         let ReadPackage {
@@ -822,15 +806,22 @@ impl ModuleLifecycle {
         } = self.reader.read(package).await?;
         self.remember_name(module_id.as_str(), manifest.name.by_language());
         let host_functions = Arc::clone(&self.parts.host_functions);
+        // On a busy computer a module can take too long that is fine at another moment. Nothing
+        // shows that one without a window isn't there, so nobody would ask for it.
+        let ignores_refusal = is_asked_for || manifest.kind == Kind::Headless;
+        let attempt = Attempt {
+            place: Some(place),
+            ignores_refusal,
+        };
         let module = self
             .parts
             .modules
-            .load_in_line(
+            .try_to_load(
                 self.runtime(),
                 &manifest,
                 &descriptions,
                 logic,
-                Some(place),
+                attempt,
                 move |linker| host_functions(linker),
             )
             .await
@@ -1686,22 +1677,46 @@ defaultSize = { width = 480, height = 320 }
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
     }
 
-    #[test]
-    fn a_module_that_went_over_a_limit_compiles_again_when_the_user_asks_for_it() {
-        let rig = Rig::new();
+    /// Keeps that Jingles went over a limit, as an earlier start of the app would.
+    fn refuse_jingles(rig: &Rig) {
         let key = CodeKey::new(&engine(), PEER_WASM, compile_limits());
         let refusal = Saved::Refusal("it takes too long to compile".to_owned());
         let cache = &rig.lifecycle.parts.compile_cache;
         cache
             .save(&JINGLES.parse().unwrap(), &key, &refusal)
             .unwrap();
-        rig.lifecycle.installed([rig.jingles()]);
-        rig.follow(&[("a", JINGLES)]);
-        rig.until("a", stopped("failed"));
+    }
 
-        rig.lifecycle.load_again("a");
+    #[test]
+    fn a_module_that_went_over_a_limit_compiles_again_when_the_user_asks_for_it() {
+        let load_again = |rig: &Rig| rig.lifecycle.load_again("a");
+        let turn_on = |rig: &Rig| {
+            rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+            rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        };
+        for ask in [load_again, turn_on] {
+            let rig = Rig::new();
+            refuse_jingles(&rig);
+            rig.lifecycle.installed([rig.jingles()]);
+            rig.follow(&[("a", JINGLES)]);
+            rig.until("a", stopped("failed"));
 
-        rig.until("a", RUNNING);
+            ask(&rig);
+
+            rig.until("a", RUNNING);
+        }
+    }
+
+    /// Nothing in the app shows that it isn't there, so nobody would ask for it.
+    #[test]
+    fn a_module_without_a_window_compiles_again_at_every_start() {
+        let rig = Rig::new();
+        refuse_jingles(&rig);
+
+        rig.lifecycle
+            .installed([rig.package(&manifest(JINGLES, "headless", ""), PEER_WASM)]);
+
+        rig.until(JINGLES, RUNNING);
     }
 
     #[test]

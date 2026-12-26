@@ -59,7 +59,8 @@ The estimate of #797 stays, as the first check. It now runs in the process too, 
 
 - Code only goes in when a process of the app made it, and wasmtime could load it.
 - Before code is loaded, the app reads the whole file and checks the hash and the key over what it read. It loads those same bytes, so a change in between does nothing. When something is wrong, the plugin is compiled again and the file is replaced. wasmtime checks the version and the settings once more.
-- When a plugin goes over a limit, or the estimate refuses it, the reason goes in the file instead of code. The next start then refuses the plugin at once, and doesn't take the same 120 seconds again. That only counts for the same limits and the same version of the app. "Load again" in the window of the plugin removes the file and compiles for real, because a busy computer can be the cause too.
+- When a plugin goes over a limit, or the estimate refuses it, the reason goes in the file instead of code. The next start then refuses the plugin at once, and doesn't take the same 120 seconds again. That only counts for the same limits and the same version of the app.
+- A busy computer can be the cause too, so a kept refusal never has the last word. "Load again" in the window of the plugin compiles for real, and so does turning the plugin on. For a plugin without a window a kept refusal doesn't count at all. Nothing in the app shows that such a plugin isn't there, so nobody would ask for it again. One that is always too large is then compiled at every start, and the plugins after it that aren't in the cache wait for that.
 - The cache can be 512 MiB. When there is more, the code that was not used for the longest time goes.
 - When the app starts, the code of plugins that are no longer installed goes. An update of a plugin replaces the file of the old version.
 - The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time.

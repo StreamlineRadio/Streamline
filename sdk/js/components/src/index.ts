@@ -1,5 +1,6 @@
 /** What a plugin uses. All of it stays as it is for a whole major version, so add to it with care. */
 import './icon-styles';
+import './page-language';
 export { default as ContextMenu, type MenuItem } from './ContextMenu.svelte';
 export { default as IconButton } from './IconButton.svelte';
 export { default as Modal } from './Modal.svelte';

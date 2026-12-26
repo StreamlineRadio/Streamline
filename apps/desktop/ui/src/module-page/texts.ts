@@ -40,7 +40,7 @@ export async function loadTexts(
 			(own?.get(key) ?? english?.get(key) ?? key).replace(/\{([^{}]+)\}/g, (place, name) =>
 				Object.hasOwn(values, name) ? String(values[name]) : place
 			),
-		language: own ? language : english && ENGLISH
+		language: own?.size ? language : english?.size ? ENGLISH : undefined
 	};
 }
 

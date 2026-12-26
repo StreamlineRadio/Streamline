@@ -1,5 +1,6 @@
 /** What only Streamline itself uses. It can change with every version, so it isn't for plugins. */
 import './icon-styles';
+import './page-language';
 export { default as DbMeter } from './DbMeter.svelte';
 export { default as MasterLevel } from './MasterLevel.svelte';
 export { default as OnAirIndicator } from './OnAirIndicator.svelte';

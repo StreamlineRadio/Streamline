@@ -57,20 +57,29 @@ ${requires.join('')}`;
 	});
 };
 
-/** The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. */
-export const packExample = (name: string): Buffer => {
+/**
+ * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. It
+ * can get another id, and leave out one of its files.
+ */
+export const packExample = (
+	name: string,
+	{ moduleId, without }: { moduleId?: string; without?: string } = {}
+): Buffer => {
 	const example = path.resolve(import.meta.dirname, '../../../../sdk/examples', name);
 	const built = path.join(example, 'dist');
 	const names = readdirSync(built, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
 		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
-	return pack({
-		'manifest.toml': readFileSync(path.join(example, 'manifest.toml')),
-		'logic.wasm': EMPTY_COMPONENT,
+	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
+	const files: Record<string, string | Buffer> = {
 		...Object.fromEntries(
 			names.map((file) => [file.replaceAll(path.sep, '/'), readFileSync(path.join(built, file))])
-		)
-	});
+		),
+		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
+		'logic.wasm': EMPTY_COMPONENT
+	};
+	if (without) delete files[without];
+	return pack(files);
 };
 
 /** A zip that stores the files as they are. */

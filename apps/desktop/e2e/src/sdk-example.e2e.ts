@@ -11,6 +11,8 @@ import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const EXAMPLE = 'com.example.hello-window';
+/** The example without its Dutch texts. */
+const ENGLISH_EXAMPLE = 'com.example.english-window';
 const DECK = 'streamline.deck';
 const DECK_INTERFACE = 'streamline:deck@1';
 /** What the example and its components show, all in Dutch. */
@@ -22,12 +24,17 @@ const DIALOG = '[role="dialog"]';
 const LIGHT = 'rgb(225, 235, 239)';
 const DARK = 'rgb(40, 65, 76)';
 
-const moduleWindow = (id: string, moduleId: string, x: number, zIndex: number) => ({
+const moduleWindow = (
+	id: string,
+	moduleId: string,
+	{ x, y }: { x: number; y: number },
+	zIndex: number
+) => ({
 	id,
 	moduleId,
 	title: '',
 	x,
-	y: 16,
+	y,
 	width: 420,
 	height: 300,
 	zIndex,
@@ -87,6 +94,11 @@ describe('the example of the SDK for UIs', () => {
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(60));
 			const packageFile = path.join(dataDir, 'hello-window.slplugin');
 			await writeFile(packageFile, packExample('hello-window'));
+			const englishPackageFile = path.join(dataDir, 'english-window.slplugin');
+			await writeFile(
+				englishPackageFile,
+				packExample('hello-window', { moduleId: ENGLISH_EXAMPLE, without: 'ui/messages/nl.json' })
+			);
 			app = await startApp({
 				dataDir,
 				environment: {
@@ -101,6 +113,7 @@ describe('the example of the SDK for UIs', () => {
 				SHELL_TIMEOUT_MS
 			);
 			await app.inspect.call('load_module', { path: packageFile });
+			await app.inspect.call('load_module', { path: englishPackageFile });
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {
@@ -111,9 +124,10 @@ describe('the example of the SDK for UIs', () => {
 						createdAt: 0,
 						updatedAt: 0,
 						instances: [
-							moduleWindow('deck-1', DECK, 16, 1),
-							moduleWindow('hello-1', EXAMPLE, 450, 2),
-							moduleWindow('hello-2', EXAMPLE, 884, 3)
+							moduleWindow('deck-1', DECK, { x: 16, y: 16 }, 1),
+							moduleWindow('hello-1', EXAMPLE, { x: 450, y: 16 }, 2),
+							moduleWindow('hello-2', EXAMPLE, { x: 884, y: 16 }, 3),
+							moduleWindow('english-1', ENGLISH_EXAMPLE, { x: 16, y: 330 }, 4)
 						]
 					}
 				}
@@ -121,7 +135,7 @@ describe('the example of the SDK for UIs', () => {
 			await app.ui.reload();
 			await waitUntil(
 				'the frames',
-				() => run<boolean>(`return document.querySelectorAll('iframe').length === 2;`),
+				() => run<boolean>(`return document.querySelectorAll('iframe').length === 3;`),
 				SHELL_TIMEOUT_MS
 			);
 			deckPlace = await run(
@@ -203,12 +217,26 @@ describe('the example of the SDK for UIs', () => {
 		it('looks like the same component in the deck of the app', async () => {
 			const inTheApp = await lookOf('[data-window-id="deck-1"] button[title="Stoppen"]');
 			await app.ui.switchToFrame(FRAME);
+			await waitUntil(
+				'the end of its hover colours',
+				async () => (await lookOf(JUMP)).backgroundColor === DARK
+			);
 			const inThePlugin = await lookOf(JUMP);
 			await app.ui.switchToFrame(null);
 
 			assert.deepEqual(inThePlugin, inTheApp);
-			assert.equal(inThePlugin.backgroundColor, DARK);
 			assert.equal(inThePlugin.icon, 1);
+		});
+
+		it('is in English as a whole without texts in the language of the app', async () => {
+			await app.ui.switchToFrame('[data-window-id="english-1"] iframe');
+			await app.ui.click('button[title="Go to a position"]');
+			await pageShows(DIALOG);
+			const close = `return document.querySelector('[role="dialog"] button[title]').title;`;
+			assert.equal(await run(close), 'Close');
+			await app.ui.press(KEYS.escape);
+			await pageHasNo(DIALOG);
+			await app.ui.switchToFrame(null);
 		});
 
 		it('gets the colours of another theme', async () => {
@@ -264,5 +292,33 @@ describe('the example of the SDK for UIs', () => {
 		after(() => app.ui.switchToWindow(mainWindow));
 
 		testsInItsPage();
+
+		it('scrolls to the field of its dialog in a tiny window, with the X and the button in view', async () => {
+			const [width, height] = [200, 150];
+			await app.ui.resizeWindow(width, height);
+			await waitUntil('its size', () =>
+				run<boolean>(
+					'return innerWidth === arguments[0] && innerHeight === arguments[1];',
+					width,
+					height
+				)
+			);
+			await app.ui.click(JUMP);
+			await pageShows(DIALOG);
+
+			const outOfView = await run<object[]>(
+				`document.querySelector('[role="dialog"] input').scrollIntoView({ block: 'nearest' });
+				return ['button[title]', 'input', 'button:not([title])'].flatMap((selector) => {
+					const control = document.querySelector('[role="dialog"] ' + selector);
+					const { left, top, right, bottom } = control.getBoundingClientRect();
+					const isInView = left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight &&
+						[top + 1, bottom - 1].every((y) =>
+							control.contains(document.elementFromPoint((left + right) / 2, y))
+						);
+					return isInView ? [] : [{ selector, left, top, right, bottom }];
+				});`
+			);
+			assert.deepEqual(outOfView, []);
+		});
 	});
 });

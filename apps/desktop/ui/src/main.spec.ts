@@ -28,7 +28,8 @@ describe('main', () => {
 		vi.resetModules();
 	});
 
-	it('mounts the app in the system language', async () => {
+	// The first import of the app, which takes more than 5 s when the machine is busy.
+	it('mounts the app in the system language', { timeout: 20_000 }, async () => {
 		await launchWithSystemLanguages(['nl-NL']);
 
 		expect(document.documentElement.lang).toBe('nl');

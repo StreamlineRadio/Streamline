@@ -16,7 +16,9 @@ export class Selection {
 	}
 
 	get ids(): number[] {
-		return [...this.#ids];
+		// Not `[...this.#ids]`: after about a thousand times WebKitGTK 2.52 takes the entries out of
+		// the set without its iterator, and then the reader no longer follows the set.
+		return Array.from(this.#ids);
 	}
 
 	has(entryId: number): boolean {

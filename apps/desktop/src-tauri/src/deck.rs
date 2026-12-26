@@ -880,6 +880,10 @@ impl DeckControl {
                 let Some((pending, _)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
+                // The deck can answer just as a newer load takes the place of this one.
+                if inner.loads.iter().any(|load| load.sent.is_some()) {
+                    return;
+                }
                 self.load_failed(inner, &pending, &path, reason);
             }
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
@@ -2952,6 +2956,24 @@ pub(crate) mod tests {
             _ => None,
         });
         assert_eq!(song.unwrap()["title"], "opus", "{messages:?}");
+    }
+
+    #[test]
+    fn a_load_that_failed_just_as_a_newer_one_took_its_place_says_nothing() {
+        let rig = Rig::new();
+        rig.stop_the_pump();
+        rig.drop_file(&fixture("bad/empty.mp3"), false).unwrap();
+        let failed = rig.next_deck_event();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+
+        rig.deck.take_in(&mut rig.deck.lock(), failed);
+
+        let events = rig.events_within(Duration::from_millis(100));
+        assert!(events.is_empty(), "{events:?}");
+        let loaded = rig.next_deck_event();
+        rig.deck.take_in(&mut rig.deck.lock(), loaded);
+        assert_eq!(rig.deck.lock().song.as_ref().unwrap().request_id, 2);
+        assert!(rig.deck.lock().loads.is_empty());
     }
 
     #[test]

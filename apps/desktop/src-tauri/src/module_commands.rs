@@ -135,8 +135,8 @@ fn check_may_drag_songs<R: Runtime>(
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DragInput {
-    /// Where the pointer is in the window that asks, while the main mouse button is down. Always
-    /// null on Linux and macOS, where the webview shows it.
+    /// Where the pointer is in the window that asks, while the main mouse button is down for a press
+    /// in it. Always null on Linux and macOS, where the webview shows it.
     pressed_at: Option<PointerPlace>,
     /// Null where the system can't tell, as under Wayland.
     keys: Option<HeldKeys>,

@@ -489,6 +489,7 @@ fn dev_inspect_hooks(
     launch_requests: Arc<LaunchRequests>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
+    let fake_device_engine = audio_engine.clone();
     let dragged_files = Arc::clone(&dropped_files);
     streamline_dev_inspect::Hooks {
         engine_stats: Some(Box::new(move || {
@@ -501,6 +502,12 @@ fn dev_inspect_hooks(
                 .as_ref()
                 .ok_or("the app runs without an audio engine")?
                 .drop_device(device_id)
+        })),
+        open_fake_device: Some(Box::new(move |device_id| {
+            fake_device_engine
+                .as_ref()
+                .ok_or("the app runs without an audio engine")?
+                .open_fake_device(device_id)
         })),
         slow_sink: Some(Box::new(move |kbps| {
             slow_sink.set(kbps);

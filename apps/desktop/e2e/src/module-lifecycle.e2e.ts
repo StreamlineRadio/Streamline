@@ -15,6 +15,7 @@ const SONG_SECONDS = 60;
 const DECK = 'streamline.deck';
 const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
+const LOCAL_OUTPUT = 'streamline.local-output';
 const JINGLES = 'com.example.jingles';
 const DECK_INTERFACE = 'streamline:deck@1';
 const PLAYLIST_INTERFACE = 'com.example:playlist@1';
@@ -107,14 +108,26 @@ describe('the modules in the app', () => {
 	};
 
 	/** Asks to turn the module off, and presses `label` in the question that must come. */
-	const turnOffAndPress = async (moduleId: string, message: string, label: string) => {
+	const turnOffAndPress = async (
+		moduleId: string,
+		message: string,
+		label: string,
+		redButtons: string[] = []
+	) => {
 		const answered = setEnabled(moduleId, false);
 		await waitUntil('the question', () => windowShowsDialog(app.ui));
-		const question = await run<{ message: string; isRed: boolean }>(
+		const question = await run<{ message: string; isRed: boolean; redButtons: string[] }>(
 			`const message = document.querySelector('[role="dialog"] p');
-			return { message: message.textContent.trim(), isRed: message.classList.contains('text-danger-300') };`
+			const buttons = [...document.querySelectorAll('[role="dialog"] button')];
+			return {
+				message: message.textContent.trim(),
+				isRed: message.classList.contains('text-danger-300'),
+				redButtons: buttons
+					.filter((button) => button.classList.contains('bg-danger-500'))
+					.map((button) => button.textContent.trim())
+			};`
 		);
-		assert.deepEqual(question, { message, isRed: true });
+		assert.deepEqual(question, { message, isRed: true, redButtons });
 		await run(
 			`[...document.querySelectorAll('[role="dialog"] button')]
 				.find((button) => button.textContent.trim() === arguments[0])
@@ -256,6 +269,23 @@ describe('the modules in the app', () => {
 		await app.inspect.call('set_on_air', { encoderId: 'main', onAir: false });
 		await setEnabled(ENCODERS, true);
 		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+	});
+
+	it('asks in red before it turns off the Local Output while a device is open', async () => {
+		const message =
+			'If you turn the Local Output off, this computer goes silent. The stream goes on.';
+		const before = await places();
+		// The null backend has no device to open.
+		await app.inspect.call('open_fake_device', { id: 'speakers' });
+
+		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
+
+		assert.equal(await press('Cancel'), false);
+		assert.deepEqual(await places(), before);
+
+		assert.equal(await press('Turn off'), true);
+		assert.deepEqual(await places(), before);
+		await setEnabled(LOCAL_OUTPUT, true);
 	});
 
 	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {

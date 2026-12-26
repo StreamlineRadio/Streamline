@@ -214,6 +214,11 @@ impl LocalOutput {
         self.lost_while_open && !clock.is_gone()
     }
 
+    /// Whether a device plays now. A missing one doesn't.
+    pub fn is_open(&self) -> bool {
+        self.status == Status::Open
+    }
+
     /// The device that plays, or that is missing.
     pub fn device_id(&self) -> Option<&str> {
         self.device_id.as_deref()

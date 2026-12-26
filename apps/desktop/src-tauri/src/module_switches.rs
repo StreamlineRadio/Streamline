@@ -66,8 +66,9 @@ impl ModuleSwitches {
         switches
     }
 
-    /// Turns a module on or off. A Deck that plays and Encoders that are on air ask first. False
-    /// when the user kept the module on, or when nothing showed the question.
+    /// Turns a module on or off. A Deck that plays, Encoders that are on air and a Local Output
+    /// with an open device ask first. False when the user kept the module on, or when nothing
+    /// showed the question.
     pub async fn set_enabled(
         self: &Arc<Self>,
         module_id: String,
@@ -98,17 +99,31 @@ impl ModuleSwitches {
 
     async fn may_turn_off(&self, module_id: &str) -> bool {
         let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
+        let would_go_silent = || {
+            self.lifecycle.is_enabled(module_id)
+                && self
+                    .audio_engine
+                    .as_ref()
+                    .is_some_and(|audio_engine| audio_engine.may_have_open_output())
+        };
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
             ENCODERS_MODULE_ID if self.on_air.is_on_air() => {
                 ("module_off_encoders_title", "module_off_encoders_message")
             }
+            LOCAL_OUTPUT_MODULE_ID if would_go_silent() => (
+                "module_off_local_output_title",
+                "module_off_local_output_message",
+            ),
             _ => return true,
         };
-        let question = Dialog::new(title_key, message_key, CANCEL)
-            .button(TURN_OFF, "module_off_confirm")
-            .button(CANCEL, "module_off_cancel")
-            .warning();
+        let question = Dialog::new(title_key, message_key, CANCEL);
+        let question = if module_id == LOCAL_OUTPUT_MODULE_ID {
+            question.danger_button(TURN_OFF, "module_off_confirm")
+        } else {
+            question.button(TURN_OFF, "module_off_confirm")
+        };
+        let question = question.button(CANCEL, "module_off_cancel").warning();
         self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(TURN_OFF)
     }
 
@@ -277,6 +292,12 @@ pub(crate) mod tests {
                     let question = wait_for_question(store);
                     assert_eq!(question["isWarning"], true);
                     assert_eq!(question["cancelChoice"], CANCEL);
+                    let buttons = question["buttons"].as_array().unwrap().iter();
+                    let red = buttons.filter(|button| button["isDanger"] == true);
+                    assert_eq!(
+                        red.count(),
+                        usize::from(module_id == LOCAL_OUTPUT_MODULE_ID)
+                    );
                     let dialog_id = question["id"].as_u64().unwrap() as u32;
                     assert!(dialogs.shown(dialog_id));
                     assert!(dialogs.answer(dialog_id, choice.to_owned()));
@@ -360,6 +381,8 @@ pub(crate) mod tests {
             "module_off_deck_message",
             "module_off_encoders_title",
             "module_off_encoders_message",
+            "module_off_local_output_title",
+            "module_off_local_output_message",
             "module_off_confirm",
             "module_off_cancel",
         ];
@@ -413,6 +436,31 @@ pub(crate) mod tests {
         assert_eq!(start(), Ok(json!(false)));
         assert_eq!(fixture.set_enabled(ENCODERS_MODULE_ID, true), json!(true));
         assert_eq!(start(), Ok(json!(true)));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn turning_off_the_local_output_asks_only_while_this_computer_would_go_silent() {
+        let fixture = Fixture::new();
+        let off = || fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        let is_on = || {
+            let lifecycle = fixture.app.state::<Arc<ModuleLifecycle>>();
+            lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID)
+        };
+        assert_eq!(off(), json!(true), "no device is open");
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
+        audio_engine.open_fake_device("speakers").unwrap();
+
+        let kept = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, CANCEL);
+        assert_eq!(kept, json!(false));
+        assert!(is_on());
+
+        let turned_off = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, TURN_OFF);
+
+        assert_eq!(turned_off, json!(true));
+        assert!(!is_on());
+        assert_eq!(off(), json!(true), "it is off already");
     }
 
     #[test]

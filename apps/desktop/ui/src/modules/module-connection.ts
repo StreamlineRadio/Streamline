@@ -4,8 +4,10 @@ import { commands, type CommandError, type Json, type StoreUpdate } from '../lib
 import type { HostStore } from '../lib/store.svelte';
 import { follows, type StorePosition } from '../lib/store-mirror';
 import { onThemeChange, readTheme } from '../lib/theme';
+import type { MeterCanvas } from '../meters/meter-canvas';
 import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
 import { getLocale } from '../paraglide/runtime.js';
+import { PageMeters } from './page-meters';
 import { PageSongDrags } from './page-song-drags';
 
 export interface ModuleHost {
@@ -14,6 +16,8 @@ export interface ModuleHost {
 	instanceId: string;
 	store: HostStore;
 	showToast: ShowToast;
+	/** The one of the window of the system that the page is in. */
+	meterCanvas: MeterCanvas;
 	/** Of the page. Not there yet when the connection is made. */
 	frame: () => HTMLIFrameElement | undefined;
 }
@@ -38,13 +42,14 @@ export class ModuleConnection {
 	readonly #host: ModuleHost;
 	readonly #stopFollowing: (() => void)[];
 	#port: MessagePort | undefined;
-	/** By the id of the request. */
-	readonly #subscriptions = new Map<number, StateSubscription>();
+	/** By the id of the request, and for the meters by the interface. */
+	readonly #subscriptions = new Map<number | string, StateSubscription>();
 	/** Also those that the host still has to hear the end of. */
 	#subscriptionCount = 0;
 	/** By the id of the request, oldest first. Also those that closed by themselves. */
 	readonly #toasts = new Map<number, { lasting: boolean; close: () => void }>();
 	readonly #songDrags: PageSongDrags;
+	readonly #meters: PageMeters;
 	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
 		MOST_COMMANDS,
 		({ instanceId }) => instanceId,
@@ -55,6 +60,12 @@ export class ModuleConnection {
 	constructor(host: ModuleHost) {
 		this.#host = host;
 		this.#songDrags = new PageSongDrags(host);
+		this.#meters = new PageMeters({
+			meterCanvas: host.meterCanvas,
+			frame: host.frame,
+			follow: (interfaceName, onUpdate, onRefused) =>
+				this.#followForMeters(interfaceName, onUpdate, onRefused)
+		});
 		this.#stopFollowing = [
 			host.store.onConnect(() => {
 				for (const subscription of this.#subscriptions.values()) subscription.start();
@@ -88,6 +99,7 @@ export class ModuleConnection {
 		this.#commands.clear();
 		this.#covers.clear();
 		this.#songDrags.end();
+		this.#meters.end();
 		for (const id of [...this.#subscriptions.keys()]) this.#unsubscribe(id);
 		for (const id of [...this.#toasts.keys()]) this.#closeToast(id);
 	}
@@ -108,6 +120,10 @@ export class ModuleConnection {
 				return this.#showToast(request);
 			case 'closeToast':
 				return this.#closeToast(request.id);
+			case 'showMeter':
+			case 'moveMeter':
+			case 'hideMeter':
+				return this.#meters.take(request, tell);
 			default:
 				return this.#songDrags.take(request, tell);
 		}
@@ -119,17 +135,43 @@ export class ModuleConnection {
 	}
 
 	#subscribe({ id, interfaces }: RequestOf<'subscribe'>, tell: Tell) {
+		this.#follow(
+			id,
+			interfaces,
+			(update) => tell({ kind: 'updated', id, update }),
+			(error) => tell({ kind: 'refused', id, error })
+		);
+	}
+
+	/** With the same limits and permissions as what the module follows itself. */
+	#followForMeters(
+		interfaceName: string,
+		onUpdate: (update: StoreUpdate) => void,
+		onRefused: (error: CommandError) => void
+	) {
+		const takeUpdate = (update: StoreUpdate) => {
+			onUpdate(update);
+			this.#subscriptions.get(interfaceName)?.acknowledge();
+		};
+		this.#follow(interfaceName, [interfaceName], takeUpdate, onRefused);
+		return () => void this.#unsubscribe(interfaceName);
+	}
+
+	#follow(
+		id: number | string,
+		interfaces: string[],
+		onUpdate: (update: StoreUpdate) => void,
+		onRefused: (error: CommandError) => void
+	) {
 		if (this.#subscriptions.has(id)) return;
-		if (this.#subscriptionCount >= MOST_SUBSCRIPTIONS) {
-			return tell({ kind: 'refused', id, error: { kind: 'busy' } });
-		}
+		if (this.#subscriptionCount >= MOST_SUBSCRIPTIONS) return onRefused({ kind: 'busy' });
 		this.#subscriptionCount++;
 		const subscription = new StateSubscription(
 			this.#host.windowId,
 			interfaces,
-			(update) => tell({ kind: 'updated', id, update }),
+			onUpdate,
 			(error) => {
-				tell({ kind: 'refused', id, error });
+				onRefused(error);
 				this.#unsubscribe(id);
 			}
 		);
@@ -137,7 +179,7 @@ export class ModuleConnection {
 		subscription.start();
 	}
 
-	async #unsubscribe(id: number) {
+	async #unsubscribe(id: number | string) {
 		const subscription = this.#subscriptions.get(id);
 		if (!subscription) return;
 		this.#subscriptions.delete(id);

@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostStore } from '../lib/store.svelte';
+import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import type { PageMessage } from '../module-page/page-message';
 import type { HostMessage } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
@@ -14,17 +15,21 @@ const FAILURE = "This module can't be loaded.";
 function renderFrame({ resizable = false } = {}) {
 	const showToast = vi.fn(() => closeToast);
 	const closeToast = vi.fn();
+	const meterCanvas = new MeterCanvas();
 	const { container, rerender } = render(ModuleFrame, {
-		windowId: 'jingles-1',
-		moduleId: MODULE_ID,
-		run: 1,
-		instanceId: 'jingles-1',
-		store: new HostStore(),
-		showToast,
-		resizable
+		props: {
+			windowId: 'jingles-1',
+			moduleId: MODULE_ID,
+			run: 1,
+			instanceId: 'jingles-1',
+			store: new HostStore(),
+			showToast,
+			resizable
+		},
+		context: new Map([[METER_CANVAS, meterCanvas]])
 	});
 	const frame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
-	return { container, rerender, frame, showToast, closeToast };
+	return { container, rerender, frame, showToast, closeToast, meterCanvas };
 }
 
 /** The page of the module opens with a port of its own, and gives its end of that. */
@@ -75,6 +80,17 @@ describe('ModuleFrame', () => {
 		const { frame } = renderFrame();
 
 		expect(frame.src).toBe('http://streamline-module.localhost/com.alice.jingles/');
+	});
+
+	it('has the meters of the module drawn once its page shows', async () => {
+		const { frame, meterCanvas } = renderFrame();
+		const layOut = vi.spyOn(meterCanvas, 'layOut');
+
+		await says(frame, 'opened');
+		expect(layOut).not.toHaveBeenCalled();
+		await says(frame, 'loaded');
+
+		expect(layOut).toHaveBeenCalledOnce();
 	});
 
 	it('shows the module once it has loaded, and until then that it is loading', async () => {

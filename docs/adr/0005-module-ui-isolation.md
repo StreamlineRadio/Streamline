@@ -3,7 +3,7 @@
 - Status: accepted. On Windows and macOS only dragging songs is measured. The other findings there are from source and docs (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages) and #302 (dragging songs), which are built, #864 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
 
 ## Context
 
@@ -219,10 +219,39 @@ This needs WebKitGTK 2.42 or newer.
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
-- The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#864).
+- The meters are on one canvas per window that the host owns (ADR 0004), and a module only says where they are (#864). See The meters of a module.
 - Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. On Windows songs only come out of a frame with a mouse, not with a finger or a pen. A window that popped out can only drag within itself.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
+
+## The meters of a module
+
+The host draws them, and a module can't get at the canvas. There were two places for that canvas:
+
+1. Over the pages. It is simple, but then the meters are on top of everything: the menus and dialogs of the module, the messages of the app, and the windows in front. The host would have to know all of those and leave them out.
+2. Under the pages. The page of a module has no background of its own, so a canvas behind it shows through, and what the module draws is in front without anyone doing something for it.
+
+I took the second one. The window of a module has a background, so the host leaves a hole in that at each meter, and in the windows behind it. The canvas has the color of the window there, and the meter. The code is in `apps/desktop/ui/src/meters/`, and `WindowManager.svelte` has the holes.
+
+- The page tells its meters and their places over the port of hostApi. An `IntersectionObserver` gives the place and the part of it that shows, also in a list that scrolls. That costs 1 to 2 % of a core for 8 pages.
+- The host subscribes to the interface for the page, with the same call as `hostApi.state.subscribe`. So Rust says whether the module may read it, and the meters stop with the module.
+- The host checks every number and clips each meter to the frame of its page. A page can have 32 meters, and together they can't cover more pixels than the page has. A hostile page can draw a meter anywhere in its own window, and nowhere else.
+- The meters are drawn at most 30 times a second, and only when one changed by more than 0.1 dB, moved, or has a peak marker that falls. The one exception is a window that the user moves: its meters go along with every frame.
+- An element with a background hides the meter in it. The SDK warns about that in the console.
+
+Measured with WebKitGTK 2.52.6 in a headless KWin, a debug build with DMABUF off (the default). There were 8 module windows, each with a meter of 40 by 150 pixels of a deck that plays. The CPU is in % of one core, and each number is the median of 5 runs of 5 seconds:
+
+| What draws the meters         | 1280x800, webview | 1280x800, app | 3800x1400, webview | 3800x1400, app |
+| ----------------------------- | ----------------- | ------------- | ------------------ | -------------- |
+| No meters                     | 11.8              | 23.8          | 14.0               | 45.8           |
+| HTML in each page             | 27.6              | 35.4          | 35.8               | 71.8           |
+| A canvas in each page         | 25.2              | 35.0          | 30.8               | 68.8           |
+| The canvas of the host        | 27.0              | 33.6          | 33.4               | 66.6           |
+| The same, with a silent meter | 16.6              | 31.0          | 19.6               | 53.8           |
+
+- On Linux it makes no real difference who draws. The reason for one canvas is macOS (ADR 0004), and I couldn't measure that again.
+- 95 % of the animation frames of the app came within 16 to 17 ms at 1280x800 in every case. At 3800x1400 that was 24 ms with the canvas of the host, 17 ms without meters and 16 ms with HTML. Drawing 8 meters takes 1 ms.
+- The webview copies the whole canvas for each frame. At first the canvas had the size of the window, and at 3800x1400 the webview then used 39.2 % (one run). Now it is as large as the box around the meters. Clearing all of it for each frame cost far more: 33 % instead of 8 % in a first test. So only the meters that changed are drawn again.
 
 ## Known limit: a module can flood the app
 

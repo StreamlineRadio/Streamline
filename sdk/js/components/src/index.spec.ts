@@ -6,6 +6,7 @@ describe('what the package has for plugins', () => {
 		expect(Object.keys(forPlugins).sort()).toEqual([
 			'ContextMenu',
 			'IconButton',
+			'LevelMeter',
 			'Modal',
 			'NumberField',
 			'SelectField',

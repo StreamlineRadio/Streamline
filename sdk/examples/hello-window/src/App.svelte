@@ -3,6 +3,7 @@
 	import {
 		followState,
 		IconButton,
+		LevelMeter,
 		Modal,
 		NumberField,
 		type HostApi
@@ -46,22 +47,30 @@
 {#if decks}
 	<ul class="flex flex-col gap-2 p-3">
 		{#each decks as [deckId, { currentSong, isPlaying }] (deckId)}
-			<li class="flex items-center gap-2 rounded border border-primary-700 bg-primary-950 p-2">
-				<span class={['min-w-0 flex-1 truncate', !currentSong && 'text-primary-300']}>
-					{currentSong?.title ?? text('empty')}
-				</span>
-				<IconButton
-					icon={isPlaying ? faPause : faPlay}
-					title={text(isPlaying ? 'pause' : 'play')}
-					disabled={!currentSong}
-					onclick={() => send(deckId, isPlaying ? 'pause' : 'play')}
-				/>
-				<IconButton
-					icon={faForward}
-					title={text('jump')}
-					disabled={!currentSong}
-					onclick={() => (jumpingDeckId = deckId)}
-				/>
+			<li class="flex gap-2">
+				<!-- The meter is behind the page, so it can't be inside the box with a background. -->
+				<div class="w-3 shrink-0">
+					<LevelMeter {hostApi} instance={deckId} interface={DECK} label={text('level')} />
+				</div>
+				<div
+					class="flex min-w-0 flex-1 items-center gap-2 rounded border border-primary-700 bg-primary-950 p-2"
+				>
+					<span class={['min-w-0 flex-1 truncate', !currentSong && 'text-primary-300']}>
+						{currentSong?.title ?? text('empty')}
+					</span>
+					<IconButton
+						icon={isPlaying ? faPause : faPlay}
+						title={text(isPlaying ? 'pause' : 'play')}
+						disabled={!currentSong}
+						onclick={() => send(deckId, isPlaying ? 'pause' : 'play')}
+					/>
+					<IconButton
+						icon={faForward}
+						title={text('jump')}
+						disabled={!currentSong}
+						onclick={() => (jumpingDeckId = deckId)}
+					/>
+				</div>
 			</li>
 		{:else}
 			<li class="text-primary-300">{text('noDecks')}</li>

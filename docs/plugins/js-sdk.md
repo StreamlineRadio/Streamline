@@ -4,7 +4,7 @@
 
 You can also do without it. [The web UI of a module](./ui.md) says what Streamline expects, and a plain `index.js` without a build step is enough for that. That page also has the whole `hostApi`.
 
-`sdk/examples/hello-window` is a window to start from. It shows the decks, plays and pauses them, and has a dialog to go to a position.
+`sdk/examples/hello-window` is a window to start from. It shows the decks with their level, plays and pauses them, and has a dialog to go to a position.
 
 ## Getting it
 
@@ -114,6 +114,7 @@ For events you still need `hostApi.state.subscribe`.
 | `IconButton`  | A square button with an icon. Its `title` is the tooltip and what a screen reader says |
 | `Modal`       | A dialog over your window. It keeps the focus inside and closes with Escape            |
 | `ContextMenu` | A menu at a place in your window, with submenus. A `MenuItem` is one line of it        |
+| `LevelMeter`  | A meter for the level of a deck or the master. It fills the element that it is in      |
 | `SongRow`     | A row in a list of songs. The user can select it, double-click it and open its menu    |
 | `TextField`   | A text or a password, with a label                                                     |
 | `NumberField` | A number with a label, and optionally a unit, a minimum and a maximum                  |
@@ -131,6 +132,21 @@ For events you still need `hostApi.state.subscribe`.
 	</Modal>
 {/if}
 ```
+
+A meter of a deck, 12 pixels wide:
+
+```svelte
+<div class="h-40 w-3">
+	<LevelMeter
+		{hostApi}
+		instance={deckId}
+		interface="streamline:deck@1"
+		label={hostApi.text('level')}
+	/>
+</div>
+```
+
+The `label` is what a screen reader says. Streamline draws the meter behind your page, so the elements around it can't have a background. [Meters](./ui.md#meters) has the rest.
 
 Your editor shows the other props. The three fields take an `error`, which shows beside the label without moving anything.
 
@@ -165,6 +181,6 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 - a command that makes a package (#362)
 - installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
-- a meter for the level of a deck (#864)
+- a level for each encoder (#343). They all send the master, which has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can
 - types for the commands and the state of the interfaces of the app (#865)

@@ -22,7 +22,9 @@ use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::{MasterHandle, add_master_bus};
-use streamline_audio::meters::{level_publisher, meter_instance, meter_publisher};
+use streamline_audio::meters::{
+    deck_level_publisher, master_level_publisher, meter_instance, meter_publisher,
+};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
@@ -471,7 +473,7 @@ impl AudioEngine {
             player.instance.clone(),
             player.player.playhead(Arc::clone(&self.clock)),
         );
-        let mut level = level_publisher(
+        let mut level = deck_level_publisher(
             Arc::clone(&self.store),
             player.instance.clone(),
             player.node,
@@ -827,9 +829,11 @@ fn start_fan_out(
     publishers: &PlayerPublishers,
 ) -> io::Result<(FanOut, LevelWriter)> {
     let mut meters = meter_publisher(Arc::clone(store));
+    let mut master_level = master_level_publisher(Arc::clone(store));
     let publishers = Arc::clone(publishers);
     FanOut::start(move |entries| {
         meters(entries);
+        master_level(entries);
         for (_, publish) in lock_publishers(&publishers).iter_mut() {
             publish(entries);
         }

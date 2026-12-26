@@ -61,6 +61,16 @@ export interface HostApi {
 	 * `control`.
 	 */
 	takeSongs(listener: (drag: SongDrag) => void): () => void;
+	/**
+	 * Shows the level of an instance where the element is, such as that of a deck. Any interface with
+	 * a live field `level` has one, and the manifest has to require it, with `read` or `control`. The
+	 * meter goes up when the element is higher than wide, and otherwise to the right. It goes along
+	 * when the element moves or changes its size. Returns the function that takes it away.
+	 *
+	 * Streamline draws the meter behind the page. So nothing that the element is in can have a
+	 * background, and what the page puts over the element is in front of the meter.
+	 */
+	showMeter(element: HTMLElement, source: StateSource): () => void;
 	/** The cover of a song, as a JPEG of at most this many pixels wide and high. `null` without one. */
 	coverArt(songId: string, size: CoverSize): Promise<Blob | null>;
 }

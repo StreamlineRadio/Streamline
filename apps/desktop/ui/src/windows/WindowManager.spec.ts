@@ -2,9 +2,10 @@ import type { ShowToast } from '@streamline/components';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
-import { RESIZE_MARGIN } from './geometry';
+import type { MeterHoles } from '../meters/meter-canvas';
+import { RESIZE_MARGIN, type Rect } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { interactDialog, WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
@@ -17,7 +18,8 @@ const {
 	windowDefaults,
 	windowDefaultsMerge,
 	gesturesByElement,
-	dragsBySlot
+	dragsBySlot,
+	meterCanvas
 } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
@@ -25,11 +27,26 @@ const {
 	windowDefaults: vi.fn(),
 	windowDefaultsMerge: vi.fn(),
 	gesturesByElement: new Map<HTMLElement, WindowGestures>(),
-	dragsBySlot: new Map<HTMLElement, Parameters<typeof interactDialog>[0]>()
+	dragsBySlot: new Map<HTMLElement, Parameters<typeof interactDialog>[0]>(),
+	meterCanvas: { layOut: vi.fn() } as {
+		layOut: Mock<() => void>;
+		onHoles?: (holes: MeterHoles) => void;
+	}
 }));
 
 vi.mock('../lib/bindings', () => ({
 	commands: { layoutActive, layoutUpdateInstance, settingsSet, windowDefaults, windowDefaultsMerge }
+}));
+
+vi.mock('../meters/meter-canvas', () => ({
+	MeterCanvas: class {
+		constructor(onHoles: (holes: MeterHoles) => void) {
+			meterCanvas.onHoles = onHoles;
+		}
+		readonly attach = () => {};
+		readonly layOut = meterCanvas.layOut;
+	},
+	setMeterCanvas: (canvas: unknown) => canvas
 }));
 
 vi.mock('./interact-window', () => ({
@@ -310,6 +327,62 @@ describe('WindowManager', () => {
 				'library.askBeforeRemovingFromFolder',
 				false
 			);
+		});
+	});
+
+	describe('the meters of modules, on a canvas behind the windows', () => {
+		const HOLE = 'M 250 100 h 12 v 80 h -12 Z';
+
+		/** The window gets a meter at x 250, y 100, which is what `HOLE` is. */
+		async function getsMeter(title: string, windowId: string) {
+			await windowTitled(title);
+			const hole: Rect = { x: 250, y: 100, width: 12, height: 80 };
+			meterCanvas.onHoles!(new Map([[windowId, [hole]]]));
+			await tick();
+		}
+		const clipOf = async (title: string) => (await windowTitled(title)).style.clipPath;
+
+		it('show through the background of their window, and through no other part of it', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager);
+			await getsMeter('Window a', 'a');
+
+			const section = await windowTitled('Window a');
+			const background = section.querySelector<HTMLElement>(':scope > .bg-primary-900')!;
+			expect(background.style.clipPath).toContain(HOLE);
+			expect(section).not.toHaveClass('bg-primary-900');
+			expect(await clipOf('Window a')).toBe('');
+		});
+
+		it('show through the windows behind that, for as long as those are there', async () => {
+			activeLayout(
+				instance('a'),
+				instance('b', { x: 50, zIndex: 2 }),
+				instance('c', { x: 600, zIndex: 0 }),
+				instance('d', { zIndex: 3 })
+			);
+			render(WindowManager);
+			await getsMeter('Window b', 'b');
+			meterCanvas.layOut.mockClear();
+
+			// Window b is 50 more to the left than window a.
+			expect(await clipOf('Window a')).toContain('M 200 100 h 12 v 80 h -12 Z');
+			expect(await clipOf('Window c')).toBe('');
+			expect(await clipOf('Window d')).toBe('');
+
+			(await gesturesOf('Window b')).onMove(0, 30, true);
+			await tick();
+			expect(await clipOf('Window a')).toContain('M 200 130 h 12 v 80 h -12 Z');
+			expect(meterCanvas.layOut).toHaveBeenCalledOnce();
+		});
+
+		it('leave every window as it was without any', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager);
+
+			const section = await windowTitled('Window a');
+			expect(section).toHaveClass('bg-primary-900');
+			expect(section.style.clipPath).toBe('');
 		});
 	});
 

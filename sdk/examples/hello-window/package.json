@@ -5,9 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"build": "vite build",
-		"check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
-		"lint": "prettier --check . && eslint .",
-		"lint:fix": "prettier --write . && eslint --fix ."
+		"check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
 	},
 	"devDependencies": {
 		"@fortawesome/free-solid-svg-icons": "^7.3.1",

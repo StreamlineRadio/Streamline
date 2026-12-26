@@ -109,6 +109,31 @@ describe('openModulePage', () => {
 		expect(files.mock.calls).toEqual([[`${folder}nl.json`], [`${folder}en.json`]]);
 	});
 
+	it('passes Escape on, unless the module has a use for it', async () => {
+		const mount: Mount = (element) => {
+			element.innerHTML = '<input class="menu" /><input class="list" /><input class="plain" />';
+			element.querySelector('.menu')!.addEventListener('keydown', (event) => {
+				event.preventDefault();
+			});
+			element.querySelector('.list')!.addEventListener('keydown', (event) => {
+				event.stopPropagation();
+			});
+		};
+		const { opened, told } = openPage(async () => ({ mount }));
+		await opened;
+		const press = async (place: string, key: string) => {
+			const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			document.querySelector(place)!.dispatchEvent(event);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			return told().slice(2);
+		};
+
+		expect(await press('.menu', 'Escape')).toEqual([]);
+		expect(await press('.list', 'Escape')).toEqual([]);
+		expect(await press('.plain', 'Enter')).toEqual([]);
+		expect(await press('.plain', 'Escape')).toEqual(['escaped']);
+	});
+
 	it('looks for no texts when the module has no files for them', async () => {
 		const files = vi.fn();
 		vi.stubGlobal('fetch', files);

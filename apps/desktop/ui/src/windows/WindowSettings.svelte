@@ -1,13 +1,21 @@
 <script lang="ts">
 	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton, Modal } from '@streamline/components';
+	import type { Snippet } from 'svelte';
+	import type { CommandError } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import SettingField from './SettingField.svelte';
-	import type { SettingValue, ShownSetting } from './window-settings';
+	import {
+		takes,
+		type PageSettings,
+		type SettingValue,
+		type ShownSetting
+	} from './window-settings';
 
 	let {
 		windowTitle,
 		settings,
+		page,
 		onchange,
 		onreset,
 		onmakedefault,
@@ -16,20 +24,46 @@
 	}: {
 		windowTitle: string;
 		settings: ShownSetting[];
+		/** What the module draws itself, below its settings. It has this height whatever is in it. */
+		page?: { height: number; content: Snippet<[PageSettings]> };
 		onchange: (key: string, value: SettingValue) => Promise<unknown>;
-		onreset: (key: string) => Promise<unknown>;
-		onmakedefault: () => Promise<unknown>;
-		onuseforall: () => Promise<unknown>;
+		/** These three are for settings that a window can have a value of its own for. */
+		onreset?: (key: string) => Promise<unknown>;
+		onmakedefault?: () => Promise<unknown>;
+		onuseforall?: () => Promise<unknown>;
 		onclose: () => void;
 	} = $props();
 
 	let saveFailed = $state(false);
+	/** The page of the module says so. Closing the dialog would lose what the user did there. */
+	let pageHasUnsaved = $state(false);
+	let asksToClose = $state(false);
+	let pageArea = $state<HTMLElement>();
+	const shownInForm = $derived(
+		settings.filter((setting) => setting.shared === 'app' || !setting.onPage)
+	);
 	// Rows keep a place for the mark and the reset button whether or not they show, so one that
 	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
 	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
+	const hasRowsOfWindow = $derived(shownInForm.some((setting) => !setting.shared));
+
+	const pageSettings: PageSettings = {
+		get values() {
+			return Object.fromEntries(settings.map(({ key, value }) => [key, value]));
+		},
+		async save(key, value) {
+			const setting = settings.find((candidate) => candidate.key === key);
+			if (!setting || !takes(setting, value)) {
+				const problem = `the manifest has no setting "${key}" that takes this value`;
+				throw { kind: 'wrongPayload', problem } satisfies CommandError;
+			}
+			if (!(await save(onchange(key, value)))) throw new Error('the setting is not saved');
+		},
+		setUnsaved: (unsaved) => (pageHasUnsaved = unsaved)
+	};
 
 	/** Whether the save worked. */
-	async function save(work: Promise<unknown>) {
+	async function save(work?: Promise<unknown>) {
 		try {
 			await work;
 			saveFailed = false;
@@ -54,18 +88,49 @@
 		if (event.currentTarget instanceof Element) {
 			event.currentTarget.closest('li')?.querySelector<HTMLElement>('input, select')?.focus();
 		}
-		return save(onreset(key));
+		return save(onreset?.(key));
 	}
 
+	const pageFrame = () => pageArea?.querySelector('iframe');
+
 	// Both buttons take what the window has, which is not what a field with a wrong entry shows. So
-	// they wait, and that field gets the focus.
-	function unlessWrong(event: MouseEvent, action: () => Promise<unknown>) {
+	// they wait, and that field gets the focus. The page of the module can have such a field too.
+	function unlessWrong(event: MouseEvent, action?: () => Promise<unknown>) {
 		if (!(event.currentTarget instanceof Element)) return;
-		const wrong = event.currentTarget
-			.closest('[role="dialog"]')
-			?.querySelector<HTMLElement>('[aria-invalid="true"]');
+		const wrong =
+			event.currentTarget
+				.closest('[role="dialog"]')
+				?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+			(pageHasUnsaved ? pageFrame() : undefined);
 		if (wrong) wrong.focus();
-		else void save(action());
+		else void save(action?.());
+	}
+
+	/**
+	 * The place after the page, where Tab comes out of it. The dialog hears nothing of a key in a
+	 * frame, so without this the focus would go on to what is behind the dialog. Whoever comes from
+	 * the other side goes into the page.
+	 */
+	function passPage(event: FocusEvent) {
+		const place = event.currentTarget as HTMLElement;
+		const dialog = place.closest<HTMLElement>('[role="dialog"]');
+		if (!dialog) return;
+		const frame = pageFrame();
+		if (event.relatedTarget && event.relatedTarget !== frame) {
+			(frame ?? pageArea?.querySelector('button'))?.focus();
+		} else {
+			const buttons = Array.from(dialog.querySelectorAll('button'));
+			const isNext = (button: HTMLElement) =>
+				place.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING;
+			(buttons.find(isNext) ?? buttons[0])?.focus();
+		}
+		// There was nothing to focus, as while the page loads.
+		if (document.activeElement === place) dialog.focus();
+	}
+
+	function close() {
+		if (pageHasUnsaved) asksToClose = true;
+		else onclose();
 	}
 
 	const focusOnShow = (control: HTMLElement) => control.focus();
@@ -75,13 +140,13 @@
 	title={m.window_settings()}
 	eyebrow={windowTitle}
 	width="34rem"
-	onClose={onclose}
+	onClose={close}
 	actions={hasWindowSettings ? defaultButtons : undefined}
 >
-	<ul class="flex flex-col gap-3">
-		{#each settings as setting, index (setting.key)}
+	<ul class="flex flex-col gap-3 empty:hidden">
+		{#each shownInForm as setting, index (setting.key)}
 			<li class="flex items-start gap-3">
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="mt-1.5 h-2 w-2 shrink-0">
 						{#if setting.own}
 							<span
@@ -116,7 +181,7 @@
 						<span class="min-w-0 wrap-anywhere">{setting.label}</span>
 					</label>
 				{/if}
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="-my-0.5 size-6 shrink-0">
 						{#if setting.own}
 							<IconButton
@@ -131,10 +196,52 @@
 			</li>
 		{/each}
 	</ul>
+	{#if page}
+		<div>
+			<div
+				bind:this={pageArea}
+				class="relative box-content overflow-hidden rounded border border-primary-800"
+				style:height="{page.height}px"
+			>
+				{@render page.content(pageSettings)}
+			</div>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<span tabindex="0" onfocus={passPage}></span>
+		</div>
+	{/if}
 	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
 		{saveFailed ? m.window_settings_save_failed() : ''}
 	</p>
 </Modal>
+
+{#if asksToClose}
+	<Modal
+		title={m.window_settings_unsaved_title()}
+		eyebrow={windowTitle}
+		width="24rem"
+		onClose={() => (asksToClose = false)}
+	>
+		<p class="text-primary-100">{m.window_settings_unsaved_message()}</p>
+		{#snippet actions()}
+			<div class="flex min-w-0 flex-wrap justify-end gap-2">
+				<button
+					type="button"
+					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+					onclick={() => (asksToClose = false)}
+				>
+					{m.window_settings_keep_editing()}
+				</button>
+				<button
+					type="button"
+					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+					onclick={onclose}
+				>
+					{m.window_settings_close_anyway()}
+				</button>
+			</div>
+		{/snippet}
+	</Modal>
+{/if}
 
 {#snippet defaultButtons()}
 	<div class="flex min-w-0 flex-wrap justify-end gap-2">

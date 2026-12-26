@@ -39,7 +39,11 @@ describe('the requests of a page', () => {
 		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: BOX } },
 		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: null } },
 		{ id: 7, kind: 'moveMeter', place: { box: LONGEST, shown: BOX } },
-		{ id: 7, kind: 'hideMeter' }
+		{ id: 7, kind: 'hideMeter' },
+		{ id: 8, kind: 'saveSetting', key: 'fade', value: 0.5 },
+		{ id: 8, kind: 'saveSetting', key: 'titles', value: false },
+		{ id: 8, kind: 'saveSetting', key: 'greeting', value: '' },
+		{ id: 9, kind: 'setUnsaved', unsaved: true }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});
@@ -56,6 +60,12 @@ describe('the requests of a page', () => {
 	it.each([
 		{ ...rpc({}), instanceId: undefined },
 		{ id: 1, kind: 'coverArt', songId: 'song', size: 1024 },
+		{ id: 1, kind: 'saveSetting', key: 7, value: true },
+		{ id: 1, kind: 'saveSetting', key: 'fade' },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: null },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: Infinity },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: { fade: 1 } },
+		{ id: 1, kind: 'setUnsaved', unsaved: 'yes' },
 		{ id: 1, kind: 'coverArt', songId: 7, size: 64 },
 		{ id: 1, kind: 'subscribe', interfaces: 'streamline:deck@1' },
 		{ id: 1, kind: 'subscribe', interfaces: [7] },

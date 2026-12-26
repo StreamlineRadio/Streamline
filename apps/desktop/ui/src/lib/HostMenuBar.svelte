@@ -8,13 +8,18 @@
 		snapWindows,
 		dmabufRenderer,
 		version,
-		onbringwindowsintoview
+		backgroundModules,
+		onbringwindowsintoview,
+		onopensettings
 	}: {
 		audioHost: AudioHost;
 		snapWindows: boolean;
 		dmabufRenderer: boolean;
 		version: string;
+		/** The modules without a window that have settings. */
+		backgroundModules: { moduleId: string; name: string }[];
 		onbringwindowsintoview: () => void;
+		onopensettings: (moduleId: string) => void;
 	} = $props();
 
 	const hostLabels: Record<AudioHost, () => string> = {
@@ -70,16 +75,27 @@
 			.catch((err) => console.warn('cannot save the snap setting', err));
 	}
 
-	// Until the global Settings dialog has an Audio section. Where there is no host to pick, the entry
-	// stays, greyed out, so nothing on the bar changes when the list of hosts arrives.
+	// Until the global Settings dialog has an Audio section, and the list of plugins the settings of
+	// those without a window (#312). Where there is nothing to pick, the entry stays, greyed out, so
+	// nothing on the bar changes when the list of hosts arrives, or when a module is loaded.
 	const menus = $derived<Menu[]>([
 		{
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
-				// Graphics comes first, with one entry on the line of its own, so the pointer goes straight
-				// into its submenu. Audio host comes last: an entry under it would close its submenu when
-				// the pointer goes diagonally from Audio host into the submenu.
+				{
+					id: 'background-modules',
+					label: m.settings_background_modules(),
+					disabled: backgroundModules.length === 0,
+					entries: backgroundModules.map(({ moduleId, name }) => ({
+						id: moduleId,
+						label: name,
+						onchoose: () => onopensettings(moduleId)
+					}))
+				},
+				// Graphics has one entry, on the line of its own, so the pointer goes straight into its
+				// submenu. Audio host comes last: an entry under it would close its submenu when the pointer
+				// goes diagonally from Audio host into the submenu.
 				...(onLinux
 					? [
 							{

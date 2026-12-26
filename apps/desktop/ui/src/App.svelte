@@ -10,11 +10,13 @@
 		type ModuleMessages as MessagesOfModule,
 		type ModuleSwitch,
 		type OpenDialog,
-		type OpenToast
+		type OpenToast,
+		type SettingsForm_Serialize as SettingsForm
 	} from './lib/bindings';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
+	import { inLanguageOfApp } from './lib/in-language';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
@@ -24,17 +26,11 @@
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
-	import TestSettingsWindow, {
-		TEST_SETTINGS_MODULE_ID,
-		testSettings
-	} from './modules/TestSettingsWindow.svelte';
+	import { pluginSettings } from './modules/plugin-settings';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
-	import type { WindowSetting } from './windows/window-settings';
-
-	// Tauri sets it for `tauri dev` and `tauri build --debug`. A release build has none of the test
-	// module: the condition is then false while it builds.
-	const isDebugBuild = import.meta.env.TAURI_ENV_DEBUG === 'true';
+	import WindowSettings from './windows/WindowSettings.svelte';
+	import { shownSettings, type PageSettings, type WindowSetting } from './windows/window-settings';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
@@ -72,6 +68,29 @@
 		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
 	);
 
+	/** Of every plugin that is loaded and has something to set, by module id. */
+	const settingsForms = $derived(
+		(store.state('host', 'streamline:modules@1')?.settings ?? {}) as Record<string, SettingsForm>
+	);
+	const settingsOfPlugins = $derived(
+		new Map(Object.entries(settingsForms).map(([id, form]) => [id, pluginSettings(form)]))
+	);
+	/** The plugins without a window, which have no gear for their settings. */
+	const backgroundModules = $derived(
+		Object.entries(settingsForms)
+			.filter(([, { isHeadless }]) => isHeadless)
+			.map(([moduleId, { name }]) => ({ moduleId, name: inLanguageOfApp(name) }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
+	/** The one of those whose settings are open. */
+	let openModuleId = $state<string>();
+	const openModule = $derived(backgroundModules.find(({ moduleId }) => moduleId === openModuleId));
+
+	// One that is turned off takes its settings along, and doesn't open them when it comes back.
+	$effect(() => {
+		if (!openModule) openModuleId = undefined;
+	});
+
 	/** No window shows before the host said what is off, or some would come and go at the start. */
 	function isShown({ moduleId }: ModuleInstance) {
 		if (!moduleSwitches) return false;
@@ -84,17 +103,16 @@
 	 * The compact view has a default for the Library and may have a value of its own in each window.
 	 */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
-		if (isDebugBuild && moduleId === TEST_SETTINGS_MODULE_ID) return testSettings();
-		if (moduleId !== LIBRARY_MODULE_ID) return undefined;
+		if (moduleId !== LIBRARY_MODULE_ID) return settingsOfPlugins.get(moduleId);
 		return [
 			{
-				shared: true,
+				shared: 'app',
 				key: 'library.askBeforeRemovingFromFolder',
 				label: m.library_ask_before_removing_from_folder(),
 				value: askBeforeRemovingFromFolder
 			},
 			{
-				shared: true,
+				shared: 'app',
 				key: 'library.checkAllMediaAtStart',
 				label: m.library_check_all_media_at_start(),
 				value: checkAllMediaAtStart
@@ -123,7 +141,9 @@
 		{snapWindows}
 		{dmabufRenderer}
 		{version}
+		{backgroundModules}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
+		onopensettings={(moduleId) => (openModuleId = moduleId)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
@@ -134,7 +154,13 @@
 			data-testid="background-logo"
 			class="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[50cqmin] -translate-x-1/2 -translate-y-1/2 opacity-10 brightness-0 invert"
 		/>
-		<WindowManager bind:this={windowManager} {isShown} {snapWindows} {windowSettings}>
+		<WindowManager
+			bind:this={windowManager}
+			{isShown}
+			{snapWindows}
+			{windowSettings}
+			settingsPageHeight={({ moduleId }) => settingsForms[moduleId]?.pageHeight ?? undefined}
+		>
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
 					<Encoders {encodersState} {showToast} />
@@ -144,8 +170,6 @@
 					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
-				{:else if isDebugBuild && moduleWindow.moduleId === TEST_SETTINGS_MODULE_ID}
-					<TestSettingsWindow {saves} />
 				{:else}
 					<ModuleWindow
 						windowId={moduleWindow.id}
@@ -156,10 +180,36 @@
 					/>
 				{/if}
 			{/snippet}
+			{#snippet settingsPage(moduleWindow, settings)}
+				{@render pageInSettings(moduleWindow.id, moduleWindow.moduleId, settings)}
+			{/snippet}
 		</WindowManager>
 	</main>
 	<HostStatusBar {store} {version} />
 </div>
+{#snippet pageInSettings(windowId: string, moduleId: string, settings: PageSettings)}
+	<ModuleWindow {windowId} {moduleId} {store} {settings} />
+{/snippet}
+{#if openModule && windowManager}
+	{@const { moduleId, name } = openModule}
+	{@const pageHeight = settingsForms[moduleId].pageHeight}
+	{#snippet pageContent(settings: PageSettings)}
+		{@render pageInSettings(moduleId, moduleId, settings)}
+	{/snippet}
+	{#key moduleId}
+		<WindowSettings
+			windowTitle={name}
+			settings={shownSettings(settingsOfPlugins.get(moduleId) ?? [], {
+				window: '{}',
+				defaults: windowManager.defaultsOf(moduleId),
+				shared: '{}'
+			})}
+			page={pageHeight ? { height: pageHeight, content: pageContent } : undefined}
+			onchange={async (key, value) => windowManager?.saveDefaults(moduleId, { [key]: value })}
+			onclose={() => (openModuleId = undefined)}
+		/>
+	{/key}
+{/if}
 <ModuleMessages messagesByModule={moduleMessages} />
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

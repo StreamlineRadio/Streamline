@@ -1,6 +1,7 @@
 import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostStore } from '../lib/store.svelte';
 import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
@@ -184,6 +185,88 @@ describe('ModuleFrame', () => {
 		await says(frame, 'used');
 		expect(onfocusin).toHaveBeenCalledOnce();
 		expect(onfocusin.mock.calls[0][0].target).toBe(frame);
+	});
+
+	describe('in the settings dialog', () => {
+		function renderInSettings() {
+			const values = new SvelteMap([['fade', 3]]);
+			const pageSettings = {
+				get values() {
+					return Object.fromEntries(values);
+				},
+				save: vi.fn(async () => null),
+				setUnsaved: vi.fn()
+			};
+			const { rerender } = render(ModuleFrame, {
+				windowId: MODULE_ID,
+				moduleId: MODULE_ID,
+				run: 1,
+				instanceId: MODULE_ID,
+				store: new HostStore(),
+				settings: pageSettings
+			});
+			const frame = screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Settings`);
+			return { frame, values, pageSettings, rerender };
+		}
+
+		it('opens the page for the settings in the same sandbox, without a meter canvas', async () => {
+			const { frame } = renderInSettings();
+
+			expect(frame.src).toBe('streamline-module://localhost/com.alice.jingles/settings');
+			expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			expect(isShown(frame)).toBe(true);
+		});
+
+		it('gives the page the values, and again when they change', async () => {
+			const { frame, values } = renderInSettings();
+			const { received } = await opensWithPort(frame);
+			await vi.waitFor(() => expect(received).toHaveLength(1));
+			expect(received[0]).toMatchObject({ kind: 'connected', settings: { fade: 3 } });
+
+			values.set('fade', 4);
+
+			await vi.waitFor(() => expect(received).toHaveLength(2));
+			expect(received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('has nothing unsaved any more once the page is gone', async () => {
+			const { frame, pageSettings, rerender } = renderInSettings();
+			const { port } = await opensWithPort(frame);
+			port.postMessage(JSON.stringify({ id: 1, kind: 'setUnsaved', unsaved: true }));
+			await vi.waitFor(() => expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(true));
+
+			await rerender({ run: null });
+
+			expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(false);
+		});
+
+		it('passes Escape on to the dialog, only from a page with the focus', async () => {
+			const { frame } = renderInSettings();
+			const onkeydown = vi.fn<(event: KeyboardEvent) => void>();
+			window.addEventListener('keydown', onkeydown);
+
+			await says(frame, 'escaped');
+			expect(onkeydown).not.toHaveBeenCalled();
+			vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
+			await says(frame, 'escaped');
+
+			window.removeEventListener('keydown', onkeydown);
+			expect(onkeydown.mock.calls.map(([{ key }]) => key)).toEqual(['Escape']);
+		});
+	});
+
+	it('keeps an Escape in a window to itself', async () => {
+		const { frame } = renderFrame();
+		const onkeydown = vi.fn();
+		window.addEventListener('keydown', onkeydown);
+		vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
+
+		await says(frame, 'escaped');
+
+		window.removeEventListener('keydown', onkeydown);
+		expect(onkeydown).not.toHaveBeenCalled();
 	});
 
 	// It would take the moves of the pointer from the window that the user drags over it.

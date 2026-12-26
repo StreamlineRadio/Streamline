@@ -1,6 +1,7 @@
+import type { SettingValue, SettingValues } from '@streamline/components';
 import type { SettingKey } from '../lib/bindings';
 
-export type SettingValue = boolean | number | string;
+export type { SettingValue };
 
 /**
  * What a setting takes, by its kind, with its standard value in `value`. A setting without a kind
@@ -20,18 +21,36 @@ type Kind =
 	| { kind: 'text'; value: string; maxLength: number };
 
 /**
- * A setting a module gives to the settings dialog of its windows. A shared setting is one that all
- * windows of the module share, which the app keeps under the keys of the app settings, and `value`
- * is what is stored now. Those are all switches. Any other setting has a default for the module
- * and may have a value of its own in each window, and `value` is the standard value, which the
- * default replaces once the user makes one.
+ * A setting a module gives to its settings dialog. A setting has a default for the module and may
+ * have a value of its own in each window, and `value` is the standard value, which the default
+ * replaces once the user makes one. A shared setting has one value for all windows:
+ *
+ * - `module`: the default of the module is that value.
+ * - `app`: the app keeps it under the keys of the app settings, and `value` is what is stored now.
+ *   Those are all switches.
  */
 export type WindowSetting =
-	| { shared: true; key: SettingKey; label: string; kind?: 'switch'; value: boolean }
-	| ({ shared?: false; key: string; label: string } & Kind);
+	| { shared: 'app'; key: SettingKey; label: string; kind?: 'switch'; value: boolean }
+	| ({
+			shared?: 'module';
+			key: string;
+			label: string;
+			/** The page of the module in the dialog shows it, and the dialog itself doesn't. */
+			onPage?: boolean;
+	  } & Kind);
 
 /** A setting as the dialog shows it. `own` is true when the window has a value of its own. */
 export type ShownSetting = WindowSetting & { own: boolean };
+
+/** What the page of a module in its settings dialog works with. */
+export interface PageSettings {
+	/** Of all settings of the module, also those that the dialog itself shows. */
+	readonly values: SettingValues;
+	/** Rejects when there is no such setting, when it doesn't take the value, or when it isn't saved. */
+	save(key: string, value: unknown): Promise<unknown>;
+	/** Whether the page has something that the user would lose. */
+	setUnsaved(unsaved: boolean): void;
+}
 
 /** What the content of a module window can read and save. */
 export interface WindowSaves {
@@ -103,9 +122,9 @@ export function mergeSettings(settingsJson: string, changes: Record<string, unkn
 }
 
 /**
- * The settings as the dialog shows them. A shared setting shows what the user chose in
- * `shared`, else its own value. Any other shows the value the window has of its own in `window`,
- * else the default of its module in `defaults`, else its standard value.
+ * The settings as the dialog shows them. One that the app keeps shows what the user chose in
+ * `shared`, else its own value. Any other shows the default of its module in `defaults`, else its
+ * standard value, and one that is not shared first the value the window has of its own in `window`.
  */
 export function shownSettings(
 	declared: WindowSetting[],
@@ -113,7 +132,7 @@ export function shownSettings(
 ): ShownSetting[] {
 	return declared.map((setting) => {
 		const own = setting.shared ? undefined : savedValue(saved.window, setting);
-		const fallback = savedValue(setting.shared ? saved.shared : saved.defaults, setting);
+		const fallback = savedValue(setting.shared === 'app' ? saved.shared : saved.defaults, setting);
 		return {
 			...setting,
 			value: own ?? fallback ?? setting.value,

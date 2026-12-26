@@ -6,6 +6,7 @@ import {
 	type LibraryListsChanged,
 	type LibraryPage,
 	type LibraryState,
+	type MountSettings,
 	type StateMessage
 } from './host-api';
 
@@ -20,6 +21,24 @@ type Listener<State> = (states: ReadonlyMap<string, State>) => void;
 
 /** `pnpm check` reads what is in here. Nothing runs it. */
 const inAPage = (page: (hostApi: HostApi) => void) => void page;
+
+describe('hostApi in the settings dialog', () => {
+	it('has the settings, and what a page needs for its own state', () => {
+		const mount: MountSettings = (_element, hostApi) => {
+			hostApi.settings.follow((values) => {
+				expectTypeOf(values.fade).toEqualTypeOf<boolean | number | string>();
+			});
+			expectTypeOf(hostApi.settings.save('fade', 3)).resolves.toBeVoid();
+			followState(hostApi, DECK, (states) => {
+				expectTypeOf(states).toEqualTypeOf<ReadonlyMap<string, Partial<DeckState>>>();
+			});
+			expectTypeOf(hostApi.rpc(hostApi.instanceId, DECK, 'play')).resolves.toBeNull();
+			// @ts-expect-error there is no window to show it in
+			hostApi.showToast({ kind: 'info', text: 'Hi' });
+		};
+		void mount;
+	});
+});
 
 describe('hostApi.rpc', () => {
 	it('knows the commands of the app, what they take and what they give', () => {

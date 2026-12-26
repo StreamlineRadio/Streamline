@@ -7,12 +7,14 @@
 	import { getMeterCanvas } from '../meters/meter-canvas';
 	import { isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import type { PageSettings } from '../windows/window-settings';
 	import { ModuleConnection } from './module-connection';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
 	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its
-	 * edges, in the page of the app.
+	 * edges, in the page of the app. With `settings` it is the page of the module in its settings
+	 * dialog, and otherwise the one in its window, which needs `showToast`.
 	 */
 	let {
 		windowId,
@@ -20,7 +22,8 @@
 		run,
 		instanceId,
 		store,
-		showToast,
+		showToast = () => () => {},
+		settings,
 		resizable = false
 	}: {
 		windowId: string;
@@ -29,12 +32,15 @@
 		/** Only there with a run. */
 		instanceId: string | null;
 		store: HostStore;
-		showToast: ShowToast;
+		showToast?: ShowToast;
+		settings?: PageSettings;
 		resizable?: boolean;
 	} = $props();
 
 	const meterCanvas = getMeterCanvas();
-	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
+	const pageUrl = $derived(
+		`${convertFileSrc(moduleId, 'streamline-module')}/${settings ? 'settings' : ''}`
+	);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
@@ -49,23 +55,22 @@
 		pageOpened = false;
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
-		connection = untrack(
-			() =>
-				new ModuleConnection({
-					windowId,
-					instanceId: ownId,
-					store,
-					showToast,
-					meterCanvas,
-					frame: () => frame
-				})
-		);
+		connection = untrack(() => {
+			const host = { windowId, instanceId: ownId, store, frame: () => frame };
+			return new ModuleConnection(
+				settings ? { ...host, settings } : { ...host, showToast, meterCanvas }
+			);
+		});
 		return () => connection?.close();
+	});
+
+	$effect(() => {
+		if (settings) connection?.showSettings(settings.values);
 	});
 
 	// The meters show once their page does.
 	$effect(() => {
-		if (progress === 'loaded') meterCanvas.layOut();
+		if (progress === 'loaded' && !settings) meterCanvas.layOut();
 	});
 
 	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
@@ -83,6 +88,11 @@
 			// The page of the app hears nothing of a press or the focus in a frame.
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+			}
+		} else if (data.event === 'escaped') {
+			// It hears nothing of a key either. Only the dialog around the page has a use for this one.
+			if (settings && document.activeElement === frame) {
+				frame.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 			}
 		} else {
 			progress = data.event;
@@ -112,7 +122,7 @@
 				progress !== 'loaded' && 'invisible',
 				pointerIsDown && 'pointer-events-none'
 			]}
-			title={moduleId}
+			title={settings ? m.window_title({ name: moduleId, title: m.window_settings() }) : moduleId}
 			sandbox="allow-scripts allow-forms"
 			src={pageUrl}
 			onload={onLoad}

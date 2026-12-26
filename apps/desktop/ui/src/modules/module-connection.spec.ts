@@ -5,6 +5,7 @@ import type { HostStore } from '../lib/store.svelte';
 import { MeterCanvas } from '../meters/meter-canvas';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { PageSettings } from '../windows/window-settings';
 import { ModuleConnection } from './module-connection';
 
 const { commands, FakeChannel } = vi.hoisted(() => ({
@@ -37,7 +38,7 @@ class Page {
 	readonly connection: ModuleConnection;
 	readonly #connected = new Set<() => void>();
 
-	constructor() {
+	constructor(settings?: PageSettings) {
 		const store = {
 			onConnect: (listener: () => void) => {
 				this.#connected.add(listener);
@@ -45,14 +46,15 @@ class Page {
 			}
 		} as unknown as HostStore;
 		const { showToast, meterCanvas } = this;
-		this.connection = new ModuleConnection({
+		const host = {
 			windowId: 'window-1',
 			instanceId: 'com.alice.jingles',
 			store,
-			showToast,
-			meterCanvas,
 			frame: () => this.frame
-		});
+		};
+		this.connection = new ModuleConnection(
+			settings ? { ...host, settings } : { ...host, showToast, meterCanvas }
+		);
 		this.open();
 	}
 
@@ -142,6 +144,104 @@ describe('ModuleConnection', () => {
 		style.setProperty('--color-primary-900', 'black');
 		await settled();
 		expect(page.received).toHaveLength(1);
+	});
+
+	describe('in the settings dialog', () => {
+		const save = vi.fn<PageSettings['save']>();
+		const setUnsaved = vi.fn();
+		let dialogPage: Page;
+		const saveSetting = (id: number, value: number): PageRequest => ({
+			id,
+			kind: 'saveSetting',
+			key: 'fade',
+			value
+		});
+
+		beforeEach(async () => {
+			save.mockReset().mockResolvedValue(undefined);
+			setUnsaved.mockReset();
+			dialogPage = new Page({ values: { fade: 3 }, save, setUnsaved });
+			await settled();
+		});
+
+		afterEach(() => dialogPage.connection.close());
+
+		it('tells the page the values of its settings, which a window does not get', async () => {
+			expect(dialogPage.received[0]).toMatchObject({ kind: 'connected', settings: { fade: 3 } });
+			expect(page.received[0]).toMatchObject({ kind: 'connected' });
+			expect(page.received[0]).not.toHaveProperty('settings.fade');
+
+			dialogPage.connection.showSettings({ fade: 4 });
+			await settled();
+			expect(dialogPage.received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('saves one setting at a time, in order, and at most 16 wait', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+
+			await dialogPage.sends(...Array.from({ length: 17 }, (_, id) => saveSetting(id, id)));
+
+			expect(save.mock.calls).toEqual([['fade', 0]]);
+			expect(dialogPage.about(16)).toEqual([{ kind: 'refused', id: 16, error: { kind: 'busy' } }]);
+			answers[0]();
+			await settled();
+			expect(dialogPage.about(0)).toEqual([{ kind: 'answered', id: 0, value: null }]);
+			expect(save.mock.calls).toEqual([
+				['fade', 0],
+				['fade', 1]
+			]);
+		});
+
+		it('says why a setting is not saved', async () => {
+			const wrong = { kind: 'wrongPayload', problem: 'too much' };
+			save.mockRejectedValueOnce(wrong).mockRejectedValueOnce(new Error('the disk is full'));
+
+			await dialogPage.sends(saveSetting(1, 500), saveSetting(2, 5));
+
+			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error: wrong }]);
+			expect(dialogPage.about(2)).toEqual([
+				{ kind: 'refused', id: 2, error: { kind: 'failed', reason: 'the disk is full' } }
+			]);
+		});
+
+		it('has commands and state, and refuses what is for a window', async () => {
+			const refused: PageRequest[] = [
+				{ id: 1, kind: 'showToast', toast: { kind: 'info', text: 'Hi' } },
+				{ id: 2, kind: 'coverArt', songId: 'song', size: 64 },
+				{ id: 3, kind: 'takeSongs' },
+				{ id: 4, kind: 'pressSongs' },
+				{ id: 5, kind: 'showMeter', source: { instance: 'deck-a', interface: DECK } }
+			];
+
+			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
+
+			expect(dialogPage.about(9)).toEqual([{ kind: 'answered', id: 9, value: null }]);
+			for (const { id } of refused) {
+				expect(dialogPage.about(id)).toEqual([
+					{ kind: 'refused', id, error: { kind: 'unsupported' } }
+				]);
+			}
+			expect(dialogPage.showToast).not.toHaveBeenCalled();
+		});
+
+		it('refuses a window the settings', async () => {
+			await page.sends(saveSetting(1, 5), { id: 2, kind: 'setUnsaved', unsaved: true });
+
+			for (const id of [1, 2]) {
+				expect(page.about(id)).toEqual([{ kind: 'refused', id, error: { kind: 'unsupported' } }]);
+			}
+			expect(save).not.toHaveBeenCalled();
+		});
+
+		it('forgets what was unsaved when the page opens again', async () => {
+			await dialogPage.sends({ id: 1, kind: 'setUnsaved', unsaved: true });
+			expect(setUnsaved).toHaveBeenLastCalledWith(true);
+
+			dialogPage.open();
+
+			expect(setUnsaved).toHaveBeenLastCalledWith(false);
+		});
 	});
 
 	describe('commands', () => {

@@ -1,4 +1,4 @@
-import type { ShowToast } from '@streamline/components';
+import type { SettingValues, ShowToast } from '@streamline/components';
 import { Channel, convertFileSrc } from '@tauri-apps/api/core';
 import { commands, type CommandError, type Json, type StoreUpdate } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
@@ -7,20 +7,32 @@ import { onThemeChange, readTheme } from '../lib/theme';
 import type { MeterCanvas } from '../meters/meter-canvas';
 import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
 import { getLocale } from '../paraglide/runtime.js';
+import type { PageSettings } from '../windows/window-settings';
 import { PageMeters } from './page-meters';
 import { PageSongDrags } from './page-song-drags';
 
-export interface ModuleHost {
+interface AnyModuleHost {
 	/** The host knows by this who asks. The page never says it, so it can't pass for another one. */
 	windowId: string;
 	instanceId: string;
 	store: HostStore;
-	showToast: ShowToast;
-	/** The one of the window of the system that the page is in. */
-	meterCanvas: MeterCanvas;
 	/** Of the page. Not there yet when the connection is made. */
 	frame: () => HTMLIFrameElement | undefined;
 }
+
+interface HostOfWindow extends AnyModuleHost {
+	settings?: undefined;
+	showToast: ShowToast;
+	/** The one of the window of the system that the page is in. */
+	meterCanvas: MeterCanvas;
+}
+
+/** The page in the settings dialog has nothing to show around it. */
+interface HostOfSettings extends AnyModuleHost {
+	settings: PageSettings;
+}
+
+export type ModuleHost = HostOfWindow | HostOfSettings;
 
 /** Commands without an answer. The logic of a module has the same limit. */
 const MOST_COMMANDS = 16;
@@ -28,6 +40,7 @@ const MOST_COVERS = 200;
 const MOST_SUBSCRIPTIONS = 16;
 const MOST_TOASTS = 20;
 const LONGEST_TOAST = 1000;
+const MOST_SETTING_SAVES = 16;
 
 type RequestOf<Kind extends PageRequest['kind']> = Extract<PageRequest, { kind: Kind }>;
 
@@ -48,24 +61,35 @@ export class ModuleConnection {
 	#subscriptionCount = 0;
 	/** By the id of the request, oldest first. Also those that closed by themselves. */
 	readonly #toasts = new Map<number, { lasting: boolean; close: () => void }>();
-	readonly #songDrags: PageSongDrags;
-	readonly #meters: PageMeters;
+	/** Those of a window. */
+	readonly #songDrags?: PageSongDrags;
+	readonly #meters?: PageMeters;
 	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
 		MOST_COMMANDS,
 		({ instanceId }) => instanceId,
 		(request) => this.#sendCommand(request)
 	);
 	readonly #covers = new RequestQueue<RequestOf<'coverArt'>>(MOST_COVERS, () => '', sendCover);
+	readonly #settingSaves = new RequestQueue<RequestOf<'saveSetting'>>(
+		MOST_SETTING_SAVES,
+		() => '',
+		async ({ key, value }) => {
+			await this.#host.settings?.save(key, value);
+			return null;
+		}
+	);
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
-		this.#songDrags = new PageSongDrags(host);
-		this.#meters = new PageMeters({
-			meterCanvas: host.meterCanvas,
-			frame: host.frame,
-			follow: (interfaceName, onUpdate, onRefused) =>
-				this.#followForMeters(interfaceName, onUpdate, onRefused)
-		});
+		if (!host.settings) {
+			this.#songDrags = new PageSongDrags(host);
+			this.#meters = new PageMeters({
+				meterCanvas: host.meterCanvas,
+				frame: host.frame,
+				follow: (interfaceName, onUpdate, onRefused) =>
+					this.#followForMeters(interfaceName, onUpdate, onRefused)
+			});
+		}
 		this.#stopFollowing = [
 			host.store.onConnect(() => {
 				for (const subscription of this.#subscriptions.values()) subscription.start();
@@ -85,8 +109,19 @@ export class ModuleConnection {
 			const request = readRequest(data);
 			if (request) this.#take(request, tell);
 		};
-		const { instanceId } = this.#host;
-		tell({ kind: 'connected', instanceId, language: getLocale(), theme: readTheme() });
+		const { instanceId, settings } = this.#host;
+		tell({
+			kind: 'connected',
+			instanceId,
+			language: getLocale(),
+			theme: readTheme(),
+			settings: settings?.values
+		});
+	}
+
+	/** Tells the page in the settings dialog of a change. */
+	showSettings(values: SettingValues) {
+		this.#port?.postMessage({ kind: 'settingsChanged', values } satisfies HostMessage);
 	}
 
 	close() {
@@ -98,8 +133,10 @@ export class ModuleConnection {
 		this.#port?.close();
 		this.#commands.clear();
 		this.#covers.clear();
-		this.#songDrags.end();
-		this.#meters.end();
+		this.#settingSaves.clear();
+		this.#host.settings?.setUnsaved(false);
+		this.#songDrags?.end();
+		this.#meters?.end();
 		for (const id of [...this.#subscriptions.keys()]) this.#unsubscribe(id);
 		for (const id of [...this.#toasts.keys()]) this.#closeToast(id);
 	}
@@ -108,24 +145,45 @@ export class ModuleConnection {
 		switch (request.kind) {
 			case 'rpc':
 				return this.#commands.add(request, tell);
-			case 'coverArt':
-				return this.#covers.add(request, tell);
 			case 'subscribe':
 				return this.#subscribe(request, tell);
 			case 'acknowledge':
 				return this.#subscriptions.get(request.id)?.acknowledge();
 			case 'unsubscribe':
 				return this.#unsubscribe(request.id);
+		}
+		if (this.#host.settings) this.#takeInSettings(request, this.#host.settings, tell);
+		else this.#takeInWindow(request, this.#host, tell);
+	}
+
+	#takeInSettings(request: PageRequest, settings: PageSettings, tell: Tell) {
+		switch (request.kind) {
+			case 'saveSetting':
+				return this.#settingSaves.add(request, tell);
+			case 'setUnsaved':
+				return settings.setUnsaved(request.unsaved);
+			default:
+				return refuseHere(request, tell);
+		}
+	}
+
+	#takeInWindow(request: PageRequest, host: HostOfWindow, tell: Tell) {
+		switch (request.kind) {
+			case 'coverArt':
+				return this.#covers.add(request, tell);
 			case 'showToast':
-				return this.#showToast(request);
+				return this.#showToast(request, host.showToast);
 			case 'closeToast':
 				return this.#closeToast(request.id);
 			case 'showMeter':
 			case 'moveMeter':
 			case 'hideMeter':
-				return this.#meters.take(request, tell);
+				return this.#meters?.take(request, tell);
+			case 'saveSetting':
+			case 'setUnsaved':
+				return refuseHere(request, tell);
 			default:
-				return this.#songDrags.take(request, tell);
+				return this.#songDrags?.take(request, tell);
 		}
 	}
 
@@ -187,7 +245,7 @@ export class ModuleConnection {
 		this.#subscriptionCount--;
 	}
 
-	#showToast({ id, toast }: RequestOf<'showToast'>) {
+	#showToast({ id, toast }: RequestOf<'showToast'>, showToast: ShowToast) {
 		this.#closeToast(id);
 		if (this.#toasts.size >= MOST_TOASTS) {
 			const open = [...this.#toasts];
@@ -195,7 +253,7 @@ export class ModuleConnection {
 			this.#closeToast(oldestId);
 		}
 		const { kind, text, lasting = false } = toast;
-		const close = this.#host.showToast({ kind, text: text.slice(0, LONGEST_TOAST), lasting });
+		const close = showToast({ kind, text: text.slice(0, LONGEST_TOAST), lasting });
 		this.#toasts.set(id, { lasting, close });
 	}
 
@@ -252,6 +310,10 @@ class RequestQueue<Request extends PageRequest> {
 		void this.#sendNext(target);
 	}
 }
+
+/** `hostApi` doesn't have it for a page in this place, so only one that goes around that asks. */
+const refuseHere = ({ id }: PageRequest, tell: Tell) =>
+	tell({ kind: 'refused', id, error: { kind: 'unsupported' } });
 
 /** The numbers of the subscriptions of all modules in this page. */
 let lastSubscription = 0;

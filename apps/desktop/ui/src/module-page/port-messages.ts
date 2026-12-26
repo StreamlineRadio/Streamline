@@ -1,6 +1,8 @@
 import type {
 	CoverSize,
 	ModuleToast,
+	SettingValue,
+	SettingValues,
 	SongDrag,
 	SongDragPoint,
 	StateSource
@@ -37,7 +39,10 @@ export type PageQuestion =
 	| { kind: 'showMeter'; source: StateSource }
 	/** A meter has no place yet when it starts. */
 	| { kind: 'moveMeter'; place: MeterPlace }
-	| { kind: 'hideMeter' };
+	| { kind: 'hideMeter' }
+	/** The last two are of the page in the settings dialog, which has no toasts, songs or meters. */
+	| { kind: 'saveSetting'; key: string; value: SettingValue }
+	| { kind: 'setUnsaved'; unsaved: boolean };
 
 /** Where a meter is in the page. */
 export interface MeterPlace {
@@ -47,14 +52,24 @@ export interface MeterPlace {
 }
 
 export type HostMessage =
-	/** The first one. Whatever else a page has to know from its start goes in here. */
-	| { kind: 'connected'; instanceId: string; language: string; theme: Theme }
+	/**
+	 * The first one. Whatever else a page has to know from its start goes in here. Only the page in the
+	 * settings dialog gets `settings`.
+	 */
+	| {
+			kind: 'connected';
+			instanceId: string;
+			language: string;
+			theme: Theme;
+			settings?: SettingValues;
+	  }
 	| { kind: 'themed'; theme: Theme }
 	| { kind: 'answered'; id: number; value: unknown }
 	| { kind: 'refused'; id: number; error: CommandError }
 	| { kind: 'updated'; id: number; update: StoreUpdate }
 	/** For a page that takes songs. */
-	| { kind: 'songsDragged'; drag: SongDrag };
+	| { kind: 'songsDragged'; drag: SongDrag }
+	| { kind: 'settingsChanged'; values: SettingValues };
 
 /** 1 MiB for a payload, as in the host (`MAX_PAYLOAD_BYTES`), and room for the rest. */
 const LONGEST_REQUEST = (1 << 20) + 4096;
@@ -84,6 +99,9 @@ export function readRequest(data: unknown): PageRequest | undefined {
 }
 
 const isText = (value: unknown) => typeof value === 'string';
+
+const isSettingValue = (value: unknown) =>
+	isText(value) || typeof value === 'boolean' || Number.isFinite(value);
 
 /** In pixels. Browsers lay nothing out past this, and a calculation with it stays exact. */
 const FARTHEST = 2 ** 25;
@@ -142,6 +160,10 @@ function isPageRequest(data: unknown): data is PageRequest {
 			return isStateSource(request.source);
 		case 'moveMeter':
 			return isMeterPlace(request.place);
+		case 'saveSetting':
+			return isText(request.key) && isSettingValue(request.value);
+		case 'setUnsaved':
+			return typeof request.unsaved === 'boolean';
 		case 'acknowledge':
 		case 'unsubscribe':
 		case 'closeToast':

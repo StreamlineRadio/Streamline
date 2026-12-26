@@ -1,27 +1,31 @@
 <script lang="ts">
 	import type { ShowToast } from '@streamline/components';
 	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
+	import { inLanguageOfApp } from '../lib/in-language';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
-	import { getLocale } from '../paraglide/runtime.js';
+	import type { PageSettings } from '../windows/window-settings';
 	import ModuleFrame from './ModuleFrame.svelte';
 
 	/**
 	 * The web UI of a module that is not part of the app, or why there is none. The window of a
 	 * module that is not installed stays as its placeholder, with its name and id, and so does that
-	 * of one that other modules keep from running.
+	 * of one that other modules keep from running. With `settings` it is the page of the module in its
+	 * settings dialog.
 	 */
 	let {
 		windowId,
 		moduleId,
 		store,
 		showToast,
+		settings,
 		resizable = false
 	}: {
 		windowId: string;
 		moduleId: string;
 		store: HostStore;
-		showToast: ShowToast;
+		showToast?: ShowToast;
+		settings?: PageSettings;
 		resizable?: boolean;
 	} = $props();
 
@@ -29,7 +33,7 @@
 	const moduleState = $derived(
 		store.state(windowId, 'streamline:module@1') as ModuleState | undefined
 	);
-	const name = $derived(moduleState?.name?.[getLocale()] ?? moduleState?.name?.en);
+	const name = $derived(moduleState?.name && inLanguageOfApp(moduleState.name));
 
 	const stoppedMessages: Record<
 		StopReason,
@@ -113,6 +117,7 @@
 		{moduleId}
 		{store}
 		{showToast}
+		{settings}
 		{resizable}
 		run={moduleState?.run ?? null}
 		instanceId={moduleState?.instanceId ?? null}

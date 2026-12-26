@@ -1,0 +1,399 @@
+//! The code of modules that were compiled before, so that happens once for each version of one.
+//!
+//! It is machine code, and wasmtime runs what it is given. So only code goes in that a process of
+//! this app made, and it only comes out for the same component, the same wasmtime and the same
+//! settings, while every byte is still what it was. That is against damage, and against a file
+//! that ends up in the wrong place. Someone who can write here as the user could make a file that
+//! passes, but can change the app itself just as well (ADR 0006). A module can't write any files.
+
+use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+use streamline_plugin_api::ModuleId;
+use tempfile::NamedTempFile;
+use wasmtime::Engine;
+
+use crate::compile_process::MAX_CODE_BYTES;
+
+/// Hundreds of plugins of the usual size. When there is more, the plugins that were not loaded for
+/// the longest time have to be compiled again.
+const MAX_BYTES: u64 = 512 << 20;
+
+const SUFFIX: &str = ".code";
+
+/// The start of a file: the hash of all that follows, and then the key.
+const HASH_BYTES: usize = 32;
+const HEADER_BYTES: usize = 2 * HASH_BYTES;
+const MAX_FILE_BYTES: u64 = (HEADER_BYTES + MAX_CODE_BYTES) as u64;
+
+/// Which component the code is of, and which wasmtime made it with which settings.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodeKey([u8; HASH_BYTES]);
+
+struct KeyHasher(Sha256);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        unreachable!("only the whole hash is used")
+    }
+}
+
+impl CodeKey {
+    pub fn new(engine: &Engine, wasm: &[u8]) -> Self {
+        let mut hasher = KeyHasher(Sha256::new());
+        engine.precompile_compatibility_hash().hash(&mut hasher);
+        hasher.write(&Sha256::digest(wasm));
+        CodeKey(hasher.0.finalize().into())
+    }
+}
+
+/// A folder with one file for each module, named after its id. All of it can be deleted at any
+/// time.
+pub struct CompileCache {
+    folder: PathBuf,
+    max_bytes: u64,
+    changing: Mutex<()>,
+}
+
+impl CompileCache {
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        CompileCache {
+            folder: folder.into(),
+            max_bytes: MAX_BYTES,
+            changing: Mutex::new(()),
+        }
+    }
+
+    /// The code that was saved with this key, when it is still what it was.
+    pub(crate) fn read(&self, module: &ModuleId, key: &CodeKey) -> Option<Vec<u8>> {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(self.file_of(module))
+            .ok()?;
+        let mut found = Vec::new();
+        if file.metadata().ok()?.len() <= MAX_FILE_BYTES {
+            file.read_to_end(&mut found).ok()?;
+        }
+        let is_whole = found
+            .split_at_checked(HASH_BYTES)
+            .is_some_and(|(hash, content)| Sha256::digest(content)[..] == *hash);
+        if !is_whole {
+            tracing::warn!(%module, "the compiled code of a module is damaged or was changed, so it is made again");
+            return None;
+        }
+        if found.get(HASH_BYTES..HEADER_BYTES) != Some(&key.0[..]) {
+            return None;
+        }
+        // Without this it only seems to be unused for a longer time.
+        let _ = file.set_modified(SystemTime::now());
+        found.drain(..HEADER_BYTES);
+        Some(found)
+    }
+
+    /// Keeps the code, in the place of what there was of this module.
+    pub(crate) fn save(&self, module: &ModuleId, key: &CodeKey, code: &[u8]) -> io::Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::create_dir_all(&self.folder)?;
+        let file = self.file_of(module);
+        self.make_room((HEADER_BYTES + code.len()) as u64, &file)?;
+        let mut hasher = Sha256::new();
+        hasher.update(key.0);
+        hasher.update(code);
+        // Only the user can read or write it. A crash leaves nothing under the real name.
+        let mut temporary = NamedTempFile::new_in(&self.folder)?;
+        temporary.write_all(&hasher.finalize())?;
+        temporary.write_all(&key.0)?;
+        temporary.write_all(code)?;
+        temporary.persist(file)?;
+        Ok(())
+    }
+
+    /// Deletes the code of the modules that are gone, and what a crash left.
+    pub(crate) fn keep_only(&self, is_there: impl Fn(&str) -> bool) -> io::Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = match fs::read_dir(&self.folder) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let module = name.to_str().and_then(|name| name.strip_suffix(SUFFIX));
+            if !module.is_some_and(&is_there) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the code that was not used for the longest time, until this much fits in.
+    fn make_room(&self, bytes: u64, replaced: &Path) -> io::Result<()> {
+        let mut others = Vec::new();
+        for entry in fs::read_dir(&self.folder)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if entry.path() != replaced {
+                others.push((metadata.modified()?, metadata.len(), entry.path()));
+            }
+        }
+        others.sort();
+        let mut total: u64 = bytes + others.iter().map(|(_, bytes, _)| bytes).sum::<u64>();
+        for (_, bytes, path) in others {
+            if total <= self.max_bytes {
+                break;
+            }
+            fs::remove_file(path)?;
+            total -= bytes;
+        }
+        Ok(())
+    }
+
+    fn file_of(&self, module: &ModuleId) -> PathBuf {
+        self.folder.join(format!("{module}{SUFFIX}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use wasmtime::Config;
+
+    use super::*;
+    use crate::runtime::engine;
+
+    const CODE: &[u8] = b"machine code";
+
+    struct Test {
+        _directory: TempDir,
+        cache: CompileCache,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            Self::with_room_for(MAX_BYTES)
+        }
+
+        fn with_room_for(max_bytes: u64) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let folder = directory.path().join("cache/compiled");
+            Test {
+                _directory: directory,
+                cache: CompileCache {
+                    max_bytes,
+                    ..CompileCache::new(folder)
+                },
+            }
+        }
+
+        fn save(&self, module: &str, wasm: &str) {
+            self.cache.save(&id(module), &key(wasm), CODE).unwrap();
+        }
+
+        fn has(&self, module: &str, wasm: &str) -> bool {
+            self.cache.read(&id(module), &key(wasm)).is_some()
+        }
+
+        fn files(&self) -> Vec<String> {
+            let Ok(entries) = fs::read_dir(&self.cache.folder) else {
+                return Vec::new();
+            };
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// As if the code was last used this many days ago.
+        fn age(&self, module: &str, days: u64) {
+            let file = File::options()
+                .write(true)
+                .open(self.cache.file_of(&id(module)))
+                .unwrap();
+            let age = Duration::from_secs(days * 24 * 60 * 60);
+            file.set_modified(SystemTime::now() - age).unwrap();
+        }
+    }
+
+    fn id(module: &str) -> ModuleId {
+        module.parse().unwrap()
+    }
+
+    fn key(wasm: &str) -> CodeKey {
+        CodeKey::new(&engine(), wasm.as_bytes())
+    }
+
+    #[test]
+    fn saved_code_comes_back() {
+        let test = Test::new();
+
+        assert!(!test.has("com.alice.jingles", "a"));
+        test.save("com.alice.jingles", "a");
+
+        let found = test.cache.read(&id("com.alice.jingles"), &key("a"));
+        assert_eq!(found.as_deref(), Some(CODE));
+        assert_eq!(test.files(), ["com.alice.jingles.code"]);
+    }
+
+    #[test]
+    fn code_of_another_component_is_not_given_and_an_update_takes_its_place() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+
+        assert!(!test.has("com.alice.jingles", "b"));
+        test.save("com.alice.jingles", "b");
+
+        assert!(test.has("com.alice.jingles", "b"));
+        assert!(!test.has("com.alice.jingles", "a"));
+        assert_eq!(test.files().len(), 1);
+    }
+
+    #[test]
+    fn code_for_other_settings_or_of_another_wasmtime_has_another_key() {
+        let key = |change: fn(&mut Config)| {
+            let mut config = Config::new();
+            config.epoch_interruption(true).consume_fuel(true);
+            change(&mut config);
+            CodeKey::new(&Engine::new(&config).unwrap(), b"a")
+        };
+
+        let ours = key(|_| {});
+
+        assert_eq!(ours, CodeKey::new(&engine(), b"a"));
+        assert_ne!(ours, CodeKey::new(&engine(), b"b"));
+        let without_fuel: fn(&mut Config) = |config| {
+            config.consume_fuel(false);
+        };
+        let without_simd: fn(&mut Config) = |config| {
+            config.wasm_simd(false).wasm_relaxed_simd(false);
+        };
+        let newer: fn(&mut Config) = |config| {
+            let version = wasmtime::ModuleVersionStrategy::Custom("52.0.2".to_owned());
+            config.module_version(version).unwrap();
+        };
+        for change in [without_fuel, without_simd, newer] {
+            assert_ne!(ours, key(change));
+        }
+    }
+
+    /// Whatever happens to the file, the code comes out as it was saved or not at all.
+    #[test]
+    fn code_that_was_changed_on_disk_is_not_given() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+        let file = test.cache.file_of(&id("com.alice.jingles"));
+        let whole = fs::read(&file).unwrap();
+        assert_eq!(whole.len(), HEADER_BYTES + CODE.len());
+
+        for place in 0..whole.len() {
+            let mut changed = whole.clone();
+            changed[place] ^= 1;
+            fs::write(&file, changed).unwrap();
+            assert!(!test.has("com.alice.jingles", "a"), "changed at {place}");
+
+            fs::write(&file, &whole[..place]).unwrap();
+            assert!(!test.has("com.alice.jingles", "a"), "cut at {place}");
+        }
+        fs::write(&file, [&whole[..], b"more"].concat()).unwrap();
+        assert!(!test.has("com.alice.jingles", "a"));
+        fs::write(&file, &whole).unwrap();
+        assert!(test.has("com.alice.jingles", "a"));
+    }
+
+    #[test]
+    fn code_of_one_module_under_the_name_of_another_is_not_given() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+        test.save("com.bob.wall", "b");
+        let [jingles, wall] =
+            ["com.alice.jingles", "com.bob.wall"].map(|module| test.cache.file_of(&id(module)));
+
+        fs::copy(jingles, wall).unwrap();
+
+        assert!(!test.has("com.bob.wall", "b"));
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_not_read() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+        let file = File::options()
+            .write(true)
+            .open(test.cache.file_of(&id("com.alice.jingles")))
+            .unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+
+        assert!(!test.has("com.alice.jingles", "a"));
+    }
+
+    #[test]
+    fn what_was_not_used_for_the_longest_time_goes_when_the_cache_is_full() {
+        let file = (HEADER_BYTES + CODE.len()) as u64;
+        let test = Test::with_room_for(3 * file);
+        for (module, days) in [("a.old", 3), ("a.older", 4), ("a.oldest", 5)] {
+            test.save(module, "a");
+            test.age(module, days);
+        }
+
+        assert!(test.has("a.oldest", "a"), "this uses it");
+        // This takes the place of its own file, so there is room.
+        test.save("a.old", "b");
+        assert_eq!(test.files().len(), 3);
+        test.save("a.new", "a");
+
+        assert_eq!(test.files(), ["a.new.code", "a.old.code", "a.oldest.code"]);
+    }
+
+    #[test]
+    fn the_code_of_modules_that_are_gone_goes_too() {
+        let test = Test::new();
+        test.cache.keep_only(|_| true).unwrap();
+        for module in ["com.alice.jingles", "com.bob.wall"] {
+            test.save(module, "a");
+        }
+        fs::write(test.cache.folder.join(".tmpAbCdEf"), "half").unwrap();
+
+        test.cache
+            .keep_only(|module| module == "com.bob.wall")
+            .unwrap();
+
+        assert_eq!(test.files(), ["com.bob.wall.code"]);
+        assert!(test.has("com.bob.wall", "a"));
+    }
+
+    #[test]
+    fn the_folder_can_be_deleted_at_any_time() {
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+
+        fs::remove_dir_all(&test.cache.folder).unwrap();
+
+        assert!(!test.has("com.alice.jingles", "a"));
+        test.save("com.alice.jingles", "a");
+        assert!(test.has("com.alice.jingles", "a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_or_change_the_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = Test::new();
+        test.save("com.alice.jingles", "a");
+
+        let file = fs::metadata(test.cache.file_of(&id("com.alice.jingles"))).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+}

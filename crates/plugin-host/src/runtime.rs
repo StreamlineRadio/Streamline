@@ -32,7 +32,9 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, Upd
 
 use crate::allowance::Allowance;
 use crate::arguments::fits;
-use crate::compiler::Compiler;
+use crate::compile_cache::CompileCache;
+use crate::compile_process::CompileProgram;
+use crate::compiler::{Compiler, CompilerQueue};
 use crate::host_api::streamline::host::state::Message;
 use crate::log_budget::LogBudget;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
@@ -133,10 +135,9 @@ impl Crash {
 
 /// The thread that the logic of all modules runs on.
 pub struct ModuleRuntime {
-    engine: Engine,
     limits: Limits,
     tasks: Handle,
-    compiler: Compiler,
+    compiler: CompilerQueue,
     /// Changes when the runtime shuts down.
     running: watch::Receiver<()>,
     refused_calls: Arc<AtomicU64>,
@@ -147,17 +148,20 @@ pub struct ModuleRuntime {
 }
 
 struct RuntimeThread {
-    /// Dropping it ends the thread, and the ones that compile.
+    /// Dropping it ends the thread, and the one that has modules compiled.
     running: watch::Sender<()>,
     thread: JoinHandle<()>,
 }
 
 impl ModuleRuntime {
-    pub fn start(limits: Limits) -> Self {
-        let mut engine_config = Config::new();
-        engine_config.epoch_interruption(true).consume_fuel(true);
-        let engine = Engine::new(&engine_config).expect("wasmtime runs on this computer");
-
+    /// Starts `program` for every module that has to be compiled. Without a cache that is every
+    /// module that is loaded.
+    pub fn start(
+        limits: Limits,
+        program: CompileProgram,
+        cache: Option<Arc<CompileCache>>,
+    ) -> Self {
+        let engine = engine();
         let tasks = tokio::runtime::Builder::new_current_thread()
             // While a module computes, tokio looks only every 31 turns whether another thread woke
             // a task, and every 61 whether it has to stop. A turn takes a tick here, so that is
@@ -181,10 +185,9 @@ impl ModuleRuntime {
             })
             .expect("the module-runtime thread starts");
         ModuleRuntime {
-            engine,
             limits,
             tasks: handle,
-            compiler: Compiler::start(is_running.clone()),
+            compiler: CompilerQueue::start(engine, program, cache, is_running.clone()),
             running: is_running,
             refused_calls: Arc::default(),
             log_budget: Arc::default(),
@@ -193,9 +196,9 @@ impl ModuleRuntime {
         }
     }
 
-    /// Compiles the logic of a module and connects it to its host functions. This can take
-    /// seconds, on threads of its own and for one module at a time. Nothing of the module runs
-    /// yet.
+    /// Compiles the logic of a module, or gets its code from the cache, and connects it to its host
+    /// functions. This can take seconds, in a process of its own and for one module at a time.
+    /// Nothing of the module runs yet.
     ///
     /// `host_functions` puts in the linker what the module gets from the host, and a module that
     /// imports anything else doesn't load. This is where the host API comes in: which interfaces
@@ -222,16 +225,13 @@ impl ModuleRuntime {
         + Send
         + 'static,
     ) -> Result<Logic, LoadError> {
-        let engine = self.engine.clone();
-        let (reply, loaded) = oneshot::channel();
-        let job = move || {
+        let (mut reply, loaded) = oneshot::channel();
+        let job = move |compiler: &Compiler| {
             if !reply.is_closed() {
-                let _ = reply.send(Logic::compile(
-                    &engine,
-                    module,
-                    wasm.as_ref(),
-                    host_functions,
-                ));
+                let component = compiler.component(&module, wasm.as_ref(), reply.closed());
+                let _ = reply.send(
+                    component.and_then(|component| Logic::link(module, component, host_functions)),
+                );
             }
         };
         let mut running = self.running.clone();
@@ -317,8 +317,8 @@ impl ModuleRuntime {
 
     /// Ends every instance and then the thread. Calls that run or wait get
     /// [`CallError::Unavailable`], and so does every later one. A module that computes is stopped
-    /// at the next tick. A load gets [`LoadError::Stopped`]. What it compiles goes on until it is
-    /// done or the app is gone, because wasmtime can't stop halfway, and this doesn't wait for it.
+    /// at the next tick. A load gets [`LoadError::Stopped`], and the process that compiles for it is
+    /// ended. This doesn't wait for that.
     ///
     /// Dropping the runtime does the same, but doesn't wait for the instances either.
     pub fn shutdown(&self) {
@@ -333,6 +333,13 @@ impl ModuleRuntime {
             let _ = thread.join();
         }
     }
+}
+
+/// The app and the process that compiles need the same settings, or the code doesn't load.
+pub(crate) fn engine() -> Engine {
+    let mut engine_config = Config::new();
+    engine_config.epoch_interruption(true).consume_fuel(true);
+    Engine::new(&engine_config).expect("wasmtime runs on this computer")
 }
 
 /// Starts the thread that makes modules look whether their time is up. It ends when the sender is
@@ -754,6 +761,8 @@ mod tests {
 
     use streamline_test_module::{COMMANDS, GATE, WASM};
 
+    use crate::compile_process::test_hooks::compile_program;
+
     /// A call takes its place in the queue first and then goes in. An instance can crash in
     /// between, and then nobody takes the call out anymore.
     #[test]
@@ -763,7 +772,7 @@ mod tests {
             .build()
             .unwrap();
         waiting.block_on(async {
-            let runtime = ModuleRuntime::start(Limits::default());
+            let runtime = ModuleRuntime::start(Limits::default(), compile_program(), None);
             let host_functions = |linker: &mut Linker<InstanceState>| {
                 let mut gate = linker.instance(GATE)?;
                 gate.func_wrap("wait", |_, ()| Ok(()))?;

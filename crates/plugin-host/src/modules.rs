@@ -496,12 +496,13 @@ impl Contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_process::test_hooks::compile_program;
     use crate::runtime::Limits;
 
     /// It is at work on the thread of the runtime while another one stops it.
     #[test]
     fn an_instance_that_was_replaced_shows_nothing_any_more() {
-        let runtime = ModuleRuntime::start(Limits::default());
+        let runtime = ModuleRuntime::start(Limits::default(), compile_program(), None);
         let modules = Arc::new(Modules::new(Arc::new(Store::new(1)), []));
         let manifest = Manifest::parse(
             r#"

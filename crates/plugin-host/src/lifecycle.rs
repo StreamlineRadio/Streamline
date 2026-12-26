@@ -34,8 +34,8 @@ use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
-    Bundled, CallError, Crash, Description, InstanceState, Limits, LoadError, Module,
-    ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
+    Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
+    LoadError, Module, ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -189,7 +189,9 @@ pub struct LifecycleParts {
     pub modules: Arc<Modules>,
     pub uis: Arc<ModuleUis>,
     pub built_ins: Bundled,
-    pub cache: Arc<UnpackCache>,
+    pub unpack_cache: Arc<UnpackCache>,
+    pub compile_program: CompileProgram,
+    pub compile_cache: Arc<CompileCache>,
     pub tasks: Handle,
     pub db_writer: Arc<Writer>,
     pub host_functions: Arc<HostFunctions>,
@@ -380,7 +382,7 @@ impl ModuleLifecycle {
             InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
-            reader: PackageReader::new(Arc::clone(&parts.cache), limits.read),
+            reader: PackageReader::new(Arc::clone(&parts.unpack_cache), limits.read),
             parts,
             runtime: OnceLock::new(),
             start_limit: limits.start,
@@ -399,7 +401,7 @@ impl ModuleLifecycle {
 
     /// The plugins that are installed, the first one first. Those that are new or have another
     /// package are loaded, and the others run on. A package can't take the place of a built-in
-    /// module.
+    /// module. The compiled code of plugins that no call has named since the start is deleted.
     pub fn installed(self: &Arc<Self>, packages: impl IntoIterator<Item = InstalledPackage>) {
         let mut state = self.lock();
         let mut installed = state.installed.take().unwrap_or_default();
@@ -429,6 +431,10 @@ impl ModuleLifecycle {
         }
         state.installed = Some(installed);
         self.update(&mut state);
+        let lifecycle = Arc::clone(self);
+        self.parts
+            .tasks
+            .spawn_blocking(move || lifecycle.forget_the_code_of_gone_plugins());
     }
 
     /// Goes by the module windows of the active layout. A window that comes gets an instance, that
@@ -663,6 +669,13 @@ impl ModuleLifecycle {
         state.obstacles = obstacles;
     }
 
+    fn forget_the_code_of_gone_plugins(&self) {
+        let is_installed = |module_id: &str| self.lock().package(module_id).is_some();
+        if let Err(err) = self.parts.compile_cache.keep_only(is_installed) {
+            tracing::warn!(%err, "can't remove the compiled code of plugins that are gone");
+        }
+    }
+
     fn unload(&self, state: &mut State, module_id: &str) {
         state.loads.remove(module_id);
         state.obstacles.remove(module_id);
@@ -867,8 +880,14 @@ impl ModuleLifecycle {
     }
 
     fn runtime(&self) -> &ModuleRuntime {
-        self.runtime
-            .get_or_init(|| ModuleRuntime::start(Limits::default()))
+        self.runtime.get_or_init(|| {
+            let cache = Arc::clone(&self.parts.compile_cache);
+            ModuleRuntime::start(
+                Limits::default(),
+                self.parts.compile_program.clone(),
+                Some(cache),
+            )
+        })
     }
 
     fn publish(&self, state: &mut State) {
@@ -1042,7 +1061,7 @@ mod tests {
 
     use super::*;
     use crate::test_package::{package, stored_file};
-    use crate::{CommandError, Package};
+    use crate::{CommandError, CompileLimits, Package, greedy_logic, test_hooks};
 
     const NOTES: &str = "test:notes@1";
     const RELAY: &str = "test:relay@1";
@@ -1107,7 +1126,12 @@ mod tests {
                 modules: Arc::clone(&modules),
                 uis: Arc::clone(&uis),
                 built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
-                cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+                unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+                compile_program: test_hooks::compile_program().with_limits(CompileLimits {
+                    memory_bytes: 200 << 20,
+                    ..CompileLimits::default()
+                }),
+                compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
                 host_functions: peer_gate(&gate, &at_gate, waits_at_start),
@@ -1601,6 +1625,42 @@ defaultSize = { width = 480, height = 320 }
         rig.until("a", stopped("failed"));
 
         assert!(!rig.may_load_the_ui());
+    }
+
+    #[test]
+    fn a_module_that_takes_too_much_memory_to_compile_fails_and_the_others_run_on() {
+        let rig = Rig::new();
+        let greedy = greedy_logic::find("tables that start full").component(100);
+        let manifest = PLAIN_MANIFEST.replace(JINGLES, "com.mallory.jingles");
+        rig.run_jingles(&["a"]);
+        rig.lifecycle
+            .installed([rig.jingles(), rig.package(&manifest, &greedy)]);
+
+        rig.follow(&[("a", JINGLES), ("b", "com.mallory.jingles")]);
+
+        rig.until("b", stopped("failed"));
+        rig.assert_is("a", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
+    }
+
+    #[test]
+    fn the_code_of_a_module_is_kept_until_the_app_starts_without_it() {
+        let rig = Rig::new();
+        let code = rig.folder.path().join(format!("compiled/{JINGLES}.code"));
+        rig.run_jingles(&["a"]);
+        assert!(code.exists());
+
+        let rig = rig.restart();
+        rig.run_jingles(&["a"]);
+        assert!(code.exists());
+
+        let rig = rig.restart();
+        rig.lifecycle.installed([]);
+        let deadline = Instant::now() + WAIT;
+        while code.exists() {
+            assert!(Instant::now() < deadline, "it is still there");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The host is one major version further than the one the modules are written for.

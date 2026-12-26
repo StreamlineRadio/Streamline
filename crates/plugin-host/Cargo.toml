@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Has the test binaries of this crate and the app compile the logic of modules as the app does. They turn it on through
+# their dev-dependency on this crate, and the app never does.
+test-hooks = []
+
 [dependencies]
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
@@ -25,7 +30,7 @@ streamline-db = { path = "../db" }
 streamline-plugin-api = { path = "../plugin-api" }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 # Only what ADR 0002 needs. Without `wat` a package can't hold a module as text, and without
@@ -44,8 +49,23 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
 wit-parser = { version = "0.264.0", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process", "thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_System_JobObjects",
+	"Win32_System_Threading",
+] }
+
 [dev-dependencies]
 cpu-time = "1"
+streamline-plugin-host = { path = ".", features = ["test-hooks"] }
 streamline-test-module = { path = "../../dev/test-module" }
 tracing-subscriber = "0.3"
 wat = "1"

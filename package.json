@@ -5,7 +5,7 @@
 	"scripts": {
 		"dev": "tauri dev",
 		"tauri": "tauri",
-		"bindings": "cargo test -p streamline export_bindings && cargo test -p streamline-plugin-api export_interface_types",
+		"bindings": "cargo test -p streamline-plugin-api export_interface_types && cargo test -p streamline export_bindings",
 		"bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts sdk/js/components/src/interfaces.ts sdk/rust/src/interfaces.rs",
 		"test-servers": "node scripts/test-servers.ts",
 		"test-servers:up": "node scripts/test-servers.ts up",

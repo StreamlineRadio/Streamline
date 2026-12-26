@@ -150,6 +150,8 @@ To call a plugin of another maker, put its WIT file in `path`, import its `clien
 
 A plugin with a title for the listeners can show `streamline:now-playing-source@1` itself. Fill in `now_playing_source::State` for that, and end with `..Default::default()`. Your code then still builds with a later SDK that has more fields.
 
+`publish` sends every field of that struct, also the ones that you didn't fill in. When your SDK has a field that an older Streamline doesn't know, `publish` fails there with `UnknownField` and shows nothing. You can ask for a newer Streamline with [`hostApi`](./manifest.md#host-api-versions) in your manifest. Or publish a struct of your own, with only the fields that you use.
+
 ## Settings
 
 `settings::read` gives the [settings of your manifest](./manifest.md) in a struct of your own:

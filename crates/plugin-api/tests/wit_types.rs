@@ -461,6 +461,12 @@ impl<'a> TypeScript<'a> {
 /// are not `non_exhaustive`.
 const SHOWN_BY_PLUGINS: [&str; 1] = [interfaces::NOW_PLAYING_SOURCE];
 
+/// What no field can be called in Rust.
+const WORDS_OF_RUST: &str = "\
+    abstract as async await become box break const continue crate do dyn else enum extern false final \
+    fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static \
+    struct super trait true try type typeof unsafe unsized use virtual where while yield";
+
 /// The Rust of the state and the events of one interface of the app, with the names of the
 /// TypeScript. What is the prefix there is the module here, such as `deck::Song` for `DeckSong`.
 struct Rust<'a> {
@@ -508,6 +514,11 @@ impl<'a> Rust<'a> {
         let promised = fields.iter().filter(|it| !is_for_the_app_itself(it));
         let fields = promised.map(|field| {
             let (docs, name) = (self.docs(&field.docs), snake_case(&field.name));
+            assert!(
+                !WORDS_OF_RUST.split(' ').any(|word| word == name),
+                "`{name}` of {} is a word of Rust, so call the field something else in WIT",
+                self.described.name
+            );
             format!("{docs}pub {name}: {},\n", self.ty(field.ty))
         });
         fields.collect()
@@ -707,4 +718,12 @@ fn a_field_for_the_app_itself_is_not_in_the_types() {
     assert!(definitions.contains("export interface PlaylistState {\n\tcount: number;\n}"));
     let rust = Rust::new(&described).module();
     assert!(rust.contains("pub struct State {\n        pub count: u32,\n    }"));
+}
+
+#[test]
+#[should_panic(expected = "`loop` of com.alice:player@1 is a word of Rust")]
+fn a_field_that_is_a_word_of_rust_is_refused_before_anything_is_written() {
+    let text = "package com-alice:player@1.0.0;
+        interface state { record fields { loop: bool } }";
+    Rust::new(&Described::new("com.alice:player@1", text)).module();
 }

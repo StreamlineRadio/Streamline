@@ -241,7 +241,7 @@ Such a dialog is in front of all windows and takes the keyboard. This keeps it f
 - There is one a second at most, however the last one closed, unless the user pressed the button of a question. A module could otherwise replace its dialog all the time, and there would be no X to press.
 - It dims and blocks its own window only. The user can always go elsewhere, and then no new one opens.
 - It goes when the page that opened it does: when the module stops, crashes, gets another package or opens its page again.
-- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit. A text with a character that nobody sees is refused, by the rule for the manifest, and the direction of the title doesn't move the name.
+- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit. Characters that nobody sees are left out, by the rule that refuses them in a manifest: a song title can have them, and its author isn't the one of the module. A text of which nothing is left is refused. The direction of the title doesn't move the name.
 
 A module can still take the focus back to its window after the user went elsewhere, once the user has clicked in it. It is then the window that the user works in, as far as the app can tell. #881 settles that for all windows.
 

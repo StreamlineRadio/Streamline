@@ -226,6 +226,26 @@ describe('the dialogs that a module opens, in the real app', () => {
 		await nothingMoved(before);
 	});
 
+	it('show the title of a song without the characters in it that nobody sees', async () => {
+		const rename = (name: string) =>
+			inFrame(PAGE_A, () =>
+				run(`document.querySelector('p').textContent = arguments[0]; return null;`, name)
+			);
+		await rename('Take On\u200b Me\u202e');
+		await pressInWindow('delete');
+		await questionIsThere();
+
+		const shown = await run<string>(
+			`return document.querySelector(arguments[0]).textContent;`,
+			`${DIALOG} p`
+		);
+		assert.equal(shown, 'Delete "Take On Me"?');
+
+		await pressButton('Delete');
+		await waitForAnswer('true');
+		await rename('Intro');
+	});
+
 	it('take Enter, Escape and the X as no', async () => {
 		for (const close of [
 			() => app.ui.press(KEYS.enter),

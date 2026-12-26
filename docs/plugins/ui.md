@@ -198,7 +198,7 @@ It gives `true` for the button `confirm`. It gives `false` for `cancel`, the X a
 
 The texts show as they are, never as HTML, so give them in [the language of the user](#languages). Only `text` can have line breaks. The name of your module is always in front of the title, and you can leave the title out.
 
-A text can't be empty or have characters that nobody sees. Tabs and characters that turn the direction of the text are among those. It is the same rule as for the names and labels in [the manifest](./manifest.md). `ask` rejects with `wrongPayload` then. The title of a song can have them too, so take them out when you put one in a question.
+Streamline leaves out characters that nobody sees, such as those that turn the direction of the text. A song title can have them. When nothing is left of a text, `ask` rejects with `wrongPayload`.
 
 ### A dialog with a page of your own
 
@@ -251,7 +251,7 @@ The X always closes the dialog. Escape does too, unless your page uses it.
 
 - `busy`: your window has a dialog already, or one that waits. That can be its settings.
 - `denied`: the user works in another window.
-- `wrongPayload`: a text is empty or has a character that nobody sees. `message` says which one.
+- `wrongPayload`: a text is empty. `message` says which one.
 - `tooLarge`: the value is too large.
 
 So open a dialog when the user does something in your window. For something that happens by itself, use a [message](#messages).

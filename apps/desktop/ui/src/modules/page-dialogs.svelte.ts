@@ -3,7 +3,7 @@ import type { WindowDialogs } from '@streamline/components/internal';
 import type { CommandError } from '../lib/bindings';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { FramePresses } from './frame-press';
-import { hiddenCharacter } from './shown-text';
+import { withoutHidden } from './shown-text';
 
 const LONGEST_TITLE = 100;
 const LONGEST_TEXT = 1000;
@@ -62,8 +62,8 @@ export class PageDialogs {
 		const refuse = (error: CommandError) => tell({ kind: 'refused', id: request.id, error });
 		const shown =
 			request.kind === 'ask'
-				? { kind: 'question' as const, question: shortened(request.question) }
-				: { kind: 'page' as const, dialog: withShortTitle(request.dialog) };
+				? { kind: 'question' as const, question: asShown(request.question) }
+				: { kind: 'page' as const, dialog: withShownTitle(request.dialog) };
 		const problem = problemIn(shown.kind === 'question' ? shown.question : shown.dialog);
 		if (problem) return refuse({ kind: 'wrongPayload', problem });
 		const refusal = (): CommandError | undefined => {
@@ -131,30 +131,33 @@ export class PageDialogs {
 	}
 }
 
+/** The module can send far more than what shows, and nothing past this is looked at. */
+const MOST_READ = 10_000;
+
 const cut = (text: string, longest: number) =>
 	text.length > longest ? `${text.slice(0, longest - 1)}…` : text;
 
-const withShortTitle = <Titled extends { title?: string }>(titled: Titled): Titled => ({
+const onOneLine = (text: string, longest: number) =>
+	cut(withoutHidden(text.slice(0, MOST_READ)), longest);
+
+const onItsLines = (text: string, longest: number) =>
+	cut(text.slice(0, MOST_READ).split('\n').map(withoutHidden).join('\n'), longest);
+
+const withShownTitle = <Titled extends { title?: string }>(titled: Titled): Titled => ({
 	...titled,
-	title: titled.title && cut(titled.title, LONGEST_TITLE)
+	title: titled.title === undefined ? undefined : onOneLine(titled.title, LONGEST_TITLE)
 });
 
-const shortened = (question: ModuleQuestion): ModuleQuestion => ({
-	...withShortTitle(question),
-	text: cut(question.text, LONGEST_TEXT),
-	confirm: cut(question.confirm, LONGEST_BUTTON),
-	cancel: cut(question.cancel, LONGEST_BUTTON)
+const asShown = (question: ModuleQuestion): ModuleQuestion => ({
+	...withShownTitle(question),
+	text: onItsLines(question.text, LONGEST_TEXT),
+	confirm: onOneLine(question.confirm, LONGEST_BUTTON),
+	cancel: onOneLine(question.cancel, LONGEST_BUTTON)
 });
 
-/** What keeps the user from seeing a text as it is, for the author of the module. */
+/** For the author of the module. Hidden characters alone are nothing either. */
 function problemIn(texts: Partial<ModuleQuestion>): string | undefined {
-	for (const name of ['title', 'text', 'confirm', 'cancel'] as const) {
-		const shown = texts[name];
-		if (shown === undefined) continue;
-		if (!shown.trim()) return `${name} is empty`;
-		// Only the text of a question has lines.
-		const hidden = hiddenCharacter(name === 'text' ? shown.replace(/\r?\n/g, ' ') : shown);
-		const code = hidden?.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0');
-		if (code) return `${name} has U+${code} in it, which the user can't see`;
-	}
+	const names = ['title', 'text', 'confirm', 'cancel'] as const;
+	const empty = names.find((name) => texts[name]?.trim() === '');
+	return empty && `${empty} is empty`;
 }

@@ -5,26 +5,29 @@
 export const isolated = (text: string) => `\u{2068}${text}\u{2069}`;
 
 /**
- * The first character of the text that a user can't see, so the text would look empty or like
- * another one. It is the rule for the texts in a manifest: `shows_every_character` in
- * `crates/plugin-api/src/text.rs`, which says why. Both have the same tests.
+ * The text without the characters that a user can't see, which make it look empty or like another
+ * one. A tab or a line break becomes a space. The rule is the one for the texts in a manifest, which
+ * refuses them: `shows_every_character` in `crates/plugin-api/src/text.rs` says why. Both have the
+ * same tests.
  */
-export function hiddenCharacter(text: string): string | undefined {
-	const characters = [...text];
+export function withoutHidden(text: string): string {
+	const characters = [...text.replace(/[\t\n\v\f\r\u2028\u2029]/g, ' ')];
 	let lastShown: string | undefined;
-	return characters.find((character, index) => {
+	const shown = characters.filter((character, index) => {
 		if (JOINER.test(character)) {
 			const after = characters[index + 1];
-			if (lastShown === undefined || after === undefined) return true;
+			if (lastShown === undefined || after === undefined) return false;
 			const isBetweenLatin = LATIN.test(lastShown) && LATIN.test(after);
-			return /\s/u.test(after) || INVISIBLE.test(after) || isBetweenLatin;
+			return !/\s/u.test(after) && !INVISIBLE.test(after) && !isBetweenLatin;
 		}
 		if (SELECTOR.test(character)) {
-			return lastShown === undefined || (LATIN.test(lastShown) && !LATIN_EMOJI.test(lastShown));
+			return lastShown !== undefined && (!LATIN.test(lastShown) || LATIN_EMOJI.test(lastShown));
 		}
+		if (INVISIBLE.test(character)) return false;
 		lastShown = /\s/u.test(character) ? undefined : character;
-		return INVISIBLE.test(character);
+		return true;
 	});
+	return shown.join('');
 }
 
 const JOINER = /[\u{200c}\u{200d}]/u;

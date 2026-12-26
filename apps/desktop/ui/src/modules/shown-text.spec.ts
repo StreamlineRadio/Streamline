@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { hiddenCharacter } from './shown-text';
+import { withoutHidden } from './shown-text';
 
 /** The cases of `crates/plugin-api/src/text.rs`, which has the same rule for the manifest. */
-describe('hiddenCharacter', () => {
+describe('withoutHidden', () => {
+	const losesSome = (text: string) => {
+		const shown = withoutHidden(text);
+		expect(shown).not.toBe(text);
+		expect(withoutHidden(shown)).toBe(shown);
+	};
+
 	it.each([
 		'\u{202e}ecila',
 		'Alice\u{202c}',
@@ -24,8 +30,8 @@ describe('hiddenCharacter', () => {
 		'Alice\nBob',
 		'Alice\tBob',
 		'\u{85}Alice'
-	])('finds the character nobody sees in %j', (text) => {
-		expect(hiddenCharacter(text)).toBeDefined();
+	])('takes out the character nobody sees in %j', (text) => {
+		losesSome(text);
 	});
 
 	it.each([
@@ -38,8 +44,8 @@ describe('hiddenCharacter', () => {
 		'\u{fe0f}',
 		'\u{fe0f}Alice',
 		'Al\u{200d}\u{fe0f}ice'
-	])('takes a joiner only between two characters that show: %j', (text) => {
-		expect(hiddenCharacter(text)).toBeDefined();
+	])('keeps a joiner only between two characters that show: %j', (text) => {
+		losesSome(text);
 	});
 
 	it.each([
@@ -53,7 +59,7 @@ describe('hiddenCharacter', () => {
 		'Alice.\u{fe0f}',
 		'1\u{fe0f}\u{200d}2'
 	])('lets nothing hide between Latin letters: %j', (text) => {
-		expect(hiddenCharacter(text)).toBeDefined();
+		losesSome(text);
 	});
 
 	it.each([
@@ -75,11 +81,17 @@ describe('hiddenCharacter', () => {
 		'Jingles ©\u{fe0f} 2026',
 		'👋🏽',
 		'🇳🇱'
-	])('takes a name in any language, or with an emoji: %j', (text) => {
-		expect(hiddenCharacter(text)).toBeUndefined();
+	])('leaves a name in any language, or with an emoji, as it is: %j', (text) => {
+		expect(withoutHidden(text)).toBe(text);
 	});
 
-	it('says which one it is', () => {
-		expect(hiddenCharacter('Al\u{200b}i\u{202e}ce')).toBe('\u{200b}');
+	it('keeps words apart', () => {
+		expect(withoutHidden('Alice\tBob\r\nCarol')).toBe('Alice Bob  Carol');
+	});
+
+	it('keeps all that shows, and a joiner that still has its place then', () => {
+		expect(withoutHidden('\u{202e}Al\u{200b}ma\u{200d}')).toBe('Alma');
+		expect(withoutHidden('می\u{200b}\u{200c}خواهم')).toBe('می\u{200c}خواهم');
+		expect(withoutHidden('\u{200b}\u{2060}')).toBe('');
 	});
 });

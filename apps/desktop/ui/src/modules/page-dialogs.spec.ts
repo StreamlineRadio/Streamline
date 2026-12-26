@@ -282,42 +282,63 @@ describe('PageDialogs', () => {
 		expect(told).toEqual([]);
 	});
 
-	describe('and a text that the user would not see as it is', () => {
+	describe('and characters that nobody sees', () => {
 		const asks = (changes: Partial<typeof question & { title: string }>) =>
 			dialogs.take({ id: 1, kind: 'ask', question: { ...question, ...changes } }, tell);
 		const problem = (text: string) => [
 			{ kind: 'refused', id: 1, error: { kind: 'wrongPayload', problem: text } }
 		];
 
-		it.each<[string, Parameters<typeof asks>[0], string]>([
-			['a title that turns around', { title: '\u{202e}eteled' }, 'title has U+202E in it'],
-			['a text with a character of no width', { text: 'a\u{200b}b' }, 'text has U+200B in it'],
-			['a button that looks empty', { confirm: '\u{200b}' }, 'confirm has U+200B in it'],
-			['a line break on a button', { cancel: 'Keep\nit' }, 'cancel has U+000A in it']
-		])('refuses %s', (_what, changes, start) => {
-			asks(changes);
+		it('leaves them out of every text, such as one with the title of a song', () => {
+			const song = 'Take On\u{200b} Me\u{202e}';
+			asks({
+				title: `Delete ${song}`,
+				text: `Delete "${song}"?`,
+				confirm: `Delete ${song}`,
+				cancel: `Keep\t${song}`
+			});
 
-			expect(told).toEqual(problem(`${start}, which the user can't see`));
-			expect(dialogs.current).toBeUndefined();
+			expect(dialogs.current).toMatchObject({
+				question: {
+					title: 'Delete Take On Me',
+					text: 'Delete "Take On Me"?',
+					confirm: 'Delete Take On Me',
+					cancel: 'Keep Take On Me'
+				}
+			});
 		});
 
-		it.each(['title', 'text', 'confirm', 'cancel'])('refuses an empty %s', (name) => {
-			asks({ [name]: ' ' });
-
-			expect(told).toEqual(problem(`${name} is empty`));
-		});
-
-		it('refuses it in the title of a page too', () => {
+		it('leaves them out of the title of a page too', () => {
 			const titled = { ...dialog, title: 'Rename\u{202c}' };
 			dialogs.take({ id: 1, kind: 'openDialog', dialog: titled }, tell);
 
-			expect(told).toEqual(problem("title has U+202C in it, which the user can't see"));
+			expect(dialogs.current).toMatchObject({ dialog: { title: 'Rename' } });
 		});
 
-		it('takes lines in the text of a question, and any language', () => {
-			asks({ title: 'می\u{200c}خواهم', text: 'Delete it?\n\nIt is gone then.\r\nReally.' });
+		it('keeps lines in the text of a question only, and any language', () => {
+			asks({
+				title: 'می\u{200c}خواهم',
+				text: 'Delete it?\n\nIt is gone\u{200b}\nthen.',
+				confirm: 'Delete\nit'
+			});
 
-			expect(dialogs.current).toBeDefined();
+			expect(dialogs.current).toMatchObject({
+				question: {
+					title: 'می\u{200c}خواهم',
+					text: 'Delete it?\n\nIt is gone\nthen.',
+					confirm: 'Delete it'
+				}
+			});
+		});
+
+		it.each(['title', 'text', 'confirm', 'cancel'])('refuses a %s with nothing left', (name) => {
+			for (const nothing of ['', ' ', '\u{200b}', '\n\u{202e} ']) {
+				told = [];
+				asks({ [name]: nothing });
+
+				expect(told).toEqual(problem(`${name} is empty`));
+				expect(dialogs.current).toBeUndefined();
+			}
 		});
 	});
 

@@ -127,8 +127,8 @@ export interface HostApi {
 	 * Gives what that page closes the dialog with, and `undefined` when the user closes it.
 	 *
 	 * Rejects with a `HostError`. The kind is `busy` when the window has a dialog already, `denied` when
-	 * the user doesn't work in this window, and `wrongPayload` when a text is empty or has a character
-	 * that nobody sees. When the user has only just closed the last one, it waits for a moment.
+	 * the user doesn't work in this window, and `wrongPayload` when a text is empty. When the user has
+	 * only just closed the last one, it waits for a moment.
 	 */
 	openDialog(dialog: ModuleDialog): Promise<unknown>;
 	/**

@@ -27,6 +27,7 @@ const LOGGER = 'test.logger';
 const JUMPER = 'com.example.jumper';
 const GREEDY = 'com.example.greedy';
 const TAKER = 'com.example.taker';
+const WAITING = 'com.example.waiting';
 const LONG_NAME = 'test.long-name';
 const PAGE_HEIGHT = 120;
 const EMPTY_PAGE = 'export const mount = () => {};';
@@ -105,7 +106,8 @@ const WINDOWS = [
 	moduleWindow('singleton-b', SINGLETON, 420, 260),
 	moduleWindow('jumper', JUMPER, 830, 10),
 	moduleWindow('greedy', GREEDY, 830, 260),
-	moduleWindow('taker', TAKER, 10, 510)
+	moduleWindow('taker', TAKER, 10, 510),
+	moduleWindow('waiting', WAITING, 420, 510)
 ];
 
 describe('the settings of modules, in the real app', () => {
@@ -145,9 +147,10 @@ describe('the settings of modules, in the real app', () => {
 		);
 	};
 
+	/** Whether that is in each of them, other than in the one whose module can't run. */
 	const everyWindowHas = (selector: string) =>
 		run<boolean>(
-			`const windows = [...document.querySelectorAll('[data-window-id]')];
+			`const windows = [...document.querySelectorAll('[data-window-id]:not([data-window-id="waiting"])')];
 			return windows.length > 0 &&
 				windows.every((section) => section.querySelector(arguments[0]));`,
 			selector
@@ -294,6 +297,26 @@ describe('the settings of modules, in the real app', () => {
 	const stopInPage = () =>
 		inFrame(PAGE, () => run<string>('return document.activeElement.tagName;'));
 
+	/** The message on why the part of a module is missing: whole, and above its settings in the form. */
+	const messageIsAboveForm = async () => {
+		const { message, field, room } = await run<Record<'message' | 'field' | 'room', number>>(
+			`const room = document.querySelector(arguments[0] + ' [role="group"]');
+			const parts = [...room.querySelectorAll('[role="status"], [role="status"] *, button')]
+				.filter((part) => !part.closest('ul'));
+			return {
+				message: Math.max(...parts.map((part) => part.getBoundingClientRect().bottom)),
+				field: room.querySelector('ul label').getBoundingClientRect().top,
+				room: room.getBoundingClientRect().bottom
+			};`,
+			DIALOG
+		);
+		assert.ok(
+			message <= field,
+			`the message ends at ${message}, the first setting starts at ${field}`
+		);
+		assert.ok(field < room, 'the first setting shows without scrolling');
+	};
+
 	/**
 	 * Every element of the app, with where it is. What is in a frame is of its module, and what the
 	 * status bar says changes by itself, as when this computer is busy.
@@ -353,6 +376,14 @@ describe('the settings of modules, in the real app', () => {
 					TAKER,
 					{ 'index.js': EMPTY_PAGE, 'settings.js': moduleScript('focus-taker') },
 					{ settings: TAKER_SETTINGS }
+				)
+			);
+			await load(
+				WAITING,
+				packModule(
+					WAITING,
+					{ 'index.js': EMPTY_PAGE, 'settings.js': moduleScript('color') },
+					{ controls: ['com.nobody:thing@1'], settings: PAINTER_SETTINGS }
 				)
 			);
 			await showWindows();
@@ -467,6 +498,14 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal((await readIn(LOGGER)).color, 'blue');
 		});
 
+		it('has a form in its place while the module waits for another one', async () => {
+			await openSettings('waiting');
+
+			await waitUntil('the form', () => isThere(`${DIALOG} select`));
+			assert.match(await app.ui.text(DIALOG), /needs a module that offers com\.nobody:thing@1/);
+			await messageIsAboveForm();
+		});
+
 		describe('of a module that crashed', () => {
 			after(async () => {
 				if (await isThere('[data-window-id="painter-a"] iframe')) return;
@@ -482,9 +521,7 @@ describe('the settings of modules, in the real app', () => {
 				await assert.rejects(act('painter-a', 'panic'));
 
 				await waitUntil('the form', () => isThere(`${DIALOG} select`));
-				const room = await placeOf(`${DIALOG} [role="group"]`);
-				const field = await placeOf(`${DIALOG} [role="group"] label`);
-				assert.ok(field.y < room.y + room.height, 'the first setting shows without scrolling');
+				await messageIsAboveForm();
 				assert.deepEqual(await placeOf(DIALOG), dialog);
 				assert.deepEqual(await placeOf(`${DIALOG} [data-scrolls-along] button`), buttonBelow);
 			});

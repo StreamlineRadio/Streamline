@@ -570,7 +570,8 @@ mod tests {
     use crate::decks::tests::Rig;
 
     const LIBRARIAN: &str = "test:librarian@1";
-    const WAIT: Duration = Duration::from_secs(20);
+    /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
+    const WAIT: Duration = Duration::from_secs(60);
     /// The instances of two plugins of different makers.
     const PLUGIN: &str = "librarian-1";
     const OTHER_PLUGIN: &str = "other-1";

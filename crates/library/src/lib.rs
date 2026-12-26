@@ -446,7 +446,8 @@ mod testing {
         ImportRequest, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, PickedPath, ReadGate,
     };
 
-    const WAIT: Duration = Duration::from_secs(10);
+    /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
+    const WAIT: Duration = Duration::from_secs(60);
 
     /// The state of `interface` for `instance` as the subscription sees it: its snapshot, then
     /// every patch that came after.

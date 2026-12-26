@@ -853,7 +853,7 @@ struct BatchFile {
     path: String,
     root: usize,
     song_id: String,
-    /// `None` when the song is saved as the file is now, so its tags were not read again.
+    /// `None` when the song stays as it is saved: the file didn't change, or it is gone.
     song: Option<Song>,
 }
 
@@ -874,18 +874,17 @@ fn read(
             break;
         }
         let known = known.get(&file.path).copied();
-        let (size, mtime) = if look_again {
-            // One that is gone stays as the library has it.
-            shared
-                .read_gate
-                .read(|| open_file(&file.path))
-                .ok()
-                .or(known.map(|(size, mtime, _)| (size, mtime)))
-                .unwrap_or((file.size, file.mtime))
+        let on_disk = if look_again {
+            shared.read_gate.read(|| open_file(&file.path)).ok()
         } else {
-            (file.size, file.mtime)
+            Some((file.size, file.mtime))
         };
-        let unchanged = known == Some((size, mtime, false));
+        let (size, mtime, unchanged) = match (on_disk, known) {
+            (Some((size, mtime)), _) => (size, mtime, known == Some((size, mtime, false))),
+            // Also one that is missing already: there are no tags to read.
+            (None, Some((size, mtime, _))) => (size, mtime, true),
+            (None, None) => (file.size, file.mtime, false),
+        };
         files.push(BatchFile {
             path: file.path.clone(),
             root: file.root,
@@ -3556,22 +3555,49 @@ mod tests {
 
     #[test]
     fn a_song_whose_file_is_gone_when_the_add_looks_again_stays_as_the_library_has_it() {
+        for missing in [false, true] {
+            let test = TestLibrary::new();
+            let path = test.create("a.mp3", b"audio");
+            test.import(test.request(ALL_MEDIA, &["a.mp3"]));
+            let song = songs::get_by_path(&test.reader, &path).unwrap().unwrap();
+            let id = song.id.clone();
+            let set = test
+                .writer
+                .write(move |conn| songs::set_missing(conn, &id, missing).map(drop));
+            wait(set.unwrap()).unwrap();
+            fs::remove_file(&path).unwrap();
+            let before = FoundFile {
+                path,
+                size: song.file_size + 1,
+                mtime: song.file_mtime,
+                root: 0,
+            };
+
+            let files = read(&test.library.shared, &[before], 0, true, || false).unwrap();
+
+            assert_eq!(files[0].song_id, song.id);
+            assert!(files[0].song.is_none(), "missing: {missing}");
+        }
+    }
+
+    /// No file of an add is left out, so it is there when its disk comes back.
+    #[test]
+    fn a_new_file_that_is_gone_when_it_is_read_is_added_also_when_the_add_looks_again() {
         let test = TestLibrary::new();
-        let path = test.create("a.mp3", b"audio");
-        test.import(test.request(ALL_MEDIA, &["a.mp3"]));
-        let song = songs::get_by_path(&test.reader, &path).unwrap().unwrap();
-        fs::remove_file(&path).unwrap();
-        let before = FoundFile {
-            path,
-            size: song.file_size + 1,
-            mtime: song.file_mtime,
-            root: 0,
-        };
+        for look_again in [false, true] {
+            let gone = FoundFile {
+                path: test.path("gone.mp3"),
+                size: 5,
+                mtime: 7,
+                root: 0,
+            };
 
-        let files = read(&test.library.shared, &[before], 0, true, || false).unwrap();
+            let files = read(&test.library.shared, &[gone], 0, look_again, || false).unwrap();
 
-        assert_eq!(files[0].song_id, song.id);
-        assert!(files[0].song.is_none());
+            let song = files[0].song.as_ref().unwrap();
+            assert_eq!(song.title.as_deref(), Some("gone"));
+            assert_eq!((song.file_size, song.file_mtime), (5, 7));
+        }
     }
 
     #[test]

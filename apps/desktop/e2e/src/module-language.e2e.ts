@@ -15,15 +15,20 @@ const DUTCH = { added: '{count} jingles toegevoegd aan {folder}' };
 const IN_ENGLISH = ['en', '3 jingles added to Intro', 'Drop songs here', 'nowhere'];
 const IN_DUTCH = ['nl', '3 jingles toegevoegd aan Intro', 'Drop songs here', 'nowhere'];
 /** On Linux a language can be chosen apart from the region, which the locale is then for. */
-const RUNS = [
-	{ language: 'en', locale: 'en_US.UTF-8', texts: IN_ENGLISH },
-	{ language: 'nl', locale: 'nl_NL.UTF-8', texts: IN_DUTCH },
-	{ language: 'nl', locale: 'en_US.UTF-8', texts: IN_DUTCH },
-	{ language: 'en', locale: 'nl_NL.UTF-8', texts: IN_ENGLISH }
+const RUNS: { language: string; variables: Record<string, string>; texts: string[] }[] = [
+	{ language: 'en', variables: { LANGUAGE: 'en', LC_ALL: 'en_US.UTF-8' }, texts: IN_ENGLISH },
+	{ language: 'nl', variables: { LANGUAGE: 'nl', LC_ALL: 'nl_NL.UTF-8' }, texts: IN_DUTCH },
+	{ language: 'nl', variables: { LANGUAGE: 'nl', LC_ALL: 'en_US.UTF-8' }, texts: IN_DUTCH },
+	{ language: 'en', variables: { LANGUAGE: 'en', LC_ALL: 'nl_NL.UTF-8' }, texts: IN_ENGLISH },
+	{
+		language: 'en',
+		variables: { LANGUAGE: '', LC_ALL: '', LC_MESSAGES: 'C.UTF-8', LANG: 'nl_NL.UTF-8' },
+		texts: IN_ENGLISH
+	}
 ];
 
-for (const { language, locale, texts } of RUNS) {
-	describe(`the language of the app for a module, with ${language} and ${locale}`, () => {
+for (const { language, variables, texts } of RUNS) {
+	describe(`the language of the app for a module, with ${JSON.stringify(variables)}`, () => {
 		let dataDir: string;
 		let app: RunningApp;
 
@@ -34,7 +39,7 @@ for (const { language, locale, texts } of RUNS) {
 				dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 				app = await startApp({
 					dataDir,
-					environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language, LC_ALL: locale }
+					environment: { STREAMLINE_AUDIO_BACKEND: 'null', ...variables }
 				});
 				const packageFile = path.join(dataDir, 'language.slplugin');
 				await writeFile(

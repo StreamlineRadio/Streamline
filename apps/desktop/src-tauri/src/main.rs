@@ -135,9 +135,9 @@ fn main() {
         SAVE_DEBOUNCE,
     )
     .expect("the layouts load");
-    if let Err(err) = layouts.create_first_run_layout(&first_run::layout_name(
-        &sys_locale::get_locales().collect::<Vec<_>>(),
-    )) {
+    if let Err(err) =
+        layouts.create_first_run_layout(&first_run::layout_name(ui_messages::language()))
+    {
         tracing::warn!(%err, "cannot make the first-run layout");
     }
     lifecycle.on_shutdown(ShutdownStage::Modules, "layouts", {

@@ -388,7 +388,7 @@ pub(crate) mod tests {
         ];
         for (locale, _) in MESSAGE_FILES {
             for key in keys {
-                assert!(!ui_messages::text(&[locale.to_owned()], key).is_empty());
+                assert!(!ui_messages::text(locale, key).is_empty());
             }
         }
     }

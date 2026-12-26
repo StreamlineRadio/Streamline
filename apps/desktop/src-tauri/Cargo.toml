@@ -31,7 +31,6 @@ specta = "=2.0.0-rc.29"
 specta-typescript = "=0.0.16"
 streamline-db = { path = "../../../crates/db" }
 streamline-dev-inspect = { path = "../../../crates/dev-inspect" }
-sys-locale = "0.3"
 tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
@@ -47,6 +46,9 @@ open = "5"
 webkit2gtk = { version = "3", features = ["v2_40"] }
 # For the feature switches of WebKitGTK 2.42, which `webkit2gtk` doesn't have.
 webkit2gtk-sys = { version = "3", features = ["v2_42"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sys-locale = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }

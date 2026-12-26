@@ -65,7 +65,7 @@ fn end_and_start_again(
     handover: &Handover,
     question: impl FnOnce(&Texts) -> &String,
 ) {
-    let texts = Texts::of_the_user();
+    let texts = Texts::in_language(ui_messages::language());
     let ask = || {
         let answer = show_message(MessageLevel::Warning, question(&texts), texts.buttons());
         texts.says_to_end_it(&answer)
@@ -160,9 +160,8 @@ struct Texts {
 }
 
 impl Texts {
-    /// `preferred` is the user's languages, best first.
-    fn in_language(preferred: &[String]) -> Self {
-        let text = |key| ui_messages::text(preferred, key);
+    fn in_language(language: &str) -> Self {
+        let text = |key| ui_messages::text(language, key);
         Self {
             not_answering: text("already_running_not_answering"),
             window_hangs: text("already_running_window_hangs"),
@@ -171,10 +170,6 @@ impl Texts {
             cannot_end: text("already_running_cannot_end"),
             cannot_start: text("already_running_cannot_start"),
         }
-    }
-
-    fn of_the_user() -> Self {
-        Self::in_language(&sys_locale::get_locales().collect::<Vec<_>>())
     }
 
     /// The first button is the default one on every OS, so that is Cancel: a key the user meant
@@ -394,14 +389,10 @@ mod tests {
         let _ = release.send(());
     }
 
-    fn languages(tags: &[&str]) -> Vec<String> {
-        tags.iter().map(|tag| (*tag).to_owned()).collect()
-    }
-
     #[test]
     fn every_locale_has_the_texts_of_the_message_boxes() {
         for (locale, _) in crate::ui_messages::MESSAGE_FILES {
-            let texts = Texts::in_language(&languages(&[locale]));
+            let texts = Texts::in_language(locale);
 
             for text in [
                 &texts.not_answering,
@@ -419,8 +410,8 @@ mod tests {
 
     #[test]
     fn the_message_is_in_the_language_of_the_user_and_says_what_stops() {
-        let english = Texts::in_language(&languages(&["en-US"]));
-        let dutch = Texts::in_language(&languages(&["nl-NL"]));
+        let english = Texts::in_language("en");
+        let dutch = Texts::in_language("nl");
 
         assert_eq!(
             [
@@ -454,7 +445,7 @@ mod tests {
 
     #[test]
     fn cancel_is_the_default_button_and_only_the_other_one_ends_the_app() {
-        let texts = Texts::in_language(&languages(&["en"]));
+        let texts = Texts::in_language("en");
 
         let MessageButtons::OkCancelCustom(first, second) = texts.buttons() else {
             panic!("the message box has other buttons");

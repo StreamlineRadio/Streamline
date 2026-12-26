@@ -1,10 +1,12 @@
 //! The logic of a small plugin. It counts the songs that the decks play, says hello to whoever asks,
-//! and pauses all decks at once.
+//! and pauses all decks at once. The user chooses how it says hello, and after how many songs it shows
+//! a message.
 
 use exports::com_example::hello::commands;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use streamline_sdk::messages::{self, Kind};
 use streamline_sdk::state::{self, Followed, Message, StateError};
-use streamline_sdk::{CallError, Module, deck};
+use streamline_sdk::{CallError, Module, deck, log, settings};
 
 // Makes the trait `commands::Guest` from the WIT file, and `export!` for the end of this file.
 streamline_sdk::generate!({
@@ -22,6 +24,15 @@ const HELLO: &str = "com.example:hello@1";
 struct Hello {
     decks: Followed<deck::State>,
     songs_played: u32,
+    settings: Settings,
+}
+
+/// The settings in the manifest.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    greeting: String,
+    message_every: u32,
 }
 
 /// The state that others see, as `record fields` of the WIT file has it.
@@ -37,20 +48,40 @@ impl Module for Hello {
         let hello = Hello {
             decks: Followed::new(deck::INTERFACE),
             songs_played: 0,
+            settings: Settings::read(),
         };
         hello.show();
         hello
     }
 
     fn receive(&mut self, message: Message) {
-        // A deck that shows something else than a deck should is left out.
-        let _ = self.decks.apply(&message);
+        if let Err(error) = self.decks.apply(&message) {
+            log::warn(format_args!("a deck is left out: {error}"));
+        }
         if let Message::Event(event) = &message
             && let Some(deck::Event::Ended { .. }) = deck::Event::read(event)
         {
             self.songs_played += 1;
             self.show();
+            if self
+                .songs_played
+                .is_multiple_of(self.settings.message_every)
+            {
+                let text = format!("{} songs played so far.", self.songs_played);
+                // It is only nice to know, so nothing happens when the app doesn't show it.
+                let _ = messages::show(Kind::Info, &text);
+            }
         }
+    }
+
+    fn settings_changed(&mut self) {
+        self.settings = Settings::read();
+    }
+}
+
+impl Settings {
+    fn read() -> Self {
+        settings::read().expect("the struct has what the manifest has")
     }
 }
 
@@ -58,8 +89,8 @@ impl Hello {
     fn show(&self) {
         let songs_played = self.songs_played;
         match state::publish(HELLO, &Shown { songs_played }) {
-            // The user can turn the plugin off at any moment, and then its interface is gone too.
-            Ok(()) | Err(StateError::NotRunning | StateError::UnknownInterface(_)) => {}
+            // The user can turn the plugin off at any moment.
+            Ok(()) | Err(StateError::NotRunning) => {}
             Err(error) => panic!("the state doesn't fit the WIT file: {error}"),
         }
     }
@@ -70,8 +101,8 @@ impl Hello {
         }
         state::emit(HELLO, "greeted", &name)?;
         Ok(format!(
-            "Hello {name}! {} songs played so far.",
-            self.songs_played
+            "{} {name}! {} songs played so far.",
+            self.settings.greeting, self.songs_played
         ))
     }
 

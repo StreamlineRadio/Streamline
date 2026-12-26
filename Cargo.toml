@@ -4,6 +4,7 @@ members = [
 	"apps/desktop/src-tauri",
 	"crates/*",
 	"dev/test-module",
+	"dev/test-module/background",
 	"dev/test-module/guest",
 	"dev/test-module/librarian",
 	"dev/test-module/peer",

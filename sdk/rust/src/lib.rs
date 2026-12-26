@@ -2,7 +2,8 @@
 //!
 //! A plugin is a type that implements [`Module`], which [`module!`] makes the logic of the crate.
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
-//! [`library`] and [`now_playing_source`]. [`generate!`] is for the commands of its own.
+//! [`library`] and [`now_playing_source`]. [`generate!`] is for the commands of its own. For itself it
+//! has [`log`], [`settings`], [`timers`], [`messages`] and its [`instance_id`].
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.
@@ -20,9 +21,16 @@ pub mod bindings {
             package streamline:sdk;
             world sdk {
                 import streamline:host/state@1.0.0;
+                import streamline:host/log@1.0.0;
+                import streamline:host/instance@1.0.0;
+                import streamline:host/settings@1.0.0;
+                import streamline:host/timers@1.0.0;
+                import streamline:host/messages@1.0.0;
                 import streamline:deck/client@1.0.0;
                 import streamline:library/client@1.0.0;
                 export streamline:host/subscriber@1.0.0;
+                export streamline:host/settings-listener@1.0.0;
+                export streamline:host/timer-listener@1.0.0;
             }
         ",
         generate_all,
@@ -34,10 +42,17 @@ pub mod bindings {
 
 pub mod deck;
 pub mod library;
+pub mod log;
+pub mod messages;
 mod module;
 pub mod now_playing_source;
+pub mod settings;
 pub mod state;
+pub mod timers;
 
+/// The id of this instance, as others see it: that of its window. An instance that is there for all
+/// windows of the plugin, or that has no window, has the id of the plugin.
+pub use bindings::streamline::host::instance::id as instance_id;
 pub use bindings::streamline::host::types::CallError;
 pub use module::Module;
 
@@ -48,7 +63,9 @@ include!(concat!(env!("OUT_DIR"), "/generate.rs"));
 pub mod __private {
     pub use wit_bindgen;
 
+    pub use crate::bindings::exports::streamline::host::settings_listener::Guest as SettingsListener;
     pub use crate::bindings::exports::streamline::host::subscriber::Guest as Subscriber;
+    pub use crate::bindings::exports::streamline::host::timer_listener::Guest as TimerListener;
     pub use crate::bindings::streamline::host::types;
     pub use crate::module::{Running, ask_for_the_start};
 }

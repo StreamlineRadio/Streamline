@@ -191,6 +191,7 @@ fn main() {
         },
         &streamline_db::open(&paths.db()).expect("the database opens"),
         &layouts,
+        &window_defaults,
         &paths.plugins(),
     );
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
@@ -446,9 +447,11 @@ fn start_modules(
     parts: LifecycleParts,
     db_reader: &streamline_db::Connection,
     layouts: &Layouts,
+    window_defaults: &WindowDefaults,
     plugins_folder: &Path,
 ) -> Arc<ModuleLifecycle> {
     let modules = ModuleLifecycle::new(parts, db_reader).expect("the module switches load");
+    module_switches::follow_defaults(&modules, window_defaults);
     module_switches::follow_layout(&modules, layouts);
     let installed = InstalledPackage::list(db_reader, plugins_folder)
         .inspect_err(|err| tracing::warn!(%err, "can't read the installed plugins"));

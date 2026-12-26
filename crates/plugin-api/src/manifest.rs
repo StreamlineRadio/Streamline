@@ -9,6 +9,7 @@ use std::str::FromStr;
 use semver::{Version, VersionReq};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use url::Url;
 
 use crate::text::{check_line, shows_every_character};
@@ -144,6 +145,40 @@ pub enum SettingKind {
     /// One line of `max_length` characters at most. It is not for a password: the app keeps and
     /// shows it as it is.
     Text { default: String, max_length: u32 },
+}
+
+impl SettingKind {
+    /// Whether a setting of this kind can have the value. The settings dialog has the same rules, and
+    /// one that was saved before an update of the module may not fit any more.
+    pub fn takes(&self, value: &Value) -> bool {
+        match self {
+            SettingKind::Switch { .. } => value.is_boolean(),
+            SettingKind::Number {
+                minimum,
+                maximum,
+                step,
+                ..
+            } => value.as_f64().is_some_and(|number| {
+                (*minimum..=*maximum).contains(&number) && is_on_step(number, *minimum, *step)
+            }),
+            SettingKind::Choice { choices, .. } => value
+                .as_str()
+                .is_some_and(|text| choices.iter().any(|choice| choice.value == text)),
+            SettingKind::Text { max_length, .. } => value.as_str().is_some_and(|text| {
+                !text.contains(['\n', '\r']) && text.chars().count() <= *max_length as usize
+            }),
+        }
+    }
+
+    pub fn default_value(&self) -> Value {
+        match self {
+            SettingKind::Switch { default } => (*default).into(),
+            SettingKind::Number { default, .. } => (*default).into(),
+            SettingKind::Choice { default, .. } | SettingKind::Text { default, .. } => {
+                default.as_str().into()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1015,6 +1050,40 @@ default = ""
     }
 
     #[test]
+    fn a_setting_takes_its_default_and_what_the_user_can_choose() {
+        let numbers: Vec<Value> = [-12.0, 0.5, 12.0].map(Value::from).to_vec();
+        for (fields, taken, refused) in [
+            (SWITCH, vec![true.into()], vec![1.into(), "true".into()]),
+            (NUMBER, numbers, vec![(-13).into(), 13.into(), "0".into()]),
+            (
+                CHOICE,
+                vec!["artist".into()],
+                vec!["Artist".into(), 0.into()],
+            ),
+            (
+                TEXT,
+                vec!["".into(), "\u{1f3b5}\u{e9}abc".into()],
+                vec!["Hello!".into(), "a\nb".into(), "a\rb".into(), true.into()],
+            ),
+        ] {
+            let manifest = Manifest::parse(&with_setting(fields)).unwrap();
+            let kind = &manifest.settings[0].kind;
+
+            assert!(kind.takes(&kind.default_value()), "{fields}");
+            for value in taken {
+                assert!(kind.takes(&value), "{value} in {fields}");
+            }
+            for value in refused.into_iter().chain([Value::Null]) {
+                assert!(!kind.takes(&value), "{value} in {fields}");
+            }
+        }
+        let tenths = with_setting(&changed(NUMBER, "step", "0.1"));
+        let tenths = &Manifest::parse(&tenths).unwrap().settings[0].kind;
+        assert!(tenths.takes(&0.3.into()));
+        assert!(!tenths.takes(&0.35.into()));
+    }
+
+    #[test]
     fn a_default_has_to_fit_its_setting() {
         for (fields, default, expected) in [
             (
@@ -1372,7 +1441,7 @@ default = ""
 
     #[test]
     fn a_module_for_another_host_api_is_told_so_before_anything_else() {
-        for range in ["^2.0.0", "^1.1", "<1.0.0", "=1.0.1", "^0.9"] {
+        for range in ["^2.0.0", "^1.2", "<1.1.0", "=1.0.0", "^0.9"] {
             let manifest = WINDOW.replace("^1.0.0", range);
             let expected = Err(ManifestError::HostApi {
                 needed: VersionReq::parse(range).unwrap(),
@@ -1386,7 +1455,7 @@ default = ""
         }
         assert_refused(
             &WINDOW.replace("^1.0.0", "^2.0.0"),
-            &["host API ^2.0.0", "1.0.0"],
+            &["host API ^2.0.0", "1.1.0"],
         );
     }
 
@@ -1402,8 +1471,8 @@ default = ""
             ">=1.0.0, <3.0.0",
             "1",
             "1.*",
-            "~1.0",
-            "=1.0.0",
+            "~1.1",
+            "=1.1.0",
             "<=1",
             "<2",
             ">=0.9.0, <2.0.0",

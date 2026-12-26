@@ -108,8 +108,11 @@ export class Session {
 		await send('POST', `${this.#url}/element/${element[ELEMENT_KEY]}/value`, { text });
 	}
 
-	/** Moves the mouse pointer to `to`, in viewport pixels, in steps and with no button pressed. */
-	async movePointer(to: { x: number; y: number }): Promise<void> {
+	/**
+	 * Moves the mouse pointer to `to`, in viewport pixels, with no button pressed. It goes in steps,
+	 * or in one when it takes no time.
+	 */
+	async movePointer(to: { x: number; y: number }, durationMs = 300): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{
@@ -117,11 +120,45 @@ export class Session {
 					id: 'mouse',
 					parameters: { pointerType: 'mouse' },
 					actions: [
-						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+						{ type: 'pointerMove', duration: durationMs, x: Math.round(to.x), y: Math.round(to.y) }
 					]
 				}
 			]
 		});
+	}
+
+	/**
+	 * Moves the mouse pointer to `to`, in viewport pixels, and keeps it there while `action` runs. The
+	 * mouse of the display can also move into the page, see `drag`, and until `action` is done the
+	 * page drops what comes from any other place.
+	 */
+	async withPointerAt(to: { x: number; y: number }, action: () => Promise<void>): Promise<void> {
+		const [x, y] = [Math.round(to.x), Math.round(to.y)];
+		const types = ['over', 'enter', 'move', 'out', 'leave'].flatMap((what) => [
+			`pointer${what}`,
+			`mouse${what}`
+		]);
+		await this.executeScript(
+			`const [x, y, types] = arguments;
+			window.dropOtherPlaces = (event) => {
+				if (event.clientX !== x || event.clientY !== y) event.stopImmediatePropagation();
+			};
+			for (const type of types) window.addEventListener(type, window.dropOtherPlaces, true);
+			return null;`,
+			x,
+			y,
+			types
+		);
+		try {
+			await this.movePointer(to, 0);
+			await action();
+		} finally {
+			await this.executeScript(
+				`for (const type of arguments[0]) window.removeEventListener(type, window.dropOtherPlaces, true);
+				return null;`,
+				types
+			);
+		}
 	}
 
 	/**

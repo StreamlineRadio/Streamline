@@ -266,6 +266,17 @@ fn only_the_main_window_closes_toasts() {
     assert!(denied.to_string().contains("not allowed"), "{denied}");
 }
 
+/// Those of the modules without a window.
+#[test]
+fn only_the_main_window_closes_the_messages_of_modules() {
+    let command = "module_message_close";
+    // No arguments, so the command itself refuses it, but the ACL does not.
+    let refused = invoke_from("main", command).expect_err("it has no arguments");
+    assert!(!refused.to_string().contains("not allowed"), "{refused}");
+    let denied = invoke_from("module-wall-1", command).expect_err("a pop-out closed a message");
+    assert!(denied.to_string().contains("not allowed"), "{denied}");
+}
+
 #[test]
 fn main_window_may_answer_dialogs() {
     for command in ["dialog_answer", "dialog_shown"] {

@@ -1,0 +1,110 @@
+// `streamline:host` as it was in version 1.0.0 of the host API. It never changes: the peer is built
+// with it, so the tests with the peer show that a plugin from then still runs.
+package streamline:host@1.0.0;
+
+/// What every interface between modules uses.
+interface types {
+	/// Why a command to another module has no result.
+	variant call-error {
+		/// The other instance doesn't exist, has crashed or was stopped.
+		unavailable,
+		/// Too many calls wait for the other instance. Later there may be room.
+		busy,
+		/// The other instance waits for this one, itself or through others. Waiting for it would
+		/// never end.
+		circular,
+		/// The caller may not do this.
+		denied,
+		/// The other module has an older version of the interface, without this command, or
+		/// doesn't have the interface at all.
+		unsupported,
+		/// The arguments or the result take more than 1 MiB.
+		too-large,
+		/// The other module refused, with its reason.
+		failed(string),
+	}
+}
+
+/// What modules show each other. Every value is a JSON text.
+interface state {
+	record field {
+		name: string,
+		value: string,
+	}
+
+	/// An instance of a module, with one of the interfaces that it implements.
+	record source {
+		instance: string,
+		%interface: string,
+	}
+
+	record entry {
+		source: source,
+		fields: list<field>,
+	}
+
+	record event {
+		source: source,
+		name: string,
+		payload: string,
+	}
+
+	variant message {
+		/// All there is. It replaces everything that came before, and events may be lost.
+		snapshot(list<entry>),
+		/// The fields that changed. For a source that is new it may have none.
+		patch(entry),
+		/// The source is gone.
+		removed(source),
+		event(event),
+		/// The latest value of a live field. It comes at most 30 times a second.
+		live(entry),
+	}
+
+	/// The texts are the name of the interface, the field or the event that it is about.
+	variant state-error {
+		/// The manifest doesn't allow it. A module may read and publish what it `implements`, and
+		/// read what it `requires`.
+		denied(string),
+		/// This version of the app has no such interface.
+		unknown-interface(string),
+		unknown-field(string),
+		unknown-event(string),
+		/// The value is no JSON, or not of the type that the field has.
+		wrong-type(string),
+		/// All that an instance shows may be 1 MiB together, and so may the payload of an event.
+		too-large,
+		/// This instance is still starting, or was stopped. By its first command or the first
+		/// call to `receive` it runs.
+		not-running,
+	}
+
+	/// The sources that this instance may read, its own among them.
+	%list: func() -> list<source>;
+	/// Follows the state of all sources with these interfaces, and takes the place of the
+	/// previous subscription. It starts with a snapshot. The module gets everything through
+	/// `subscriber`, which it has to export.
+	///
+	/// Of an interface that the module implements and doesn't require, it only gets its own.
+	subscribe: func(interfaces: list<string>) -> result<_, state-error>;
+	/// Changes fields of the state of this instance. They go out together, or none of them does.
+	publish: func(%interface: string, changes: list<field>) -> result<_, state-error>;
+	/// Sends an event to the modules that are subscribed right now.
+	emit: func(%interface: string, event: string, payload: string) -> result<_, state-error>;
+}
+
+/// What a module exports to get the state that it is subscribed to.
+interface subscriber {
+	use state.{message};
+
+	/// The next messages, in order. None is ever missing in between: a module that falls too far
+	/// behind gets a snapshot instead of all that it missed. One that is too large for one call
+	/// comes without entries, and with a patch for each of them after it. A live value is never
+	/// older than the messages before it.
+	receive: func(messages: list<message>);
+}
+
+world module {
+	import state;
+	export subscriber;
+}

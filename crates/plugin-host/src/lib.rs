@@ -8,6 +8,7 @@
 //! [`UiFiles`] of the modules in [`ModuleUis`]. The [`ModuleLifecycle`] brings these together: it
 //! decides which modules run, and says in the store how they do.
 
+mod allowance;
 mod arguments;
 #[cfg(test)]
 mod brought_interfaces_tests;
@@ -19,7 +20,11 @@ mod description;
 mod discovery;
 mod host_api;
 mod lifecycle;
+mod log_budget;
 mod logic;
+mod module_log;
+mod module_messages;
+mod module_settings;
 mod module_state;
 mod modules;
 mod names;
@@ -34,10 +39,12 @@ mod switches;
 #[cfg(test)]
 mod test_package;
 mod thread_time;
+mod timers;
 mod ui_files;
 pub mod ui_protocol;
 mod ui_reader;
 mod unpack_cache;
+mod wasi;
 
 pub use bundled::{Bundled, BundledError};
 pub use commands::{AppAnswer, AppCommand, AppCommands, CommandError};
@@ -51,6 +58,7 @@ pub use lifecycle::{
     SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
+pub use module_messages::{MODULE_MESSAGES_INTERFACE, ModuleMessage, ModuleMessages};
 pub use module_state::MAX_STATE_BYTES;
 pub use modules::{Module, Modules, Sender};
 pub use package::{Package, PackageError};

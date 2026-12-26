@@ -63,6 +63,7 @@ streamline-test-module = { path = "../../../dev/test-module" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+zip = { version = "9", default-features = false }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

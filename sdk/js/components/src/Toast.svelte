@@ -21,6 +21,9 @@
 		onAction?: () => void;
 		/** Small text over the full width, at most 2 lines, with an arrow that opens the rest. */
 		compact?: boolean;
+		/** The toast is in a stack that grows upward. Its buttons are then at the bottom, where they keep
+		 * their place when the whole message opens. */
+		growsUpward?: boolean;
 		/** What the close button is called, for a toast whose X does something other than dismiss. */
 		closeLabel?: string;
 		/** The owner holds the countdown, as the pointer does. It starts over from the full time when it lets go. */
@@ -36,6 +39,7 @@
 		actionLabel,
 		onAction,
 		compact = false,
+		growsUpward = false,
 		closeLabel,
 		hold = false,
 		renewed = 0
@@ -214,7 +218,12 @@
 			aria-label={m.toast_whole_message()}
 			aria-expanded={opened}
 			aria-controls={messageId}
-			class="flex h-5 w-5 shrink-0 items-center justify-center {buttonMargin} {style.close}"
+			class={[
+				'flex h-5 w-5 shrink-0 items-center justify-center',
+				{ 'self-end': growsUpward },
+				buttonMargin,
+				style.close
+			]}
 		>
 			<span class={['flex', { 'rotate-180': opened }]}>
 				<FontAwesomeIcon icon={faChevronDown} />
@@ -228,6 +237,7 @@
 		class={[
 			'relative flex shrink-0 items-center justify-center',
 			compact ? 'h-5 w-5' : 'h-6 w-6',
+			{ 'self-end': growsUpward },
 			buttonMargin,
 			style.close
 		]}

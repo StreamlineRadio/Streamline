@@ -514,6 +514,21 @@ describe('Toast', () => {
 			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
 		});
 
+		it('has its buttons at the bottom in a stack that grows upward, where they keep their place', async () => {
+			layOut(4, 2);
+			render(Toast, {
+				message: longText,
+				type: 'info',
+				onClose: vi.fn(),
+				compact: true,
+				growsUpward: true
+			});
+			await tick();
+
+			expect(arrow()).toHaveClass('self-end');
+			expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveClass('self-end');
+		});
+
 		it('looks again when the toast gets wider or narrower', async () => {
 			layOut(2, 2);
 			renderCompact();

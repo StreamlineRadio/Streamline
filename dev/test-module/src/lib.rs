@@ -1,5 +1,5 @@
-//! The logic of modules, for tests that need a real one. The sources of six are in the folders next to
-//! this one, and the seventh is the example of the SDK. The build script compiles them, so no binary is
+//! The logic of modules, for tests that need a real one. The sources of seven are in the folders next to
+//! this one, and the eighth is the example of the SDK. The build script compiles them, so no binary is
 //! committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
@@ -13,7 +13,7 @@ pub const GATE: &str = "test:module/gate@1.0.0";
 
 /// A WASM component that talks with other modules. It implements `test:notes@1` and
 /// `test:relay@1`, calls the second one of others, and imports [`PEER_GATE`] and the host API.
-/// `peer/wit` says what its commands do.
+/// `peer/wit` says what its commands do. It is built for host API 1.0.0, as a plugin from then is.
 pub const PEER_WASM: &[u8] = include_bytes!(env!("TEST_PEER_WASM"));
 
 /// The interface that the tests have to give to the peer.
@@ -43,6 +43,11 @@ pub const WALL_WASM: &[u8] = include_bytes!(env!("TEST_WALL_WASM"));
 
 /// What a package with that component has in `interfaces/`.
 pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");
+
+/// A WASM component that uses what the host gives a module for itself, such as the log and the timers.
+/// It implements `test:background@1`, has the SDK and imports only the host API. The match in
+/// `background/src/lib.rs` says what its one command does.
+pub const BACKGROUND_WASM: &[u8] = include_bytes!(env!("TEST_BACKGROUND_WASM"));
 
 /// The example of the SDK, `sdk/examples/hello-module`, which plugin authors start from.
 pub const HELLO_WASM: &[u8] = include_bytes!(env!("HELLO_MODULE_WASM"));

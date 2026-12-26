@@ -265,12 +265,13 @@ mod tests {
             &self,
             deck_id: &str,
             what: &str,
-            condition: impl Fn(&Map<String, Value>) -> bool,
+            condition: impl Fn(&Value) -> bool,
         ) -> Map<String, Value> {
             let deadline = Instant::now() + WAIT;
             loop {
                 let shown = self.shown(deck_id, DECK_INTERFACE).unwrap_or_default();
-                if condition(&shown) {
+                // The first snapshot can still be on its way, and then every field is null.
+                if condition(&Value::Object(shown.clone())) {
                     return shown;
                 }
                 assert!(Instant::now() < deadline, "no {what}: {shown:?}");

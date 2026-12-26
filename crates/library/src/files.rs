@@ -250,7 +250,7 @@ fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Upda
 
 /// Opens the file, and returns its size and modification time. A path that is not a file, such as
 /// a folder, fails like a file that is not there.
-fn open_file(path: &str) -> io::Result<(i64, i64)> {
+pub(crate) fn open_file(path: &str) -> io::Result<(i64, i64)> {
     // The metadata comes first: opening a pipe would wait for the other end.
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {

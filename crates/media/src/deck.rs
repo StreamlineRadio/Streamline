@@ -31,9 +31,6 @@ const SONG_THREAD: &str = "deck-song";
 /// do that (`song_file`). The deck leaves the others to end when their file answers, and starts no
 /// load while this many of them still hang.
 const MAX_ABANDONED_READS: usize = 64;
-/// It starts no load for a module while this many hang. The rest is for the loads of the user, which
-/// modules can't have the deck refuse this way.
-const MAX_ABANDONED_READS_FOR_MODULES: usize = MAX_ABANDONED_READS / 2;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// A seek holds the read gate for this long at most: its file hangs, such as one on a share that
@@ -58,7 +55,7 @@ pub enum DeckEvent {
         path: PathBuf,
         /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
         duration: Option<Duration>,
-        /// The tags of the file, for a load with [`LoadOptions::metadata`].
+        /// The tags of the file, for a [`Deck::load_with_metadata`].
         metadata: Option<Metadata>,
     },
     /// The file didn't load, and the deck is as it was: a song that was playing plays on. A file
@@ -108,22 +105,8 @@ enum Command {
 struct Load {
     load_id: u64,
     path: PathBuf,
-    options: LoadOptions,
-}
-
-/// What a load does besides the usual.
-#[derive(Default)]
-pub struct LoadOptions {
-    /// Exact seeks in the song start from the seek points that the analysis pass found, which makes
-    /// them fast in a long MP3. The points have to be those of this file as it is now. Ones that
-    /// don't fit it are not used, and the seek is as slow as without them.
-    pub seek_points: Option<Arc<SeekPoints>>,
-    /// Reads the tags of the file too, which come with [`DeckEvent::Loaded`]. The limit of the load
-    /// is for the tags and the song together.
-    pub metadata: bool,
-    /// A module asked for it. While many files hang it fails as [`LoadError::Busy`] sooner than a
-    /// load of the user, so those keep room.
-    pub for_module: bool,
+    seek_points: Option<Arc<SeekPoints>>,
+    with_metadata: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -270,16 +253,39 @@ impl Deck {
     /// the song it has until the new one is ready, and keeps it when the load fails. A load whose
     /// file hangs fails after 10 s.
     pub fn load(&self, path: impl Into<PathBuf>) -> u64 {
-        self.load_with(path, LoadOptions::default())
+        self.send_load(path.into(), None, false)
     }
 
-    /// Like [`Deck::load`], with options.
-    pub fn load_with(&self, path: impl Into<PathBuf>, options: LoadOptions) -> u64 {
+    /// Like [`Deck::load`], and reads the tags of the file, which come with [`DeckEvent::Loaded`].
+    /// The 10 s are for the tags and the song together.
+    pub fn load_with_metadata(&self, path: impl Into<PathBuf>) -> u64 {
+        self.send_load(path.into(), None, true)
+    }
+
+    /// Like [`Deck::load`], and exact seeks in the song start from the seek points that the
+    /// analysis pass found, which makes them fast in a long MP3. The points have to be those of
+    /// this file as it is now. Ones that don't fit it are not used, and the seek is as slow as
+    /// without them.
+    pub fn load_with_seek_points(
+        &self,
+        path: impl Into<PathBuf>,
+        seek_points: Arc<SeekPoints>,
+    ) -> u64 {
+        self.send_load(path.into(), Some(seek_points), false)
+    }
+
+    fn send_load(
+        &self,
+        path: PathBuf,
+        seek_points: Option<Arc<SeekPoints>>,
+        with_metadata: bool,
+    ) -> u64 {
         let load_id = self.loads_started.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Command::Load(Load {
             load_id,
-            path: path.into(),
-            options,
+            path,
+            seek_points,
+            with_metadata,
         }));
         load_id
     }
@@ -833,7 +839,7 @@ impl DeckThread {
     /// on a share that doesn't answer, mustn't silence it. `None` when a newer load or a stop
     /// cancelled the load. A load that is not ready at `gives_up_at` fails. A thread that hangs in a
     /// read is left to end when the read does, and while `MAX_ABANDONED_READS` run, a load fails at
-    /// once as `Busy`. One for a module does that from `MAX_ABANDONED_READS_FOR_MODULES` on.
+    /// once as `Busy`.
     fn start(
         &mut self,
         load: Load,
@@ -841,12 +847,7 @@ impl DeckThread {
     ) -> Option<Result<Started<Playing>, LoadError>> {
         // The load before this one has been answered or cancelled, so every load thread is one of
         // a read the deck no longer waits for.
-        let most = if load.options.for_module {
-            MAX_ABANDONED_READS_FOR_MODULES
-        } else {
-            MAX_ABANDONED_READS
-        };
-        if self.shared.load_threads.load(Ordering::Relaxed) >= most {
+        if self.shared.load_threads.load(Ordering::Relaxed) >= MAX_ABANDONED_READS {
             return Some(Err(LoadError::Busy));
         }
         let counted = LoadThread::count(&self.shared);
@@ -1149,8 +1150,7 @@ fn decode_start(
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Option<Started<SongFile>>, LoadError> {
     let metadata = load
-        .options
-        .metadata
+        .with_metadata
         .then(|| metadata_of(&load.path, opener(&load.path, cancelled)));
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
@@ -1159,7 +1159,7 @@ fn decode_start(
     let mut song = SongFile {
         path: load.path,
         cancelled: Arc::clone(cancelled),
-        seek_points: load.options.seek_points,
+        seek_points: load.seek_points,
         converter: ToEngineFormat::new(source.sample_rate),
         source,
         decoded_all: false,
@@ -1537,13 +1537,7 @@ mod tests {
         });
         match seek_points {
             Some(seek_points) => {
-                deck.load_with(
-                    song,
-                    LoadOptions {
-                        seek_points: Some(seek_points),
-                        ..LoadOptions::default()
-                    },
-                );
+                deck.load_with_seek_points(song, seek_points);
             }
             None => {
                 deck.load(song);
@@ -2116,7 +2110,7 @@ mod tests {
         let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
         let (deck, mut output, pipe) = deck_with_a_pipe(directory.path(), Arc::new(Instant::now));
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        deck.load_with(&pipe.path, with_metadata());
+        deck.load_with_metadata(&pipe.path);
         wait_until(|| load_threads() == 1, "the load of the pipe never started");
 
         let fine_load = deck.load(&fine);
@@ -2383,59 +2377,6 @@ mod tests {
         wait_until(|| load_threads() == 0, "the load threads did not end");
     }
 
-    fn with_metadata() -> LoadOptions {
-        LoadOptions {
-            metadata: true,
-            ..LoadOptions::default()
-        }
-    }
-
-    #[test]
-    fn modules_leave_half_of_the_reads_that_can_hang_to_the_user() {
-        let for_module = || LoadOptions {
-            for_module: true,
-            ..LoadOptions::default()
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
-        let fine = fixture_copy(directory.path(), "flac.flac", "fine.flac");
-        let (deck, mut output, hang) = deck_with_hung_files(Duration::ZERO);
-        for running in 1..=32 {
-            deck.load_with(&hung, for_module());
-            hang.wait_for_hung_reads(running);
-        }
-
-        for _ in 0..2 {
-            let refused = deck.load_with(&fine, for_module());
-            assert_eq!(
-                next_event(&deck, &mut output),
-                DeckEvent::LoadFailed {
-                    load_id: refused,
-                    path: fine.clone(),
-                    reason: LoadError::Busy,
-                }
-            );
-        }
-        for running in 33..=64 {
-            deck.load(&hung);
-            hang.wait_for_hung_reads(running);
-        }
-
-        drop(hang);
-        // The last one of the user.
-        assert!(matches!(
-            next_event(&deck, &mut output),
-            DeckEvent::Loaded { path, .. } if path == hung
-        ));
-        let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
-        wait_until(|| load_threads() == 0, "the load threads did not end");
-        let of_a_module = deck.load_with(&fine, for_module());
-        assert!(matches!(
-            next_event(&deck, &mut output),
-            DeckEvent::Loaded { load_id, .. } if load_id == of_a_module
-        ));
-    }
-
     /// The failure of a load of `path` that hung for longer than the limit.
     fn gave_up(load_id: u64, path: &Path) -> DeckEvent {
         DeckEvent::LoadFailed {
@@ -2570,7 +2511,7 @@ mod tests {
         let (deck, mut output, hang, _) = play_with_hung_files(directory.path());
         let load_threads = || deck.shared.load_threads.load(Ordering::Relaxed);
 
-        let hung_load = deck.load_with(&hung, with_metadata());
+        let hung_load = deck.load_with_metadata(&hung);
         hang.wait_for_hung_reads(1);
         hang.pass(LOAD_LIMIT);
         assert_eq!(next_event(&deck, &mut output), gave_up(hung_load, &hung));
@@ -2607,7 +2548,7 @@ mod tests {
         )
         .unwrap();
 
-        let load = deck.load_with(&song, with_metadata());
+        let load = deck.load_with_metadata(&song);
         hang.wait_for_hung_reads(1);
         hang.pass(Duration::from_secs(6));
         go_on.send(()).unwrap();

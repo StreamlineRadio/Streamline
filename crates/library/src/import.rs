@@ -31,7 +31,7 @@ use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::files::until_written;
+use crate::files::{open_file, until_written};
 use crate::folders::{FolderLine, free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
@@ -857,39 +857,44 @@ struct BatchFile {
     song: Option<Song>,
 }
 
-/// The files of `chunk`, with the tags read of those that are new or changed since they were
-/// added. `None` once the add halts.
+/// The files of `chunk` until it `has_to_stop`, with the tags read of those that are new or changed
+/// since they were added. `look_again` is for files that were found too long ago to go by the size
+/// and mtime they had.
 fn read(
     shared: &Shared,
     chunk: &[FoundFile],
     added_at: i64,
-    mut may_go_on: impl FnMut() -> bool,
-) -> Result<Option<Vec<BatchFile>>, Error> {
+    look_again: bool,
+    has_to_stop: impl Fn() -> bool,
+) -> Result<Vec<BatchFile>, Error> {
     let known = known_songs(shared, chunk)?;
     let mut files = Vec::with_capacity(chunk.len());
     for file in chunk {
-        if !may_go_on() {
-            return Ok(None);
+        if has_to_stop() {
+            break;
         }
-        let unchanged = known
-            .get(&file.path)
-            .is_some_and(|song| *song == (file.size, file.mtime, false));
+        let known = known.get(&file.path).copied();
+        let (size, mtime) = if look_again {
+            // One that is gone stays as the library has it.
+            shared
+                .read_gate
+                .read(|| open_file(&file.path))
+                .ok()
+                .or(known.map(|(size, mtime, _)| (size, mtime)))
+                .unwrap_or((file.size, file.mtime))
+        } else {
+            (file.size, file.mtime)
+        };
+        let unchanged = known == Some((size, mtime, false));
         files.push(BatchFile {
             path: file.path.clone(),
             root: file.root,
-            song_id: song_id(&file.path, file.size, file.mtime),
-            song: (!unchanged).then(|| {
-                read_song(
-                    &file.path,
-                    file.size,
-                    file.mtime,
-                    added_at,
-                    &shared.read_gate,
-                )
-            }),
+            song_id: song_id(&file.path, size, mtime),
+            song: (!unchanged)
+                .then(|| read_song(&file.path, size, mtime, added_at, &shared.read_gate)),
         });
     }
-    Ok(Some(files))
+    Ok(files)
 }
 
 /// The song for the file as it is on disk: its tags and audio properties are read now.
@@ -1198,6 +1203,8 @@ struct Batches<'a> {
     shared: &'a Shared,
     import_id: i64,
     by_module: bool,
+    /// The user can have changed its files and songs since they were found.
+    made_way: bool,
     halt: &'a Halt<'a>,
     in_flight: VecDeque<InFlight>,
     /// What `done_through` is once every queued batch is written.
@@ -1222,6 +1229,7 @@ impl<'a> Batches<'a> {
             shared,
             import_id: import.id,
             by_module: import.by_module,
+            made_way: false,
             halt,
             in_flight: VecDeque::new(),
             done_through: import.done_through.clone(),
@@ -1238,11 +1246,16 @@ impl<'a> Batches<'a> {
     /// False once the add halts. An add of a module makes way here for those of the user, once what it
     /// read is written, so its songs show and count meanwhile.
     fn may_go_on(&mut self) -> bool {
-        if self.by_module && !self.halt.is_set() && self.shared.imports().waits_of_the_user() {
+        if self.has_to_make_way() {
             self.wait_for_commits();
             make_way(self.shared, self.halt.cancel, self.import_id);
+            self.made_way = true;
         }
         !self.halt.is_set()
+    }
+
+    fn has_to_make_way(&self) -> bool {
+        self.by_module && !self.halt.is_set() && self.shared.imports().waits_of_the_user()
     }
 
     fn outcome(&self) -> Outcome {
@@ -1256,21 +1269,27 @@ impl<'a> Batches<'a> {
     }
 
     /// Reads the files and queues them in batches, until the add halts or a batch was not
-    /// written.
-    fn queue_all(&mut self, files: &[FoundFile]) -> Result<(), Error> {
-        // The last batch also forgets the add, so there is one when nothing is left.
-        let count = files.len().div_ceil(BATCH_SIZE).max(1);
+    /// written. A batch ends early when the add has to make way, so what it read is written before the
+    /// user changes it.
+    fn queue_all(&mut self, mut files: &[FoundFile]) -> Result<(), Error> {
         let added_at = now_millis();
-        for index in 0..count {
-            if !self.may_go_on() || !self.going() {
+        while self.may_go_on() && self.going() {
+            let chunk = &files[..files.len().min(BATCH_SIZE)];
+            let batch_files = read(self.shared, chunk, added_at, self.made_way, || {
+                self.halt.is_set() || self.has_to_make_way()
+            })?;
+            if self.halt.is_set() {
                 break;
             }
-            let chunk = &files[index * BATCH_SIZE..files.len().min((index + 1) * BATCH_SIZE)];
-            let shared = self.shared;
-            let Some(batch_files) = read(shared, chunk, added_at, || self.may_go_on())? else {
+            files = &files[batch_files.len()..];
+            // The last batch also forgets the add, so there is one when nothing is left.
+            let last = files.is_empty();
+            if last || !batch_files.is_empty() {
+                self.add(batch_files, last)?;
+            }
+            if last {
                 break;
-            };
-            self.add(batch_files, index + 1 == count)?;
+            }
         }
         Ok(())
     }
@@ -1391,12 +1410,12 @@ mod tests {
     use streamline_core::store::{StoreMessage, Subscription};
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, FolderChoice, PendingImport, PickedPath};
-    use streamline_db::{Error, GoBackProblem, song_id};
+    use streamline_db::{Error, GoBackProblem, song_id, songs};
     use streamline_media::DeckBusy;
 
     use super::{
-        BATCH_SIZE, BatchFile, Batches, Halt, ImportError, ImportRequest, QUEUED_IMPORTS_LIMIT,
-        path_order,
+        BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
+        QUEUED_IMPORTS_LIMIT, path_order, read,
     };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{
@@ -3358,10 +3377,23 @@ mod tests {
 
     impl ModuleAdd {
         fn start() -> Self {
+            Self::with_songs_of_the_user(&[])
+        }
+
+        /// The user has the files with these numbers already.
+        fn with_songs_of_the_user(numbers: &[usize]) -> Self {
             let test = TestLibrary::new();
             let files: Vec<String> = (0..=10 * BATCH_SIZE)
                 .map(|number| test.create(&format!("module/{number:04}.mp3"), b"audio"))
                 .collect();
+            if !numbers.is_empty() {
+                let paths: Vec<String> = numbers
+                    .iter()
+                    .map(|number| format!("module/{number:04}.mp3"))
+                    .collect();
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                test.import(test.request(ALL_MEDIA, &paths));
+            }
             let subscription = test.subscribe();
             let import_id = import_by_module(&test, "module");
             test.wait_for_imports(&subscription, |imports| has_done(imports, BATCH_SIZE));
@@ -3464,6 +3496,82 @@ mod tests {
         added.sort_by(|path, other| path_order(Path::new(path), Path::new(other)));
         assert_eq!(added, expected);
         assert_eq!(pending(&test), []);
+    }
+
+    /// The add makes way in the middle of a batch: it stops at a file that is new, and has read at
+    /// least one before it that the user has already, or that is new too.
+    #[test]
+    fn songs_that_change_while_an_add_waits_stay_as_the_user_added_them() {
+        let half: Vec<usize> = (0..=10 * BATCH_SIZE).step_by(2).collect();
+        for of_the_user in [&[], &half[..]] {
+            let ModuleAdd {
+                test,
+                files,
+                subscription,
+                busy,
+                ..
+            } = ModuleAdd::with_songs_of_the_user(of_the_user);
+
+            for path in &files {
+                fs::write(path, b"other audio").unwrap();
+            }
+            let request = test.request(ALL_MEDIA, &["module"]);
+            test.library.import(request).unwrap();
+            drop(busy);
+            test.wait_for_imports(&subscription, |imports| {
+                assert!(!in_state(imports, "failed"), "{imports:?}");
+                imports.is_empty()
+            });
+
+            let mut added = test.paths_of(ALL_MEDIA);
+            added.sort_by(|path, other| path_order(Path::new(path), Path::new(other)));
+            assert_eq!(added, files);
+            for path in &files {
+                let song = songs::get_by_path(&test.reader, path).unwrap().unwrap();
+                assert_eq!(song.file_size, b"other audio".len() as i64, "{path}");
+                assert_eq!(song.id, song_id(path, song.file_size, song.file_mtime));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_while_an_add_waits_is_added_as_it_is_then() {
+        let (module_add, _) = ModuleAdd::start().make_way();
+        let ModuleAdd {
+            test,
+            files,
+            subscription,
+            busy,
+            ..
+        } = module_add;
+        let last = files.last().unwrap();
+
+        fs::write(last, b"other audio").unwrap();
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+
+        let song = songs::get_by_path(&test.reader, last).unwrap().unwrap();
+        assert_eq!(song.file_size, b"other audio".len() as i64);
+    }
+
+    #[test]
+    fn a_song_whose_file_is_gone_when_the_add_looks_again_stays_as_the_library_has_it() {
+        let test = TestLibrary::new();
+        let path = test.create("a.mp3", b"audio");
+        test.import(test.request(ALL_MEDIA, &["a.mp3"]));
+        let song = songs::get_by_path(&test.reader, &path).unwrap().unwrap();
+        fs::remove_file(&path).unwrap();
+        let before = FoundFile {
+            path,
+            size: song.file_size + 1,
+            mtime: song.file_mtime,
+            root: 0,
+        };
+
+        let files = read(&test.library.shared, &[before], 0, true, || false).unwrap();
+
+        assert_eq!(files[0].song_id, song.id);
+        assert!(files[0].song.is_none());
     }
 
     #[test]

@@ -27,9 +27,13 @@ const JUMPER = 'com.example.jumper';
 const GREEDY = 'com.example.greedy';
 const TAKER = 'com.example.taker';
 const WAITING = 'com.example.waiting';
+const SLOW = 'com.example.slow';
 const LONG_NAME = 'test.long-name';
 const PAGE_HEIGHT = 120;
 const EMPTY_PAGE = 'export const mount = () => {};';
+const PAGE_THAT_HANGS = 'export const mount = () => new Promise(() => {});';
+/** The app waits 10 seconds for such a page. */
+const SLOW_TIMEOUT_MS = 20_000;
 
 const DIALOG = '[role="dialog"]';
 const PAGE = `${DIALOG} iframe`;
@@ -106,7 +110,8 @@ const WINDOWS = [
 	moduleWindow('jumper', JUMPER, 830, 10),
 	moduleWindow('greedy', GREEDY, 830, 260),
 	moduleWindow('taker', TAKER, 10, 510),
-	moduleWindow('waiting', WAITING, 420, 510)
+	moduleWindow('waiting', WAITING, 420, 510),
+	moduleWindow('slow', SLOW, 830, 510)
 ];
 
 describe('the settings of modules, in the real app', () => {
@@ -380,6 +385,14 @@ describe('the settings of modules, in the real app', () => {
 					{ controls: ['com.nobody:thing@1'], settings: PAINTER_SETTINGS }
 				)
 			);
+			await load(
+				SLOW,
+				packModule(
+					SLOW,
+					{ 'index.js': EMPTY_PAGE, 'settings.js': PAGE_THAT_HANGS },
+					{ settings: PAINTER_SETTINGS }
+				)
+			);
 			await showWindows();
 		},
 		{ timeout: 240_000 }
@@ -501,6 +514,28 @@ describe('the settings of modules, in the real app', () => {
 			await waitUntil('the form', () => isThere(`${DIALOG} select`));
 			assert.match(await app.ui.text(DIALOG), /needs a module that offers com\.nobody:thing@1/);
 			await messageIsAboveForm();
+		});
+
+		it('has a form below the message when it keeps loading, and that moves nothing', async () => {
+			await openSettings('slow');
+			const message = `${DIALOG} [role="status"] span`;
+			await waitUntil('the message', () => isThere(message));
+			const before = await measureApp();
+			const place = await placeOf(message);
+
+			await waitUntil('the form', () => isThere(`${DIALOG} select`), SLOW_TIMEOUT_MS);
+
+			await messageIsAboveForm();
+			assert.deepEqual(await placeOf(message), place);
+			const now = await measureApp();
+			for (const [part, was] of Object.entries(before)) {
+				assert.deepEqual(now[part], was, `${part} moved`);
+			}
+			await app.ui.click(`${DIALOG} option[value="blue"]`);
+			await waitUntil(
+				'the color on disk',
+				async () => (await ownSettings()).slow === '{"color":"blue"}'
+			);
 		});
 
 		describe('of a module that crashed', () => {

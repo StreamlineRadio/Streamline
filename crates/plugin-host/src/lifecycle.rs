@@ -130,7 +130,8 @@ pub struct ModuleState {
     /// Only of a plugin that runs: the instance behind the window. The windows of a singleton have
     /// the same one.
     pub instance_id: Option<String>,
-    /// Only of a module that is not installed: its name by language, when it was ever read here.
+    /// Only of a plugin that runs, and of a module that is not installed when it was ever read here:
+    /// its name by language.
     pub name: Option<Name>,
 }
 
@@ -1002,7 +1003,7 @@ impl ModuleLifecycle {
             ) => (Some(interface.to_string()), None),
             _ => (None, None),
         };
-        let is_missing = stop_reason == Some(StopReason::NotInstalled);
+        let has_name = instance.is_some() || stop_reason == Some(StopReason::NotInstalled);
         ModuleState {
             module_id: module_id.to_owned(),
             available,
@@ -1012,7 +1013,7 @@ impl ModuleLifecycle {
             other_module,
             run: instance.map(|instance| instance.task.run),
             instance_id: instance.map(|_| instance_id.to_owned()),
-            name: state.names.get(module_id).filter(|_| is_missing).cloned(),
+            name: state.names.get(module_id).filter(|_| has_name).cloned(),
         }
     }
 
@@ -1532,11 +1533,11 @@ defaultSize = { width = 480, height = 320 }
     }
 
     #[test]
-    fn a_window_of_a_module_that_is_gone_has_the_name_it_was_read_with() {
+    fn a_window_has_the_name_of_a_module_that_runs_or_is_gone() {
         let name = |rig: &Rig, id: &str| rig.entry(id, MODULE_INTERFACE).unwrap()["name"].clone();
         let rig = Rig::new();
         rig.run_jingles(&["a"]);
-        assert_eq!(name(&rig, "a"), Value::Null, "one that is there needs none");
+        assert_eq!(name(&rig, "a"), json!({"en": "Jingles"}));
         rig.until_the_name_is_saved();
 
         let rig = rig.restart();

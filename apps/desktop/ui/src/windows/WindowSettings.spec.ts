@@ -344,6 +344,7 @@ describe('WindowSettings', () => {
 		}));
 		const page = { height: 160, content };
 		const frame = () => screen.getByTitle('page');
+		const pageArea = () => screen.getByRole('group', { name: 'Library: A' });
 		const question = () => screen.queryByRole('dialog', { name: 'Not everything is saved' });
 		const button = (name: string) => screen.getByRole('button', { name });
 		const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -351,7 +352,7 @@ describe('WindowSettings', () => {
 		it('has the height that the module asked for, below the settings and above the message', () => {
 			open({ page });
 
-			const place = frame().parentElement!.parentElement;
+			const place = pageArea();
 			expect(place).toHaveStyle({ height: '160px' });
 			expect(place).toHaveClass('box-content', 'overflow-hidden');
 			const { compareDocumentPosition } = Node.prototype;
@@ -468,7 +469,7 @@ describe('WindowSettings', () => {
 
 		describe('and the keyboard', () => {
 			const shiftTab = { key: 'Tab', shiftKey: true };
-			const afterPage = () => frame().parentElement!.parentElement!.nextElementSibling!;
+			const afterPage = () => pageArea().nextElementSibling!;
 
 			it('goes on to the button after the page', async () => {
 				open({ page });
@@ -523,7 +524,7 @@ describe('WindowSettings', () => {
 				open({ page, settings: [color] });
 				await settled();
 
-				expect(document.activeElement).toBe(frame().parentElement!.parentElement);
+				expect(pageArea()).toHaveFocus();
 			});
 		});
 
@@ -533,7 +534,7 @@ describe('WindowSettings', () => {
 			it('has its settings in the form, in its place, until it is', async () => {
 				open({ page, settings: [...settings, color] });
 				expect(field()).not.toBeInTheDocument();
-				const place = frame().parentElement!.parentElement!;
+				const place = pageArea();
 				const theFrame = frame();
 
 				onPage.setMissing(true);
@@ -541,13 +542,27 @@ describe('WindowSettings', () => {
 				await waitFor(() => expect(field()).toBeInTheDocument());
 				expect(place).toContainElement(field());
 				expect(place).toHaveStyle({ height: '160px' });
-				expect(place).toHaveClass('overflow-y-auto');
+				expect(place.firstElementChild).toHaveClass('overflow-y-auto');
 				await fireEvent.change(field()!, { target: { value: 'blue' } });
 				expect(onchange).toHaveBeenCalledExactlyOnceWith('color', 'blue');
 
 				onPage.setMissing(false);
 				await waitFor(() => expect(field()).not.toBeInTheDocument());
 				expect(frame()).toBe(theFrame);
+			});
+
+			it('says why at the same place as before, above the form', async () => {
+				open({ page, settings: [color] });
+				const message = frame().parentElement!;
+				const classes = message.className;
+				expect(classes).toBe('');
+				expect(message.parentElement).toHaveClass('[scrollbar-gutter:stable_both-edges]');
+
+				onPage.setMissing(true);
+				await settled();
+
+				expect(frame().parentElement).toBe(message);
+				expect(message.className).toBe(classes);
 			});
 
 			it('marks the own value of a window there, and resets it', async () => {
@@ -646,7 +661,7 @@ describe('WindowSettings', () => {
 
 			it('keeps it when the pointer is on it, which presses there without a word to the app', async () => {
 				open({ page });
-				const place = frame().parentElement!.parentElement!;
+				const place = pageArea();
 				await fireEvent.pointerEnter(place);
 
 				frame().focus();

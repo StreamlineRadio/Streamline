@@ -16,7 +16,7 @@
 		type MenuItem,
 		type ShowToast
 	} from '@streamline/components';
-	import { elementUnderToasts } from '@streamline/components/internal';
+	import { elementUnderToasts, Question } from '@streamline/components/internal';
 	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import {
@@ -36,7 +36,6 @@
 	import type { FolderChange } from './library-state';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import Question from './Question.svelte';
 	import { dragRows, type RowDragHandlers } from './reorder-drag';
 	import { Selection } from './selection.svelte';
 	import {
@@ -2070,7 +2069,7 @@
 
 	{#if asking}
 		{#key asking}
-			<Question {...asking} />
+			<Question {...asking} cancelLabel={m.library_cancel()} />
 		{/key}
 	{/if}
 

@@ -1,5 +1,6 @@
 import type { SettingValue, SettingValues } from '@streamline/components';
 import type { SettingKey } from '../lib/bindings';
+import type { PageInDialog } from './page-in-dialog';
 
 export type { SettingValue };
 
@@ -43,17 +44,11 @@ export type WindowSetting =
 export type ShownSetting = WindowSetting & { own: boolean };
 
 /** What the page of a module in its settings dialog works with. */
-export interface PageSettings {
+export interface PageSettings extends PageInDialog {
 	/** Of all settings of the module, also those that the dialog itself shows. */
 	readonly values: SettingValues;
 	/** Rejects when there is no such setting, when it doesn't take the value, or when it isn't saved. */
 	save(key: string, value: unknown): Promise<unknown>;
-	/** Whether the page has something that the user would lose. */
-	setUnsaved(unsaved: boolean): void;
-	/** Whether there is no page to show its settings: it didn't load, or its module stopped. */
-	setMissing(missing: boolean): void;
-	/** Closes the dialog, or asks first, like its own close button. */
-	close(): void;
 }
 
 /** What the content of a module window can read and save. */

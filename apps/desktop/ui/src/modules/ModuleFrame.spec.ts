@@ -197,6 +197,7 @@ describe('ModuleFrame', () => {
 				save: vi.fn(async () => null),
 				setUnsaved: vi.fn(),
 				setMissing: vi.fn(),
+				focusPage: vi.fn(),
 				close: vi.fn()
 			};
 			const { rerender } = render(ModuleFrame, {
@@ -246,6 +247,26 @@ describe('ModuleFrame', () => {
 			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
 		});
 
+		it('says that the page is missing when it only keeps loading, until it is there', async () => {
+			vi.useFakeTimers();
+			try {
+				const { frame, pageSettings, rerender } = renderInSettings();
+				await says(frame, 'opened');
+				await vi.advanceTimersByTimeAsync(9000);
+				await rerender({ run: 2 });
+				expect(pageSettings.setMissing).not.toHaveBeenCalledWith(true);
+
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(pageSettings.setMissing).toHaveBeenLastCalledWith(true);
+				expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
+
+				await says(screen.getByTitle<HTMLIFrameElement>(frame.title), 'loaded');
+				expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		it('has nothing unsaved any more once the page is gone', async () => {
 			const { frame, pageSettings, rerender } = renderInSettings();
 			const { port } = await opensWithPort(frame);
@@ -255,6 +276,60 @@ describe('ModuleFrame', () => {
 			await rerender({ run: null });
 
 			expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(false);
+		});
+	});
+
+	describe('in a dialog that the module opened', () => {
+		function renderInDialog() {
+			const dialog = {
+				title: 'Rename',
+				value: { name: 'Intro' },
+				setUnsaved: vi.fn(),
+				setMissing: vi.fn(),
+				focusPage: vi.fn(),
+				close: vi.fn(),
+				answer: vi.fn()
+			};
+			const { rerender } = render(ModuleFrame, {
+				windowId: 'jingles-1',
+				moduleId: MODULE_ID,
+				run: 1,
+				instanceId: 'jingles-1',
+				store: new HostStore(),
+				dialog
+			});
+			const frame = screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Rename`);
+			return { frame, dialog, rerender };
+		}
+
+		it('opens the page for a dialog in the same sandbox, with what the window gave along', async () => {
+			const { frame } = renderInDialog();
+
+			expect(frame.src).toBe('streamline-module://localhost/com.alice.jingles/dialog');
+			expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+			const { received } = await opensWithPort(frame);
+			await vi.waitFor(() => expect(received).toHaveLength(1));
+			expect(received[0]).toMatchObject({ dialog: { value: { name: 'Intro' } } });
+		});
+
+		it('gives the page the keyboard once it shows', async () => {
+			const { frame, dialog } = renderInDialog();
+			await says(frame, 'opened');
+			expect(dialog.focusPage).not.toHaveBeenCalled();
+			dialog.focusPage.mockImplementation(() => expect(isShown(frame)).toBe(true));
+
+			await says(frame, 'loaded');
+
+			expect(dialog.focusPage).toHaveBeenCalledOnce();
+		});
+
+		it('says that the page is missing when it does not load', async () => {
+			const { frame, dialog } = renderInDialog();
+
+			await fireEvent.load(frame);
+
+			expect(dialog.setMissing).toHaveBeenLastCalledWith(true);
+			expect(screen.getByRole('status')).toHaveTextContent(FAILURE);
 		});
 	});
 

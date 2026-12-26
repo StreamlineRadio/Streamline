@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { Modal } from '@streamline/components';
-	import { m } from './paraglide/messages.js';
+	import Modal from './Modal.svelte';
 
 	interface Answer {
 		label: string;
@@ -12,6 +11,7 @@
 
 	interface Props {
 		title: string;
+		eyebrow?: string;
 		text: string;
 		note?: string;
 		/**
@@ -21,17 +21,28 @@
 		checkedNote?: string;
 		/** A checkbox under the text, off at the start. */
 		checkboxLabel?: string;
-		/** The buttons after "Cancel", which has the focus. */
+		/** The buttons after the one that cancels, which has the focus. */
 		answers: Answer[];
+		cancelLabel: string;
 		oncancel: () => void;
 	}
 
-	const { title, text, note, checkedNote, checkboxLabel, answers, oncancel }: Props = $props();
+	const {
+		title,
+		eyebrow,
+		text,
+		note,
+		checkedNote,
+		checkboxLabel,
+		answers,
+		cancelLabel,
+		oncancel
+	}: Props = $props();
 
 	let checked = $state(false);
 </script>
 
-<Modal {title} onClose={oncancel} width="24rem">
+<Modal {title} {eyebrow} onClose={oncancel} width="24rem">
 	<p class="wrap-anywhere text-primary-100">{text}</p>
 	{#if checkedNote}
 		<div class="grid">
@@ -54,28 +65,34 @@
 		</label>
 	{/if}
 	{#snippet actions()}
-		<button
-			type="button"
-			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-			onclick={oncancel}
-			{@attach (button) => button.focus()}
+		<!-- With little height, a second row of buttons would leave no room for the text. -->
+		<div
+			class="flex min-w-0 flex-wrap justify-end gap-2 [@container_(max-height:20rem)]:flex-nowrap"
 		>
-			{m.library_cancel()}
-		</button>
-		{#each answers as answer (answer.label)}
 			<button
 				type="button"
-				class={[
-					'truncate rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none',
-					answer.destructive
-						? 'border-danger-500 bg-danger-700 text-primary-50 hover:bg-danger-600'
-						: 'border-secondary-600 bg-secondary-700 text-primary-50 hover:bg-secondary-600'
-				]}
-				title={answer.label}
-				onclick={() => answer.onselect(checked)}
+				class="max-w-full truncate rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+				title={cancelLabel}
+				onclick={oncancel}
+				{@attach (button) => button.focus()}
 			>
-				{answer.label}
+				{cancelLabel}
 			</button>
-		{/each}
+			{#each answers as answer (answer.label)}
+				<button
+					type="button"
+					class={[
+						'max-w-full truncate rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none',
+						answer.destructive
+							? 'border-danger-500 bg-danger-700 text-primary-50 hover:bg-danger-600'
+							: 'border-secondary-600 bg-secondary-700 text-primary-50 hover:bg-secondary-600'
+					]}
+					title={answer.label}
+					onclick={() => answer.onselect(checked)}
+				>
+					{answer.label}
+				</button>
+			{/each}
+		</div>
 	{/snippet}
 </Modal>

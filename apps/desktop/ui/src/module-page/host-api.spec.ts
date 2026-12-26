@@ -1,4 +1,4 @@
-import type { HostApi, SettingsHostApi, StateMessage } from '@streamline/components';
+import type { DialogHostApi, HostApi, SettingsHostApi, StateMessage } from '@streamline/components';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StoreUpdate } from '../lib/bindings';
 import { connectHostApi } from './host-api';
@@ -291,6 +291,143 @@ describe('hostApi in the page of a module', () => {
 
 		expect(cover).toMatchObject({ type: 'image/jpeg', size: 3 });
 		expect(none).toBeNull();
+	});
+
+	it('asks a question, and opens a dialog with a page', async () => {
+		const question = { text: 'Delete it?', confirm: 'Delete', cancel: 'Keep' };
+		const dialog = { title: 'Rename', width: 320, height: 160, value: { name: 'Intro' } };
+		const answers = [hostApi.ask(question), hostApi.openDialog(dialog), hostApi.openDialog(dialog)];
+		const [ask, open, openAndClose] = await asked(3);
+		expect(ask).toEqual({ id: ask.id, kind: 'ask', question });
+		expect(open).toEqual({ id: open.id, kind: 'openDialog', dialog });
+
+		tell({ kind: 'answered', id: ask.id, value: true });
+		tell({ kind: 'answered', id: open.id, value: { name: 'Outro' } });
+		tell({ kind: 'answered', id: openAndClose.id, value: undefined });
+
+		await expect(Promise.all(answers)).resolves.toEqual([true, { name: 'Outro' }, undefined]);
+	});
+
+	it('gives the focus back to the control that opened a dialog', async () => {
+		document.body.innerHTML = '<button>Delete</button><input />';
+		const button = document.querySelector('button')!;
+		button.focus();
+		void hostApi.ask({ text: 'Delete it?', confirm: 'Delete', cancel: 'Keep' });
+		// As WebKitGTK does when the dialog gets the focus.
+		button.blur();
+
+		window.dispatchEvent(new FocusEvent('focus'));
+		expect(button).toHaveFocus();
+
+		button.blur();
+		window.dispatchEvent(new FocusEvent('focus'));
+		expect(document.body).toHaveFocus();
+		document.body.replaceChildren();
+	});
+
+	it('says why a dialog does not open', async () => {
+		const refused = hostApi.openDialog({ width: 320, height: 160 });
+		const [{ id }] = await asked(1);
+		tell({ kind: 'refused', id, error: { kind: 'busy' } });
+		await expect(refused).rejects.toMatchObject({ name: 'HostError', kind: 'busy' });
+
+		const value = 'x'.repeat(70_000);
+		await expect(hostApi.openDialog({ width: 320, height: 160, value })).rejects.toMatchObject({
+			kind: 'tooLarge'
+		});
+		await expect(hostApi.openDialog({ width: 20, height: 160 })).rejects.toThrow(TypeError);
+		expect(requests).toHaveLength(1);
+	});
+});
+
+describe('hostApi in a dialog that the module opened', () => {
+	let dialogApi: DialogHostApi;
+
+	beforeEach(async () => {
+		const { port1, port2 } = new MessageChannel();
+		host = port1;
+		requests = [];
+		host.onmessage = ({ data }) => requests.push(JSON.parse(data));
+		const connected = connectHostApi<DialogHostApi>(port2, loadTexts);
+		const dialog = { value: { name: 'Intro' } };
+		tell({ kind: 'connected', instanceId: 'jingles-1', language: 'nl', theme: {}, dialog });
+		dialogApi = await connected;
+	});
+
+	afterEach(() => {
+		host.close();
+		document.documentElement.removeAttribute('lang');
+	});
+
+	it('has what every page has and the dialog, and nothing of a window', () => {
+		expect(Object.keys(dialogApi).sort()).toEqual([
+			'dialog',
+			'instanceId',
+			'language',
+			'rpc',
+			'state',
+			'text'
+		]);
+		expect(dialogApi.dialog.value).toEqual({ name: 'Intro' });
+	});
+
+	it('says that something is not saved, and closes with an answer or without one', async () => {
+		dialogApi.dialog.setUnsaved(true);
+		dialogApi.dialog.close({ name: 'Outro' });
+		dialogApi.dialog.close();
+
+		const [unsaved, close, closeOnly] = await asked(3);
+		expect(unsaved).toEqual({ id: unsaved.id, kind: 'setUnsaved', unsaved: true });
+		expect(close).toEqual({ id: close.id, kind: 'closeDialog', answer: { name: 'Outro' } });
+		expect(closeOnly).toEqual({ id: closeOnly.id, kind: 'closeDialog' });
+	});
+
+	describe('and the keyboard', () => {
+		const press = (key: string) =>
+			(document.activeElement ?? document.body).dispatchEvent(
+				new KeyboardEvent('keydown', { key, bubbles: true })
+			);
+		const control = (name: string) => document.querySelector<HTMLElement>(name)!;
+
+		beforeEach(() => {
+			document.body.innerHTML = '<button>Clear</button><input /><textarea autofocus></textarea>';
+		});
+
+		afterEach(() => document.body.replaceChildren());
+
+		it('starts in the field that wants it, or else in the first control', () => {
+			window.dispatchEvent(new FocusEvent('focus'));
+			expect(control('textarea')).toHaveFocus();
+
+			control('textarea').remove();
+			window.dispatchEvent(new FocusEvent('focus'));
+			expect(control('button')).toHaveFocus();
+		});
+
+		it('goes there with the first key where the browser did not let it before', () => {
+			press('Tab');
+			press('Escape');
+			expect(document.body).toHaveFocus();
+
+			press('a');
+
+			expect(control('textarea')).toHaveFocus();
+		});
+
+		it('stays where the user has put it', () => {
+			control('input').focus();
+
+			window.dispatchEvent(new FocusEvent('focus'));
+			press('a');
+
+			expect(control('input')).toHaveFocus();
+		});
+	});
+
+	it('passes Escape on', async () => {
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+
+		expect((await asked(1))[0]).toMatchObject({ kind: 'escape' });
 	});
 });
 

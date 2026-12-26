@@ -301,6 +301,32 @@ describe('the example of the SDK for UIs', () => {
 		});
 	});
 
+	it('asks in a dialog of the app before it takes a song out', async () => {
+		const pressEject = () =>
+			inFrame('[data-window-id="hello-1"] iframe', () =>
+				app.ui.click('button[title="Haal het liedje eruit"]')
+			);
+		await dropSong();
+		await waitUntil('the song in the deck', async () => Boolean((await deckState()).currentSong));
+
+		await pressEject();
+		await pageShows(DIALOG);
+		const shown = await run<string>(
+			`return document.querySelector('[role="dialog"]').textContent;`
+		);
+		assert.match(shown, /Hello window: Haal het liedje eruit/);
+		assert.match(shown, /"song" uit de deck halen\?/);
+		await app.ui.press(KEYS.escape);
+		await pageHasNo(DIALOG);
+		assert.ok((await deckState()).currentSong);
+
+		await pressEject();
+		await pageShows(DIALOG);
+		await app.ui.click(`${DIALOG} button[title="Haal het liedje eruit"]`);
+		await pageHasNo(DIALOG);
+		await waitUntil('an empty deck', async () => !(await deckState()).currentSong);
+	});
+
 	describe('popped out', () => {
 		let mainWindow: string;
 

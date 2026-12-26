@@ -5,8 +5,10 @@ import type { HostStore } from '../lib/store.svelte';
 import { MeterCanvas } from '../meters/meter-canvas';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { PageOfDialog } from '../windows/page-in-dialog';
 import type { PageSettings } from '../windows/window-settings';
 import { ModuleConnection } from './module-connection';
+import { PageDialogs } from './page-dialogs.svelte';
 
 const { commands, FakeChannel } = vi.hoisted(() => ({
 	commands: {
@@ -27,6 +29,8 @@ vi.mock('@tauri-apps/api/core', async (original) => ({
 }));
 
 const DECK = 'streamline:deck@1';
+const QUESTION = { text: 'Delete it?', confirm: 'Delete', cancel: 'Keep' };
+const DIALOG = { width: 320, height: 160 };
 
 /** The page of a module at its end of the port, and what the window around it does for it. */
 class Page {
@@ -34,18 +38,19 @@ class Page {
 	received: HostMessage[] = [];
 	readonly showToast = vi.fn();
 	readonly meterCanvas = new MeterCanvas();
+	readonly dialogs = new PageDialogs('window-1', undefined);
 	readonly frame = document.createElement('iframe');
 	readonly connection: ModuleConnection;
 	readonly #connected = new Set<() => void>();
 
-	constructor(settings?: PageSettings) {
+	constructor(inDialog?: { settings: PageSettings } | { dialog: PageOfDialog }) {
 		const store = {
 			onConnect: (listener: () => void) => {
 				this.#connected.add(listener);
 				return () => this.#connected.delete(listener);
 			}
 		} as unknown as HostStore;
-		const { showToast, meterCanvas } = this;
+		const { showToast, meterCanvas, dialogs } = this;
 		const host = {
 			windowId: 'window-1',
 			instanceId: 'com.alice.jingles',
@@ -53,7 +58,7 @@ class Page {
 			frame: () => this.frame
 		};
 		this.connection = new ModuleConnection(
-			settings ? { ...host, settings } : { ...host, showToast, meterCanvas }
+			inDialog ? { ...host, ...inDialog } : { ...host, showToast, meterCanvas, dialogs }
 		);
 		this.open();
 	}
@@ -163,11 +168,14 @@ describe('ModuleConnection', () => {
 			setUnsaved.mockReset();
 			close.mockReset();
 			dialogPage = new Page({
-				values: { fade: 3 },
-				save,
-				setUnsaved,
-				setMissing: vi.fn(),
-				close
+				settings: {
+					values: { fade: 3 },
+					save,
+					setUnsaved,
+					setMissing: vi.fn(),
+					focusPage: vi.fn(),
+					close
+				}
 			});
 			await settled();
 		});
@@ -266,7 +274,10 @@ describe('ModuleConnection', () => {
 				{ id: 2, kind: 'coverArt', songId: 'song', size: 64 },
 				{ id: 3, kind: 'takeSongs' },
 				{ id: 4, kind: 'pressSongs' },
-				{ id: 5, kind: 'showMeter', source: { instance: 'deck-a', interface: DECK } }
+				{ id: 5, kind: 'showMeter', source: { instance: 'deck-a', interface: DECK } },
+				{ id: 6, kind: 'ask', question: QUESTION },
+				{ id: 7, kind: 'openDialog', dialog: DIALOG },
+				{ id: 8, kind: 'closeDialog' }
 			];
 
 			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
@@ -284,10 +295,11 @@ describe('ModuleConnection', () => {
 			await page.sends(
 				saveSetting(1, 5),
 				{ id: 2, kind: 'setUnsaved', unsaved: true },
-				{ id: 3, kind: 'escape' }
+				{ id: 3, kind: 'escape' },
+				{ id: 4, kind: 'closeDialog' }
 			);
 
-			for (const id of [1, 2, 3]) {
+			for (const id of [1, 2, 3, 4]) {
 				expect(page.about(id)).toEqual([{ kind: 'refused', id, error: { kind: 'unsupported' } }]);
 			}
 			expect(save).not.toHaveBeenCalled();
@@ -313,6 +325,91 @@ describe('ModuleConnection', () => {
 			dialogPage.open();
 
 			expect(setUnsaved).toHaveBeenLastCalledWith(false);
+		});
+	});
+
+	describe('in a dialog that the module opened', () => {
+		const told: unknown[] = [];
+		let dialogPage: Page;
+
+		beforeEach(async () => {
+			told.length = 0;
+			dialogPage = new Page({
+				dialog: {
+					title: 'Rename',
+					value: { name: 'Intro' },
+					setUnsaved: (unsaved) => told.push(unsaved ? 'unsaved' : 'saved'),
+					setMissing: vi.fn(),
+					focusPage: vi.fn(),
+					close: () => told.push('close'),
+					answer: (value) => told.push({ answer: value })
+				}
+			});
+			await settled();
+			told.length = 0;
+		});
+
+		afterEach(() => dialogPage.connection.close());
+
+		it('gives the page what the window gave along', () => {
+			expect(dialogPage.received[0]).toMatchObject({ dialog: { value: { name: 'Intro' } } });
+			expect(dialogPage.received[0]).not.toHaveProperty('settings.fade');
+			expect(page.received[0]).not.toHaveProperty('dialog.value');
+		});
+
+		it('takes its answer, and Escape with what is unsaved', async () => {
+			await dialogPage.sends(
+				{ id: 1, kind: 'setUnsaved', unsaved: true },
+				{ id: 2, kind: 'escape' },
+				{ id: 3, kind: 'closeDialog', answer: { name: 'Outro' } }
+			);
+
+			expect(told).toEqual(['unsaved', 'close', { answer: { name: 'Outro' } }]);
+		});
+
+		it('has commands and state, and refuses what is for a window or for the settings', async () => {
+			const refused: PageRequest[] = [
+				{ id: 1, kind: 'showToast', toast: { kind: 'info', text: 'Hi' } },
+				{ id: 2, kind: 'takeSongs' },
+				{ id: 3, kind: 'saveSetting', key: 'fade', value: 3 },
+				{ id: 4, kind: 'ask', question: QUESTION },
+				{ id: 5, kind: 'openDialog', dialog: DIALOG }
+			];
+
+			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
+
+			expect(dialogPage.about(9)).toEqual([{ kind: 'answered', id: 9, value: null }]);
+			for (const { id } of refused) {
+				expect(dialogPage.about(id)).toEqual([
+					{ kind: 'refused', id, error: { kind: 'unsupported' } }
+				]);
+			}
+		});
+	});
+
+	describe('dialogs', () => {
+		it('open for the page of a window, which gets the answer', async () => {
+			await page.sends({ id: 1, kind: 'ask', question: QUESTION });
+			page.dialogs.current!.answer(true);
+			await settled();
+			await page.sends({ id: 2, kind: 'openDialog', dialog: DIALOG });
+			page.dialogs.current!.answer({ name: 'Outro' });
+			await settled();
+
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: true }]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: { name: 'Outro' } }]);
+		});
+
+		it.each([
+			['opens again', () => page.open()],
+			['is gone', () => page.connection.close()]
+		])('go when that page %s', async (_what, end) => {
+			await page.sends({ id: 1, kind: 'openDialog', dialog: DIALOG });
+			expect(page.dialogs.current).toBeDefined();
+
+			end();
+
+			expect(page.dialogs.current).toBeUndefined();
 		});
 	});
 

@@ -178,7 +178,11 @@ mod tests {
 
     #[test]
     fn a_module_opens_its_pages_only_where_the_guard_is_asked_for_frames() {
-        for path in ["/com.alice.jingles/", "/com.alice.jingles/settings"] {
+        for path in [
+            "/com.alice.jingles/",
+            "/com.alice.jingles/settings",
+            "/com.alice.jingles/dialog",
+        ] {
             assert_eq!(
                 may_open(&format!("streamline-module://localhost{path}")),
                 cfg!(not(windows)),

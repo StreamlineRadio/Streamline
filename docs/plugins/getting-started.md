@@ -82,12 +82,12 @@ It doesn't start the plugin. So it can't find a mistake in your page or a crash 
 
 A `.slplugin` is a zip with this in it, without a folder around it:
 
-| In the package  | What it is                                                                        |
-| --------------- | --------------------------------------------------------------------------------- |
-| `manifest.toml` | The manifest                                                                      |
-| `logic.wasm`    | The logic, as a WebAssembly component. Every package has one                      |
-| `ui/`           | The web UI. A window needs `ui/index.js`, and a `[settingsPage]` `ui/settings.js` |
-| `interfaces/`   | The WIT files of the interfaces that the plugin brings                            |
+| In the package  | What it is                                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `manifest.toml` | The manifest                                                                                                           |
+| `logic.wasm`    | The logic, as a WebAssembly component. Every package has one                                                           |
+| `ui/`           | The web UI. A window needs `ui/index.js`, a `[settingsPage]` `ui/settings.js`, and a dialog with a page `ui/dialog.js` |
+| `interfaces/`   | The WIT files of the interfaces that the plugin brings                                                                 |
 
 A package is 200 MB at most, also unpacked, and has 5,000 files and folders at most. The names in it only have letters without accents, digits and common signs, and two names can't differ in only capitals.
 

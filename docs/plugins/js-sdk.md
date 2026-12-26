@@ -4,7 +4,7 @@
 
 You can also do without it. [The web UI of a module](./ui.md) says what Streamline expects, and a plain `index.js` without a build step is enough for that. That page also has the whole `hostApi`.
 
-[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this package. `sdk/examples/hello-window` is an example with more of the components. It shows the decks with their level, plays and pauses them, and has a dialog to go to a position.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this package. `sdk/examples/hello-window` is an example with more of the components. It shows the decks with their level, plays and pauses them, has a dialog to go to a position, and asks before it takes a song out.
 
 ## Getting it
 
@@ -74,6 +74,12 @@ lib: { entry: { index: 'src/index.ts', settings: 'src/settings.ts' }, formats: [
 ```
 
 What they share goes in a third file, which they load themselves. `hostApi` is a `SettingsHostApi` there. `followState` works with it, and `LevelMeter` doesn't.
+
+## A page in a dialog
+
+[A dialog with a page of your own](./ui.md#a-dialog-with-a-page-of-your-own) takes a `dialog.js` in the same way. Its `mount` has the type `MountDialog`, and its `hostApi` is a `DialogHostApi`. In `ui/vite.config.ts`, add `dialog: 'src/dialog.ts'` to the `entry`.
+
+For a question you need no page. The hello-window has one: it asks before it takes a song out of a deck.
 
 ## Following others
 

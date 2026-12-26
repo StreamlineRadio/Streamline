@@ -270,6 +270,7 @@ describe('a Modal of a module window', () => {
 				for (const button of content.querySelectorAll('button')) button.disabled = false;
 			};
 		},
+		isOpen: () => layer.childElementCount > 0,
 		isInFocus: () => inFocus
 	});
 
@@ -316,6 +317,17 @@ describe('a Modal of a module window', () => {
 		expect(dialog.getByRole('textbox', { name: 'Name' })).toBeInTheDocument();
 		expect(within(moduleWindow).queryByRole('dialog')).not.toBeInTheDocument();
 		expect(moduleWindow).toHaveTextContent('');
+	});
+
+	it('gives the focus back to the window when it goes together with the dialog over it', async () => {
+		const below = await renderInWindow('Below');
+		const top = await renderInWindow('Top');
+		expect(top.dialog.getByRole('textbox')).toHaveFocus();
+
+		below.unmount();
+		top.unmount();
+
+		expect(opener).toHaveFocus();
 	});
 
 	it('does not say it blocks the page, and puts no dark layer over it', async () => {

@@ -1131,7 +1131,10 @@ export type ModuleState_Deserialize = {
 	 *  the same one.
 	 */
 	instanceId?: string | null,
-	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	/**
+	 *  Only of a plugin that runs, and of a module that is not installed when it was ever read here:
+	 *  its name by language.
+	 */
 	name?: { [key in string]: string } | null,
 };
 
@@ -1157,7 +1160,10 @@ export type ModuleState_Serialize = {
 	 *  the same one.
 	 */
 	instanceId: string | null,
-	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	/**
+	 *  Only of a plugin that runs, and of a module that is not installed when it was ever read here:
+	 *  its name by language.
+	 */
 	name: { [key in string]: string } | null,
 };
 

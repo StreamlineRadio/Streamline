@@ -177,6 +177,82 @@ The message shows in the top third of the window that you call it from. `kind` i
 - The same text twice is one message, which starts its time again.
 - Messages that don't fit wait behind a "+N".
 
+## Dialogs
+
+A dialog that you draw yourself, such as the `Modal` of [the SDK](./js-sdk.md), stays inside your frame. For a dialog with more room, or one that blocks your whole window, ask Streamline. That one is in front of all windows. Only your own window waits for it, and the user can go on in the others.
+
+### A question
+
+```js
+const isSure = await hostApi.ask({
+	title: 'Delete',
+	text: 'Delete "Intro"?',
+	confirm: 'Delete',
+	cancel: 'Keep',
+	destructive: true
+});
+if (isSure) deleteSong();
+```
+
+It gives `true` for the button `confirm`. It gives `false` for `cancel`, the X and Escape. The button `cancel` has the focus. `destructive` makes the other one red. Use it when something goes away.
+
+The texts show as they are, never as HTML, so give them in [the language of the user](#languages). The name of your module is always in front of the title, and you can leave the title out.
+
+### A dialog with a page of your own
+
+```js
+const answer = await hostApi.openDialog({
+	title: 'Rename',
+	width: 320,
+	height: 84,
+	value: { name: 'Intro' }
+});
+if (answer) rename(answer.name);
+```
+
+Streamline makes the dialog, with the title and the X. What is in it comes from `ui/dialog.js`, which exports `mount` like `index.js` does:
+
+```js
+export function mount(element, hostApi) {
+	const { dialog } = hostApi;
+	const form = document.createElement('form');
+	const input = document.createElement('input');
+	input.autofocus = true;
+	input.value = dialog.value.name;
+	input.oninput = () => dialog.setUnsaved(true);
+	form.append(input);
+	form.onsubmit = (event) => {
+		event.preventDefault();
+		dialog.close({ name: input.value });
+	};
+	element.append(form);
+}
+```
+
+- `dialog.value` is the `value` of `openDialog`. There is one `dialog.js` for all your dialogs, so with more than one, say in there which one it is.
+- `dialog.close(answer)` closes the dialog, and `openDialog` gives that answer. When the user closes it, `openDialog` gives `undefined`.
+- `dialog.setUnsaved(true)` says that the user would lose something. Streamline then asks before the X or Escape closes the dialog. `dialog.close` never asks.
+
+The value and the answer go as JSON. `width` and `height` are those of your page in pixels, from 160 to 900 and from 40 to 600. They stay the same while the dialog is open. In a small window the dialog is smaller, and what doesn't fit scrolls.
+
+It is a page like the one in your window, in a frame of its own with the same limits. `hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` there. It has no messages, covers, songs or meters, and it opens no dialogs.
+
+The control with `autofocus` gets the keyboard, or else the first field or button. On Linux you see that once the user presses a key.
+
+### When it doesn't open
+
+`ask` and `openDialog` reject with a `HostError`:
+
+- `busy`: your window has a dialog already. That can be its settings.
+- `denied`: the user works in another window, or has only just closed a dialog of yours. After that, a new one opens when the user presses in your window with the mouse, or 2 seconds later.
+- `tooLarge`: the value is too large.
+
+So open a dialog when the user does something in your window. For something that happens by itself, use a [message](#messages).
+
+A window opens one dialog a second at most, unless the user pressed `confirm` or pressed in the window with the mouse.
+
+The dialog closes when your module stops or its window closes. There is no answer then, because your page is gone too.
+
 ## Cover art
 
 ```js
@@ -313,7 +389,7 @@ Keep in mind:
 
 ## Limits
 
-These count per window. The page in the settings dialog has its own.
+These count per window. A page in a dialog has its own.
 
 | What                                 | At most              | After that                                                        |
 | ------------------------------------ | -------------------- | ----------------------------------------------------------------- |
@@ -325,6 +401,11 @@ These count per window. The page in the settings dialog has its own.
 | Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
 | Text of a message                    | 1000 characters      | The rest is cut off                                               |
 | Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
+| Dialogs that are open                | 1                    | `busy`                                                            |
+| Value or answer of a dialog          | 64 KiB               | `tooLarge`, which `dialog.close` throws                           |
+| Title of a dialog                    | 100 characters       | The rest is cut off                                               |
+| Text of a question                   | 1000 characters      | The rest is cut off                                               |
+| Button of a question                 | 40 characters        | The rest is cut off                                               |
 | Songs in one drag                    | About 29,000         | The drag doesn't start, with `tooLarge` in the console            |
 | A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
 | State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |

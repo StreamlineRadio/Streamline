@@ -1,8 +1,16 @@
 <script lang="ts" module>
 	import type { WindowDialogs } from './window-dialogs';
 
-	/** The open dialogs, the last one opened last. One without `windowDialogs` covers the page. */
-	const openDialogs: { element: HTMLElement; windowDialogs?: WindowDialogs }[] = [];
+	interface OpenDialog {
+		element: HTMLElement;
+		/** One without these covers the page. */
+		windowDialogs?: WindowDialogs;
+		/** What gets the focus back. */
+		opener: Element | null;
+	}
+
+	/** The last one opened last. */
+	const openDialogs: OpenDialog[] = [];
 
 	/** The top dialog of a window, or without one the top dialog of those that cover the page. */
 	const topDialog = (windowDialogs?: WindowDialogs) =>
@@ -68,15 +76,15 @@
 
 	function open(dialog: HTMLElement) {
 		openDialog = dialog;
-		openDialogs.push({ element: dialog, windowDialogs });
+		const own: OpenDialog = { element: dialog, windowDialogs, opener };
+		openDialogs.push(own);
 		// What the layer reads must not open the dialog again when it changes.
 		const takeOut = untrack(() => windowDialogs?.open(dialog));
 		if (windowDialogs) void tick().then(() => (hasContent = true));
 		return () => {
-			openDialogs.splice(
-				openDialogs.findIndex(({ element }) => element === dialog),
-				1
-			);
+			openDialogs.splice(openDialogs.indexOf(own), 1);
+			// One over this one that closes after it, as when both go at once, has nothing here to go back to.
+			for (const over of openDialogs) if (dialog.contains(over.opener)) over.opener = own.opener;
 			const active = document.activeElement;
 			const hadFocus =
 				dialog.contains(active) ||
@@ -84,7 +92,7 @@
 			takeOut?.();
 			// The user has put the focus elsewhere by now.
 			if (!hadFocus) return;
-			if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+			if (own.opener instanceof HTMLElement && own.opener.isConnected) own.opener.focus();
 			if (document.activeElement === document.body) topDialog(windowDialogs)?.focus();
 		};
 	}

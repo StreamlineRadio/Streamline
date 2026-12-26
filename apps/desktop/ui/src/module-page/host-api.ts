@@ -1,4 +1,5 @@
 import type {
+	DialogHostApi,
 	HostApi,
 	HostError,
 	HostErrorKind,
@@ -25,9 +26,9 @@ interface Asked {
 /**
  * The `hostApi` of a module, once the window around its page has answered on the port and the texts
  * are there. By then the page has the theme and the language as well. That window knows whether the
- * page is in the settings dialog, and then it is the one for that.
+ * page is in a dialog and in which one, and then it is the one for that.
  */
-export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
+export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHostApi = HostApi>(
 	port: MessagePort,
 	loadTexts: (language: string) => Promise<Texts>
 ): Promise<Api> {
@@ -90,9 +91,11 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
 		}
 	}
 
+	const setUnsaved = (unsaved: boolean) => send(++lastId, { kind: 'setUnsaved', unsaved });
+
 	const inEveryPage = (
 		own: Pick<HostApi, 'instanceId' | 'language' | 'text'>
-	): Omit<SettingsHostApi, 'settings'> => ({
+	): Omit<DialogHostApi, 'dialog'> => ({
 		...own,
 		// Only the caller knows which command it is, and so which types it has.
 		rpc: ((target: string, interfaceName: string, command: string, payload: object = {}) =>
@@ -123,16 +126,26 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
 				return () => settingsListeners.delete(listener);
 			},
 			save: async (key, value) => void (await ask({ kind: 'saveSetting', key, value })),
-			setUnsaved: (unsaved) => send(++lastId, { kind: 'setUnsaved', unsaved })
+			setUnsaved
 		}
 	};
 
-	const inWindow: Omit<HostApi, keyof SettingsHostApi> = {
+	const inDialog = (value: unknown): Pick<DialogHostApi, 'dialog'> => ({
+		dialog: {
+			value,
+			setUnsaved,
+			close: (answer) => send(++lastId, { kind: 'closeDialog', answer })
+		}
+	});
+
+	const inWindow: Omit<HostApi, keyof DialogHostApi> = {
 		showToast(toast) {
 			const id = ++lastId;
 			send(id, { kind: 'showToast', toast });
 			return () => send(id, { kind: 'closeToast' });
 		},
+		ask: async (question) => (await askInDialog({ kind: 'ask', question })) === true,
+		openDialog: (dialog) => askInDialog({ kind: 'openDialog', dialog }),
 		dragSongs: (element, songsAt) =>
 			dragSongsOut(element, songsAt, { ask, tell: (question) => send(++lastId, question) }),
 		takeSongs(listener) {
@@ -166,16 +179,43 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
 		});
 	}
 
-	async function connect({ instanceId, language, theme, settings }: Connected): Promise<Api> {
+	/** WebKitGTK takes the focus off a control once another page gets it, and this one gets it back. */
+	function askInDialog(request: PageQuestion) {
+		const opener = document.activeElement;
+		const giveBack = () => {
+			if (document.activeElement === document.body && opener instanceof HTMLElement) opener.focus();
+		};
+		window.addEventListener('focus', giveBack, { once: true });
+		return ask(request);
+	}
+
+	/**
+	 * The dialog gives the page the focus, but not a control in it. WebKitGTK lets a page do that only
+	 * once the user has done something in it, so there the first key does it.
+	 */
+	function giveKeyboardToControl() {
+		const giveIt = () => {
+			if (document.activeElement !== document.body) return;
+			const wanted = document.querySelector<HTMLElement>('[autofocus]');
+			(wanted ?? document.querySelector<HTMLElement>('input, select, textarea, button'))?.focus();
+		};
+		window.addEventListener('focus', giveIt);
+		window.addEventListener('keydown', ({ key }) => {
+			if (key !== 'Tab' && key !== 'Escape') giveIt();
+		});
+	}
+
+	async function connect(connected: Connected): Promise<Api> {
+		const { instanceId, language, theme, settings, dialog } = connected;
 		applyTheme(theme);
-		if (settings) {
-			settingValues = settings;
-			passEscapeOn();
-		}
+		if (settings) settingValues = settings;
+		if (settings || dialog) passEscapeOn();
+		if (dialog) giveKeyboardToControl();
 		const texts = await loadTexts(language);
 		if (texts.language) document.documentElement.lang = texts.language;
 		const own = inEveryPage({ instanceId, language, text: texts.text });
-		return { ...own, ...(settings ? inSettings : inWindow) } as Api;
+		const ofPlace = settings ? inSettings : dialog ? inDialog(dialog.value) : inWindow;
+		return { ...own, ...ofPlace } as Api;
 	}
 
 	return new Promise((connected) => {

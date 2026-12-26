@@ -814,7 +814,7 @@ describe('App', () => {
 
 			const page = within(dialog).getByTitle<HTMLIFrameElement>(`${NOTES}: Settings`);
 			expect(page.src).toBe(`streamline-module://localhost/${NOTES}/settings`);
-			expect(page.parentElement?.parentElement).toHaveStyle({ height: '120px' });
+			expect(within(dialog).getByRole('group')).toHaveStyle({ height: '120px' });
 		});
 
 		it.each([

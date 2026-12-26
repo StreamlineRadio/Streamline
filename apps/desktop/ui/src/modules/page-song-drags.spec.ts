@@ -622,6 +622,43 @@ describe('PageSongDrags', () => {
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
 
+		/** The user clicks in the page, goes on to the deck and presses there, all during one question. */
+		async function pressesDuringTheQuestion() {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			let answer!: (said: DragInput) => void;
+			commands.moduleDragInput.mockImplementationOnce(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			await nextFrame();
+			const goesOnAt = performance.now();
+			await later(100);
+			holdsAt(230);
+			answer(input);
+			await later();
+			asks({ kind: 'dropSongs', at: point(130) });
+			hears('pointerover', deckWindow, { clientX: 230 }, goesOnAt);
+		}
+
+		it('do not go along with a click when the user presses elsewhere before the system answers', async () => {
+			await pressesDuringTheQuestion();
+			await later(200);
+			letsGoOnWindows(230);
+			await later(1000);
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('do not go along with a click when the user also lets go elsewhere before the app hears of it', async () => {
+			await pressesDuringTheQuestion();
+			input.pressedAt = null;
+			hears('pointerdown', deckWindow, { clientX: 230, buttons: 1 });
+			await later(1000);
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
 		it('do not go along with a click elsewhere when the answer about it comes once the pointer is over the page', async () => {
 			let answer!: (said: DragInput) => void;
 			commands.moduleDragInput.mockImplementationOnce(

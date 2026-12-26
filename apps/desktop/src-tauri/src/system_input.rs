@@ -75,12 +75,12 @@ pub fn held_keys() -> HeldKeys {
     }
 }
 
-/// Where the pointer is in `window` while the main mouse button is down, whatever window it was
-/// pressed in. A finger or a pen is no mouse button. Only Windows is asked: the webviews of Linux
-/// and macOS show a press by themselves.
+/// Where the pointer is in `window` while the main mouse button is down, for a press in that window.
+/// A finger or a pen is no mouse button. Only Windows is asked: the webviews of Linux and macOS show
+/// a press by themselves.
 #[cfg(target_os = "windows")]
 pub fn pressed_at<R: Runtime>(window: &Window<R>) -> Option<PointerPlace> {
-    if !is_down(main_button()) {
+    if !is_down(main_button()) || !has_mouse(window.hwnd().ok()?) {
         return None;
     }
     let (pointer, corner) = (
@@ -99,7 +99,7 @@ pub fn pressed_at<R: Runtime>(_window: &Window<R>) -> Option<PointerPlace> {
 }
 
 #[cfg(target_os = "windows")]
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::VIRTUAL_KEY};
 
 /// The button that the user clicks with. `GetAsyncKeyState` goes by where the buttons are on the
 /// mouse, before the user has them swapped.
@@ -112,6 +112,30 @@ fn main_button() -> VIRTUAL_KEY {
     // SAFETY: it takes a number and gives one, from any thread.
     let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     if is_swapped { VK_RBUTTON } else { VK_LBUTTON }
+}
+
+/// Whether `window`, or what is in it, has the mouse to itself. The webview takes it for a press in
+/// its page, until the user lets go. An open list of a `<select>`, a date picker and a context menu
+/// are windows of their own, which take it for themselves. They can hang over another module, and
+/// the webview doesn't tell its page that the pointer went over one.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn has_mouse(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+
+    let mut input = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // The webview runs in another process, but as a window in this one it shares its input.
+    // SAFETY: the calls take handles of windows, also of those that are gone. `input` says its size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(window, None);
+        GetGUIThreadInfo(thread, &mut input).is_ok()
+            && GetAncestor(input.hwndCapture, GA_ROOT) == window
+    }
 }
 
 /// Whether a key or a mouse button is down now, whichever program has the focus.
@@ -130,9 +154,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VK_LCONTROL, VK_LSHIFT,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+        ReleaseCapture, SendInput, SetCapture, VK_LCONTROL, VK_LSHIFT,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_STYLE, WS_CHILD, WS_OVERLAPPED, WS_POPUP,
+    };
+    use windows::core::w;
 
     use super::*;
 
@@ -200,5 +228,48 @@ mod tests {
         wait_for(shift);
         drop(pressed_shift);
         wait_for(none);
+    }
+
+    /// A window that never shows. A popup belongs to `parent` too, but is not in it.
+    #[allow(unsafe_code)]
+    fn open_window(style: WINDOW_STYLE, parent: Option<HWND>) -> HWND {
+        // SAFETY: the class is one of Windows itself, and `parent` is a window of this thread.
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                style,
+                0,
+                0,
+                100,
+                100,
+                parent,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a window")
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_press_in_an_open_list_is_not_one_in_the_window_that_it_hangs_over() {
+        let app = open_window(WS_OVERLAPPED, None);
+        let webview = open_window(WS_CHILD, Some(app));
+        let list = open_window(WS_POPUP, Some(app));
+        assert!(!has_mouse(app), "nobody has it");
+
+        // SAFETY: the windows are of this thread, which takes the mouse from no other.
+        unsafe {
+            SetCapture(webview);
+            assert!(has_mouse(app), "the webview has it");
+            SetCapture(list);
+            assert!(!has_mouse(app), "the list has it");
+            ReleaseCapture().expect("this thread has it");
+            assert!(!has_mouse(app), "nobody has it anymore");
+            DestroyWindow(app).expect("a window of this thread");
+        }
     }
 }

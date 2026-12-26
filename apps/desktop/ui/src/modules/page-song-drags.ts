@@ -134,6 +134,8 @@ class PagePress {
 	#isOutside = false;
 	/** Where the app heard of the pointer again, and what is held with it. */
 	#heardAt: SongDragPoint | undefined;
+	/** Whether the user pressed elsewhere since then. Only the system knows. */
+	#isPressedAgain: Promise<boolean> | undefined;
 	/** What the system says was held when the app saw that the button is up. */
 	#heldKeys: Promise<HeldKeys | null> | undefined;
 
@@ -226,6 +228,7 @@ class PagePress {
 			shift: event.shiftKey,
 			copy: event.ctrlKey || event.altKey
 		};
+		this.#isPressedAgain ??= this.#presses.isPressedAgain();
 		this.#letGo();
 		this.#finishOutside();
 	}
@@ -254,6 +257,7 @@ class PagePress {
 		const [dropped, heard] = [this.#droppedAt, this.#heardAt];
 		if (!dropped || !heard || !this.#isOutside) return;
 		if (songTargetAt(dropped.x, dropped.y) !== songTargetAt(heard.x, heard.y)) return this.end();
+		if (await this.#isPressedAgain) return this.end();
 		const held = (await this.#heldKeys) ?? heard;
 		const [shift, copy] = [dropped.shift && held.shift, dropped.copy && held.copy];
 		this.#finish({ ...dropped, shift, copy });

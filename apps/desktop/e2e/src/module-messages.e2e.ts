@@ -12,7 +12,11 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 const MESSAGES = 'streamline:module-messages@1';
 const COLUMN = '[role="region"][aria-label="Messages from modules"]';
-const MODULES = ['one', 'two', 'three', 'four', 'five', 'six', 'seven'];
+/** No more than the tests need: a debug build takes a core about 5 seconds to compile one. */
+const MODULES = ['one', 'two', 'three'];
+/** Two cards fit in here. */
+const SMALL_WINDOW = { width: 800, height: 560 };
+const NORMAL_WINDOW = { width: 1280, height: 800 };
 const TWO_LINES = 'This text is so long that it takes two lines of the card, and not one more.';
 const LONG = 'This text is so long that the card has an arrow that opens the rest of it. '.repeat(
 	4
@@ -39,6 +43,13 @@ describe('the messages of modules without a window', () => {
 			interface: 'test:background@1',
 			method: 'act',
 			payload: { what, text }
+		});
+
+	/** Has the module show a warning. That fails for a moment when it has shown too many at once. */
+	const warn = (module: string, text: string) =>
+		waitUntil(`the warning of ${module}`, async () => {
+			await act(module, 'warn the user', text);
+			return true;
 		});
 
 	/** What the host has open, by the module. A warning stays open for 15 seconds. */
@@ -69,7 +80,7 @@ describe('the messages of modules without a window', () => {
 
 	/** Shows a message, once it is in its card and nothing slides anymore. */
 	const show = async (module: string, text: string) => {
-		await act(module, 'warn the user', text);
+		await warn(module, text);
 		await waitUntil(`the message of ${module}`, async () => module in (await cards()));
 		await rest();
 	};
@@ -129,17 +140,8 @@ describe('the messages of modules without a window', () => {
 				const file = path.join(dataDir, `${module}.slplugin`);
 				await writeFile(file, packBackgroundModule(`test.${module}`, `Module ${module}`));
 				await app.inspect.call('load_module', { path: file });
+				await waitUntil(`module ${module}`, () => act(module, 'instance id', ''), SHELL_TIMEOUT_MS);
 			}
-			for (const module of MODULES)
-				await waitUntil(
-					`module ${module}`,
-					() =>
-						act(module, 'instance id', '').then(
-							() => true,
-							() => false
-						),
-					SHELL_TIMEOUT_MS
-				);
 		},
 		{ timeout: 120_000 }
 	);
@@ -174,7 +176,7 @@ describe('the messages of modules without a window', () => {
 
 		await close('one');
 		await cardsAre('the card below to close', 'two');
-		await act('two', 'warn the user', TWO_LINES);
+		await warn('two', TWO_LINES);
 		await show('three', 'Another one on top.');
 
 		assert.deepEqual((await cards()).two, placed.two);
@@ -212,7 +214,11 @@ describe('the messages of modules without a window', () => {
 		assert.deepEqual((await cards()).one, placed.one);
 	});
 
-	it('stays in the window when more modules say something than fit', async () => {
+	it('stays in the window when more modules say something than fit', async (test) => {
+		const { width, height } = SMALL_WINDOW;
+		await app.ui.resizeWindow(width, height);
+		test.after(() => app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height));
+		await waitUntil('the small window', () => run<boolean>(`return innerHeight <= ${height};`));
 		const menuBar = await run<number>(
 			`return document.querySelector('[role="menubar"]').getBoundingClientRect().bottom;`
 		);
@@ -223,7 +229,7 @@ describe('the messages of modules without a window', () => {
 				COLUMN
 			);
 		for (const module of MODULES)
-			for (const number of [1, 2, 3]) await act(module, 'warn the user', `${TWO_LINES} ${number}`);
+			for (const number of [1, 2, 3]) await warn(module, `${TWO_LINES} ${number}`);
 		await waitUntil('the count of the others', async () => (await waiting()) !== null);
 		await rest();
 
@@ -243,12 +249,11 @@ describe('the messages of modules without a window', () => {
 	});
 
 	it('still shows messages when there have been many', async () => {
-		// One module can only show 10 at once.
-		for (const module of MODULES)
-			for (let number = 1; number <= 7; number++) {
-				await act(module, 'warn the user', `Number ${number}.`);
-				await close(module);
-			}
+		for (let number = 0; number < 40; number++) {
+			const module = MODULES[number % MODULES.length];
+			await warn(module, `Number ${number}.`);
+			await close(module);
+		}
 
 		await show('one', 'The last one.');
 	});

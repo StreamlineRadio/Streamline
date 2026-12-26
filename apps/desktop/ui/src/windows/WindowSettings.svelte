@@ -226,7 +226,7 @@
 				onpointerleave={() => (pointerIsOnPage = false)}
 				{@attach shownInForm.length === 0 ? focusOnShow : undefined}
 			>
-				<div class={['relative', inPlaceOfPage.length > 0 ? 'h-28' : 'h-full']}>
+				<div class={['relative', inPlaceOfPage.length === 0 && 'h-full']}>
 					{#if pageIsClosed}
 						<p
 							role="status"

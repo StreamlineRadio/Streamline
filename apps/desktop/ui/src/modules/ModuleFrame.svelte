@@ -126,9 +126,13 @@
 		></iframe>
 	{/key}
 {/if}
+<!-- In the dialog with the settings, it takes the room that it needs: the form may come below it. -->
 <div
 	role="status"
-	class="pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-primary-300"
+	class={[
+		'pointer-events-none flex items-center justify-center p-4 text-center text-sm text-primary-300',
+		settings ? 'relative h-full' : 'absolute inset-0'
+	]}
 >
 	{#if progress === 'loading'}
 		<!-- Not at once: most modules are there before anyone can read it. -->

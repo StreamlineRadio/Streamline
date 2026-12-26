@@ -13,7 +13,8 @@ export default defineConfig([
 			'**/coverage/',
 			'target/',
 			'**/paraglide/',
-			'apps/desktop/ui/src/lib/bindings.ts'
+			'apps/desktop/ui/src/lib/bindings.ts',
+			'sdk/js/components/src/interfaces.ts'
 		]
 	},
 	{

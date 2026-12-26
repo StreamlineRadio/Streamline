@@ -31,7 +31,8 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 
 	const closeToasts: (() => void)[] = [];
 	const actions: Record<string, (...args: never[]) => unknown> = {
-		rpc: (...args: Parameters<HostApi['rpc']>) => hostApi.rpc(...args),
+		rpc: (deck: string, interfaceName: string, command: string, payload?: object) =>
+			hostApi.rpc(deck, interfaceName, command, payload),
 		seekInOrder: (deck: string, places: number[]) =>
 			Promise.all(places.map((seconds) => hostApi.rpc(deck, DECK_INTERFACE, 'seek', { seconds }))),
 		showCover: (songId: string) => showCover(hostApi, songId),

@@ -1,5 +1,6 @@
 //! The interfaces that the app has for modules. `docs/plugins/interfaces.md` says what every
-//! command, field and event means, and the types of the commands are in `wit/interfaces`.
+//! command, field and event means, and their types are in `wit/interfaces`. A test compares those
+//! with what is here.
 //!
 //! Within a major version they only grow: a command keeps its parameters and its result, a field
 //! keeps its type, and none of them goes away.

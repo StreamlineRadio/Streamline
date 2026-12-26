@@ -7,6 +7,8 @@ use streamline_plugin_api::{Field, FieldType, InterfaceSchema, interfaces};
 
 const DECK_WIT: &str = include_str!("../wit/interfaces/deck.wit");
 const LIBRARY_WIT: &str = include_str!("../wit/interfaces/library.wit");
+const MASTER_WIT: &str = include_str!("../wit/interfaces/master.wit");
+const NOW_PLAYING_SOURCE_WIT: &str = include_str!("../wit/interfaces/now-playing-source.wit");
 
 fn interface<'a>(wit: &'a str, name: &str) -> &'a str {
     let (_, from) = wit.split_once(&format!("\ninterface {name} {{")).unwrap();
@@ -22,13 +24,13 @@ fn functions<'a>(wit: &'a str, name: &str) -> BTreeMap<&'a str, &'a str> {
         .collect()
 }
 
-/// The types of a WIT package, such as `record song`, with the lines in them.
-fn types(wit: &str) -> BTreeMap<&str, Vec<&str>> {
+/// The types in an interface of a WIT package, such as `record song`, with the lines in them.
+fn types<'a>(wit: &'a str, name: &str) -> BTreeMap<&'a str, Vec<&'a str>> {
     let mut types = BTreeMap::new();
-    let mut lines = interface(wit, "types")
+    let mut lines = interface(wit, name)
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("///"));
+        .filter(|line| !line.is_empty() && !line.starts_with("//"));
     while let Some(line) = lines.next() {
         let name = line.strip_suffix(" {").unwrap();
         types.insert(
@@ -191,7 +193,119 @@ fn the_values_of_the_library_have_these_types() {
         ),
     ]);
 
-    assert_eq!(types(LIBRARY_WIT), expected);
+    assert_eq!(types(LIBRARY_WIT, "types"), expected);
+}
+
+/// What is in the fields and the events, which only the WIT files say. An object can get new fields.
+#[test]
+fn the_state_and_the_events_have_these_types() {
+    let level = (
+        "record level",
+        vec!["peak: tuple<f64, f64>,", "rms: tuple<f64, f64>,"],
+    );
+    let deck = BTreeMap::from([
+        (
+            "record song",
+            vec![
+                "id: option<string>,",
+                "title: string,",
+                "artist: option<string>,",
+                "album: option<string>,",
+            ],
+        ),
+        level.clone(),
+        (
+            "record fields",
+            vec![
+                "current-song: option<song>,",
+                "duration: option<f64>,",
+                "is-ready: bool,",
+                "is-playing: bool,",
+                "is-buffering: bool,",
+                "volume: f64,",
+                "accepts-from-queue: bool,",
+                "last-started-at: option<u64>,",
+                "load-id: option<u64>,",
+                "loading-file: option<string>,",
+                "meter: string,",
+                "start-failed: bool,",
+            ],
+        ),
+        (
+            "record live-fields",
+            vec!["position: f64,", "level: level,"],
+        ),
+        ("record near-end", vec!["load-id: u64,", "remaining: f64,"]),
+        ("record ended", vec!["load-id: u64,"]),
+        (
+            "record load-failed",
+            vec!["load-id: u64,", "reason: string,", "file: string,"],
+        ),
+        (
+            "variant events",
+            vec![
+                "near-end(near-end),",
+                "ended(ended),",
+                "load-failed(load-failed),",
+            ],
+        ),
+    ]);
+    assert_eq!(types(DECK_WIT, "state"), deck);
+
+    let library = BTreeMap::from([
+        ("record folder", vec!["id: string,", "name: string,"]),
+        (
+            "record %import",
+            vec![
+                "id: u64,",
+                "state: string,",
+                "total: option<u64>,",
+                "done: u64,",
+                "already-there: u64,",
+                "unreadable: list<string>,",
+            ],
+        ),
+        (
+            "record fields",
+            vec![
+                "folders: list<folder>,",
+                "revision: u64,",
+                "imports: list<%import>,",
+                "undo-sort-folder-id: option<string>,",
+                "undo-folders: option<string>,",
+            ],
+        ),
+        (
+            "record lists-changed",
+            vec!["revision: u64,", "folder-ids: option<list<string>>,"],
+        ),
+        ("variant events", vec!["lists-changed(lists-changed),"]),
+    ]);
+    assert_eq!(types(LIBRARY_WIT, "state"), library);
+
+    let master = BTreeMap::from([level, ("record live-fields", vec!["level: level,"])]);
+    assert_eq!(types(MASTER_WIT, "state"), master);
+
+    let now_playing_source = BTreeMap::from([
+        (
+            "record song",
+            vec![
+                "title: string,",
+                "artist: option<string>,",
+                "album: option<string>,",
+            ],
+        ),
+        (
+            "record fields",
+            vec![
+                "now-playing: option<song>,",
+                "is-playing: bool,",
+                "last-started-at: option<u64>,",
+                "send-metadata: bool,",
+            ],
+        ),
+    ]);
+    assert_eq!(types(NOW_PLAYING_SOURCE_WIT, "state"), now_playing_source);
 }
 
 #[test]

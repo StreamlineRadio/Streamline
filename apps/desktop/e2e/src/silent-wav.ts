@@ -28,13 +28,19 @@ const infoChunk = (id: string, text: string): Buffer => {
 	return Buffer.concat([header, padded]);
 };
 
-/** The silent WAV with a title and an artist in its INFO tags, which the library reads. */
-export const taggedSilentWav = (seconds: number, title: string, artist: string): Buffer => {
+/** The silent WAV with a title, an artist and maybe an album in its INFO tags, which the library reads. */
+export const taggedSilentWav = (
+	seconds: number,
+	title: string,
+	artist: string,
+	album?: string
+): Buffer => {
 	const wav = silentWav(seconds);
 	const info = Buffer.concat([
 		Buffer.from('INFO'),
 		infoChunk('INAM', title),
-		infoChunk('IART', artist)
+		infoChunk('IART', artist),
+		...(album ? [infoChunk('IPRD', album)] : [])
 	]);
 	const list = Buffer.alloc(8);
 	list.write('LIST', 0);

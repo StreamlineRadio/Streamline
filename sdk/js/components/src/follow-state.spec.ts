@@ -13,7 +13,7 @@ interface Deck {
 function fakeHost() {
 	const stop = vi.fn();
 	let tell: (message: StateMessage) => void = () => {};
-	const subscribe = vi.fn<HostApi['state']['subscribe']>((_interfaces, listener) => {
+	const subscribe = vi.fn((_interfaces: readonly string[], listener: typeof tell) => {
 		tell = listener;
 		return stop;
 	});

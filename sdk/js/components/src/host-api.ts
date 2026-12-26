@@ -1,6 +1,8 @@
+import type { AppInterfaces } from './interfaces.js';
 import type { ShowToast } from './module-toast.js';
 
 export { followState } from './follow-state.js';
+export type * from './interfaces.js';
 export type { ModuleToast, ShowToast } from './module-toast.js';
 
 /**
@@ -31,19 +33,25 @@ export interface HostApi {
 	 * Sends a command to an instance. The names of the command and of the arguments in the payload are
 	 * in camelCase. Commands to one instance are done one at a time, in the order in which they were
 	 * sent. Rejects with a `HostError`.
+	 *
+	 * For an interface of the app, the command, its payload and its answer have their types. For one of
+	 * another plugin the answer is unknown.
 	 */
-	rpc(
+	rpc<Name extends InterfaceName, Command extends string & keyof Interface<Name>['commands']>(
 		instanceId: string,
-		interfaceName: string,
-		command: string,
-		payload?: object
-	): Promise<unknown>;
+		interfaceName: Name,
+		command: Command,
+		...payload: Parameters<CommandOf<Name, Command>>
+	): Promise<ReturnType<CommandOf<Name, Command>>>;
 	readonly state: {
 		/**
 		 * Follows the state of every instance with one of these interfaces: a snapshot, and then every
 		 * change. Returns the function that stops it.
 		 */
-		subscribe(interfaces: string[], listener: (message: StateMessage) => void): () => void;
+		subscribe<Name extends InterfaceName>(
+			interfaces: readonly Name[],
+			listener: (message: StateMessage<Name>) => void
+		): () => void;
 	};
 	/** Shows a message in this window, and returns the function that closes it. */
 	readonly showToast: ShowToast;
@@ -101,25 +109,73 @@ export interface SongDragPoint {
 	copy: boolean;
 }
 
-export interface StateSource {
+/**
+ * The name of an interface, such as `streamline:deck@1`. `AppInterfaces` has those of the app, with
+ * the types of what is in them. The name of one of another plugin is any other text.
+ */
+export type InterfaceName = keyof AppInterfaces | (string & {});
+
+/** What is known of an interface of another plugin. */
+interface OtherInterface {
+	state: Record<string, unknown>;
+	commands: Record<string, (payload?: object) => unknown>;
+	events: Record<string, unknown>;
+}
+
+type Interface<Name> = Name extends keyof AppInterfaces ? AppInterfaces[Name] : OtherInterface;
+
+/** `Extract` only tells TypeScript that it is a function. */
+type CommandOf<Name, Command extends keyof Interface<Name>['commands']> = Extract<
+	Interface<Name>['commands'][Command],
+	(...payload: never[]) => unknown
+>;
+
+/** What an instance shows. A field can be missing, as in a deck that couldn't start. */
+export type StateOf<Name extends InterfaceName> = Partial<Interface<Name>['state']>;
+
+export interface StateSource<Name extends InterfaceName = string> {
 	instance: string;
-	interface: string;
+	interface: Name;
 }
 
 /**
  * A later 1.x version of the host API can have more kinds. Ignore one that you don't know: check for
  * the kinds that you use, and not for "anything else".
  */
-export type StateMessage =
+export type StateMessage<Name extends InterfaceName = string> =
 	/** All there is. It takes the place of everything that came before. Events may be lost. */
-	| { kind: 'snapshot'; entries: (StateSource & { state: Record<string, unknown> })[] }
+	{ kind: 'snapshot'; entries: StateEntry<Name>[] } | MessageAbout<Name>;
+
+/** One for each name, so the name of the interface says what is in the state. */
+type StateEntry<Name> = Name extends InterfaceName
+	? StateSource<Name> & { state: StateOf<Name> }
+	: never;
+
+type MessageAbout<Name> = Name extends InterfaceName ? StateSource<Name> & Change<Name> : never;
+
+type Change<Name extends InterfaceName> =
 	/** The fields that changed. A new source starts with one, which may be empty. */
-	| (StateSource & { kind: 'patch'; changes: Record<string, unknown> })
+	| { kind: 'patch'; changes: StateOf<Name> }
 	/** The latest value of live fields, at most 30 times a second. */
-	| (StateSource & { kind: 'live'; changes: Record<string, unknown> })
+	| { kind: 'live'; changes: StateOf<Name> }
 	/** The source is gone. */
-	| (StateSource & { kind: 'removed' })
-	| (StateSource & { kind: 'event'; event: string; payload: unknown });
+	| { kind: 'removed' }
+	| ({ kind: 'event' } & EventOf<Name>);
+
+type EventOf<Name> = Name extends keyof AppInterfaces
+	? NamedEvent<AppInterfaces[Name]['events']> | { event: LaterEvent; payload: unknown }
+	: { event: string; payload: unknown };
+
+type NamedEvent<Events> = {
+	[Event in keyof Events]: { event: Event; payload: Events[Event] };
+}[keyof Events];
+
+/**
+ * The name of an event that a later 1.x version of the interface has. It isn't one that you know, so
+ * leave the event alone. The type is a text that no event has as its name. So a check for a name
+ * leaves this one out, and what is left after all names that you know still has this one.
+ */
+export type LaterEvent = `later version: ${string}`;
 
 /** Why Streamline or another module refused something. */
 export interface HostError extends Error {

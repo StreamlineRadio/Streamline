@@ -6,40 +6,36 @@
 		LevelMeter,
 		Modal,
 		NumberField,
+		type DeckState,
 		type HostApi
 	} from '@streamline/components';
 	import { onMount } from 'svelte';
 
 	const DECK = 'streamline:deck@1';
 
-	/** The fields of a deck that this window shows. `docs/plugins/interfaces.md` has all of them. */
-	interface Deck {
-		currentSong: { title: string } | null;
-		isPlaying: boolean;
-	}
-
 	const { hostApi }: { hostApi: HostApi } = $props();
 	const text: HostApi['text'] = (key, values) => hostApi.text(key, values);
 
 	/** By the id of the deck, once Streamline has said which ones there are. */
-	let decks = $state.raw<ReadonlyMap<string, Partial<Deck>>>();
+	let decks = $state.raw<ReadonlyMap<string, Partial<DeckState>>>();
 	/** The deck that the dialog is open for. */
 	let jumpingDeckId = $state<string>();
 	let seconds = $state(0);
 
-	onMount(() => followState<Deck>(hostApi, DECK, (states) => (decks = states)));
+	onMount(() => followState(hostApi, DECK, (states) => (decks = states)));
 
-	async function send(deckId: string, command: string, payload?: object) {
+	/** Waits for a command, and says so when the deck refuses it. */
+	async function send(command: Promise<unknown>) {
 		try {
-			await hostApi.rpc(deckId, DECK, command, payload);
+			await command;
 		} catch (err) {
-			console.error(`the deck refuses ${command}`, err);
+			console.error('the deck refuses a command', err);
 			hostApi.showToast({ kind: 'error', text: text('refused') });
 		}
 	}
 
 	function jump() {
-		if (jumpingDeckId) void send(jumpingDeckId, 'seek', { seconds });
+		if (jumpingDeckId) void send(hostApi.rpc(jumpingDeckId, DECK, 'seek', { seconds }));
 		jumpingDeckId = undefined;
 	}
 </script>
@@ -62,7 +58,7 @@
 						icon={isPlaying ? faPause : faPlay}
 						title={text(isPlaying ? 'pause' : 'play')}
 						disabled={!currentSong}
-						onclick={() => send(deckId, isPlaying ? 'pause' : 'play')}
+						onclick={() => send(hostApi.rpc(deckId, DECK, isPlaying ? 'pause' : 'play'))}
 					/>
 					<IconButton
 						icon={faForward}

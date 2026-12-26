@@ -167,6 +167,7 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         || {
             library
                 .import(ImportRequest {
+                    by_module: false,
                     target_folder_id: ALL_MEDIA.to_owned(),
                     before_entry_id: Some(top),
                     keep_subfolders: false,

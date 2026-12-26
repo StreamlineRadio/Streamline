@@ -101,7 +101,7 @@ interface types {
 /// A module can have 16 reads and 16 changes waiting. Any more are `busy`, and so is a change while
 /// the database has no room. The changes of a module are done in the order in which it sends them.
 /// The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
-/// the module stops or the app quits.
+/// the module stops or the app quits. An add that has begun is finished.
 ///
 /// More songs or paths than a command takes fail with `tooMany`, and then nothing is done. More
 /// reasons can come.
@@ -117,8 +117,9 @@ interface commands {
 	find-songs: func(songs: list<song-ref>) -> result<list<option<song>>, call-error>;
 
 	/// Adds files and folders. The app reads them after it answered, one add after another, and
-	/// `imports` in the state shows how far it is. A module can have 8 adds there, and any more are
-	/// `busy`. Fails with `folderGone` when the list isn't there.
+	/// `imports` in the state shows how far it is. The adds of the user go first: one of a module that
+	/// runs waits for them, and then goes on where it was. A module can have 8 adds there, and any
+	/// more are `busy`. Fails with `folderGone` when the list isn't there.
 	add-files: func(request: add-request) -> result<add-outcome, call-error>;
 	/// Stops an add, also one that waits. What it added stays.
 	stop-adding: func(import-id: u64) -> result<_, call-error>;

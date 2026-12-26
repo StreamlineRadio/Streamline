@@ -371,6 +371,7 @@ pub async fn library_add(
             .collect();
         library
             .import(ImportRequest {
+                by_module: false,
                 target_folder_id: request.folder_id,
                 before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
                 keep_subfolders: request.keep_subfolders,

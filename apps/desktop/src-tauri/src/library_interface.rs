@@ -463,6 +463,7 @@ fn import(
 ) -> Result<Option<i64>, CommandError> {
     while !paths.is_empty() {
         let added = library.import(ImportRequest {
+            by_module: true,
             target_folder_id: folder_id.to_owned(),
             before_entry_id: None,
             keep_subfolders: false,
@@ -1376,6 +1377,77 @@ mod tests {
             assert_eq!(shop.paths_in(ALL_MEDIA), left);
             // Nor does it come back at the next start.
             assert!(pending_imports::list(&shop.connect()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_add_of_a_plugin_makes_way_for_the_user_and_goes_on_also_when_the_plugin_stops() {
+        for stops in [false, true] {
+            let shop = Shop::new();
+            shop.logic("follow", Value::Null).unwrap();
+            let of_the_plugin: Vec<String> = (0..2_000)
+                .map(|number| {
+                    let path = shop.music.join(format!("plugin/{number:04}.mp3"));
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, b"audio").unwrap();
+                    spelling(&path)
+                })
+                .collect();
+            let of_the_user =
+                ["user-1", "user-2"].map(|name| shop.copy("flac.flac", &format!("{name}.flac")));
+            let folder = spelling(&shop.music.join("plugin"));
+            let request = json!({"paths": [folder], "folderId": ALL_MEDIA});
+            let added = shop.logic("addFiles", json!({"request": request})).unwrap();
+            shop.wait_for_imports(|imports| {
+                imports[0]["total"] == 2_000 && imports[0]["done"].as_u64() > Some(0)
+            });
+            let busy = shop.read_gate.deck_busy();
+
+            let import_ids = of_the_user.each_ref().map(|path| {
+                let request = ImportRequest {
+                    by_module: false,
+                    target_folder_id: ALL_MEDIA.to_owned(),
+                    before_entry_id: None,
+                    keep_subfolders: false,
+                    as_folders: false,
+                    folder_line: None,
+                    paths: vec![PickedPath {
+                        path: path.clone(),
+                        choice: None,
+                    }],
+                };
+                shop.library.import(request).unwrap()
+            });
+
+            let shown = shop.wait_until_shown("adds of the user", |library| {
+                library["imports"].as_array().unwrap().len() == 3
+            });
+            let imports = shown["imports"].as_array().unwrap();
+            assert_eq!(imports[0]["id"], import_ids[0]);
+            assert_eq!(imports[1]["id"], import_ids[1]);
+            assert_eq!(imports[2]["id"], added["importId"]);
+            assert!(imports[2]["done"].as_u64() < Some(2_000), "{imports:?}");
+            if stops {
+                shop.modules.stop(PLUGIN);
+            }
+            drop(busy);
+            shop.wait_until_added();
+
+            let connection = shop.connect();
+            let mut paths: Vec<String> = folder_entries::list(&connection, ALL_MEDIA, 0, 3_000)
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    songs::get(&connection, &entry.song_id)
+                        .unwrap()
+                        .unwrap()
+                        .path
+                })
+                .collect();
+            let user_at = |path: &String| paths.iter().position(|it| it == path).unwrap();
+            assert!(user_at(&of_the_user[0]) < user_at(&of_the_user[1]));
+            paths.retain(|path| !of_the_user.contains(path));
+            assert_eq!(paths, of_the_plugin);
         }
     }
 

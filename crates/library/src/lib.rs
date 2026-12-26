@@ -42,9 +42,10 @@ pub use streamline_media::ReadGate;
 /// if any; `undoFolders`, the last change of folders when that is what can be undone, `sort` or
 /// `move` (this and `undoSortFolderId` are never both set: there is one Undo, for the last sort of
 /// a list, sort of folders or move of a folder); and `imports`, the adds that run or wait, in the
-/// order they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `state` is
-/// `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed` (also tried
-/// again at the next start). `total` is null until the files are counted, `alreadyThere` counts
+/// order they run, as `{ id, state, total, done, alreadyThere, unreadable }`. Those of the user come
+/// before those of modules. `state` is `waiting` (also when it made way for the user, and then it
+/// keeps its counts), `adding`, `diskMissing` (tried again at the next start) or `failed` (also
+/// tried again at the next start). `total` is null until the files are counted, `alreadyThere` counts
 /// the files that were in their list already, and `unreadable` lists the folders under the picked
 /// paths that couldn't be read, once the files are counted. The items of the lists are never in
 /// the store: read them per page with [`Library::page`]. The event `listsChanged` says which
@@ -598,6 +599,7 @@ mod testing {
         /// the checkbox and without choices.
         pub fn request(&self, target_folder_id: &str, relative_paths: &[&str]) -> ImportRequest {
             ImportRequest {
+                by_module: false,
                 target_folder_id: target_folder_id.to_owned(),
                 before_entry_id: None,
                 keep_subfolders: false,

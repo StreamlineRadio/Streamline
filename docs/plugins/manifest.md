@@ -75,7 +75,7 @@ A `text` setting is not for a password or a token. The app keeps it as plain tex
 `hostApi` says which versions of the host API your module works with. The version of the app that loads it has to be among them.
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
-- `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, timers and messages.
+- `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

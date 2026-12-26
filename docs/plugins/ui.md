@@ -98,7 +98,11 @@ Show a text with `textContent`, as above. It is not HTML, and a value can be the
 new Intl.NumberFormat(hostApi.language).format(1234.5);
 ```
 
-If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out. The language stays the same for as long as your page is open.
+If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out.
+
+The language is that of the computer, and it stays the same until the user closes Streamline. There is no way to pick another one in Streamline yet.
+
+The logic of your module has the same language and the same texts. [In Rust](./rust-sdk.md#languages) that is `streamline_sdk::text`.
 
 ## Commands
 

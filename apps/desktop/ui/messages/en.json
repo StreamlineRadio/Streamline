@@ -81,6 +81,7 @@
 	"module_load_again": "Load again",
 	"module_messages": "Messages from modules",
 	"module_messages_from": "Message from {module}",
+	"module_messages_waiting": "More modules: {count}",
 	"module_off_deck_title": "Turn off the Deck",
 	"module_off_deck_message": "A deck is playing. If you turn the Deck off, it stops at once.",
 	"module_off_encoders_title": "Turn off the Encoders",

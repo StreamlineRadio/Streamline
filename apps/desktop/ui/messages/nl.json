@@ -81,6 +81,7 @@
 	"module_load_again": "Opnieuw laden",
 	"module_messages": "Berichten van modules",
 	"module_messages_from": "Bericht van {module}",
+	"module_messages_waiting": "Meer modules: {count}",
 	"module_off_deck_title": "Deck uitzetten",
 	"module_off_deck_message": "Er speelt een deck. Als je het Deck uitzet, stopt het meteen.",
 	"module_off_encoders_title": "Encoders uitzetten",

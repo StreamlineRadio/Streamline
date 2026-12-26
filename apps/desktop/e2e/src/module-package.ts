@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import path from 'node:path';
 import { crc32 } from 'node:zlib';
+import { targetDir } from './app.ts';
 
 const LOCAL_FILE = 0x04034b50;
 const DIRECTORY_ENTRY = 0x02014b50;
@@ -41,7 +43,7 @@ implements = ${JSON.stringify(Object.keys(brings))}
 [ui]
 defaultSize = { width = 480, height = 320 }
 ${requires.join('')}`;
-	const files = Object.entries<string | Buffer>({
+	return pack({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
 		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
@@ -49,6 +51,34 @@ ${requires.join('')}`;
 			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
 		)
 	});
+};
+
+/**
+ * A `.slplugin` of a module without a window, with the logic of `dev/test-module/background`. Its
+ * command `act` of `test:background@1` does whatever a test asks, such as show a message. The id has
+ * to start with `test.`, because the interface is from there.
+ */
+export const packBackgroundModule = (moduleId: string, name: string): Buffer => {
+	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
+	return pack({
+		'manifest.toml': `id = "${moduleId}"
+name = "${name}"
+version = "1.0.0"
+author = "E2E"
+hostApi = "^1.1.0"
+kind = "headless"
+implements = ["test:background@1"]
+`,
+		'logic.wasm': readFileSync(
+			path.join(targetDir, 'wasm32-wasip2/release/streamline_test_background.wasm')
+		),
+		'interfaces/background.wit': readFileSync(new URL('wit/background.wit', source))
+	});
+};
+
+/** A zip that stores the files as they are. */
+const pack = (named: Record<string, string | Buffer>): Buffer => {
+	const files = Object.entries(named);
 	const contents: Buffer[] = [];
 	const directory: Buffer[] = [];
 	let offset = 0;

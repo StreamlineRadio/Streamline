@@ -32,15 +32,30 @@ The copy can also be outside of the repository. Put the way to your clone in its
 pnpm build
 ```
 
-That gives `dist/ui/`, with `index.js` and the files of `public/`, such as the [texts](./ui.md#languages) in `public/messages/`. In the package it is `ui/`, next to `manifest.toml` and `logic.wasm`.
+That gives `dist/ui/`, with `index.js` and the files of `public/`, such as the [texts](./ui.md#languages) in `public/messages/`.
 
 The hello-window is 270 KB. Nearly all of that is Svelte, the icon library and the styles, so a larger window doesn't grow much from there.
 
-Every package needs a `logic.wasm`. For a window that does everything in its UI, this makes an empty one:
+## Packing
+
+Streamline takes a plugin as one file, a `.slplugin`. That is a zip with this in it, without a folder around it:
+
+| In the package  | What it is                                                                   |
+| --------------- | ---------------------------------------------------------------------------- |
+| `manifest.toml` | [The manifest](./manifest.md), with the id, the name and the settings        |
+| `logic.wasm`    | The logic. Every package needs one, also when your plugin does all in its UI |
+| `ui/`           | The web UI, as `pnpm build` puts it in `dist/ui/`                            |
+
+For a window that does everything in its UI, this makes an empty `logic.wasm` and packs it all:
 
 ```bash
-printf '\0asm\x0d\0\1\0' > dist/logic.wasm
+cp manifest.toml dist/
+cd dist
+printf '\0asm\x0d\0\1\0' > logic.wasm
+zip -FS -r ../my-window.slplugin manifest.toml logic.wasm ui
 ```
+
+You can't install a package yet, see [what there isn't yet](#what-there-isnt-yet).
 
 ## The module
 
@@ -121,7 +136,7 @@ Your editor shows the other props. The three fields take an `error`, which shows
 
 The icons are those of [Font Awesome](https://fontawesome.com/search?o=r&m=free&s=solid), from `@fortawesome/free-solid-svg-icons`. Only the ones that you import end up in your file.
 
-You give the texts yourself. The few that a component has of its own, such as the tooltip on the X of a dialog, are in English and Dutch.
+You give the texts yourself. The few that a component has of its own, such as the tooltip on the X of a dialog, are in English and Dutch. They follow the `lang` of your page, which Streamline sets to the language of your [texts](./ui.md#languages). Without files in `ui/messages/` nothing sets it, and they are in the language of Streamline. For a window that is only in English, set it yourself with `document.documentElement.lang = 'en'`.
 
 ## Without Svelte
 
@@ -148,6 +163,8 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 ## What there isn't yet
 
-- a meter for the level of a deck
+- a command that makes a package (#362)
+- installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
+- a meter for the level of a deck (#864)
 - dragging songs into or out of your window (#302)
-- types for the commands and the state of the interfaces of the app
+- types for the commands and the state of the interfaces of the app (#865)

@@ -3,7 +3,7 @@
 - Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme) and #336 (messages), which are built, #302 (dragging songs), #361 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme) and #336 (messages), which are built, #302 (dragging songs), #864 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
 
 ## Context
 
@@ -156,7 +156,7 @@ This needs WebKitGTK 2.42 or newer.
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
-- The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#361).
+- The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#864).
 - Dragging a song in or out of a frame (#302) is not measured.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.

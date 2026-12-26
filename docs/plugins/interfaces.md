@@ -2,7 +2,7 @@
 
 A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. Their types are WIT files in `crates/plugin-api/wit/interfaces`: `interface commands` has the commands, and `interface state` the state and the events. [The SDK](./js-sdk.md#the-types-of-the-interfaces) has them in TypeScript. A plugin can also bring [interfaces of its own](./own-interfaces.md).
 
-Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
+Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type, except a field that is "for the app itself". Don't use one of those: it can change or go away in any version, and the SDK has no type for it.
 
 ## Using one
 

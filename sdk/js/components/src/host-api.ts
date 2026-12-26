@@ -39,7 +39,7 @@ export interface HostApi {
 	 */
 	rpc<Name extends InterfaceName, Command extends string & keyof Interface<Name>['commands']>(
 		instanceId: string,
-		interfaceName: Name,
+		interfaceName: KnownName<Name>,
 		command: Command,
 		...payload: Parameters<CommandOf<Name, Command>>
 	): Promise<ReturnType<CommandOf<Name, Command>>>;
@@ -49,7 +49,7 @@ export interface HostApi {
 		 * change. Returns the function that stops it.
 		 */
 		subscribe<Name extends InterfaceName>(
-			interfaces: readonly Name[],
+			interfaces: readonly KnownName<Name>[],
 			listener: (message: StateMessage<Name>) => void
 		): () => void;
 	};
@@ -114,6 +114,17 @@ export interface SongDragPoint {
  * the types of what is in them. The name of one of another plugin is any other text.
  */
 export type InterfaceName = keyof AppInterfaces | (string & {});
+
+/**
+ * The name itself, or those of the app in place of one such as `streamline:dekc@1` that the app
+ * doesn't have, so that one is refused. A name that is any `string` is not. That is the way to use an
+ * interface of a Streamline that is newer than this package.
+ */
+export type KnownName<Name> = Name extends keyof AppInterfaces
+	? Name
+	: Name extends `streamline:${string}`
+		? keyof AppInterfaces
+		: Name;
 
 /** What is known of an interface of another plugin. */
 interface OtherInterface {

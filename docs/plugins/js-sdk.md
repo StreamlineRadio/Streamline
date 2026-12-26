@@ -125,16 +125,24 @@ await hostApi.rpc(deckId, 'streamline:deck@1', 'load', { song: entries[0].song.i
 
 A command that isn't there, an argument with another name or a field that a deck doesn't have is an error in your editor and in `pnpm check`. That only works when TypeScript sees the name itself, so keep it in a `const` and not in a `string`.
 
+A name such as `streamline:dekc@1`, which the app doesn't have, is an error too. For an interface of a Streamline that is newer than your package, put the name in a variable of the type `string`. It then works without types.
+
 You can import each type by its name, such as `DeckState`, `DeckSong` or `LibraryPage`. `AppInterfaces` has them all.
 
-An interface of another plugin works the same, without types: the fields and the answers are `unknown`. Write down what its maker says about the state, and give that to `followState`. Nothing checks it:
+An interface of another plugin works the same, without types: the fields and the answers are `unknown`. Write down what its maker says about the state, and make that the type of what your function takes. Nothing checks it:
 
 ```ts
 interface Playlist {
 	songs: { title: string }[];
 }
 
-followState<Playlist>(hostApi, 'com.alice:playlist@1', (playlists) => {});
+let playlists = $state.raw<ReadonlyMap<string, Partial<Playlist>>>();
+
+followState(
+	hostApi,
+	'com.alice:playlist@1',
+	(states: ReadonlyMap<string, Partial<Playlist>>) => (playlists = states)
+);
 ```
 
 ## Components

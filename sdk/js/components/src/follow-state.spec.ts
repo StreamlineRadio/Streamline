@@ -1,13 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { followState } from './follow-state';
-import type { HostApi, StateMessage } from './host-api';
+import type { DeckState, HostApi, StateMessage } from './host-api';
 
 const DECK = 'streamline:deck@1';
-
-interface Deck {
-	isPlaying: boolean;
-	position: number;
-}
 
 /** A `hostApi` with a subscription that the test sends messages to. */
 function fakeHost() {
@@ -31,7 +26,7 @@ describe('followState', () => {
 	it('gives the state of every instance, from the snapshot on', () => {
 		const { hostApi, subscribe, tell } = fakeHost();
 		const listener = vi.fn();
-		followState<Deck>(hostApi, DECK, listener);
+		followState(hostApi, DECK, listener);
 		expect(subscribe).toHaveBeenCalledExactlyOnceWith([DECK], expect.any(Function));
 		expect(listener).not.toHaveBeenCalled();
 
@@ -54,7 +49,7 @@ describe('followState', () => {
 	it('follows changes, live values, new instances and those that are gone', () => {
 		const { hostApi, tell } = fakeHost();
 		const listener = vi.fn();
-		followState<Deck>(hostApi, DECK, listener);
+		followState(hostApi, DECK, listener);
 		tell({ kind: 'snapshot', entries: [{ ...deck('deck-1'), state: { isPlaying: true } }] });
 
 		tell({ kind: 'live', ...deck('deck-1'), changes: { position: 3 } });
@@ -78,7 +73,7 @@ describe('followState', () => {
 	it('forgets what it had when a new snapshot comes', () => {
 		const { hostApi, tell } = fakeHost();
 		const listener = vi.fn();
-		followState<Deck>(hostApi, DECK, listener);
+		followState(hostApi, DECK, listener);
 		tell({ kind: 'snapshot', entries: [{ ...deck('deck-1'), state: { position: 1 } }] });
 
 		tell({ kind: 'snapshot', entries: [{ ...deck('deck-2'), state: { isPlaying: true } }] });
@@ -88,8 +83,8 @@ describe('followState', () => {
 
 	it('leaves what it gave before as it is, so a UI can compare the two', () => {
 		const { hostApi, tell } = fakeHost();
-		const given: ReadonlyMap<string, Partial<Deck>>[] = [];
-		followState<Deck>(hostApi, DECK, (states) => given.push(states));
+		const given: ReadonlyMap<string, Partial<DeckState>>[] = [];
+		followState(hostApi, DECK, (states) => given.push(states));
 		tell({ kind: 'snapshot', entries: [{ ...deck('deck-1'), state: { position: 1 } }] });
 
 		tell({ kind: 'live', ...deck('deck-1'), changes: { position: 2 } });
@@ -100,7 +95,7 @@ describe('followState', () => {
 	it('says nothing about events and kinds of a later version', () => {
 		const { hostApi, tell } = fakeHost();
 		const listener = vi.fn();
-		followState<Deck>(hostApi, DECK, listener);
+		followState(hostApi, DECK, listener);
 
 		tell({ kind: 'event', ...deck('deck-1'), event: 'ended', payload: { loadId: 1 } });
 		tell({ kind: 'renamed', ...deck('deck-1') } as unknown as StateMessage);

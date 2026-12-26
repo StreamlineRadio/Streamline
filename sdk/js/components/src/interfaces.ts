@@ -76,8 +76,6 @@ export interface DeckState {
 	loadId: number | null;
 	/** The name of the file that is loading now. */
 	loadingFile: string | null;
-	/** For the app itself. */
-	meter: string;
 	/** The deck couldn't start, so it can't play. The other fields may be missing then. */
 	startFailed: boolean;
 	/** Live. Where the song is, in seconds. */
@@ -207,10 +205,6 @@ export interface LibraryState {
 	 * too. One that is done is no longer here.
 	 */
 	imports: LibraryImport[];
-	/** For the app itself. */
-	undoSortFolderId: string | null;
-	/** For the app itself. */
-	undoFolders: string | null;
 }
 
 /** The payload of each event. */

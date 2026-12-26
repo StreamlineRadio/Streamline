@@ -18,6 +18,11 @@ const LIBRARY = 'streamline:library@1';
 const MASTER = 'streamline:master@1';
 const NOW_PLAYING_SOURCE = 'streamline:now-playing-source@1';
 const INTERFACES = [DECK, LIBRARY, MASTER, NOW_PLAYING_SOURCE];
+/** What a page gets too, and what no type has, because it is for the app itself. */
+const FOR_THE_APP_ITSELF: Record<string, string[]> = {
+	[DECK]: ['meter'],
+	[LIBRARY]: ['undoSortFolderId', 'undoFolders']
+};
 
 interface Shown {
 	instances: Record<
@@ -250,8 +255,13 @@ describe('the types of the interfaces of the app', () => {
 		assert.deepEqual(new Set(seen), new Set(INTERFACES));
 		for (const { interface: name, state, changes } of Object.values(instances)) {
 			const type = `AppInterfaces['${name}']['state']`;
-			sent.push({ type, value: state });
-			sent.push(...changes.map((value) => ({ type: `Partial<${type}>`, value })));
+			const promised = (fields: object) =>
+				Object.fromEntries(
+					Object.entries(fields).filter(([field]) => !FOR_THE_APP_ITSELF[name]?.includes(field))
+				);
+			for (const field of FOR_THE_APP_ITSELF[name] ?? []) assert.ok(field in state, field);
+			sent.push({ type, value: promised(state) });
+			sent.push(...changes.map((value) => ({ type: `Partial<${type}>`, value: promised(value) })));
 		}
 		for (const { interface: name, event, payload } of events) {
 			sent.push({ type: `AppInterfaces['${name}']['events']['${event}']`, value: payload });

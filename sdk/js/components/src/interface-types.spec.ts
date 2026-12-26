@@ -5,12 +5,18 @@ import {
 	type HostApi,
 	type LibraryListsChanged,
 	type LibraryPage,
+	type LibraryState,
 	type StateMessage
 } from './host-api';
 
 const DECK = 'streamline:deck@1';
 const LIBRARY = 'streamline:library@1';
 const PLAYLIST = 'com.alice:playlist@1';
+/** An interface of the app that this version of the package doesn't have. */
+const NOT_THERE = 'streamline:dekc@1';
+
+/** What `followState` tells, with the state that an author thinks it has. */
+type Listener<State> = (states: ReadonlyMap<string, State>) => void;
 
 /** `pnpm check` reads what is in here. Nothing runs it. */
 const inAPage = (page: (hostApi: HostApi) => void) => void page;
@@ -55,10 +61,20 @@ describe('hostApi.rpc', () => {
 		inAPage(({ rpc }) => {
 			expectTypeOf(rpc('list-1', PLAYLIST, 'clear')).resolves.toBeUnknown();
 			expectTypeOf(rpc('list-1', PLAYLIST, 'add', { song: 'a' })).resolves.toBeUnknown();
-			const interfaceName = DECK as string;
-			expectTypeOf(rpc('deck-1', interfaceName, 'play')).resolves.toBeUnknown();
+			expectTypeOf(rpc('mixer-1', 'acme:mixer@1', 'mute')).resolves.toBeUnknown();
 			// @ts-expect-error the arguments have names
 			void rpc('list-1', PLAYLIST, 'add', 'a');
+		});
+	});
+
+	it('refuses an interface that the app does not have, unless the name is any text', () => {
+		inAPage(({ rpc }) => {
+			// @ts-expect-error it is `streamline:deck@1`
+			void rpc('deck-1', NOT_THERE, 'play');
+			// @ts-expect-error there is only a version 1
+			void rpc('deck-1', 'streamline:deck@2', 'play');
+			const later: string = 'streamline:queue@1';
+			expectTypeOf(rpc('queue-1', later, 'clear')).resolves.toBeUnknown();
 		});
 	});
 });
@@ -126,8 +142,12 @@ describe('hostApi.state.subscribe', () => {
 		});
 	});
 
-	it('is for interfaces that only the running page knows too', () => {
+	it('refuses an interface that the app does not have, unless the name is any text', () => {
 		inAPage(({ state }) => {
+			// @ts-expect-error it is `streamline:deck@1`
+			state.subscribe([NOT_THERE], () => {});
+			// @ts-expect-error also when the others are right
+			state.subscribe([DECK, PLAYLIST, NOT_THERE], () => {});
 			state.subscribe([DECK] as string[], (message) => {
 				expectTypeOf(message).toEqualTypeOf<StateMessage>();
 			});
@@ -168,17 +188,49 @@ describe('followState', () => {
 		});
 	});
 
+	it('refuses another state for an interface of the app', () => {
+		inAPage((hostApi) => {
+			const library: Listener<Partial<LibraryState>> = () => {};
+			const otherName: Listener<{ playing?: boolean }> = () => {};
+			// @ts-expect-error a deck has the state of a deck
+			followState(hostApi, DECK, library);
+			// @ts-expect-error it is `isPlaying`
+			followState(hostApi, DECK, otherName);
+			// @ts-expect-error the app says what the state is
+			followState<{ playing: boolean }>(hostApi, DECK, () => {});
+		});
+	});
+
 	it('takes the state of another plugin from its author, or leaves it unknown', () => {
 		interface Playlist {
 			songs: string[];
 		}
+		const show: Listener<Partial<Playlist>> = () => {};
 		inAPage((hostApi) => {
-			followState<Playlist>(hostApi, PLAYLIST, (lists) => {
-				expectTypeOf(lists).toEqualTypeOf<ReadonlyMap<string, Partial<Playlist>>>();
+			followState(hostApi, PLAYLIST, show);
+			followState(hostApi, 'acme:playlist@1', show);
+			followState(hostApi, PLAYLIST, (lists: ReadonlyMap<string, Partial<Playlist>>) => {
+				expectTypeOf(lists.get('list-1')?.songs).toEqualTypeOf<string[] | undefined>();
 			});
 			followState(hostApi, PLAYLIST, (lists) => {
 				expectTypeOf(lists).toEqualTypeOf<ReadonlyMap<string, Record<string, unknown>>>();
 			});
+		});
+	});
+
+	it('refuses an interface that the app does not have, unless the name is any text', () => {
+		interface Queue {
+			songs: string[];
+		}
+		inAPage((hostApi) => {
+			// @ts-expect-error it is `streamline:deck@1`
+			followState(hostApi, NOT_THERE, () => {});
+			const later: string = 'streamline:queue@1';
+			followState(hostApi, later, (queues) => {
+				expectTypeOf(queues).toEqualTypeOf<ReadonlyMap<string, Record<string, unknown>>>();
+			});
+			const show: Listener<Partial<Queue>> = () => {};
+			followState(hostApi, later, show);
 		});
 	});
 });

@@ -1,4 +1,5 @@
-import type { HostApi, InterfaceName, StateOf } from './host-api.js';
+import type { HostApi, InterfaceName, KnownName, StateOf } from './host-api.js';
+import type { AppInterfaces } from './interfaces.js';
 
 /**
  * Follows the state of every instance with this interface. The listener gets all of it by the id of
@@ -6,18 +7,18 @@ import type { HostApi, InterfaceName, StateOf } from './host-api.js';
  * it is new too. Returns the function that stops it. For the events of an interface, use
  * `hostApi.state.subscribe`.
  *
- * The state of an interface of the app has its types. A field can be missing.
+ * The state of an interface of the app has its types. For one of another plugin, give the type that
+ * the listener takes. Nothing checks that one. A field can always be missing.
  */
-export function followState<Name extends InterfaceName>(
+export function followState<
+	Name extends InterfaceName,
+	State extends object = Record<string, unknown>
+>(
 	hostApi: HostApi,
-	interfaceName: Name,
-	listener: (states: ReadonlyMap<string, StateOf<Name>>) => void
-): () => void;
-/** For an interface of another plugin. `State` is what its maker says about it. Nothing checks it. */
-export function followState<State extends object>(
-	hostApi: HostApi,
-	interfaceName: string,
-	listener: (states: ReadonlyMap<string, Partial<State>>) => void
+	interfaceName: KnownName<Name>,
+	listener: (
+		states: ReadonlyMap<string, Name extends keyof AppInterfaces ? StateOf<Name> : Partial<State>>
+	) => void
 ): () => void;
 export function followState(
 	hostApi: HostApi,

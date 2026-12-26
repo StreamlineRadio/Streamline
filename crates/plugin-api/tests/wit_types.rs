@@ -40,13 +40,15 @@ struct Described {
 }
 
 impl Described {
+    fn new(name: &'static str, text: &str) -> Self {
+        let mut wit = Resolve::default();
+        wit.push_source("host.wit", HOST_WIT).unwrap();
+        let package = wit.push_source(name, text).unwrap();
+        Described { name, wit, package }
+    }
+
     fn all() -> [Described; 4] {
-        WIT_FILES.map(|(name, text)| {
-            let mut wit = Resolve::default();
-            wit.push_source("host.wit", HOST_WIT).unwrap();
-            let package = wit.push_source(name, text).unwrap();
-            Described { name, wit, package }
-        })
+        WIT_FILES.map(|(name, text)| Described::new(name, text))
     }
 
     fn part(&self, name: &str) -> Option<&Interface> {
@@ -78,6 +80,35 @@ impl Described {
             Some(TypeDefKind::Variant(events)) => &events.cases,
             None => &[],
             Some(_) => panic!("the events of {} are no variant", self.name),
+        }
+    }
+
+    /// Every type in what the app sends: the answers, the state and the events.
+    fn received(&self) -> HashSet<TypeId> {
+        let answers = self.commands().filter_map(|it| it.result);
+        let fields = [self.fields("fields"), self.fields("live-fields")].concat();
+        let events = self.events().iter().filter_map(|it| it.ty);
+        let mut types = HashSet::new();
+        for ty in answers.chain(fields.iter().map(|it| it.ty)).chain(events) {
+            self.look_into(ty, &mut types);
+        }
+        types
+    }
+
+    /// Adds a type and all types in it.
+    fn look_into(&self, ty: Type, types: &mut HashSet<TypeId>) {
+        let Type::Id(ty) = ty else { return };
+        types.insert(ty);
+        let inside: Vec<Type> = match &self.wit.types[ty].kind {
+            TypeDefKind::Record(record) => record.fields.iter().map(|it| it.ty).collect(),
+            TypeDefKind::Variant(variant) => variant.cases.iter().filter_map(|it| it.ty).collect(),
+            TypeDefKind::Tuple(tuple) => tuple.types.clone(),
+            TypeDefKind::Option(ty) | TypeDefKind::List(ty) | TypeDefKind::Type(ty) => vec![*ty],
+            TypeDefKind::Result(result) => result.ok.into_iter().collect(),
+            _ => vec![],
+        };
+        for ty in inside {
+            self.look_into(ty, types);
         }
     }
 
@@ -129,6 +160,10 @@ const NOT_IN_WIT: [(&str, &str); 1] = [(
     "\t/** The folders in it, in the order of the user. */\n\tchildren: LibraryFolder[];\n",
 )];
 
+/// What the documentation of a field says when it is only for the app itself. A plugin does get the
+/// field, but it is no part of what the interface promises, so the types leave it out.
+const FOR_THE_APP_ITSELF: &str = "For the app itself.";
+
 /// The TypeScript of one interface of the app, with the names and the values as they are in JSON.
 struct TypeScript<'a> {
     described: &'a Described,
@@ -166,10 +201,29 @@ impl<'a> TypeScript<'a> {
             typescript.name(&command.name, camel_case(&command.name));
             typescript.members(&command.params, |it| &it.name);
             for parameter in &command.params {
-                typescript.give(parameter.ty);
+                described.look_into(parameter.ty, &mut typescript.given);
             }
         }
+        typescript.refuse_records_that_go_both_ways();
         typescript
+    }
+
+    /// A field that is an option can be left out of what a command takes, and is always in what the
+    /// app sends. A record that is both would lose the second for authors who read it.
+    fn refuse_records_that_go_both_ways(&self) {
+        let received = self.described.received();
+        for ty in self.given.intersection(&received) {
+            let ty = &self.described.wit.types[*ty];
+            if let (Some(name), TypeDefKind::Record(_)) = (&ty.name, &ty.kind) {
+                panic!(
+                    "`{name}` of {} is in what a command takes and in what the app sends. In the \
+                     first a field with an option can be left out, and in the second it is always \
+                     there, so one type can't say both. Give the command a record of its own, such \
+                     as `{name}-request`.",
+                    self.described.name
+                );
+            }
+        }
     }
 
     fn members<T>(&mut self, members: &[T], name: impl Fn(&T) -> &str) {
@@ -188,22 +242,6 @@ impl<'a> TypeScript<'a> {
         match ty {
             Type::Id(ty) => Some(&self.described.wit.types[ty].kind),
             _ => None,
-        }
-    }
-
-    fn give(&mut self, ty: Type) {
-        let Type::Id(ty) = ty else { return };
-        self.given.insert(ty);
-        match &self.described.wit.types[ty].kind {
-            TypeDefKind::Record(record) => record.fields.iter().for_each(|it| self.give(it.ty)),
-            TypeDefKind::Variant(variant) => {
-                let cases = variant.cases.iter();
-                cases.filter_map(|it| it.ty).for_each(|ty| self.give(ty));
-            }
-            TypeDefKind::Option(ty) | TypeDefKind::List(ty) | TypeDefKind::Type(ty) => {
-                self.give(*ty)
-            }
-            _ => {}
         }
     }
 
@@ -266,7 +304,8 @@ impl<'a> TypeScript<'a> {
     }
 
     fn fields(&self, fields: &[Field], may_be_left_out: bool) -> String {
-        let fields = fields.iter().map(|field| {
+        let promised = fields.iter().filter(|it| !is_for_the_app_itself(it));
+        let fields = promised.map(|field| {
             let member = self.member(&field.name, field.ty, may_be_left_out);
             format!("{}\t{member};\n", self.docs(&field.docs, "\t"))
         });
@@ -374,6 +413,11 @@ impl<'a> TypeScript<'a> {
     }
 }
 
+fn is_for_the_app_itself(field: &Field) -> bool {
+    let docs = field.docs.contents.as_deref().unwrap_or_default();
+    docs.trim() == FOR_THE_APP_ITSELF
+}
+
 fn pascal_case(name: &str) -> String {
     name.split('-').map(capitalized).collect()
 }
@@ -408,4 +452,53 @@ fn the_host_checks_what_the_wit_files_describe() {
     let described = Described::all().map(|it| (it.name.parse().unwrap(), it.schema()));
 
     assert_eq!(described, interfaces::all());
+}
+
+/// An interface with a command that takes a record and one that gives a record.
+fn with_a_record_that_goes(takes: &str, gives: &str) -> Described {
+    let text = format!(
+        "package com-alice:playlist@1.0.0;
+        interface commands {{
+            use streamline:host/types@1.0.0.{{call-error}};
+            record song {{ title: string, artist: option<string> }}
+            record song-request {{ title: string, artist: option<string> }}
+            add: func(songs: list<{takes}>) -> result<_, call-error>;
+            find: func() -> result<option<{gives}>, call-error>;
+        }}
+        interface state {{
+            record fields {{
+                count: u32,
+                /// For the app itself.
+                undo: option<string>,
+            }}
+        }}"
+    );
+    Described::new("com.alice:playlist@1", &text)
+}
+
+#[test]
+fn what_is_optional_can_only_be_left_out_of_what_a_command_takes() {
+    let described = with_a_record_that_goes("song-request", "song");
+    let definitions = TypeScript::new(&described).definitions();
+
+    let of = |name: &str| {
+        let start = format!("export interface {name} {{");
+        definitions.iter().find(|it| it.contains(&start)).unwrap()
+    };
+    assert!(of("PlaylistSongRequest").contains("artist?: string | null;"));
+    assert!(of("PlaylistSong").contains("artist: string | null;"));
+}
+
+#[test]
+#[should_panic(expected = "Give the command a record of its own, such as `song-request`")]
+fn a_record_is_not_in_what_a_command_takes_and_in_what_the_app_sends() {
+    TypeScript::new(&with_a_record_that_goes("song", "song"));
+}
+
+#[test]
+fn a_field_for_the_app_itself_is_not_in_the_types() {
+    let described = with_a_record_that_goes("song-request", "song");
+    let definitions = TypeScript::new(&described).definitions().concat();
+
+    assert!(definitions.contains("export interface PlaylistState {\n\tcount: number;\n}"));
 }

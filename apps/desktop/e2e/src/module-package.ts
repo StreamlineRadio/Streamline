@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import path from 'node:path';
 import { crc32 } from 'node:zlib';
 
 const LOCAL_FILE = 0x04034b50;
@@ -46,7 +47,7 @@ implements = ${JSON.stringify(Object.keys(brings))}
 [ui]
 defaultSize = { width = 480, height = 320 }
 ${requires.join('')}`;
-	const files = Object.entries<string | Buffer>({
+	return pack({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
 		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
@@ -54,6 +55,27 @@ ${requires.join('')}`;
 			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
 		)
 	});
+};
+
+/** The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. */
+export const packExample = (name: string): Buffer => {
+	const example = path.resolve(import.meta.dirname, '../../../../sdk/examples', name);
+	const built = path.join(example, 'dist');
+	const names = readdirSync(built, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
+	return pack({
+		'manifest.toml': readFileSync(path.join(example, 'manifest.toml')),
+		'logic.wasm': EMPTY_COMPONENT,
+		...Object.fromEntries(
+			names.map((file) => [file.replaceAll(path.sep, '/'), readFileSync(path.join(built, file))])
+		)
+	});
+};
+
+/** A zip that stores the files as they are. */
+const pack = (named: Record<string, string | Buffer>): Buffer => {
+	const files = Object.entries(named);
 	const contents: Buffer[] = [];
 	const directory: Buffer[] = [];
 	let offset = 0;

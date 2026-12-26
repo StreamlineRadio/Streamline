@@ -5,7 +5,8 @@
 	"license": "AGPL-3.0-only",
 	"type": "module",
 	"scripts": {
-		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle",
+		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle && pnpm build-examples",
+		"build-examples": "pnpm --filter hello-window build",
 		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
 		"check": "tsc --noEmit",
 		"lint": "prettier --check . && eslint .",
@@ -19,6 +20,7 @@
 		"*.json": "prettier --write"
 	},
 	"devDependencies": {
+		"@streamline/components": "workspace:*",
 		"@types/node": "^26.6.11",
 		"eslint": "^10.16.0",
 		"typescript": "^6.0.3"

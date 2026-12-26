@@ -1,6 +1,6 @@
 /** The web UI of a module that does with `hostApi` what `host-api.e2e.ts` asks, and shows the state. */
 
-import type { HostApi, HostError } from '../../../../sdk/js/components/src/host-api.ts';
+import type { HostApi, HostError } from '@streamline/components/host-api';
 
 const DECK_INTERFACE = 'streamline:deck@1';
 

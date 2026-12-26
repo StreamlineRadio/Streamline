@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Toast, ToastStack } from '@streamline/components';
+	import { Toast, ToastStack } from '@streamline/components/internal';
 	import { m } from '../paraglide/messages.js';
 	import type { WindowToast } from './window-toasts.svelte';
 

@@ -1,4 +1,4 @@
-import type { HealthProblem, HealthProblemKind } from '@streamline/components';
+import type { HealthProblem, HealthProblemKind } from '@streamline/components/internal';
 import type { StoreState } from './store-mirror';
 
 /** The host's warning stays up this long after the last thing that went wrong. */

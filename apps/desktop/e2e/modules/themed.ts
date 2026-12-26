@@ -1,6 +1,6 @@
 /** The web UI of a module with the colours and the language of the app, for `module-theme.e2e.ts`. */
 
-import type { HostApi } from '../../../../sdk/js/components/src/host-api.ts';
+import type { HostApi } from '@streamline/components/host-api';
 
 const colorsOf = (element: Element) => {
 	const { color, backgroundColor } = getComputedStyle(element);

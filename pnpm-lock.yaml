@@ -53,6 +53,9 @@ importers:
 
   apps/desktop/e2e:
     devDependencies:
+      '@streamline/components':
+        specifier: workspace:*
+        version: link:../../../sdk/js/components
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -102,9 +105,6 @@ importers:
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.3
         version: 7.3.3(svelte@5.60.2(@typescript-eslint/types@8.75.0))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
-      '@tailwindcss/forms':
-        specifier: ^0.5.11
-        version: 0.5.11(tailwindcss@4.3.5)
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
@@ -358,6 +358,39 @@ importers:
         specifier: ^6.0.3
         version: 6.0.3
 
+  sdk/examples/hello-window:
+    devDependencies:
+      '@fortawesome/free-solid-svg-icons':
+        specifier: ^7.3.1
+        version: 7.3.1
+      '@streamline/components':
+        specifier: workspace:*
+        version: link:../../js/components
+      '@sveltejs/vite-plugin-svelte':
+        specifier: ^7.3.3
+        version: 7.3.3(svelte@5.60.2(@typescript-eslint/types@8.75.0))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
+      '@tailwindcss/vite':
+        specifier: ^4.3.5
+        version: 4.3.5(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
+      '@tsconfig/svelte':
+        specifier: ^5.0.9
+        version: 5.0.9
+      svelte:
+        specifier: ^5.60.2
+        version: 5.60.2(@typescript-eslint/types@8.75.0)
+      svelte-check:
+        specifier: ^4.7.9
+        version: 4.7.9(picomatch@4.0.7)(svelte@5.60.2(@typescript-eslint/types@8.75.0))(typescript@6.0.3)
+      tailwindcss:
+        specifier: ^4.3.5
+        version: 4.3.5
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+      vite:
+        specifier: ^8.4.2
+        version: 8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1)
+
   sdk/js/components:
     dependencies:
       '@fortawesome/fontawesome-svg-core':
@@ -369,6 +402,12 @@ importers:
       '@fortawesome/svelte-fontawesome':
         specifier: ^0.2.4
         version: 0.2.4(@fortawesome/fontawesome-svg-core@7.3.1)(svelte@5.60.2(@typescript-eslint/types@8.75.0))
+      '@tailwindcss/forms':
+        specifier: ^0.5.11
+        version: 0.5.11(tailwindcss@4.3.5)
+      tailwindcss:
+        specifier: ^4.3.5
+        version: 4.3.5
     devDependencies:
       '@inlang/paraglide-js':
         specifier: 3.5.0

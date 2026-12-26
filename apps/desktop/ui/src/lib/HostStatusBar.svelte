@@ -1,5 +1,9 @@
 <script lang="ts">
-	import { StatusBar, type EncoderStatus, type HealthProblem } from '@streamline/components';
+	import {
+		StatusBar,
+		type EncoderStatus,
+		type HealthProblem
+	} from '@streamline/components/internal';
 	import type { EncoderRunState } from './bindings';
 	import { RecentProblems } from './health-problems';
 	import type { HostStore } from './store.svelte';

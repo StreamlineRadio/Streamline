@@ -1,0 +1,10 @@
+{
+	"empty": "Empty deck",
+	"noDecks": "There is no deck.",
+	"play": "Play",
+	"pause": "Pause",
+	"jump": "Go to a position",
+	"position": "Position",
+	"go": "Go",
+	"refused": "The deck can't do that now."
+}

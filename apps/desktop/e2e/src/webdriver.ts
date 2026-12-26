@@ -83,6 +83,15 @@ export class Session {
 		await send('POST', `${this.#url}/window`, { handle });
 	}
 
+	/**
+	 * From here on, everything is about the page in this frame, also where the places in it are.
+	 * `null` goes back to the page of the window.
+	 */
+	async switchToFrame(selector: string | null): Promise<void> {
+		const id = selector && { [ELEMENT_KEY]: await this.#find(selector) };
+		await send('POST', `${this.#url}/frame`, { id });
+	}
+
 	title(): Promise<string> {
 		return send('GET', `${this.#url}/title`);
 	}

@@ -282,8 +282,7 @@ describe('the settings of modules, in the real app', () => {
 	const typeColor = (color: string) =>
 		inFrame(PAGE, async () => {
 			await app.ui.click('input');
-			await app.ui.press(KEYS.ctrl, 'a');
-			for (const key of color) await app.ui.press(key);
+			await app.ui.typeOver(color);
 		});
 	const inFocus = () =>
 		run<string>(
@@ -295,13 +294,17 @@ describe('the settings of modules, in the real app', () => {
 	const stopInPage = () =>
 		inFrame(PAGE, () => run<string>('return document.activeElement.tagName;'));
 
-	/** Every element of the app, with where it is. What is in a frame is of its module. */
+	/**
+	 * Every element of the app, with where it is. What is in a frame is of its module, and what the
+	 * status bar says changes by itself, as when this computer is busy.
+	 */
 	const measureApp = () =>
 		run<Record<string, Rect>>(
 			`const found = {};
 			const walk = (element, path) => {
 				const { x, y, width, height } = element.getBoundingClientRect();
 				found[element.tagName.toLowerCase() + ' ' + path.join('.')] = { x, y, width, height };
+				if (element.matches('[data-slot="status-bar"]')) return;
 				[...element.children].forEach((child, index) => walk(child, [...path, index]));
 			};
 			walk(document.body, []);
@@ -375,9 +378,7 @@ describe('the settings of modules, in the real app', () => {
 		await openSettings('singleton-a');
 		assert.deepEqual(await buttons(), ['Close']);
 		await app.ui.click(`${DIALOG} input[type="text"]`);
-		await app.ui.press(KEYS.ctrl, 'a');
-		for (const key of '25') await app.ui.press(key);
-
+		await app.ui.typeOver('25');
 		await app.ui.press(KEYS.enter);
 
 		await waitForSetting(SINGLETON, 'number', 25);
@@ -481,6 +482,9 @@ describe('the settings of modules, in the real app', () => {
 				await assert.rejects(act('painter-a', 'panic'));
 
 				await waitUntil('the form', () => isThere(`${DIALOG} select`));
+				const room = await placeOf(`${DIALOG} [role="group"]`);
+				const field = await placeOf(`${DIALOG} [role="group"] label`);
+				assert.ok(field.y < room.y + room.height, 'the first setting shows without scrolling');
 				assert.deepEqual(await placeOf(DIALOG), dialog);
 				assert.deepEqual(await placeOf(`${DIALOG} [data-scrolls-along] button`), buttonBelow);
 			});

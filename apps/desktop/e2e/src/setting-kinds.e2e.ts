@@ -19,8 +19,6 @@ const NUMBER_ERROR = 'Enter a number from 0 to 60, in steps of 0.5.';
 const THOUSANDS_ERROR = 'Type the number without a thousands sign: 1000, not 1,000.';
 const TEXT_ERROR = 'Use at most 20 characters.';
 
-const BACKSPACE = '\uE003';
-
 const SECTION_A = 'section[data-window-id="settings-a"]';
 const DIALOG = dialogsOf('settings-a');
 
@@ -102,12 +100,6 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			DIALOG,
 			label
 		);
-
-	/** Types over what the field in focus holds, key by key, as a user does. */
-	const typeOver = async (text: string) => {
-		await app.ui.press(KEYS.ctrl, 'a');
-		for (const key of text) await app.ui.press(key);
-	};
 
 	/** Every part of the dialog by its path in it, and where it is. */
 	const measureDialog = () =>
@@ -244,7 +236,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 					['A text', 'x'.repeat(21), TEXT_ERROR, TEXT_ERROR]
 				]) {
 					await focus(label);
-					await typeOver(wrong);
+					await app.ui.typeOver(wrong);
 					const before = await measureDialog();
 
 					await app.ui.press(KEYS.enter);
@@ -277,7 +269,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 	it('saves a number on Enter and a text when Tab leaves the field, for this window alone', async () => {
 		await openDialog();
 		await focus('A number');
-		await typeOver('12,5');
+		await app.ui.typeOver('12,5');
 		const before = await measureDialog();
 
 		await app.ui.press(KEYS.enter);
@@ -290,7 +282,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		}
 
 		await focus('A text');
-		await typeOver('Hi there');
+		await app.ui.typeOver('Hi there');
 		await app.ui.press(KEYS.tab);
 		await waitForSetting('settings-a', 'text', 'Hi there');
 
@@ -308,7 +300,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 	it('saves what was typed when Escape closes the dialog on the field', async () => {
 		await openDialog();
 		await focus('A text');
-		await typeOver('Bye');
+		await app.ui.typeOver('Bye');
 
 		await closeDialog();
 
@@ -323,7 +315,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await openDialog();
 		const saved = await settingsOfWindows();
 		await focus('A number');
-		await typeOver('99');
+		await app.ui.typeOver('99');
 
 		await clickButton('Use for all windows');
 
@@ -342,13 +334,13 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await openDialog();
 		const saved = await settingsOfWindows();
 		await focus('A number');
-		await typeOver('99');
+		await app.ui.typeOver('99');
 		await app.ui.press(KEYS.tab);
 		await waitUntil(NUMBER_ERROR, async () => (await control('A number')).invalid);
 		await focus('A number');
 		await app.ui.press(KEYS.end);
 		await app.ui.press('9');
-		await app.ui.press(BACKSPACE);
+		await app.ui.press(KEYS.backspace);
 		assert.deepEqual(await control('A number'), {
 			value: '99',
 			focused: true,
@@ -366,7 +358,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 	it('gives every window what was just typed, with "Use for all windows"', async () => {
 		await openDialog();
 		await focus('A number');
-		await typeOver('30');
+		await app.ui.typeOver('30');
 
 		await clickButton('Use for all windows');
 
@@ -391,7 +383,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await waitForSetting('settings-b', 'number', 5);
 		await openDialog();
 		await focus('A text');
-		await typeOver('Default');
+		await app.ui.typeOver('Default');
 
 		await clickButton('Make this the default');
 

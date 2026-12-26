@@ -2,6 +2,8 @@ import { vi } from 'vitest';
 
 export type Box = [x: number, y: number, width: number, height: number];
 
+const MOST_FILLS = 10_000;
+
 /** What was drawn, with the colour it had. jsdom draws nothing itself. */
 export class FakeContext {
 	fillStyle: unknown = '';
@@ -10,15 +12,19 @@ export class FakeContext {
 	readonly fills: { color: unknown; box: Box }[] = [];
 	readonly cleared: Box[] = [];
 	readonly clips: Box[] = [];
+	/** How many times `restore` still has to come. */
+	saves = 0;
 	#path: Box[] = [];
 
 	fillRect(...box: Box) {
+		if (this.fills.length === MOST_FILLS) throw new Error('this goes on and on');
 		this.fills.push({ color: this.fillStyle, box });
 	}
 	clearRect(...box: Box) {
 		this.cleared.push(box);
 	}
 	createLinearGradient(...line: number[]) {
+		if (!line.every(Number.isFinite)) throw new TypeError('The provided value is non-finite');
 		const stops: [number, string][] = [];
 		return { line, stops, addColorStop: (at: number, color: string) => stops.push([at, color]) };
 	}
@@ -34,8 +40,12 @@ export class FakeContext {
 	clip() {
 		this.clips.push(...this.#path);
 	}
-	save() {}
-	restore() {}
+	save() {
+		this.saves++;
+	}
+	restore() {
+		this.saves--;
+	}
 	scale() {}
 	translate() {}
 

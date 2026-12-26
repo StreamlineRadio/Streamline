@@ -46,6 +46,7 @@ export function drawMeter(
 		? [shown.y - edge, shown.y - edge + shown.height]
 		: [shown.x - edge, shown.x - edge + shown.width];
 	const firstLine = Math.max(0, Math.floor(shownFrom / SEGMENT)) * SEGMENT + SEGMENT - 1;
+	const mostLines = Math.ceil((shownTo - shownFrom) / SEGMENT) + 1;
 
 	for (const [channel, { barDb, heldDb, isClipping }] of channels.entries()) {
 		context.save();
@@ -61,7 +62,9 @@ export function drawMeter(
 		context.fillStyle = barColors;
 		context.fillRect(...part(channel, 0, shareOf(barDb) * length));
 		context.fillStyle = theme['--color-primary-950'] ?? '';
-		for (let line = firstLine; line < Math.min(length, shownTo); line += SEGMENT) {
+		for (let i = 0; i < mostLines; i++) {
+			const line = firstLine + i * SEGMENT;
+			if (line >= Math.min(length, shownTo)) break;
 			const from = isUpright ? length - line - 1 : line;
 			context.fillRect(...part(channel, from, from + 1));
 		}

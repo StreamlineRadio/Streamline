@@ -354,26 +354,48 @@ describe('WindowManager', () => {
 			expect(await clipOf('Window a')).toBe('');
 		});
 
+		it('show through the shadow of a window behind that as well', async () => {
+			// The first window ends at y 250, and its shadow is over the top of the hole at 280.
+			activeLayout(instance('a'), instance('b', { y: 180, zIndex: 2 }));
+			render(WindowManager);
+			await getsMeter('Window b', 'b');
+
+			expect(await clipOf('Window a')).toContain('M 250 230 h 12 v 80 h -12 Z');
+		});
+
 		it('show through the windows behind that, for as long as those are there', async () => {
 			activeLayout(
 				instance('a'),
 				instance('b', { x: 50, zIndex: 2 }),
 				instance('c', { x: 600, zIndex: 0 }),
-				instance('d', { zIndex: 3 })
+				// Over all of the hole but the first 5 pixels.
+				instance('d', { x: 305, height: 300, zIndex: 3 })
 			);
 			render(WindowManager);
 			await getsMeter('Window b', 'b');
 			meterCanvas.layOut.mockClear();
 
 			// Window b is 50 more to the left than window a.
-			expect(await clipOf('Window a')).toContain('M 200 100 h 12 v 80 h -12 Z');
+			expect(await clipOf('Window a')).toContain('M 200 100 h 5 v 80 h -5 Z');
 			expect(await clipOf('Window c')).toBe('');
 			expect(await clipOf('Window d')).toBe('');
 
 			(await gesturesOf('Window b')).onMove(0, 30, true);
 			await tick();
-			expect(await clipOf('Window a')).toContain('M 200 130 h 12 v 80 h -12 Z');
+			expect(await clipOf('Window a')).toContain('M 200 130 h 5 v 80 h -5 Z');
 			expect(meterCanvas.layOut).toHaveBeenCalledOnce();
+		});
+
+		it('show through a window with two others over it, that have a meter at the same place', async () => {
+			activeLayout(instance('a'), instance('b', { zIndex: 2 }), instance('c', { zIndex: 3 }));
+			render(WindowManager);
+			await windowTitled('Window a');
+			const holes: Rect[] = [{ x: 250, y: 100, width: 12, height: 80 }];
+			meterCanvas.onHoles!(new Map(['b', 'c'].map((windowId) => [windowId, holes])));
+			await tick();
+
+			expect((await clipOf('Window a')).split(HOLE)).toHaveLength(2);
+			expect((await clipOf('Window b')).split(HOLE)).toHaveLength(2);
 		});
 
 		it('leave every window as it was without any', async () => {

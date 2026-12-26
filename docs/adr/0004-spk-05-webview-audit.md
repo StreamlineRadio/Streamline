@@ -104,7 +104,7 @@ From the docs, not measured:
 - **WebView2:** custom protocols are served as `http://<scheme>.localhost/` (so `streamline-media://` becomes `http://streamline-media.localhost/`), versus `<scheme>://localhost/` elsewhere. Build media URLs with one helper, like `convertFileSrc`. The runtime ships with Windows 10 (April 2018 or later) and 11. The installer default downloads the bootstrapper if the runtime is missing; `embedBootstrapper` adds about 1.8 MB.
 - **WKWebView:** there is no WebDriver for WKWebView, so `tauri-driver` can't drive macOS; `@wdio/tauri-service` embeds a WebDriver server in the app instead. The webview needs neither a mic nor a JIT entitlement: the mic is opened by cpal in the app process (that needs `NSMicrophoneUsageDescription` and the audio-input entitlement), and the JIT entitlement is a WASM question (SPK-01).
 
-#X (Linux dependencies)
+### For PKG-06 (Linux dependencies)
 
 - Runtime: `libwebkit2gtk-4.1-0` and `libgtk-3-0` (Debian/Ubuntu), `webkit2gtk4.1` (Fedora), `webkit2gtk-4.1` (Arch). Distros with only 4.0 are out.
 - The UI plays no media, so no GStreamer plugin packages are needed beyond what the webkit package pulls in.

@@ -75,4 +75,12 @@ describe('drawMeter', () => {
 		expect(context.clips).toContainEqual([0, 40, 11, 40]);
 		expect(context.filledWith('line').length).toBeLessThanOrEqual(2 * 11);
 	});
+
+	it('comes to an end where the numbers are too large to count the lines', () => {
+		const box = { x: 0, y: -1e17, width: 10, height: 1e18 };
+
+		const { context } = draw(box, undefined, { x: 0, y: 40, width: 10, height: 40 });
+
+		expect(context.filledWith('line').length).toBeLessThanOrEqual(2 * 11);
+	});
 });

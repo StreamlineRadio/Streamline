@@ -188,6 +188,24 @@ describe('MeterCanvas', () => {
 		expect(drawn().at(-1)).toEqual([120, 90, 12, 80]);
 	});
 
+	it('follows a page that shows and hides a meter all the time at 30 times a second at most', () => {
+		const { frame } = addWindow('jingles', at(50, 40, 300, 200));
+		meters.add(meterIn(frame, allOf(at(10, 20, 12, 80))));
+		nextFrame(0);
+		const other = meterIn(frame, allOf(at(40, 20, 12, 80)));
+		const clear = vi.spyOn(context, 'clearRect');
+		let drawnFrames = 0;
+
+		for (let frameNumber = 1; frameNumber <= 60; frameNumber++) {
+			meters.add(other)();
+			clear.mockClear();
+			nextFrame((frameNumber * 1000) / 60);
+			if (clear.mock.calls.length > 0) drawnFrames++;
+		}
+
+		expect(drawnFrames).toBe(30);
+	});
+
 	it('never draws outside of the page of a module', () => {
 		const { frame } = addWindow('jingles', at(50, 40, 300, 200));
 		meters.add(meterIn(frame, allOf(at(-20, -10, 40, 100))));
@@ -216,6 +234,29 @@ describe('MeterCanvas', () => {
 		nextFrame(0);
 
 		expect(drawn()).toHaveLength(1);
+	});
+
+	it('makes one hole where two meters are over each other', () => {
+		const { frame } = addWindow('jingles', at(50, 40, 300, 200));
+		meters.add(meterIn(frame, allOf(at(10, 20, 12, 80))));
+		meters.add(meterIn(frame, allOf(at(10, 60, 12, 80))));
+		meters.add(meterIn(frame, allOf(at(12, 30, 5, 5))));
+		nextFrame(0);
+
+		expect(holes.get('jingles')).toEqual([at(10, 50, 12, 80), at(10, 130, 12, 40)]);
+	});
+
+	it('goes on with the other meters after one that it cannot draw', () => {
+		const warn = vi.spyOn(console, 'warn').mockReturnValue();
+		const { frame } = addWindow('jingles', at(50, 40, 300, 200));
+		const box = at(0, 1.7e308, 10, 1.7e308);
+		meters.add(meterIn(frame, { box, shown: at(10, 20, 12, 80) }));
+		meters.add(meterIn(frame, allOf(at(40, 20, 12, 80))));
+		nextFrame(0);
+
+		expect(drawn()).toContainEqual([90, 90, 12, 80]);
+		expect(context.saves).toBe(0);
+		expect(warn).toHaveBeenCalledOnce();
 	});
 
 	it('draws the meters of the window in front last, also when only one behind it changed', () => {
@@ -261,12 +302,12 @@ describe('MeterCanvas', () => {
 
 		takeOff();
 		takeOff();
-		nextFrame(1);
+		nextFrame(40);
 
 		expect([canvas.width, canvas.height]).toEqual([0, 0]);
 		expect(drawn()).toEqual([]);
 		expect(holes.size).toBe(0);
-		expect(nextFrame(2)).toBe(0);
+		expect(nextFrame(80)).toBe(0);
 	});
 
 	it('draws in the pixels of the display, and again when those change', () => {

@@ -12,6 +12,8 @@ export const FLOOR_DB = -60;
 const CLIPPING_DB = -0.1;
 const HOLD_MS = 2000;
 const FALL_DB_PER_SECOND = 10;
+/** 60 dB over full scale. From more than that, the marker of a meter would take minutes to fall. */
+const LOUDEST = 1000;
 
 export const toDb = (linear: number) =>
 	linear > 0 ? Math.max(FLOOR_DB, 20 * Math.log10(linear)) : FLOOR_DB;
@@ -58,5 +60,5 @@ export function readLevel(value: unknown): Level {
 
 const readChannels = (value: unknown): ChannelLevels =>
 	Array.isArray(value) && value.length === 2 && value.every(Number.isFinite)
-		? [value[0], value[1]]
+		? [Math.min(LOUDEST, value[0]), Math.min(LOUDEST, value[1])]
 		: [0, 0];

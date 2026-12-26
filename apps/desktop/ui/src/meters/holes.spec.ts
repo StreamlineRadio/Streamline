@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boxAround, clipAround, intersection, outwards, overlaps } from './holes';
+import { boxAround, clipAround, intersection, outwards, overlaps, without } from './holes';
 
 describe('clipAround', () => {
 	it('cuts the holes out of a window, and leaves its shadow', () => {
@@ -29,6 +29,27 @@ it('finds what two rectangles have in common, which can be nothing', () => {
 	});
 	expect(overlaps(first, { x: 10, y: 0, width: 5, height: 5 })).toBe(false);
 	expect(overlaps(first, { x: 9, y: 9, width: 5, height: 5 })).toBe(true);
+});
+
+it('cuts others out of a rectangle, and has no part twice', () => {
+	const rect = { x: 0, y: 0, width: 30, height: 30 };
+
+	expect(without(rect, [{ x: 30, y: 0, width: 5, height: 5 }])).toEqual([rect]);
+	expect(without(rect, [rect])).toEqual([]);
+	expect(without(rect, [{ x: 10, y: 10, width: 10, height: 10 }])).toEqual([
+		{ x: 0, y: 0, width: 30, height: 10 },
+		{ x: 0, y: 20, width: 30, height: 10 },
+		{ x: 0, y: 10, width: 10, height: 10 },
+		{ x: 20, y: 10, width: 10, height: 10 }
+	]);
+	const corners = [
+		{ x: -5, y: -5, width: 30, height: 30 },
+		{ x: 5, y: 5, width: 30, height: 30 }
+	];
+	expect(without(rect, corners)).toEqual([
+		{ x: 0, y: 25, width: 5, height: 5 },
+		{ x: 25, y: 0, width: 5, height: 5 }
+	]);
 });
 
 it('takes whole pixels that have all of a rectangle in them', () => {

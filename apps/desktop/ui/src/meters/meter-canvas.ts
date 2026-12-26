@@ -4,7 +4,7 @@ import { onThemeChange, readTheme, type Theme } from '../lib/theme';
 import type { MeterPlace } from '../module-page/port-messages';
 import type { Rect } from '../windows/geometry';
 import { drawMeter } from './draw-meter';
-import { areaOf, boxAround, intersection, movedBy, outwards, overlaps } from './holes';
+import { areaOf, boxAround, intersection, movedBy, outwards, overlaps, without } from './holes';
 import { PeakHold, type ChannelPicture, type Level } from './levels';
 
 /** 30 times a second at most. A display is never exactly on time, so a bit less than that. */
@@ -98,22 +98,22 @@ export class MeterCanvas {
 	/** Returns the function that takes it off again. */
 	add(meter: CanvasMeter): () => void {
 		this.#meters.set(meter, [new PeakHold(), new PeakHold()]);
-		this.layOut();
+		this.moveMeters();
 		return () => {
-			if (this.#meters.delete(meter)) this.layOut();
+			if (this.#meters.delete(meter)) this.moveMeters();
 		};
 	}
 
 	/**
-	 * A meter or a window came, went, moved or changed its size. The next frame shows it, or the
-	 * meter would trail behind the window that the user drags.
+	 * A window came, went, moved or changed its size. The next frame shows it, or the meter would
+	 * trail behind the window that the user drags.
 	 */
 	layOut() {
 		this.#cannotWait = true;
 		this.moveMeters();
 	}
 
-	/** Meters moved in the page that they are in, which can do that all the time. */
+	/** Meters came, went or moved in the page that they are in, which can do that all the time. */
 	moveMeters() {
 		if (this.#meters.size === 0 && this.#placed.length === 0) return;
 		this.#isLaidOut = false;
@@ -162,8 +162,13 @@ export class MeterCanvas {
 			context.save();
 			context.scale(this.#scale, this.#scale);
 			context.translate(-this.#canvasBox.x, -this.#canvasBox.y);
-			drawMeter(context, placed, picture, this.#theme);
-			context.restore();
+			try {
+				drawMeter(context, placed, picture, this.#theme);
+			} catch (err) {
+				console.warn('cannot draw a meter', err);
+			} finally {
+				context.restore();
+			}
 		}
 		this.#drawnAt = now;
 		this.#cannotWait = false;
@@ -188,7 +193,8 @@ export class MeterCanvas {
 			placedFrame.areaLeft -= area;
 			placed.push({ meter, box: inArea(place.box), shown, zIndex });
 			const hole = movedBy(shown, -windowRect.x, -windowRect.y);
-			holes.set(windowId, [...(holes.get(windowId) ?? []), hole]);
+			const others = holes.get(windowId) ?? [];
+			holes.set(windowId, [...others, ...without(hole, others)]);
 		}
 		this.#placed = placed.sort((first, second) => first.zIndex - second.zIndex);
 		if (JSON.stringify([...holes]) === JSON.stringify([...this.#holes])) return;

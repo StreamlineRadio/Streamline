@@ -85,10 +85,15 @@ export function readRequest(data: unknown): PageRequest | undefined {
 
 const isText = (value: unknown) => typeof value === 'string';
 
+/** In pixels. Browsers lay nothing out past this, and a calculation with it stays exact. */
+const FARTHEST = 2 ** 25;
+
+const isCoordinate = (value: unknown) => typeof value === 'number' && Math.abs(value) <= FARTHEST;
+
 function isRect(data: unknown): data is Rect {
 	const { x, y, width, height } = (data ?? {}) as Record<string, unknown>;
-	const isLength = (value: unknown) => Number.isFinite(value) && (value as number) >= 0;
-	return Number.isFinite(x) && Number.isFinite(y) && isLength(width) && isLength(height);
+	const isLength = (value: unknown) => isCoordinate(value) && (value as number) >= 0;
+	return isCoordinate(x) && isCoordinate(y) && isLength(width) && isLength(height);
 }
 
 function isMeterPlace(data: unknown): data is MeterPlace {
@@ -107,10 +112,7 @@ const isSongId = (value: unknown) => isText(value) && /^[0-9a-f]{32}$/.test(valu
 function isSongDragPoint(data: unknown): data is SongDragPoint {
 	const { x, y, shift, copy } = (data ?? {}) as Record<string, unknown>;
 	return (
-		Number.isFinite(x) &&
-		Number.isFinite(y) &&
-		typeof shift === 'boolean' &&
-		typeof copy === 'boolean'
+		isCoordinate(x) && isCoordinate(y) && typeof shift === 'boolean' && typeof copy === 'boolean'
 	);
 }
 

@@ -235,7 +235,7 @@ I took the second one. The window of a module has a background, so the host leav
 
 - The page tells its meters and their places over the port of hostApi. An `IntersectionObserver` gives the place and the part of it that shows, also in a list that scrolls. That costs 1 to 2 % of a core for 8 pages.
 - The host subscribes to the interface for the page, with the same call as `hostApi.state.subscribe`. So Rust says whether the module may read it, and the meters stop with the module.
-- The host checks every number and clips each meter to the frame of its page. A page can have 32 meters, and together they can't cover more pixels than the page has. A hostile page can draw a meter anywhere in its own window, and nowhere else.
+- The host refuses a number past 2^25 pixels, which is where browsers stop laying out. With larger ones a drawing loop never ended, and that hung the window. It also clips each meter to the frame of its page. A page can have 32 meters, and together they can't cover more pixels than the page has. A hostile page can draw a meter anywhere in its own window, and nowhere else.
 - The meters are drawn at most 30 times a second, and only when one changed by more than 0.1 dB, moved, or has a peak marker that falls. The one exception is a window that the user moves: its meters go along with every frame.
 - An element with a background hides the meter in it. The SDK warns about that in the console.
 

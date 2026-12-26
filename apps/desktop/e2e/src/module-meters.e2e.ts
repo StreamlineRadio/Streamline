@@ -329,6 +329,15 @@ describe('the meters of a module', () => {
 		await waitUntil('the meter in front again', async () => isGreen((await onScreen(covered))[0]));
 	});
 
+	it('show through a window with two others over it, that have a meter at the same place', async () => {
+		const both = ['meters-1', 'meters-2'];
+		await layOut(deck, ...both.map((id, i) => moduleWindow(id, METERS, 20, 20, i + 2)));
+		const at = await middleOfDeckMeter('meters-2');
+		await waitUntil('the level', () => showsLevel(at));
+
+		await waitUntil('the meter', async () => isGreen((await onScreen(at))[0]));
+	});
+
 	it('are refused to a module that may not read the level', async () => {
 		await layOut(deck, first, moduleWindow('denied-1', DENIED, 860, 20, 3));
 		await waitUntil('both refusals', async () => (await refusalsOf('denied-1')).length === 2);

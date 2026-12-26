@@ -5,7 +5,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { windowTitle } from '../modules/window-title';
 	import type { ModuleInstance, SettingKey } from '../lib/bindings';
-	import { clipAround, movedBy, overlaps } from '../meters/holes';
+	import { clipAround, movedBy, overlaps, without, withShadow } from '../meters/holes';
 	import { MeterCanvas, setMeterCanvas, type MeterHoles } from '../meters/meter-canvas';
 	import { m } from '../paraglide/messages.js';
 	import { DialogLayer, type LayerDialog } from './dialog-layer.svelte';
@@ -110,17 +110,23 @@
 		model.bringIntoView();
 	}
 
+	const windowsOver = ({ zIndex }: ModuleInstance) =>
+		model.shown.filter((other) => other.zIndex > zIndex);
+
 	/** The canvas with the meters is below all windows, so a meter goes through those below its own. */
 	function clipBelowMeters(moduleWindow: ModuleInstance) {
 		const { x, y, width, height } = model.rectOf(moduleWindow);
-		const holes = model.shown
-			.filter(({ zIndex }) => zIndex > moduleWindow.zIndex)
+		const holes = windowsOver(moduleWindow)
 			.flatMap((other) => {
-				const otherRect = model.rectOf(other);
-				const holesOfOther = meterHoles?.get(other.id) ?? [];
-				return holesOfOther.map((hole) => movedBy(hole, otherRect.x - x, otherRect.y - y));
+				const holesOfOther = meterHoles?.get(other.id);
+				if (!holesOfOther) return [];
+				const { x: otherX, y: otherY } = model.rectOf(other);
+				// What another window is over doesn't show anyway.
+				const covered = windowsOver(other).map((window) => model.rectOf(window));
+				return holesOfOther.flatMap((hole) => without(movedBy(hole, otherX, otherY), covered));
 			})
-			.filter((hole) => overlaps(hole, { x: 0, y: 0, width, height }));
+			.map((hole) => movedBy(hole, -x, -y))
+			.filter((hole) => overlaps(hole, withShadow({ width, height })));
 		return clipAround(holes, { width, height });
 	}
 

@@ -1,7 +1,7 @@
 package streamline:deck@1.0.0;
 
-/// Plays one song at a time. Every Deck window is an instance, with the id of the window. Its state
-/// and events are in `docs/plugins/interfaces.md`.
+/// Plays one song at a time. Every Deck window is an instance, with the id of the window. What its
+/// commands, state and events mean is in `docs/plugins/interfaces.md`.
 ///
 /// Only a load is refused on a deck that plays. The other commands do what the buttons of the Deck
 /// do, also on air. One that doesn't apply, such as `pause` on an empty deck, does nothing and is no
@@ -52,4 +52,85 @@ interface client {
 	seek: func(instance: string, seconds: f64) -> result<_, call-error>;
 	set-volume: func(instance: string, volume: f64) -> result<_, call-error>;
 	fade-out: func(instance: string, duration-ms: u32) -> result<_, call-error>;
+}
+
+/// Every field is there from the start, except in a deck that couldn't start.
+interface state {
+	record song {
+		/// Nothing for a file that isn't in the library.
+		id: option<string>,
+		title: string,
+		artist: option<string>,
+		album: option<string>,
+	}
+
+	/// Of the left and the right channel, linear. 1 is 0 dBFS.
+	record level {
+		peak: tuple<f64, f64>,
+		rms: tuple<f64, f64>,
+	}
+
+	record fields {
+		/// Nothing when the deck is empty.
+		current-song: option<song>,
+		/// The length of the song in seconds. Nothing when the deck is empty or the length isn't known.
+		duration: option<f64>,
+		/// The deck has a song, and no load or seek is on its way.
+		is-ready: bool,
+		/// Also during a fade-out.
+		is-playing: bool,
+		/// The file is read too slowly, so the song waits.
+		is-buffering: bool,
+		/// The linear gain, from 0 to 1.4125.
+		volume: f64,
+		/// A queue fills this deck. The app has no queue yet, so it is always false.
+		accepts-from-queue: bool,
+		/// When the deck last started to play, in milliseconds since 1970.
+		last-started-at: option<u64>,
+		/// The load that brought the song that is in the deck.
+		load-id: option<u64>,
+		/// The name of the file that is loading now.
+		loading-file: option<string>,
+		/// For the app itself.
+		meter: string,
+		/// The deck couldn't start, so it can't play. The other fields may be missing then.
+		start-failed: bool,
+	}
+
+	/// They come at most 30 times a second, and only the latest value counts.
+	record live-fields {
+		/// Live. Where the song is, in seconds.
+		position: f64,
+		/// Live. After the volume of the deck.
+		level: level,
+	}
+
+	record near-end {
+		load-id: u64,
+		/// In seconds.
+		remaining: f64,
+	}
+
+	record ended {
+		load-id: u64,
+	}
+
+	record load-failed {
+		load-id: u64,
+		/// `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`,
+		/// `no_audio`, `corrupt` or `busy`. More can come.
+		reason: string,
+		/// The name of the file.
+		file: string,
+	}
+
+	variant events {
+		/// A playing song has 10 seconds or less left. It comes once, and again when the song went back
+		/// and gets there another time. It never comes for a song without a `duration`.
+		near-end(near-end),
+		/// The song played to its end, or was faded out. The deck is empty by then.
+		ended(ended),
+		/// A file couldn't be loaded. The song that was in the deck is still there.
+		load-failed(load-failed),
+	}
 }

@@ -142,3 +142,56 @@ interface client {
 	remove-songs: func(instance: string, songs: list<string>) -> result<_, call-error>;
 	delete-files: func(instance: string, songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
 }
+
+interface state {
+	/// A folder of the user.
+	record folder {
+		/// What `folder-id` is in a command.
+		id: string,
+		name: string,
+		// And `children: list<folder>`, the folders in it in the order of the user. No type of WIT can
+		// have itself in it, so whatever makes types of this file has to add that field.
+	}
+
+	/// Songs that are being added.
+	record %import {
+		/// The `import-id` that `add-files` gives.
+		id: u64,
+		/// `waiting`, `adding`, `diskMissing` or `failed`. The app tries the last two again at its next
+		/// start. More can come.
+		state: string,
+		/// Nothing until the files are counted.
+		total: option<u64>,
+		done: u64,
+		/// How many files were in the list before.
+		already-there: u64,
+		/// The folders that couldn't be read.
+		unreadable: list<string>,
+	}
+
+	record fields {
+		/// The folders at the top, in the order of the user.
+		folders: list<folder>,
+		/// Goes up with every change of a folder or a list.
+		revision: u64,
+		/// The adds that run or wait, in the order in which they are done. Those of the user are here
+		/// too. One that is done is no longer here.
+		imports: list<%import>,
+		/// For the app itself.
+		undo-sort-folder-id: option<string>,
+		/// For the app itself.
+		undo-folders: option<string>,
+	}
+
+	record lists-changed {
+		revision: u64,
+		/// Nothing when more than 200 lists changed. It can be any of them then.
+		folder-ids: option<list<string>>,
+	}
+
+	variant events {
+		/// Songs came into these lists, left them or got another place, or a song in them changed, such
+		/// as one whose file is missing now. It comes after its `revision` is in the state.
+		lists-changed(lists-changed),
+	}
+}

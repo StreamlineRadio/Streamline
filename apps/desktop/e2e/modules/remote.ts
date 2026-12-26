@@ -3,6 +3,8 @@
 import type { HostApi, HostError } from '@streamline/components/host-api';
 
 const DECK_INTERFACE = 'streamline:deck@1';
+/** Not for modules, so the types refuse the name itself. */
+const SETTINGS_INTERFACE: string = 'streamline:settings@1';
 
 const errors: string[] = [];
 console.error = (_message: string, error: HostError) => errors.push(error.kind);
@@ -27,11 +29,12 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 			decks[message.instance] = { ...decks[message.instance], ...message.changes };
 		}
 	});
-	hostApi.state.subscribe(['streamline:settings@1'], () => {});
+	hostApi.state.subscribe([SETTINGS_INTERFACE], () => {});
 
 	const closeToasts: (() => void)[] = [];
 	const actions: Record<string, (...args: never[]) => unknown> = {
-		rpc: (...args: Parameters<HostApi['rpc']>) => hostApi.rpc(...args),
+		rpc: (deck: string, interfaceName: string, command: string, payload?: object) =>
+			hostApi.rpc(deck, interfaceName, command, payload),
 		seekInOrder: (deck: string, places: number[]) =>
 			Promise.all(places.map((seconds) => hostApi.rpc(deck, DECK_INTERFACE, 'seek', { seconds }))),
 		showCover: (songId: string) => showCover(hostApi, songId),

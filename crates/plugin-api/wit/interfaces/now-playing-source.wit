@@ -1,0 +1,21 @@
+package streamline:now-playing-source@1.0.0;
+
+/// Something with a title for the listeners. Every Deck window is one, with the id of the window. It
+/// has no commands and no events.
+interface state {
+	record song {
+		title: string,
+		artist: option<string>,
+		album: option<string>,
+	}
+
+	record fields {
+		now-playing: option<song>,
+		/// Whether it can be heard now. A paused deck keeps its `now-playing`.
+		is-playing: bool,
+		/// When it last started, in milliseconds since 1970. The one that started last is the newest.
+		last-started-at: option<u64>,
+		/// Whether the title may go to the listeners.
+		send-metadata: bool,
+	}
+}

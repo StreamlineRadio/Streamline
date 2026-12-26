@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The names are the ones that the webview uses, in camelCase. A command is a function of the
 /// WIT package of the interface, where `loadIfIdle` is written `load-if-idle`, and its parameters
 /// and result have their types there.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InterfaceSchema {
     commands: BTreeSet<String>,
     fields: BTreeMap<String, Field>,

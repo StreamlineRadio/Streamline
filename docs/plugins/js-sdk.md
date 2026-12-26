@@ -1,6 +1,6 @@
 # A web UI with the SDK
 
-`@streamline/components` is the package to write the web UI of a plugin with. It has the types of `mount` and `hostApi`, and the Svelte components that Streamline itself is made of. In your window they look the same, in the colors of the user.
+`@streamline/components` is the package to write the web UI of a plugin with. It has the types of `mount`, `hostApi` and the [interfaces of the app](./interfaces.md), and the Svelte components that Streamline itself is made of. In your window they look the same, in the colors of the user.
 
 You can also do without it. [The web UI of a module](./ui.md) says what Streamline expects, and a plain `index.js` without a build step is enough for that. That page also has the whole `hostApi`.
 
@@ -91,21 +91,59 @@ If you only want the colors, import `@streamline/components/theme.css` with `the
 `followState` keeps the state of every instance with an interface, so you don't have to put the messages of `hostApi.state.subscribe` together yourself.
 
 ```ts
-interface Deck {
-	currentSong: { title: string } | null;
-	isPlaying: boolean;
-}
+import { followState, type DeckState } from '@streamline/components';
 
-let decks = $state.raw<ReadonlyMap<string, Partial<Deck>>>();
+let decks = $state.raw<ReadonlyMap<string, Partial<DeckState>>>();
 
-onMount(() => followState<Deck>(hostApi, 'streamline:deck@1', (states) => (decks = states)));
+onMount(() => followState(hostApi, 'streamline:deck@1', (states) => (decks = states)));
 ```
 
 You get a map with the state of each instance by its id, at the start and after every change. It is a new map each time, so use `$state.raw`. The live fields are in it too, so it can come 30 times a second.
 
-The fields of the app are in [Interfaces of the app](./interfaces.md). Write down the ones that you use, as `Deck` does. Nothing checks them, and any of them can be missing.
+Any field can be missing, as in a deck that couldn't start. That's why it is a `Partial`.
 
-For events you still need `hostApi.state.subscribe`.
+For events you still need `hostApi.state.subscribe`:
+
+```ts
+hostApi.state.subscribe(['streamline:deck@1'], (message) => {
+	if (message.kind === 'event' && message.event === 'loadFailed') {
+		console.warn(message.payload.file, message.payload.reason);
+	}
+});
+```
+
+## The types of the interfaces
+
+Name an [interface of the app](./interfaces.md), and TypeScript knows its commands, state and events:
+
+```ts
+const { entries } = await hostApi.rpc('library', 'streamline:library@1', 'readList', {
+	query: { folderId: 'all-media', text: 'jingle', offset: 0 }
+});
+await hostApi.rpc(deckId, 'streamline:deck@1', 'load', { song: entries[0].song.id });
+```
+
+A command that isn't there, an argument with another name or a field that a deck doesn't have is an error in your editor and in `pnpm check`. That only works when TypeScript sees the name itself, so keep it in a `const` and not in a `string`.
+
+A name such as `streamline:dekc@1`, which the app doesn't have, is an error too. For an interface of a Streamline that is newer than your package, put the name in a variable of the type `string`. It then works without types.
+
+You can import each type by its name, such as `DeckState`, `DeckSong` or `LibraryPage`. `AppInterfaces` has them all.
+
+An interface of another plugin works the same, without types: the fields and the answers are `unknown`. Write down what its maker says about the state, and make that the type of what your function takes. Nothing checks it:
+
+```ts
+interface Playlist {
+	songs: { title: string }[];
+}
+
+let playlists = $state.raw<ReadonlyMap<string, Partial<Playlist>>>();
+
+followState(
+	hostApi,
+	'com.alice:playlist@1',
+	(states: ReadonlyMap<string, Partial<Playlist>>) => (playlists = states)
+);
+```
 
 ## Components
 
@@ -173,6 +211,12 @@ export const mount = (element, hostApi) => {};
 
 What is on this page keeps its name and its props for a whole major version of the package. More can come.
 
+The types of the interfaces of the app only grow too. A later version can have more commands, fields and events, and a newer Streamline sends those to a page that was built before. So the types ask you to leave room for what you don't know:
+
+- A text that can get more values is a `string`, such as the `reason` of `loadFailed`. Your editor shows the values of today. Always have an answer for another one.
+- After a check for every event that you know, `message.event` can still be a `LaterEvent`. Do nothing with that one.
+- A new field is no error in code that only reads. If you make a `DeckState` yourself, for example in a test, a later version of the package can ask for one more field.
+
 The components are in your own file. A later Streamline doesn't change them, so your window keeps the look that it was built with. Only the colors follow the theme.
 
 `@streamline/components/internal` is for Streamline itself, and so are the CSS classes of `styles.css` that aren't from Tailwind, such as `form-input`. They can change with any version.
@@ -183,4 +227,3 @@ The components are in your own file. A later Streamline doesn't change them, so 
 - installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
 - a level for each encoder (#343). They all send the master, which has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can
-- types for the commands and the state of the interfaces of the app (#865)

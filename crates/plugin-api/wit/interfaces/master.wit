@@ -1,0 +1,17 @@
+package streamline:master@1.0.0;
+
+/// The mix of all decks: what every encoder and the local output get. It has one instance, `master`,
+/// which is always there, and no commands and no events.
+interface state {
+	/// Of the left and the right channel, linear. 1 is 0 dBFS.
+	record level {
+		peak: tuple<f64, f64>,
+		rms: tuple<f64, f64>,
+	}
+
+	/// They come at most 30 times a second, and only the latest value counts.
+	record live-fields {
+		/// Live.
+		level: level,
+	}
+}

@@ -108,7 +108,7 @@ await hostApi.rpc('deck-1', 'streamline:deck@1', 'seek', { seconds: 30 });
 
 `rpc(instanceId, interface, command, payload)` sends a command to an instance and gives its answer. The names of the command and its arguments are in camelCase. The payload is an object, and you can leave it out. An answer without a value is `null`.
 
-You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app.
+You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app. In TypeScript, [the SDK](./js-sdk.md#the-types-of-the-interfaces) has their types, and those of the state and the events.
 
 Commands to one instance are done one at a time, in the order in which you sent them. A command to another instance doesn't wait for those. A command that you sent may still be done after your window closes.
 

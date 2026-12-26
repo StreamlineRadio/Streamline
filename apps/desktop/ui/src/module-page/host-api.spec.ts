@@ -153,13 +153,13 @@ describe('hostApi in the page of a module', () => {
 	it('rejects with why a command was refused', async () => {
 		const refused = [
 			hostApi.rpc('deck-a', DECK, 'play'),
-			hostApi.rpc('deck-a', DECK, 'load'),
-			hostApi.rpc('deck-a', DECK, 'seek')
+			hostApi.rpc('deck-a', DECK, 'load', { song: 'a' }),
+			hostApi.rpc('deck-a', DECK, 'seek', { seconds: NaN })
 		];
 		const [play, load, seek] = await asked(3);
 		tell({ kind: 'refused', id: play.id, error: { kind: 'denied' } });
 		tell({ kind: 'refused', id: load.id, error: { kind: 'failed', reason: 'playing' } });
-		const problem = 'the field seconds is missing';
+		const problem = 'the field seconds is no number';
 		tell({ kind: 'refused', id: seek.id, error: { kind: 'wrongPayload', problem } });
 
 		const errors = (await Promise.allSettled(refused)).map(
@@ -179,7 +179,7 @@ describe('hostApi in the page of a module', () => {
 	});
 
 	it('sends nothing that is too large or can not be a command', async () => {
-		const tooLarge = hostApi.rpc('deck-a', DECK, 'load', { path: 'x'.repeat(2 << 20) });
+		const tooLarge = hostApi.rpc('deck-a', DECK, 'load', { song: 'x'.repeat(2 << 20) });
 		await expect(tooLarge).rejects.toMatchObject({ name: 'HostError', kind: 'tooLarge' });
 		const wrong = hostApi.rpc(undefined as unknown as string, DECK, 'play');
 		await expect(wrong).rejects.toThrow(TypeError);

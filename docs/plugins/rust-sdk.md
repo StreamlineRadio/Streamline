@@ -178,11 +178,13 @@ A value can be anything that `format!` can print. Without values, give `&[]`.
 
 The rules are those of [`hostApi.text`](./ui.md#languages). A text that the language doesn't have is in English, and when `en.json` doesn't have it either you get the key. A `{name}` without a value stays as it is. A file that is broken, or larger than 1 MiB, counts as missing. The log of the app says so when it loads your plugin.
 
+The logic refuses a few files that the page can still use: with half a character such as `"\ud83d"`, a number that is too large such as `1e999`, or 128 or more levels of `{` and `[`.
+
 `streamline_sdk::language()` is the language itself, such as `nl`, also when you have no file for it. It is the same as `hostApi.language` on the page. Use it for a library of your own, such as one that writes numbers and dates.
 
 The app reads the files, so they take no room in your `logic.wasm` and no memory of your instance. In another programming language you get the same from `streamline:host/language`. Its `text` gives the text as it is in the file, or nothing when neither file has it. The values and the key are then up to you.
 
-The language is that of the computer, and it stays the same until the user closes Streamline. There is no way to pick another one in Streamline yet.
+The language is that of the computer, and it stays the same until the user closes Streamline. On Linux it is the one that other apps show their messages in: `LANGUAGE`, else `LC_ALL`, `LC_MESSAGES` or `LANG`. There is no way to pick another one in Streamline yet.
 
 ## The log
 

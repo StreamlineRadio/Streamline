@@ -847,6 +847,28 @@ fn a_module_without_a_file_for_the_language_still_knows_which_one_it_is() {
     );
 }
 
+/// `JSON.parse` of the page takes these files.
+#[test]
+fn the_log_names_a_message_file_that_only_the_page_can_use() {
+    let nested = format!("{}{}", "[".repeat(127), "]".repeat(127));
+
+    for (name, value) in [
+        ("half-a-character", r#""\ud83d""#),
+        ("endless-number", "1e999"),
+        ("deep", &nested),
+    ] {
+        let dutch = format!(r#"{{ "stopped": "Gestopt", "other": {value} }}"#);
+        let files = [ENGLISH, ("ui/messages/nl.json", &dutch)];
+        let rig = Rig::in_language(&format!("com.alice.{name}"), "nl", &files);
+
+        assert_eq!(rig.act("text", "stopped").unwrap(), "Stopped", "{name}");
+        let log = rig.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        let problem = "ui/messages/nl.json can't be used: ";
+        assert!(log[0].contains(problem), "{}", log[0]);
+    }
+}
+
 #[test]
 fn a_module_without_message_files_has_the_keys() {
     let rig = Rig::in_language("com.alice.says-nothing", "nl", &[]);

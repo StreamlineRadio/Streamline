@@ -65,6 +65,7 @@
 		"allow-module-ack",
 		"allow-module-unsubscribe",
 		"allow-module-may-drag-songs",
+		"allow-module-drag-input",
 		"allow-module-set-enabled",
 		"allow-module-set-hidden",
 		"allow-module-load-again",

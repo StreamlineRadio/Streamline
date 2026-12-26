@@ -288,6 +288,11 @@ export const commands = {
 	 */
 	moduleMayDragSongs: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_may_drag_songs", { windowId }, options),
 	/**
+	 * What the page of the app has to know to check a drag of songs out of the window `window_id`. The
+	 * page of the module itself is never told. Refused when that module may not drag songs.
+	 */
+	moduleDragInput: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<DragInput_Serialize>("module_drag_input", { windowId }, options),
+	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
 	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
 	 * are on air asks first.
@@ -528,6 +533,31 @@ export type DialogButton = {
 	labelKey: string,
 };
 
+/**  What the system says about the mouse and the keys right now. */
+export type DragInput = DragInput_Serialize | DragInput_Deserialize;
+
+/**  What the system says about the mouse and the keys right now. */
+export type DragInput_Deserialize = {
+	/**
+	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
+	 *  null on Linux and macOS, where the webview shows it.
+	 */
+	pressedAt?: PointerPlace | null,
+	/**  Null where the system can't tell, as under Wayland. */
+	keys?: HeldKeys | null,
+};
+
+/**  What the system says about the mouse and the keys right now. */
+export type DragInput_Serialize = {
+	/**
+	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
+	 *  null on Linux and macOS, where the webview shows it.
+	 */
+	pressedAt: PointerPlace | null,
+	/**  Null where the system can't tell, as under Wayland. */
+	keys: HeldKeys | null,
+};
+
 export type EncoderError = 
 /**  What is wrong with the config, per field. Nothing started. */
 { kind: "invalid"; fields: InvalidField[] } | 
@@ -699,6 +729,13 @@ export type HealthFrame = {
 	refusedJobs: number,
 	/**  Something went wrong in the last 60 seconds. */
 	warning: boolean,
+};
+
+/**  The keys that change what a drop does. */
+export type HeldKeys = {
+	shift: boolean,
+	/**  Ctrl or Alt, which is Option on a Mac. */
+	copy: boolean,
 };
 
 /**  The pages the Help menu links to. The webview names one, and the URL stays here. */
@@ -1176,6 +1213,12 @@ export type PathProblem =
 "unreadable" | 
 /**  A located file that is not of a kind the decoders play. */
 "notAudio";
+
+/**  A place in a window, in physical pixels from the top left of what the webview fills. */
+export type PointerPlace = {
+	x: number,
+	y: number,
+};
 
 export type RefusedPath = {
 	path: string,

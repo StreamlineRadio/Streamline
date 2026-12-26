@@ -299,7 +299,7 @@ fn only_the_main_window_answers_dialogs() {
 }
 
 /// What these commands for the UI in the window `window_id` come to, in an app without plugins.
-fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 3] {
+fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 4] {
     let data_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::new(1));
     let app = app();
@@ -326,7 +326,8 @@ fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 3] {
     [
         ("module_rpc", rpc),
         ("module_subscribe", subscribe),
-        ("module_may_drag_songs", drag),
+        ("module_may_drag_songs", drag.clone()),
+        ("module_drag_input", drag),
     ]
     .map(|(command, body)| {
         send_from(&webview, crate::ipc::WEBVIEW_ORIGIN, command, body.into())
@@ -353,6 +354,18 @@ fn main_window_asks_for_every_module_in_it() {
         for answer in ask_for("main", window_id) {
             assert_eq!(answer["kind"], "unavailable", "{answer}");
         }
+    }
+}
+
+#[test]
+fn only_a_page_of_the_app_asks_about_the_pointer_and_the_keys() {
+    let from_elsewhere = ["main", "module-deck-1"].into_iter().flat_map(|window| {
+        ["https://example.com", "about:srcdoc"]
+            .map(|url| invoke_from_url(window, url, "module_drag_input"))
+    });
+    for answer in from_elsewhere.chain([invoke_from("injected", "module_drag_input")]) {
+        let denied = answer.expect_err("the system was asked");
+        assert!(denied.to_string().contains("not allowed"), "{denied}");
     }
 }
 

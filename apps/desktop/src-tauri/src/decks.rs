@@ -261,7 +261,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -1045,12 +1045,13 @@ pub(crate) mod tests {
 
         const MAX_HANGING_READS: usize = 64;
 
-        /// Decks A and B. Opens of `hung.wav` wait until `release` is dropped. Once `limit_passed`
-        /// is set, every load hits its limit at once.
+        /// Decks A and B. Opens of `hung.wav` wait until `release` is dropped. While `limit_passed` is
+        /// set, every load hits its limit at once.
         struct HangingRig {
             rig: Rig,
             hung: PathBuf,
             limit_passed: Arc<AtomicBool>,
+            hanging_reads: Arc<AtomicUsize>,
             release: mpsc::Sender<()>,
         }
 
@@ -1059,6 +1060,7 @@ pub(crate) mod tests {
                 let (release, hold) = mpsc::channel::<()>();
                 let hold = Arc::new(Mutex::new(hold));
                 let limit_passed = Arc::new(AtomicBool::new(false));
+                let hanging_reads = Arc::new(AtomicUsize::new(0));
                 let readings = Arc::new(AtomicU32::new(0));
                 let start = Instant::now();
                 let clock: Clock = Arc::new({
@@ -1072,10 +1074,13 @@ pub(crate) mod tests {
                     }
                 });
                 let read_gate = Arc::new(ReadGate::new());
+                let counted = Arc::clone(&hanging_reads);
                 let rig = Rig::with_new_deck(move || {
                     let hold = Arc::clone(&hold);
+                    let counted = Arc::clone(&counted);
                     Deck::with_open_hook(Arc::clone(&read_gate), Arc::clone(&clock), move |path| {
                         if path.ends_with("hung.wav") {
+                            counted.fetch_add(1, Ordering::Relaxed);
                             let _ = hold.lock().unwrap().recv();
                         }
                     })
@@ -1087,21 +1092,36 @@ pub(crate) mod tests {
                     rig,
                     hung,
                     limit_passed,
+                    hanging_reads,
                     release,
                 }
             }
 
             /// Hangs as many reads on deck A as it may have, so it refuses the load after them.
             fn fill_deck_a(&self) {
-                self.limit_passed.store(true, Ordering::Relaxed);
                 for _ in 0..MAX_HANGING_READS {
-                    self.rig.drop_file("deck-a", &self.hung, false).unwrap();
-                    self.expect_failure_on_deck_a("unreadable");
+                    self.hang_a_read(|| {
+                        self.rig.drop_file("deck-a", &self.hung, false).unwrap();
+                    });
                 }
                 self.rig
                     .drop_file("deck-a", &fixture("wav.wav"), false)
                     .unwrap();
                 self.expect_failure_on_deck_a("busy");
+            }
+
+            /// Has deck A give up on a load of `hung.wav`, once that hangs: a load that gives up any
+            /// sooner leaves no read.
+            fn hang_a_read(&self, load: impl Fn()) {
+                let before = self.hanging_reads.load(Ordering::Relaxed);
+                load();
+                let deadline = Instant::now() + WAIT;
+                while self.hanging_reads.load(Ordering::Relaxed) == before {
+                    assert!(Instant::now() < deadline, "no read hangs");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.limit_passed.store(true, Ordering::Relaxed);
+                self.expect_failure_on_deck_a("unreadable");
                 self.limit_passed.store(false, Ordering::Relaxed);
             }
 
@@ -1128,6 +1148,30 @@ pub(crate) mod tests {
             assert_eq!(open[0]["messageKey"], "deck_too_many_hanging", "{open}");
             assert_eq!(open[0]["params"], json!({"deck": "A"}));
             hanging.rig.wait_until_loaded("deck-b", "wav");
+        }
+
+        #[test]
+        fn a_deck_with_too_many_hanging_loads_of_modules_still_loads_for_the_user() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            let hung = rig.add_song(&hanging.hung, "hung");
+            let fine = rig.add_song(&fixture("wav.wav"), "wav");
+            let load_for_module = |song: &str| {
+                let request = rig.decks.deck("deck-a").unwrap().ask_for_module(false);
+                request.unwrap().unwrap().load_song(song).unwrap();
+            };
+            for _ in 0..MAX_HANGING_READS / 2 {
+                hanging.hang_a_read(|| load_for_module(&hung));
+            }
+
+            load_for_module(&fine);
+            hanging.expect_failure_on_deck_a("busy");
+            // The user isn't told that the deck can't load, because it can.
+            assert_eq!(rig.open_toasts(), json!([]));
+            rig.drop_file("deck-a", &fixture("wav.wav"), false).unwrap();
+            rig.wait_until_loaded("deck-a", "wav");
+            rig.load_from_library(&fine).unwrap();
+            rig.wait_until_loaded("deck-b", "wav");
         }
 
         #[test]

@@ -18,7 +18,7 @@ use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
 use streamline_library::Library;
-use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, SeekMode, SeekPoints};
+use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, LoadOptions, SeekMode, SeekPoints};
 use streamline_plugin_api::interfaces::{self, NOW_PLAYING_SOURCE};
 use tauri::State;
 use tokio::runtime::Handle;
@@ -263,10 +263,11 @@ struct Load {
     duration_sec: Option<f64>,
 }
 
-/// A load the user asked for and the deck has not answered yet.
+/// A load the user or a module asked for and the deck has not answered yet.
 struct PendingLoad {
     /// The state and the events have it as `loadId`: every load has its own, also of the same song.
     request_id: u64,
+    for_module: bool,
     /// Whether the song plays as soon as it is ready.
     plays: bool,
     /// The library song it loads, from when it is asked for. `None` for a dropped file until its
@@ -446,11 +447,12 @@ impl LoadRequest {
         let Some(pending) = loads.iter_mut().find(|load| load.request_id == self.id) else {
             return Ok(());
         };
-        let load_id = match seek_points {
-            Some(seek_points) => deck.load_with_seek_points(&load.path, Arc::new(seek_points)),
-            None if load.song.is_none() => deck.load_with_metadata(&load.path),
-            None => deck.load(&load.path),
+        let options = LoadOptions {
+            seek_points: seek_points.map(Arc::new),
+            metadata: load.song.is_none(),
+            for_module: pending.for_module,
         };
+        let load_id = deck.load_with(&load.path, options);
         pending.sent = Some((load_id, load));
         if pending.plays {
             deck.hold_loads(false);
@@ -622,23 +624,27 @@ impl DeckControl {
     /// then the song plays on until the new one is ready. A load to `play_now` plays as soon as it
     /// is ready, and so does one that comes while the song before it was still to do so.
     pub fn ask(self: &Arc<Self>, play_now: bool) -> Result<LoadRequest, DeckError> {
-        self.ask_in(&mut self.lock(), play_now)
+        self.ask_in(&mut self.lock(), play_now, false)
     }
 
-    /// Like `ask`, but only in an empty deck. `None` when it isn't.
-    pub fn ask_if_empty(self: &Arc<Self>) -> Result<Option<LoadRequest>, DeckError> {
+    /// Like `ask` for a load that a module asks for, which doesn't play at once. `None` with
+    /// `only_if_empty` when the deck isn't.
+    pub fn ask_for_module(
+        self: &Arc<Self>,
+        only_if_empty: bool,
+    ) -> Result<Option<LoadRequest>, DeckError> {
         let mut inner = self.lock();
-        if inner.is_empty() {
-            self.ask_in(&mut inner, false).map(Some)
-        } else {
-            Ok(None)
+        if only_if_empty && !inner.is_empty() {
+            return Ok(None);
         }
+        self.ask_in(&mut inner, false, true).map(Some)
     }
 
     fn ask_in(
         self: &Arc<Self>,
         inner: &mut Inner,
         play_now: bool,
+        for_module: bool,
     ) -> Result<LoadRequest, DeckError> {
         if inner.deck.is_none() {
             return Err(DeckError::NoDeck);
@@ -651,6 +657,7 @@ impl DeckControl {
         let plays = play_now || inner.loads.iter().any(|load| load.plays);
         inner.loads.push_back(PendingLoad {
             request_id: id,
+            for_module,
             plays,
             song_id: None,
             path: None,
@@ -827,13 +834,13 @@ impl DeckControl {
                 metadata,
                 ..
             } => {
-                let Some((request_id, plays, load)) = answered(&mut inner.loads, load_id) else {
+                let Some((pending, load)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
                 let metadata = metadata.unwrap_or_default();
                 inner.song = Some(LoadedSong {
                     path: load.path,
-                    request_id,
+                    request_id: pending.request_id,
                     load_id,
                     song: load.song.unwrap_or(CurrentSong {
                         id: None,
@@ -846,10 +853,10 @@ impl DeckControl {
                         .or(load.duration_sec)
                         .or(metadata.duration_sec),
                     near_end: false,
-                    plays_if_loads_fail: plays,
+                    plays_if_loads_fail: pending.plays,
                 });
                 self.publish_position(inner, 0.0);
-                if !plays {
+                if !pending.plays {
                     // Only a fade-out that came in as the songs switched leaves it playing.
                     self.player.pause();
                 } else if inner.loads.is_empty() || self.player.is_playing() {
@@ -862,12 +869,12 @@ impl DeckControl {
                 reason,
             } => {
                 // One that failed as it was ejected is nobody's any more.
-                let Some((request_id, ..)) = answered(&mut inner.loads, load_id) else {
+                let Some((pending, _)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
                 // Besides the deck's own message: no song loads now, also one from the library
-                // with no deck window open.
-                if reason == LoadError::Busy {
+                // with no deck window open. After a load for a module the user still can load.
+                if reason == LoadError::Busy && !pending.for_module {
                     self.shared
                         .toasts
                         .raise(Toast::warning(TOO_MANY_HANGING).param("deck", inner.title.clone()));
@@ -880,7 +887,7 @@ impl DeckControl {
                     inner,
                     "loadFailed",
                     json!({
-                        "loadId": request_id,
+                        "loadId": pending.request_id,
                         "reason": reason.reason(),
                         "file": file_name(&path),
                     }),
@@ -1016,16 +1023,16 @@ fn cancel_starts(inner: &mut Inner) {
     }
 }
 
-/// Takes the load the deck answered, with its request id and whether it plays, and drops the older
-/// ones a newer load cancelled before it. The path can't tell them apart: the same file can be
-/// loaded twice. `None` for a load that was ejected.
-fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(u64, bool, Load)> {
+/// Takes the load the deck answered, with what it loaded, and drops the older ones a newer load
+/// cancelled before it. The path can't tell them apart: the same file can be loaded twice. `None` for
+/// a load that was ejected.
+fn answered(loads: &mut VecDeque<PendingLoad>, load_id: u64) -> Option<(PendingLoad, Load)> {
     let index = loads
         .iter()
         .position(|load| matches!(&load.sent, Some((id, _)) if *id == load_id))?;
-    let answered = loads.drain(..=index).next_back()?;
-    let (_, load) = answered.sent?;
-    Some((answered.request_id, answered.plays, load))
+    let mut answered = loads.drain(..=index).next_back()?;
+    let (_, load) = answered.sent.take()?;
+    Some((answered, load))
 }
 
 /// The name of the file the deck loads: that of the newest load it was handed. A newer load that is
@@ -1919,6 +1926,7 @@ pub(crate) mod tests {
             .zip(1..)
             .map(|(path, id)| PendingLoad {
                 request_id: id,
+                for_module: false,
                 plays: id == 2,
                 song_id: None,
                 path: None,
@@ -1927,10 +1935,10 @@ pub(crate) mod tests {
             })
             .collect();
 
-        let (request_id, plays, answered_load) = answered(&mut loads, 2).unwrap();
+        let (pending, answered_load) = answered(&mut loads, 2).unwrap();
 
-        assert!(plays);
-        assert_eq!(request_id, 2);
+        assert!(pending.plays);
+        assert_eq!(pending.request_id, 2);
         assert_eq!(answered_load.path, path);
         assert_eq!(loads.len(), 1);
         assert!(answered(&mut loads, 2).is_none());
@@ -2452,17 +2460,17 @@ pub(crate) mod tests {
     #[test]
     fn only_an_empty_deck_gives_a_place_to_a_load_that_needs_one() {
         let rig = Rig::new();
-        let first = rig.deck.ask_if_empty().unwrap().unwrap();
-        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+        let first = rig.deck.ask_for_module(true).unwrap().unwrap();
+        assert!(rig.deck.ask_for_module(true).unwrap().is_none());
 
         let load_id = first.id();
         first.load_file(&fixture("wav.wav")).unwrap();
-        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+        assert!(rig.deck.ask_for_module(true).unwrap().is_none());
 
         assert_eq!(rig.wait_until_loaded("wav")["loadId"], load_id);
-        assert!(rig.deck.ask_if_empty().unwrap().is_none());
+        assert!(rig.deck.ask_for_module(true).unwrap().is_none());
         rig.deck.eject();
-        assert!(rig.deck.ask_if_empty().unwrap().is_some());
+        assert!(rig.deck.ask_for_module(true).unwrap().is_some());
     }
 
     #[test]
@@ -2879,6 +2887,7 @@ pub(crate) mod tests {
         let mut inner = rig.deck.lock();
         inner.loads.push_back(PendingLoad {
             request_id: 1,
+            for_module: false,
             plays: false,
             song_id: None,
             path: None,

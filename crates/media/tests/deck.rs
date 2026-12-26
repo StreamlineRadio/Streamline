@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{FORMATS, fixture, new_deck, next_event};
 use streamline_media::{
-    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate, SeekMode,
-    SeekPoints, analyze, read_metadata,
+    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, LoadOptions, READY_FRAMES,
+    ReadGate, SeekMode, SeekPoints, analyze, read_metadata,
 };
 
 fn write_wav(path: &Path, sample_rate: u32, frames: u32, sample: impl Fn(u32) -> f32) {
@@ -267,7 +267,11 @@ fn only_a_load_with_metadata_carries_the_tags_of_the_file() {
         "{event:?}"
     );
 
-    let load = deck.load_with_metadata(&song);
+    let options = LoadOptions {
+        metadata: true,
+        ..LoadOptions::default()
+    };
+    let load = deck.load_with(&song, options);
     let event = next_event(&deck, &mut output);
     let DeckEvent::Loaded {
         load_id, metadata, ..
@@ -923,14 +927,11 @@ fn seek_points_of(path: &Path) -> Arc<SeekPoints> {
 
 fn load_with(path: &Path, seek_points: Option<&Arc<SeekPoints>>) -> (Deck, DeckOutput) {
     let (deck, mut output) = new_deck();
-    match seek_points {
-        Some(seek_points) => {
-            deck.load_with_seek_points(path, Arc::clone(seek_points));
-        }
-        None => {
-            deck.load(path);
-        }
-    }
+    let options = LoadOptions {
+        seek_points: seek_points.cloned(),
+        ..LoadOptions::default()
+    };
+    deck.load_with(path, options);
     assert_loaded(next_event(&deck, &mut output), path);
     (deck, output)
 }

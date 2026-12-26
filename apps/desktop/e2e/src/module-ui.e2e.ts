@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { readLogs } from './stream.ts';
 import { waitUntil } from './wait.ts';
@@ -233,6 +234,12 @@ describe('the web UI of a module, in the real app', () => {
 	const openTheLayout = async () => {
 		await app.ui.reload();
 		await listenToModules();
+		await waitUntil(
+			'the logic of both modules to be compiled and to run',
+			() =>
+				run<boolean>(`return document.querySelectorAll('[data-window-id] iframe').length === 2;`),
+			COMPILE_TIMEOUT_MS
+		);
 		await shown();
 	};
 

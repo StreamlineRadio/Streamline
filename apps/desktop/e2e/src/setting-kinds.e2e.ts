@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { loadWithSettings } from './load-module.ts';
 import { packBackgroundModule, SETTINGS_OF_EVERY_KIND } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
@@ -173,11 +172,13 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
-			const file = path.join(app.dataDir, 'settings.slplugin');
 			const ui = { 'index.js': 'export const mount = () => {};' };
 			const settings = SETTINGS_OF_EVERY_KIND;
-			await writeFile(file, packBackgroundModule(TEST_MODULE, 'Settings', ui, { settings }));
-			await app.inspect.call('load_module', { path: file });
+			await loadWithSettings(
+				app,
+				TEST_MODULE,
+				packBackgroundModule(TEST_MODULE, 'Settings', ui, { settings })
+			);
 			await rpc('layout_save', {
 				layout: {
 					id: 'e2e',

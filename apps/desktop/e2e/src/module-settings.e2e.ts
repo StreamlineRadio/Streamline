@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { loadWithSettings } from './load-module.ts';
 import {
 	moduleScript,
 	packBackgroundModule,
@@ -17,8 +18,6 @@ import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
-/** The logic of a module is compiled at the lowest priority, so on a busy computer that can wait long. */
-const COMPILE_TIMEOUT_MS = 60_000;
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const PAINTER = 'test.painter';
@@ -118,11 +117,7 @@ describe('the settings of modules, in the real app', () => {
 	const rpc = <T>(command: string, args: object = {}) =>
 		app.inspect.call<T>('rpc', { command, args });
 
-	const load = async (moduleId: string, packed: Buffer) => {
-		const file = path.join(dataDir, `${moduleId}.slplugin`);
-		await writeFile(file, packed);
-		await app.inspect.call('load_module', { path: file });
-	};
+	const load = (moduleId: string, packed: Buffer) => loadWithSettings(app, moduleId, packed);
 
 	const loadLogger = () =>
 		load(
@@ -155,20 +150,13 @@ describe('the settings of modules, in the real app', () => {
 				windows.every((section) => section.querySelector(arguments[0]));`,
 			selector
 		);
-	/**
-	 * With the pages of their modules, and without a word on that. A window has no frame before the
-	 * logic of its module runs.
-	 */
-	const windowsAreThere = async () => {
-		await waitUntil(
-			'the logic of the modules to be compiled and to run',
-			() => everyWindowHas('iframe'),
-			COMPILE_TIMEOUT_MS
+	/** With the pages of their modules, and without a word on that. */
+	const windowsAreThere = () =>
+		waitUntil(
+			'the pages in the windows',
+			() => everyWindowHas('iframe:not(.invisible) ~ [role="status"]:empty'),
+			SHELL_TIMEOUT_MS
 		);
-		await waitUntil('the pages in the windows', () =>
-			everyWindowHas('iframe:not(.invisible) ~ [role="status"]:empty')
-		);
-	};
 
 	const showWindows = async () => {
 		await rpc('layout_save', {
@@ -230,6 +218,11 @@ describe('the settings of modules, in the real app', () => {
 				.some((dialog) => dialog.textContent.includes('Not everything is saved'));`,
 			DIALOG
 		);
+
+	const questionIsThere = async () => {
+		await waitUntil('the question', question);
+		await dialogsArePlaced(app.ui);
+	};
 
 	const placeOf = (selector: string) =>
 		run<Rect>(
@@ -388,7 +381,7 @@ describe('the settings of modules, in the real app', () => {
 			);
 			await showWindows();
 		},
-		{ timeout: 120_000 }
+		{ timeout: 240_000 }
 	);
 
 	after(async () => {
@@ -476,7 +469,10 @@ describe('the settings of modules, in the real app', () => {
 
 			await pressButton('Use for all windows');
 			await waitForSetting('painter-b', 'color', 'blue');
-			assert.deepEqual(await ownSettings(), {});
+			await waitUntil(
+				'no window to have a value of its own',
+				async () => Object.keys(await ownSettings()).length === 0
+			);
 		});
 
 		it('saves what the user did last, also when the dialog closes while the disk is slow', async () => {
@@ -565,7 +561,7 @@ describe('the settings of modules, in the real app', () => {
 			await pressButton('Make this the default');
 			assert.equal(await inFocus(), 'the page');
 			await app.ui.press(KEYS.escape);
-			await waitUntil('the question', question);
+			await questionIsThere();
 			const withQuestion = await measureApp();
 			for (const [part, place] of Object.entries(before)) {
 				assert.deepEqual(withQuestion[part], place, `${part} moved`);
@@ -574,10 +570,35 @@ describe('the settings of modules, in the real app', () => {
 			await pressButton('Keep editing');
 			assert.equal(await question(), false);
 			await press(CLOSE);
-			await waitUntil('the question', question);
+			await questionIsThere();
 			await pressButton('Close anyway');
 			await dialogIsGone();
 			assert.equal((await readIn('painter-a')).color, color);
+		});
+
+		/** From right after the page, with no stop on the page as a whole. */
+		const goBackThroughPage = async () => {
+			for (const stop of ['BUTTON', 'INPUT']) {
+				await app.ui.press(KEYS.shift, KEYS.tab);
+				assert.equal(await stopInPage(), stop);
+			}
+			await app.ui.press(KEYS.shift, KEYS.tab);
+		};
+		const roleInFocus = () =>
+			run<string | null>(`return document.activeElement.getAttribute('role');`);
+
+		it('goes round with Shift+Tab when that part is the end of the dialog', async () => {
+			await openLogger();
+			await pageIsThere();
+			assert.equal(await roleInFocus(), 'switch');
+			await app.ui.press(KEYS.shift, KEYS.tab);
+			assert.equal(await inFocus(), 'Close');
+
+			await goBackThroughPage();
+
+			assert.equal(await roleInFocus(), 'switch');
+			await press(CLOSE);
+			await dialogIsGone();
 		});
 
 		it('passes the keys on: Tab goes through that part, and Escape closes the dialog', async () => {
@@ -589,10 +610,8 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal(await stopInPage(), 'BUTTON');
 			await app.ui.press(KEYS.tab);
 			assert.equal(await inFocus(), 'Make this the default');
-			await app.ui.press(KEYS.shift, KEYS.tab);
-			assert.equal(await inFocus(), 'the page');
-			await app.ui.press(KEYS.shift, KEYS.tab);
-			assert.equal(await stopInPage(), 'BUTTON');
+			await goBackThroughPage();
+			assert.equal(await roleInFocus(), 'switch');
 
 			await inFrame(PAGE, () => app.ui.click('button'));
 			await app.ui.press(KEYS.escape);
@@ -676,6 +695,7 @@ describe('the settings of modules, in the real app', () => {
 		);
 
 		await press(CLOSE);
+		await dialogsArePlaced(app.ui);
 		if (await isThere(DIALOG)) await pressButton('Close anyway');
 		await dialogIsGone();
 	});
@@ -709,7 +729,7 @@ describe('the settings of modules, in the real app', () => {
 			await pressInPage('slowly');
 
 			await press(CLOSE);
-			await waitUntil('the question', question);
+			await questionIsThere();
 			await keepsFocus('Keep editing');
 			await waitUntil('Escape to close the question', async () => {
 				await app.ui.press(KEYS.escape);

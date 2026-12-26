@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { loadWithSettings } from './load-module.ts';
 import { packModule, SETTINGS_OF_EVERY_KIND } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
@@ -57,10 +56,15 @@ describe('the keys the app captures', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
-			const file = path.join(app.dataDir, 'settings.slplugin');
-			const ui = { 'index.js': 'export const mount = () => {};' };
-			await writeFile(file, packModule(SETTINGS_MODULE, ui, { settings: SETTINGS_OF_EVERY_KIND }));
-			await app.inspect.call('load_module', { path: file });
+			await loadWithSettings(
+				app,
+				SETTINGS_MODULE,
+				packModule(
+					SETTINGS_MODULE,
+					{ 'index.js': 'export const mount = () => {};' },
+					{ settings: SETTINGS_OF_EVERY_KIND }
+				)
+			);
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {

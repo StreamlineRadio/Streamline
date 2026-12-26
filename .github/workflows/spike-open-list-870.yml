@@ -9,11 +9,17 @@ permissions:
 
 jobs:
   probe:
-    name: Probe (${{ matrix.probe }})
+    name: Probe (${{ matrix.code }}, ${{ matrix.probe }}, ${{ matrix.round }})
     strategy:
       fail-fast: false
       matrix:
-        probe: [lists, menus, drags]
+        code: [before, after]
+        probe: [lists, menus, drags, hang]
+        round: [1]
+        include:
+          - { code: after, probe: drags, round: 2 }
+        exclude:
+          - { code: before, probe: menus }
     runs-on: windows-latest
     timeout-minutes: 80
     env:
@@ -33,6 +39,10 @@ jobs:
           node-version-file: .nvmrc
       - run: cargo build
         working-directory: spikes/open-list-870/windows-input
+      - run: cp spikes/open-list-870/before/system_input.rs apps/desktop/src-tauri/src/ && cp spikes/open-list-870/before/*.ts apps/desktop/ui/src/modules/
+        if: matrix.code == 'before'
+        shell: bash
+      - run: node spikes/open-list-870/instrument.ts
       - run: pnpm install --frozen-lockfile
       - run: pnpm tauri build --debug --no-bundle
       - run: node spikes/open-list-870/probe.ts
@@ -40,8 +50,11 @@ jobs:
         continue-on-error: true
         env:
           PROBE: ${{ matrix.probe }}
+      - run: cargo test -p streamline --bin streamline system_input
+        if: matrix.code == 'after' && matrix.probe == 'menus'
+        continue-on-error: true
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: before-${{ matrix.probe }}
+          name: ${{ matrix.code }}-${{ matrix.probe }}-${{ matrix.round }}
           path: spikes/open-list-870/results

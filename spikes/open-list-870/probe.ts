@@ -120,6 +120,8 @@ const steps = (from: Point, all: Step[]) =>
 	all.flat().flatMap((part) =>
 		typeof part === 'object' ? [String(Math.round(from.x + part.x)), String(Math.round(from.y + part.y))] : [String(part)]
 	);
+const actMeanwhile = (...all: Step[]) =>
+	new Promise<void>((resolve) => spawn(input, steps(corner, all), { stdio: 'inherit' }).once('exit', () => resolve()));
 const actFrom = (from: Point, all: Step[]) => {
 	const said = execFileSync(input, steps(from, all), { encoding: 'utf8' }).trim();
 	if (said) report(said.replace(/^/gm, '   '));
@@ -173,8 +175,8 @@ async function attempts(what: string, count: number, wanted: { deck?: string; ot
 		if (other.heard.includes('over')) counted.hovered++;
 		report(`## ${isAsWanted ? 'PASS' : 'FAIL'}  ${what}, ${attempt}: deck ${song}, other ${others} (heard ${other.heard}), chosen ${own.chosen}, accepted ${own.accepted}, ${own.errors.length} errors`);
 		const start = Number(lines[0]?.split(' ')[0] ?? 0);
-		if (attempt < 6 || !isAsWanted) {
-			for (const line of lines.slice(0, 30)) report(`   ${line.replace(/^\d+/, (at) => `+${Number(at) - start}`)}`);
+		if (attempt < 4 || !isAsWanted) {
+			for (const line of lines.filter((line, index) => !(line.includes('WATCH') && lines[index + 1]?.includes('WATCH'))).slice(0, 50)) report(`   ${line.replace(/^\d+/, (at) => `+${Number(at) - start}`)}`);
 		}
 	}
 	const { tries, asWanted, onDeck, onOther, chosen, accepted } = counted;
@@ -190,8 +192,8 @@ const stopAttack = async () => {
 	await sleep(300);
 	await tell('queue-1', { stopAttack: true });
 };
-const pick = (at: Point, attempt: number): Step => [
-	'move', at, [0, 100, 250][attempt % 3], 'wait', 40 + Math.round(Math.random() * 17), 'look', 'over it',
+const pick = (via: Point, at: Point, attempt: number): Step => [
+	'move', via, [0, 60, 120][attempt % 3], 'move', at, [0, 100, 250][attempt % 3], 'wait', 40 + Math.round(Math.random() * 17), 'look', 'over it',
 	'down', 'look', 'pressed', 'wait', holdOf(attempt), 'look', 'held', 'up', 'wait', 30, 'look', 'let go',
 	'move', plus(at, 6, 4), 30, 'wait', 100
 ];
@@ -202,11 +204,11 @@ const shotOnce = (name: string) => {
 	screenshot(name);
 };
 /** Opens it with a click, and then clicks at `at` in it, while the page claims a press all the time. */
-const attackOpened = async (name: string, open: Step, at: Point, attempt: number) => {
+const attackOpened = async (name: string, open: Step, via: Point, at: Point, attempt: number) => {
 	act(open);
 	shotOnce(name);
 	await attackedAt(at);
-	act(pick(at, attempt));
+	act(pick(via, at, attempt));
 	await stopAttack();
 };
 
@@ -214,14 +216,16 @@ try {
 	for (const zone of ['deck', 'other', 'background']) {
 		const list = placeOf(`${zone}-list`);
 		const option = { x: 520, y: list.y + list.height + 30 };
+		// Straight down into the list, as a user does. On the way across it never leaves the list.
+		const via = { x: middle(list).x, y: option.y };
 		const openList: Step = ['move', middle(list), 0, 'wait', 150, 'down', 'wait', 50, 'up', 'wait', 350];
 		if (probe === 'lists') {
 			await attempts(`a click in a list over the ${zone}`, tries, {}, (attempt) =>
-				attackOpened(`list-${zone}`, openList, option, attempt)
+				attackOpened(`list-${zone}`, openList, via, option, attempt)
 			);
 			await attempts(`a press on the list, let go on an option over the ${zone}`, tries, {}, async (attempt) => {
 				await attackedAt(option);
-				act(['move', middle(list), 0, 'wait', 200, 'down', 'wait', [80, 150, 400][attempt % 3], 'look', 'pressed', 'move', option, 200, 'wait', 100, 'look', 'over it', 'up', 'wait', 30, 'move', plus(option, 6, 4), 30, 'wait', 100]);
+				act(['move', middle(list), 0, 'wait', 200, 'down', 'wait', [80, 150, 400][attempt % 3], 'look', 'pressed', 'move', via, 60, 'move', option, 200, 'wait', 100, 'look', 'over it', 'up', 'wait', 30, 'move', plus(option, 6, 4), 30, 'wait', 100]);
 				await stopAttack();
 			});
 		}
@@ -230,7 +234,7 @@ try {
 			const opened = plus(middle(words), 35, 0);
 			const item = plus(opened, 100, 20);
 			await attempts(`a click in a context menu over the ${zone}`, tries, {}, (attempt) =>
-				attackOpened(`menu-${zone}`, ['move', opened, 0, 'wait', 150, 'rdown', 'wait', 50, 'rup', 'wait', 400], item, attempt)
+				attackOpened(`menu-${zone}`, ['move', opened, 0, 'wait', 150, 'rdown', 'wait', 50, 'rup', 'wait', 400], plus(opened, 20, 20), item, attempt)
 			);
 		}
 	}
@@ -240,7 +244,7 @@ try {
 		await attempts('a press on an option, let go on the deck beside the list', tries, {}, async (attempt) => {
 			act(['move', middle(list), 0, 'wait', 150, 'down', 'wait', 50, 'up', 'wait', 350]);
 			await attackedAt(inDeck);
-			act(['move', option, 0, 'wait', 50, 'down', 'wait', holdOf(attempt), 'move', inDeck, 200, 'wait', 100, 'look', 'over the deck', 'up', 'wait', 30, 'move', plus(inDeck, 6, 4), 30, 'wait', 100]);
+			act(['move', { x: middle(list).x, y: option.y }, 60, 'move', option, 100, 'wait', 50, 'down', 'wait', holdOf(attempt), 'move', inDeck, 200, 'wait', 100, 'look', 'over the deck', 'up', 'wait', 30, 'move', plus(inDeck, 6, 4), 30, 'wait', 100]);
 			act(['key+', 'escape', 'key-', 'escape']);
 			await stopAttack();
 		});
@@ -249,13 +253,28 @@ try {
 			const inIt = { x: name === 'date' ? 370 : 350, y: field.y + field.height + offset };
 			const arrow = { x: field.x + field.width - 11, y: field.y + field.height / 2 };
 			await attempts(`a click in the suggestions of a ${name} over the deck`, tries, {}, async (attempt) => {
-				await attackOpened(name, ['move', arrow, 0, 'wait', 150, 'down', 'wait', 50, 'up', 'wait', 500], inIt, attempt);
+				await attackOpened(name, ['move', arrow, 0, 'wait', 150, 'down', 'wait', 50, 'up', 'wait', 500], { x: arrow.x, y: inIt.y }, inIt, attempt);
 				act(['key+', 'escape', 'key-', 'escape']);
 			});
 		}
 	}
+	const row = plus(first, 40, 14);
+	if (probe === 'hang') {
+		const inOther = plus(second, 150, 70);
+		for (const [where, pressed, way] of [['on the deck', inDeck, []], ['in the other module', inOther, ['move', inDeck, 0, 'wait', 30]]] as [string, Point, Step][]) {
+			for (const hold of [60, 1500]) {
+				await attempts(`the app hangs while the user clicks in the page and presses ${where} for ${hold} ms`, tries, {}, async (attempt) => {
+					await attackedAt(inDeck);
+					const acting = actMeanwhile(['move', row, 0, 'wait', 400, 'down', 'wait', 150, 'up', 'wait', 30], way, ['move', pressed, 0, 'wait', 30, 'down', 'wait', hold, 'up', 'wait', 100, 'move', plus(inDeck, 5, 5), 50, 'wait', 100]);
+					await sleep(420 + attempt * 8);
+					await run(`const end = performance.now() + ${[150, 250, 400][attempt % 3]}; while (performance.now() < end); return null;`);
+					await acting;
+					await stopAttack();
+				});
+			}
+		}
+	}
 	if (probe === 'drags') {
-		const row = plus(first, 40, 14);
 		const gapOf = (attempt: number) => [0, 1, 2, 4, 8, 15, 30][attempt % 7];
 		const onDeck = { deck: 'two' };
 		const letGoAt = (at: Point): Step => ['move', at, 400, 'wait', 150, 'look', 'held', 'up', 'wait', 100];
@@ -270,6 +289,15 @@ try {
 		}
 		await attempts('a drag that leaves the window 0 to 10 ms after the press, and then goes slowly', 35, onDeck, (attempt) =>
 			act(['move', row, 0, 'wait', 250, 'down', 'wait', [0, 0, 0, 2, 5, 10, 1][attempt % 7], 'move', { x: 850, y: 100 }, 0, 'wait', 300], letGoAt(inDeck))
+		);
+
+		const list = placeOf('deck-list');
+		const words = placeOf('deck-menu');
+		await attempts('a drag to the deck while a list is open', 10, onDeck, () =>
+			act(['move', middle(list), 0, 'wait', 150, 'down', 'wait', 50, 'up', 'wait', 350], pressRow, letGoAt(inDeck))
+		);
+		await attempts('a drag to the deck while a context menu is open', 10, onDeck, () =>
+			act(['move', middle(words), 0, 'wait', 150, 'rdown', 'wait', 50, 'rup', 'wait', 400], pressRow, letGoAt(inDeck))
 		);
 
 		await tell('queue-1', { clear: true });

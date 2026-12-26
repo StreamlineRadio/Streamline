@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 const file = 'apps/desktop/ui/src/modules/page-song-drags.ts';
 const say = (what: string) => `(window as any).log?.push(Math.round(performance.now()) + ' ' + ${what});`;
-let code = readFileSync(file, 'utf8');
+let code = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
 const change = (from: string, to: string) => {
 	if (!code.includes(from)) throw new Error(`no ${from}`);
 	code = code.replace(from, to);

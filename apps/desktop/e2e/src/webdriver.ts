@@ -22,6 +22,8 @@ export const KEYS = {
 };
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
+/** The app hears of the pointer again about 0.2 seconds after the button went up. */
+const KEYS_HELD_AFTER_DRAG_MS = 500;
 
 interface ErrorValue {
 	error: string;
@@ -140,8 +142,35 @@ export class Session {
 	 * windows opens or closes, the page gets a mouse move from where the mouse of the display is,
 	 * with no button down, and the drag follows it. The driver's moves while the button is down have
 	 * the button set, so until the button is let go the page drops the moves that have none.
+	 *
+	 * `beforeLettingGo` runs at `to`, with the button still down. The keys go up a while after the
+	 * button, as nobody lets go of both at once.
 	 */
-	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
+	async drag(
+		from: { x: number; y: number },
+		to: { x: number; y: number },
+		{
+			modifiers = [],
+			beforeLettingGo
+		}: {
+			modifiers?: (keyof typeof MODIFIER_KEYS)[];
+			beforeLettingGo?: () => Promise<unknown>;
+		} = {}
+	): Promise<void> {
+		const mouse = (...actions: object[]) => ({
+			type: 'pointer',
+			id: 'mouse',
+			parameters: { pointerType: 'mouse' },
+			actions
+		});
+		const keys = (...actions: { type: string; duration?: number }[]) =>
+			modifiers.map((modifier) => ({
+				type: 'key',
+				id: `key-${modifier}`,
+				actions: actions.map((action) =>
+					action.type === 'pause' ? action : { ...action, value: MODIFIER_KEYS[modifier] }
+				)
+			}));
 		await this.executeScript(
 			`window.dropMoveOfTheSystem = (event) => {
 				if (!event.isTrusted || event.buttons !== 0) return;
@@ -156,18 +185,24 @@ export class Session {
 		try {
 			await send('POST', `${this.#url}/actions`, {
 				actions: [
-					{
-						type: 'pointer',
-						id: 'mouse',
-						parameters: { pointerType: 'mouse' },
-						actions: [
-							{ type: 'pointerMove', duration: 0, x: Math.round(from.x), y: Math.round(from.y) },
-							{ type: 'pointerDown', button: 0 },
-							{ type: 'pause', duration: 100 },
-							{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
-							{ type: 'pointerUp', button: 0 }
-						]
-					}
+					...keys({ type: 'keyDown' }),
+					mouse(
+						{ type: 'pointerMove', duration: 0, x: Math.round(from.x), y: Math.round(from.y) },
+						{ type: 'pointerDown', button: 0 },
+						{ type: 'pause', duration: 100 },
+						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+					)
+				]
+			});
+			await beforeLettingGo?.();
+			await send('POST', `${this.#url}/actions`, {
+				actions: [
+					mouse({ type: 'pointerUp', button: 0 }),
+					...keys(
+						{ type: 'keyDown' },
+						{ type: 'pause', duration: KEYS_HELD_AFTER_DRAG_MS },
+						{ type: 'keyUp' }
+					)
 				]
 			});
 		} finally {

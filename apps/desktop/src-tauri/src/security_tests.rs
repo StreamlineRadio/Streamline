@@ -182,9 +182,10 @@ fn popout_window_cannot_reach_the_layouts() {
     }
 }
 
-const DECK_COMMANDS: [&str; 9] = [
+const DECK_COMMANDS: [&str; 10] = [
     "deck_load",
     "deck_load_file",
+    "deck_load_song",
     "deck_play",
     "deck_pause",
     "deck_stop",
@@ -261,6 +262,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_locate",
         "library_delete_from_device",
         "library_copy",
+        "library_song_ids",
     ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
@@ -297,7 +299,7 @@ fn only_the_main_window_answers_dialogs() {
 }
 
 /// What these commands for the UI in the window `window_id` come to, in an app without plugins.
-fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 2] {
+fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 3] {
     let data_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::new(1));
     let app = app();
@@ -317,10 +319,16 @@ fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 2] {
         "interfaces": [],
         "onUpdate": "__CHANNEL__:1",
     });
+    let drag = json!({ "windowId": window_id });
     let webview = WebviewWindowBuilder::new(&app, webview_label, Default::default())
         .build()
         .expect("mock webview builds");
-    [("module_rpc", rpc), ("module_subscribe", subscribe)].map(|(command, body)| {
+    [
+        ("module_rpc", rpc),
+        ("module_subscribe", subscribe),
+        ("module_may_drag_songs", drag),
+    ]
+    .map(|(command, body)| {
         send_from(&webview, crate::ipc::WEBVIEW_ORIGIN, command, body.into())
             .expect_err("no module is running")
     })

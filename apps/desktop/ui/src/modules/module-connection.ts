@@ -6,6 +6,7 @@ import { follows, type StorePosition } from '../lib/store-mirror';
 import { onThemeChange, readTheme } from '../lib/theme';
 import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
 import { getLocale } from '../paraglide/runtime.js';
+import { PageSongDrags } from './page-song-drags';
 
 export interface ModuleHost {
 	/** The host knows by this who asks. The page never says it, so it can't pass for another one. */
@@ -13,6 +14,8 @@ export interface ModuleHost {
 	instanceId: string;
 	store: HostStore;
 	showToast: ShowToast;
+	/** Of the page. Not there yet when the connection is made. */
+	frame: () => HTMLIFrameElement | undefined;
 }
 
 /** Commands without an answer. The logic of a module has the same limit. */
@@ -41,6 +44,7 @@ export class ModuleConnection {
 	#subscriptionCount = 0;
 	/** By the id of the request, oldest first. Also those that closed by themselves. */
 	readonly #toasts = new Map<number, { lasting: boolean; close: () => void }>();
+	readonly #songDrags: PageSongDrags;
 	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
 		MOST_COMMANDS,
 		({ instanceId }) => instanceId,
@@ -50,6 +54,7 @@ export class ModuleConnection {
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
+		this.#songDrags = new PageSongDrags(host);
 		this.#stopFollowing = [
 			host.store.onConnect(() => {
 				for (const subscription of this.#subscriptions.values()) subscription.start();
@@ -82,6 +87,7 @@ export class ModuleConnection {
 		this.#port?.close();
 		this.#commands.clear();
 		this.#covers.clear();
+		this.#songDrags.end();
 		for (const id of [...this.#subscriptions.keys()]) this.#unsubscribe(id);
 		for (const id of [...this.#toasts.keys()]) this.#closeToast(id);
 	}
@@ -102,6 +108,8 @@ export class ModuleConnection {
 				return this.#showToast(request);
 			case 'closeToast':
 				return this.#closeToast(request.id);
+			default:
+				return this.#songDrags.take(request, tell);
 		}
 	}
 

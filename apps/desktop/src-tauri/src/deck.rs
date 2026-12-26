@@ -91,9 +91,7 @@ pub async fn deck_load(
     }
     let request = decks.ask_for_library()?;
     let deck_gone = request.watch_deck();
-    if library.check_files(std::slice::from_ref(&song_id)).is_err() {
-        tracing::debug!("the file of the song that loads is not checked: the queue is full");
-    }
+    check_file(&library, &song_id);
     blocking(move || request.load_song(&song_id)).await?;
     match deck_gone.await {
         Ok(()) => Err(DeckError::DeckGone),
@@ -120,6 +118,25 @@ pub async fn deck_load_file(
     }
     let request = deck.ask(play_now)?;
     blocking(move || request.load_file(&path)).await
+}
+
+/// Loads a library song the user dragged onto a Deck window into its deck, by the rules that
+/// `deck_load_file` has for a file. The file of the song is checked too, as `deck_load` does.
+#[tauri::command]
+pub async fn deck_load_song(
+    decks: State<'_, Option<Arc<Decks>>>,
+    library: State<'_, Arc<Library>>,
+    deck_id: String,
+    song_id: String,
+    play_now: bool,
+) -> Result<(), DeckError> {
+    let deck = engine_decks(&decks)?.deck(&deck_id)?;
+    if song_id.len() > MAX_SONG_ID_LENGTH {
+        return Err(DeckError::UnknownSong);
+    }
+    let request = deck.ask(play_now)?;
+    check_file(&library, &song_id);
+    blocking(move || request.load_song(&song_id)).await
 }
 
 /// Plays the song. While a song loads, it plays once it is ready.
@@ -195,6 +212,13 @@ pub async fn deck_fade_out(
     let deck = engine_decks(&decks)?.deck(&deck_id)?;
     deck.fade_out(fade_length(duration_ms)?);
     Ok(())
+}
+
+/// So the Library shows the song as missing when its file is gone.
+fn check_file(library: &Library, song_id: &String) {
+    if library.check_files(std::slice::from_ref(song_id)).is_err() {
+        tracing::debug!("the file of the song that loads is not checked: the queue is full");
+    }
 }
 
 fn engine_decks(decks: &Option<Arc<Decks>>) -> Result<&Decks, DeckError> {

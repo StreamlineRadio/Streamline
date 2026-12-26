@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { StoreMessage } from '../lib/bindings';
+import { SongDrag } from '../lib/song-drag';
 import { HostStore } from '../lib/store.svelte';
 import DeckWindow from './DeckWindow.svelte';
 
@@ -11,6 +12,7 @@ const { commands, channels } = vi.hoisted(() => ({
 		storeSubscribe: vi.fn(),
 		storeAck: vi.fn(),
 		deckLoadFile: vi.fn(),
+		deckLoadSong: vi.fn(),
 		deckPlay: vi.fn(),
 		deckPause: vi.fn(),
 		deckStop: vi.fn(),
@@ -686,6 +688,95 @@ describe('DeckWindow', () => {
 				'/music/a.wav',
 				false
 			);
+		});
+	});
+
+	describe('songs that are dragged onto it', () => {
+		const at = { x: 40, y: 30, shift: false, copy: false };
+		const mark = () => document.querySelector('[data-takes-songs]');
+
+		async function dragOver(store: HostStore, ...songIds: string[]) {
+			const { container } = render(DeckWindow, { deckId: 'deck-a', store, showToast });
+			await tick();
+			onTheDeck(container);
+			return new SongDrag(async () => songIds);
+		}
+
+		it('load the first one, by the rules of a file', async () => {
+			const drag = await dragOver(await connectedStore(), 'song-1', 'song-2');
+
+			await drag.drop(at);
+			await drag.drop({ ...at, shift: true });
+
+			expect(commands.deckLoadSong.mock.calls).toEqual([
+				['deck-a', 'song-1', false],
+				['deck-a', 'song-1', true]
+			]);
+			expect(showToast).not.toHaveBeenCalled();
+		});
+
+		it('show that the deck takes them, until they are gone', async () => {
+			const drag = await dragOver(await connectedStore(), 'song-1');
+			expect(mark()).toBeNull();
+
+			drag.move(at);
+			await tick();
+			expect(mark()).not.toBeNull();
+
+			drag.cancel();
+			await tick();
+			expect(mark()).toBeNull();
+		});
+
+		it('show on a playing deck only with Shift that it takes them', async () => {
+			const drag = await dragOver(await playingDeck(), 'song-1');
+
+			drag.move(at);
+			await tick();
+			expect(mark()).toBeNull();
+
+			drag.move({ ...at, shift: true });
+			await tick();
+			expect(mark()).not.toBeNull();
+		});
+
+		it('get the same warning as a file when a playing deck refuses them', async () => {
+			commands.deckLoadSong.mockRejectedValue({ kind: 'playing' });
+			const drag = await dragOver(await playingDeck(), 'song-1');
+
+			await drag.drop(at);
+
+			await vi.waitFor(() =>
+				expect(shown.map(({ toast }) => toast)).toEqual([
+					{ kind: 'warning', text: expect.stringContaining('The deck is playing') }
+				])
+			);
+		});
+
+		it('say so when the library no longer has the song', async () => {
+			commands.deckLoadSong.mockRejectedValue({ kind: 'unknownSong' });
+			const drag = await dragOver(await connectedStore(), 'song-1');
+
+			await drag.drop(at);
+
+			await vi.waitFor(() =>
+				expect(shown.map(({ toast }) => toast)).toEqual([
+					{ kind: 'error', text: expect.stringContaining('no longer in the library') }
+				])
+			);
+		});
+
+		it('do nothing on a window whose deck could not start', async () => {
+			const state = { ...deckState, startFailed: true };
+			const drag = await dragOver(
+				await connectedStore([{ instance: 'deck-a', interface: DECK, state }]),
+				'song-1'
+			);
+
+			drag.move(at);
+			await tick();
+
+			expect(mark()).toBeNull();
 		});
 	});
 

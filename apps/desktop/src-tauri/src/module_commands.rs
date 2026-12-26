@@ -9,6 +9,7 @@ use serde_json::Value;
 use specta::Type;
 use specta_typescript::Unknown;
 use streamline_core::store::StoreUpdate;
+use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{CommandError, ModuleLifecycle, Modules, SwitchError};
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview};
@@ -106,6 +107,19 @@ pub async fn module_unsubscribe<R: Runtime>(webview: Webview<R>, subscription: u
     webview
         .state::<StoreSubscriptions>()
         .stop_of_module(webview.label(), subscription);
+}
+
+/// Whether the UI in the window `window_id` may take songs that the user drags, and have its own
+/// dragged. That is for modules that may read the library.
+#[tauri::command]
+pub async fn module_may_drag_songs<R: Runtime>(
+    webview: Webview<R>,
+    window_id: String,
+) -> Result<(), CommandError> {
+    let instance_id = instance_in(&webview, &window_id)?;
+    webview
+        .state::<Arc<Modules>>()
+        .check_read(&instance_id, interfaces::LIBRARY)
 }
 
 /// Turns a module on or off. Its windows go away and come back in their place. Returns false when

@@ -112,6 +112,11 @@ function renderLibrary({
 		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
+		dragSongs: vi.fn<LibraryHost['dragSongs']>(() => ({
+			move: () => {},
+			drop: async () => {},
+			cancel: () => {}
+		})),
 		checkFiles: vi.fn<LibraryHost['checkFiles']>(async () => null),
 		pickFile: vi.fn<LibraryHost['pickFile']>(async () => []),
 		locate: vi.fn<LibraryHost['locate']>(async () => 1),
@@ -4440,10 +4445,13 @@ describe('Library', () => {
 			return {
 				interaction,
 				start: (at: Position) => listeners.start({ clientX0: at.x, clientY0: at.y, interaction }),
-				move: (at: Position) => listeners.move({ client: at, interaction }),
-				end: (at: Position) => listeners.end({ client: at, interaction })
+				move: (at: Position, keys: Partial<typeof NO_KEYS> = {}) =>
+					listeners.move({ client: at, interaction, ...NO_KEYS, ...keys }),
+				end: (at: Position, keys: Partial<typeof NO_KEYS> = {}) =>
+					listeners.end({ client: at, interaction, ...NO_KEYS, ...keys })
 			};
 		}
+		const NO_KEYS = { shiftKey: false, ctrlKey: false, altKey: false };
 		const onRow = (index: number, scrolled = 0): Position => ({
 			x: LIST_LEFT + 20,
 			y: LIST_TOP + index * ROW_HEIGHT + 10 - scrolled
@@ -4623,7 +4631,7 @@ describe('Library', () => {
 			expect(host.move).not.toHaveBeenCalled();
 		});
 
-		it('does not start while there is search text', async () => {
+		it('moves nothing in the Library while there is search text', async () => {
 			const { host } = renderLibrary({ total: 10, first: [] });
 			await screen.findByText('Song 0');
 			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
@@ -4631,10 +4639,104 @@ describe('Library', () => {
 
 			pointer.start(onRow(1));
 			pointer.move(onRow(5));
+			await tick();
+			expect(dropLine()).toBeNull();
 			pointer.end(atLine(6));
 
-			expect(pointer.interaction.stop).toHaveBeenCalled();
 			expect(host.move).not.toHaveBeenCalled();
+		});
+
+		describe('to the other windows of the app', () => {
+			const plain = { shift: false, copy: false };
+
+			/** What the host does with the songs. */
+			const outgoing = () => ({
+				move: vi.fn(),
+				drop: vi.fn(async (): Promise<unknown> => undefined),
+				cancel: vi.fn()
+			});
+
+			async function dragOut() {
+				const songs = outgoing();
+				const view = renderLibrary({
+					total: 10,
+					first: [],
+					dragSongs: vi.fn<LibraryHost['dragSongs']>(() => songs)
+				});
+				await screen.findByText('Song 0');
+				return { ...view, songs, pointer: drag() };
+			}
+
+			it('tells the host where the selected songs are, and where they are let go', async () => {
+				const { host, songs, pointer } = await dragOut();
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 4/ }));
+				await fireEvent.click(await screen.findByRole('button', { name: /Song 2/ }), {
+					ctrlKey: true
+				});
+
+				pointer.start(onRow(2));
+				pointer.move({ x: 900, y: 20 }, { shiftKey: true });
+				pointer.end({ x: 910, y: 25 }, { ctrlKey: true });
+
+				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [5, 3]);
+				expect(songs.move).toHaveBeenCalledExactlyOnceWith({
+					x: 900,
+					y: 20,
+					shift: true,
+					copy: false
+				});
+				expect(songs.drop).toHaveBeenCalledExactlyOnceWith({
+					x: 910,
+					y: 25,
+					shift: false,
+					copy: true
+				});
+				expect(host.move).not.toHaveBeenCalled();
+			});
+
+			it('takes the songs that a search found too', async () => {
+				const { host, songs, pointer } = await dragOut();
+				await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'song' } });
+
+				pointer.start(onRow(1));
+				pointer.move({ x: 900, y: 20 });
+				pointer.end({ x: 900, y: 20 });
+
+				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [2]);
+				expect(songs.drop).toHaveBeenCalledExactlyOnceWith({ x: 900, y: 20, ...plain });
+			});
+
+			it('tells the host that the drag is cancelled, with Escape or as the window goes', async () => {
+				const { songs, pointer, unmount } = await dragOut();
+				pointer.start(onRow(1));
+				pointer.move(onRow(5));
+				window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+				expect(songs.cancel).toHaveBeenCalledOnce();
+
+				pointer.start(onRow(1));
+				pointer.move(onRow(5));
+				unmount();
+
+				expect(songs.cancel).toHaveBeenCalledTimes(2);
+				expect(songs.drop).not.toHaveBeenCalled();
+			});
+
+			it('says so when the songs can not be read', async () => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				const { songs, pointer } = await dragOut();
+				songs.drop.mockRejectedValue({ kind: 'db', message: 'disk I/O error' });
+
+				pointer.start(onRow(1));
+				pointer.move({ x: 900, y: 20 });
+				pointer.end({ x: 900, y: 20 });
+
+				await vi.waitFor(() =>
+					expect(showToast).toHaveBeenCalledExactlyOnceWith({
+						kind: 'error',
+						text: "Couldn't read the songs that you dragged."
+					})
+				);
+			});
 		});
 
 		it('does not start on a row that has not come in yet', async () => {

@@ -106,6 +106,7 @@
 	"library_list_changed": "De lijst veranderde terwijl je dat deed. Probeer het opnieuw.",
 	"library_nothing_to_undo": "Er is niets meer om ongedaan te maken.",
 	"library_select_failed": "Kan de nummers niet selecteren.",
+	"library_drag_failed": "Kan de nummers die je sleepte niet lezen.",
 	"library_move_failed": "Kan de nummers niet verplaatsen.",
 	"library_sort_failed": "Kan de lijst niet sorteren.",
 	"library_shuffle_failed": "Kan de lijst niet willekeurig ordenen.",

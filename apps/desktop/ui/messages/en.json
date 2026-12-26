@@ -11,6 +11,7 @@
 	"deck_load_failed_busy": "Too many files are still hanging, so the deck can't load another one yet. Check the drive or the network share.",
 	"deck_too_many_hanging": "Deck {deck} can't load new songs until the drive or network share answers again: too many files are still hanging.",
 	"deck_load_refused_playing": "The deck is playing, so it won't load another song. Pause the song or fade it out first, or hold Shift while you drop a song to replace it.",
+	"deck_load_refused_unknown_song": "This song is no longer in the library, so the deck can't load it.",
 	"quit_on_air_title": "On air",
 	"quit_on_air_message": "You are on air. Quit anyway?",
 	"quit_on_air_quit": "Quit",

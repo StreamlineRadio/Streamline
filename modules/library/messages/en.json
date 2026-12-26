@@ -106,6 +106,7 @@
 	"library_list_changed": "The list changed while you did that. Try again.",
 	"library_nothing_to_undo": "There is nothing to undo any more.",
 	"library_select_failed": "Couldn't select the songs.",
+	"library_drag_failed": "Couldn't read the songs that you dragged.",
 	"library_move_failed": "Couldn't move the songs.",
 	"library_sort_failed": "Couldn't sort the list.",
 	"library_shuffle_failed": "Couldn't shuffle the list.",

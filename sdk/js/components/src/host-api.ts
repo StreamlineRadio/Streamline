@@ -47,11 +47,49 @@ export interface HostApi {
 	};
 	/** Shows a message in this window, and returns the function that closes it. */
 	readonly showToast: ShowToast;
+	/**
+	 * Lets the user drag songs out of an element, such as a list, onto another window: a deck, or a
+	 * module that takes them. `songsAt` gets what the user pressed, once the drag begins, and gives the
+	 * ids of the songs that go along. Without any there is no drag. Returns the function that stops it.
+	 *
+	 * The manifest has to require `streamline:library@1`, with `read` or `control`.
+	 */
+	dragSongs(element: HTMLElement, songsAt: (pressed: Element) => string[]): () => void;
+	/**
+	 * Follows the songs that the user drags over this window, also those that come from it. Returns the
+	 * function that stops it. The manifest has to require `streamline:library@1`, with `read` or
+	 * `control`.
+	 */
+	takeSongs(listener: (drag: SongDrag) => void): () => void;
 	/** The cover of a song, as a JPEG of at most this many pixels wide and high. `null` without one. */
 	coverArt(songId: string, size: CoverSize): Promise<Blob | null>;
 }
 
 export type CoverSize = 64 | 256;
+
+/**
+ * Songs that the user drags over the window. The window only gets to know which ones when the user
+ * lets go of them there. `fromHere` is true when they come from this window itself, so for a list
+ * that means "move". It is false for songs of another window, also of the same module.
+ *
+ * A later 1.x version of the host API can have more kinds. Ignore one that you don't know.
+ */
+export type SongDrag =
+	| ({ kind: 'over'; fromHere: boolean } & SongDragPoint)
+	/** They are no longer over the window. This also comes right before `dropped`. */
+	| { kind: 'left' }
+	/** In the order in which they were dragged. The same song can be in it twice. */
+	| ({ kind: 'dropped'; songIds: string[]; fromHere: boolean } & SongDragPoint);
+
+/** Where the pointer is in the page, as `clientX` and `clientY` of an event, and what is held with it. */
+export interface SongDragPoint {
+	x: number;
+	y: number;
+	/** On a deck this means "play this now". */
+	shift: boolean;
+	/** Ctrl, or Option on a Mac: add the songs here, and leave them where they were too. */
+	copy: boolean;
+}
 
 export interface StateSource {
 	instance: string;

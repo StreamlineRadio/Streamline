@@ -52,6 +52,7 @@
 		type DeleteOutcome,
 		type AddRequest,
 		type DragOver,
+		type OutgoingSongs,
 		type DropLine,
 		type Dropped,
 		type FolderChoice,
@@ -238,8 +239,17 @@
 	let menuOpener: Element | null = null;
 	/** The menu was open when the pointer went down on its button, which closed it. */
 	let menuWasOpenAtPress = false;
+	interface SongsDragged {
+		at: Position;
+		entryIds: number[];
+		fromFolderId: string;
+		/** The songs a search found can only go to other modules: no Library window takes them. */
+		isFromSearch: boolean;
+	}
 	/** The songs that are dragged from this window, as selected when the drag started, from which list, and where the pointer is. */
-	let dragging = $state.raw<{ at: Position; entryIds: number[]; fromFolderId: string }>();
+	let dragging = $state.raw<SongsDragged>();
+	/** The same songs, for the windows that are not of the Library. */
+	let outgoing: OutgoingSongs | undefined;
 	/** Songs dragged from another Library window over this one. */
 	let draggedIn = $state<{ at: Position; fromFolderId: string }>();
 	/** The other Library window the songs dragged from this one are over. */
@@ -477,7 +487,9 @@
 	});
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
-	const pointer = $derived(dragging?.at ?? draggedIn?.at ?? dragOver);
+	const pointer = $derived(
+		dragging?.isFromSearch ? null : (dragging?.at ?? draggedIn?.at ?? dragOver)
+	);
 	/** The list the dragged songs are from. `undefined` for files from the file manager. */
 	const songsFrom = $derived(dragging?.fromFolderId ?? draggedIn?.fromFolderId);
 	const target = $derived.by<Target | null>(() => {
@@ -1714,6 +1726,8 @@
 
 	/** The click that follows the end of a drag is not meant for a row. */
 	function endDrag() {
+		outgoing?.cancel();
+		outgoing = undefined;
 		dragging = undefined;
 		folderDragging = undefined;
 		hoveredWindow?.hover(null, '');
@@ -1750,7 +1764,7 @@
 
 	const rowDrag: RowDragHandlers = {
 		begin(origin) {
-			if (hasSearchText || !listElement) return false;
+			if (!listElement) return false;
 			const index = Math.floor(
 				(origin.y - listElement.getBoundingClientRect().top + listElement.scrollTop) / rowHeight
 			);
@@ -1758,26 +1772,34 @@
 			if (!item) return false;
 			lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			dragging = { at: origin, entryIds: selection.ids, fromFolderId: shownFolderId };
+			const [entryIds, fromFolderId] = [selection.ids, shownFolderId];
+			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: hasSearchText };
+			outgoing = host.dragSongs(fromFolderId, entryIds);
 			return true;
 		},
-		move(at) {
+		move(at, { shift, add }) {
 			if (!dragging) return;
-			const { fromFolderId } = dragging;
+			outgoing?.move({ ...at, shift, copy: add });
+			const { fromFolderId, isFromSearch } = dragging;
 			dragging = { ...dragging, at };
+			if (isFromSearch) return;
 			const other = songDropTargetAt(at, asDropTarget);
 			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
 			hoveredWindow = other;
 			other?.hover(at, fromFolderId);
 		},
-		drop(at, { add }) {
+		drop(at, { shift, add }) {
 			if (!dragging) return;
-			const { fromFolderId, entryIds } = dragging;
+			const { fromFolderId, entryIds, isFromSearch } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
 				: landingOf(targetAt(at, fromFolderId));
+			outgoing?.drop({ ...at, shift, copy: add }).catch((err) => {
+				console.warn('cannot drop the songs', err);
+				say([failure(m.library_drag_failed())]);
+			});
 			endDrag();
-			if (landing) dropSongs(fromFolderId, entryIds, landing, add);
+			if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
 		},
 		cancel: endDrag
 	};

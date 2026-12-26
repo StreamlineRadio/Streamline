@@ -3,7 +3,7 @@
 - Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme) and #336 (messages), which are built, #302 (dragging songs), #864 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages) and #302 (dragging songs), which are built, #864 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows)
 
 ## Context
 
@@ -126,6 +126,30 @@ The state doesn't go through the store of the page of the app. Every subscriptio
 
 `streamline-media://` keeps refusing the origin `null`. The window reads the cover and sends the bytes over the port. So a module can get covers and no other files, at most one at a time.
 
+### Songs are dragged with the pointer, and the app checks the drop
+
+A drag of songs (#302) belongs to the page of the app (`lib/song-drag.ts`). A window that takes songs registers there, and a drag asks which of them is under the pointer. A module does both through hostApi (`modules/page-song-drags.ts`), so a Deck or a Library that becomes a plugin works the same.
+
+This is what WebKitGTK does (2026-12-26, with a real X11 pointer and through WebDriver):
+
+- After a press in a frame, that frame has the pointer until the user lets go. Its page also gets the moves outside of the frame. The page of the app and the other frames hear nothing. Only `display: none` on the frame ends that, and it blanks the page.
+- In that time the app does see `:active` on the frame, for as long as the button is down, and `:hover` while the pointer is over it. The page can't change either.
+- After the user lets go, the app gets a `pointerover` with the place. When the pointer keeps still, that takes about a quarter of a second.
+- A drag of the browser itself (HTML5) doesn't leave the frame at all: WebKit refuses it between frames with different origins.
+- `navigator.userActivation` says nothing here. It turns on and off with every script that Tauri runs in the page.
+
+So the page passes the pointer on, and the app trusts little of it. Take a hostile module that may read the library:
+
+- It can't start a drag by itself. Without `:active` on its frame, the drag is refused (`denied`).
+- It can't turn a click into a drop. The pointer has to be outside of the frame while the button is still down, and the app has to hear the pointer over the same window as the page says.
+- It can say that the songs are over another window than they are. That window then shows that it takes them until the user lets go, and nothing drops there.
+- It can say that Shift is held when it isn't. When the user drags songs from that module to a deck that plays, they then replace the song. This one stays: the app gets no keys while the frame has the focus.
+- It hears nothing about songs of others, except while they are over its own window: where they are in its own coordinates, and at the drop their ids. For that its manifest has to require `streamline:library@1`.
+- The browser itself tells it where the pointer is until the user lets go, also outside of the frame. That is so for every press in a frame, and we can't stop it. The app never tells.
+- It can send as many moves as it likes. The app looks at one for each frame that it draws.
+
+One thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
+
 ### The page gets the theme and the language before `mount`
 
 The CSS variables of the app don't reach the page. So the first message over the port (`connected`) has the values of the colors in the theme, and the language of the app. The script of the host puts the colors on the root element of the page, as the app has them. When the values change in the window around it, the page gets them again (`themed`). A docked window and a pop-out each read them from their own page. There is no switch for the theme yet. It has to change an attribute of the root element, such as `class`, because that is what the window watches (`lib/theme.ts`).
@@ -157,7 +181,7 @@ This needs WebKitGTK 2.42 or newer.
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
 - The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#864).
-- Dragging a song in or out of a frame (#302) is not measured.
+- Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. A window that popped out can only drag within itself.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
 
@@ -180,4 +204,5 @@ The limits above don't help here, because they are about files. What could help 
 - WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
 - WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
 - WebView2 and WKWebView: what a flood does there.
+- WebView2 and WKWebView: whether the app sees `:active` and `:hover` on a frame during a press in it, and hears the pointer again after it. WebView2 may put the frame in a process of its own. Without these, every drag out of a module is refused.
 - WKWebView: all of it. Start with the sandbox and the policy on a custom protocol, then `preconnect` and `dns-prefetch`.

@@ -184,6 +184,57 @@ if (cover) image.src = URL.createObjectURL(cover);
 
 Call `URL.revokeObjectURL` when you no longer show it.
 
+## Dragging songs
+
+The user can drag songs from one window to another: from the Library to a deck or to your window, and from your window to a deck or to another module. For both ways your manifest has to require the library:
+
+```toml
+[[requires]]
+interface = "streamline:library@1"
+access = "read"
+```
+
+`read` is enough for the drag itself. To look up the titles of the songs with `findSongs` you need `control`.
+
+This lets the user drag songs out of a list:
+
+```js
+const stop = hostApi.dragSongs(list, (pressed) => {
+	const row = pressed.closest('[data-song-id]');
+	return row ? [row.dataset.songId] : [];
+});
+```
+
+`dragSongs(element, songsAt)` follows the pointer from where the user presses in `element`. After 4 pixels it calls `songsAt` with the element that was pressed. Return the ids of the songs that go along, in their order. Without any there is no drag, and a press in a text field never starts one. Streamline does the rest: a deck shows that it takes the songs, Escape cancels, and the click at the end of a drag doesn't get to your list. A deck loads the first song only.
+
+And this takes the songs that the user drops on your window:
+
+```js
+const stop = hostApi.takeSongs((drag) => {
+	if (drag.kind === 'over') showLineAt(drag.y);
+	else if (drag.kind === 'left') hideLine();
+	else if (drag.kind === 'dropped') addSongs(drag.songIds, drag.y);
+});
+```
+
+- `over` says where the songs are over your window. It comes again when the pointer moves.
+- `left` says that they are no longer over it. It also comes right before `dropped`, so hiding your mark in one place is enough.
+- `dropped` has the ids in `songIds`. Before the drop you don't know which songs they are. The same song can be in it twice.
+
+Ignore a `kind` that you don't know, like the example does. A later version of the host API can have more.
+
+`x` and `y` are in your page, like `clientX` and `clientY` of an event. `shift` and `copy` say what the user holds. On a deck Shift means "play this now". `copy` is Ctrl, or Option on a Mac. In the Library that adds the songs where they land and leaves them where they were too. Do the same if that makes sense for your list.
+
+A drag out of your window that ends in your window comes to `takeSongs` as well, so you can let the user change the order with it.
+
+Both return the function that stops it. When Streamline refuses one, the console says why. `denied` means that the manifest doesn't require the library, or that a drag started without the user pressing in your page.
+
+Keep in mind:
+
+- Your mark for `over` should not move anything. Draw it over your list, or keep the room for it free.
+- Songs don't go from one window of your system to another. A window that popped out can only drag within itself, and dropping songs outside of it does nothing.
+- Don't call `preventDefault` for `pointermove` or `pointerup`, or stop them, in a listener of the window that comes first. Streamline needs them in your page.
+
 ## Limits
 
 These count per window.
@@ -196,5 +247,6 @@ These count per window.
 | Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
 | Text of a message                    | 1000 characters      | The rest is cut off                                               |
 | Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
+| Songs in one drag                    | About 29,000         | The drag doesn't start, with `tooLarge` in the console            |
 | A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
 | State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |

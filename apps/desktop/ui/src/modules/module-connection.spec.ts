@@ -42,8 +42,13 @@ class Page {
 			}
 		} as unknown as HostStore;
 		const { showToast } = this;
-		const host = { windowId: 'window-1', instanceId: 'com.alice.jingles', store, showToast };
-		this.connection = new ModuleConnection(host);
+		this.connection = new ModuleConnection({
+			windowId: 'window-1',
+			instanceId: 'com.alice.jingles',
+			store,
+			showToast,
+			frame: () => undefined
+		});
 		this.open();
 	}
 

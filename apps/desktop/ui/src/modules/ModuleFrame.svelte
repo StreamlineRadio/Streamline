@@ -48,7 +48,8 @@
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
 		connection = untrack(
-			() => new ModuleConnection({ windowId, instanceId: ownId, store, showToast })
+			() =>
+				new ModuleConnection({ windowId, instanceId: ownId, store, showToast, frame: () => frame })
 		);
 		return () => connection?.close();
 	});

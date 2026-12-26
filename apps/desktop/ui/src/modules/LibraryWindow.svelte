@@ -17,6 +17,7 @@
 	import { untrack } from 'svelte';
 	import { commands, type ModuleInstance } from '../lib/bindings';
 	import { FILE_DROP_INTERFACE, readDropped, readOver } from '../lib/file-drop';
+	import { SongDrag } from '../lib/song-drag';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 	import { parseSettings, type WindowSaves } from '../windows/window-settings';
@@ -73,6 +74,8 @@
 		undoFolders: () => commands.libraryUndoFolders(),
 		deleteFolder: (folderId) => commands.libraryDeleteFolder(folderId),
 		loadSong: (songId) => commands.deckLoad(songId),
+		dragSongs: (folderId, entryIds) =>
+			new SongDrag(() => commands.librarySongIds(folderId, entryIds)),
 		checkFiles: (songIds) => commands.libraryCheck(songIds),
 		locate: (folderId, entryId, path) => commands.libraryLocate(folderId, entryId, path),
 		deleteFromDevice: (items, permanently) => commands.libraryDeleteFromDevice(items, permanently),

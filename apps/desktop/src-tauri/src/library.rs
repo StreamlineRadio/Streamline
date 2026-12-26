@@ -549,6 +549,24 @@ pub async fn library_copy(
     .await
 }
 
+/// The songs of these entries, for when they are dragged out of the Library: in the order of the
+/// list, and a song that is in it twice comes twice. An id that is not an entry of the list is
+/// skipped.
+#[tauri::command]
+pub async fn library_song_ids(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+) -> Result<Vec<String>, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .song_ids_of_entries(&folder_id, &raw_ids(entry_ids))
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// The text of `what` for each song, one line each, leaving out the songs that have none.
 fn copy_text(songs: &[Song], what: LibraryCopy) -> String {
     songs
@@ -2177,6 +2195,34 @@ mod tests {
     }
 
     #[test]
+    fn dragged_entries_give_their_songs_in_the_order_of_the_list_also_one_that_is_in_it_twice() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c"]);
+        let pop = app.create_folder(None, "Pop");
+        for entries in [entry_ids(&all), vec![entry_ids(&all)[0].clone()]] {
+            app.invoke(
+                "library_add_to",
+                json!({"fromFolderId": ALL_MEDIA, "entryIds": entries, "toFolderId": pop, "line": null}),
+            );
+        }
+        let in_pop = entry_ids(&app.page_of(&pop, "", 0));
+
+        let song_ids = app.invoke(
+            "library_song_ids",
+            json!({"folderId": pop, "entryIds": [in_pop[3], in_pop[2], in_pop[0], entry_ids(&all)[1]]}),
+        );
+
+        assert_eq!(
+            song_ids,
+            json!([
+                song_id_of(&all, "a"),
+                song_id_of(&all, "c"),
+                song_id_of(&all, "a")
+            ])
+        );
+    }
+
+    #[test]
     fn a_clipboard_that_refuses_the_text_says_the_copy_failed() {
         let app = TestApp::new();
         let ids = entry_ids(&library_of(&app, &["a"]));
@@ -3250,6 +3296,25 @@ mod tests {
         );
         assert!(app.dir.path().join("music").join("a.mp3").exists());
         assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_song_dropped_on_a_deck_is_on_its_way_into_it() {
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
+        let song_id = song_id_of(&library_of(&app, &["a"]), "a");
+        let drop_on = |deck_id: &str, song_id: &Value| {
+            app.invoke(
+                "deck_load_song",
+                json!({"deckId": deck_id, "songId": song_id, "playNow": false}),
+            )
+        };
+
+        assert_eq!(drop_on("deck-a", &json!("nope"))["kind"], "unknownSong");
+        assert_eq!(drop_on("deck-b", &song_id)["kind"], "noDeck");
+        assert_eq!(drop_on("deck-a", &song_id), Value::Null);
+
+        let decks = &app.decks.as_ref().unwrap().decks;
+        assert_eq!(json!(decks.songs().song_ids), json!([song_id]));
     }
 
     #[test]

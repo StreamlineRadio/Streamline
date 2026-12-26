@@ -52,6 +52,11 @@ export const commands = {
 	 * had.
 	 */
 	deckLoadFile: (deckId: string, path: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_file", { deckId, path, playNow }, options),
+	/**
+	 * Loads a library song the user dragged onto a Deck window into its deck, by the rules that
+	 * `deck_load_file` has for a file. The file of the song is checked too, as `deck_load` does.
+	 */
+	deckLoadSong: (deckId: string, songId: string, playNow: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_load_song", { deckId, songId, playNow }, options),
 	/** Plays the song. While a song loads, it plays once it is ready. */
 	deckPlay: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", { deckId }, options),
 	deckPause: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", { deckId }, options),
@@ -171,6 +176,12 @@ export const commands = {
 	 */
 	libraryCopy: (folderId: string, entryIds: LibraryId[], what: LibraryCopy, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_copy", { folderId, entryIds, what }, options),
 	/**
+	 * The songs of these entries, for when they are dragged out of the Library: in the order of the
+	 * list, and a song that is in it twice comes twice. An id that is not an entry of the list is
+	 * skipped.
+	 */
+	librarySongIds: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<string[]>("library_song_ids", { folderId, entryIds }, options),
+	/**
 	 * "Undo": puts the list back in the order it had before the last sort or shuffle, if it did not
 	 * change since.
 	 */
@@ -271,6 +282,11 @@ export const commands = {
 	/** Tells that the module has applied the last update of this subscription. */
 	moduleAck: (subscription: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_ack", { subscription }, options),
 	moduleUnsubscribe: (subscription: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_unsubscribe", { subscription }, options),
+	/**
+	 * Whether the UI in the window `window_id` may take songs that the user drags, and have its own
+	 * dragged. That is for modules that may read the library.
+	 */
+	moduleMayDragSongs: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_may_drag_songs", { windowId }, options),
 	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
 	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that

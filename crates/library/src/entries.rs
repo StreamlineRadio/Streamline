@@ -166,6 +166,16 @@ impl Library {
         songs::get_many(&reader, &song_ids)
     }
 
+    /// The song of each of these entries of the list, in the order of the list. An id that is not an
+    /// entry of the list is skipped.
+    pub fn song_ids_of_entries(
+        &self,
+        folder_id: &str,
+        entry_ids: &[i64],
+    ) -> Result<Vec<String>, Error> {
+        folder_entries::song_ids_of(&self.reader(), folder_id, entry_ids)
+    }
+
     /// The items of the library with these ids, in the order of the ids. An id that is not an
     /// item of the library is skipped.
     pub fn items(&self, song_ids: &[String]) -> Result<Vec<Song>, Error> {

@@ -153,6 +153,21 @@ export interface DeleteOutcome {
 	removalFailed: boolean;
 }
 
+/** Songs of the Library on their way to another window of the app, such as a Deck. */
+export interface OutgoingSongs {
+	/** Tells the host where the pointer is. A window that takes the songs shows it. */
+	move(at: DragPoint): void;
+	/** Gives the songs to the window at that point. One that takes no songs gets none. */
+	drop(at: DragPoint): Promise<unknown>;
+	cancel(): void;
+}
+
+/** Where the pointer is, and whether Shift is held, and Ctrl, or Option on a Mac, for a copy. */
+export interface DragPoint extends Position {
+	shift: boolean;
+	copy: boolean;
+}
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
@@ -246,6 +261,8 @@ export interface LibraryHost {
 	 * deck is done with the load, and rejects when the deck goes away first.
 	 */
 	loadSong(songId: string): Promise<unknown>;
+	/** The user drags the songs of these entries, which can also go to the other windows of the app. */
+	dragSongs(folderId: string, entryIds: number[]): OutgoingSongs;
 	/**
 	 * Checks the files of the songs in the background. A song whose file can't be opened turns
 	 * missing, and one whose file is back turns normal, each with the songs of its folder on disk.

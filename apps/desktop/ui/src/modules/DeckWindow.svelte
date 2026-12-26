@@ -8,10 +8,11 @@
 	import { elementUnderToasts } from '@streamline/components/internal';
 	import { DECK_INTERFACE, Deck, readDeckState, readLoadFailed } from '@streamline/module-deck';
 	import { onMount } from 'svelte';
-	import { commands } from '../lib/bindings';
+	import { commands, type DeckError } from '../lib/bindings';
 	import DbMeter from '../lib/DbMeter.svelte';
 	import { FILE_DROP_INTERFACE, readDropped } from '../lib/file-drop';
 	import { translate } from '../lib/messages';
+	import { addSongTarget, type DragPoint } from '../lib/song-drag';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 
@@ -77,13 +78,22 @@
 		})
 	);
 
-	const isPlayingRefusal = (err: unknown) =>
-		typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'playing';
+	const isRefusal = (err: unknown, kind: DeckError['kind']) =>
+		typeof err === 'object' && err !== null && 'kind' in err && err.kind === kind;
 
-	function loadDroppedFile(path: string, playNow: boolean) {
-		commands.deckLoadFile(deckId, path, playNow).catch((err) => {
-			if (isPlayingRefusal(err)) {
+	/** Where songs are dragged over the deck now. */
+	let songsOver = $state.raw<DragPoint | null>(null);
+	/** The same as what the host refuses, so no drop comes as a surprise. */
+	const takesSongs = $derived(
+		songsOver !== null && deck && !deck.startFailed && (!deck.isPlaying || songsOver.shift)
+	);
+
+	function tellIfRefused(load: Promise<unknown>) {
+		load.catch((err) => {
+			if (isRefusal(err, 'playing')) {
 				showMessage({ kind: 'warning', text: m.deck_load_refused_playing() });
+			} else if (isRefusal(err, 'unknownSong')) {
+				showMessage({ kind: 'error', text: m.deck_load_refused_unknown_song() });
 			} else {
 				console.warn('the deck refused', err);
 			}
@@ -97,12 +107,25 @@
 			if (!dropped || dropped.paths.length === 0) return;
 			const target = elementUnderToasts(dropped.x, dropped.y);
 			if (target && deckElement.contains(target)) {
-				loadDroppedFile(dropped.paths[0], dropped.shift);
+				tellIfRefused(commands.deckLoadFile(deckId, dropped.paths[0], dropped.shift));
 			}
+		});
+
+	/** Dragged songs do what files do: the first one loads, and with Shift held plays at once. */
+	const loadDraggedSongs = (deckElement: HTMLElement) =>
+		addSongTarget({
+			element: deckElement,
+			hover: (at) => (songsOver = at),
+			drop: ([songId], { shift }) => tellIfRefused(commands.deckLoadSong(deckId, songId, shift))
 		});
 </script>
 
-<div class="h-full w-full" data-deck-window {@attach loadDroppedFiles}>
+<div
+	class="relative h-full w-full"
+	data-deck-window
+	{@attach loadDroppedFiles}
+	{@attach loadDraggedSongs}
+>
 	<Deck
 		{deck}
 		fadeOutMs={FADE_OUT_MS}
@@ -119,4 +142,10 @@
 			<DbMeter peak={levels(deckMeter?.peak)} rmsLevels={levels(deckMeter?.rms)} />
 		{/snippet}
 	</Deck>
+	{#if takesSongs}
+		<div
+			class="pointer-events-none absolute inset-0 border-2 border-secondary-500 bg-secondary-500/15"
+			data-takes-songs
+		></div>
+	{/if}
 </div>

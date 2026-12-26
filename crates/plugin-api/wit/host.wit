@@ -123,7 +123,8 @@ interface log {
 	/// characters the rest is left out.
 	///
 	/// An instance has 100 lines at once, and one more every second after that. The log says how
-	/// many were left out.
+	/// many were left out. There is also a limit on what all instances of a module write in a day,
+	/// which a module that logs what happens doesn't reach.
 	write: func(level: level, text: string);
 }
 

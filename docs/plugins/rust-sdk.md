@@ -169,6 +169,8 @@ log::warn(format_args!("{deck_id} doesn't answer: {error}"));
 - `debug` lines are only in the log of a debug build of Streamline.
 - A text over 1000 characters is cut off.
 - An instance can write 100 lines at once, and one more every second after that. The log says how many lines were left out.
+- All instances of a plugin together can write 1 MB at once, and about 2 MB a day after that. All plugins together have 5 MB and about 9 MB a day. When yours is over that, the log says so once, and leaves its lines out.
+- A printed line over 4000 bytes is cut off too, at the start of a word.
 
 ## The time and timers
 
@@ -210,6 +212,7 @@ messages::show(Kind::Warning, "The playlist is empty.")?;
 - You can show 10 at once, and one more every second after that. Then `show` fails with `Busy`.
 - 20 are open at most. One more closes the oldest.
 - They close when the plugin stops.
+- While the user points at a message, nothing in the list moves and new messages wait.
 
 A plugin with a window gets `HasWindow`. It shows its messages in that window, from its page.
 

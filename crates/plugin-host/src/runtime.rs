@@ -34,6 +34,7 @@ use crate::allowance::Allowance;
 use crate::arguments::fits;
 use crate::compiler::Compiler;
 use crate::host_api::streamline::host::state::Message;
+use crate::log_budget::LogBudget;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_log::ModuleLog;
 use crate::module_settings::{SETTINGS_LISTENER, SettingValues};
@@ -139,6 +140,7 @@ pub struct ModuleRuntime {
     /// Changes when the runtime shuts down.
     running: watch::Receiver<()>,
     refused_calls: Arc<AtomicU64>,
+    log_budget: Arc<LogBudget>,
     /// The number of the next instance.
     next_number: AtomicU64,
     thread: Mutex<Option<RuntimeThread>>,
@@ -185,6 +187,7 @@ impl ModuleRuntime {
             compiler: Compiler::start(is_running.clone()),
             running: is_running,
             refused_calls: Arc::default(),
+            log_budget: Arc::default(),
             next_number: AtomicU64::new(0),
             thread: Mutex::new(Some(RuntimeThread { running, thread })),
         }
@@ -271,9 +274,10 @@ impl ModuleRuntime {
         let (started, has_started) = oneshot::channel();
         let (go, may_go) = oneshot::channel();
         let (running, ended) = watch::channel(None);
+        let budget = Arc::clone(&self.log_budget);
         let state = InstanceState {
             module: logic.module.clone(),
-            log: ModuleLog::new(logic.module.clone(), key.id.clone()),
+            log: ModuleLog::new(logic.module.clone(), key.id.clone(), budget),
             key: key.clone(),
             limits: store_limits(self.limits.memory_bytes),
             time: Arc::default(),
@@ -282,7 +286,7 @@ impl ModuleRuntime {
             created: Instant::now(),
             settings,
             timers: Timers::default(),
-            messages: Allowance::new(module_messages::AT_ONCE),
+            messages: Allowance::new(module_messages::AT_ONCE, 1),
         };
         let task = self.tasks.spawn(run(
             logic.clone(),
@@ -639,7 +643,9 @@ impl Guest {
         let Some(receive) = receive else {
             let state = self.store.data_mut();
             state.subscription = None;
-            tracing::warn!(module = %state.module, "a module subscribes and doesn't export {}", module_state::SUBSCRIBER);
+            state
+                .log
+                .warn_once("a module subscribes and doesn't export the subscriber");
             return Ok(());
         };
         for batch in module_state::batches(messages) {
@@ -663,7 +669,9 @@ impl Guest {
         let Some(ring) = self.typed_function(TIMER_LISTENER, "ring") else {
             let state = self.store.data_mut();
             state.timers.clear();
-            tracing::warn!(module = %state.module, "a module sets a timer and doesn't export {TIMER_LISTENER}");
+            state
+                .log
+                .warn_once("a module sets a timer and doesn't export the timer-listener");
             return Ok(());
         };
         self.tell(&ring, "ring", (timer,)).await

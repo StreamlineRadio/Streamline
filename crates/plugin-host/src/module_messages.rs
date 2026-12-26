@@ -101,7 +101,7 @@ impl Modules {
         if contract.has_window {
             return Err(ShowError::HasWindow);
         }
-        if !caller.messages.take() {
+        if !caller.messages.take(1) {
             return Err(ShowError::Busy);
         }
         let text = first_characters(text, MAX_TEXT);

@@ -20,6 +20,7 @@ mod description;
 mod discovery;
 mod host_api;
 mod lifecycle;
+mod log_budget;
 mod logic;
 mod module_log;
 mod module_messages;

@@ -24,6 +24,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 const BACKGROUND: &str = "test:background@1";
+/// Without commands, so any module can say that it implements it.
+const NOTES: &str = "test:notes@1";
 
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
@@ -83,14 +85,24 @@ impl Rig {
     }
 
     fn new(module_id: &str, kind: &str, more: &str) -> Self {
+        Self::with_logic(
+            module_id,
+            BACKGROUND_WASM,
+            BACKGROUND,
+            &format!("{kind}{more}"),
+        )
+    }
+
+    fn with_logic(module_id: &str, logic: &[u8], implements: &str, more: &str) -> Self {
         log();
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
-        let interface = (
-            BACKGROUND.parse().unwrap(),
-            InterfaceSchema::new().command("act"),
-        );
-        let modules = Arc::new(Modules::new(Arc::clone(&store), [interface]));
+        let interfaces = [
+            (BACKGROUND, InterfaceSchema::new().command("act")),
+            (NOTES, InterfaceSchema::new()),
+        ]
+        .map(|(interface, schema)| (interface.parse().unwrap(), schema));
+        let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces));
         let tasks = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_time()
@@ -113,9 +125,9 @@ impl Rig {
         let manifest = format!(
             "id = \"{module_id}\"\nname = {{ en = \"Background\", nl = \"Achtergrond\" }}\n\
              version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.1.0\"\n\
-             implements = [\"{BACKGROUND}\"]\n{kind}{more}"
+             implements = [\"{implements}\"]\n{more}"
         );
-        lifecycle.installed([package(&folder, &manifest)]);
+        lifecycle.installed([package(&folder, &manifest, logic)]);
         Rig {
             module_id: module_id.to_owned(),
             store,
@@ -199,9 +211,9 @@ impl Rig {
     /// The lines that the log has about the module.
     fn log(&self) -> Vec<String> {
         let log = String::from_utf8(log().0.lock().unwrap().clone()).unwrap();
-        let of_this = format!("module={} ", self.module_id);
+        let of_this = format!("module={}", self.module_id);
         log.lines()
-            .filter(|line| line.contains(&of_this))
+            .filter(|line| line.split(' ').any(|part| part == of_this))
             .map(str::to_owned)
             .collect()
     }
@@ -250,12 +262,12 @@ fn log() -> &'static Log {
     })
 }
 
-fn package(folder: &TempDir, manifest: &str) -> InstalledPackage {
+fn package(folder: &TempDir, manifest: &str, logic: &[u8]) -> InstalledPackage {
     let path = folder.path().join("background.slplugin");
     let mut zip = ZipWriter::new(File::create(&path).unwrap());
     let mut files = vec![
         ("manifest.toml", manifest.as_bytes()),
-        ("logic.wasm", BACKGROUND_WASM),
+        ("logic.wasm", logic),
     ];
     if manifest.contains("kind = \"window\"") {
         files.push(("ui/index.js", b"the window"));
@@ -286,7 +298,7 @@ fn the_log_has_the_text_of_a_panic() {
         panic!("{log:?}");
     };
     assert!(report.contains("no more jingles"), "{report}");
-    assert!(report.contains("background/src/lib.rs"), "{report}");
+    assert!(report.contains("lib.rs:"), "{report}");
     assert!(report.contains("a module crashed"), "{report}");
 }
 
@@ -405,11 +417,7 @@ fn a_module_that_logs_too_much_is_cut_off_for_a_while() {
             .filter(|line| line.contains("logs too much"))
             .count()
     };
-    assert!(
-        (1..10).contains(&notices(&rig)),
-        "{} notices",
-        notices(&rig)
-    );
+    assert_eq!(notices(&rig), 1);
 
     wait_until("it may say something again", || {
         rig.act("log", "later").unwrap();
@@ -418,6 +426,106 @@ fn a_module_that_logs_too_much_is_cut_off_for_a_while() {
     let said = rig.said();
     let later = said.iter().find(|line| line.contains("later")).unwrap();
     assert!(later.contains("left_out="), "{later}");
+
+    rig.act("log a lot", "500").unwrap();
+    assert_eq!(notices(&rig), 1, "the count on the next line says it again");
+}
+
+/// Each of these characters takes ten in the log.
+#[test]
+fn the_windows_of_a_module_share_what_it_can_write() {
+    let windows = ["window-1", "window-2"];
+    let rig = Rig::windows("com.alice.writes-a-lot", &windows);
+    let text = "\u{10ffff}".repeat(1_000);
+
+    for window in windows {
+        for _ in 0..80 {
+            rig.act_in(window, "log", &text).unwrap();
+        }
+    }
+
+    let said = rig.said().len();
+    assert!((95..100).contains(&said), "{said} lines, so not 1 MB");
+    let log = rig.log();
+    let notices = log
+        .iter()
+        .filter(|line| line.contains("writes too much to the log"));
+    assert_eq!(notices.count(), 1);
+}
+
+/// The host says this itself, so the limits on what a module says don't count for it.
+#[test]
+fn a_module_without_a_listener_is_told_once() {
+    // It subscribes each time that its timer rings, and doesn't export `subscriber`.
+    let subscribes = r#"(component
+        (import "streamline:host/timers@1.0.0" (instance $timers
+            (export "set" (func (param "id" u32) (param "milliseconds" u32) (param "repeats" bool)
+                (result (result))))))
+        (import "streamline:host/state@1.0.0" (instance $state
+            (type $reasons (variant (case "denied" string) (case "unknown-interface" string)
+                (case "unknown-field" string) (case "unknown-event" string)
+                (case "wrong-type" string) (case "too-large") (case "not-running")))
+            (export "state-error" (type $state-error (eq $reasons)))
+            (export "subscribe" (func (param "interfaces" (list string))
+                (result (result (error $state-error)))))))
+        (core module $memory
+            (memory (export "memory") 1)
+            (data (i32.const 0) "\10\00\00\00\0c\00\00\00")
+            (data (i32.const 16) "test:notes@1")
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1000)))
+        (core instance $memory (instantiate $memory))
+        (core func $set (canon lower (func $timers "set")))
+        (core func $subscribe (canon lower (func $state "subscribe")
+            (memory (core memory $memory "memory"))
+            (realloc (core func $memory "realloc"))))
+        (core module $logic
+            (import "host" "set" (func $set (param i32 i32 i32) (result i32)))
+            (import "host" "subscribe" (func $subscribe (param i32 i32 i32)))
+            (func $start (drop (call $set (i32.const 1) (i32.const 10) (i32.const 1))))
+            (start $start)
+            (func (export "ring") (param i32)
+                (call $subscribe (i32.const 0) (i32.const 1) (i32.const 100))))
+        (core instance $logic (instantiate $logic (with "host" (instance
+            (export "set" (func $set)) (export "subscribe" (func $subscribe))))))
+        (func $ring (param "id" u32) (canon lift (core func $logic "ring")))
+        (instance (export "streamline:host/timer-listener@1.0.0") (export "ring" (func $ring))))"#;
+    // And this one only sets a timer, again and again, and doesn't export `timer-listener`.
+    let sets_timers = r#"(component
+        (import "streamline:host/timers@1.0.0" (instance $timers
+            (export "set" (func (param "id" u32) (param "milliseconds" u32) (param "repeats" bool)
+                (result (result))))))
+        (core func $set (canon lower (func $timers "set")))
+        (core module $logic
+            (import "host" "set" (func $set (param i32 i32 i32) (result i32)))
+            (func (export "changed") (drop (call $set (i32.const 1) (i32.const 10) (i32.const 0)))))
+        (core instance $logic (instantiate $logic (with "host" (instance
+            (export "set" (func $set))))))
+        (func $changed (canon lift (core func $logic "changed")))
+        (instance (export "streamline:host/settings-listener@1.0.0")
+            (export "changed" (func $changed))))"#;
+
+    for (module_id, logic, problem) in [
+        ("com.alice.subscribes", subscribes, "a module subscribes"),
+        (
+            "com.alice.sets-timers",
+            sets_timers,
+            "a module sets a timer",
+        ),
+    ] {
+        let logic = wat::parse_str(logic).unwrap();
+        let more = format!("kind = \"headless\"\n{SETTINGS}");
+        let rig = Rig::with_logic(module_id, &logic, NOTES, &more);
+        rig.wait_until_it_runs(module_id);
+
+        for fade in 1..=10 {
+            rig.choose(&format!("{{\"fade\": {fade}}}"));
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        let log = rig.log();
+        let told = log.iter().filter(|line| line.contains(problem)).count();
+        assert_eq!(told, 1, "{log:?}");
+    }
 }
 
 #[test]
@@ -474,6 +582,8 @@ fn a_window_reads_its_own_settings_and_hears_of_each_change() {
 #[test]
 fn a_module_without_a_window_has_the_settings_of_the_module() {
     let rig = Rig::headless("com.alice.shares");
+    // Its first command starts it at the latest, and from then on it hears of changes.
+    assert_eq!(rig.act("settings changes", "").unwrap(), "0");
 
     rig.choose(r#"{ "fade": 7 }"#);
 

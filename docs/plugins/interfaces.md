@@ -52,7 +52,9 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 
 More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell. An argument that is out of range has no fixed reason yet. The text says which one it is, and is for a person to read.
 
-`busy` means that modules have too many loads waiting at this moment.
+`busy` means that your plugin has 16 loads on their way, or that all plugins together have 64. The loads of the user don't count. A load is on its way until its song is ready, it failed or it was ejected. One that a newer load replaced counts until the newer one is done.
+
+When your plugin stops, is turned off or crashes, its loads that the app didn't look up yet are dropped.
 
 ### State
 
@@ -87,6 +89,8 @@ Subtract `position` from `duration` for the time that is left.
 | `nearEnd`    | `{loadId, remaining}`    | A playing song has 10 seconds or less left. It comes once, and again when the song went back and gets there another time. It never comes for a song without a `duration`. |
 | `ended`      | `{loadId}`               | The song played to its end, or was faded out. The deck is empty by then.                                                                                                  |
 | `loadFailed` | `{loadId, reason, file}` | A file couldn't be loaded. `reason` is `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`.                |
+
+The reason `busy` means that too many files hang, such as those on a share that went away. The deck says that sooner to a plugin than to the user, so it can come while the user still loads songs. Try again later.
 
 There is no `ended` after `stop`, `eject` or a load that replaces the song. A load that was ejected, or that a newer load replaced before it was ready, has no event at all.
 
@@ -140,10 +144,11 @@ More reasons can come, so ignore one that you don't know: the command failed, an
 
 - A plugin can have 16 reads and 16 changes waiting. The next one is `busy`. This counts for each plugin, so one that sends too much doesn't hold up the others.
 - A plugin can have 8 adds in `imports`. The next one is `busy`.
+- One add runs at a time, and those of the user go first. When the user adds files, an add of a plugin that runs is `waiting` again with the same `total` and `done`, and goes on where it was once the adds of the user are done.
 - A change is also `busy` when the database has too much to write. Nothing is changed then, so you can send it again.
 - After a change the app waits for as long as that change took, up to 250 ms, before it does your next one. So give all songs in one command instead of one command per song.
 - Changes are done in the order in which you send them. So are reads, but a read doesn't wait for your changes. Wait for the answer of a change before you read what it did.
-- Changes and adds that wait are dropped when your plugin stops, is turned off or crashes, and when the app quits. The one that runs is finished. An add that the quit cuts off goes on at the next start.
+- Changes and adds that wait are dropped when your plugin stops, is turned off or crashes, and when the app quits. The one that runs is finished, and so is an add that waits for one of the user after it had begun. An add that the quit cuts off goes on at the next start.
 - A title, artist or album is cut to 1000 characters. A page can still be over the 1 MiB that fits in an answer. It is `too-large` then, so ask for it with a smaller `limit`.
 - A search looks at the first 20 words, and at 100 characters of each.
 
@@ -157,7 +162,7 @@ More reasons can come, so ignore one that you don't know: the command failed, an
 | `undoSortFolderId` | string or `null` | For the app itself.                                                                                                                                        |
 | `undoFolders`      | string or `null` | For the app itself.                                                                                                                                        |
 
-The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. The app tries the last two again at its next start. `total` is `null` until the files are counted. `alreadyThere` counts the files that were in the list before, and `unreadable` has the folders that couldn't be read. An add that is done is no longer in `imports`.
+The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only one is `adding` at a time. The app tries the last two again at its next start. `total` is `null` until the files are counted. `alreadyThere` counts the files that were in the list before, and `unreadable` has the folders that couldn't be read. An add that is done is no longer in `imports`.
 
 ### Events
 

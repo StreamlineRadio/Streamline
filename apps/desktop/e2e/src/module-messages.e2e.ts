@@ -172,23 +172,23 @@ describe('the messages of modules without a window', () => {
 		await show('two', 'The one that the user closes.');
 		const placed = await cards();
 		const cross = await button('The one that the user closes.', 'Dismiss');
-		await app.ui.movePointer(middle(cross));
+		await app.ui.withPointerAt(middle(cross), async () => {
+			await close('one');
+			await cardsAre('the card below to close', 'two');
+			await warn('two', TWO_LINES);
+			await show('three', 'Another one on top.');
 
-		await close('one');
-		await cardsAre('the card below to close', 'two');
-		await warn('two', TWO_LINES);
-		await show('three', 'Another one on top.');
+			assert.deepEqual((await cards()).two, placed.two);
+			assert.deepEqual(await button('The one that the user closes.', 'Dismiss'), cross);
 
-		assert.deepEqual((await cards()).two, placed.two);
-		assert.deepEqual(await button('The one that the user closes.', 'Dismiss'), cross);
-
-		await app.ui.clickAt(middle(cross));
-		await waitUntil('the right message to close', async () => {
-			const texts = (await open()).map(({ text }) => text);
-			return !texts.includes('The one that the user closes.') && texts.includes(TWO_LINES);
+			await app.ui.clickAt(middle(cross));
+			await waitUntil('the right message to close', async () => {
+				const texts = (await open()).map(({ text }) => text);
+				return !texts.includes('The one that the user closes.') && texts.includes(TWO_LINES);
+			});
+			const held = await cards();
+			assert.deepEqual(held.two, placed.two);
 		});
-		const held = await cards();
-		assert.deepEqual(held.two, placed.two);
 
 		await pointAway();
 		await waitUntil('the column to close up', async () => {

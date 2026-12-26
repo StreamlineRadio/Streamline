@@ -383,9 +383,10 @@ describe('hostApi in a dialog that the module opened', () => {
 	});
 
 	describe('and the keyboard', () => {
+		/** Returns whether the browser goes on with the key, for what has the focus by then. */
 		const press = (key: string) =>
 			(document.activeElement ?? document.body).dispatchEvent(
-				new KeyboardEvent('keydown', { key, bubbles: true })
+				new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
 			);
 		const control = (name: string) => document.querySelector<HTMLElement>(name)!;
 
@@ -409,7 +410,22 @@ describe('hostApi in a dialog that the module opened', () => {
 			press('Escape');
 			expect(document.body).toHaveFocus();
 
-			press('a');
+			expect(press('a')).toBe(true);
+
+			expect(control('textarea')).toHaveFocus();
+		});
+
+		it('presses no button that did not show the focus yet with Enter', () => {
+			control('textarea').remove();
+
+			expect(press('Enter')).toBe(false);
+			expect(control('button')).toHaveFocus();
+
+			expect(press('Enter')).toBe(true);
+		});
+
+		it('leaves Enter to a text field', () => {
+			expect(press('Enter')).toBe(true);
 
 			expect(control('textarea')).toHaveFocus();
 		});

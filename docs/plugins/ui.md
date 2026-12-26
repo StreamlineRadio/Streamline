@@ -196,7 +196,9 @@ if (isSure) deleteSong();
 
 It gives `true` for the button `confirm`. It gives `false` for `cancel`, the X and Escape. The button `cancel` has the focus. `destructive` makes the other one red. Use it when something goes away.
 
-The texts show as they are, never as HTML, so give them in [the language of the user](#languages). The name of your module is always in front of the title, and you can leave the title out.
+The texts show as they are, never as HTML, so give them in [the language of the user](#languages). Only `text` can have line breaks. The name of your module is always in front of the title, and you can leave the title out.
+
+A text can't be empty or have characters that nobody sees. Tabs and characters that turn the direction of the text are among those. It is the same rule as for the names and labels in [the manifest](./manifest.md). `ask` rejects with `wrongPayload` then. The title of a song can have them too, so take them out when you put one in a question.
 
 ### A dialog with a page of your own
 
@@ -237,19 +239,24 @@ The value and the answer go as JSON. `width` and `height` are those of your page
 
 It is a page like the one in your window, in a frame of its own with the same limits. `hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` there. It has no messages, covers, songs or meters, and it opens no dialogs.
 
-The control with `autofocus` gets the keyboard, or else the first field or button. On Linux you see that once the user presses a key.
+The control with `autofocus` gets the keyboard, or else the first field or button. On Linux you see that once the user presses a key. When that key is Enter and the control is a button, it doesn't press the button yet.
+
+A dialog that comes within 2 seconds after the user pressed `confirm` in a question doesn't get the keyboard. The user goes into it with Tab or the mouse. The same goes for a user who has gone to another window by the time your page is there.
+
+The X always closes the dialog. Escape does too, unless your page uses it.
 
 ### When it doesn't open
 
 `ask` and `openDialog` reject with a `HostError`:
 
-- `busy`: your window has a dialog already. That can be its settings.
-- `denied`: the user works in another window, or has only just closed a dialog of yours. After that, a new one opens when the user presses in your window with the mouse, or 2 seconds later.
+- `busy`: your window has a dialog already, or one that waits. That can be its settings.
+- `denied`: the user works in another window.
+- `wrongPayload`: a text is empty or has a character that nobody sees. `message` says which one.
 - `tooLarge`: the value is too large.
 
 So open a dialog when the user does something in your window. For something that happens by itself, use a [message](#messages).
 
-A window opens one dialog a second at most, unless the user pressed `confirm` or pressed in the window with the mouse.
+After the user closes a dialog of yours, the next one waits for 2 seconds. When the page closes it, the next one opens a second after that one opened. It opens at once when the user has pressed `confirm`, or presses in your window with the mouse. It doesn't open when the user has gone to another window by then.
 
 The dialog closes when your module stops or its window closes. There is no answer then, because your page is gone too.
 

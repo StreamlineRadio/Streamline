@@ -330,6 +330,15 @@ describe('a Modal of a module window', () => {
 		expect(opener).toHaveFocus();
 	});
 
+	it('leaves the user in another window when it closes, also with the focus still in it', async () => {
+		const { unmount } = await renderInWindow();
+		inFocus = false;
+
+		unmount();
+
+		expect(opener).not.toHaveFocus();
+	});
+
 	it('does not say it blocks the page, and puts no dark layer over it', async () => {
 		await renderInWindow();
 

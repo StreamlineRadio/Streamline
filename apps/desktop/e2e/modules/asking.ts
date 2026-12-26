@@ -8,6 +8,7 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 		<button class="rename">Rename</button>
 		<button class="delete">Delete</button>
 		<button class="chain">Rename, then delete</button>
+		<button class="next">Delete, then rename</button>
 		<button class="both">Two at once</button>
 		<button class="later">In a second</button>
 		<output></output>
@@ -45,6 +46,7 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	onClick('.rename', () => says(rename()));
 	onClick('.delete', () => says(remove()));
 	onClick('.chain', async () => `${await says(rename())}, ${await says(remove())}`);
+	onClick('.next', async () => `${await says(remove())}, ${await says(rename())}`);
 	onClick('.both', async () => {
 		const [first, second] = [says(rename()), says(remove())];
 		output.textContent = await second;

@@ -86,11 +86,11 @@
 			// One over this one that closes after it, as when both go at once, has nothing here to go back to.
 			for (const over of openDialogs) if (dialog.contains(over.opener)) over.opener = own.opener;
 			const active = document.activeElement;
-			const hadFocus =
-				dialog.contains(active) ||
-				(active === document.body && (windowDialogs?.isInFocus() ?? true));
+			// A press on the title bar of another window can leave the focus in this dialog.
+			const isAtWork = windowDialogs?.isInFocus() ?? true;
+			const hadFocus = isAtWork && (dialog.contains(active) || active === document.body);
 			takeOut?.();
-			// The user has put the focus elsewhere by now.
+			// The user works elsewhere by now.
 			if (!hadFocus) return;
 			if (own.opener instanceof HTMLElement && own.opener.isConnected) own.opener.focus();
 			if (document.activeElement === document.body) topDialog(windowDialogs)?.focus();

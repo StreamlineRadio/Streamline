@@ -551,6 +551,29 @@ describe('WindowSettings', () => {
 				expect(frame()).toBe(theFrame);
 			});
 
+			it('saves what is being typed there when the page comes after all', async () => {
+				const greeting: ShownSetting = {
+					key: 'greeting',
+					label: 'Greeting',
+					kind: 'text',
+					value: 'Hello',
+					maxLength: 20,
+					onPage: true,
+					own: false
+				};
+				open({ page, settings: [greeting] });
+				onPage.setMissing(true);
+				const typed = await screen.findByRole('textbox', { name: 'Greeting' });
+				typed.focus();
+				await fireEvent.input(typed, { target: { value: 'Hey' } });
+				expect(onchange).not.toHaveBeenCalled();
+
+				onPage.setMissing(false);
+
+				await waitFor(() => expect(typed).not.toBeInTheDocument());
+				expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+			});
+
 			it('says why at the same place as before, above the form', async () => {
 				open({ page, settings: [color] });
 				const message = frame().parentElement!;

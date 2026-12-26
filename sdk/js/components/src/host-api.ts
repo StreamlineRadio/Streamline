@@ -126,8 +126,9 @@ export interface HostApi {
 	 * Opens a dialog of Streamline over this window, with the page of the module that `dialog.js` fills.
 	 * Gives what that page closes the dialog with, and `undefined` when the user closes it.
 	 *
-	 * Rejects with a `HostError`. The kind is `busy` when the window has a dialog already, and `denied`
-	 * when the user doesn't work in this window or has only just closed the last one.
+	 * Rejects with a `HostError`. The kind is `busy` when the window has a dialog already, `denied` when
+	 * the user doesn't work in this window, and `wrongPayload` when a text is empty or has a character
+	 * that nobody sees. When the user has only just closed the last one, it waits for a moment.
 	 */
 	openDialog(dialog: ModuleDialog): Promise<unknown>;
 	/**
@@ -163,6 +164,7 @@ export type CoverSize = 64 | 256;
 /** The texts show as they are, never as HTML. Streamline puts the name of the module before the title. */
 export interface ModuleQuestion {
 	title?: string;
+	/** The only one with line breaks. */
 	text: string;
 	/** The button for "yes", such as "Delete". */
 	confirm: string;

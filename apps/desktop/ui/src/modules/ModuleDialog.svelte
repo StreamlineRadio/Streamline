@@ -6,6 +6,7 @@
 	import PageDialog from '../windows/PageDialog.svelte';
 	import ModuleFrame from './ModuleFrame.svelte';
 	import type { OpenDialog } from './page-dialogs.svelte';
+	import { isolated } from './shown-text';
 
 	/**
 	 * A dialog that a module opened from its window. The title starts with the name of the module, and
@@ -32,10 +33,14 @@
 	/** What the dialog has left and right of the page, with its border. */
 	const BESIDE_PAGE = 34;
 
-	const titled = (title?: string) => (title ? m.window_title({ name, title }) : name);
+	const titled = (title?: string) =>
+		title ? m.window_title({ name: isolated(name), title }) : isolated(name);
 
 	const withAnswer = (inDialog: PageInDialog, title = '', value: unknown): PageOfDialog => ({
 		...inDialog,
+		focusPage: () => {
+			if (opened.takesKeyboard()) inDialog.focusPage();
+		},
 		title,
 		value,
 		answer: opened.answer

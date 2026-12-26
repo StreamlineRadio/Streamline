@@ -43,7 +43,7 @@
 </script>
 
 <Modal {title} {eyebrow} onClose={oncancel} width="24rem">
-	<p class="wrap-anywhere text-primary-100">{text}</p>
+	<p class="wrap-anywhere whitespace-pre-line text-primary-100">{text}</p>
 	{#if checkedNote}
 		<div class="grid">
 			<p class={['col-start-1 row-start-1 text-primary-300', checked && 'invisible']}>{note}</p>

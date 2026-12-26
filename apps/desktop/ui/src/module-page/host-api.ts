@@ -10,6 +10,7 @@ import type {
 	StateSource
 } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
+import { isTextField } from '../lib/key-capture';
 import type { Theme } from '../lib/theme';
 import { Meters } from './meters';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
@@ -195,13 +196,19 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 	 */
 	function giveKeyboardToControl() {
 		const giveIt = () => {
-			if (document.activeElement !== document.body) return;
-			const wanted = document.querySelector<HTMLElement>('[autofocus]');
-			(wanted ?? document.querySelector<HTMLElement>('input, select, textarea, button'))?.focus();
+			if (document.activeElement !== document.body) return undefined;
+			const control =
+				document.querySelector<HTMLElement>('[autofocus]') ??
+				document.querySelector<HTMLElement>('input, select, textarea, button');
+			control?.focus();
+			return control;
 		};
 		window.addEventListener('focus', giveIt);
-		window.addEventListener('keydown', ({ key }) => {
-			if (key !== 'Tab' && key !== 'Escape') giveIt();
+		window.addEventListener('keydown', (event) => {
+			if (event.key === 'Tab' || event.key === 'Escape') return;
+			const control = giveIt();
+			// It would press a button that didn't show the focus yet. Space never does (`captureAppKeys`).
+			if (event.key === 'Enter' && control && !isTextField(control)) event.preventDefault();
 		});
 	}
 

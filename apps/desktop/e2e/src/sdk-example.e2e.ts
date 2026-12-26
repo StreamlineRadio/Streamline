@@ -314,7 +314,7 @@ describe('the example of the SDK for UIs', () => {
 		const shown = await run<string>(
 			`return document.querySelector('[role="dialog"]').textContent;`
 		);
-		assert.match(shown, /Hello window: Haal het liedje eruit/);
+		assert.match(shown, /Hello window\u2069: Haal het liedje eruit/);
 		assert.match(shown, /"song" uit de deck halen\?/);
 		await app.ui.press(KEYS.escape);
 		await pageHasNo(DIALOG);

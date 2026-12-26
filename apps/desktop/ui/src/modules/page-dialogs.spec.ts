@@ -97,12 +97,58 @@ describe('PageDialogs', () => {
 		expect(dialogs.current).toBeUndefined();
 	});
 
-	it('opens in a window of the system, which has no other dialogs', () => {
+	it('opens in a window of the system while the user works in that one', () => {
+		const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
 		dialogs = new PageDialogs('jingles-1', undefined);
 
-		ask();
+		ask(1);
+		expect(told).toEqual([refused(1, 'denied')]);
+		hasFocus.mockReturnValue(true);
+		ask(2);
 
 		expect(dialogs.current).toBeDefined();
+	});
+
+	describe('and the keyboard', () => {
+		const frame = document.createElement('iframe');
+		const takesKeyboard = () => dialogs.current!.takesKeyboard();
+
+		it('is for the page, until the user works elsewhere', () => {
+			open();
+			expect(takesKeyboard()).toBe(true);
+
+			isInFocus = false;
+
+			expect(takesKeyboard()).toBe(false);
+		});
+
+		it('is not for a page that comes right after a question', () => {
+			ask(1);
+			dialogs.current!.answer(true);
+
+			open(2);
+			expect(takesKeyboard()).toBe(false);
+			vi.advanceTimersByTime(1999);
+			dialogs.current!.answer('next');
+			open(3);
+			expect(takesKeyboard()).toBe(false);
+			vi.advanceTimersByTime(1000);
+			dialogs.current!.answer('next');
+			open(4);
+
+			expect(takesKeyboard()).toBe(true);
+		});
+
+		it('is for the page again once the user has pressed in the window', async () => {
+			vi.spyOn(frame, 'matches').mockReturnValue(true);
+			ask(1);
+			dialogs.current!.answer(true);
+			await dialogs.hearPress(frame);
+
+			open(2);
+
+			expect(takesKeyboard()).toBe(true);
+		});
 	});
 
 	it('goes on with the next one at once when the user answered the last', () => {
@@ -118,16 +164,19 @@ describe('PageDialogs', () => {
 		open(1);
 		dialogs.current!.answer('next');
 		open(2);
+		vi.advanceTimersByTime(999);
+		expect(dialogs.current).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(dialogs.current).toBeDefined();
+
 		dialogs.end();
 		open(3);
-		expect(told.slice(1)).toEqual([refused(2, 'denied'), refused(3, 'denied')]);
-
+		expect(dialogs.current).toBeUndefined();
 		vi.advanceTimersByTime(1000);
-		open(4);
 		expect(dialogs.current).toBeDefined();
 		vi.advanceTimersByTime(1000);
 		dialogs.current!.answer('next');
-		open(5);
+		open(4);
 		expect(dialogs.current).toBeDefined();
 	});
 
@@ -141,19 +190,22 @@ describe('PageDialogs', () => {
 			told = [];
 		});
 
-		it('opens no other for some seconds, however often the page asks', () => {
-			for (let time = 0; time < 19; time++) {
-				ask(2);
+		it('opens the next one when some seconds are over, however often the page asks', () => {
+			for (let id = 2; id < 21; id++) {
+				ask(id);
 				vi.advanceTimersByTime(100);
 			}
-			expect(told).toEqual(Array.from({ length: 19 }, () => refused(2, 'denied')));
+			expect(dialogs.current).toBeUndefined();
+			expect(told).toEqual(Array.from({ length: 18 }, (_, index) => refused(index + 3, 'busy')));
 
 			vi.advanceTimersByTime(100);
-			ask(3);
 			expect(dialogs.current).toBeDefined();
+			dialogs.current!.answer(true);
+
+			expect(told.at(-1)).toEqual({ kind: 'answered', id: 2, value: true });
 		});
 
-		it('opens one as soon as the user has pressed in the page', async () => {
+		it('opens one at once when the user has pressed in the page', async () => {
 			pressesIn(true);
 			await dialogs.hearPress(frame);
 
@@ -162,21 +214,60 @@ describe('PageDialogs', () => {
 			expect(dialogs.current).toBeDefined();
 		});
 
+		it('opens one that waits as soon as it knows of the press, and only once', async () => {
+			pressesIn(true);
+			ask(2);
+			expect(dialogs.current).toBeUndefined();
+
+			await dialogs.hearPress(frame);
+
+			expect(dialogs.current).toBeDefined();
+			dialogs.current!.answer(true);
+			vi.advanceTimersByTime(5000);
+			expect(dialogs.current).toBeUndefined();
+		});
+
 		it('does not believe a page that says so itself', async () => {
 			pressesIn(false);
 			await dialogs.hearPress(frame);
 
 			ask(2);
 
+			vi.advanceTimersByTime(1999);
+			expect(dialogs.current).toBeUndefined();
+		});
+
+		it('remembers it when the page opens again, and forgets what that one asked', () => {
+			ask(2);
+			dialogs.end();
+			vi.advanceTimersByTime(1000);
+			ask(3);
+			vi.advanceTimersByTime(999);
+			expect(dialogs.current).toBeUndefined();
+
+			vi.advanceTimersByTime(1);
+			dialogs.current!.answer(true);
+
+			expect(told).toEqual([{ kind: 'answered', id: 3, value: true }]);
+		});
+
+		it('opens none when the user has gone to another window by then', () => {
+			ask(2);
+			isInFocus = false;
+
+			vi.advanceTimersByTime(2000);
+
+			expect(dialogs.current).toBeUndefined();
 			expect(told).toEqual([refused(2, 'denied')]);
 		});
 
-		it('remembers it when the page opens again', () => {
-			dialogs.end();
-
+		it('opens none when the window has another dialog by then', () => {
 			ask(2);
+			isOpen = true;
 
-			expect(told).toEqual([refused(2, 'denied')]);
+			vi.advanceTimersByTime(2000);
+
+			expect(told).toEqual([refused(2, 'busy')]);
 		});
 	});
 
@@ -189,6 +280,45 @@ describe('PageDialogs', () => {
 
 		expect(dialogs.current).toBeUndefined();
 		expect(told).toEqual([]);
+	});
+
+	describe('and a text that the user would not see as it is', () => {
+		const asks = (changes: Partial<typeof question & { title: string }>) =>
+			dialogs.take({ id: 1, kind: 'ask', question: { ...question, ...changes } }, tell);
+		const problem = (text: string) => [
+			{ kind: 'refused', id: 1, error: { kind: 'wrongPayload', problem: text } }
+		];
+
+		it.each<[string, Parameters<typeof asks>[0], string]>([
+			['a title that turns around', { title: '\u{202e}eteled' }, 'title has U+202E in it'],
+			['a text with a character of no width', { text: 'a\u{200b}b' }, 'text has U+200B in it'],
+			['a button that looks empty', { confirm: '\u{200b}' }, 'confirm has U+200B in it'],
+			['a line break on a button', { cancel: 'Keep\nit' }, 'cancel has U+000A in it']
+		])('refuses %s', (_what, changes, start) => {
+			asks(changes);
+
+			expect(told).toEqual(problem(`${start}, which the user can't see`));
+			expect(dialogs.current).toBeUndefined();
+		});
+
+		it.each(['title', 'text', 'confirm', 'cancel'])('refuses an empty %s', (name) => {
+			asks({ [name]: ' ' });
+
+			expect(told).toEqual(problem(`${name} is empty`));
+		});
+
+		it('refuses it in the title of a page too', () => {
+			const titled = { ...dialog, title: 'Rename\u{202c}' };
+			dialogs.take({ id: 1, kind: 'openDialog', dialog: titled }, tell);
+
+			expect(told).toEqual(problem("title has U+202C in it, which the user can't see"));
+		});
+
+		it('takes lines in the text of a question, and any language', () => {
+			asks({ title: 'می\u{200c}خواهم', text: 'Delete it?\n\nIt is gone then.\r\nReally.' });
+
+			expect(dialogs.current).toBeDefined();
+		});
 	});
 
 	it('cuts texts that are too long', () => {

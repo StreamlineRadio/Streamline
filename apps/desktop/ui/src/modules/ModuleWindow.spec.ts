@@ -327,6 +327,19 @@ describe('ModuleWindow', () => {
 			cancel: 'Keep'
 		};
 
+		/** The name of the module can be in another direction than its title. */
+		const titled = (title: string) => `\u{2068}Jingles\u{2069}: ${title}`;
+
+		beforeEach(() => vi.spyOn(document, 'hasFocus').mockReturnValue(true));
+
+		afterEach(() => vi.restoreAllMocks());
+
+		async function loaded(page: HTMLIFrameElement) {
+			const data: PageMessage = { moduleId: MODULE_ID, event: 'loaded' };
+			window.dispatchEvent(new MessageEvent('message', { source: page.contentWindow, data }));
+			await tick();
+		}
+
 		/** The page in the frame opens, asks for this, and hears what comes of it. */
 		async function pageAsks(frameElement: HTMLElement | null, request: PageRequest) {
 			const { port1, port2 } = new MessageChannel();
@@ -349,7 +362,7 @@ describe('ModuleWindow', () => {
 			await renderWindow(running);
 			const received = await pageAsks(frame(), { id: 1, kind: 'ask', question });
 
-			const dialog = await screen.findByRole('dialog', { name: 'Jingles: Delete' });
+			const dialog = await screen.findByRole('dialog', { name: titled('Delete') });
 			expect(dialog).toHaveTextContent('Delete "Intro"?');
 			expect(dialog).toHaveTextContent(MODULE_ID);
 			expect(within(dialog).getByRole('button', { name: 'Keep' })).toHaveFocus();
@@ -371,7 +384,7 @@ describe('ModuleWindow', () => {
 				question: { ...question, title: undefined, text }
 			});
 
-			const dialog = await screen.findByRole('dialog', { name: 'Deuntjes' });
+			const dialog = await screen.findByRole('dialog', { name: '\u{2068}Deuntjes\u{2069}' });
 			expect(within(dialog).getByText(text)).toBeInTheDocument();
 			expect(dialog.querySelector('img, b')).toBeNull();
 		});
@@ -381,10 +394,10 @@ describe('ModuleWindow', () => {
 			const dialog = { title: 'Rename', width: 320, height: 160, value: 'Intro' };
 			const received = await pageAsks(frame(), { id: 1, kind: 'openDialog', dialog });
 
-			expect(await screen.findByRole('dialog', { name: 'Jingles: Rename' })).toHaveStyle({
+			expect(await screen.findByRole('dialog', { name: titled('Rename') })).toHaveStyle({
 				width: '354px'
 			});
-			expect(screen.getByRole('group', { name: 'Jingles: Rename' })).toHaveStyle({
+			expect(screen.getByRole('group', { name: titled('Rename') })).toHaveStyle({
 				height: '160px'
 			});
 			const page = screen.getByTitle(`${MODULE_ID}: Rename`);
@@ -397,6 +410,29 @@ describe('ModuleWindow', () => {
 				expect(received).toContainEqual({ kind: 'answered', id: 1, value: 'Outro' })
 			);
 			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		});
+
+		it('gives the keyboard to the page, but not to one that comes right after a question', async () => {
+			await renderWindow(running);
+			const dialog = { title: 'Rename', width: 320, height: 160 };
+			const pageArea = () => screen.findByRole('group', { name: titled('Rename') });
+			const page = () => screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Rename`);
+
+			await pageAsks(frame(), { id: 1, kind: 'openDialog', dialog });
+			expect(await pageArea()).toHaveFocus();
+			await loaded(page());
+			expect(page()).toHaveFocus();
+			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+			const later = Date.now() + 5000;
+			vi.spyOn(Date, 'now').mockReturnValue(later);
+			await pageAsks(frame(), { id: 2, kind: 'ask', question });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+			await pageAsks(frame(), { id: 3, kind: 'openDialog', dialog });
+			expect(await pageArea()).toHaveFocus();
+			await loaded(page());
+
+			expect(await pageArea()).toHaveFocus();
 		});
 
 		it.each<[string, Partial<ModuleState>]>([

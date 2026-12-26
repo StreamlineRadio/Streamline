@@ -236,15 +236,16 @@ Such a dialog is in front of all windows and takes the keyboard. This keeps it f
 
 - There is one at a time for a window. The dialog with its settings counts too.
 - It only opens for the window that the user works in, and never while `document.hidden` is true, as in WebKitGTK when the app is minimized. The page of a window that isn't shown is gone, so that one can't ask at all.
-- The X, Escape and "Close anyway" always work. After that the next one waits for 2 seconds, or until the user presses in the page. The app checks that press itself, as it does for a drag of songs. It can't check a key.
+- The X and "Close anyway" always work with the mouse. Escape works unless the page takes it, because a page that has the keyboard can keep every key from the app, Tab too. The page in the window can do that already, and the dialog only gets the keyboard while the user works there. #881 adds a way out by keyboard that no page can take.
+- After the user closed one, the next one waits for 2 seconds, or until the user presses in the page. The app checks that press itself, as it does for a drag of songs. It can't check a key, and it can miss a press: it only sees one while the button is down, and the message about it can come after that. So the next one waits and isn't refused, or a quick press on a busy computer would do nothing.
 - There is one a second at most, however the last one closed, unless the user pressed the button of a question. A module could otherwise replace its dialog all the time, and there would be no X to press.
 - It dims and blocks its own window only. The user can always go elsewhere, and then no new one opens.
 - It goes when the page that opened it does: when the module stops, crashes, gets another package or opens its page again.
-- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit.
+- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit. A text with a character that nobody sees is refused, by the rule for the manifest, and the direction of the title doesn't move the name.
 
 A module can still take the focus back to its window after the user went elsewhere, once the user has clicked in it. It is then the window that the user works in, as far as the app can tell. #881 settles that for all windows.
 
-The app gives the frame the focus once the page has loaded. In WebKitGTK that is the frame as a whole: it ignores a `focus()` in a page that the user did nothing in yet, also when the frame has the focus. So the script of the host gives it to a control at the first key. WebKitGTK also takes the focus off a control when another page gets it. When the dialog closes, that script puts it back on the control that opened it.
+The app gives the frame the focus once the page has loaded, as typing at once is what most dialogs are for. It doesn't when the user has gone to another window since, or when the dialog comes right after a question: there the user was at work in the app and not in the page. The focus then stays on the part of the app around the page, where Tab and Escape work. In WebKitGTK that is the frame as a whole: it ignores a `focus()` in a page that the user did nothing in yet, also when the frame has the focus. So the script of the host gives it to a control at the first key. Enter does nothing else then, or it would press a button that never showed the focus. WebKitGTK also takes the focus off a control when another page gets it. When the dialog closes, that script puts it back on the control that opened it.
 
 ### The windows of the app stay on the app
 

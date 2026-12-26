@@ -135,7 +135,9 @@ describe('the dialogs that a module opens, in the real app', () => {
 	const titleOf = () =>
 		run<string>(
 			`const dialog = document.querySelector(arguments[0]);
-			return document.getElementById(dialog.getAttribute('aria-labelledby')).textContent.trim();`,
+			const title = document.getElementById(dialog.getAttribute('aria-labelledby')).textContent;
+			// The name of the module is isolated from the rest.
+			return title.trim().replace(/[\\u2068\\u2069]/g, '');`,
 			DIALOG
 		);
 
@@ -316,6 +318,22 @@ describe('the dialogs that a module opens, in the real app', () => {
 		await waitForAnswer('{"name":"Intro"}, true');
 	});
 
+	it('leave the keyboard with the app when a page comes right after a question', async () => {
+		await pressInWindow('next');
+		await questionIsThere();
+		await pressButton('Delete');
+		await pageIsThere();
+		const role = () => run<string>(`return document.activeElement.getAttribute('role');`);
+		assert.equal(await role(), 'group');
+
+		await app.ui.press(KEYS.enter);
+		assert.equal(await role(), 'group');
+		await app.ui.press(KEYS.escape);
+
+		await dialogIsGone();
+		await waitForAnswer('true, nothing');
+	});
+
 	it('do not open while the user works in another window', async () => {
 		await pressInWindow('later');
 		await press('[data-window-id="deck"] [data-drag-handle]');
@@ -345,49 +363,48 @@ describe('the dialogs that a module opens, in the real app', () => {
 	describe('of a module that wants the user to see nothing else', () => {
 		const start = (name: string) =>
 			inFrame('[data-window-id="hostile"] iframe', () => app.ui.click(`.${name}`));
-		/** For how long there was one, of the time that this looks. */
-		const shareWithDialog = (durationMs: number) =>
-			run<number>(
+		const DECK = '[data-window-id="deck"] [data-drag-handle]';
+		/** Longer than a window waits with the next dialog, which it asks for all the time. */
+		const noneOpensAnyMore = async () => {
+			const seen = await run<boolean>(
 				`return new Promise((resolve) => {
-					let [seen, looks] = [0, 0];
 					const end = performance.now() + arguments[1];
 					const look = () => {
-						looks += 1;
-						if (document.querySelector(arguments[0])) seen += 1;
-						if (performance.now() < end) requestAnimationFrame(look);
-						else resolve(seen / looks);
+						if (document.querySelector(arguments[0])) resolve(true);
+						else if (performance.now() < end) requestAnimationFrame(look);
+						else resolve(false);
 					};
 					look();
 				});`,
 				DIALOG,
-				durationMs
+				PAUSE_AFTER_CLOSE_MS + 1000
 			);
+			assert.equal(seen, false);
+		};
 
 		afterEach(reload);
 
-		it('say who asks, close when the user says so, and wait then', async () => {
+		it('say who asks, and let the user go to another window after a close', async () => {
 			await start('insist');
 			await questionIsThere();
 			assert.equal(await titleOf(), 'E2E: Streamline');
 			assert.match(await app.ui.text(DIALOG), /<b>Your password\?<\/b>/);
 
 			await press(CLOSE);
+			await press(DECK);
 
-			assert.equal(await shareWithDialog(1500), 0);
-			await press('[data-window-id="deck"] [data-drag-handle]');
-			assert.equal(await shareWithDialog(3000), 0);
+			await noneOpensAnyMore();
 		});
 
-		it('leave the window alone for most of the time when they close themselves', async () => {
+		it('do not take the user back from another window, however often they open', async () => {
 			await start('flicker');
+			await waitUntil('one of them', () => isThere(DIALOG));
 
-			assert.ok((await shareWithDialog(4000)) < 0.5);
+			await press(DECK);
 
-			// One that has just opened still takes the focus from the other window.
-			await waitUntil('no more of them', async () => {
-				await press('[data-window-id="deck"] [data-drag-handle]');
-				return (await shareWithDialog(1500)) === 0;
-			});
+			await dialogIsGone();
+			await noneOpensAnyMore();
+			assert.equal(await isThere('[data-window-id="deck"][data-in-focus]'), true);
 		});
 	});
 
@@ -400,6 +417,15 @@ describe('the dialogs that a module opens, in the real app', () => {
 		await app.ui.switchToWindow(popOut);
 		try {
 			await waitUntil('its page', () => isThere('iframe:not(.invisible)'), SHELL_TIMEOUT_MS);
+			// The app starts in the background here, so the system gives none of its windows the focus.
+			const isInFront = (is: boolean) =>
+				run(`document.hasFocus = () => arguments[0]; return null;`, is);
+			await isInFront(false);
+			await inFrame('iframe', async () => {
+				await app.ui.click('.delete');
+				await waitUntil('a refusal', async () => (await app.ui.text('output')) === 'denied');
+			});
+			await isInFront(true);
 			await inFrame('iframe', () => app.ui.click('.delete'));
 			await questionIsThere();
 			assert.equal(await titleOf(), 'Song list: Delete');

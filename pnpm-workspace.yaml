@@ -1,7 +1,8 @@
 packages:
   - 'apps/desktop/ui'
   - 'apps/desktop/e2e'
+  - 'sdk/cli/template/ui'
   - 'sdk/js/*'
-  - 'sdk/examples/*'
+  - 'sdk/examples/*/ui'
   - 'modules/*'
   - 'scripts'

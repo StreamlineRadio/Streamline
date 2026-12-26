@@ -12,6 +12,8 @@ members = [
 	"dev/test-module/remote",
 	"dev/test-module/wall",
 	"dev/test-servers",
+	"sdk/cli",
+	"sdk/cli/template",
 	"sdk/examples/hello-module",
 	"sdk/rust",
 ]

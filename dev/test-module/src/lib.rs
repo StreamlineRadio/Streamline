@@ -49,7 +49,7 @@ pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");
 /// `background/src/lib.rs` says what its one command does.
 pub const BACKGROUND_WASM: &[u8] = include_bytes!(env!("TEST_BACKGROUND_WASM"));
 
-/// The example of the SDK, `sdk/examples/hello-module`, which plugin authors start from.
+/// The example of the SDK, `sdk/examples/hello-module`.
 pub const HELLO_WASM: &[u8] = include_bytes!(env!("HELLO_MODULE_WASM"));
 
 pub const HELLO_MANIFEST: &str = include_str!("../../../sdk/examples/hello-module/manifest.toml");

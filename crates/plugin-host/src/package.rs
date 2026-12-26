@@ -25,6 +25,7 @@ use crate::ui_files::{Content, UiFiles};
 const MANIFEST: &str = "manifest.toml";
 const LOGIC: &str = "logic.wasm";
 const UI: &str = "ui/";
+const PAGE: &str = "ui/index.js";
 const SETTINGS_PAGE: &str = "ui/settings.js";
 /// Has the descriptions of the interfaces that the plugin brings, in files with this extension.
 const INTERFACES: &str = "interfaces/";
@@ -117,7 +118,7 @@ impl Package {
         Package::from_bytes(bytes)
     }
 
-    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Package, PackageError> {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Package, PackageError> {
         without_panic(|| Package::parse(bytes))
     }
 
@@ -129,11 +130,8 @@ impl Package {
         };
         let manifest = read_manifest(&bytes, file(MANIFEST)?)?;
         file(LOGIC)?;
-        let has_ui = entries
-            .iter()
-            .any(|entry| entry.name.starts_with(UI) && !entry.is_folder());
-        if manifest.kind == Kind::Window && !has_ui {
-            return Err(PackageError::Missing(UI));
+        if manifest.kind == Kind::Window {
+            file(PAGE)?;
         }
         if manifest.settings_page.is_some() {
             file(SETTINGS_PAGE)?;
@@ -1013,13 +1011,18 @@ mod tests {
     }
 
     #[test]
-    fn a_window_module_without_ui_is_refused() {
+    fn a_window_module_without_the_script_of_its_page_is_refused() {
         let without_ui = &window_module()[..2];
         let with_an_empty_one = &window_module()[..3];
-        for entries in [without_ui, with_an_empty_one] {
+        let with_another_name = window_module().into_iter().map(|entry| match entry {
+            entry if entry == file("ui/index.js", "the window") => entry.renamed("ui/Index.js"),
+            entry => entry,
+        });
+        let with_another_name: Vec<_> = with_another_name.collect();
+        for entries in [without_ui, with_an_empty_one, &with_another_name] {
             let err = refusal(entries);
 
-            assert!(matches!(err, PackageError::Missing("ui/")), "{err}");
+            assert!(matches!(err, PackageError::Missing("ui/index.js")), "{err}");
         }
     }
 

@@ -1,0 +1,404 @@
+//! The program as an author uses it: in a folder, with a command.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+const TOOL: &str = env!("CARGO_BIN_EXE_streamline-plugin");
+const CARGO_LOCK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+const TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/template");
+
+/// What the program says, when it succeeds and when it doesn't.
+fn run(folder: &Path, arguments: &[&str]) -> Result<String, String> {
+    let output = Command::new(TOOL)
+        .args(arguments)
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    let said = |bytes| String::from_utf8(bytes).unwrap();
+    if output.status.success() {
+        Ok(said(output.stdout))
+    } else {
+        Err(said(output.stderr))
+    }
+}
+
+#[track_caller]
+fn assert_refused(done: Result<String, String>, expected: &[&str]) {
+    let problem = done.expect_err("it is accepted");
+    for part in expected {
+        assert!(problem.contains(part), "no {part:?} in: {problem}");
+    }
+    assert!(problem.contains("error: "), "{problem}");
+    assert!(!problem.contains("panicked"), "{problem}");
+}
+
+/// The files in a folder by their path in it, with `/` on every system.
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            files.extend(files_in(&path).iter().map(|file| format!("{name}/{file}")));
+        } else {
+            files.push(name);
+        }
+    }
+    files.sort();
+    files
+}
+
+const MANIFEST: &str = r#"id = "com.alice.clock"
+name = "Clock"
+version = "1.2.0"
+author = "Alice"
+hostApi = "^1.0.0"
+kind = "window"
+
+[ui]
+defaultSize = { width = 360, height = 240 }
+"#;
+
+/// A plugin that needs neither Cargo nor pnpm.
+fn clock() -> TempDir {
+    let project = tempfile::tempdir().unwrap();
+    write(&project, "manifest.toml", MANIFEST);
+    write(&project, "ui/index.js", "export const mount = () => {};");
+    write(&project, "ui/messages/en.json", "{}");
+    project
+}
+
+const CLOCK: &str = "dist/com.alice.clock-1.2.0.slplugin";
+
+fn write(project: &TempDir, file: &str, text: &str) {
+    let path = project.path().join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_new_plugin_has_the_names_of_its_author() {
+    let folder = tempfile::tempdir().unwrap();
+
+    let said = run(folder.path(), &["new", "io.github.alice-b.jingle-box"]).unwrap();
+
+    assert!(said.contains("cd jingle-box"), "{said}");
+    let project = folder.path().join("jingle-box");
+    let text = |file: &str| fs::read_to_string(project.join(file)).unwrap();
+    for (file, expected) in [
+        ("manifest.toml", "id = \"io.github.alice-b.jingle-box\""),
+        ("manifest.toml", "name = \"Jingle box\""),
+        (
+            "manifest.toml",
+            "\"io.github.alice-b:jingle-box-counter@1\"",
+        ),
+        (
+            "interfaces/counter.wit",
+            "package io-github-alice-b:jingle-box-counter@1.0.0;",
+        ),
+        (
+            "src/lib.rs",
+            "exports::io_github_alice_b::jingle_box_counter::commands",
+        ),
+        ("Cargo.toml", "name = \"jingle-box-logic\""),
+        ("ui/package.json", "\"jingle-box-ui\""),
+        (
+            "ui/src/App.svelte",
+            "'io.github.alice-b:jingle-box-counter@1'",
+        ),
+        ("README.md", "# Jingle box"),
+    ] {
+        assert!(text(file).contains(expected), "{file}:\n{}", text(file));
+    }
+    for file in files_in(&project) {
+        for word in [
+            "example",
+            "my-plugin",
+            "my_plugin",
+            "My plugin",
+            "workspace:",
+        ] {
+            assert!(!text(&file).contains(word), "{word} in {file}");
+        }
+    }
+    let is_fine = run(&project, &["validate"]).unwrap();
+    assert!(
+        is_fine.contains("io.github.alice-b.jingle-box"),
+        "{is_fine}"
+    );
+}
+
+/// The paths are those of this repository, because nothing is on crates.io or npm yet.
+#[test]
+fn a_new_plugin_finds_the_toolkits() {
+    let folder = tempfile::tempdir().unwrap();
+    run(folder.path(), &["new", "com.alice.jingles"]).unwrap();
+
+    let toolkit = |file: &str, start: &str| {
+        let text = fs::read_to_string(folder.path().join("jingles").join(file)).unwrap();
+        let (_, rest) = text.split_once(start).unwrap();
+        PathBuf::from(rest.split_once('"').unwrap().0)
+    };
+    let rust = toolkit("Cargo.toml", "streamline-sdk = { path = \"");
+    let components = toolkit("ui/package.json", "\"@streamline/components\": \"link:");
+    for (toolkit, file) in [(rust, "Cargo.toml"), (components, "package.json")] {
+        assert!(
+            toolkit.is_absolute() && toolkit.join(file).exists(),
+            "{toolkit:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_plugin_has_every_file_of_the_template() {
+    let folder = tempfile::tempdir().unwrap();
+    run(folder.path(), &["new", "com.alice.jingles"]).unwrap();
+
+    // What a build leaves behind.
+    let is_made = |file: &String| {
+        ["node_modules/", "dist/"]
+            .iter()
+            .any(|it| file.contains(it))
+    };
+    let mut template = files_in(Path::new(TEMPLATE));
+    template.retain(|file| !is_made(file));
+
+    assert_eq!(files_in(&folder.path().join("jingles")), template);
+}
+
+/// Words in the id can mean something in WIT, Rust or the template itself.
+#[test]
+fn an_id_can_have_any_word_in_it() {
+    let folder = tempfile::tempdir().unwrap();
+    for module_id in [
+        "com.alice.stream",
+        "com.alice.loop",
+        "org.my-plugin.com-example",
+        "com.example.my-plugin2",
+    ] {
+        run(folder.path(), &["new", module_id]).unwrap();
+
+        let name = module_id.rsplit('.').next().unwrap();
+        let said = run(&folder.path().join(name), &["validate"]).unwrap();
+        assert!(said.contains(module_id), "{said}");
+    }
+}
+
+#[test]
+fn an_id_that_a_plugin_cant_have_makes_no_plugin() {
+    let folder = tempfile::tempdir().unwrap();
+    for (module_id, expected) in [
+        (
+            "jingles",
+            "is not a module id such as \"com.alice.jingles\"",
+        ),
+        ("com.Alice.jingles", "lowercase"),
+        ("../com.alice.jingles", "is not a module id"),
+        ("aux.alice.jingles", "device name"),
+        ("streamline.jingles", "come with Streamline"),
+        ("com.alice.2fast", "\"com.alice:2fast-counter@1\""),
+    ] {
+        assert_refused(run(folder.path(), &["new", module_id]), &[expected]);
+        assert_eq!(files_in(folder.path()), [""; 0]);
+    }
+}
+
+#[test]
+fn a_new_plugin_never_takes_the_place_of_something_else() {
+    let folder = tempfile::tempdir().unwrap();
+    write(&folder, "jingles/notes.txt", "mine");
+    write(&folder, "clock", "a file");
+
+    assert_refused(
+        run(folder.path(), &["new", "com.alice.jingles"]),
+        &["there is a jingles in this folder already"],
+    );
+    assert_refused(
+        run(folder.path(), &["new", "com.alice.clock"]),
+        &["there is a clock"],
+    );
+
+    assert_eq!(files_in(folder.path()), ["clock", "jingles/notes.txt"]);
+}
+
+#[test]
+fn a_package_is_the_same_each_time_and_streamline_takes_it() {
+    let project = clock();
+    let said = run(project.path(), &["pack"]).unwrap();
+    assert!(said.starts_with("Packed dist"), "{said}");
+    let first = fs::read(project.path().join(CLOCK)).unwrap();
+
+    // Other times, and another order in the folder.
+    fs::remove_dir_all(project.path().join("ui")).unwrap();
+    write(&project, "ui/messages/en.json", "{}");
+    write(&project, "ui/index.js", "export const mount = () => {};");
+    run(project.path(), &["pack"]).unwrap();
+
+    assert_eq!(fs::read(project.path().join(CLOCK)).unwrap(), first);
+    let said = run(project.path(), &["validate", CLOCK]).unwrap();
+    assert!(said.contains("is fine: com.alice.clock 1.2.0"), "{said}");
+}
+
+/// The same bytes on every system. When this changes on purpose, it is a new version of the packer.
+#[test]
+fn a_package_says_nothing_of_the_computer_that_made_it() {
+    let project = clock();
+    run(project.path(), &["pack"]).unwrap();
+    let package = fs::read(project.path().join(CLOCK)).unwrap();
+
+    let name = b"logic.wasm";
+    let place = package
+        .windows(name.len())
+        .position(|it| it == name)
+        .unwrap();
+    // The time and the date in the header before the name: midnight on 1 January 1980.
+    assert_eq!(package[place - 20..place - 16], [0, 0, 0x21, 0]);
+    let made_by = package
+        .windows(4)
+        .position(|it| it == b"PK\x01\x02")
+        .unwrap()
+        + 5;
+    assert_eq!(package[made_by], 3, "it is made by Unix everywhere");
+}
+
+#[test]
+fn a_mistake_comes_with_its_file_and_line_and_makes_no_package() {
+    let project = clock();
+    let wrong_line = MANIFEST.replace("kind = \"window\"", "kind = \"windows\"");
+    let not_there =
+        format!("{MANIFEST}[[requires]]\ninterface = \"streamline:dekc@1\"\naccess = \"read\"\n");
+    for (manifest, expected) in [
+        (wrong_line, &["manifest.toml: line 6", "`windows`"][..]),
+        (not_there, &["manifest.toml", "streamline:dekc@1"]),
+        (
+            MANIFEST.replace("com.alice.clock", "streamline.clock"),
+            &["manifest.toml", "come with Streamline"],
+        ),
+    ] {
+        write(&project, "manifest.toml", &manifest);
+        assert_refused(run(project.path(), &["pack"]), expected);
+        assert_refused(run(project.path(), &["validate"]), expected);
+    }
+
+    write(
+        &project,
+        "manifest.toml",
+        &format!("{MANIFEST}[settingsPage]\nheight = 100\n"),
+    );
+    assert_refused(run(project.path(), &["pack"]), &["no ui/settings.js"]);
+
+    let songs = "[\"com.alice:songs@1\"]";
+    write(
+        &project,
+        "manifest.toml",
+        &MANIFEST.replace("kind", &format!("implements = {songs}\nkind")),
+    );
+    write(
+        &project,
+        "interfaces/songs.wit",
+        "package com-alice:songs@1.0.0;\n\ninterface {}\n",
+    );
+    assert_refused(
+        run(project.path(), &["pack"]),
+        &["interfaces/songs.wit:3:11"],
+    );
+
+    assert!(!project.path().join("dist").exists());
+}
+
+/// It could have files of the author in the package that don't belong to the plugin.
+#[test]
+#[cfg(unix)]
+fn a_link_in_the_plugin_is_refused() {
+    let project = clock();
+    std::os::unix::fs::symlink("/", project.path().join("ui/everything")).unwrap();
+
+    assert_refused(run(project.path(), &["pack"]), &["ui/everything is a link"]);
+}
+
+#[test]
+fn a_file_that_is_no_package_is_refused() {
+    let project = clock();
+    for (file, expected) in [
+        ("ui/index.js", "not a package at all"),
+        ("gone.slplugin", "gone.slplugin: the package can't be read"),
+    ] {
+        assert_refused(run(project.path(), &["validate", file]), &[expected]);
+    }
+}
+
+#[test]
+fn a_command_outside_of_a_plugin_says_where_it_works() {
+    let folder = tempfile::tempdir().unwrap();
+    for command in ["build", "pack", "validate"] {
+        assert_refused(
+            run(folder.path(), &[command]),
+            &["there is no manifest.toml in this folder"],
+        );
+    }
+}
+
+#[test]
+fn a_command_that_isnt_there_shows_those_that_are() {
+    let folder = tempfile::tempdir().unwrap();
+    assert_refused(
+        run(folder.path(), &["publish", "it"]),
+        &["`publish it`", "streamline-plugin new <id>"],
+    );
+    for arguments in [&[][..], &["--help"], &["new", "--help"]] {
+        let said = run(folder.path(), arguments).unwrap();
+        assert!(said.contains("streamline-plugin new <id>"), "{said}");
+    }
+}
+
+#[test]
+fn a_plugin_without_the_commands_that_it_promises_is_refused() {
+    let project = clock();
+    let manifest = MANIFEST.replace("kind", "implements = [\"streamline:deck@1\"]\nkind");
+    write(&project, "manifest.toml", &manifest);
+
+    let expected = "logic.wasm: the module doesn't implement streamline:deck@1";
+    assert_refused(run(project.path(), &["pack"]), &[expected]);
+}
+
+/// The window is in the e2e tests of the app, because that needs pnpm.
+#[test]
+fn the_logic_of_a_new_plugin_builds_and_streamline_takes_it() {
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    run(folder.path(), &["new", "com.alice.loop"]).unwrap();
+    let project = folder.path().join("loop");
+    fs::remove_dir_all(project.join("ui")).unwrap();
+    fs::create_dir(project.join("ui")).unwrap();
+    fs::write(
+        project.join("ui/index.js"),
+        "export const mount = () => {};",
+    )
+    .unwrap();
+    // The versions that this repository has already.
+    fs::copy(CARGO_LOCK, project.join("Cargo.lock")).unwrap();
+
+    run(&project, &["pack"]).unwrap();
+    run(
+        &project,
+        &["validate", "dist/com.alice.loop-0.1.0.slplugin"],
+    )
+    .unwrap();
+
+    let logic = fs::read(project.join("target/wasm32-wasip2/release/loop_logic.wasm")).unwrap();
+    let logic = String::from_utf8_lossy(&logic);
+    let home = env::home_dir().unwrap();
+    assert!(logic.contains("lib.rs"), "a panic has no place");
+    assert!(!logic.contains(home.to_str().unwrap()), "{home:?} is in it");
+
+    let code = fs::read_to_string(project.join("src/lib.rs")).unwrap();
+    let mistake = code.replace("counter.count += 1;", "counter.count += one;");
+    fs::write(project.join("src/lib.rs"), mistake).unwrap();
+    assert_refused(
+        run(&project, &["build"]),
+        &["lib.rs:", "`one`", "error: the logic doesn't build"],
+    );
+}

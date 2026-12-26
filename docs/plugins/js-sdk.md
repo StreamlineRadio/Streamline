@@ -4,62 +4,27 @@
 
 You can also do without it. [The web UI of a module](./ui.md) says what Streamline expects, and a plain `index.js` without a build step is enough for that. That page also has the whole `hostApi`.
 
-`sdk/examples/hello-window` is a window to start from. It shows the decks with their level, plays and pauses them, and has a dialog to go to a position.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this package. `sdk/examples/hello-window` is an example with more of the components. It shows the decks with their level, plays and pauses them, and has a dialog to go to a position.
 
 ## Getting it
 
-The package isn't on npm yet, so take it from the repository. You need [pnpm](https://pnpm.io) and the Node version in `.nvmrc`.
-
-```bash
-git clone https://github.com/StreamlineRadio/Streamline
-cd Streamline
-pnpm install
-pnpm compile
-cp -r sdk/examples/hello-window sdk/examples/my-window
-```
-
-Give the copy its own `name` in `package.json` and its own `id` in `manifest.toml`, and run `pnpm install` again. `pnpm compile` makes the texts of the components, so repeat it when you update the repository.
-
-The copy can also be outside of the repository. Put the way to your clone in its `package.json` then:
+The package isn't on npm yet, so it comes from a clone of Streamline. [Making a plugin](./getting-started.md#getting-it) says how to get that ready. A new plugin has the path of your clone in `ui/package.json`:
 
 ```json
-"@streamline/components": "link:../Streamline/sdk/js/components"
+"@streamline/components": "link:/home/alice/Streamline/sdk/js/components"
 ```
 
 ## Building
 
-```bash
-pnpm build
-```
+[`streamline-plugin pack`](./getting-started.md#building-and-packing) builds the window and makes the package.
 
-That gives `dist/ui/`, with `index.js` and the files of `public/`, such as the [texts](./ui.md#languages) in `public/messages/`.
+For the window alone, run `pnpm build` in `ui/`. That gives `ui/dist/`, with `index.js` and the files of `ui/public/`, such as the [texts](./ui.md#languages) in `ui/public/messages/`. `pnpm check` checks the types.
 
 The hello-window is 270 KB. Nearly all of that is Svelte, the icon library and the styles, so a larger window doesn't grow much from there.
 
-## Packing
-
-Streamline takes a plugin as one file, a `.slplugin`. That is a zip with this in it, without a folder around it:
-
-| In the package  | What it is                                                                   |
-| --------------- | ---------------------------------------------------------------------------- |
-| `manifest.toml` | [The manifest](./manifest.md), with the id, the name and the settings        |
-| `logic.wasm`    | The logic. Every package needs one, also when your plugin does all in its UI |
-| `ui/`           | The web UI, as `pnpm build` puts it in `dist/ui/`                            |
-
-For a window that does everything in its UI, this makes an empty `logic.wasm` and packs it all:
-
-```bash
-cp manifest.toml dist/
-cd dist
-printf '\0asm\x0d\0\1\0' > logic.wasm
-zip -FS -r ../my-window.slplugin manifest.toml logic.wasm ui
-```
-
-You can't install a package yet, see [what there isn't yet](#what-there-isnt-yet).
-
 ## The module
 
-This is the whole `src/index.ts`:
+This is the whole `ui/src/index.ts`:
 
 ```ts
 import type { Mount } from '@streamline/components';
@@ -73,14 +38,14 @@ export const mount: Mount = (element, hostApi) => {
 };
 ```
 
-And `src/style.css`:
+And `ui/src/style.css`:
 
 ```css
 @import 'tailwindcss';
 @import '@streamline/components/styles.css';
 ```
 
-Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `vite.config.ts` does it for a `<style>` in a component.
+Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `ui/vite.config.ts` does it for a `<style>` in a component.
 
 The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css` has the icons and the form fields, and tells Tailwind which classes the components use. You can use Tailwind in your own components too, with the [colors of Streamline](./ui.md#colors): `bg-primary-900` or `text-danger-300`. They change along with the theme.
 
@@ -102,7 +67,7 @@ export const mount: MountSettings = (element, hostApi) => {
 };
 ```
 
-Build both files in `vite.config.ts`:
+Build both files in `ui/vite.config.ts`:
 
 ```ts
 lib: { entry: { index: 'src/index.ts', settings: 'src/settings.ts' }, formats: ['es'] }
@@ -247,7 +212,6 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 ## What there isn't yet
 
-- a command that makes a package (#362)
-- installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
+- [installing a package](./getting-started.md#what-there-isnt-yet) (#266)
 - a level for each encoder (#343). They all send the master, which has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can

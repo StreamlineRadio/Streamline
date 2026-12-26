@@ -9,7 +9,7 @@ import { DISCOVERY_FILE, DevInspect } from './dev-inspect.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
-const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+export const repoRoot = path.resolve(import.meta.dirname, '../../../..');
 export const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
 const appPath = path.join(
 	targetDir,

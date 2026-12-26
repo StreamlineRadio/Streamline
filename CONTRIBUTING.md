@@ -219,10 +219,10 @@ The commit messages on your branch don't need this format. They're dropped when 
 From Inc 2, every module in Streamline is a plugin, built-ins included. They all use the same plugin API. A third-party plugin can do what a built-in module does: there are no permissions per plugin, so installing one is at your own risk.
 
 - A plugin is a `.slplugin` package. It holds a `manifest.toml`, the module logic compiled to WASM, a web UI bundle if the module has a window, and from Inc 4 an optional `signature.minisig`.
-- The SDKs and the `streamline-plugin` CLI arrive in Inc 2, with the built-in modules in `modules/` as working examples.
+- [docs/plugins/getting-started.md](docs/plugins/getting-started.md) shows how to make a plugin with the `streamline-plugin` CLI, from a new project to a package.
 - [docs/plugins/manifest.md](docs/plugins/manifest.md) describes the settings of a manifest and `hostApi`.
-- [docs/plugins/js-sdk.md](docs/plugins/js-sdk.md) shows how to write the web UI in Svelte, with `sdk/examples/hello-window` to start from.
-- [docs/plugins/rust-sdk.md](docs/plugins/rust-sdk.md) shows how to write the logic in Rust, with `sdk/examples/hello-module` to start from.
+- [docs/plugins/js-sdk.md](docs/plugins/js-sdk.md) shows how to write the web UI in Svelte, with `sdk/examples/hello-window` as an example.
+- [docs/plugins/rust-sdk.md](docs/plugins/rust-sdk.md) shows how to write the logic in Rust, with `sdk/examples/hello-module` as an example.
 - Inc 4 adds a template repo, plugin signing, index repos to publish plugins in, and the SDK docs on the wiki.
 - [Licensing](#licensing) explains what this means for plugin authors.
 

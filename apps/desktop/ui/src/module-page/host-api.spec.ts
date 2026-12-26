@@ -361,6 +361,28 @@ describe('hostApi in the settings dialog', () => {
 		await expect(refused).rejects.toMatchObject({ kind: 'wrongPayload', message: 'too much' });
 	});
 
+	it('passes Escape on, unless the module has a use for it', async () => {
+		document.body.innerHTML = '<input id="menu" /><input id="list" /><input id="plain" />';
+		const place = (id: string) => document.querySelector(`#${id}`)!;
+		place('menu').addEventListener('keydown', (event) => event.preventDefault());
+		place('list').addEventListener('keydown', (event) => event.stopPropagation());
+		const press = (id: string, key: string) =>
+			place(id).dispatchEvent(
+				new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+			);
+
+		press('menu', 'Escape');
+		press('list', 'Escape');
+		press('plain', 'Enter');
+		await settled();
+		expect(requests).toEqual([]);
+		press('plain', 'Escape');
+
+		const [request] = await asked(1);
+		expect(request).toEqual({ id: request.id, kind: 'escape' });
+		document.body.innerHTML = '';
+	});
+
 	it('says that something is not saved', async () => {
 		settingsApi.settings.setUnsaved(true);
 

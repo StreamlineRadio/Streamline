@@ -155,11 +155,25 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
 		}
 	};
 
+	/** The dialog around the page hears nothing of a key in it. */
+	function passEscapeOn() {
+		window.addEventListener('keydown', (event) => {
+			if (event.key !== 'Escape') return;
+			// After the module, which may close a menu or a dialog of its own with it.
+			setTimeout(() => {
+				if (!event.defaultPrevented) send(++lastId, { kind: 'escape' });
+			});
+		});
+	}
+
 	async function connect({ instanceId, language, theme, settings }: Connected): Promise<Api> {
 		applyTheme(theme);
+		if (settings) {
+			settingValues = settings;
+			passEscapeOn();
+		}
 		const texts = await loadTexts(language);
 		if (texts.language) document.documentElement.lang = texts.language;
-		if (settings) settingValues = settings;
 		const own = inEveryPage({ instanceId, language, text: texts.text });
 		return { ...own, ...(settings ? inSettings : inWindow) } as Api;
 	}

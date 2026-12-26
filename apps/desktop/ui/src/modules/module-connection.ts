@@ -162,6 +162,8 @@ export class ModuleConnection {
 				return this.#settingSaves.add(request, tell);
 			case 'setUnsaved':
 				return settings.setUnsaved(request.unsaved);
+			case 'escape':
+				return settings.close();
 			default:
 				return refuseHere(request, tell);
 		}
@@ -181,6 +183,7 @@ export class ModuleConnection {
 				return this.#meters?.take(request, tell);
 			case 'saveSetting':
 			case 'setUnsaved':
+			case 'escape':
 				return refuseHere(request, tell);
 			default:
 				return this.#songDrags?.take(request, tell);

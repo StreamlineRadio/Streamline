@@ -195,7 +195,8 @@ describe('ModuleFrame', () => {
 					return Object.fromEntries(values);
 				},
 				save: vi.fn(async () => null),
-				setUnsaved: vi.fn()
+				setUnsaved: vi.fn(),
+				close: vi.fn()
 			};
 			const { rerender } = render(ModuleFrame, {
 				windowId: MODULE_ID,
@@ -241,32 +242,6 @@ describe('ModuleFrame', () => {
 
 			expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(false);
 		});
-
-		it('passes Escape on to the dialog, only from a page with the focus', async () => {
-			const { frame } = renderInSettings();
-			const onkeydown = vi.fn<(event: KeyboardEvent) => void>();
-			window.addEventListener('keydown', onkeydown);
-
-			await says(frame, 'escaped');
-			expect(onkeydown).not.toHaveBeenCalled();
-			vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
-			await says(frame, 'escaped');
-
-			window.removeEventListener('keydown', onkeydown);
-			expect(onkeydown.mock.calls.map(([{ key }]) => key)).toEqual(['Escape']);
-		});
-	});
-
-	it('keeps an Escape in a window to itself', async () => {
-		const { frame } = renderFrame();
-		const onkeydown = vi.fn();
-		window.addEventListener('keydown', onkeydown);
-		vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
-
-		await says(frame, 'escaped');
-
-		window.removeEventListener('keydown', onkeydown);
-		expect(onkeydown).not.toHaveBeenCalled();
 	});
 
 	// It would take the moves of the pointer from the window that the user drags over it.

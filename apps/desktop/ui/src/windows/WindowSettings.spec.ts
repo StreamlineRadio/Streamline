@@ -346,8 +346,9 @@ describe('WindowSettings', () => {
 		const frame = () => screen.getByTitle('page');
 		const question = () => screen.queryByRole('dialog', { name: 'Not everything is saved' });
 		const button = (name: string) => screen.getByRole('button', { name });
-		const tabFrom = (from: Element | null) =>
-			fireEvent.focus(frame().parentElement!.nextElementSibling!, { relatedTarget: from });
+		/** The focus gets to the place after the page. */
+		const passPage = () => fireEvent.focus(frame().parentElement!.nextElementSibling!);
+		const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 		it('has the height that the module asked for, below the settings and above the message', () => {
 			open({ page });
@@ -407,6 +408,7 @@ describe('WindowSettings', () => {
 
 		it.each([
 			['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })],
+			['Escape in the page', () => onPage.close()],
 			['the close button', () => fireEvent.click(button('Close'))]
 		])(
 			'asks before it closes with %s while the page has something unsaved',
@@ -468,17 +470,22 @@ describe('WindowSettings', () => {
 		it('takes Tab from the page to the button after it, and back into the page', async () => {
 			open({ page });
 
-			await tabFrom(frame());
+			await passPage();
 			expect(button('Make this the default')).toHaveFocus();
 
-			await tabFrom(button('Make this the default'));
+			await fireEvent.keyDown(button('Make this the default'), { key: 'Tab', shiftKey: true });
+			await passPage();
 			expect(frame()).toHaveFocus();
+
+			await settled();
+			await passPage();
+			expect(button('Make this the default')).toHaveFocus();
 		});
 
 		it('takes Tab from the page to the start of the dialog when nothing comes after it', async () => {
 			open({ page, settings: [sharedSetting] });
 
-			await tabFrom(null);
+			await passPage();
 
 			expect(button('Close')).toHaveFocus();
 		});

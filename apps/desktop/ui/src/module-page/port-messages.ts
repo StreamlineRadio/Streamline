@@ -40,9 +40,11 @@ export type PageQuestion =
 	/** A meter has no place yet when it starts. */
 	| { kind: 'moveMeter'; place: MeterPlace }
 	| { kind: 'hideMeter' }
-	/** The last two are of the page in the settings dialog, which has no toasts, songs or meters. */
+	/** The last three are of the page in the settings dialog, which has no toasts, songs or meters. */
 	| { kind: 'saveSetting'; key: string; value: SettingValue }
-	| { kind: 'setUnsaved'; unsaved: boolean };
+	| { kind: 'setUnsaved'; unsaved: boolean }
+	/** The user pressed Escape there, and the module had no use for it. */
+	| { kind: 'escape' };
 
 /** Where a meter is in the page. */
 export interface MeterPlace {
@@ -172,6 +174,7 @@ function isPageRequest(data: unknown): data is PageRequest {
 		case 'takeSongs':
 		case 'stopTakingSongs':
 		case 'hideMeter':
+		case 'escape':
 			return true;
 		default:
 			return false;

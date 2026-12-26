@@ -149,6 +149,7 @@ describe('ModuleConnection', () => {
 	describe('in the settings dialog', () => {
 		const save = vi.fn<PageSettings['save']>();
 		const setUnsaved = vi.fn();
+		const close = vi.fn();
 		let dialogPage: Page;
 		const saveSetting = (id: number, value: number): PageRequest => ({
 			id,
@@ -160,7 +161,8 @@ describe('ModuleConnection', () => {
 		beforeEach(async () => {
 			save.mockReset().mockResolvedValue(undefined);
 			setUnsaved.mockReset();
-			dialogPage = new Page({ values: { fade: 3 }, save, setUnsaved });
+			close.mockReset();
+			dialogPage = new Page({ values: { fade: 3 }, save, setUnsaved, close });
 			await settled();
 		});
 
@@ -226,12 +228,29 @@ describe('ModuleConnection', () => {
 		});
 
 		it('refuses a window the settings', async () => {
-			await page.sends(saveSetting(1, 5), { id: 2, kind: 'setUnsaved', unsaved: true });
+			await page.sends(
+				saveSetting(1, 5),
+				{ id: 2, kind: 'setUnsaved', unsaved: true },
+				{ id: 3, kind: 'escape' }
+			);
 
-			for (const id of [1, 2]) {
+			for (const id of [1, 2, 3]) {
 				expect(page.about(id)).toEqual([{ kind: 'refused', id, error: { kind: 'unsupported' } }]);
 			}
 			expect(save).not.toHaveBeenCalled();
+		});
+
+		it('closes the dialog on Escape, with what was said before it', async () => {
+			const told: string[] = [];
+			setUnsaved.mockImplementation((unsaved) => told.push(unsaved ? 'unsaved' : 'saved'));
+			close.mockImplementation(() => told.push('close'));
+
+			await dialogPage.sends(
+				{ id: 1, kind: 'setUnsaved', unsaved: true },
+				{ id: 2, kind: 'escape' }
+			);
+
+			expect(told).toEqual(['unsaved', 'close']);
 		});
 
 		it('forgets what was unsaved when the page opens again', async () => {

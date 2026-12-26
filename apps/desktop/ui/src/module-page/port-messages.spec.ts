@@ -43,7 +43,8 @@ describe('the requests of a page', () => {
 		{ id: 8, kind: 'saveSetting', key: 'fade', value: 0.5 },
 		{ id: 8, kind: 'saveSetting', key: 'titles', value: false },
 		{ id: 8, kind: 'saveSetting', key: 'greeting', value: '' },
-		{ id: 9, kind: 'setUnsaved', unsaved: true }
+		{ id: 9, kind: 'setUnsaved', unsaved: true },
+		{ id: 9, kind: 'escape' }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});

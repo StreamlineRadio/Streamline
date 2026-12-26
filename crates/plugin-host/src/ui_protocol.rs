@@ -127,6 +127,13 @@ pub fn respond(
     }
 }
 
+/// Whether a URL with this path asks for a page of a module, and not for a file.
+pub fn is_page(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(module_id, page)| !module_id.is_empty() && matches!(page, "" | SETTINGS))
+}
+
 enum Asked {
     PageScript,
     /// With the file that it starts with.

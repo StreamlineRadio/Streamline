@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { packBackgroundModule, SETTINGS_OF_EVERY_KIND } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' };
-/** The module that only a debug build has, with a setting of every kind. */
-const TEST_MODULE = 'com.example.settings';
+const TEST_MODULE = 'test.settings';
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const NUMBER_ERROR = 'Enter a number from 0 to 60, in steps of 0.5.';
@@ -57,16 +59,24 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		);
 	};
 
-	/** What a window of the module says it has. */
-	const shownIn = (windowId: string) =>
-		run<string[]>(
-			`return [...document.querySelectorAll('[data-window-id="' + arguments[0] + '"] ul li')]
-				.map((line) => line.textContent.trim());`,
-			windowId
-		);
+	/** The settings as the logic of the module reads them in this window. */
+	const readIn = async (windowId: string) =>
+		JSON.parse(
+			await rpc<string>('module_rpc', {
+				windowId,
+				instanceId: windowId,
+				interface: 'test:background@1',
+				method: 'act',
+				payload: { what: 'settings', text: '' }
+			})
+		) as Record<string, unknown>;
 
-	const waitForLine = (windowId: string, line: string) =>
-		waitUntil(`"${line}" in ${windowId}`, async () => (await shownIn(windowId)).includes(line));
+	const waitForSetting = (windowId: string, key: string, value: unknown) =>
+		waitUntil(
+			`${key} to be ${value} in ${windowId}`,
+			async () => (await readIn(windowId))[key] === value,
+			SHELL_TIMEOUT_MS
+		);
 
 	/** The control of the dialog with this label, and what a screen reader says about it. */
 	const control = (label: string) =>
@@ -165,6 +175,11 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			const file = path.join(app.dataDir, 'settings.slplugin');
+			const ui = { 'index.js': 'export const mount = () => {};' };
+			const settings = SETTINGS_OF_EVERY_KIND;
+			await writeFile(file, packBackgroundModule(TEST_MODULE, 'Settings', ui, { settings }));
+			await app.inspect.call('load_module', { path: file });
 			await rpc('layout_save', {
 				layout: {
 					id: 'e2e',
@@ -177,7 +192,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			});
 			await app.ui.reload();
 			await ignoreFocusLossOfTheSystem(app);
-			await waitForLine('settings-b', 'A number: 10');
+			await waitForSetting('settings-b', 'number', 10);
 		},
 		{ timeout: 120_000 }
 	);
@@ -261,7 +276,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 
 		await app.ui.press(KEYS.enter);
 
-		await waitForLine('settings-a', 'A number: 12.5');
+		await waitForSetting('settings-a', 'number', 12.5);
 		assert.equal((await control('A number')).value, '12.5');
 		const after = await measureDialog();
 		for (const [part, place] of Object.entries(before)) {
@@ -271,17 +286,17 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await focus('A text');
 		await typeOver('Hi there');
 		await app.ui.press(KEYS.tab);
-		await waitForLine('settings-a', 'A text: Hi there');
+		await waitForSetting('settings-a', 'text', 'Hi there');
 
 		await app.ui.click(`${DIALOG} option[value="second"]`);
-		await waitForLine('settings-a', 'A choice: second');
+		await waitForSetting('settings-a', 'choice', 'second');
 
 		await waitUntil('the values on disk', async () => {
 			const saved = (await settingsOfWindows())['settings-a'];
 			return saved.number === 12.5 && saved.text === 'Hi there' && saved.choice === 'second';
 		});
 		assert.deepEqual((await settingsOfWindows())['settings-b'], {});
-		assert.ok((await shownIn('settings-b')).includes('A number: 10'));
+		assert.equal((await readIn('settings-b')).number, 10);
 	});
 
 	it('saves what was typed when Escape closes the dialog on the field', async () => {
@@ -291,7 +306,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 
 		await closeDialog();
 
-		await waitForLine('settings-a', 'A text: Bye');
+		await waitForSetting('settings-a', 'text', 'Bye');
 		await waitUntil(
 			'the text on disk',
 			async () => (await settingsOfWindows())['settings-a'].text === 'Bye'
@@ -349,10 +364,10 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 
 		await clickButton('Use for all windows');
 
-		await waitForLine('settings-b', 'A number: 30');
-		await waitForLine('settings-b', 'A choice: second');
-		await waitForLine('settings-b', 'A text: Bye');
-		await waitForLine('settings-a', 'A number: 30');
+		await waitForSetting('settings-b', 'number', 30);
+		await waitForSetting('settings-b', 'choice', 'second');
+		await waitForSetting('settings-b', 'text', 'Bye');
+		await waitForSetting('settings-a', 'number', 30);
 		await waitUntil('no window to have a value of its own', async () => {
 			const saved = await settingsOfWindows();
 			return Object.keys(saved['settings-a']).length === 0;
@@ -367,7 +382,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		});
 		await app.ui.reload();
 		await ignoreFocusLossOfTheSystem(app);
-		await waitForLine('settings-b', 'A number: 5');
+		await waitForSetting('settings-b', 'number', 5);
 		await openDialog();
 		await focus('A text');
 		await typeOver('Default');
@@ -378,8 +393,8 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			const { [TEST_MODULE]: saved } = await rpc<Record<string, string>>('window_defaults');
 			return (JSON.parse(saved) as { text?: string }).text === 'Default';
 		});
-		await waitForLine('settings-b', 'A text: Default');
-		assert.ok((await shownIn('settings-b')).includes('A number: 5'));
+		await waitForSetting('settings-b', 'text', 'Default');
+		assert.equal((await readIn('settings-b')).number, 5);
 	});
 
 	/** As after an update of a module, which narrowed what its settings take. */
@@ -391,12 +406,12 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await app.ui.reload();
 		await ignoreFocusLossOfTheSystem(app);
 
-		await waitForLine('settings-b', 'A number: 30');
-		assert.deepEqual(await shownIn('settings-b'), [
-			'A switch: false',
-			'A number: 30',
-			'A choice: second',
-			'A text: Default'
-		]);
+		await waitForSetting('settings-b', 'number', 30);
+		assert.deepEqual(await readIn('settings-b'), {
+			switch: false,
+			number: 30,
+			choice: 'second',
+			text: 'Default'
+		});
 	});
 });

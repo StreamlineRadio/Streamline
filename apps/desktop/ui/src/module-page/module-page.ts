@@ -39,13 +39,6 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	refuseOtherDrags();
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
-	window.addEventListener('keydown', (event) => {
-		if (event.key !== 'Escape') return;
-		// After the module, which may close a menu or a dialog of its own with it.
-		setTimeout(() => {
-			if (!event.defaultPrevented) tell('escaped');
-		});
-	});
 	const { port1: port, port2: portOfHost } = new MessageChannel();
 	const entryUrl = new URL(entry, document.baseURI).href;
 	// It is one of the two: that of a window or of the settings dialog, as the script expects.

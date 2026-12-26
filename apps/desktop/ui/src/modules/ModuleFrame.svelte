@@ -89,11 +89,6 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
-		} else if (data.event === 'escaped') {
-			// It hears nothing of a key either. Only the dialog around the page has a use for this one.
-			if (settings && document.activeElement === frame) {
-				frame.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-			}
 		} else {
 			progress = data.event;
 		}

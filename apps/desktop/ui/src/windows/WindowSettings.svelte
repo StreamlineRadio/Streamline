@@ -59,7 +59,8 @@
 			}
 			if (!(await save(onchange(key, value)))) throw new Error('the setting is not saved');
 		},
-		setUnsaved: (unsaved) => (pageHasUnsaved = unsaved)
+		setUnsaved: (unsaved) => (pageHasUnsaved = unsaved),
+		close
 	};
 
 	/** Whether the save worked. */
@@ -106,17 +107,25 @@
 		else void save(action?.());
 	}
 
+	let hearsKey = false;
+	/** The key moves the focus right after this. */
+	function hearKey() {
+		hearsKey = true;
+		setTimeout(() => (hearsKey = false));
+	}
+
 	/**
 	 * The place after the page, where Tab comes out of it. The dialog hears nothing of a key in a
-	 * frame, so without this the focus would go on to what is behind the dialog. Whoever comes from
-	 * the other side goes into the page.
+	 * frame, so without this the focus would go on to what is behind the dialog. With a key that it
+	 * does hear, the user comes from the other side and goes into the page. The event doesn't tell:
+	 * for WebKitGTK the focus often comes from what had it before the page.
 	 */
 	function passPage(event: FocusEvent) {
 		const place = event.currentTarget as HTMLElement;
 		const dialog = place.closest<HTMLElement>('[role="dialog"]');
 		if (!dialog) return;
 		const frame = pageFrame();
-		if (event.relatedTarget && event.relatedTarget !== frame) {
+		if (hearsKey) {
 			(frame ?? pageArea?.querySelector('button'))?.focus();
 		} else {
 			const buttons = Array.from(dialog.querySelectorAll('button'));
@@ -135,6 +144,8 @@
 
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
+
+<svelte:window onkeydowncapture={hearKey} />
 
 <Modal
 	title={m.window_settings()}
@@ -165,7 +176,10 @@
 						focusOnShow={index === 0 ? focusOnShow : undefined}
 					/>
 				{:else}
-					<label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100">
+					<!-- `relative` keeps the hidden input here, so the dialog scrolls to it when it gets the focus. -->
+					<label
+						class="relative flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100"
+					>
 						<input
 							type="checkbox"
 							role="switch"

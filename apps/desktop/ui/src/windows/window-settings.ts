@@ -50,6 +50,8 @@ export interface PageSettings {
 	save(key: string, value: unknown): Promise<unknown>;
 	/** Whether the page has something that the user would lose. */
 	setUnsaved(unsaved: boolean): void;
+	/** Closes the dialog, or asks first, like its own close button. */
+	close(): void;
 }
 
 /** What the content of a module window can read and save. */

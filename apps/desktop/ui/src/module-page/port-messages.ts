@@ -1,11 +1,18 @@
-import type { CoverSize, ModuleToast, SongDrag, SongDragPoint } from '@streamline/components';
+import type {
+	CoverSize,
+	ModuleToast,
+	SongDrag,
+	SongDragPoint,
+	StateSource
+} from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
+import type { Rect } from '../windows/geometry';
 
 /**
  * What the page of a module asks the window around it, over the port that only they have. The page
- * chooses the id, and the answer has the same one. What it says later about a subscription, a toast
- * or a drag has the id that this started with.
+ * chooses the id, and the answer has the same one. What it says later about a subscription, a toast,
+ * a drag or a meter has the id that this started with.
  */
 export type PageRequest = { id: number } & PageQuestion;
 
@@ -26,7 +33,18 @@ export type PageQuestion =
 	| { kind: 'dropSongs'; at: SongDragPoint }
 	| { kind: 'cancelSongs' }
 	| { kind: 'takeSongs' }
-	| { kind: 'stopTakingSongs' };
+	| { kind: 'stopTakingSongs' }
+	| { kind: 'showMeter'; source: StateSource }
+	/** A meter has no place yet when it starts. */
+	| { kind: 'moveMeter'; place: MeterPlace }
+	| { kind: 'hideMeter' };
+
+/** Where a meter is in the page. */
+export interface MeterPlace {
+	box: Rect;
+	/** The part of it that the page shows, for example when it is halfway out of a list. */
+	shown: Rect | null;
+}
 
 export type HostMessage =
 	/** The first one. Whatever else a page has to know from its start goes in here. */
@@ -67,16 +85,34 @@ export function readRequest(data: unknown): PageRequest | undefined {
 
 const isText = (value: unknown) => typeof value === 'string';
 
+/** In pixels. Browsers lay nothing out past this, and a calculation with it stays exact. */
+const FARTHEST = 2 ** 25;
+
+const isCoordinate = (value: unknown) => typeof value === 'number' && Math.abs(value) <= FARTHEST;
+
+function isRect(data: unknown): data is Rect {
+	const { x, y, width, height } = (data ?? {}) as Record<string, unknown>;
+	const isLength = (value: unknown) => isCoordinate(value) && (value as number) >= 0;
+	return isCoordinate(x) && isCoordinate(y) && isLength(width) && isLength(height);
+}
+
+function isMeterPlace(data: unknown): data is MeterPlace {
+	const { box, shown } = (data ?? {}) as Record<string, unknown>;
+	return isRect(box) && (shown === null || isRect(shown));
+}
+
+function isStateSource(data: unknown): data is StateSource {
+	const source = (data ?? {}) as Record<string, unknown>;
+	return isText(source.instance) && isText(source.interface);
+}
+
 /** As the library has them. So a drag takes nothing else to another module. */
 const isSongId = (value: unknown) => isText(value) && /^[0-9a-f]{32}$/.test(value as string);
 
 function isSongDragPoint(data: unknown): data is SongDragPoint {
 	const { x, y, shift, copy } = (data ?? {}) as Record<string, unknown>;
 	return (
-		Number.isFinite(x) &&
-		Number.isFinite(y) &&
-		typeof shift === 'boolean' &&
-		typeof copy === 'boolean'
+		isCoordinate(x) && isCoordinate(y) && typeof shift === 'boolean' && typeof copy === 'boolean'
 	);
 }
 
@@ -102,6 +138,10 @@ function isPageRequest(data: unknown): data is PageRequest {
 		case 'moveSongs':
 		case 'dropSongs':
 			return isSongDragPoint(request.at);
+		case 'showMeter':
+			return isStateSource(request.source);
+		case 'moveMeter':
+			return isMeterPlace(request.place);
 		case 'acknowledge':
 		case 'unsubscribe':
 		case 'closeToast':
@@ -109,6 +149,7 @@ function isPageRequest(data: unknown): data is PageRequest {
 		case 'cancelSongs':
 		case 'takeSongs':
 		case 'stopTakingSongs':
+		case 'hideMeter':
 			return true;
 		default:
 			return false;

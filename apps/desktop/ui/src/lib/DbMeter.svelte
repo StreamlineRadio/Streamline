@@ -1,46 +1,24 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { FLOOR_DB, PeakHold, shareOf, toDb, type ChannelLevels } from '../meters/levels';
 
-	const FLOOR_DB = -60;
-	const CLIPPING_DB = -0.1;
-	const PEAK_HOLD_MS = 2000;
-	const PEAK_DECAY_DB_PER_SECOND = 10;
+	let { peak, rmsLevels }: { peak: ChannelLevels; rmsLevels: ChannelLevels } = $props();
 
-	type Levels = readonly [left: number, right: number];
-
-	let { peak, rmsLevels }: { peak: Levels; rmsLevels: Levels } = $props();
-
-	/** The marker of each channel: the highest level of its bar, held, then falling. In dB. */
+	/** The marker of each channel. In dB. */
 	let heldDb = $state([FLOOR_DB, FLOOR_DB]);
 	let isClipping = $state([false, false]);
 
-	const toDb = (linear: number) =>
-		linear > 0 ? Math.max(FLOOR_DB, 20 * Math.log10(linear)) : FLOOR_DB;
-	const dbToPercent = (db: number) => Math.min(100, ((db - FLOOR_DB) / -FLOOR_DB) * 100);
-	const toPercent = (linear: number) => dbToPercent(toDb(linear));
+	const toPercent = (db: number) => shareOf(db) * 100;
 
 	onMount(() => {
-		const heldAt = [0, 0];
-		const clippedAt = [-Infinity, -Infinity];
-		let previousFrame: number | null = null;
+		const holds = [new PeakHold(), new PeakHold()];
 		let animationFrameId = 0;
 
 		const frame = (now: number) => {
-			const elapsedSeconds = previousFrame === null ? 0 : (now - previousFrame) / 1000;
-			previousFrame = now;
-			for (const channel of [0, 1]) {
-				const barDb = toDb(rmsLevels[channel]);
-				if (barDb >= heldDb[channel]) {
-					heldDb[channel] = barDb;
-					heldAt[channel] = now;
-				} else if (now - heldAt[channel] > PEAK_HOLD_MS) {
-					heldDb[channel] = Math.max(
-						FLOOR_DB,
-						heldDb[channel] - PEAK_DECAY_DB_PER_SECOND * elapsedSeconds
-					);
-				}
-				if (toDb(peak[channel]) >= CLIPPING_DB) clippedAt[channel] = now;
-				isClipping[channel] = now - clippedAt[channel] <= PEAK_HOLD_MS;
+			for (const [channel, hold] of holds.entries()) {
+				const picture = hold.next(now, rmsLevels[channel], peak[channel]);
+				heldDb[channel] = picture.heldDb;
+				isClipping[channel] = picture.isClipping;
 			}
 			animationFrameId = requestAnimationFrame(frame);
 		};
@@ -55,7 +33,7 @@
 			<div class="absolute inset-0 bg-primary-800"></div>
 			<div
 				class="meter-fill absolute inset-0"
-				style="clip-path: inset({100 - toPercent(rmsLevels[channel])}% 0 0 0)"
+				style="clip-path: inset({100 - toPercent(toDb(rmsLevels[channel]))}% 0 0 0)"
 			></div>
 			<div class="meter-segments pointer-events-none absolute inset-0"></div>
 			<div
@@ -63,7 +41,7 @@
 					'meter-peak absolute right-0 left-0 h-0.5 rounded-sm',
 					isClipping[channel] ? 'peak-clipping' : 'bg-primary-300'
 				]}
-				style="bottom: calc({dbToPercent(heldDb[channel])}% - 1px)"
+				style="bottom: calc({toPercent(heldDb[channel])}% - 1px)"
 			></div>
 		</div>
 	{/each}

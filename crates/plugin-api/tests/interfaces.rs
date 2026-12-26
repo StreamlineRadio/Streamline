@@ -262,6 +262,15 @@ fn a_now_playing_source_only_shows_state() {
 }
 
 #[test]
+fn the_master_only_shows_its_level() {
+    let master = interfaces::master();
+
+    assert_eq!(master.commands().count(), 0);
+    assert_fields(&master, true, &[("level", FieldType::Json)]);
+    assert_eq!(interfaces::MASTER_INSTANCE, "master");
+}
+
+#[test]
 fn the_app_has_these_under_the_names_in_a_manifest() {
     let all = interfaces::all().map(|(interface, _)| interface.to_string());
 
@@ -270,7 +279,8 @@ fn the_app_has_these_under_the_names_in_a_manifest() {
         [
             interfaces::DECK,
             interfaces::NOW_PLAYING_SOURCE,
-            interfaces::LIBRARY
+            interfaces::LIBRARY,
+            interfaces::MASTER
         ]
     );
     assert_eq!(
@@ -278,7 +288,8 @@ fn the_app_has_these_under_the_names_in_a_manifest() {
         [
             "streamline:deck@1",
             "streamline:now-playing-source@1",
-            "streamline:library@1"
+            "streamline:library@1",
+            "streamline:master@1"
         ]
     );
     let package = |wit: &'static str| wit.lines().next().unwrap();

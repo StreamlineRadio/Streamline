@@ -8,6 +8,7 @@ import type {
 } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
+import { Meters } from './meters';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
 import { dragSongsOut } from './song-drags';
 import type { Texts } from './texts';
@@ -37,6 +38,8 @@ export function connectHostApi(
 		if (request === undefined) throw hostError({ kind: 'tooLarge' });
 		port.postMessage(request);
 	}
+
+	const meters = new Meters(send);
 
 	const ask = (question: PageQuestion) =>
 		new Promise<unknown>((resolve, reject) => {
@@ -108,6 +111,7 @@ export function connectHostApi(
 				}
 			};
 		},
+		showMeter: (element, source) => meters.show(++lastId, element, source),
 		async coverArt(songId, size) {
 			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
 			return jpeg && new Blob([jpeg], { type: 'image/jpeg' });
@@ -136,6 +140,8 @@ export function connectHostApi(
 				case 'refused':
 					if (listeners.delete(data.id)) {
 						console.error('hostApi.state.subscribe was refused', hostError(data.error));
+					} else if (meters.forget(data.id)) {
+						console.error('hostApi.showMeter was refused', hostError(data.error));
 					} else {
 						take(data.id)?.reject(hostError(data.error));
 					}

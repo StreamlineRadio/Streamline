@@ -1,7 +1,8 @@
 import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { StoreMessage, StoreUpdate } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
+import { MeterCanvas } from '../meters/meter-canvas';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import { ModuleConnection } from './module-connection';
@@ -31,6 +32,8 @@ class Page {
 	port!: MessagePort;
 	received: HostMessage[] = [];
 	readonly showToast = vi.fn();
+	readonly meterCanvas = new MeterCanvas();
+	readonly frame = document.createElement('iframe');
 	readonly connection: ModuleConnection;
 	readonly #connected = new Set<() => void>();
 
@@ -41,13 +44,14 @@ class Page {
 				return () => this.#connected.delete(listener);
 			}
 		} as unknown as HostStore;
-		const { showToast } = this;
+		const { showToast, meterCanvas } = this;
 		this.connection = new ModuleConnection({
 			windowId: 'window-1',
 			instanceId: 'com.alice.jingles',
 			store,
 			showToast,
-			frame: () => undefined
+			meterCanvas,
+			frame: () => this.frame
 		});
 		this.open();
 	}
@@ -353,6 +357,132 @@ describe('ModuleConnection', () => {
 			await page.sends(subscribe(2));
 			expect(page.about(2)).toEqual([]);
 			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(17);
+		});
+	});
+
+	describe('meters', () => {
+		const showMeter = (id: number, instance = 'deck-a', name = DECK): PageRequest => ({
+			id,
+			kind: 'showMeter',
+			source: { instance, interface: name }
+		});
+		const level = (loudness: number) => ({
+			peak: [loudness, loudness],
+			rms: [loudness, loudness]
+		});
+		const refused = (id: number, kind: string) => [{ kind: 'refused', id, error: { kind } }];
+		const place = { box: { x: 1, y: 2, width: 12, height: 80 }, shown: null };
+
+		/** What the host sends over the channel of the last subscription. */
+		function hostSends(update: Partial<StoreUpdate>) {
+			const channel = commands.moduleSubscribe.mock.lastCall![3];
+			channel.onmessage({ messages: [], live: [], ...update });
+		}
+		const snapshot = (levels: Record<string, unknown>): StoreMessage => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 1,
+			entries: Object.entries(levels).map(([instance, shown]) => ({
+				instance,
+				interface: DECK,
+				state: { level: shown }
+			}))
+		});
+
+		let add: MockInstance<MeterCanvas['add']>;
+		let drawLevels: MockInstance<MeterCanvas['drawLevels']>;
+		const takeOff = vi.fn();
+		const meters = () => add.mock.calls.map(([meter]) => meter);
+
+		beforeEach(() => {
+			takeOff.mockClear();
+			add = vi.spyOn(page.meterCanvas, 'add').mockReturnValue(takeOff);
+			drawLevels = vi.spyOn(page.meterCanvas, 'drawLevels');
+		});
+
+		it('go on the canvas once the host lets the module read the level', async () => {
+			await page.sends(showMeter(1), showMeter(2, 'deck-b'), { id: 1, kind: 'moveMeter', place });
+			expect(commands.moduleSubscribe).toHaveBeenCalledExactlyOnceWith(
+				'window-1',
+				expect.any(Number),
+				[DECK],
+				expect.any(FakeChannel)
+			);
+			expect(add).not.toHaveBeenCalled();
+
+			hostSends({ messages: [snapshot({ 'deck-a': level(0.5) })] });
+
+			expect(meters()).toEqual([
+				{ frame: page.frame, place, level: level(0.5) },
+				expect.objectContaining({ level: level(0) })
+			]);
+			expect(commands.moduleAck).toHaveBeenCalledOnce();
+			expect(page.about(1)).toEqual([]);
+		});
+
+		it('follow the levels, and show silence for an instance that is gone', async () => {
+			await page.sends(showMeter(1));
+			hostSends({ messages: [snapshot({ 'deck-a': level(0.5) })] });
+			const [meter] = meters();
+			drawLevels.mockClear();
+
+			hostSends({
+				live: [{ instance: 'deck-a', interface: DECK, field: 'level', value: level(0.75) }]
+			});
+			expect(meter.level).toEqual(level(0.75));
+			expect(drawLevels).toHaveBeenCalledOnce();
+
+			hostSends({
+				messages: [{ kind: 'removed', epoch: 1, seq: 2, instance: 'deck-a', interface: DECK }]
+			});
+			expect(meter.level).toEqual(level(0));
+			expect(add).toHaveBeenCalledOnce();
+		});
+
+		it('move with their place in the page', async () => {
+			await page.sends(showMeter(1));
+			hostSends({ messages: [snapshot({})] });
+			const moveMeters = vi.spyOn(page.meterCanvas, 'moveMeters');
+
+			await page.sends({ id: 1, kind: 'moveMeter', place }, { id: 9, kind: 'moveMeter', place });
+
+			expect(meters()[0].place).toEqual(place);
+			expect(moveMeters).toHaveBeenCalledOnce();
+		});
+
+		it('are refused when the module may not read the interface', async () => {
+			commands.moduleSubscribe.mockRejectedValue({ kind: 'denied' });
+
+			await page.sends(showMeter(1), showMeter(2));
+
+			expect(page.about(1)).toEqual(refused(1, 'denied'));
+			expect(page.about(2)).toEqual(refused(2, 'denied'));
+			expect(add).not.toHaveBeenCalled();
+		});
+
+		it('are 32 at most', async () => {
+			await page.sends(...Array.from({ length: 33 }, (_, i) => showMeter(i + 1)));
+			expect(page.about(32)).toEqual([]);
+			expect(page.about(33)).toEqual(refused(33, 'busy'));
+
+			await page.sends({ id: 1, kind: 'hideMeter' }, showMeter(34));
+			expect(page.about(34)).toEqual([]);
+		});
+
+		it('leave the levels alone after the last one, and go with the module', async () => {
+			await page.sends(showMeter(1), showMeter(2), showMeter(3, 'mic', 'com.alice:mic@1'));
+			hostSends({ messages: [snapshot({})] });
+
+			await page.sends({ id: 1, kind: 'hideMeter' });
+			expect(commands.moduleUnsubscribe).not.toHaveBeenCalled();
+			await page.sends({ id: 2, kind: 'hideMeter' }, { id: 2, kind: 'hideMeter' });
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledOnce();
+			expect(takeOff).not.toHaveBeenCalled();
+
+			page.connection.close();
+			await settled();
+			expect(takeOff).toHaveBeenCalledOnce();
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledTimes(2);
 		});
 	});
 

@@ -3,6 +3,7 @@
 	import { IconButton } from '@streamline/components';
 	import { onMount } from 'svelte';
 	import { HostStore } from './lib/store.svelte';
+	import { MeterCanvas, setMeterCanvas } from './meters/meter-canvas';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import ModuleToasts from './windows/ModuleToasts.svelte';
@@ -12,6 +13,7 @@
 
 	const store = new HostStore();
 	const windowToasts = new WindowToasts();
+	const meterCanvas = setMeterCanvas(new MeterCanvas());
 	const foldedToasts = $derived(windowToasts.foldedIn(windowId));
 
 	onMount(() => {
@@ -23,6 +25,7 @@
 	class="relative h-screen w-screen overflow-clip bg-primary-900 text-primary-100"
 	data-window-id={windowId}
 >
+	<canvas class="absolute" aria-hidden="true" {@attach meterCanvas.attach}></canvas>
 	<ModuleWindow {windowId} {moduleId} {store} showToast={windowToasts.showIn(windowId)} />
 	<ModuleToasts
 		toasts={windowToasts.in(windowId)}

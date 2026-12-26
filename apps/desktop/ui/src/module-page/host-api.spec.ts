@@ -78,6 +78,31 @@ describe('hostApi in the page of a module', () => {
 		expect(log.mock.calls[0][1]).toMatchObject({ kind: 'denied' });
 	});
 
+	it('says in the console why it shows no meter', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.stubGlobal(
+			'IntersectionObserver',
+			class {
+				observe() {}
+				disconnect() {}
+			}
+		);
+		const source = { instance: 'deck-a', interface: DECK };
+		const hide = hostApi.showMeter(document.createElement('div'), source);
+		const [request] = await asked(1);
+		expect(request).toEqual({ id: request.id, kind: 'showMeter', source });
+
+		tell({ kind: 'refused', id: request.id, error: { kind: 'denied' } });
+		await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+		expect(log.mock.calls[0][0]).toContain('showMeter');
+		expect(log.mock.calls[0][1]).toMatchObject({ kind: 'denied' });
+
+		hide();
+		await settled();
+		expect(requests).toHaveLength(1);
+		vi.unstubAllGlobals();
+	});
+
 	it('knows its instance', () => {
 		expect(hostApi.instanceId).toBe('jingles-1');
 	});

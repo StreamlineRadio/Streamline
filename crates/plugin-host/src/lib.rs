@@ -31,6 +31,7 @@ mod module_log;
 mod module_messages;
 mod module_settings;
 mod module_state;
+mod module_texts;
 mod modules;
 mod names;
 mod offers;

@@ -135,6 +135,19 @@ interface instance {
 	id: func() -> string;
 }
 
+/// The language of the app, and the texts that the module has in it.
+interface language {
+	/// Such as `nl`: that of `hostApi.language` on the page of the module. It stays the same for as long
+	/// as the instance runs.
+	current: func() -> string;
+	/// The text with this key in `ui/messages/<language>.json` of the package, the files that the page of
+	/// the module uses too. In English when the file for the language doesn't have it, and nothing when
+	/// `en.json` doesn't have it either. The page shows the key then.
+	///
+	/// A `{name}` in it is still there. The module puts its own values in those places.
+	text: func(key: string) -> option<string>;
+}
+
 /// What the user chose for the settings in the manifest.
 interface settings {
 	record setting {
@@ -203,6 +216,7 @@ world module {
 	import state;
 	import log;
 	import instance;
+	import language;
 	import settings;
 	import timers;
 	import messages;

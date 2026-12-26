@@ -232,6 +232,7 @@ pub(crate) mod tests {
             compile_cache: Arc::new(CompileCache::new(folder.join("compiled"))),
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
+            language: "en".to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         };
         let modules =

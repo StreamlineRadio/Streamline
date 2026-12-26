@@ -51,7 +51,7 @@ ${requires.join('')}`;
 	return pack({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
-		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
+		...inUi(ui),
 		...Object.fromEntries(
 			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
 		)
@@ -84,11 +84,15 @@ export const packExample = (
 };
 
 /**
- * A `.slplugin` of a module without a window, with the logic of `dev/test-module/background`. Its
- * command `act` of `test:background@1` does whatever a test asks, such as show a message. The id has
- * to start with `test.`, because the interface is from there.
+ * A `.slplugin` of a module with the logic of `dev/test-module/background`. Its command `act` of
+ * `test:background@1` does whatever a test asks, such as show a message. The id has to start with
+ * `test.`, because the interface is from there. The module only has a window when it gets a `ui`.
  */
-export const packBackgroundModule = (moduleId: string, name: string): Buffer => {
+export const packBackgroundModule = (
+	moduleId: string,
+	name: string,
+	ui?: Record<string, string>
+): Buffer => {
 	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
 	return pack({
 		'manifest.toml': `id = "${moduleId}"
@@ -96,15 +100,20 @@ name = "${name}"
 version = "1.0.0"
 author = "E2E"
 hostApi = "^1.1.0"
-kind = "headless"
+kind = "${ui ? 'window' : 'headless'}"
 implements = ["test:background@1"]
+${ui ? '[ui]\ndefaultSize = { width = 480, height = 320 }' : ''}
 `,
 		'logic.wasm': readFileSync(
 			path.join(targetDir, 'wasm32-wasip2/release/streamline_test_background.wasm')
 		),
-		'interfaces/background.wit': readFileSync(new URL('wit/background.wit', source))
+		'interfaces/background.wit': readFileSync(new URL('wit/background.wit', source)),
+		...inUi(ui ?? {})
 	});
 };
+
+const inUi = (ui: Record<string, string>) =>
+	Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]));
 
 /** A zip that stores the files as they are. */
 const pack = (named: Record<string, string | Buffer>): Buffer => {

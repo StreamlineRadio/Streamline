@@ -100,6 +100,32 @@ impl Rig {
     }
 
     fn with_logic(module_id: &str, logic: &[u8], implements: &str, more: &str) -> Self {
+        Self::with_files(module_id, logic, implements, more, "en", &[])
+    }
+
+    /// The module without a window, in an app in this language and with these message files.
+    fn in_language(module_id: &str, language: &str, files: &[(&str, &str)]) -> Self {
+        let kind = "kind = \"headless\"\n";
+        let rig = Self::with_files(
+            module_id,
+            BACKGROUND_WASM,
+            BACKGROUND,
+            kind,
+            language,
+            files,
+        );
+        rig.wait_until_it_runs(module_id);
+        rig
+    }
+
+    fn with_files(
+        module_id: &str,
+        logic: &[u8],
+        implements: &str,
+        more: &str,
+        language: &str,
+        files: &[(&str, &str)],
+    ) -> Self {
         log();
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
@@ -126,6 +152,7 @@ impl Rig {
             compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
+            language: language.to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =
@@ -135,7 +162,7 @@ impl Rig {
              version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.1.0\"\n\
              implements = [\"{implements}\"]\n{more}"
         );
-        lifecycle.installed([package(&folder, &manifest, logic)]);
+        lifecycle.installed([package(&folder, &manifest, logic, files)]);
         Rig {
             module_id: module_id.to_owned(),
             store,
@@ -270,7 +297,12 @@ fn log() -> &'static Log {
     })
 }
 
-fn package(folder: &TempDir, manifest: &str, logic: &[u8]) -> InstalledPackage {
+fn package(
+    folder: &TempDir,
+    manifest: &str,
+    logic: &[u8],
+    more: &[(&str, &str)],
+) -> InstalledPackage {
     let path = folder.path().join("background.slplugin");
     let mut zip = ZipWriter::new(File::create(&path).unwrap());
     let mut files = vec![
@@ -280,6 +312,10 @@ fn package(folder: &TempDir, manifest: &str, logic: &[u8]) -> InstalledPackage {
     if manifest.contains("kind = \"window\"") {
         files.push(("ui/index.js", b"the window"));
     }
+    files.extend(
+        more.iter()
+            .map(|(name, content)| (*name, content.as_bytes())),
+    );
     for (name, content) in files {
         zip.start_file(name, SimpleFileOptions::default()).unwrap();
         zip.write_all(content).unwrap();
@@ -774,4 +810,48 @@ fn a_module_gets_no_files_no_network_and_no_environment() {
         rig.lifecycle.load_again(&rig.module_id);
         rig.wait_until_it_runs(&rig.module_id);
     }
+}
+
+const ENGLISH: (&str, &str) = (
+    "ui/messages/en.json",
+    r#"{ "played": "{count} songs played in {folder}", "stopped": "Stopped" }"#,
+);
+const DUTCH: (&str, &str) = (
+    "ui/messages/nl.json",
+    r#"{ "played": "{count} nummers gespeeld uit {folder}" }"#,
+);
+
+#[test]
+fn a_module_has_its_texts_in_the_language_of_the_app() {
+    let rig = Rig::in_language("com.alice.speaks-dutch", "nl", &[ENGLISH, DUTCH]);
+    let text = |text| rig.act("text", text).unwrap();
+
+    assert_eq!(rig.act("language", "").unwrap(), "nl");
+    assert_eq!(
+        text("played count=3 folder=<b>{count}</b>"),
+        "3 nummers gespeeld uit <b>{count}</b>"
+    );
+    assert_eq!(text("played count=3"), "3 nummers gespeeld uit {folder}");
+    assert_eq!(text("stopped"), "Stopped");
+    assert_eq!(text("nowhere"), "nowhere");
+}
+
+#[test]
+fn a_module_without_a_file_for_the_language_still_knows_which_one_it_is() {
+    let rig = Rig::in_language("com.alice.speaks-english", "nl", &[ENGLISH]);
+
+    assert_eq!(rig.act("language", "").unwrap(), "nl");
+    assert_eq!(
+        rig.act("text", "played count=3 folder=Intro").unwrap(),
+        "3 songs played in Intro"
+    );
+}
+
+#[test]
+fn a_module_without_message_files_has_the_keys() {
+    let rig = Rig::in_language("com.alice.says-nothing", "nl", &[]);
+
+    assert_eq!(rig.act("language", "").unwrap(), "nl");
+    assert_eq!(rig.act("text", "played count=3").unwrap(), "played");
+    assert_eq!(rig.log(), [""; 0]);
 }

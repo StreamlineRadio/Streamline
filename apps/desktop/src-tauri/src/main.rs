@@ -193,6 +193,7 @@ fn main() {
             compile_cache: Arc::new(CompileCache::new(paths.plugin_compile_cache())),
             tasks: runtime.handle().clone(),
             db_writer: Arc::clone(&db_writer),
+            language: ui_messages::language().to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         },
         &streamline_db::open(&paths.db()).expect("the database opens"),

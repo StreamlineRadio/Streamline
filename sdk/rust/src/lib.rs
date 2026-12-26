@@ -3,7 +3,8 @@
 //! A plugin is a type that implements [`Module`], which [`module!`] makes the logic of the crate.
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
 //! [`library`] and [`now_playing_source`]. [`generate!`] is for the commands of its own. For itself it
-//! has [`log`], [`settings`], [`timers`], [`messages`] and its [`instance_id`].
+//! has [`log`], [`settings`], [`timers`], [`messages`], its [`instance_id`], and [`text`] in the
+//! [`language`] of the user.
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.
@@ -23,6 +24,7 @@ pub mod bindings {
                 import streamline:host/state@1.0.0;
                 import streamline:host/log@1.0.0;
                 import streamline:host/instance@1.0.0;
+                import streamline:host/language@1.0.0;
                 import streamline:host/settings@1.0.0;
                 import streamline:host/timers@1.0.0;
                 import streamline:host/messages@1.0.0;
@@ -48,13 +50,18 @@ mod module;
 pub mod now_playing_source;
 pub mod settings;
 pub mod state;
+mod texts;
 pub mod timers;
 
 /// The id of this instance, as others see it: that of its window. An instance that is there for all
 /// windows of the plugin, or that has no window, has the id of the plugin.
 pub use bindings::streamline::host::instance::id as instance_id;
+/// The language of Streamline, such as `nl`: that of `hostApi.language` on the page of the plugin. It
+/// stays the same for as long as the instance runs.
+pub use bindings::streamline::host::language::current as language;
 pub use bindings::streamline::host::types::CallError;
 pub use module::Module;
+pub use texts::text;
 
 include!(concat!(env!("OUT_DIR"), "/generate.rs"));
 

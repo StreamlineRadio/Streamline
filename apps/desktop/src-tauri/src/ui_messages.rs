@@ -1,9 +1,10 @@
-//! Text the host puts on screen itself, where there is no webview to run Paraglide: the quit
-//! dialog and the name of the first-run layout. It reads the message files the UI compiles
-//! from, in the language of the OS.
+//! The language of the app, which the webviews and the logic of modules get from here, and the text
+//! the host puts on screen itself, where there is no webview to run Paraglide: the quit dialog and
+//! the name of the first-run layout. It reads the message files the UI compiles from, in the
+//! language of the OS.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 const BASE_LOCALE: &str = "en";
 
@@ -15,11 +16,26 @@ pub const MESSAGE_FILES: [(&str, &str); 2] = [
 
 type Messages = HashMap<String, serde_json::Value>;
 
+/// The language of the app, such as `nl`: the first one of the OS that the app has. It stays the
+/// same until the app quits, whatever happens to that of the OS.
+pub fn language() -> &'static str {
+    static LANGUAGE: LazyLock<&str> =
+        LazyLock::new(|| pick_locale(&sys_locale::get_locales().collect::<Vec<_>>()));
+    *LANGUAGE
+}
+
+/// Has the pages in a webview in that language too. The shell and every built-in module have a
+/// Paraglide of their own, and their `preferredLanguage` strategy reads `navigator.languages`. Left
+/// alone, that isn't always what the OS says here: WebKitGTK doesn't know LANGUAGE.
+pub fn language_script() -> String {
+    let languages = serde_json::json!([language()]);
+    format!("Object.defineProperty(navigator, 'languages', {{ value: {languages} }});")
+}
+
 /// The text under `key`, in the first of the `preferred` languages the app has. The OS gives
-/// them, best first (`sys-locale` reads LANGUAGE, LC_ALL, LC_MESSAGES, then LANG on Linux), which
-/// is close to, but not always the same as, the webview's `navigator.languages` that the UI's
-/// `preferredLanguage` strategy reads. Panics on a key the message files lack, or whose message
-/// has parameters: the tests of the callers see to that.
+/// them, best first (`sys-locale` reads LANGUAGE, LC_ALL, LC_MESSAGES, then LANG on Linux). Panics
+/// on a key the message files lack, or whose message has parameters: the tests of the callers see
+/// to that.
 pub fn text(preferred: &[String], key: &str) -> String {
     messages(pick_locale(preferred))[key]
         .as_str()

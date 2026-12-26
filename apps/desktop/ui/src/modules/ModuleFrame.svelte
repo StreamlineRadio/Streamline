@@ -68,6 +68,8 @@
 		if (settings) connection?.showSettings(settings.values);
 	});
 
+	$effect(() => settings?.setMissing(progress === 'failed'));
+
 	// The meters show once their page does.
 	$effect(() => {
 		if (progress === 'loaded' && !settings) meterCanvas.layOut();

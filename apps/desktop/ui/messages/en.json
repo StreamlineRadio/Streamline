@@ -97,6 +97,7 @@
 	"window_settings_make_default": "Make this the default",
 	"window_settings_use_for_all": "Use for all windows",
 	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_settings_page_closed": "This part is closed, because the module kept taking the keyboard.",
 	"window_settings_unsaved_title": "Not everything is saved",
 	"window_settings_unsaved_message": "Some of what you entered in this dialog isn't saved yet. If you close it, you lose that.",
 	"window_settings_keep_editing": "Keep editing",

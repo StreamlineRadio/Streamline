@@ -124,16 +124,20 @@ export class ModuleConnection {
 		this.#port?.postMessage({ kind: 'settingsChanged', values } satisfies HostMessage);
 	}
 
+	/** What the user set last in the settings dialog may still wait, and nobody would save it later. */
 	close() {
 		for (const stop of this.#stopFollowing) stop();
+		for (const { key, value } of this.#settingSaves.takeWaiting()) {
+			// The dialog says what went wrong, and logs it.
+			this.#host.settings?.save(key, value).catch(() => {});
+		}
 		this.#end();
 	}
 
 	#end() {
 		this.#port?.close();
-		this.#commands.clear();
-		this.#covers.clear();
-		this.#settingSaves.clear();
+		this.#commands.takeWaiting();
+		this.#covers.takeWaiting();
 		this.#host.settings?.setUnsaved(false);
 		this.#songDrags?.end();
 		this.#meters?.end();
@@ -294,9 +298,11 @@ class RequestQueue<Request extends PageRequest> {
 		void this.#sendNext(this.#targetOf(request));
 	}
 
-	/** Forgets the requests that are not sent yet. */
-	clear() {
+	/** The requests that are not sent yet, which it forgets. */
+	takeWaiting(): Request[] {
+		const waiting = this.#waiting.filter(({ isSent }) => !isSent);
 		this.#waiting = this.#waiting.filter(({ isSent }) => isSent);
+		return waiting.map(({ request }) => request);
 	}
 
 	async #sendNext(target: string) {

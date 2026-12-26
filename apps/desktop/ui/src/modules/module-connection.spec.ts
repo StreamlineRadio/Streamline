@@ -162,7 +162,13 @@ describe('ModuleConnection', () => {
 			save.mockReset().mockResolvedValue(undefined);
 			setUnsaved.mockReset();
 			close.mockReset();
-			dialogPage = new Page({ values: { fade: 3 }, save, setUnsaved, close });
+			dialogPage = new Page({
+				values: { fade: 3 },
+				save,
+				setUnsaved,
+				setMissing: vi.fn(),
+				close
+			});
 			await settled();
 		});
 
@@ -189,6 +195,53 @@ describe('ModuleConnection', () => {
 			answers[0]();
 			await settled();
 			expect(dialogPage.about(0)).toEqual([{ kind: 'answered', id: 0, value: null }]);
+			expect(save.mock.calls).toEqual([
+				['fade', 0],
+				['fade', 1]
+			]);
+		});
+
+		it('still saves what waits when the dialog closes, once', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2), saveSetting(3, 3));
+			expect(save.mock.calls).toEqual([['fade', 1]]);
+
+			dialogPage.connection.close();
+			dialogPage.connection.close();
+
+			const all = [
+				['fade', 1],
+				['fade', 2],
+				['fade', 3]
+			];
+			expect(save.mock.calls).toEqual(all);
+			answers.forEach((answer) => answer());
+			await settled();
+			expect(save.mock.calls).toEqual(all);
+		});
+
+		it('leaves a save that fails after the dialog closed to the dialog', async () => {
+			save.mockRejectedValue(new Error('the disk is full'));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
+
+			dialogPage.connection.close();
+			await settled();
+
+			expect(save).toHaveBeenCalledTimes(2);
+		});
+
+		it('still saves what waits when the page opens again, and 16 wait at most', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+			await dialogPage.sends(...Array.from({ length: 16 }, (_, id) => saveSetting(id, id)));
+
+			dialogPage.open();
+			await dialogPage.sends(saveSetting(50, 50));
+
+			expect(dialogPage.about(50)).toEqual([{ kind: 'refused', id: 50, error: { kind: 'busy' } }]);
+			answers[0]();
+			await settled();
 			expect(save.mock.calls).toEqual([
 				['fade', 0],
 				['fade', 1]

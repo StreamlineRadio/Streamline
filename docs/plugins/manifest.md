@@ -88,7 +88,7 @@ height = 160
 
 `height` is in pixels, from 40 to 600. The dialog keeps this room free from the start and never changes it, so nothing around your part moves. What doesn't fit scrolls in it.
 
-The package then has a `ui/settings.js` as well, also for a module without a window. [The web UI of a module](./ui.md#your-own-part-of-the-settings-dialog) says what goes in it. The values are still settings of the manifest: the app checks and keeps them, and your logic reads them as before. `form = false` needs a `[settingsPage]`.
+The package then has a `ui/settings.js` as well, also for a module without a window. [The web UI of a module](./ui.md#your-own-part-of-the-settings-dialog) says what goes in it. The values are still settings of the manifest: the app checks and keeps them, and your logic reads them as before. `form = false` needs a `[settingsPage]`. When your part can't show, because it didn't load or your module crashed, the form shows these settings in its place.
 
 ### No passwords
 

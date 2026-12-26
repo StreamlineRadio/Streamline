@@ -196,6 +196,7 @@ describe('ModuleFrame', () => {
 				},
 				save: vi.fn(async () => null),
 				setUnsaved: vi.fn(),
+				setMissing: vi.fn(),
 				close: vi.fn()
 			};
 			const { rerender } = render(ModuleFrame, {
@@ -230,6 +231,19 @@ describe('ModuleFrame', () => {
 
 			await vi.waitFor(() => expect(received).toHaveLength(2));
 			expect(received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('says that the page is missing when it does not load, or is gone, and when it is back', async () => {
+			const { frame, pageSettings } = renderInSettings();
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
+
+			await says(frame, 'opened');
+			await says(frame, 'failed');
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(true);
+
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
 		});
 
 		it('has nothing unsaved any more once the page is gone', async () => {

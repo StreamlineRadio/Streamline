@@ -214,7 +214,11 @@ A module that needs more than the form gets a second page in that dialog (`[sett
 
 The app doesn't hear Tab in a frame either. An empty stop after the page gives the focus to the next button of the dialog. Without that it goes to what is behind the dialog.
 
-In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So nothing here goes by that.
+In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So that stop doesn't go by it.
+
+A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab or has the pointer on the page. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+
+A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves.
 
 ### The windows of the app stay on the app
 

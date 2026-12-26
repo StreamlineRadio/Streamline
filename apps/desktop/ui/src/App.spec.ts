@@ -814,8 +814,63 @@ describe('App', () => {
 
 			const page = within(dialog).getByTitle<HTMLIFrameElement>(`${NOTES}: Settings`);
 			expect(page.src).toBe(`streamline-module://localhost/${NOTES}/settings`);
-			expect(page.parentElement).toHaveStyle({ height: '120px' });
+			expect(page.parentElement?.parentElement).toHaveStyle({ height: '120px' });
 		});
+
+		it.each([
+			['a window', false],
+			['one without a window', true]
+		])(
+			'are saved as the page of %s has them, also when the dialog closes before that',
+			async (_which, isHeadless) => {
+				const answers: (() => void)[] = [];
+				const slowly = () => new Promise<null>((resolve) => answers.push(() => resolve(null)));
+				const moduleId = isHeadless ? LOGGER : NOTES;
+				const instanceId = isHeadless ? LOGGER : 'notes-a';
+				await openWith({ [moduleId]: form({ pageHeight: 120, isHeadless }, isHeadless) });
+				subscriptions[0][0].onmessage([
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 1,
+						instance: instanceId,
+						interface: 'streamline:module@1',
+						changes: { moduleId, status: 'running', run: 1, instanceId }
+					}
+				]);
+				if (isHeadless) {
+					await settingsMenu();
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Notes' }));
+				} else await openSettings('A');
+				const page = await screen.findByTitle<HTMLIFrameElement>(`${moduleId}: Settings`);
+				// The places of the windows are saved by now.
+				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
+				for (let time = 0; time < 3; time++) command.mockImplementationOnce(slowly);
+				const { port1, port2 } = new MessageChannel();
+				const data = { moduleId, event: 'opened' };
+				const source = page.contentWindow;
+				window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+				for (const value of [11, 12, 13]) {
+					port1.postMessage(
+						JSON.stringify({ id: value, kind: 'saveSetting', key: 'number', value })
+					);
+				}
+				// The page sends it after what it saves, so by then all of that is here.
+				port1.postMessage(JSON.stringify({ id: 1, kind: 'escape' }));
+				await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+				expect(answers).toHaveLength(1);
+				for (let answered = 0; answered < 3; answered++) {
+					await vi.waitFor(() => expect(answers.length).toBeGreaterThan(answered));
+					answers[answered]();
+				}
+
+				const last = '{"number":13}';
+				if (isHeadless) expect(windowDefaultsMerge).toHaveBeenLastCalledWith(LOGGER, last);
+				else
+					expect(layoutUpdateInstance).toHaveBeenLastCalledWith('notes-a', { settingsJson: last });
+				port1.close();
+			}
+		);
 	});
 
 	describe('the logo in the background', () => {

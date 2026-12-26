@@ -296,7 +296,7 @@ export function mount(element, hostApi) {
 It is a page like the one in your window, in a frame of its own with the same limits. Streamline calls `mount` each time that the user opens the dialog. The dialog around it is of Streamline: the title, the X, the buttons and the settings in the form.
 
 - `settings.follow(listener)` gives the values of all your settings, by their key. It calls the listener at once, and again after every change, also one in the form. It returns the function that stops it.
-- `settings.save(key, value)` saves one, for the same window as the form does. It rejects with `wrongPayload` when the manifest doesn't have the setting or doesn't allow the value.
+- `settings.save(key, value)` saves one, for the same window as the form does. It rejects with `wrongPayload` when the manifest doesn't have the setting or doesn't allow the value. A save that you called before the dialog closed is still done.
 - `settings.setUnsaved(true)` says that something isn't saved, such as a wrong entry. Call it with `false` once that is over.
 
 There is no Save button. Save a value as soon as it is right, like the form does. While something isn't saved, Streamline asks the user before it closes the dialog. The user can then close it anyway, and what wasn't saved is lost. "Make this the default" and "Use for all windows" don't go on either, and your part gets the focus.
@@ -309,6 +309,7 @@ Keep in mind:
 - Tab goes through your controls and on to the buttons of the dialog.
 - Escape closes the dialog. If you have a use for it yourself, such as a menu that is open, call `preventDefault`. The components of [the SDK](./js-sdk.md) do that.
 - A dialog that you draw covers your own frame, and nothing outside of it.
+- Only call `focus()` while the user works in your part. Streamline takes the focus back when the user is elsewhere, and closes your part when that happens more than 5 times in a second.
 
 ## Limits
 

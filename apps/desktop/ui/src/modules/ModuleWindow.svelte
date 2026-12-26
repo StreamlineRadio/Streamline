@@ -68,6 +68,11 @@
 			})
 	);
 
+	// Without a reason there is a frame, which tells it itself.
+	$effect(() => {
+		if (stopReason) settings?.setMissing(true);
+	});
+
 	function loadAgain() {
 		commands
 			.moduleLoadAgain(windowId)

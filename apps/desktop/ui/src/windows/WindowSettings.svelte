@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton, Modal } from '@streamline/components';
-	import type { Snippet } from 'svelte';
+	import { flushSync, type Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
 	import type { CommandError } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import SettingField from './SettingField.svelte';
@@ -39,13 +40,17 @@
 	let pageHasUnsaved = $state(false);
 	let asksToClose = $state(false);
 	let pageArea = $state<HTMLElement>();
-	const shownInForm = $derived(
-		settings.filter((setting) => setting.shared === 'app' || !setting.onPage)
-	);
+	let pageIsMissing = $state(false);
+	let pageIsClosed = $state(false);
+	const isGone = $derived(pageIsMissing || pageIsClosed);
+	const hasUnsaved = $derived(pageHasUnsaved && !isGone);
+	const isOnPage = (setting: ShownSetting) => setting.shared !== 'app' && setting.onPage === true;
+	const shownInForm = $derived(settings.filter((setting) => !isOnPage(setting)));
+	const shownOnPage = $derived(settings.filter(isOnPage));
+	const inPlaceOfPage = $derived(isGone ? shownOnPage : []);
 	// Rows keep a place for the mark and the reset button whether or not they show, so one that
 	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
 	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
-	const hasRowsOfWindow = $derived(shownInForm.some((setting) => !setting.shared));
 
 	const pageSettings: PageSettings = {
 		get values() {
@@ -60,6 +65,7 @@
 			if (!(await save(onchange(key, value)))) throw new Error('the setting is not saved');
 		},
 		setUnsaved: (unsaved) => (pageHasUnsaved = unsaved),
+		setMissing: (missing) => (pageIsMissing = missing),
 		close
 	};
 
@@ -92,8 +98,6 @@
 		return save(onreset?.(key));
 	}
 
-	const pageFrame = () => pageArea?.querySelector('iframe');
-
 	// Both buttons take what the window has, which is not what a field with a wrong entry shows. So
 	// they wait, and that field gets the focus. The page of the module can have such a field too.
 	function unlessWrong(event: MouseEvent, action?: () => Promise<unknown>) {
@@ -102,50 +106,99 @@
 			event.currentTarget
 				.closest('[role="dialog"]')
 				?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
-			(pageHasUnsaved ? pageFrame() : undefined);
-		if (wrong) wrong.focus();
+			(hasUnsaved ? pageArea?.querySelector('iframe') : undefined);
+		if (wrong) focusOn(wrong);
 		else void save(action?.());
 	}
 
-	let hearsKey = false;
-	/** The key moves the focus right after this. */
-	function hearKey() {
-		hearsKey = true;
-		setTimeout(() => (hearsKey = false));
+	/** WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too. */
+	let tabHeard: KeyboardEvent | undefined;
+	let worksByTouch = false;
+	let pointerIsOnPage = false;
+
+	/** The browser moves the focus right after the key. */
+	function hearTab(event: KeyboardEvent) {
+		if (event.key !== 'Tab' && event.code !== 'Tab') return;
+		tabHeard = event;
+		setTimeout(() => {
+			if (tabHeard === event) tabHeard = undefined;
+		});
+	}
+
+	let isMovingFocus = false;
+	function focusOn(control: HTMLElement) {
+		isMovingFocus = true;
+		control.focus();
+		isMovingFocus = false;
 	}
 
 	/**
 	 * The place after the page, where Tab comes out of it. The dialog hears nothing of a key in a
-	 * frame, so without this the focus would go on to what is behind the dialog. With a key that it
-	 * does hear, the user comes from the other side and goes into the page. The event doesn't tell:
-	 * for WebKitGTK the focus often comes from what had it before the page.
+	 * frame, so without this the focus would go on to what is behind the dialog. It does hear a
+	 * Shift+Tab from the other side, which goes back into the page. The event doesn't tell: for
+	 * WebKitGTK the focus often comes from what had it before the page.
 	 */
 	function passPage(event: FocusEvent) {
 		const place = event.currentTarget as HTMLElement;
 		const dialog = place.closest<HTMLElement>('[role="dialog"]');
 		if (!dialog) return;
-		const frame = pageFrame();
-		if (hearsKey) {
-			(frame ?? pageArea?.querySelector('button'))?.focus();
-		} else {
-			const buttons = Array.from(dialog.querySelectorAll('button'));
-			const isNext = (button: HTMLElement) =>
-				place.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING;
-			(buttons.find(isNext) ?? buttons[0])?.focus();
-		}
-		// There was nothing to focus, as while the page loads.
-		if (document.activeElement === place) dialog.focus();
+		const controls = Array.from(
+			dialog.querySelectorAll<HTMLElement>('button, input, select, iframe')
+		);
+		const next = controls.findIndex(
+			(control) => place.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING
+		);
+		const before = next === -1 ? controls : controls.slice(0, next);
+		const after = next === -1 ? controls : controls.slice(next);
+		// One that doesn't show, such as a page that loads, doesn't take the focus.
+		(tabHeard?.shiftKey ? before.reverse() : after).some((control) => {
+			focusOn(control);
+			return document.activeElement === control;
+		});
+	}
+
+	/** More than this in a second, and the page has it for longer than the user. */
+	const MOST_TIMES_TAKEN = 5;
+	let timesTaken: number[] = [];
+	let focusCheck: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * A page in a frame can call `focus()` whenever it wants, and the webview allows that once the
+	 * user has pressed in it. The keyboard would then be of the page while the user works in the
+	 * dialog, or answers whether to close it. Nothing on the frame prevents it, not even `inert`, so
+	 * the focus goes back to where it was, and a page that goes on is closed. The app doesn't hear a
+	 * press in a frame, but it does know where the pointer is. It knows nothing of a touch there.
+	 */
+	function keepFocus({ target }: FocusEvent) {
+		clearTimeout(focusCheck);
+		const isByUser = !asksToClose && (tabHeard || pointerIsOnPage || worksByTouch);
+		if (!(target instanceof HTMLElement) || isMovingFocus || isByUser) return;
+		focusCheck = setTimeout(() => {
+			const frame = pageArea?.querySelector('iframe');
+			if (!frame || document.activeElement !== frame || !target.isConnected) return;
+			const now = Date.now();
+			timesTaken = [...timesTaken.filter((time) => now - time < 1000), now];
+			if (timesTaken.length > MOST_TIMES_TAKEN) {
+				console.warn('the page of a module kept taking the focus from its settings dialog');
+				flushSync(() => (pageIsClosed = true));
+			}
+			target.focus();
+		});
 	}
 
 	function close() {
-		if (pageHasUnsaved) asksToClose = true;
+		if (hasUnsaved) asksToClose = true;
 		else onclose();
 	}
 
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
 
-<svelte:window onkeydowncapture={hearKey} />
+<svelte:window
+	onkeydowncapture={hearTab}
+	onpointerdowncapture={({ pointerType }) => (worksByTouch = pointerType === 'touch')}
+	onfocusoutcapture={page && keepFocus}
+/>
 
 <Modal
 	title={m.window_settings()}
@@ -154,8 +207,54 @@
 	onClose={close}
 	actions={hasWindowSettings ? defaultButtons : undefined}
 >
+	{@render form(shownInForm, focusOnShow)}
+	{#if page}
+		<div>
+			<!-- It takes the focus when it has all settings, or the dialog would open on one of the buttons,
+			where Enter changes the default. -->
+			<div
+				bind:this={pageArea}
+				role="group"
+				aria-label={windowTitle}
+				tabindex="-1"
+				class={[
+					'relative box-content rounded border border-primary-800 focus:outline-none',
+					inPlaceOfPage.length > 0 ? 'overflow-y-auto' : 'overflow-hidden'
+				]}
+				style:height="{page.height}px"
+				onpointerenter={() => (pointerIsOnPage = true)}
+				onpointerleave={() => (pointerIsOnPage = false)}
+				{@attach shownInForm.length === 0 ? focusOnShow : undefined}
+			>
+				<div class={['relative', inPlaceOfPage.length > 0 ? 'h-28' : 'h-full']}>
+					{#if pageIsClosed}
+						<p
+							role="status"
+							class="flex h-full items-center justify-center p-4 text-center text-sm text-primary-300"
+						>
+							{m.window_settings_page_closed()}
+						</p>
+					{:else}
+						{@render page.content(pageSettings)}
+					{/if}
+				</div>
+				{#if inPlaceOfPage.length > 0}
+					<div class="px-3 pb-3">{@render form(inPlaceOfPage)}</div>
+				{/if}
+			</div>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<span tabindex="0" onfocus={passPage}></span>
+		</div>
+	{/if}
+	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
+		{saveFailed ? m.window_settings_save_failed() : ''}
+	</p>
+</Modal>
+
+{#snippet form(shown: ShownSetting[], focusFirst?: Attachment<HTMLElement>)}
+	{@const hasRowsOfWindow = shown.some((setting) => !setting.shared)}
 	<ul class="flex flex-col gap-3 empty:hidden">
-		{#each shownInForm as setting, index (setting.key)}
+		{#each shown as setting, index (setting.key)}
 			<li class="flex items-start gap-3">
 				{#if hasRowsOfWindow}
 					<span class="mt-1.5 h-2 w-2 shrink-0">
@@ -173,7 +272,7 @@
 					<SettingField
 						{setting}
 						onchange={(value) => save(onchange(setting.key, value))}
-						focusOnShow={index === 0 ? focusOnShow : undefined}
+						focusOnShow={index === 0 ? focusFirst : undefined}
 					/>
 				{:else}
 					<!-- `relative` keeps the hidden input here, so the dialog scrolls to it when it gets the focus. -->
@@ -186,7 +285,7 @@
 							class="peer sr-only"
 							checked={setting.value}
 							onchange={(event) => change(setting.key, event.currentTarget)}
-							{@attach index === 0 ? focusOnShow : undefined}
+							{@attach index === 0 ? focusFirst : undefined}
 						/>
 						<span
 							class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
@@ -210,23 +309,7 @@
 			</li>
 		{/each}
 	</ul>
-	{#if page}
-		<div>
-			<div
-				bind:this={pageArea}
-				class="relative box-content overflow-hidden rounded border border-primary-800"
-				style:height="{page.height}px"
-			>
-				{@render page.content(pageSettings)}
-			</div>
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<span tabindex="0" onfocus={passPage}></span>
-		</div>
-	{/if}
-	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
-		{saveFailed ? m.window_settings_save_failed() : ''}
-	</p>
-</Modal>
+{/snippet}
 
 {#if asksToClose}
 	<Modal

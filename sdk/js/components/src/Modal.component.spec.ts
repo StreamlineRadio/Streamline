@@ -45,6 +45,13 @@ describe('Modal', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('says that the Escape was for it, so what is around a page of a plugin leaves it alone', async () => {
+		render(Modal, { title: 'T', onClose: vi.fn(), children: childrenSnippet });
+
+		expect(await fireEvent.keyDown(window, { key: 'Escape' })).toBe(false);
+		expect(await fireEvent.keyDown(window, { key: 'Enter' })).toBe(true);
+	});
+
 	it('renders eyebrow when provided', () => {
 		const { getByText } = render(Modal, {
 			title: 'T',

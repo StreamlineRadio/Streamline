@@ -50,6 +50,7 @@
 	let pageHasUnsaved = $state(false);
 	let asksToClose = $state(false);
 	let pageArea = $state<HTMLElement>();
+	let afterPage = $state<HTMLElement>();
 	let pageIsMissing = $state(false);
 	let pageIsClosed = $state(false);
 	const isGone = $derived(pageIsMissing || pageIsClosed);
@@ -132,6 +133,7 @@
 		setTimeout(() => {
 			if (tabHeard === event) tabHeard = undefined;
 		});
+		if (event.shiftKey) goBackIntoPage();
 	}
 
 	let isMovingFocus = false;
@@ -141,29 +143,32 @@
 		isMovingFocus = false;
 	}
 
-	/**
-	 * The place after the page, where Tab comes out of it. The dialog hears nothing of a key in a
-	 * frame, so without this the focus would go on to what is behind the dialog. It does hear a
-	 * Shift+Tab from the other side, which goes back into the page. The event doesn't tell: for
-	 * WebKitGTK the focus often comes from what had it before the page.
-	 */
-	function passPage(event: FocusEvent) {
-		const place = event.currentTarget as HTMLElement;
-		const dialog = place.closest<HTMLElement>('[role="dialog"]');
-		if (!dialog) return;
+	/** Where Tab goes from the page. With nothing after it, that is the start of the dialog. */
+	function nextAfterPage() {
 		const controls = Array.from(
-			dialog.querySelectorAll<HTMLElement>('button, input, select, iframe')
+			afterPage
+				?.closest('[role="dialog"]')
+				?.querySelectorAll<HTMLElement>('button, input, select') ?? []
 		);
-		const next = controls.findIndex(
-			(control) => place.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING
-		);
-		const before = next === -1 ? controls : controls.slice(0, next);
-		const after = next === -1 ? controls : controls.slice(next);
-		// One that doesn't show, such as a page that loads, doesn't take the focus.
-		(tabHeard?.shiftKey ? before.reverse() : after).some((control) => {
-			focusOn(control);
-			return document.activeElement === control;
-		});
+		const isAfterPage = (control: HTMLElement) =>
+			afterPage!.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING;
+		return controls.find(isAfterPage) ?? controls[0];
+	}
+
+	/**
+	 * Tab comes out of the page here. The dialog hears nothing of a key in a frame, so without this
+	 * the focus would go on to what is behind the dialog.
+	 */
+	function passPage() {
+		if (!isMovingFocus) focusOn(nextAfterPage());
+	}
+
+	/**
+	 * A script can only focus the frame as a whole, where the keyboard does nothing. The browser does
+	 * go to the last control in it, when it comes from the place after the page.
+	 */
+	function goBackIntoPage() {
+		if (afterPage && document.activeElement === nextAfterPage()) focusOn(afterPage);
 	}
 
 	/** More than this in a second, and the page has it for longer than the user. */
@@ -248,7 +253,7 @@
 				{/if}
 			</div>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<span tabindex="0" onfocus={passPage}></span>
+			<span bind:this={afterPage} tabindex="0" onfocus={passPage}></span>
 		</div>
 	{/if}
 	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">

@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { windowShowsDialog } from './dialogs.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -151,10 +152,14 @@ describe('the modules in the app', () => {
 			inApp
 		);
 	const jinglesRun = (scope: string) =>
-		waitUntil('the jingles', async () => {
-			const shown = await jingles(scope);
-			return shown.frame && !shown.button && shown;
-		});
+		waitUntil(
+			'the jingles',
+			async () => {
+				const shown = await jingles(scope);
+				return shown.frame && !shown.button && shown;
+			},
+			COMPILE_TIMEOUT_MS
+		);
 	const jinglesStopped = (scope: string) =>
 		waitUntil('the jingles to say that they stopped', async () => {
 			const { frame, text, button } = await jingles(scope);

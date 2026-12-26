@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import type { HostApi } from '@streamline/components/host-api';
 import ts from 'typescript';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -179,7 +180,7 @@ describe('the types of the interfaces of the app', () => {
 				async () =>
 					(await deck()).isReady === false &&
 					(await stateOf('library', LIBRARY)).revision !== undefined,
-				SHELL_TIMEOUT_MS
+				COMPILE_TIMEOUT_MS
 			);
 		},
 		{ timeout: 120_000 }

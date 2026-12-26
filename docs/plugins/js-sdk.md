@@ -86,6 +86,30 @@ The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css`
 
 If you only want the colors, import `@streamline/components/theme.css` with `theme(reference)` in place of `styles.css`.
 
+## A part of the settings dialog
+
+[Your own part of the settings dialog](./ui.md#your-own-part-of-the-settings-dialog) is a second file, `settings.js`. Its `mount` has the type `MountSettings`:
+
+```ts
+import type { MountSettings } from '@streamline/components';
+import { mount as mountApp } from 'svelte';
+import SettingsPage from './SettingsPage.svelte';
+import styles from './style.css?inline';
+
+export const mount: MountSettings = (element, hostApi) => {
+	document.head.append(Object.assign(document.createElement('style'), { textContent: styles }));
+	mountApp(SettingsPage, { target: element, props: { hostApi } });
+};
+```
+
+Build both files in `vite.config.ts`:
+
+```ts
+lib: { entry: { index: 'src/index.ts', settings: 'src/settings.ts' }, formats: ['es'] }
+```
+
+What they share goes in a third file, which they load themselves. `hostApi` is a `SettingsHostApi` there. `followState` works with it, and `LevelMeter` doesn't.
+
 ## Following others
 
 `followState` keeps the state of every instance with an interface, so you don't have to put the messages of `hostApi.state.subscribe` together yourself.

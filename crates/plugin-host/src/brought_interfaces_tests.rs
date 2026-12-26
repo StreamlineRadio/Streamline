@@ -224,6 +224,13 @@ impl Rig {
         seen
     }
 
+    /// Waits until the wall runs and follows the playlists. What came before that is in its first
+    /// snapshot, and not a message of its own.
+    fn until_the_wall_follows(&self) {
+        self.until(BOBS_WALL, "running");
+        self.until_seen("snapshot");
+    }
+
     /// Waits until the wall saw this. What it sees of the start of the playlists before that
     /// depends on which of them was first.
     fn until_seen(&self, message: &str) {
@@ -259,7 +266,7 @@ fn a_plugin_reads_and_controls_one_of_another_maker() {
     let playlist = rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT);
     rig.lifecycle.installed([rig.wall(), playlist]);
     rig.until(ALICES_PLAYLIST, "running");
-    rig.until(BOBS_WALL, "running");
+    rig.until_the_wall_follows();
     rig.publish(ALICES_PLAYLIST, "isLocked", "true").unwrap();
     rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=true"));
 
@@ -298,9 +305,10 @@ fn a_plugin_works_with_every_plugin_that_has_what_it_requires() {
     rig.lifecycle
         .installed(both.map(|id| rig.playlist(id, PLAYLIST_WIT)));
     rig.lifecycle.installed([rig.wall()]);
-    for id in [ALICES_PLAYLIST, ALICES_SETLIST, BOBS_WALL] {
+    for id in both {
         rig.until(id, "running");
     }
+    rig.until_the_wall_follows();
 
     for id in both {
         assert_eq!(rig.ask_for(id, "Intro"), Ok(json!(1)), "{id}");
@@ -358,7 +366,7 @@ fn what_doesnt_fit_the_description_reaches_nobody() {
     let playlist = rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT);
     rig.lifecycle.installed([playlist, rig.wall()]);
     rig.until(ALICES_PLAYLIST, "running");
-    rig.until(BOBS_WALL, "running");
+    rig.until_the_wall_follows();
     rig.publish(ALICES_PLAYLIST, "isLocked", "false").unwrap();
     rig.until_seen(&format!("patch {ALICES_PLAYLIST} isLocked=false"));
 

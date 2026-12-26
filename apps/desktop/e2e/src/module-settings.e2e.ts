@@ -17,6 +17,8 @@ import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
+/** The logic of a module is compiled at the lowest priority, so on a busy computer that can wait long. */
+const COMPILE_TIMEOUT_MS = 60_000;
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const PAINTER = 'test.painter';
@@ -24,6 +26,8 @@ const SINGLETON = 'test.singleton';
 const LOGGER = 'test.logger';
 const JUMPER = 'com.example.jumper';
 const GREEDY = 'com.example.greedy';
+const TAKER = 'com.example.taker';
+const LONG_NAME = 'test.long-name';
 const PAGE_HEIGHT = 120;
 const EMPTY_PAGE = 'export const mount = () => {};';
 
@@ -44,6 +48,17 @@ label = "Color"
 type = "choice"
 choices = [{ value = "red", label = "Red" }, { value = "blue", label = "Blue" }]
 default = "red"
+form = false
+
+[settingsPage]
+height = ${PAGE_HEIGHT}
+`;
+const TAKER_SETTINGS = `
+[[settings]]
+key = "trap"
+label = "Trap"
+type = "switch"
+default = true
 form = false
 
 [settingsPage]
@@ -89,7 +104,8 @@ const WINDOWS = [
 	moduleWindow('singleton-a', SINGLETON, 10, 260),
 	moduleWindow('singleton-b', SINGLETON, 420, 260),
 	moduleWindow('jumper', JUMPER, 830, 10),
-	moduleWindow('greedy', GREEDY, 830, 260)
+	moduleWindow('greedy', GREEDY, 830, 260),
+	moduleWindow('taker', TAKER, 10, 510)
 ];
 
 describe('the settings of modules, in the real app', () => {
@@ -129,16 +145,27 @@ describe('the settings of modules, in the real app', () => {
 		);
 	};
 
-	/** With the pages of their modules, and without a word on that. */
-	const windowsAreThere = () =>
-		waitUntil('the windows', () =>
-			run<boolean>(
-				`const windows = [...document.querySelectorAll('[data-window-id]')];
-				return windows.length > 0 && windows.every((section) =>
-					section.querySelector('iframe:not(.invisible)') &&
-					!section.querySelector('[role="status"]').textContent.trim());`
-			)
+	const everyWindowHas = (selector: string) =>
+		run<boolean>(
+			`const windows = [...document.querySelectorAll('[data-window-id]')];
+			return windows.length > 0 &&
+				windows.every((section) => section.querySelector(arguments[0]));`,
+			selector
 		);
+	/**
+	 * With the pages of their modules, and without a word on that. A window has no frame before the
+	 * logic of its module runs.
+	 */
+	const windowsAreThere = async () => {
+		await waitUntil(
+			'the logic of the modules to be compiled and to run',
+			() => everyWindowHas('iframe'),
+			COMPILE_TIMEOUT_MS
+		);
+		await waitUntil('the pages in the windows', () =>
+			everyWindowHas('iframe:not(.invisible) ~ [role="status"]:empty')
+		);
+	};
 
 	const showWindows = async () => {
 		await rpc('layout_save', {
@@ -317,6 +344,14 @@ describe('the settings of modules, in the real app', () => {
 					{ settings: GREEDY_SETTINGS }
 				)
 			);
+			await load(
+				TAKER,
+				packModule(
+					TAKER,
+					{ 'index.js': EMPTY_PAGE, 'settings.js': moduleScript('focus-taker') },
+					{ settings: TAKER_SETTINGS }
+				)
+			);
 			await showWindows();
 		},
 		{ timeout: 120_000 }
@@ -331,7 +366,9 @@ describe('the settings of modules, in the real app', () => {
 		if (!(await isThere(DIALOG))) return;
 		await app.ui.reload();
 		await ignoreFocusLossOfTheSystem(app);
-		await windowsAreThere();
+		await waitUntil('the windows', () =>
+			everyWindowHas('iframe:not(.invisible) ~ [role="status"]:empty, button:not([title])')
+		);
 	});
 
 	it('are the same for all windows of a singleton, whose dialog has no buttons for one window', async () => {
@@ -376,6 +413,19 @@ describe('the settings of modules, in the real app', () => {
 		assert.deepEqual(await measureApp(), before);
 	});
 
+	it('of one without a window give the focus back to the menu that opened them', async () => {
+		await openLogger();
+		await pageIsThere();
+
+		await app.ui.press(KEYS.escape);
+
+		await dialogIsGone();
+		await waitUntil('the title of the menu', async () => (await inFocus()) === 'Settings');
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the menu', () => isThere('[role="menu"]'));
+		await app.ui.press(KEYS.escape);
+	});
+
 	describe('with a part that the module draws', () => {
 		it('has that part in the height it asked for, and saves what the user does there', async () => {
 			await openSettings('painter-a');
@@ -395,6 +445,73 @@ describe('the settings of modules, in the real app', () => {
 			await pressButton('Use for all windows');
 			await waitForSetting('painter-b', 'color', 'blue');
 			assert.deepEqual(await ownSettings(), {});
+		});
+
+		it('saves what the user did last, also when the dialog closes while the disk is slow', async () => {
+			await openLogger();
+			await pageIsThere();
+			await app.inspect.call('stall_db_writer', { ms: 1500 });
+
+			await typeColor('red');
+			await typeColor('blue');
+			await press(CLOSE);
+			await dialogIsGone();
+
+			await waitForSetting(LOGGER, 'color', 'blue');
+			await waitUntil('the last color on disk', async () => {
+				const { color } = (await defaultsOf(LOGGER)) as { color: string };
+				return color === 'blue';
+			});
+			await sleep(1500);
+			assert.equal((await readIn(LOGGER)).color, 'blue');
+		});
+
+		describe('of a module that crashed', () => {
+			after(async () => {
+				if (await isThere('[data-window-id="painter-a"] iframe')) return;
+				await rpc('module_load_again', { windowId: 'painter-a' });
+			});
+
+			it('has a form in its place, and moves nothing', async () => {
+				await openSettings('painter-a');
+				await pageIsThere();
+				const dialog = await placeOf(DIALOG);
+				const buttonBelow = await placeOf(`${DIALOG} [data-scrolls-along] button`);
+
+				await assert.rejects(act('painter-a', 'panic'));
+
+				await waitUntil('the form', () => isThere(`${DIALOG} select`));
+				assert.deepEqual(await placeOf(DIALOG), dialog);
+				assert.deepEqual(await placeOf(`${DIALOG} [data-scrolls-along] button`), buttonBelow);
+			});
+
+			it('has every control on the way of Tab, and its settings are saved', async () => {
+				await openSettings('painter-a');
+				const nameInFocus = async () =>
+					(await run<boolean>(`return document.activeElement.tagName === 'SELECT';`))
+						? 'the color'
+						: inFocus();
+				await waitUntil('the button', async () => (await buttons()).includes('Load again'));
+				await run(`document.querySelector(arguments[0]).focus(); return null;`, `${DIALOG} input`);
+				for (const stop of ['Load again', 'the color', 'Make this the default']) {
+					await app.ui.press(KEYS.tab);
+					assert.equal(await nameInFocus(), stop);
+				}
+				for (const stop of ['the color', 'Load again']) {
+					await app.ui.press(KEYS.shift, KEYS.tab);
+					assert.equal(await nameInFocus(), stop);
+				}
+
+				await app.ui.click(`${DIALOG} option[value="red"]`);
+				await waitUntil(
+					'the color on disk',
+					async () => (await ownSettings())['painter-a'] === '{"color":"red"}'
+				);
+				await pressButton('Load again');
+				await pageIsThere();
+				assert.equal(await isThere(`${DIALOG} select`), false);
+				assert.equal((await pageSays()).color, 'red');
+			});
 		});
 
 		it('asks before it closes with a wrong entry in that part', async () => {
@@ -522,6 +639,87 @@ describe('the settings of modules, in the real app', () => {
 		await dialogIsGone();
 	});
 
+	describe('with a module that wants the keyboard', () => {
+		const pressInPage = (name: string) => inFrame(PAGE, () => app.ui.click(`.${name}`));
+		/** The page takes it again and again, and has it for some milliseconds until the app is back. */
+		const keepsFocus = async (stop: string) => {
+			for (let look = 0; look < 5; look += 1) {
+				await sleep(150);
+				await waitUntil(`the focus on ${stop}`, async () => (await inFocus()) === stop, 200);
+			}
+		};
+
+		it('start on none of the buttons, so Enter changes no default', async () => {
+			await openSettings('taker');
+			await pageIsThere();
+			assert.notEqual(await inFocus(), 'Make this the default');
+
+			await app.ui.press(KEYS.enter);
+			await sleep(200);
+			assert.deepEqual(await defaultsOf(TAKER), {});
+
+			await app.ui.press(KEYS.tab);
+			assert.equal(await inFocus(), 'the page');
+		});
+
+		it('leave the keyboard to the question and to the buttons', async () => {
+			await openSettings('taker');
+			await pageIsThere();
+			await pressInPage('slowly');
+
+			await press(CLOSE);
+			await waitUntil('the question', question);
+			await keepsFocus('Keep editing');
+			await waitUntil('Escape to close the question', async () => {
+				await app.ui.press(KEYS.escape);
+				return !(await question());
+			});
+
+			await press(`${DIALOG} header, ${DIALOG} [data-drag-handle]`);
+			await run(
+				`document.querySelector(arguments[0]).focus(); return null;`,
+				`${DIALOG} [data-scrolls-along] button`
+			);
+			await keepsFocus('Make this the default');
+		});
+
+		it('close the part of one that goes on, and have its setting in the form', async () => {
+			await openSettings('taker');
+			await pageIsThere();
+			await pressInPage('always');
+
+			await press(CLOSE);
+
+			await waitUntil('its part to close', async () =>
+				(await app.ui.text(DIALOG)).includes('kept taking the keyboard')
+			);
+			assert.equal(await isThere(PAGE), false);
+			assert.equal(await inFocus(), 'Keep editing');
+			await pressButton('Keep editing');
+			// The driver doesn't scroll to what already shows for a part.
+			await run(
+				`document.querySelector(arguments[0]).scrollIntoView(); return null;`,
+				`${DIALOG} label`
+			);
+			await press(`${DIALOG} label`);
+			await waitUntil(
+				'the setting on disk',
+				async () => (await ownSettings()).taker === '{"trap":false}'
+			);
+			await press(CLOSE);
+			await dialogIsGone();
+		});
+	});
+
+	it('come from a module whose name shows as it is', async () => {
+		for (const name of ['Log\\u202eger', 'Log\\nger', 'Log\\u200bger', 'x'.repeat(101)]) {
+			await assert.rejects(
+				load(LONG_NAME, packBackgroundModule(LONG_NAME, name, {}, { settings: PAINTER_SETTINGS })),
+				JSON.stringify(name)
+			);
+		}
+	});
+
 	describe('after a restart, in Dutch', () => {
 		const KINDS = 'com.example.kinds';
 
@@ -585,6 +783,10 @@ describe('the settings of modules, in the real app', () => {
 				await start('nl');
 				await loadLogger();
 				await load(
+					LONG_NAME,
+					packBackgroundModule(LONG_NAME, 'W'.repeat(100), {}, { settings: SETTINGS_OF_EVERY_KIND })
+				);
+				await load(
 					KINDS,
 					packModule(KINDS, { 'index.js': EMPTY_PAGE }, { settings: SETTINGS_OF_EVERY_KIND })
 				);
@@ -602,6 +804,47 @@ describe('the settings of modules, in the real app', () => {
 		it('are still there for the logic', async () => {
 			await waitForSetting(LOGGER, 'color', 'blue');
 			assert.equal((await readIn(LOGGER)).titles, false);
+		});
+
+		it('open from the menu of the smallest app, also of a module with the longest name', async () => {
+			const entryOf = (moduleId: string) =>
+				`[data-testid="menu-settings-background-modules-${moduleId}"]`;
+			const heightOfHeader = async () =>
+				(await placeOf(`${DIALOG} button[title="Sluiten"]`)).y - (await placeOf(DIALOG)).y;
+			const openFromMenu = async (moduleId: string) => {
+				await app.ui.click('[data-testid="menu-settings"]');
+				await app.ui.click('[data-testid="menu-settings-background-modules"]');
+				await waitUntil('the names', () => isThere(entryOf(moduleId)));
+				const outside = await run<string[]>(
+					`const menu = document.querySelector('[data-level="sub"]');
+					const { left, right, top, bottom } = menu.getBoundingClientRect();
+					return [
+						left < 0 && 'left', right > window.innerWidth && 'right',
+						top < 0 && 'top', bottom > window.innerHeight && 'bottom',
+						menu.scrollWidth > menu.clientWidth && 'scrolls sideways'
+					].filter(Boolean);`
+				);
+				assert.deepEqual(outside, []);
+				await app.ui.click(entryOf(moduleId));
+				await waitUntil('the dialog', () => isThere(DIALOG));
+			};
+			await resizeApp(SMALL_WINDOW);
+			try {
+				await openFromMenu(LOGGER);
+				const height = await heightOfHeader();
+				await app.ui.press(KEYS.escape);
+				await dialogIsGone();
+
+				await openFromMenu(LONG_NAME);
+
+				assert.equal(await heightOfHeader(), height);
+				const { tooWide } = await measureSmallDialog();
+				assert.equal(tooWide, false);
+				await app.ui.press(KEYS.escape);
+				await dialogIsGone();
+			} finally {
+				await resizeApp(NORMAL_WINDOW);
+			}
 		});
 
 		for (const [name, open, unitLines, hasButtons] of [

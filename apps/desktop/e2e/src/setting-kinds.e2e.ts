@@ -129,6 +129,12 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		run<boolean>(`return Boolean(document.querySelector(arguments[0]));`, DIALOG);
 
 	const openDialog = async () => {
+		await waitUntil('the gear', () =>
+			run<boolean>(
+				`return Boolean(document.querySelector(arguments[0]));`,
+				`${SECTION_A} button[title="Settings"]`
+			)
+		);
 		await app.ui.click(`${SECTION_A} button[title="Settings"]`);
 		await waitUntil('the dialog', hasDialog);
 		await dialogsArePlaced(app.ui);

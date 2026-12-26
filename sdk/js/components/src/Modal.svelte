@@ -129,7 +129,7 @@
 	<!-- A press beside the dialog would take the focus out of it. -->
 	<div
 		role="presentation"
-		class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+		class="[container-type:size] fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
 		data-modal
 		onmousedown={(event) => {
 			if (event.target === event.currentTarget) event.preventDefault();
@@ -148,10 +148,11 @@
 		tabindex="-1"
 		style:width
 		class={[
-			'flex scroll-pt-14 scroll-pb-8 flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
-			windowDialogs
-				? 'max-h-[100cqh] max-w-[100cqw] [@container_(max-height:20rem)]:overflow-y-auto'
-				: 'max-h-full max-w-[92vw] [@media(max-height:20rem)]:overflow-y-auto'
+			'group/dialog flex scroll-pt-13 flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			// With `data-scrolls-along` in the actions, a dialog with little height scrolls as a whole. That is
+			// for actions of Streamline itself that would leave hardly any room for the rest.
+			'[@container_(max-height:20rem)]:has-data-scrolls-along:overflow-y-auto',
+			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-h-full max-w-[92vw]'
 		]}
 		{@attach open}
 	>
@@ -182,14 +183,12 @@
 					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 				</div>
 
-				<!-- Where there is little height, the dialog scrolls as a whole, or the buttons would leave
-				hardly any for this. -->
 				<div
 					class={[
 						'flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm',
-						windowDialogs
-							? '[@container_(max-height:20rem)]:max-h-none [@container_(max-height:20rem)]:shrink-0 [@container_(max-height:20rem)]:overflow-visible'
-							: '[@media(max-height:20rem)]:max-h-none [@media(max-height:20rem)]:shrink-0 [@media(max-height:20rem)]:overflow-visible'
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:max-h-none',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:shrink-0',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:overflow-visible'
 					]}
 				>
 					{@render children()}

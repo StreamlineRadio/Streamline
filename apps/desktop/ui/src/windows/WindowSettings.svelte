@@ -258,7 +258,8 @@
 {/if}
 
 {#snippet defaultButtons()}
-	<div class="flex min-w-0 flex-wrap justify-end gap-2">
+	<!-- They are for once in a while, and at a small size they take two lines. -->
+	<div class="flex min-w-0 flex-wrap justify-end gap-2" data-scrolls-along>
 		<button
 			type="button"
 			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"

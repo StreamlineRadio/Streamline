@@ -539,7 +539,7 @@ describe('the settings of modules, in the real app', () => {
 
 		/** The part of the dialog under its header, what is in it, and how many lines the unit takes. */
 		const measureSmallDialog = () =>
-			run<{ room: number; tooWide: boolean; unitLines: number }>(
+			run<{ room: number; scrolls: boolean; tooWide: boolean; unitLines: number }>(
 				`const dialog = document.querySelector(arguments[0]);
 				const header = dialog.querySelector('button').closest('div').getBoundingClientRect();
 				const unit = [...dialog.querySelectorAll('span')]
@@ -548,6 +548,7 @@ describe('the settings of modules, in the real app', () => {
 				if (unit) text.selectNodeContents(unit);
 				return {
 					room: dialog.getBoundingClientRect().bottom - header.bottom,
+					scrolls: dialog.scrollHeight > dialog.clientHeight,
 					tooWide: dialog.scrollWidth > dialog.clientWidth,
 					unitLines: unit ? text.getClientRects().length : 0
 				};`,
@@ -603,9 +604,9 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal((await readIn(LOGGER)).titles, false);
 		});
 
-		for (const [name, open, unitLines] of [
-			['a window', () => press('[data-window-id="kinds"] button[title="Instellingen"]'), 1],
-			['one without a window', openLogger, 0]
+		for (const [name, open, unitLines, hasButtons] of [
+			['a window', () => press('[data-window-id="kinds"] button[title="Instellingen"]'), 1, true],
+			['one without a window', openLogger, 0, false]
 		] as const) {
 			it(`of ${name} fit in the smallest app, and no word breaks`, async () => {
 				await open();
@@ -614,6 +615,7 @@ describe('the settings of modules, in the real app', () => {
 				try {
 					const small = await measureSmallDialog();
 					assert.ok(small.room >= 120, `there is ${small.room} px for the settings`);
+					assert.equal(small.scrolls, hasButtons, 'the buttons scroll along');
 					assert.deepEqual(
 						{ tooWide: small.tooWide, unitLines: small.unitLines },
 						{ tooWide: false, unitLines }

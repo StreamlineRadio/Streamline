@@ -170,6 +170,16 @@ describe('ModuleFrame', () => {
 		expect(isShown(frame)).toBe(false);
 	});
 
+	it('keeps showing the page when the user presses in it', async () => {
+		const { frame } = renderFrame();
+		await says(frame, 'opened');
+		await says(frame, 'loaded');
+		await says(frame, 'pressed');
+		await says(frame, 'letGo');
+
+		expect(isShown(frame)).toBe(true);
+	});
+
 	it('has the focus like any other control once the user works in the module', async () => {
 		const { container, frame } = renderFrame();
 		const onfocusin = vi.fn();

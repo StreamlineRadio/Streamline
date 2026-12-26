@@ -3,7 +3,7 @@ import { elementUnderToasts } from '@streamline/components/internal';
 import { commands, type CommandError, type HeldKeys } from '../lib/bindings';
 import { SongDrag, addSongTarget, songTargetAt, type SongsOver } from '../lib/song-drag';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
-import { FramePresses } from './frame-press';
+import { FramePresses, POINTER_NEWS, doneElsewhere } from './frame-press';
 
 interface PageHost {
 	windowId: string;
@@ -143,8 +143,13 @@ class PagePress {
 		this.#frame = frame;
 		this.#presses = presses;
 		const listening = { capture: true, signal: this.#listening.signal };
-		// The app hears nothing of the press itself, so this is another one.
-		window.addEventListener('pointerdown', () => this.end(), listening);
+		for (const type of POINTER_NEWS) {
+			window.addEventListener(
+				type,
+				(event) => doneElsewhere(event, frame) && this.end(),
+				listening
+			);
+		}
 		window.addEventListener('keydown', (event) => this.#cancelOnEscape(event), listening);
 		this.isReal = presses.isIn(frame);
 		this.isReal.then((isReal) => {

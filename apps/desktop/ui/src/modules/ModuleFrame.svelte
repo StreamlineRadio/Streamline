@@ -84,7 +84,7 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
-		} else {
+		} else if (data.event === 'loaded' || data.event === 'failed') {
 			progress = data.event;
 		}
 	}

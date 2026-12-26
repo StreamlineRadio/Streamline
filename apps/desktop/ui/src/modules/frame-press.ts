@@ -1,5 +1,6 @@
 import { commands, type DragInput, type HeldKeys } from '../lib/bindings';
 import { webView2 } from '../lib/webview2-file-drag';
+import { isPageMessage } from '../module-page/page-message';
 
 /**
  * What the pointer was over when the button was last up, or null when that was outside of the
@@ -12,6 +13,38 @@ for (const type of ['pointerout', 'pointerover'] as const) {
 		({ buttons, target, timeStamp }) => {
 			if (buttons !== 0) return;
 			restsOn = { target: type === 'pointerover' ? target : null, since: timeStamp };
+		},
+		{ capture: true }
+	);
+}
+
+/** What can say that the user did something elsewhere. */
+export const POINTER_NEWS = ['pointerdown', 'pointerup', 'message'] as const;
+
+/**
+ * What the user did somewhere else than in `frame`, when this event says so. A press in the frame
+ * can't go together with that. The app hears it itself, or the page of another module says it.
+ *
+ * An open context menu has the mouse in WebView2, and so has a page that scrolls along with the
+ * pointer after a click with the middle button. Then the app doesn't hear that the pointer leaves
+ * the frame. The press that ends the scrolling isn't told either, only that the user lets go.
+ */
+export function doneElsewhere(event: Event, frame: EventTarget | null): 'pressed' | 'letGo' | null {
+	if (event.type === 'pointerdown') return 'pressed';
+	if (!webView2()) return null;
+	if (event.type === 'pointerup') return 'letGo';
+	if (!(event instanceof MessageEvent) || !isPageMessage(event.data)) return null;
+	if (frame instanceof HTMLIFrameElement && event.source === frame.contentWindow) return null;
+	const said = event.data.event;
+	return said === 'pressed' || said === 'letGo' ? said : null;
+}
+for (const type of POINTER_NEWS) {
+	window.addEventListener(
+		type,
+		(event) => {
+			// Not when the user let go: after a drag to this frame the page where it began says so too.
+			if (doneElsewhere(event, restsOn.target) !== 'pressed') return;
+			restsOn = { target: null, since: event.timeStamp };
 		},
 		{ capture: true }
 	);

@@ -4,11 +4,10 @@ use std::io::{self, Read, Write};
 use std::process;
 use std::thread;
 
-use streamline_core::pool::background_thread_count;
 use streamline_core::priority::lower_to_lowest;
 use wasmtime::OutOfMemory;
 
-use super::{MAX_CODE_BYTES, TOO_MUCH_MEMORY, system};
+use super::{CompileLimits, MAX_CODE_BYTES, TOO_MUCH_MEMORY, system};
 use crate::compile_cost;
 use crate::logic::{LoadError, MAX_LOGIC_BYTES};
 use crate::one_line::one_line;
@@ -30,14 +29,17 @@ const TOO_COMPLEX: u8 = 2;
 /// More than an answer with what else is printed can be.
 pub(super) const MAX_ANSWER_BYTES: u64 = MAX_CODE_BYTES as u64 + (1 << 20);
 
-const HEADER_BYTES: usize = 16;
+const HEADER_BYTES: usize = 24;
 
 /// What goes before the component.
-pub(super) fn request_header(memory_bytes: u64, wasm: &[u8]) -> [u8; HEADER_BYTES] {
-    let mut header = [0; HEADER_BYTES];
-    header[..8].copy_from_slice(&memory_bytes.to_le_bytes());
-    header[8..].copy_from_slice(&(wasm.len() as u64).to_le_bytes());
-    header
+pub(super) fn request_header(limits: CompileLimits, wasm: &[u8]) -> Vec<u8> {
+    [
+        limits.memory_bytes,
+        limits.threads as u64,
+        wasm.len() as u64,
+    ]
+    .map(u64::to_le_bytes)
+    .concat()
 }
 
 pub(super) fn run() -> ! {
@@ -56,8 +58,8 @@ fn answer_the_app() -> io::Result<()> {
     let mut app = io::stdin();
     let mut header = [0; HEADER_BYTES];
     app.read_exact(&mut header)?;
-    let [memory_bytes, wasm_bytes] =
-        [&header[..8], &header[8..]].map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
+    let [memory_bytes, threads, wasm_bytes] =
+        [0, 8, 16].map(|at| u64::from_le_bytes(header[at..at + 8].try_into().unwrap()));
     system::limit_this_process(memory_bytes)?;
     let mut wasm = vec![0; (wasm_bytes as usize).min(MAX_LOGIC_BYTES)];
     app.read_exact(&mut wasm)?;
@@ -69,7 +71,7 @@ fn answer_the_app() -> io::Result<()> {
             process::exit(1);
         })?;
     let threads = rayon::ThreadPoolBuilder::new()
-        .num_threads(thread_count())
+        .num_threads(threads as usize)
         .thread_name(|index| format!("module-compiler-{index}"))
         .start_handler(|index| lower_to_lowest(&format!("module-compiler-{index}")))
         .build()
@@ -85,10 +87,6 @@ fn answer_the_app() -> io::Result<()> {
     app.write_all(&[kind])?;
     app.write_all(&answer)?;
     app.flush()
-}
-
-pub(super) fn thread_count() -> usize {
-    background_thread_count().min(MAX_THREADS)
 }
 
 fn compile(wasm: &[u8]) -> Result<Vec<u8>, LoadError> {

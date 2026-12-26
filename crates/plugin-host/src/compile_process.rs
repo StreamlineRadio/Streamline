@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use streamline_core::pool::background_thread_count;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -63,6 +64,8 @@ pub struct CompileLimits {
     /// From the start of the process until the app has the code. The process has the lowest
     /// priority, so on a busy computer this has to be long.
     pub time: Duration,
+    /// At most `MAX_THREADS`, because the estimate has room for that many.
+    pub threads: usize,
 }
 
 impl Default for CompileLimits {
@@ -70,6 +73,7 @@ impl Default for CompileLimits {
         CompileLimits {
             memory_bytes: 1 << 30,
             time: Duration::from_secs(120),
+            threads: background_thread_count().min(MAX_THREADS),
         }
     }
 }
@@ -164,7 +168,7 @@ impl CompileProgram {
         // When it stops before it has everything, it can say why below.
         let _ = async {
             stdin
-                .write_all(&child::request_header(self.limits.memory_bytes, wasm))
+                .write_all(&child::request_header(self.limits, wasm))
                 .await?;
             stdin.write_all(wasm).await?;
             stdin.flush().await
@@ -379,6 +383,7 @@ pub(crate) mod tests {
         let limits = CompileLimits {
             memory_bytes: 200 << 20,
             time: MINUTES,
+            ..CompileLimits::default()
         };
 
         let refused =
@@ -471,7 +476,7 @@ pub(crate) mod tests {
             let folder = PathBuf::from(format!("/proc/{}", process.id().unwrap()));
             let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
             let look = async {
-                while niceness(&folder) != vec!["19"; child::thread_count()] {
+                while niceness(&folder) != vec!["19"; program.limits.threads] {
                     sleep(Duration::from_millis(50)).await;
                 }
                 assert_eq!(read("oom_score_adj").trim(), "1000");

@@ -1004,6 +1004,8 @@ mod tests {
             let compile = |memory_bytes| {
                 let limits = CompileLimits {
                     memory_bytes,
+                    // With fewer it takes less than the estimate has room for.
+                    threads: MAX_THREADS,
                     ..CompileLimits::default()
                 };
                 compile_with(limits, &wasm)

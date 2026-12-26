@@ -130,16 +130,17 @@ describe('the settings of modules, in the real app', () => {
 			)
 		);
 
-	const start = async (language: string) => {
+	const start = async (language: string, locale: string) => {
 		app = await startApp({
 			dataDir,
-			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language }
+			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language, LC_ALL: locale }
 		});
 		await waitUntil(
 			'the menu bar',
 			async () => (await app.ui.text('[role="menubar"]')).length > 0,
 			SHELL_TIMEOUT_MS
 		);
+		assert.equal(await run('return document.documentElement.lang;'), language);
 	};
 
 	/** Whether that is in each of them, other than in the one whose module can't run. */
@@ -330,7 +331,7 @@ describe('the settings of modules, in the real app', () => {
 	before(
 		async () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
-			await start('en');
+			await start('en', 'en_US.UTF-8');
 			const painter = { 'index.js': EMPTY_PAGE, 'settings.js': moduleScript('color') };
 			await load(
 				PAINTER,
@@ -841,7 +842,7 @@ describe('the settings of modules, in the real app', () => {
 		before(
 			async () => {
 				await app.stop({ keepData: true });
-				await start('nl');
+				await start('nl', 'nl_NL.UTF-8');
 				await loadLogger();
 				await load(
 					LONG_NAME,

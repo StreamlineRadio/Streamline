@@ -1,7 +1,7 @@
 import type { SongDragPoint } from '@streamline/components';
 import { elementUnderToasts } from '@streamline/components/internal';
 import { commands, type CommandError } from '../lib/bindings';
-import { SongDrag, addSongTarget, songTargetAt } from '../lib/song-drag';
+import { SongDrag, addSongTarget, songTargetAt, type SongsOver } from '../lib/song-drag';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 
 interface PageHost {
@@ -15,7 +15,7 @@ type Refuse = (error: CommandError) => void;
 
 /**
  * How long the page and the app may differ in when the user let go. When the pointer keeps still,
- * WebKitGTK only tells the app where it is after a quarter of a second.
+ * WebKit tells the app about 0.2 seconds after it lays out the page (`layOutPage`).
  */
 const LET_GO_TIMEOUT = 1000;
 
@@ -92,13 +92,13 @@ export class PageSongDrags {
 		if (this.#taking !== taking || !frame?.parentElement) return;
 		taking.stop = addSongTarget({
 			element: frame.parentElement,
-			hover: (at) =>
+			hover: (over) =>
 				tell({
 					kind: 'songsDragged',
-					drag: at ? { kind: 'over', ...inPage(frame, at) } : { kind: 'left' }
+					drag: over ? { kind: 'over', ...inPage(frame, over) } : { kind: 'left' }
 				}),
-			drop: (songIds, at) =>
-				tell({ kind: 'songsDragged', drag: { kind: 'dropped', songIds, ...inPage(frame, at) } })
+			drop: (songIds, over) =>
+				tell({ kind: 'songsDragged', drag: { kind: 'dropped', songIds, ...inPage(frame, over) } })
 		});
 	}
 
@@ -111,9 +111,8 @@ export class PageSongDrags {
 /**
  * A press in the page of a module, which can become a drag. The webview gives the pointer to that
  * page until the user lets go, and the app hears nothing of it. So the page tells where the songs
- * are and which keys are held. When it lies about where they are, at most the wrong window shows
- * that it takes them. The app itself knows whether the user still has the button down in the page,
- * and over which window it went up.
+ * are and which keys are held. A lie about that only changes which window shows that it takes them.
+ * For the drop the app itself knows that the user let go, over which window and with which keys.
  */
 class PagePress {
 	readonly #frame: HTMLIFrameElement;
@@ -127,8 +126,8 @@ class PagePress {
 	#isLetGo = false;
 	/** Whether the pointer was outside of the page the last time that the button was down. */
 	#isOutside = false;
-	/** Where the app heard of the pointer again. */
-	#heardAt: { x: number; y: number } | undefined;
+	/** Where the app heard of the pointer again, and what is held with it. */
+	#heardAt: SongDragPoint | undefined;
 
 	constructor(frame: HTMLIFrameElement) {
 		this.#frame = frame;
@@ -145,7 +144,7 @@ class PagePress {
 
 	start(songIds: () => Promise<string[]>, at: SongDragPoint) {
 		if (this.#drag) return;
-		this.#drag = new SongDrag(songIds);
+		this.#drag = new SongDrag(songIds, this.#frame.parentElement);
 		this.move(at);
 	}
 
@@ -183,7 +182,12 @@ class PagePress {
 		// A drag of the browser itself, such as of text, leaves `:active` on the frame where it ended.
 		// Then nobody pressed there.
 		if (this.#frame.matches(':active')) return this.end();
-		this.#heardAt ??= { x: event.clientX, y: event.clientY };
+		this.#heardAt ??= {
+			x: event.clientX,
+			y: event.clientY,
+			shift: event.shiftKey,
+			copy: event.ctrlKey || event.altKey
+		};
 		this.#letGo();
 		this.#finishOutside();
 	}
@@ -198,18 +202,20 @@ class PagePress {
 	#letGo() {
 		if (this.#isLetGo) return;
 		this.#isLetGo = true;
+		layOutPage();
 		setTimeout(() => !this.isOver && this.end(), LET_GO_TIMEOUT);
 	}
 
-	/** Once both the page and the app say so. After a click the pointer also goes elsewhere. */
+	/**
+	 * Once both the page and the app say so. After a click the pointer also goes elsewhere. A key
+	 * counts when both say that it is held: the page knows it best, but it could say anything.
+	 */
 	#finishOutside() {
-		if (!this.#droppedAt || !this.#heardAt || !this.#isOutside) return;
-		const { x, y } = this.#droppedAt;
-		if (songTargetAt(x, y) === songTargetAt(this.#heardAt.x, this.#heardAt.y)) {
-			this.#finish(this.#droppedAt);
-		} else {
-			this.end();
-		}
+		const [dropped, heard] = [this.#droppedAt, this.#heardAt];
+		if (!dropped || !heard || !this.#isOutside) return;
+		if (songTargetAt(dropped.x, dropped.y) !== songTargetAt(heard.x, heard.y)) return this.end();
+		const [shift, copy] = [dropped.shift && heard.shift, dropped.copy && heard.copy];
+		this.#finish({ ...dropped, shift, copy });
 	}
 
 	#finish(at: SongDragPoint) {
@@ -219,13 +225,23 @@ class PagePress {
 	}
 }
 
-/** The page has coordinates of its own, from the corner of its frame. */
-function inPage(frame: HTMLIFrameElement, at: SongDragPoint): SongDragPoint {
-	const { left, top } = frame.getBoundingClientRect();
-	return { ...at, x: at.x - left, y: at.y - top };
+/** Has the browser lay out the page once, for `LET_GO_TIMEOUT`. Nothing of it shows. */
+function layOutPage() {
+	const changed = document.createElement('div');
+	changed.className = 'fixed';
+	document.body.append(changed);
+	changed.getBoundingClientRect();
+	changed.remove();
 }
 
-function inApp(frame: HTMLIFrameElement, at: SongDragPoint): SongDragPoint {
+/** The page has coordinates of its own, from the corner of its frame. */
+function inPage(frame: HTMLIFrameElement, over: SongsOver): SongsOver {
 	const { left, top } = frame.getBoundingClientRect();
-	return { ...at, x: at.x + left, y: at.y + top };
+	return { ...over, x: over.x - left, y: over.y - top };
+}
+
+/** Without anything else that the page may have put in: this goes on to other modules. */
+function inApp(frame: HTMLIFrameElement, { x, y, shift, copy }: SongDragPoint): SongDragPoint {
+	const { left, top } = frame.getBoundingClientRect();
+	return { x: x + left, y: y + top, shift, copy };
 }

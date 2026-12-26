@@ -128,7 +128,7 @@ From the docs, not measured:
 
 ## Consequences
 
-- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575), and so are the file drops of decision 4 (#577, `apps/desktop/src-tauri/src/file_drop.rs`). Song drags are built within one window (#302, `apps/desktop/ui/src/lib/song-drag.ts`). Nothing else from the decision is: no meter canvas, no key listener.
+- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575), and so are the file drops of decision 4 (#577, `apps/desktop/src-tauri/src/file_drop.rs`). Song drags are built within one window (#302, `apps/desktop/ui/src/lib/song-drag.ts`), except out of the page of a module on Windows (ADR 0005). Nothing else from the decision is: no meter canvas, no key listener.
 - Open issues that take the decision: HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-11 (#864) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
 - SDK-11 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
 - CORE and plugin host code register commands that can block as `async`.

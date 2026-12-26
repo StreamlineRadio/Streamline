@@ -8,6 +8,8 @@ vi.mock('../lib/bindings', () => ({ commands }));
 
 const SONG = 'd2cb26a4358f79c069d3542f5dfec22b';
 const point = (x: number, y = 0, held = {}) => ({ x, y, shift: false, copy: false, ...held });
+/** What the deck hears of a place: the songs are never its own. */
+const elsewhere = (x: number, y = 0, held = {}) => ({ ...point(x, y, held), fromHere: false });
 
 /** Two windows of 100 pixels wide beside each other: that of the module at 100, a deck at 200. */
 let moduleWindow: HTMLElement;
@@ -88,14 +90,14 @@ describe('PageSongDrags', () => {
 	describe('out of a page', () => {
 		it('go to the window where the user lets go of them', async () => {
 			await dragsToDeck();
-			expect(deck.hover).toHaveBeenLastCalledWith(point(220, 5));
+			expect(deck.hover).toHaveBeenLastCalledWith(elsewhere(220, 5));
 
 			letsGo(234);
-			asks({ kind: 'dropSongs', at: point(130, 5, { shift: true }) });
+			asks({ kind: 'dropSongs', at: point(130, 5) });
 			await later();
 
-			const letGoAt = point(230, 5, { shift: true });
-			expect(deck.hover.mock.calls).toEqual([[point(220, 5)], [letGoAt], [null]]);
+			const letGoAt = elsewhere(230, 5);
+			expect(deck.hover.mock.calls).toEqual([[elsewhere(220, 5)], [letGoAt], [null]]);
 			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], letGoAt);
 			expect(commands.moduleMayDragSongs).toHaveBeenCalledExactlyOnceWith('window-1');
 			expect(told).toEqual([]);
@@ -112,6 +114,45 @@ describe('PageSongDrags', () => {
 			await later();
 
 			expect(deck.drop).toHaveBeenCalledOnce();
+		});
+
+		it.each([
+			['shift', { shiftKey: true }],
+			['copy', { ctrlKey: true }],
+			['copy', { altKey: true }]
+		])('have %s only when both the page and the app say so', async (key, held) => {
+			const dropsWith = async (said: object, heard: PointerEventInit) => {
+				[isActive, isHovered] = [true, true];
+				await dragsToDeck();
+				letsGo(230, heard);
+				asks({ kind: 'dropSongs', at: point(130, 0, said) });
+				await later();
+				return deck.drop.mock.lastCall;
+			};
+
+			expect(await dropsWith({ [key]: true }, held)).toEqual([
+				[SONG],
+				elsewhere(230, 0, { [key]: true })
+			]);
+			expect(await dropsWith({ [key]: true }, {})).toEqual([[SONG], elsewhere(230)]);
+			expect(await dropsWith({}, held)).toEqual([[SONG], elsewhere(230)]);
+		});
+
+		it('change something in the page once they are let go, without which WebKitGTK keeps silent about the pointer', async () => {
+			await dragsToDeck();
+			const before = document.body.innerHTML;
+			const onChange = vi.fn();
+			const changes = new MutationObserver(onChange);
+			changes.observe(document, { childList: true, attributes: true, subtree: true });
+			await nextFrame();
+			expect(onChange).not.toHaveBeenCalled();
+
+			isActive = false;
+			await nextFrame();
+
+			changes.disconnect();
+			expect(onChange).toHaveBeenCalledOnce();
+			expect(document.body.innerHTML).toBe(before);
 		});
 
 		it('go nowhere when the page says another window than the one where the user let go', async () => {
@@ -237,7 +278,7 @@ describe('PageSongDrags', () => {
 			for (let x = 0; x < 1000; x++) asks({ kind: 'moveSongs', at: point(110 + (x % 50)) });
 			await nextFrame();
 
-			expect(deck.hover).toHaveBeenCalledExactlyOnceWith(point(259));
+			expect(deck.hover).toHaveBeenCalledExactlyOnceWith(elsewhere(259));
 		});
 	});
 
@@ -257,23 +298,62 @@ describe('PageSongDrags', () => {
 			await drag.drop(point(145, 9, { shift: true }));
 
 			expect(dragged()).toEqual([
-				{ kind: 'over', ...point(30, 8) },
+				{ kind: 'over', fromHere: false, ...point(30, 8) },
 				{ kind: 'left' },
-				{ kind: 'over', ...point(40, 9) },
-				{ kind: 'over', ...point(45, 9, { shift: true }) },
+				{ kind: 'over', fromHere: false, ...point(40, 9) },
+				{ kind: 'over', fromHere: false, ...point(45, 9, { shift: true }) },
 				{ kind: 'left' },
-				{ kind: 'dropped', songIds: [SONG], ...point(45, 9, { shift: true }) }
+				{ kind: 'dropped', songIds: [SONG], fromHere: false, ...point(45, 9, { shift: true }) }
 			]);
 		});
 
-		it('come from the page itself too', async () => {
+		it('come from the page itself too, and then say so', async () => {
 			asks({ kind: 'takeSongs' });
 			await later();
 
-			asks(...starts(), { kind: 'dropSongs', at: point(20, 30) });
+			asks(...starts());
+			await nextFrame();
+			asks({ kind: 'dropSongs', at: point(20, 30) });
 			await later();
 
-			expect(dragged().at(-1)).toEqual({ kind: 'dropped', songIds: [SONG], ...point(20, 30) });
+			expect(dragged()).toEqual([
+				{ kind: 'over', fromHere: true, ...point(10) },
+				{ kind: 'over', fromHere: true, ...point(20, 30) },
+				{ kind: 'left' },
+				{ kind: 'dropped', songIds: [SONG], fromHere: true, ...point(20, 30) }
+			]);
+		});
+
+		it('have nothing of the page they come from but the place, the keys and the ids', async () => {
+			const toldElsewhere: HostMessage[] = [];
+			const otherFrame = document.createElement('iframe');
+			deckWindow.append(otherFrame);
+			otherFrame.getBoundingClientRect = () => new DOMRect(200, 0, 100, 100);
+			removeDeck();
+			const other = new PageSongDrags({ windowId: 'window-2', frame: () => otherFrame });
+			other.take({ id: 1, kind: 'takeSongs' }, (message) => toldElsewhere.push(message));
+			await later();
+			const lies = {
+				kind: 'dropped',
+				songIds: ['00000000000000000000000000000000'],
+				fromHere: true
+			};
+
+			asks(...starts());
+			isHovered = false;
+			asks({ kind: 'moveSongs', at: { ...point(120), ...lies } });
+			await nextFrame();
+			letsGo(230);
+			asks({ kind: 'dropSongs', at: { ...point(130), ...lies } });
+			await later();
+			other.end();
+
+			expect(toldElsewhere.map((message) => 'drag' in message && message.drag)).toEqual([
+				{ kind: 'over', fromHere: false, ...point(20) },
+				{ kind: 'over', fromHere: false, ...point(30) },
+				{ kind: 'left' },
+				{ kind: 'dropped', songIds: [SONG], fromHere: false, ...point(30) }
+			]);
 		});
 
 		it('are refused when the module may not read the library', async () => {

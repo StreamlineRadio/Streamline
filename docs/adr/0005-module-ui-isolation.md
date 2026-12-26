@@ -134,7 +134,8 @@ This is what WebKitGTK does (2026-12-26, with a real X11 pointer and through Web
 
 - After a press in a frame, that frame has the pointer until the user lets go. Its page also gets the moves outside of the frame. The page of the app and the other frames hear nothing. Only `display: none` on the frame ends that, and it blanks the page.
 - In that time the app does see `:active` on the frame, for as long as the button is down, and `:hover` while the pointer is over it. The page can't change either.
-- After the user lets go, the app gets a `pointerover` with the place. When the pointer keeps still, that takes about a quarter of a second.
+- After the user lets go, the app gets a `pointerover` with the place and the keys. When the pointer keeps still, that only comes about 0.2 seconds after something in the page changes. Without our help that is the clock in the status bar, up to a second later. So the app changes something itself as soon as the button is up (`layOutPage`). Nothing of that shows.
+- With a still pointer, the keys in that event are those of the last key that went down or up. After the user lets go of Shift, it keeps saying Shift until the next key.
 - A drag of the browser itself (HTML5) doesn't leave the frame at all: WebKit refuses it between frames with different origins.
 - `navigator.userActivation` says nothing here. It turns on and off with every script that Tauri runs in the page.
 
@@ -143,10 +144,22 @@ So the page passes the pointer on, and the app trusts little of it. Take a hosti
 - It can't start a drag by itself. Without `:active` on its frame, the drag is refused (`denied`).
 - It can't turn a click into a drop. The pointer has to be outside of the frame while the button is still down, and the app has to hear the pointer over the same window as the page says.
 - It can say that the songs are over another window than they are. That window then shows that it takes them until the user lets go, and nothing drops there.
-- It can say that Shift is held when it isn't. When the user drags songs from that module to a deck that plays, they then replace the song. This one stays: the app gets no keys while the frame has the focus.
+- It can say that Shift is held when it isn't, and so replace the song that a deck plays. So a key only counts when the event of the app has it too. When the user lets go of Shift before that event, a deck that plays refuses the songs. One case stays, on Linux: the last key that the user pressed was Shift, and the pointer keeps still after the drop. Then the event of the app has Shift as well (see above), and the word of the module is all there is.
+- It can't say where songs come from. `fromHere` in what a module hears comes from the app.
 - It hears nothing about songs of others, except while they are over its own window: where they are in its own coordinates, and at the drop their ids. For that its manifest has to require `streamline:library@1`.
 - The browser itself tells it where the pointer is until the user lets go, also outside of the frame. That is so for every press in a frame, and we can't stop it. The app never tells.
 - It can send as many moves as it likes. The app looks at one for each frame that it draws.
+
+I also ran the debug app on the runners of GitHub (2026-12-26), with a mouse and keys that a program moves through the system: `CGEvent` on macOS 26, and `SendInput` on Windows Server 2025 with WebView2 158.
+
+- WKWebView does what WebKitGTK does. Every drag out of a module worked: to a deck, to another module and within its own window. The app heard the pointer again after 0.2 seconds, and the keys were right each time, also after Shift was let go.
+- WebView2 never shows the app `:active` on the frame. So on Windows every drag out of a module is refused (`denied`), also one within its own window. Drags from the Library to a deck and into a module work.
+- In WebView2 `:hover` also stays true until the user lets go, wherever the pointer is. So with only a check for the press in place of `:active`, the app would never see the pointer outside, and every drag out would end after a second without a word.
+- After the user lets go, WebView2 tells the app at once where the pointer is, with the right keys.
+
+So Windows needs a check of its own before songs can be dragged out of a module there. The page of the app can't do it: I found nothing in WebView2 that tells such a drag from a pointer that only leaves the frame. The host has to ask the system whether the button is down and where the pointer is, for as long as a drag goes on. That is not built. The host could also ask for the keys then, and that would end the case of Shift that stays on Linux.
+
+Both checks also depend on what a webview does later on. If `:active` works but `:hover` stays true, every drag out of a module ends after a second and nobody hears why. If `:hover` stays false, nothing keeps a module from turning a click into a drop, because the pointer then always counts as outside.
 
 One thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
 
@@ -181,7 +194,7 @@ This needs WebKitGTK 2.42 or newer.
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
 - The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#864).
-- Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. A window that popped out can only drag within itself.
+- Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. On Windows they can only go into a frame, not out of it. A window that popped out can only drag within itself.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
 
@@ -204,5 +217,4 @@ The limits above don't help here, because they are about files. What could help 
 - WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
 - WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
 - WebView2 and WKWebView: what a flood does there.
-- WebView2 and WKWebView: whether the app sees `:active` and `:hover` on a frame during a press in it, and hears the pointer again after it. WebView2 may put the frame in a process of its own. Without these, every drag out of a module is refused.
 - WKWebView: all of it. Start with the sandbox and the policy on a custom protocol, then `preconnect` and `dns-prefetch`.

@@ -213,7 +213,10 @@ And this takes the songs that the user drops on your window:
 const stop = hostApi.takeSongs((drag) => {
 	if (drag.kind === 'over') showLineAt(drag.y);
 	else if (drag.kind === 'left') hideLine();
-	else if (drag.kind === 'dropped') addSongs(drag.songIds, drag.y);
+	else if (drag.kind === 'dropped') {
+		if (drag.fromHere) moveSongs(drag.songIds, drag.y);
+		else addSongs(drag.songIds, drag.y);
+	}
 });
 ```
 
@@ -225,13 +228,14 @@ Ignore a `kind` that you don't know, like the example does. A later version of t
 
 `x` and `y` are in your page, like `clientX` and `clientY` of an event. `shift` and `copy` say what the user holds. On a deck Shift means "play this now". `copy` is Ctrl, or Option on a Mac. In the Library that adds the songs where they land and leaves them where they were too. Do the same if that makes sense for your list.
 
-A drag out of your window that ends in your window comes to `takeSongs` as well, so you can let the user change the order with it.
+A drag out of your window that ends in your window comes to `takeSongs` as well, so you can let the user change the order with it. `over` and `dropped` then have `fromHere: true`, which Streamline sets. For songs from the Library or from another window of your module it is `false`. Go by that, and not by what you remember of your last drag: you don't hear that the user cancelled it, and the next drop can have the same song from the Library.
 
 Both return the function that stops it. When Streamline refuses one, the console says why. `denied` means that the manifest doesn't require the library, or that a drag started without the user pressing in your page.
 
 Keep in mind:
 
 - Your mark for `over` should not move anything. Draw it over your list, or keep the room for it free.
+- On Windows the user can't drag songs out of your window yet, also not to another place in it. Streamline refuses those drags with `denied`. Taking songs from the Library works.
 - Songs don't go from one window of your system to another. A window that popped out can only drag within itself, and dropping songs outside of it does nothing.
 - Don't call `preventDefault` for `pointermove` or `pointerup`, or stop them, in a listener of the window that comes first. Streamline needs them in your page.
 

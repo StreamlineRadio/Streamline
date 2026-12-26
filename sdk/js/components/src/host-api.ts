@@ -69,16 +69,17 @@ export type CoverSize = 64 | 256;
 
 /**
  * Songs that the user drags over the window. The window only gets to know which ones when the user
- * lets go of them there.
+ * lets go of them there. `fromHere` is true when they come from this window itself, so for a list
+ * that means "move". It is false for songs of another window, also of the same module.
  *
  * A later 1.x version of the host API can have more kinds. Ignore one that you don't know.
  */
 export type SongDrag =
-	| ({ kind: 'over' } & SongDragPoint)
+	| ({ kind: 'over'; fromHere: boolean } & SongDragPoint)
 	/** They are no longer over the window. This also comes right before `dropped`. */
 	| { kind: 'left' }
 	/** In the order in which they were dragged. The same song can be in it twice. */
-	| ({ kind: 'dropped'; songIds: string[] } & SongDragPoint);
+	| ({ kind: 'dropped'; songIds: string[]; fromHere: boolean } & SongDragPoint);
 
 /** Where the pointer is in the page, as `clientX` and `clientY` of an event, and what is held with it. */
 export interface SongDragPoint {

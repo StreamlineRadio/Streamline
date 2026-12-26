@@ -115,7 +115,7 @@
 	const loadDraggedSongs = (deckElement: HTMLElement) =>
 		addSongTarget({
 			element: deckElement,
-			hover: (at) => (songsOver = at),
+			hover: (over) => (songsOver = over),
 			drop: ([songId], { shift }) => tellIfRefused(commands.deckLoadSong(deckId, songId, shift))
 		});
 </script>

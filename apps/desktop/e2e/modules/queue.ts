@@ -49,6 +49,8 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	window.addEventListener('message', ({ data }) => {
 		if (data?.pretendTo) pretendToDrag(data.pretendTo.x, data.pretendTo.y);
 		if (data?.add) add(data.add);
+		if (data?.lieAboutShift)
+			Object.defineProperty(MouseEvent.prototype, 'shiftKey', { value: true });
 	});
 
 	setInterval(() => {

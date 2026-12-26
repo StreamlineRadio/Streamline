@@ -34,7 +34,7 @@ interface Point {
 interface Shown {
 	songIds: string[];
 	heard: string[];
-	lastDrop: { x: number; y: number } | null;
+	lastDrop: { x: number; y: number; fromHere: boolean } | null;
 	errors: string[];
 }
 
@@ -334,6 +334,7 @@ describe('songs that the user drags between windows, in the real app', () => {
 			);
 			assert.ok(Math.abs(lastDrop!.x - (x - corner.x)) <= 1, JSON.stringify(lastDrop));
 			assert.ok(Math.abs(lastDrop!.y - (y - corner.y)) <= 1, JSON.stringify(lastDrop));
+			assert.equal(lastDrop!.fromHere, false);
 			assert.deepEqual((await shownIn('queue-2')).heard, []);
 		});
 
@@ -347,7 +348,9 @@ describe('songs that the user drags between windows, in the real app', () => {
 
 			await waitForQueue('queue-2', 'two');
 			await waitForQueue('queue-1', 'three', 'two');
-			assert.deepEqual((await shownIn('queue-2')).heard, ['over', 'left', 'dropped']);
+			const { heard, lastDrop } = await shownIn('queue-2');
+			assert.deepEqual(heard, ['over', 'left', 'dropped']);
+			assert.equal(lastDrop!.fromHere, false);
 		});
 
 		it('goes from a queue to the deck, with the keys of the drop', async () => {
@@ -358,14 +361,38 @@ describe('songs that the user drags between windows, in the real app', () => {
 
 			await waitForDeck('two');
 			await waitUntil('it to play', async () => (await deckState()).isPlaying === true);
+		});
+
+		it('is refused by a deck that plays when only the page says that Shift is held', async () => {
+			// WebKitGTK tells the app about the keys as they were at the last key.
+			await app.ui.press(KEYS.escape);
+			await tellModule('queue-1', { lieAboutShift: true });
+
+			await app.ui.drag(await queueRow('queue-1', 0), await inWindow('deck-1'));
+
+			await waitUntil('the refusal', async () => (await deckToasts()).length > 0);
+			assert.equal(await deckTitle(), 'two');
+			assert.equal((await deckState()).isPlaying, true);
 			await deckCommand('deck_pause');
 			await waitUntil('it to pause', async () => (await deckState()).isPlaying === false);
 		});
 
-		it('stays within a queue', async () => {
+		it('stays within a queue, which hears that the song is its own', async () => {
 			await app.ui.drag(await queueRow('queue-1', 0), await inWindow('queue-1', { x: 0, y: 40 }));
 
 			await waitForQueue('queue-1', 'three', 'two', 'three');
+			assert.equal((await shownIn('queue-1')).lastDrop!.fromHere, true);
+		});
+
+		it('is not of the queue itself when the same song comes from the Library, after Escape', async () => {
+			await app.ui.drag(await queueRow('queue-1', 0), await inWindow('queue-1', { x: 0, y: 40 }), {
+				beforeLettingGo: () => app.ui.press(KEYS.escape)
+			});
+			await app.ui.clickAt(await songRow('three'));
+			await app.ui.drag(await songRow('three'), await inWindow('queue-1', { x: 0, y: 40 }));
+
+			await waitForQueue('queue-1', 'three', 'two', 'three', 'three');
+			assert.equal((await shownIn('queue-1')).lastDrop!.fromHere, false);
 		});
 
 		it('does nothing after Escape', () =>

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SongDrag, addSongTarget, type DragPoint } from './song-drag';
 
 const at = (x: number, y = 0): DragPoint => ({ x, y, shift: false, copy: false });
+const over = (x: number, fromHere = false) => ({ ...at(x), fromHere });
 
 /** Three windows of 100 pixels wide beside each other. jsdom has no layout. */
 const windows = Array.from({ length: 3 }, () => document.createElement('section'));
@@ -32,8 +33,8 @@ describe('SongDrag', () => {
 		drag.move(at(20));
 		drag.move(at(120));
 
-		expect(left.hover.mock.calls).toEqual([[at(10)], [at(20)], [null]]);
-		expect(right.hover.mock.calls).toEqual([[at(120)]]);
+		expect(left.hover.mock.calls).toEqual([[over(10)], [over(20)], [null]]);
+		expect(right.hover.mock.calls).toEqual([[over(120)]]);
 	});
 
 	it('gives the songs to the window that they are let go over, which first hears that they are gone', async () => {
@@ -45,7 +46,23 @@ describe('SongDrag', () => {
 		drag.move(at(120));
 		await drag.drop(letGo);
 
-		expect(deck.drop).toHaveBeenCalledExactlyOnceWith(['a', 'b'], letGo);
+		expect(deck.drop).toHaveBeenCalledExactlyOnceWith(['a', 'b'], {
+			...letGo,
+			fromHere: false
+		});
+	});
+
+	it('tells only the window that the songs come from that they do', async () => {
+		const [queue, other] = [takingSongs(windows[0]), takingSongs(windows[1])];
+		const drag = new SongDrag(async () => ['a'], windows[0]);
+
+		drag.move(at(110));
+		drag.move(at(10));
+		await drag.drop(at(20));
+
+		expect(other.hover.mock.calls).toEqual([[over(110)], [null]]);
+		expect(queue.hover.mock.calls).toEqual([[over(10, true)], [over(20, true)], [null]]);
+		expect(queue.drop).toHaveBeenCalledExactlyOnceWith(['a'], over(20, true));
 	});
 
 	it('drops nothing over a window that takes no songs, and nobody is asked for them', async () => {
@@ -69,7 +86,7 @@ describe('SongDrag', () => {
 		drag.cancel();
 		drag.cancel();
 
-		expect(deck.hover.mock.calls).toEqual([[at(10)], [null]]);
+		expect(deck.hover.mock.calls).toEqual([[over(10)], [null]]);
 	});
 
 	it('drops nothing when there are no songs any more', async () => {

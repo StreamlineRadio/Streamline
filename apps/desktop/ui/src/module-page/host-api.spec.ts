@@ -49,7 +49,7 @@ describe('hostApi in the page of a module', () => {
 		const [first, second] = [vi.fn(), vi.fn()];
 		const stopFirst = hostApi.takeSongs(first);
 		const stopSecond = hostApi.takeSongs(second);
-		const over = { kind: 'over', x: 3, y: 4, shift: true, copy: false } as const;
+		const over = { kind: 'over', x: 3, y: 4, shift: true, copy: false, fromHere: false } as const;
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 		first.mockImplementationOnce(() => {
 			throw new Error('oops');

@@ -22,6 +22,8 @@ export const KEYS = {
 };
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
+/** The app hears of the pointer again about 0.2 seconds after the button went up. */
+const KEYS_HELD_AFTER_DRAG_MS = 500;
 
 interface ErrorValue {
 	error: string;
@@ -141,7 +143,8 @@ export class Session {
 	 * with no button down, and the drag follows it. The driver's moves while the button is down have
 	 * the button set, so until the button is let go the page drops the moves that have none.
 	 *
-	 * `beforeLettingGo` runs at `to`, with the button still down.
+	 * `beforeLettingGo` runs at `to`, with the button still down. The keys go up a while after the
+	 * button, as nobody lets go of both at once.
 	 */
 	async drag(
 		from: { x: number; y: number },
@@ -160,11 +163,13 @@ export class Session {
 			parameters: { pointerType: 'mouse' },
 			actions
 		});
-		const keys = (...actions: { type: string }[]) =>
+		const keys = (...actions: { type: string; duration?: number }[]) =>
 			modifiers.map((modifier) => ({
 				type: 'key',
 				id: `key-${modifier}`,
-				actions: actions.map((action) => ({ ...action, value: MODIFIER_KEYS[modifier] }))
+				actions: actions.map((action) =>
+					action.type === 'pause' ? action : { ...action, value: MODIFIER_KEYS[modifier] }
+				)
 			}));
 		await this.executeScript(
 			`window.dropMoveOfTheSystem = (event) => {
@@ -193,7 +198,11 @@ export class Session {
 			await send('POST', `${this.#url}/actions`, {
 				actions: [
 					mouse({ type: 'pointerUp', button: 0 }),
-					...keys({ type: 'keyDown' }, { type: 'keyUp' })
+					...keys(
+						{ type: 'keyDown' },
+						{ type: 'pause', duration: KEYS_HELD_AFTER_DRAG_MS },
+						{ type: 'keyUp' }
+					)
 				]
 			});
 		} finally {

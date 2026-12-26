@@ -57,6 +57,16 @@ describe('the example of the SDK for UIs', () => {
 
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
 
+	/** Does something in the page of a frame, and goes back to that of the window, also when it fails. */
+	const inFrame = async (selector: string, action: () => Promise<void>) => {
+		await app.ui.switchToFrame(selector);
+		try {
+			await action();
+		} finally {
+			await app.ui.switchToFrame(null);
+		}
+	};
+
 	const deckState = async () => {
 		const entries = await app.inspect.call<StoreEntry[]>('store_dump');
 		return entries.find((entry) => entry.interface === DECK_INTERFACE)?.state ?? {};
@@ -207,8 +217,17 @@ describe('the example of the SDK for UIs', () => {
 			});
 			after(async () => {
 				await app.ui.switchToFrame(null);
-				// Off the buttons, because one under the mouse has other colours.
-				await app.ui.movePointer({ x: 5, y: 5 });
+				// Off the buttons, because one under the mouse has other colours. It has to be a place in the
+				// frame. A click of WebDriver has no move before it, so the page in there wouldn't hear that
+				// the mouse left. At its next layout, WebKit then puts the mouse back on the button.
+				const middle = await run<{ x: number; y: number }>(
+					`const { x, y, width, height } = document
+						.querySelector(arguments[0])
+						.getBoundingClientRect();
+					return { x: x + width / 2, y: y + height / 2 };`,
+					FRAME
+				);
+				await app.ui.movePointer(middle);
 			});
 
 			testsInItsPage();
@@ -216,27 +235,26 @@ describe('the example of the SDK for UIs', () => {
 
 		it('looks like the same component in the deck of the app', async () => {
 			const inTheApp = await lookOf('[data-window-id="deck-1"] button[title="Stoppen"]');
-			await app.ui.switchToFrame(FRAME);
-			await waitUntil(
-				'the end of its hover colours',
-				async () => (await lookOf(JUMP)).backgroundColor === DARK
-			);
-			const inThePlugin = await lookOf(JUMP);
-			await app.ui.switchToFrame(null);
-
-			assert.deepEqual(inThePlugin, inTheApp);
-			assert.equal(inThePlugin.icon, 1);
+			await inFrame(FRAME, async () => {
+				await waitUntil(
+					'the end of its hover colours',
+					async () => (await lookOf(JUMP)).backgroundColor === DARK
+				);
+				const inThePlugin = await lookOf(JUMP);
+				assert.deepEqual(inThePlugin, inTheApp);
+				assert.equal(inThePlugin.icon, 1);
+			});
 		});
 
 		it('is in English as a whole without texts in the language of the app', async () => {
-			await app.ui.switchToFrame('[data-window-id="english-1"] iframe');
-			await app.ui.click('button[title="Go to a position"]');
-			await pageShows(DIALOG);
-			const close = `return document.querySelector('[role="dialog"] button[title]').title;`;
-			assert.equal(await run(close), 'Close');
-			await app.ui.press(KEYS.escape);
-			await pageHasNo(DIALOG);
-			await app.ui.switchToFrame(null);
+			await inFrame('[data-window-id="english-1"] iframe', async () => {
+				await app.ui.click('button[title="Go to a position"]');
+				await pageShows(DIALOG);
+				const close = `return document.querySelector('[role="dialog"] button[title]').title;`;
+				assert.equal(await run(close), 'Close');
+				await app.ui.press(KEYS.escape);
+				await pageHasNo(DIALOG);
+			});
 		});
 
 		it('gets the colours of another theme', async () => {
@@ -247,24 +265,31 @@ describe('the example of the SDK for UIs', () => {
 					value
 				);
 			await changeTheme('rgb(250, 240, 230)');
-			await app.ui.switchToFrame(FRAME);
-			await waitUntil(
-				'the new colour',
-				async () => (await lookOf(JUMP)).backgroundColor === 'rgb(250, 240, 230)'
-			);
-			assert.equal(await run('return getComputedStyle(document.body).color;'), LIGHT);
-			await app.ui.switchToFrame(null);
+			await inFrame(FRAME, async () => {
+				await waitUntil(
+					'the new colour',
+					async () => (await lookOf(JUMP)).backgroundColor === 'rgb(250, 240, 230)'
+				);
+				assert.equal(await run('return getComputedStyle(document.body).color;'), LIGHT);
+			});
 			await changeTheme('');
 		});
 
 		it('says so in its own window when the deck refuses a command', async () => {
-			await app.ui.switchToFrame(FRAME);
-			await app.ui.click(JUMP);
-			await pageShows(DIALOG);
-			// More than a number can be, which goes to the deck as no number at all.
-			await app.ui.type(`${DIALOG} input`, '9'.repeat(400));
-			await app.ui.click(`${DIALOG} button:not([title])`);
-			await app.ui.switchToFrame(null);
+			await inFrame(FRAME, async () => {
+				await app.ui.click(JUMP);
+				await pageShows(DIALOG);
+				// More than a number can be, which goes to the deck as no number at all. In one go: when the
+				// window of another test takes the focus halfway, the field makes a shorter number of it.
+				await run(
+					`const input = document.querySelector(arguments[0]);
+					input.value = '9'.repeat(400);
+					input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+					return null;`,
+					`${DIALOG} input`
+				);
+				await app.ui.click(`${DIALOG} button:not([title])`);
+			});
 
 			await waitUntil('the message', () =>
 				run<boolean>(

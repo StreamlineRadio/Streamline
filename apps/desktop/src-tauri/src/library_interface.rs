@@ -744,15 +744,31 @@ mod tests {
         fn wait_until_shown(
             &self,
             what: &str,
-            condition: impl Fn(&Map<String, Value>) -> bool,
+            condition: impl Fn(&Value) -> bool,
         ) -> Map<String, Value> {
             let deadline = Instant::now() + WAIT;
             loop {
                 let shown = self.shown();
-                if condition(&shown) {
+                // The first snapshot can still be on its way, and then every field is null.
+                if condition(&Value::Object(shown.clone())) {
                     return shown;
                 }
                 assert!(Instant::now() < deadline, "no {what}: {shown:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Waits until the logic of the plugin got the event with this list. The plugin gets what the
+        /// library sends in more than one go, so an older state can be there before the event is.
+        fn wait_for_event_of(&self, folder_id: &str) -> String {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let events = self.logic("events", Value::Null).unwrap();
+                let events: Vec<String> = serde_json::from_value(events).unwrap();
+                if let Some(event) = events.into_iter().find(|event| event.contains(folder_id)) {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "no event of {folder_id}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1076,9 +1092,8 @@ mod tests {
         assert_eq!(shown.folders[0].children[0].id, loud);
         assert!(shown.revision > 0);
 
-        let events = shop.logic("events", Value::Null).unwrap();
-        let events: Vec<String> = serde_json::from_value(events).unwrap();
-        let (name, payload) = events.last().unwrap().split_once(' ').unwrap();
+        let event = shop.wait_for_event_of(&loud);
+        let (name, payload) = event.split_once(' ').unwrap();
         let event = state::Event {
             source: state::Source {
                 instance: LIBRARY_INSTANCE.to_owned(),

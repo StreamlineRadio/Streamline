@@ -40,5 +40,7 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 		if (data?.hideDeck) hideDeck();
 		if (data?.flood) flood(data.flood);
 	});
-	setInterval(() => parent.postMessage({ shown: { refusals } }, '*'), 50);
+	let presses = 0;
+	window.addEventListener('pointerdown', () => presses++);
+	setInterval(() => parent.postMessage({ shown: { refusals, presses } }, '*'), 50);
 }

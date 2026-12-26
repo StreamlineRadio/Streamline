@@ -128,7 +128,7 @@ describe('the meters of a module', () => {
 			window.addEventListener('message', ({ source, data }) => {
 				for (const frame of document.querySelectorAll('iframe')) {
 					if (frame.contentWindow !== source || !data?.shown) continue;
-					window.heard[frame.closest('[data-window-id]').dataset.windowId] = data.shown.refusals;
+					window.heard[frame.closest('[data-window-id]').dataset.windowId] = data.shown;
 				}
 			});
 			return null;`
@@ -142,7 +142,9 @@ describe('the meters of a module', () => {
 	};
 
 	const refusalsOf = (windowId: string) =>
-		run<string[]>('return window.heard[arguments[0]] ?? [];', windowId);
+		run<string[]>('return window.heard[arguments[0]]?.refusals ?? [];', windowId);
+	const pressesIn = (windowId: string) =>
+		run<number>('return window.heard[arguments[0]].presses;', windowId);
 
 	const deck = moduleWindow('deck-1', 'streamline.deck', 20, 20, 1);
 	const first = moduleWindow('meters-1', METERS, 520, 20, 2);
@@ -310,6 +312,11 @@ describe('the meters of a module', () => {
 		const [front, back] = await onScreen(inFront, behind);
 		assert.ok(isGreen(front), `the hole goes through both windows, to ${front}`);
 		assert.ok(isGreen(back), `the meter beside the window in front still shows, and not ${back}`);
+
+		const pressesBehind = await pressesIn('meters-1');
+		await app.ui.clickAt(inFront);
+		await waitUntil('the press', async () => (await pressesIn('meters-2')) === 1);
+		assert.equal(await pressesIn('meters-1'), pressesBehind, 'the hole lets no press through');
 
 		const now = await titleBar('meters-2');
 		await app.ui.drag(now, { x: now.x - 100, y: now.y + 30 });

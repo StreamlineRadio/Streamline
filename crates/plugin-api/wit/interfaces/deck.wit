@@ -18,6 +18,9 @@ interface commands {
 	///
 	/// Fails with `playing` on a deck that plays, and with `unknownSong` when the library doesn't
 	/// have the song. When the file can't be played, the event `loadFailed` says so.
+	///
+	/// A module can have 16 loads on their way, and all modules together 64. Any more are `busy`. The
+	/// loads of the user don't count. What the app didn't look up yet is dropped when the module stops.
 	load: func(song: string) -> result<u64, call-error>;
 	/// Loads a song like `load`, but only in an empty deck where no other song is on its way.
 	/// Gives nothing when the deck isn't empty.

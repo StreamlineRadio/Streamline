@@ -78,14 +78,15 @@ describe('readDeckState', () => {
 });
 
 describe('readLoadFailed', () => {
-	it('reads the reason and the file', () => {
-		expect(readLoadFailed({ reason: 'corrupt', file: 'a.mp3' })).toEqual({
+	it('reads the reason, the file and whether it was a load of a module', () => {
+		expect(readLoadFailed({ reason: 'corrupt', file: 'a.mp3', byModule: true })).toEqual({
 			reason: 'corrupt',
-			file: 'a.mp3'
+			file: 'a.mp3',
+			byModule: true
 		});
 	});
 
 	it('reads anything else as an unknown reason', () => {
-		expect(readLoadFailed(null)).toEqual({ reason: 'unknown', file: '' });
+		expect(readLoadFailed(null)).toEqual({ reason: 'unknown', file: '', byModule: false });
 	});
 });

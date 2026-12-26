@@ -1,8 +1,11 @@
 //! Adding files and folders: a one-off import of the paths the user picked into a list, at a
 //! spot. It collects their supported files in path order, reads the tags on the background pool
 //! and writes batches through the DB writer. Each batch also saves how far the add has come, so
-//! an add that a quit cut off goes on at the next start. Adds run one at a time, the oldest
-//! first.
+//! an add that a quit cut off goes on at the next start.
+//!
+//! Adds run one at a time: those of the user first, and then the oldest first. An add of a module
+//! that runs makes way when the user adds something. It stops between two files, the adds of the user
+//! run in its place, and then it goes on with the files that it had found.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
@@ -28,7 +31,7 @@ use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::files::until_written;
+use crate::files::{open_file, until_written};
 use crate::folders::{FolderLine, free_name, trimmed_name};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, UndoChange, millis,
@@ -55,9 +58,11 @@ const QUEUED_IMPORTS_LIMIT: usize = 256;
 
 type Committed = oneshot::Receiver<Result<(), Error>>;
 
-/// An add by the user: the files and folders they picked, and where they land.
+/// An add by the user or a module: the files and folders they picked, and where they land.
 #[derive(Debug, Clone)]
 pub struct ImportRequest {
+    /// A module asked for it, and not the user, whose adds go first.
+    pub by_module: bool,
     /// The list the items land in: All media, or a folder. Items that land in a folder also go
     /// to the bottom of All media.
     pub target_folder_id: String,
@@ -109,19 +114,20 @@ pub(crate) struct Imports {
     queue: Vec<Progress>,
     /// Whether the job that runs the adds is queued or runs.
     runner: bool,
-    /// The add that runs, with the flag that "Stop" sets.
-    running: Option<(i64, Arc<AtomicBool>)>,
 }
 
 struct Progress {
     import_id: i64,
+    by_module: bool,
     state: State,
+    /// "Stop" sets it, for an add that has begun.
+    stop: Arc<AtomicBool>,
     total: Option<usize>,
     done: usize,
     already_there: usize,
     /// The folders under the picked paths that couldn't be read, so none of their files are added.
     unreadable: Vec<String>,
-    /// It was dropped while it ran, so it may finish but not wait for the next start.
+    /// It was dropped after it had begun, so it may finish but not wait for the next start.
     dropped: bool,
 }
 
@@ -129,6 +135,8 @@ struct Progress {
 enum State {
     Waiting,
     Adding,
+    /// It has begun, and waits for the adds of the user.
+    MadeWay,
     /// A picked path wasn't there. The next start tries again.
     DiskMissing,
     /// A batch couldn't be written. The next start tries again.
@@ -138,7 +146,7 @@ enum State {
 impl State {
     fn name(self) -> &'static str {
         match self {
-            State::Waiting => "waiting",
+            State::Waiting | State::MadeWay => "waiting",
             State::Adding => "adding",
             State::DiskMissing => "diskMissing",
             State::Failed => "failed",
@@ -151,6 +159,12 @@ impl Imports {
         self.queue
             .iter_mut()
             .find(|progress| progress.import_id == import_id)
+    }
+
+    fn waits_of_the_user(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|progress| progress.state == State::Waiting && !progress.by_module)
     }
 
     fn json(&self) -> Value {
@@ -240,6 +254,7 @@ impl Library {
     /// [`Error::WriterFull`], and a full background queue or 256 adds that run or wait with
     /// [`QueueFull`]; then nothing is saved.
     pub fn import(&self, request: ImportRequest) -> Result<i64, ImportError> {
+        let by_module = request.by_module;
         let is_folder = request
             .paths
             .iter()
@@ -256,6 +271,7 @@ impl Library {
         let place = self.pool.reserve(Lane::Bulk)?;
         let import_id = self.change(move |conn| {
             let ImportRequest {
+                by_module,
                 target_folder_id,
                 before_entry_id,
                 keep_subfolders,
@@ -290,6 +306,9 @@ impl Library {
                 before_entry_id,
                 &saved,
             )?;
+            if by_module {
+                pending_imports::mark_by_module(conn, import_id)?;
+            }
             if !as_folders {
                 return Ok(Changed::lists(import_id, Vec::new()));
             }
@@ -310,7 +329,7 @@ impl Library {
             }
             Changed::tree(conn, import_id, Vec::new())
         })?;
-        self.enqueue([import_id], place);
+        self.enqueue([(import_id, by_module)], place);
         Ok(import_id)
     }
 
@@ -318,24 +337,22 @@ impl Library {
     /// the adds made before them.
     pub fn continue_imports(&self) -> Result<(), ImportError> {
         let place = self.pool.reserve(Lane::Bulk)?;
-        let import_ids: Vec<i64> = pending_imports::list(&self.reader())?
+        let imports: Vec<(i64, bool)> = pending_imports::list(&self.reader())?
             .into_iter()
-            .map(|import| import.id)
+            .map(|import| (import.id, import.by_module))
             .collect();
-        self.enqueue(import_ids, place);
+        self.enqueue(imports, place);
         Ok(())
     }
 
     /// "Stop": forgets the add, also one that waits for its disk. What it already added stays.
-    /// The add that runs writes nothing after this. A full writer queue refuses it with
+    /// One that has begun writes nothing after this. A full writer queue refuses it with
     /// [`Error::WriterFull`], and the add goes on.
     pub fn stop_import(&self, import_id: i64) -> Result<(), Error> {
         forget(&self.shared, import_id)?;
         let mut imports = self.shared.imports();
-        if let Some((running_id, stop)) = &imports.running
-            && *running_id == import_id
-        {
-            stop.store(true, atomic::Ordering::Release);
+        if let Some(progress) = imports.progress(import_id) {
+            progress.stop.store(true, atomic::Ordering::Release);
         }
         imports
             .queue
@@ -345,16 +362,17 @@ impl Library {
     }
 
     /// Forgets the add when it waits, also for its disk or the next start, so it never begins. One
-    /// that runs goes on, and is forgotten if it would have to wait after that. Only a quit that
-    /// cuts it off leaves it for the next start. Waits while the writer queue is full, about 3
-    /// seconds. If it stays full the add comes back at the next start.
+    /// that has begun goes on, also when it made way for the user, and is forgotten if it would have
+    /// to wait for the next start after that. Only a quit that cuts it off leaves it for the next
+    /// start. Waits while the writer queue is full, about 3 seconds. If it stays full the add comes
+    /// back at the next start.
     pub fn drop_waiting_import(&self, import_id: i64) -> Result<(), Error> {
         {
             let mut imports = self.shared.imports();
             let Some(progress) = imports.progress(import_id) else {
                 return Ok(());
             };
-            if progress.state == State::Adding {
+            if matches!(progress.state, State::Adding | State::MadeWay) {
                 progress.dropped = true;
                 return Ok(());
             }
@@ -372,20 +390,22 @@ impl Library {
         self.shared.imports().progress(import_id).is_some()
     }
 
-    /// Puts the adds in the queue as waiting, and starts the job that runs them on `place`
-    /// unless it runs already.
-    fn enqueue(&self, import_ids: impl IntoIterator<Item = i64>, place: QueuePlace<'_>) {
+    /// Puts the adds in the queue as waiting, each as its id and whether it is by a module, and
+    /// starts the job that runs them on `place` unless it runs already.
+    fn enqueue(&self, adds: impl IntoIterator<Item = (i64, bool)>, place: QueuePlace<'_>) {
         let mut imports = self.shared.imports();
-        for import_id in import_ids {
+        for (import_id, by_module) in adds {
             if imports.progress(import_id).is_none() {
-                let index = imports
-                    .queue
-                    .partition_point(|progress| progress.import_id < import_id);
+                let index = imports.queue.partition_point(|progress| {
+                    (progress.by_module, progress.import_id) < (by_module, import_id)
+                });
                 imports.queue.insert(
                     index,
                     Progress {
                         import_id,
+                        by_module,
                         state: State::Waiting,
+                        stop: Arc::default(),
                         total: None,
                         done: 0,
                         already_there: 0,
@@ -527,65 +547,95 @@ enum Outcome {
     Interrupted,
 }
 
-/// Runs the waiting adds one at a time, the oldest first, until none waits.
+/// Runs the waiting adds one at a time, in the order of the queue, until none waits.
 fn run_imports(shared: &Shared, cancel: &CancelToken) {
     loop {
-        let stop = Arc::new(AtomicBool::new(false));
-        let import_id = {
+        let (import_id, stop) = {
             let mut imports = shared.imports();
-            let next = imports
-                .queue
-                .iter()
-                .position(|progress| progress.state == State::Waiting);
-            let Some(index) = next.filter(|_| !cancel.is_cancelled()) else {
+            let Some(next) = begin_next(&mut imports, cancel) else {
                 imports.runner = false;
                 return;
             };
-            let progress = &mut imports.queue[index];
-            progress.state = State::Adding;
-            let import_id = progress.import_id;
-            imports.running = Some((import_id, Arc::clone(&stop)));
             publish(shared, &imports, Map::new());
-            import_id
+            next
         };
-        let halt = Halt {
-            cancel,
-            stop: &stop,
-        };
-        let outcome = add(shared, import_id, &halt).unwrap_or_else(|err| {
-            tracing::warn!(%err, "adding files stopped");
-            Outcome::Failed
-        });
-        let mut imports = shared.imports();
-        imports.running = None;
-        let state = match outcome {
-            Outcome::Done => {
-                imports
-                    .queue
-                    .retain(|progress| progress.import_id != import_id);
+        run(shared, cancel, import_id, &stop);
+    }
+}
+
+/// Runs the adds of the user that wait in the place of the add of a module that runs, which goes on
+/// after them.
+fn make_way(shared: &Shared, cancel: &CancelToken, for_import_id: i64) {
+    loop {
+        let (import_id, stop) = {
+            let mut imports = shared.imports();
+            // They are the first in the queue.
+            let next = if imports.waits_of_the_user() {
+                begin_next(&mut imports, cancel)
+            } else {
                 None
+            };
+            if let Some(progress) = imports.progress(for_import_id) {
+                progress.state = if next.is_some() {
+                    State::MadeWay
+                } else {
+                    State::Adding
+                };
             }
-            Outcome::DiskMissing => Some(State::DiskMissing),
-            Outcome::Failed => Some(State::Failed),
-            Outcome::Interrupted => None,
+            publish(shared, &imports, Map::new());
+            let Some(next) = next else { return };
+            next
         };
-        let mut is_dropped = false;
-        if let Some(state) = state
-            && let Some(progress) = imports.progress(import_id)
-        {
-            progress.state = state;
-            is_dropped = progress.dropped;
-        }
-        if is_dropped {
+        run(shared, cancel, import_id, &stop);
+    }
+}
+
+/// The first add in the queue that waits, with its flag for "Stop". It is `adding` from now on.
+fn begin_next(imports: &mut Imports, cancel: &CancelToken) -> Option<(i64, Arc<AtomicBool>)> {
+    let next = imports
+        .queue
+        .iter_mut()
+        .find(|progress| progress.state == State::Waiting)
+        .filter(|_| !cancel.is_cancelled())?;
+    next.state = State::Adding;
+    Some((next.import_id, Arc::clone(&next.stop)))
+}
+
+/// Runs an add that has begun, until it is done or has to wait for the next start.
+fn run(shared: &Shared, cancel: &CancelToken, import_id: i64, stop: &AtomicBool) {
+    let halt = Halt { cancel, stop };
+    let outcome = add(shared, import_id, &halt).unwrap_or_else(|err| {
+        tracing::warn!(%err, "adding files stopped");
+        Outcome::Failed
+    });
+    let mut imports = shared.imports();
+    let state = match outcome {
+        Outcome::Done => {
             imports
                 .queue
                 .retain(|progress| progress.import_id != import_id);
+            None
         }
-        publish(shared, &imports, Map::new());
-        drop(imports);
-        if is_dropped && let Err(err) = until_written(|| forget(shared, import_id)) {
-            tracing::warn!(%err, "an add that was dropped comes back at the next start");
-        }
+        Outcome::DiskMissing => Some(State::DiskMissing),
+        Outcome::Failed => Some(State::Failed),
+        Outcome::Interrupted => None,
+    };
+    let mut is_dropped = false;
+    if let Some(state) = state
+        && let Some(progress) = imports.progress(import_id)
+    {
+        progress.state = state;
+        is_dropped = progress.dropped;
+    }
+    if is_dropped {
+        imports
+            .queue
+            .retain(|progress| progress.import_id != import_id);
+    }
+    publish(shared, &imports, Map::new());
+    drop(imports);
+    if is_dropped && let Err(err) = until_written(|| forget(shared, import_id)) {
+        tracing::warn!(%err, "an add that was dropped comes back at the next start");
     }
 }
 
@@ -602,7 +652,9 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
     let Some(import) = pending_imports::get(&shared.reader(), import_id)? else {
         return Ok(Outcome::Done);
     };
-    let (files, unreadable) = match collect(&import.paths, &shared.read_gate, halt) {
+    let mut batches = Batches::new(shared, halt, &import);
+    let found = collect(&import.paths, &shared.read_gate, || batches.may_go_on());
+    let (files, unreadable) = match found {
         Ok(found) => found,
         Err(err) => {
             tracing::warn!(%err, "a disk with files to add isn't there");
@@ -619,7 +671,6 @@ fn add(shared: &Shared, import_id: i64, halt: &Halt<'_>) -> Result<Outcome, Erro
         progress.done = done;
         progress.unreadable = unreadable;
     });
-    let mut batches = Batches::new(shared, import_id, halt, import.done_through.clone());
     let queued = batches.queue_all(&files[done..]);
     // The batches in the queue commit also when a later one fails, so their progress counts.
     batches.wait_for_commits();
@@ -649,7 +700,7 @@ struct FoundFile {
 fn collect(
     paths: &[PickedPath],
     read_gate: &ReadGate,
-    halt: &Halt<'_>,
+    mut may_go_on: impl FnMut() -> bool,
 ) -> io::Result<(Vec<FoundFile>, Vec<String>)> {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
@@ -657,7 +708,7 @@ fn collect(
         let mut folders = Vec::new();
         read_gate.read(|| add_picked(&picked.path, root, &mut folders, &mut files))?;
         while let Some(folder) = folders.pop() {
-            if halt.is_set() {
+            if !may_go_on() {
                 break 'picked;
             }
             if let Err(err) = read_gate.read(|| list(&folder, root, &mut folders, &mut files)) {
@@ -802,43 +853,47 @@ struct BatchFile {
     path: String,
     root: usize,
     song_id: String,
-    /// `None` when the song is saved as the file is now, so its tags were not read again.
+    /// `None` when the song stays as it is saved: the file didn't change, or it is gone.
     song: Option<Song>,
 }
 
-/// The files of `chunk`, with the tags read of those that are new or changed since they were
-/// added. `None` once the add halts.
+/// The files of `chunk` until it `has_to_stop`, with the tags read of those that are new or changed
+/// since they were added. `look_again` is for files that were found too long ago to go by the size
+/// and mtime they had.
 fn read(
     shared: &Shared,
     chunk: &[FoundFile],
     added_at: i64,
-    halt: &Halt<'_>,
-) -> Result<Option<Vec<BatchFile>>, Error> {
+    look_again: bool,
+    has_to_stop: impl Fn() -> bool,
+) -> Result<Vec<BatchFile>, Error> {
     let known = known_songs(shared, chunk)?;
     let mut files = Vec::with_capacity(chunk.len());
     for file in chunk {
-        if halt.is_set() {
-            return Ok(None);
+        if has_to_stop() {
+            break;
         }
-        let unchanged = known
-            .get(&file.path)
-            .is_some_and(|song| *song == (file.size, file.mtime, false));
+        let known = known.get(&file.path).copied();
+        let on_disk = if look_again {
+            shared.read_gate.read(|| open_file(&file.path)).ok()
+        } else {
+            Some((file.size, file.mtime))
+        };
+        let (size, mtime, unchanged) = match (on_disk, known) {
+            (Some((size, mtime)), _) => (size, mtime, known == Some((size, mtime, false))),
+            // Also one that is missing already: there are no tags to read.
+            (None, Some((size, mtime, _))) => (size, mtime, true),
+            (None, None) => (file.size, file.mtime, false),
+        };
         files.push(BatchFile {
             path: file.path.clone(),
             root: file.root,
-            song_id: song_id(&file.path, file.size, file.mtime),
-            song: (!unchanged).then(|| {
-                read_song(
-                    &file.path,
-                    file.size,
-                    file.mtime,
-                    added_at,
-                    &shared.read_gate,
-                )
-            }),
+            song_id: song_id(&file.path, size, mtime),
+            song: (!unchanged)
+                .then(|| read_song(&file.path, size, mtime, added_at, &shared.read_gate)),
         });
     }
-    Ok(Some(files))
+    Ok(files)
 }
 
 /// The song for the file as it is on disk: its tags and audio properties are read now.
@@ -1146,6 +1201,9 @@ impl Destinations<'_> {
 struct Batches<'a> {
     shared: &'a Shared,
     import_id: i64,
+    by_module: bool,
+    /// The user can have changed its files and songs since they were found.
+    made_way: bool,
     halt: &'a Halt<'a>,
     in_flight: VecDeque<InFlight>,
     /// What `done_through` is once every queued batch is written.
@@ -1165,18 +1223,15 @@ struct InFlight {
 }
 
 impl<'a> Batches<'a> {
-    fn new(
-        shared: &'a Shared,
-        import_id: i64,
-        halt: &'a Halt<'a>,
-        done_through: Option<String>,
-    ) -> Self {
+    fn new(shared: &'a Shared, halt: &'a Halt<'a>, import: &PendingImport) -> Self {
         Self {
             shared,
-            import_id,
+            import_id: import.id,
+            by_module: import.by_module,
+            made_way: false,
             halt,
             in_flight: VecDeque::new(),
-            done_through,
+            done_through: import.done_through.clone(),
             all_written: true,
             gone: false,
             finished: false,
@@ -1185,6 +1240,21 @@ impl<'a> Batches<'a> {
 
     fn going(&self) -> bool {
         self.all_written && !self.gone
+    }
+
+    /// False once the add halts. An add of a module makes way here for those of the user, once what it
+    /// read is written, so its songs show and count meanwhile.
+    fn may_go_on(&mut self) -> bool {
+        if self.has_to_make_way() {
+            self.wait_for_commits();
+            make_way(self.shared, self.halt.cancel, self.import_id);
+            self.made_way = true;
+        }
+        !self.halt.is_set()
+    }
+
+    fn has_to_make_way(&self) -> bool {
+        self.by_module && !self.halt.is_set() && self.shared.imports().waits_of_the_user()
     }
 
     fn outcome(&self) -> Outcome {
@@ -1198,20 +1268,27 @@ impl<'a> Batches<'a> {
     }
 
     /// Reads the files and queues them in batches, until the add halts or a batch was not
-    /// written.
-    fn queue_all(&mut self, files: &[FoundFile]) -> Result<(), Error> {
-        // The last batch also forgets the add, so there is one when nothing is left.
-        let count = files.len().div_ceil(BATCH_SIZE).max(1);
+    /// written. A batch ends early when the add has to make way, so what it read is written before the
+    /// user changes it.
+    fn queue_all(&mut self, mut files: &[FoundFile]) -> Result<(), Error> {
         let added_at = now_millis();
-        for index in 0..count {
-            if self.halt.is_set() || !self.going() {
+        while self.may_go_on() && self.going() {
+            let chunk = &files[..files.len().min(BATCH_SIZE)];
+            let batch_files = read(self.shared, chunk, added_at, self.made_way, || {
+                self.halt.is_set() || self.has_to_make_way()
+            })?;
+            if self.halt.is_set() {
                 break;
             }
-            let chunk = &files[index * BATCH_SIZE..files.len().min((index + 1) * BATCH_SIZE)];
-            let Some(batch_files) = read(self.shared, chunk, added_at, self.halt)? else {
+            files = &files[batch_files.len()..];
+            // The last batch also forgets the add, so there is one when nothing is left.
+            let last = files.is_empty();
+            if last || !batch_files.is_empty() {
+                self.add(batch_files, last)?;
+            }
+            if last {
                 break;
-            };
-            self.add(batch_files, index + 1 == count)?;
+            }
         }
         Ok(())
     }
@@ -1329,14 +1406,15 @@ mod tests {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::{Value, json};
     use streamline_core::pool::{BackgroundPool, CancelToken, Lane, QueueFull};
-    use streamline_core::store::StoreMessage;
+    use streamline_core::store::{StoreMessage, Subscription};
     use streamline_db::folders::{self, ALL_MEDIA, Folder};
     use streamline_db::pending_imports::{self, FolderChoice, PendingImport, PickedPath};
-    use streamline_db::{Error, GoBackProblem, song_id};
+    use streamline_db::{Error, GoBackProblem, song_id, songs};
+    use streamline_media::DeckBusy;
 
     use super::{
-        BATCH_SIZE, BatchFile, Batches, Halt, ImportError, ImportRequest, QUEUED_IMPORTS_LIMIT,
-        path_order,
+        BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
+        QUEUED_IMPORTS_LIMIT, path_order, read,
     };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{
@@ -1362,6 +1440,7 @@ mod tests {
         PendingImport {
             id: 0,
             target_folder_id: target_folder_id.to_owned(),
+            by_module: false,
             keep_subfolders: false,
             done_through: None,
             before_entry_id: None,
@@ -1381,6 +1460,9 @@ mod tests {
                 import.before_entry_id,
                 &import.paths,
             )?;
+            if import.by_module {
+                pending_imports::mark_by_module(conn, import_id)?;
+            }
             if let Some(done_through) = &import.done_through {
                 pending_imports::save_progress(
                     conn,
@@ -2498,12 +2580,7 @@ mod tests {
                 ..file(test, path)
             })
             .collect();
-        let mut batches = Batches::new(
-            &test.library.shared,
-            import_id,
-            &halt,
-            import.done_through.clone(),
-        );
+        let mut batches = Batches::new(&test.library.shared, &halt, &import);
         batches.add(files, last).unwrap();
         batches.wait_for_commits();
         assert!(batches.all_written && !batches.gone);
@@ -3038,7 +3115,8 @@ mod tests {
             cancel: &cancel,
             stop: &stop,
         };
-        let mut batches = Batches::new(&test.library.shared, import_id, &halt, None);
+        let import = pending(&test).remove(0);
+        let mut batches = Batches::new(&test.library.shared, &halt, &import);
         let release = test.stall_writer();
         let stopped = test
             .writer
@@ -3286,6 +3364,354 @@ mod tests {
         assert_eq!(test.paths_of(ALL_MEDIA), [early, late]);
     }
 
+    /// An add of a module of more than 10 batches that is on its way, and that reads nothing more until
+    /// `busy` is dropped.
+    struct ModuleAdd {
+        test: TestLibrary,
+        import_id: i64,
+        files: Vec<String>,
+        subscription: Subscription,
+        busy: DeckBusy,
+    }
+
+    impl ModuleAdd {
+        fn start() -> Self {
+            Self::with_songs_of_the_user(&[])
+        }
+
+        /// The user has the files with these numbers already.
+        fn with_songs_of_the_user(numbers: &[usize]) -> Self {
+            let test = TestLibrary::new();
+            let files: Vec<String> = (0..=10 * BATCH_SIZE)
+                .map(|number| test.create(&format!("module/{number:04}.mp3"), b"audio"))
+                .collect();
+            if !numbers.is_empty() {
+                let paths: Vec<String> = numbers
+                    .iter()
+                    .map(|number| format!("module/{number:04}.mp3"))
+                    .collect();
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                test.import(test.request(ALL_MEDIA, &paths));
+            }
+            let subscription = test.subscribe();
+            let import_id = import_by_module(&test, "module");
+            test.wait_for_imports(&subscription, |imports| has_done(imports, BATCH_SIZE));
+            let busy = test.read_gate.deck_busy();
+            Self {
+                test,
+                import_id,
+                files,
+                subscription,
+                busy,
+            }
+        }
+
+        /// Starts a large add of the user, and returns its files once this one has made way for it.
+        fn make_way(self) -> (Self, Vec<String>) {
+            let user_files: Vec<String> = (0..=10 * BATCH_SIZE)
+                .map(|number| self.test.create(&format!("user/{number:04}.mp3"), b"audio"))
+                .collect();
+            let request = self.test.request(ALL_MEDIA, &["user"]);
+            self.test.library.import(request).unwrap();
+            drop(self.busy);
+            let imports = self.test.wait_for_imports(&self.subscription, |imports| {
+                imports.len() == 2 && has_done(imports, BATCH_SIZE)
+            });
+            assert_eq!(imports[1]["id"], self.import_id);
+            assert_eq!(imports[1]["state"], "waiting");
+            let busy = self.test.read_gate.deck_busy();
+            (Self { busy, ..self }, user_files)
+        }
+
+        /// The files of the module that are in the library, which have to be the first ones.
+        fn added(&self) -> usize {
+            let added = self.test.paths_of(ALL_MEDIA);
+            let count = added
+                .iter()
+                .filter(|path| self.files.contains(path))
+                .count();
+            assert_eq!(added[..count], self.files[..count]);
+            count
+        }
+    }
+
+    fn import_by_module(test: &TestLibrary, relative_path: &str) -> i64 {
+        let request = ImportRequest {
+            by_module: true,
+            ..test.request(ALL_MEDIA, &[relative_path])
+        };
+        test.library.import(request).unwrap()
+    }
+
+    #[test]
+    fn an_add_of_a_module_makes_way_for_one_of_the_user_and_goes_on_where_it_was() {
+        let ModuleAdd {
+            test,
+            import_id,
+            files,
+            subscription,
+            busy,
+        } = ModuleAdd::start();
+        // One that the module is still to add.
+        let last = files.last().unwrap();
+        let own = test.create("own.mp3", b"audio");
+        let request = test.request(ALL_MEDIA, &["own.mp3", "module/2000.mp3"]);
+        let user_add = test.library.import(request).unwrap();
+
+        let mut seen: Vec<Vec<Value>> = Vec::new();
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| {
+            seen.push(imports.to_vec());
+            imports.is_empty()
+        });
+
+        let of_the_user: Vec<&Vec<Value>> = seen
+            .iter()
+            .filter(|imports| imports.len() == 2 && in_state(imports, "adding"))
+            .collect();
+        assert!(!of_the_user.is_empty());
+        let done = &of_the_user[0][1]["done"];
+        assert!(done.as_u64() < Some(files.len() as u64), "{done}");
+        for imports in of_the_user {
+            assert_eq!(imports[0]["id"], user_add);
+            assert_eq!(imports[1]["id"], import_id);
+            assert_eq!(imports[1]["state"], "waiting");
+            assert_eq!(imports[1]["total"], files.len());
+            assert_eq!(&imports[1]["done"], done);
+        }
+        let after: Vec<&Value> = seen
+            .iter()
+            .filter(|imports| imports.len() == 1 && imports[0]["done"].as_u64() > done.as_u64())
+            .map(|imports| &imports[0])
+            .collect();
+        assert!(after.iter().all(|progress| progress["state"] == "adding"));
+        assert_eq!(after.last().unwrap()["alreadyThere"], 1);
+        // The songs of an add stay together.
+        let mut expected = files[..files.len() - 1].to_vec();
+        expected.extend([last.clone(), own]);
+        expected.sort_by(|path, other| path_order(Path::new(path), Path::new(other)));
+        let mut added = test.paths_of(ALL_MEDIA);
+        assert_eq!(added[..files.len() - 1], files[..files.len() - 1]);
+        added.sort_by(|path, other| path_order(Path::new(path), Path::new(other)));
+        assert_eq!(added, expected);
+        assert_eq!(pending(&test), []);
+    }
+
+    /// The add makes way in the middle of a batch: it stops at a file that is new, and has read at
+    /// least one before it that the user has already, or that is new too.
+    #[test]
+    fn songs_that_change_while_an_add_waits_stay_as_the_user_added_them() {
+        let half: Vec<usize> = (0..=10 * BATCH_SIZE).step_by(2).collect();
+        for of_the_user in [&[], &half[..]] {
+            let ModuleAdd {
+                test,
+                files,
+                subscription,
+                busy,
+                ..
+            } = ModuleAdd::with_songs_of_the_user(of_the_user);
+
+            for path in &files {
+                fs::write(path, b"other audio").unwrap();
+            }
+            let request = test.request(ALL_MEDIA, &["module"]);
+            test.library.import(request).unwrap();
+            drop(busy);
+            test.wait_for_imports(&subscription, |imports| {
+                assert!(!in_state(imports, "failed"), "{imports:?}");
+                imports.is_empty()
+            });
+
+            let mut added = test.paths_of(ALL_MEDIA);
+            added.sort_by(|path, other| path_order(Path::new(path), Path::new(other)));
+            assert_eq!(added, files);
+            for path in &files {
+                let song = songs::get_by_path(&test.reader, path).unwrap().unwrap();
+                assert_eq!(song.file_size, b"other audio".len() as i64, "{path}");
+                assert_eq!(song.id, song_id(path, song.file_size, song.file_mtime));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_while_an_add_waits_is_added_as_it_is_then() {
+        let (module_add, _) = ModuleAdd::start().make_way();
+        let ModuleAdd {
+            test,
+            files,
+            subscription,
+            busy,
+            ..
+        } = module_add;
+        let last = files.last().unwrap();
+
+        fs::write(last, b"other audio").unwrap();
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+
+        let song = songs::get_by_path(&test.reader, last).unwrap().unwrap();
+        assert_eq!(song.file_size, b"other audio".len() as i64);
+    }
+
+    #[test]
+    fn a_song_whose_file_is_gone_when_the_add_looks_again_stays_as_the_library_has_it() {
+        for missing in [false, true] {
+            let test = TestLibrary::new();
+            let path = test.create("a.mp3", b"audio");
+            test.import(test.request(ALL_MEDIA, &["a.mp3"]));
+            let song = songs::get_by_path(&test.reader, &path).unwrap().unwrap();
+            let id = song.id.clone();
+            let set = test
+                .writer
+                .write(move |conn| songs::set_missing(conn, &id, missing).map(drop));
+            wait(set.unwrap()).unwrap();
+            fs::remove_file(&path).unwrap();
+            let before = FoundFile {
+                path,
+                size: song.file_size + 1,
+                mtime: song.file_mtime,
+                root: 0,
+            };
+
+            let files = read(&test.library.shared, &[before], 0, true, || false).unwrap();
+
+            assert_eq!(files[0].song_id, song.id);
+            assert!(files[0].song.is_none(), "missing: {missing}");
+        }
+    }
+
+    /// No file of an add is left out, so it is there when its disk comes back.
+    #[test]
+    fn a_new_file_that_is_gone_when_it_is_read_is_added_also_when_the_add_looks_again() {
+        let test = TestLibrary::new();
+        for look_again in [false, true] {
+            let gone = FoundFile {
+                path: test.path("gone.mp3"),
+                size: 5,
+                mtime: 7,
+                root: 0,
+            };
+
+            let files = read(&test.library.shared, &[gone], 0, look_again, || false).unwrap();
+
+            let song = files[0].song.as_ref().unwrap();
+            assert_eq!(song.title.as_deref(), Some("gone"));
+            assert_eq!((song.file_size, song.file_mtime), (5, 7));
+        }
+    }
+
+    #[test]
+    fn stop_ends_an_add_that_made_way_and_the_one_of_the_user_goes_on() {
+        let (module_add, user_files) = ModuleAdd::start().make_way();
+
+        module_add
+            .test
+            .library
+            .stop_import(module_add.import_id)
+            .unwrap();
+
+        let imports = &module_add.test.library_state()["imports"];
+        assert_eq!(imports.as_array().unwrap().len(), 1, "{imports}");
+        let added = module_add.added();
+        let ModuleAdd {
+            test,
+            files,
+            subscription,
+            busy,
+            ..
+        } = module_add;
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+        test.pool.shutdown();
+        assert!(added < files.len(), "{added} added");
+        let all = [&files[..added], &user_files[..]].concat();
+        assert_eq!(test.paths_of(ALL_MEDIA), all);
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn an_add_that_made_way_has_begun_so_dropping_it_lets_it_finish() {
+        let (module_add, user_files) = ModuleAdd::start().make_way();
+        let ModuleAdd {
+            test,
+            import_id,
+            files,
+            subscription,
+            busy,
+        } = module_add;
+
+        test.library.drop_waiting_import(import_id).unwrap();
+
+        assert!(test.library.has_import(import_id));
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+        assert_eq!(test.paths_of(ALL_MEDIA), [files, user_files].concat());
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn after_a_quit_the_add_of_the_user_goes_on_before_the_one_that_made_way() {
+        let (module_add, user_files) = ModuleAdd::start().make_way();
+        let ModuleAdd {
+            mut test,
+            import_id,
+            files,
+            busy,
+            ..
+        } = module_add;
+        let pool = test.pool.clone();
+        let quit = thread::spawn(move || pool.shutdown());
+        while !test.pool.is_shutting_down() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(busy);
+        quit.join().unwrap();
+        assert_eq!(pending(&test).len(), 2);
+
+        test.restart();
+        let subscription = test.subscribe();
+        test.library.continue_imports().unwrap();
+
+        let imports = test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+        assert_eq!(imports.len(), 2);
+        assert_eq!(imports[1]["id"], import_id);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(test.paths_of(ALL_MEDIA), [files, user_files].concat());
+        assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn adds_of_the_user_go_before_every_add_of_a_module_and_both_the_oldest_first() {
+        let test = TestLibrary::new();
+        let files = ["a", "b", "c", "d"]
+            .map(|folder| test.create(&format!("{folder}/{folder}.mp3"), b"audio"));
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        let of_modules = ["d", "c"].map(|folder| import_by_module(&test, folder));
+        test.wait_for_imports(&subscription, |imports| in_state(imports, "adding"));
+        let of_the_user = ["b", "a"].map(|folder| {
+            let request = test.request(ALL_MEDIA, &[folder]);
+            test.library.import(request).unwrap()
+        });
+
+        let imports = test.library_state()["imports"].clone();
+        let import_ids: Vec<&Value> = imports
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|progress| &progress["id"])
+            .collect();
+        assert_eq!(
+            json!(import_ids),
+            json!([of_the_user[0], of_the_user[1], of_modules[0], of_modules[1]])
+        );
+        drop(busy);
+        test.wait_for_imports(&subscription, |imports| imports.is_empty());
+
+        let [a, b, c, d] = files;
+        assert_eq!(test.paths_of(ALL_MEDIA), [b, a, d, c]);
+    }
+
     #[test]
     fn a_dropped_block_stays_together_at_its_spot_across_batches() {
         let test = TestLibrary::new();
@@ -3446,7 +3872,8 @@ mod tests {
     #[test]
     fn only_two_batches_wait_in_the_writer_queue() {
         let test = TestLibrary::new();
-        let import_id = save_pending(&test, pending_import(ALL_MEDIA, Vec::new()));
+        save_pending(&test, pending_import(ALL_MEDIA, Vec::new()));
+        let import = pending(&test).remove(0);
         let (cancel, stop) = (cancel_token(), AtomicBool::new(false));
         let release = test.stall_writer();
         let (queued, wait_for_queued) = mpsc::channel();
@@ -3456,7 +3883,7 @@ mod tests {
                     cancel: &cancel,
                     stop: &stop,
                 };
-                let mut batches = Batches::new(&test.library.shared, import_id, &halt, None);
+                let mut batches = Batches::new(&test.library.shared, &halt, &import);
                 for _ in 0..3 {
                     batches.add(Vec::new(), false).unwrap();
                     queued.send(()).unwrap();

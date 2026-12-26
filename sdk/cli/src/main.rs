@@ -47,12 +47,25 @@ fn main() -> ExitCode {
     };
     match done {
         Ok(message) => {
-            print!("{message}");
+            print!("{}", visible(&message));
             ExitCode::SUCCESS
         }
         Err(problem) => {
-            eprintln!("error: {}", problem.trim_end());
+            eprintln!("error: {}", visible(problem.trim_end()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Writes out what does something to the terminal instead of showing there. The text can come from a
+/// package of someone else.
+fn visible(text: &str) -> String {
+    let mut shown = String::new();
+    for char in text.chars() {
+        match char {
+            '\n' | '"' | '\'' | '\\' => shown.push(char),
+            _ => shown.extend(char.escape_debug()),
+        }
+    }
+    shown
 }

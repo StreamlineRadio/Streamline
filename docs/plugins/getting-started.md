@@ -27,7 +27,7 @@ cd jingles
 streamline-plugin pack
 ```
 
-`com.alice.jingles` is the id of your plugin: who makes it, and its name. Start it with something that is yours, such as your domain backwards. The id has lowercase letters, digits and hyphens. `streamline.` at the start is for the plugins that come with Streamline.
+`com.alice.jingles` is the id of your plugin: who makes it, and its name. Start it with something that is yours, such as your domain backwards. The id has lowercase letters, digits and hyphens. `streamline.` at the start is for the plugins that come with Streamline. What is before the name can't be a word of Rust or WIT on its own, such as `static` or `stream`.
 
 `new` makes the folder `jingles`. When there is one already, it stops and changes nothing.
 
@@ -40,6 +40,8 @@ The new plugin has a window with a button. The logic counts the clicks, and the 
 | `interfaces/counter.wit`     | [What the logic does and shows](./own-interfaces.md), which the window goes by |
 | `ui/`                        | [The window](./js-sdk.md), in Svelte                                           |
 | `ui/public/messages/en.json` | [The texts](./ui.md#languages), in English                                     |
+
+The texts are only in English. For another language, copy `en.json` to a file such as `nl.json` and translate what is in it. `hello-window` in `sdk/examples` has two languages.
 
 There is no licence in it. Choose one before you share the plugin.
 
@@ -57,7 +59,11 @@ Both work in the folder with the `manifest.toml`, and look for these parts:
 - With a `ui/package.json` they run `pnpm build` in `ui/`, and take what that puts in `ui/dist/`. Without one the files in `ui/` go in the package as they are. That is for a page without a build step, or for the texts of a plugin that has no window.
 - The files in `interfaces/` go in the package as they are.
 
-The same files give the same package, byte for byte. It doesn't say when it was made, and the name of your home folder isn't in it. Another version of Rust or of a package that you use can make a difference.
+The same files give the same package, byte for byte, in whatever folder your plugin is. The package doesn't say when it was made or where your folders are. Another version of Rust or of a package that you use can make a difference.
+
+The folder of your clone of Streamline can make a difference too: with another one, the code in `logic.wasm` sometimes comes in another order. That ends when the toolkit is on crates.io.
+
+The logic is built without the `RUSTFLAGS` of your terminal. Put flags that your plugin needs under `[target.wasm32-wasip2]` in its `.cargo/config.toml`.
 
 ## Checking
 

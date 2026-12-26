@@ -1,5 +1,6 @@
 //! Builds the logic with Cargo and the web UI with pnpm.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 const TARGET: &str = "wasm32-wasip2";
+const NO_LOGIC_BUILT: &str = "the logic doesn't build. Cargo says above what is wrong";
 
 /// Where the parts of a package are, for a plugin that has them.
 pub struct Built {
@@ -38,12 +40,15 @@ fn build_logic(project: &Path) -> Result<PathBuf, String> {
         .args(["build", "--release", "--target", TARGET])
         // One line of JSON for everything that it makes. The errors go to the screen as usual.
         .arg("--message-format=json-render-diagnostics")
-        .args(["--config", &without_the_home_folder()])
+        .args(["--config", &names_of_folders(project)?])
+        // Cargo would take these flags instead of those in the config.
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .stderr(Stdio::inherit())
         .output()
         .map_err(|err| not_started("cargo", "https://rustup.rs", &err))?;
     if !output.status.success() {
-        return Err("the logic doesn't build. Cargo says above what is wrong".to_owned());
+        return Err(NO_LOGIC_BUILT.to_owned());
     }
     // The logic comes after the crates that it uses.
     String::from_utf8_lossy(&output.stdout)
@@ -62,15 +67,55 @@ fn build_logic(project: &Path) -> Result<PathBuf, String> {
         })
 }
 
-/// A panic has the path of its source file in it. With this the package doesn't have the name of the
-/// user in there, and it is the same for another user.
-fn without_the_home_folder() -> String {
-    let home = env::home_dir();
-    let flags = home.map(|it| format!("--remap-path-prefix={}=~", it.display()));
-    format!(
+/// A panic has the path of its source file in it. This gives each folder of this computer another name
+/// in there, so the package says nothing about the author and is the same from another folder.
+///
+/// It can't do that for the folder of the toolkit completely. Cargo has the path of a crate outside of
+/// the project in the hash of that crate, and the code can come in another order by that. A crate from
+/// crates.io has no path there.
+fn names_of_folders(project: &Path) -> Result<String, String> {
+    let output = in_folder(Command::new("cargo"), project)
+        .args(["metadata", "--format-version", "1"])
+        .args(["--filter-platform", TARGET])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|err| not_started("cargo", "https://rustup.rs", &err))?;
+    if !output.status.success() {
+        return Err(NO_LOGIC_BUILT.to_owned());
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout).expect("Cargo writes JSON");
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+
+    // A folder comes after the one that it is in, and the last name that fits is the one that counts.
+    let mut names = BTreeMap::new();
+    if let Some(home) = env::home_dir() {
+        names.insert(home.join(".cargo"), "~/.cargo".to_owned());
+        names.insert(home, "~".to_owned());
+    }
+    if let Some(cargo_home) = env::var_os("CARGO_HOME").filter(|it| !it.is_empty()) {
+        names.insert(cargo_home.into(), "~/.cargo".to_owned());
+    }
+    // Those without a source are on this computer, such as the toolkit.
+    let packages = metadata["packages"].as_array().into_iter().flatten();
+    for package in packages.filter(|it| it["source"].is_null()) {
+        let manifest = PathBuf::from(text(&package["manifest_path"]));
+        if let Some(folder) = manifest.parent() {
+            names.insert(folder.to_owned(), text(&package["name"]));
+        }
+    }
+    names.insert(text(&metadata["workspace_root"]).into(), ".".to_owned());
+    names.insert(
+        text(&metadata["target_directory"]).into(),
+        "target".to_owned(),
+    );
+
+    let flags = names
+        .iter()
+        .map(|(folder, name)| format!("--remap-path-prefix={}={name}", folder.display()));
+    Ok(format!(
         "target.{TARGET}.rustflags = {}",
         json!(Vec::from_iter(flags))
-    )
+    ))
 }
 
 fn build_ui(folder: &Path) -> Result<(), String> {

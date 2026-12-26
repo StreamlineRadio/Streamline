@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { repoRoot, startApp, targetDir, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -102,15 +103,24 @@ describe('a new plugin', () => {
 			await waitUntil(
 				'the frames',
 				() => run<boolean>(`return document.querySelectorAll('iframe').length === 2;`),
-				SHELL_TIMEOUT_MS
+				COMPILE_TIMEOUT_MS
 			);
 		},
-		{ timeout: 180_000 }
+		{ timeout: 240_000 }
 	);
 
 	after(async () => {
 		await app?.stop();
 		await rm(folder, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	// This folder is one that git ignores. There Tailwind also reads `node_modules`, unless it is told
+	// where to look.
+	it('has nothing in its window that depends on the folder that it was made in', async () => {
+		const script = await readFile(path.join(folder, 'jingles/ui/dist/index.js'), 'utf8');
+		assert.match(script, /tailwindcss/);
+		assert.doesNotMatch(script, /js\/components\/src/, 'the way to the toolkit is in it');
+		assert.doesNotMatch(script, /bg-fixed/, 'there is a class in it that nothing uses');
 	});
 
 	it('counts in the window where the user clicks, and in no other', async () => {

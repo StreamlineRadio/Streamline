@@ -30,6 +30,16 @@ const TEMPLATE: [(&str, &str); 13] = template![
     "ui/vite.config.ts",
 ];
 
+/// The words of WIT and Rust. In the template the publisher is a name on its own in both languages. The
+/// name of the plugin always has something behind it there, so that can be any word.
+const KEYWORDS: &str = "\
+    abstract as async await become bool borrow box break char const constructor continue crate do dyn \
+    else enum error-context export extern f32 f64 false final flags fn for from func future gen if impl \
+    import in include interface let list loop macro map match mod move mut option override own package \
+    priv pub record ref resource result return s16 s32 s64 s8 self static stream string struct super \
+    trait true try tuple type typeof u16 u32 u64 u8 unsafe unsized use variant virtual where while with \
+    world yield";
+
 /// Where the end of `Cargo.toml` begins that the template needs in the workspace of Streamline.
 const IN_THE_WORKSPACE: &str = "\n# Only for the workspace of Streamline.";
 
@@ -63,6 +73,13 @@ pub fn new(module_id: &str) -> Result<String, String> {
                 "no new plugin can be made for {module_id}, because of the interface in it: {err}"
             )
         })?;
+    let maker_in_wit = maker.replace('.', "-");
+    if KEYWORDS.split(' ').any(|word| word == maker_in_wit) {
+        return Err(format!(
+            "no new plugin can be made for {module_id}, because `{maker_in_wit}` is a word of Rust or WIT, \
+             the languages of its logic. Put something in front, such as com.{module_id}"
+        ));
+    }
     // Nothing is on crates.io or npm yet, so a plugin uses what this program was built next to.
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -77,7 +94,7 @@ pub fn new(module_id: &str) -> Result<String, String> {
     let sdk = sdk.display().to_string().replace('\\', "/");
     let words = [
         ("com.example", maker.to_owned()),
-        ("com-example", maker.replace('.', "-")),
+        ("com-example", maker_in_wit),
         ("com_example", maker.replace(['.', '-'], "_")),
         ("my-plugin", name.to_owned()),
         ("my_plugin", name.replace('-', "_")),

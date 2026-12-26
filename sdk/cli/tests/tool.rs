@@ -13,9 +13,18 @@ const TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/template");
 
 /// What the program says, when it succeeds and when it doesn't.
 fn run(folder: &Path, arguments: &[&str]) -> Result<String, String> {
+    run_with(folder, arguments, &[])
+}
+
+fn run_with(
+    folder: &Path,
+    arguments: &[&str],
+    variables: &[(&str, &str)],
+) -> Result<String, String> {
     let output = Command::new(TOOL)
         .args(arguments)
         .current_dir(folder)
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     let said = |bytes| String::from_utf8(bytes).unwrap();
@@ -207,6 +216,22 @@ fn an_id_that_a_plugin_cant_have_makes_no_plugin() {
     }
 }
 
+/// The publisher is a name in the WIT file and in the Rust code of the template.
+#[test]
+fn a_publisher_that_is_a_word_of_wit_or_rust_makes_no_plugin() {
+    let folder = tempfile::tempdir().unwrap();
+    for (module_id, word) in [
+        ("stream.jingles", "`stream`"),
+        ("static.jingles", "`static`"),
+        ("self.jingles", "`self`"),
+        ("gen.jingles", "`gen`"),
+        ("error.context.jingles", "`error-context`"),
+    ] {
+        assert_refused(run(folder.path(), &["new", module_id]), &[module_id, word]);
+        assert_eq!(files_in(folder.path()), [""; 0]);
+    }
+}
+
 #[test]
 fn a_new_plugin_never_takes_the_place_of_something_else() {
     let folder = tempfile::tempdir().unwrap();
@@ -263,6 +288,20 @@ fn a_package_says_nothing_of_the_computer_that_made_it() {
         .unwrap()
         + 5;
     assert_eq!(package[made_by], 3, "it is made by Unix everywhere");
+}
+
+/// Someone else can have made the package that this checks.
+#[test]
+fn a_manifest_cant_do_anything_to_the_terminal() {
+    let project = clock();
+    let manifest = MANIFEST.replace("\"window\"", r#""\u001b]0;title\u0007\u202e""#);
+    write(&project, "manifest.toml", &manifest);
+
+    let problem = run(project.path(), &["validate"]).unwrap_err();
+
+    let expected = r"`\u{1b}]0;title\u{7}\u{202e}`";
+    assert!(problem.contains(expected), "{problem:?}");
+    assert_eq!(problem.find(['\u{1b}', '\u{7}', '\u{202e}']), None);
 }
 
 #[test]
@@ -365,6 +404,64 @@ fn a_plugin_without_the_commands_that_it_promises_is_refused() {
     assert_refused(run(project.path(), &["pack"]), &[expected]);
 }
 
+/// Each crate here has a panic with the place of its source file in it. The logic is that of a plugin
+/// without any crate of someone else, so this only takes a second.
+#[test]
+fn a_package_is_the_same_from_another_folder() {
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let pack_in = |place: &str| {
+        let place = folder.path().join(place);
+        let files = [
+            ("clock/manifest.toml", MANIFEST),
+            ("clock/ui/index.js", "export const mount = () => {};"),
+            (
+                "clock/Cargo.toml",
+                "[package]\nname = \"clock\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n\
+                 [dependencies]\ntoolkit = { path = \"../toolkit\" }\n[workspace]\n",
+            ),
+            (
+                "clock/build.rs",
+                "fn main() {\n    let file = std::env::var(\"OUT_DIR\").unwrap() + \"/made.rs\";\n    \
+                 std::fs::write(file, \"pub fn made(it: &[u8]) -> u8 { it[2] }\").unwrap();\n}\n",
+            ),
+            (
+                "clock/src/lib.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
+                 #[unsafe(no_mangle)]\npub fn tick(it: &[u8]) -> u8 {\n    \
+                 it[0] + toolkit::second(it) + made(it)\n}\n",
+            ),
+            (
+                "toolkit/Cargo.toml",
+                "[package]\nname = \"toolkit\"\nedition = \"2024\"\n",
+            ),
+            (
+                "toolkit/src/lib.rs",
+                "pub fn second(it: &[u8]) -> u8 {\n    it[1]\n}\n",
+            ),
+        ];
+        for (file, text) in files {
+            let path = place.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let project = place.join("clock");
+        run(&project, &["pack"]).unwrap();
+        let logic = fs::read(project.join("target/wasm32-wasip2/release/clock.wasm")).unwrap();
+        (logic, fs::read(project.join(CLOCK)).unwrap())
+    };
+
+    let (logic, package) = pack_in("here");
+    let (_, other_package) = pack_in("somewhere/else");
+
+    assert!(package == other_package, "it depends on the folder");
+    let logic = String::from_utf8_lossy(&logic);
+    for file in ["src", "toolkit", "made.rs"] {
+        assert!(logic.contains(file), "no panic from {file}");
+    }
+    let name = folder.path().file_name().unwrap().to_str().unwrap();
+    assert!(!logic.contains(name), "{name} is in it");
+}
+
 /// The window is in the e2e tests of the app, because that needs pnpm.
 #[test]
 fn the_logic_of_a_new_plugin_builds_and_streamline_takes_it() {
@@ -381,7 +478,19 @@ fn the_logic_of_a_new_plugin_builds_and_streamline_takes_it() {
     // The versions that this repository has already.
     fs::copy(CARGO_LOCK, project.join("Cargo.lock")).unwrap();
 
-    run(&project, &["pack"]).unwrap();
+    // The crates of others and the toolkit are outside of this home folder, and Cargo prefers these
+    // flags to those of a config.
+    let home = env::home_dir().unwrap();
+    let cargo_home = env::var_os("CARGO_HOME").map_or(home.join(".cargo"), PathBuf::from);
+    let rustup_home = env::var_os("RUSTUP_HOME").map_or(home.join(".rustup"), PathBuf::from);
+    let variables = [
+        ("CARGO_HOME", cargo_home.to_str().unwrap()),
+        ("RUSTUP_HOME", rustup_home.to_str().unwrap()),
+        ("HOME", folder.path().to_str().unwrap()),
+        ("USERPROFILE", folder.path().to_str().unwrap()),
+        ("RUSTFLAGS", "--cfg mine"),
+    ];
+    run_with(&project, &["pack"], &variables).unwrap();
     run(
         &project,
         &["validate", "dist/com.alice.loop-0.1.0.slplugin"],
@@ -390,9 +499,11 @@ fn the_logic_of_a_new_plugin_builds_and_streamline_takes_it() {
 
     let logic = fs::read(project.join("target/wasm32-wasip2/release/loop_logic.wasm")).unwrap();
     let logic = String::from_utf8_lossy(&logic);
-    let home = env::home_dir().unwrap();
-    assert!(logic.contains("lib.rs"), "a panic has no place");
-    assert!(!logic.contains(home.to_str().unwrap()), "{home:?} is in it");
+    assert!(logic.contains("registry"), "a panic has no place");
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+    for folder in [home.as_path(), &cargo_home, repository.unwrap()] {
+        assert!(!logic.contains(folder.to_str().unwrap()), "{folder:?}");
+    }
 
     let code = fs::read_to_string(project.join("src/lib.rs")).unwrap();
     let mistake = code.replace("counter.count += 1;", "counter.count += one;");

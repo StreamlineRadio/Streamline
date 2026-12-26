@@ -41,13 +41,13 @@ export const mount: Mount = (element, hostApi) => {
 And `ui/src/style.css`:
 
 ```css
-@import 'tailwindcss';
+@import 'tailwindcss' source('.');
 @import '@streamline/components/styles.css';
 ```
 
-Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `ui/vite.config.ts` does it for a `<style>` in a component.
+Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `ui/vite.config.ts` does it for a `<style>` in a component. `attachDebugInfo: 'none'` in there keeps the paths of your files out of the script.
 
-The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css` has the icons and the form fields, and tells Tailwind which classes the components use. You can use Tailwind in your own components too, with the [colors of Streamline](./ui.md#colors): `bg-primary-900` or `text-danger-300`. They change along with the theme.
+The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css` has the icons and the form fields, and tells Tailwind which classes the components use. `source('.')` lets it look for your own classes in `ui/src/` only. You can use Tailwind in your own components too, with the [colors of Streamline](./ui.md#colors): `bg-primary-900` or `text-danger-300`. They change along with the theme.
 
 If you only want the colors, import `@streamline/components/theme.css` with `theme(reference)` in place of `styles.css`.
 

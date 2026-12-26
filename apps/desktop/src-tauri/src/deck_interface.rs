@@ -586,7 +586,9 @@ mod tests {
 
         assert_eq!(
             studio.events_until("deck-a"),
-            [r#"deck-a loadFailed {"file":"gone.wav","loadId":1,"reason":"missing"}"#]
+            [
+                r#"deck-a loadFailed {"byModule":true,"file":"gone.wav","loadId":1,"reason":"missing"}"#
+            ]
         );
     }
 

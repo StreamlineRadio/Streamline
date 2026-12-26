@@ -18,7 +18,7 @@ use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::{Connection, songs};
 use streamline_library::Library;
-use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, LoadOptions, SeekMode, SeekPoints};
+use streamline_media::{Deck, DeckEvent, DeckOutput, LoadError, SeekMode, SeekPoints};
 use streamline_plugin_api::interfaces::{self, NOW_PLAYING_SOURCE};
 use tauri::State;
 use tokio::runtime::Handle;
@@ -267,7 +267,7 @@ struct Load {
 struct PendingLoad {
     /// The state and the events have it as `loadId`: every load has its own, also of the same song.
     request_id: u64,
-    for_module: bool,
+    by_module: bool,
     /// Whether the song plays as soon as it is ready.
     plays: bool,
     /// The library song it loads, from when it is asked for. `None` for a dropped file until its
@@ -437,22 +437,30 @@ impl LoadRequest {
     }
 
     /// Hands the load to the deck, unless a newer one was faster: then this one is cancelled, and
-    /// so is one for a deck that stopped meanwhile.
+    /// so is one for a deck that stopped meanwhile. One of a module fails here when the deck has no
+    /// room for it, so it cancels no load of the user.
     fn send(self, load: Load, seek_points: Option<SeekPoints>) -> Result<(), DeckError> {
         let mut inner = self.control.lock();
         let Inner { deck, loads, .. } = &mut *inner;
         let Some(deck) = deck.as_ref() else {
             return Ok(());
         };
-        let Some(pending) = loads.iter_mut().find(|load| load.request_id == self.id) else {
+        let Some(index) = loads.iter().position(|load| load.request_id == self.id) else {
             return Ok(());
         };
-        let options = LoadOptions {
-            seek_points: seek_points.map(Arc::new),
-            metadata: load.song.is_none(),
-            for_module: pending.for_module,
+        let pending = &mut loads[index];
+        if pending.by_module && !deck.has_room_for_modules() {
+            if let Some(pending) = loads.remove(index) {
+                self.control
+                    .load_failed(&mut inner, &pending, &load.path, LoadError::Busy);
+            }
+            return Ok(());
+        }
+        let load_id = match seek_points {
+            Some(seek_points) => deck.load_with_seek_points(&load.path, Arc::new(seek_points)),
+            None if load.song.is_none() => deck.load_with_metadata(&load.path),
+            None => deck.load(&load.path),
         };
-        let load_id = deck.load_with(&load.path, options);
         pending.sent = Some((load_id, load));
         if pending.plays {
             deck.hold_loads(false);
@@ -644,7 +652,7 @@ impl DeckControl {
         self: &Arc<Self>,
         inner: &mut Inner,
         play_now: bool,
-        for_module: bool,
+        by_module: bool,
     ) -> Result<LoadRequest, DeckError> {
         if inner.deck.is_none() {
             return Err(DeckError::NoDeck);
@@ -657,7 +665,7 @@ impl DeckControl {
         let plays = play_now || inner.loads.iter().any(|load| load.plays);
         inner.loads.push_back(PendingLoad {
             request_id: id,
-            for_module,
+            by_module,
             plays,
             song_id: None,
             path: None,
@@ -872,26 +880,7 @@ impl DeckControl {
                 let Some((pending, _)) = answered(&mut inner.loads, load_id) else {
                     return;
                 };
-                // Besides the deck's own message: no song loads now, also one from the library
-                // with no deck window open. After a load for a module the user still can load.
-                if reason == LoadError::Busy && !pending.for_module {
-                    self.shared
-                        .toasts
-                        .raise(Toast::warning(TOO_MANY_HANGING).param("deck", inner.title.clone()));
-                }
-                self.play_if_loads_failed(inner);
-                // An earlier load may just have put its song in. It goes out first, so it doesn't
-                // pass for a song that came after the failure.
-                self.publish_changes(inner);
-                self.emit(
-                    inner,
-                    "loadFailed",
-                    json!({
-                        "loadId": pending.request_id,
-                        "reason": reason.reason(),
-                        "file": file_name(&path),
-                    }),
-                );
+                self.load_failed(inner, &pending, &path, reason);
             }
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
             // One from before a stop is over too: the song is on its way to its start.
@@ -905,6 +894,30 @@ impl DeckControl {
                 }
             }
         }
+    }
+
+    fn load_failed(&self, inner: &mut Inner, load: &PendingLoad, path: &Path, reason: LoadError) {
+        // Besides the deck's own message: no song loads now, also one from the library with no deck
+        // window open. After a load of a module the user still can load.
+        if reason == LoadError::Busy && !load.by_module {
+            self.shared
+                .toasts
+                .raise(Toast::warning(TOO_MANY_HANGING).param("deck", inner.title.clone()));
+        }
+        self.play_if_loads_failed(inner);
+        // An earlier load may just have put its song in. It goes out first, so it doesn't pass for a
+        // song that came after the failure.
+        self.publish_changes(inner);
+        self.emit(
+            inner,
+            "loadFailed",
+            json!({
+                "loadId": load.request_id,
+                "reason": reason.reason(),
+                "file": file_name(path),
+                "byModule": load.by_module,
+            }),
+        );
     }
 
     fn publish_changes(&self, inner: &mut Inner) {
@@ -1633,7 +1646,7 @@ pub(crate) mod tests {
                 self.limit_passed.store(true, Ordering::Relaxed);
                 assert_eq!(
                     self.rig.wait_for_event("loadFailed"),
-                    json!({"loadId": load_id, "reason": "unreadable", "file": "hung.wav"})
+                    json!({"loadId": load_id, "reason": "unreadable", "file": "hung.wav", "byModule": false})
                 );
             }
 
@@ -1754,7 +1767,7 @@ pub(crate) mod tests {
             hung.limit_passed.store(true, Ordering::Relaxed);
             assert_eq!(
                 hung.rig.wait_for_event("loadFailed"),
-                json!({"loadId": 2, "reason": "unreadable", "file": "other.wav"})
+                json!({"loadId": 2, "reason": "unreadable", "file": "other.wav", "byModule": false})
             );
         }
 
@@ -1842,7 +1855,7 @@ pub(crate) mod tests {
             limit_passed.store(true, Ordering::Relaxed);
             assert_eq!(
                 rig.wait_for_event("loadFailed"),
-                json!({"loadId": 2, "reason": "unreadable", "file": "late.wav"})
+                json!({"loadId": 2, "reason": "unreadable", "file": "late.wav", "byModule": false})
             );
 
             // The file opens now, and its tags are read.
@@ -1926,7 +1939,7 @@ pub(crate) mod tests {
             .zip(1..)
             .map(|(path, id)| PendingLoad {
                 request_id: id,
-                for_module: false,
+                by_module: false,
                 plays: id == 2,
                 song_id: None,
                 path: None,
@@ -2538,7 +2551,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3"})
+            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3", "byModule": false})
         );
         let before = rig.position();
         rig.wait_for("the song to play on", |state| {
@@ -2802,7 +2815,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3"})
+            json!({"loadId": 2, "reason": "empty", "file": "empty.mp3", "byModule": false})
         );
         std::thread::sleep(Duration::from_millis(100));
         let state = rig.state();
@@ -2867,7 +2880,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"loadId": 2, "reason": "unsupported", "file": "not-audio.mp3"})
+            json!({"loadId": 2, "reason": "unsupported", "file": "not-audio.mp3", "byModule": false})
         );
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "wav");
@@ -2887,7 +2900,7 @@ pub(crate) mod tests {
         let mut inner = rig.deck.lock();
         inner.loads.push_back(PendingLoad {
             request_id: 1,
-            for_module: false,
+            by_module: false,
             plays: false,
             song_id: None,
             path: None,
@@ -2899,7 +2912,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             rig.wait_for_event("loadFailed"),
-            json!({"loadId": 1, "reason": "busy", "file": "song.wav"})
+            json!({"loadId": 1, "reason": "busy", "file": "song.wav", "byModule": false})
         );
         let open = rig.open_toasts();
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");

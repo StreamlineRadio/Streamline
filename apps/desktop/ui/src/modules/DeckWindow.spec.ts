@@ -91,13 +91,13 @@ function drop(paths: string[], x: number, y: number, shift = false) {
 	dropPayload({ paths, x, y, shift });
 }
 
-const loadFailed = (reason: string, file: string, instance = 'deck-a') =>
+const loadFailed = (reason: string, file: string, instance = 'deck-a', byModule = false) =>
 	sequenced({
 		kind: 'event',
 		instance,
 		interface: DECK,
 		event: 'loadFailed',
-		payload: { reason, file }
+		payload: { reason, file, byModule }
 	});
 
 /** What the deck showed in its window, oldest first, each with the function that closes it. */
@@ -297,6 +297,18 @@ describe('DeckWindow', () => {
 			kind: 'warning',
 			text: "Too many files are still hanging, so the deck can't load another one yet. Check the drive or the network share."
 		});
+	});
+
+	it('says nothing when it refuses a load of a module, as the user can still load', async () => {
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
+
+		hostSends([loadFailed('busy', 'a.mp3', 'deck-a', true)]);
+		await tick();
+		expect(showToast).not.toHaveBeenCalled();
+
+		hostSends([loadFailed('empty', 'a.mp3', 'deck-a', true)]);
+		await tick();
+		expect(showToast).toHaveBeenCalledOnce();
 	});
 
 	it('has no message line of its own, which would push the controls down', async () => {

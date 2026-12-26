@@ -635,6 +635,7 @@ pub(crate) mod tests {
         let (instance, payload) = rig.wait_for_event("loadFailed");
         assert_eq!(instance, "deck-a");
         assert_eq!(payload["file"], "empty.mp3");
+        assert_eq!(payload["byModule"], false);
         let later = rig.events_within(Duration::from_millis(100));
         assert!(later.is_empty(), "{later:?}");
     }
@@ -1110,9 +1111,30 @@ pub(crate) mod tests {
                 self.expect_failure_on_deck_a("busy");
             }
 
+            /// Hangs as many reads on deck A as it may have before it refuses the loads of modules.
+            fn fill_deck_a_for_modules(&self) {
+                let hung = self.rig.add_song(&self.hung, "hung");
+                for _ in 0..MAX_HANGING_READS / 2 {
+                    self.hang_a_read(|| self.load_for_module(&hung));
+                }
+            }
+
+            fn load_for_module(&self, song_id: &str) {
+                let deck = self.rig.decks.deck("deck-a").unwrap();
+                let request = deck.ask_for_module(false).unwrap().unwrap();
+                request.load_song(song_id).unwrap();
+            }
+
             /// Has deck A give up on a load of `hung.wav`, once that hangs: a load that gives up any
             /// sooner leaves no read.
             fn hang_a_read(&self, load: impl Fn()) {
+                self.wait_for_a_hanging_read(load);
+                self.limit_passed.store(true, Ordering::Relaxed);
+                self.expect_failure_on_deck_a("unreadable");
+                self.limit_passed.store(false, Ordering::Relaxed);
+            }
+
+            fn wait_for_a_hanging_read(&self, load: impl Fn()) {
                 let before = self.hanging_reads.load(Ordering::Relaxed);
                 load();
                 let deadline = Instant::now() + WAIT;
@@ -1120,17 +1142,15 @@ pub(crate) mod tests {
                     assert!(Instant::now() < deadline, "no read hangs");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                self.limit_passed.store(true, Ordering::Relaxed);
-                self.expect_failure_on_deck_a("unreadable");
-                self.limit_passed.store(false, Ordering::Relaxed);
             }
 
-            fn expect_failure_on_deck_a(&self, reason: &str) {
+            fn expect_failure_on_deck_a(&self, reason: &str) -> Value {
                 let (instance, payload) = self.rig.wait_for_event("loadFailed");
                 assert_eq!(
                     (instance.as_str(), &payload["reason"]),
                     ("deck-a", &json!(reason))
                 );
+                payload
             }
         }
 
@@ -1154,24 +1174,42 @@ pub(crate) mod tests {
         fn a_deck_with_too_many_hanging_loads_of_modules_still_loads_for_the_user() {
             let hanging = HangingRig::new();
             let rig = &hanging.rig;
-            let hung = rig.add_song(&hanging.hung, "hung");
             let fine = rig.add_song(&fixture("wav.wav"), "wav");
-            let load_for_module = |song: &str| {
-                let request = rig.decks.deck("deck-a").unwrap().ask_for_module(false);
-                request.unwrap().unwrap().load_song(song).unwrap();
-            };
-            for _ in 0..MAX_HANGING_READS / 2 {
-                hanging.hang_a_read(|| load_for_module(&hung));
-            }
+            hanging.fill_deck_a_for_modules();
 
-            load_for_module(&fine);
-            hanging.expect_failure_on_deck_a("busy");
+            hanging.load_for_module(&fine);
+            let refused = hanging.expect_failure_on_deck_a("busy");
             // The user isn't told that the deck can't load, because it can.
+            assert_eq!(refused["byModule"], true);
             assert_eq!(rig.open_toasts(), json!([]));
             rig.drop_file("deck-a", &fixture("wav.wav"), false).unwrap();
             rig.wait_until_loaded("deck-a", "wav");
             rig.load_from_library(&fine).unwrap();
             rig.wait_until_loaded("deck-b", "wav");
+        }
+
+        #[test]
+        fn a_load_of_a_module_that_is_refused_leaves_the_loads_of_the_user_on_their_way() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            let fine = rig.add_song(&fixture("wav.wav"), "wav");
+            hanging.fill_deck_a_for_modules();
+
+            // One that the deck reads, and then one that the app still looks up.
+            hanging.wait_for_a_hanging_read(|| {
+                rig.drop_file("deck-a", &hanging.hung, false).unwrap();
+            });
+            hanging.load_for_module(&fine);
+            hanging.expect_failure_on_deck_a("busy");
+            assert_eq!(rig.state("deck-a")["loadingFile"], "hung.wav");
+            let looked_up = rig.decks.deck("deck-a").unwrap().ask(false).unwrap();
+            hanging.load_for_module(&fine);
+            hanging.expect_failure_on_deck_a("busy");
+            drop(hanging.release);
+            rig.wait_until_loaded("deck-a", "hung");
+
+            looked_up.load_file(&fixture("flac.flac")).unwrap();
+            rig.wait_until_loaded("deck-a", "flac");
         }
 
         #[test]

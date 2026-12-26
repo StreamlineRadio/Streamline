@@ -84,13 +84,15 @@ Subtract `position` from `duration` for the time that is left.
 
 ### Events
 
-| Event        | Payload                  | When it comes                                                                                                                                                             |
-| ------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nearEnd`    | `{loadId, remaining}`    | A playing song has 10 seconds or less left. It comes once, and again when the song went back and gets there another time. It never comes for a song without a `duration`. |
-| `ended`      | `{loadId}`               | The song played to its end, or was faded out. The deck is empty by then.                                                                                                  |
-| `loadFailed` | `{loadId, reason, file}` | A file couldn't be loaded. `reason` is `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`.                |
+| Event        | Payload                            | When it comes                                                                                                                                                             |
+| ------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nearEnd`    | `{loadId, remaining}`              | A playing song has 10 seconds or less left. It comes once, and again when the song went back and gets there another time. It never comes for a song without a `duration`. |
+| `ended`      | `{loadId}`                         | The song played to its end, or was faded out. The deck is empty by then.                                                                                                  |
+| `loadFailed` | `{loadId, reason, file, byModule}` | A file couldn't be loaded. `reason` is `missing`, `unreadable`, `empty`, `truncated`, `unsupported`, `unsupported_codec`, `no_audio`, `corrupt` or `busy`.                |
 
-The reason `busy` means that too many files hang, such as those on a share that went away. The deck says that sooner to a plugin than to the user, so it can come while the user still loads songs. Try again later.
+`byModule` is `true` when a plugin asked for the load, and `false` when the user did.
+
+The reason `busy` means that too many files hang, such as those on a share that went away. The deck refuses a load of a plugin sooner than one of the user, and leaves the load that is on its way alone then. Try again later.
 
 There is no `ended` after `stop`, `eject` or a load that replaces the song. A load that was ejected, or that a newer load replaced before it was ready, has no event at all.
 

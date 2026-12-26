@@ -11,12 +11,12 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
 		ContextMenu,
-		elementUnderToasts,
 		IconButton,
 		SongRow,
 		type MenuItem,
 		type ShowToast
 	} from '@streamline/components';
+	import { elementUnderToasts } from '@streamline/components/internal';
 	import { edgeSpeed, isNoMove, keepTopRow, lineAt, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import {

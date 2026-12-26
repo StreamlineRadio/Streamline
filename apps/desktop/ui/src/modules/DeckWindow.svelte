@@ -4,7 +4,8 @@
 </script>
 
 <script lang="ts">
-	import { elementUnderToasts, type ModuleToast, type ShowToast } from '@streamline/components';
+	import type { ModuleToast, ShowToast } from '@streamline/components';
+	import { elementUnderToasts } from '@streamline/components/internal';
 	import { DECK_INTERFACE, Deck, readDeckState, readLoadFailed } from '@streamline/module-deck';
 	import { onMount } from 'svelte';
 	import { commands } from '../lib/bindings';

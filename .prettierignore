@@ -1,6 +1,7 @@
 apps/
 modules/
-sdk/
+sdk/*
+!sdk/examples/
 scripts/
 target/
 pnpm-lock.yaml

@@ -123,6 +123,17 @@ describe('the texts of a module', () => {
 		expect([text('play'), text('stop'), text('about')]).toEqual(['Play', 'stop', 'about']);
 	});
 
+	it.each([
+		['has no texts yet', file({ play: '', about: '' })],
+		['is empty', file({})]
+	])('are in English when the file of the language %s', async (_what, content) => {
+		files.nl = content;
+		expect((await textsIn('nl')).language).toBe('en');
+
+		files.en = content;
+		expect((await textsIn('nl')).language).toBeUndefined();
+	});
+
 	it('are in the other language when the English ones are broken or missing', async () => {
 		files.en = 'broken';
 		const { text } = await textsIn('nl');

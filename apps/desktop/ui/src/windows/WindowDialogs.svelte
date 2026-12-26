@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { setWindowDialogs } from '@streamline/components';
+	import { setWindowDialogs } from '@streamline/components/internal';
 	import type { Snippet } from 'svelte';
 	import type { DialogLayer } from './dialog-layer.svelte';
 	import Dimmed from './Dimmed.svelte';

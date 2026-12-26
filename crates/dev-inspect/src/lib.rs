@@ -509,13 +509,33 @@ impl<R: Runtime> Bridge<R> {
             "wait_for" => wait_for(&self.app.state::<Arc<Store>>(), parse(params)?),
             "load_fixtures" => self.load_fixtures(&parse::<LoadFixtures>(params)?.names),
             "eval" => {
-                let Eval { script } = parse(params)?;
+                let label = params["window"].as_str().unwrap_or(MAIN_WEBVIEW).to_owned();
+                let Eval { script } = parse(json!({ "script": params["script"] }))?;
                 let window = self
                     .app
-                    .get_webview_window(MAIN_WEBVIEW)
+                    .get_webview_window(&label)
                     .ok_or("no main window")?;
-                window.eval(&script).map_err(|err| err.to_string())?;
-                Ok(Value::Null)
+                let (answer, answered) = mpsc::channel();
+                window
+                    .eval_with_callback(script, move |text| {
+                        let _ = answer.send(text);
+                    })
+                    .map_err(|err| err.to_string())?;
+                let text = answered
+                    .recv_timeout(RPC_TIMEOUT)
+                    .map_err(|err| err.to_string())?;
+                Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+            }
+            "corner" => {
+                let label = params["window"].as_str().unwrap_or(MAIN_WEBVIEW);
+                let window = self.app.get_webview_window(label).ok_or("no such window")?;
+                let at = window.inner_position().map_err(|err| err.to_string())?;
+                let _ = window.set_focus();
+                if let Some(zoom) = params["zoom"].as_f64() {
+                    let _ = window.set_zoom(zoom);
+                }
+                let scale = window.scale_factor().map_err(|err| err.to_string())?;
+                Ok(json!({ "x": at.x, "y": at.y, "scale": scale }))
             }
             "stall_main_thread" => {
                 let stall = QueuedStall::queue(&self.main_thread_stalls, parse(params)?)?;

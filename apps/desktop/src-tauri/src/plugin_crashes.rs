@@ -65,7 +65,7 @@ mod tests {
     use streamline_plugin_host::{MODULES_INTERFACE, ModuleWindow};
 
     use super::*;
-    use crate::plugin_installs::tests::{JINGLES, Rig, write_background_package};
+    use crate::plugin_installs::tests::{EMPTY_LOGIC, JINGLES, Rig, write_background_package};
 
     const LOGGER: &str = "com.alice.logger";
     /// Of the same maker, so the Logger can't start while this one is loaded.
@@ -74,7 +74,7 @@ mod tests {
     fn app_with_a_logger() -> Rig {
         let rig = Rig::new();
         let file = rig.folder.path().join("logger.slplugin");
-        write_background_package(&file, LOGGER);
+        write_background_package(&file, LOGGER, EMPTY_LOGIC);
         rig.install_file("logger.slplugin");
         tauri::async_runtime::spawn(tell(Arc::clone(&rig.lifecycle), Arc::clone(&rig.toasts)));
         rig
@@ -158,6 +158,23 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_at_the_start_before_the_first_look_has_a_message() {
+        let rig = Rig::new();
+        let traps_at_start = wat::parse_str(
+            "(component
+                (core module $module (func $start unreachable) (start $start))
+                (core instance (instantiate $module)))",
+        );
+        let file = rig.folder.path().join("logger.slplugin");
+        write_background_package(&file, LOGGER, &traps_at_start.unwrap());
+        assert_eq!(rig.install_and_start("logger.slplugin"), "crashed");
+
+        tauri::async_runtime::spawn(tell(Arc::clone(&rig.lifecycle), Arc::clone(&rig.toasts)));
+
+        until(&rig, 1);
+    }
+
+    #[test]
     fn the_message_goes_when_it_is_not_true_any_more() {
         let rig = app_with_a_logger();
         rig.lifecycle.crash(LOGGER);
@@ -180,7 +197,8 @@ mod tests {
         let rig = app_with_a_logger();
         rig.lifecycle.crash(LOGGER);
         let before = until(&rig, 1);
-        write_background_package(&rig.folder.path().join("recorder.slplugin"), RECORDER);
+        let file = rig.folder.path().join("recorder.slplugin");
+        write_background_package(&file, RECORDER, EMPTY_LOGIC);
 
         rig.install_file("recorder.slplugin");
         rig.until_it_runs(RECORDER);
@@ -192,7 +210,8 @@ mod tests {
     #[test]
     fn a_crash_while_another_plugin_of_the_same_maker_is_loaded_has_a_message() {
         let rig = app_with_a_logger();
-        write_background_package(&rig.folder.path().join("recorder.slplugin"), RECORDER);
+        let file = rig.folder.path().join("recorder.slplugin");
+        write_background_package(&file, RECORDER, EMPTY_LOGIC);
 
         thread::scope(|scope| {
             scope.spawn(|| rig.install_file("recorder.slplugin"));

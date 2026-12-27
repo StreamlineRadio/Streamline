@@ -57,11 +57,11 @@ elf_files() {
 	done
 }
 
-# The package that a library in the AppImage came from. Most are in the same place on the system, but
-# linuxdeploy takes some out of a folder of their own.
+# The package that a file in the AppImage came from. Most are in the same place on the system, but
+# linuxdeploy takes some libraries out of a folder of their own.
 package_of() {
-	local name="${1#"$libs"/}" place file
-	for place in "$system_libs/$name" "/usr/lib/$name" \
+	local name="${1#"$appdir/usr"/}" place file
+	for place in "$system_libs/${name#lib/}" "/usr/$name" \
 		"$(find "$system_libs" -name "$(basename "$name")" -print -quit)"; do
 		[ -e "$place" ] || continue
 		file="$(realpath "$place")"
@@ -71,22 +71,42 @@ package_of() {
 	done
 }
 
+# Everything but the app, and the lists that linuxdeploy and GLib made.
+files_of_packages() {
+	find "$appdir/usr" -type f -not -path '*/usr/bin/streamline' -not -path '*/usr/share/doc/*' \
+		-not -name Streamline.desktop -not -name streamline.png \
+		-not -name '*.cache' -not -name gschemas.compiled
+}
+
 # What is in there and under which license, for the people who get the AppImage.
 docs="$appdir/usr/share/doc"
 install -D --mode 644 "$STREAMLINE_ROOT/LICENSE" "$docs/streamline/copyright"
-elf_files | grep --invert-match '/usr/bin/streamline$' | while read -r file; do
+files_of_packages | while read -r file; do
 	package="$(package_of "$file")"
 	if [ -z "$package" ]; then
 		echo "No package has ${file#"$appdir"/}" >&2
 		exit 1
 	fi
+	echo "$package"
+done | sort --unique | while read -r package; do
 	mkdir -p "$docs/$package"
 	cp --dereference "/usr/share/doc/$package/copyright" "$docs/$package/copyright"
 	dpkg-query --show \
 		--showformat '${Package} ${Version} (source: ${source:Package} ${source:Version})\n' "$package"
-done | sort --unique >"$docs/streamline/bundled-packages.txt"
+done >"$docs/streamline/bundled-packages.txt"
 echo "Packages of Debian in the AppImage:"
 cat "$docs/streamline/bundled-packages.txt"
+# The files above point to these.
+cp --recursive /usr/share/common-licenses "$appdir/usr/share/"
+
+# Rust has the notices of its standard library, and the texts for crates without a license file. It
+# lacks two of those.
+rust_docs="$(rustc --print sysroot)/share/doc/rust"
+cp --recursive "$rust_docs/COPYRIGHT-library.html" "$rust_docs/licenses" "$docs/streamline/"
+cp /usr/share/common-licenses/BSD "$docs/streamline/licenses/BSD-3-Clause.txt"
+cp /usr/share/common-licenses/MPL-2.0 "$docs/streamline/licenses/MPL-2.0.txt"
+node "$STREAMLINE_ROOT/scripts/third-party-notices.ts" "$docs/streamline"
+cp "$STREAMLINE_ROOT/tools/appimage/tool-notices.txt" "$docs/streamline/"
 
 # What it takes from the system: a library in this list has to be on every desktop.
 elf_files | while read -r file; do

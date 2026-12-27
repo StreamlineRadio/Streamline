@@ -316,6 +316,13 @@ export const commands = {
 	pluginInstallConfirm: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_confirm", { installId }, options),
 	/** The user closes the window, which also says no when it asks something. */
 	pluginInstallClose: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_close", { installId }, options),
+	/** The names of the plugins that stop when this one is removed, by language. */
+	pluginNeededBy: (moduleId: string, options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }[]>("plugin_needed_by", { moduleId }, options),
+	/**
+	 * Removes a plugin. Its windows stay as placeholders. What the user set and what it stored goes too,
+	 * unless `keeps_data` says to keep that for when it is installed again.
+	 */
+	pluginRemove: (moduleId: string, keepsData: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_remove", { moduleId, keepsData }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -797,7 +804,11 @@ export type InstallRefusal = "unreadable" |
 /**  Its maker has to repair it. */
 "mistake" | 
 /**  It has an id that is for what comes with the app. */
-"reservedId" | "alreadyInstalled" | "otherVersion" | "notSaved";
+"reservedId" | "alreadyInstalled" | 
+/**  It is an update that takes something away from an interface that other plugins can use. */
+"breaksInterface" | 
+/**  It is an update, and it can't run here. */
+"doesNotRun" | "notSaved";
 
 export type InstallStep = InstallStep_Serialize | InstallStep_Deserialize;
 
@@ -812,7 +823,9 @@ isStarting: boolean;
 stopReason?: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
 /**  What exactly is wrong, in English, for the maker of the plugin. */
 detail?: string | null; 
-/**  For `otherVersion`. */
+/**  For `doesNotRun`. */
+stopReason?: StopReason | null; 
+/**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
 installedVersion?: string | null };
 
 export type InstallStep_Serialize = 
@@ -826,7 +839,9 @@ isStarting: boolean;
 stopReason: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
 /**  What exactly is wrong, in English, for the maker of the plugin. */
 detail: string | null; 
-/**  For `otherVersion`. */
+/**  For `doesNotRun`. */
+stopReason: StopReason | null; 
+/**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
 installedVersion: string | null };
 
 /**  The fields of a module window to change. A field left out stays as it is. */
@@ -1234,12 +1249,28 @@ export type ModuleStatus =
 "off";
 
 /**  What the user can switch of a module. */
-export type ModuleSwitch = {
+export type ModuleSwitch = ModuleSwitch_Serialize | ModuleSwitch_Deserialize;
+
+/**  What the user can switch of a module. */
+export type ModuleSwitch_Deserialize = {
 	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
 	builtIn: boolean,
 	enabled: boolean,
 	/**  Its windows are away while it runs on. */
 	hidden: boolean,
+	/**  By language. Only of a plugin, once it was read here. */
+	name?: { [key in string]: string } | null,
+};
+
+/**  What the user can switch of a module. */
+export type ModuleSwitch_Serialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. Only of a plugin, once it was read here. */
+	name: { [key in string]: string } | null,
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
@@ -1263,6 +1294,8 @@ export type OpenInstall_Deserialize = {
 	file: string,
 	/**  `null` until the file is read, and when it isn't a package. */
 	plugin?: PluginDetails_Deserialize | null,
+	/**  What changes for the plugin when it is installed already. */
+	update?: PluginUpdate | null,
 	step: InstallStep_Deserialize,
 };
 
@@ -1273,6 +1306,8 @@ export type OpenInstall_Serialize = {
 	file: string,
 	/**  `null` until the file is read, and when it isn't a package. */
 	plugin: PluginDetails_Serialize | null,
+	/**  What changes for the plugin when it is installed already. */
+	update: PluginUpdate | null,
 	step: InstallStep_Serialize,
 };
 
@@ -1382,6 +1417,14 @@ export type PluginDetails_Serialize = {
 	windowSize: WindowSize | null,
 };
 
+/**  What changes for a plugin that is installed, when another package takes its place. */
+export type PluginUpdate = {
+	installedVersion: string,
+	change: VersionChange,
+	/**  The names of the plugins that run now and may not work any more after it, by language. */
+	affected: { [key in string]: string }[],
+};
+
 /**  Where the pointer is in a window, in physical pixels from the top left of what the webview fills. */
 export type Pointer = {
 	x: number,
@@ -1399,6 +1442,11 @@ export type RefusedPath = {
 	path: string,
 	reason: PathProblem,
 };
+
+/**  Why a plugin wasn't removed. Nothing changed then. */
+export type RemoveError = 
+/**  Also for a built-in module. */
+{ kind: "notInstalled" } | { kind: "db"; message: string };
 
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
 
@@ -1611,6 +1659,10 @@ export type StreamServer = {
 export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
 
 export type ToastKind = "success" | "info" | "warning" | "error";
+
+export type VersionChange = "newer" | "older" | 
+/**  Another package with the same version, as its maker has while working on it. */
+"same";
 
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */

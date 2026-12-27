@@ -1,5 +1,5 @@
-//! The window that installs a plugin: it says what the plugin is, asks, and says how it went. Every
-//! way to start one ends in [`PluginInstalls::open`], with one file at a time in the window and the
+//! The window that installs or updates a plugin: it says what the plugin is, asks, and says how it
+//! went. Every way to start one ends in [`PluginInstalls::open`], with one file at a time in the window and the
 //! others waiting behind it. The webview shows what is in the store, and answers. It never names a
 //! file, and it can only say yes to the package that the user sees.
 
@@ -17,7 +17,7 @@ use streamline_core::toasts::{Toast, Toasts};
 use streamline_plugin_api::{Manifest, ManifestError};
 use streamline_plugin_host::{
     InstallError, Installer, ModuleLifecycle, PACKAGE_EXTENSION, Package, PackageError,
-    PluginSource, StopReason, one_line,
+    PluginSource, PluginUpdate, RemoveError, StopReason, one_line,
 };
 use tauri::{AppHandle, Runtime, State, Window};
 use tauri_plugin_dialog::DialogExt;
@@ -44,6 +44,8 @@ pub struct OpenInstall {
     pub file: String,
     /// `null` until the file is read, and when it isn't a package.
     pub plugin: Option<PluginDetails>,
+    /// What changes for the plugin when it is installed already.
+    pub update: Option<PluginUpdate>,
     pub step: InstallStep,
 }
 
@@ -89,7 +91,9 @@ pub enum InstallStep {
         reason: InstallRefusal,
         /// What exactly is wrong, in English, for the maker of the plugin.
         detail: Option<String>,
-        /// For `otherVersion`.
+        /// For `doesNotRun`.
+        stop_reason: Option<StopReason>,
+        /// The one that the user keeps, for `doesNotRun` and `breaksInterface`.
         installed_version: Option<String>,
     },
 }
@@ -111,7 +115,10 @@ pub enum InstallRefusal {
     /// It has an id that is for what comes with the app.
     ReservedId,
     AlreadyInstalled,
-    OtherVersion,
+    /// It is an update that takes something away from an interface that other plugins can use.
+    BreaksInterface,
+    /// It is an update, and it can't run here.
+    DoesNotRun,
     NotSaved,
 }
 
@@ -198,10 +205,11 @@ impl PluginInstalls {
             return;
         };
         let source = current.file.source;
+        let is_update = current.shown.update.is_some();
         current.shown.step = InstallStep::Installing;
         self.publish(&state);
         let installs = Arc::clone(self);
-        in_background(move || installs.install(install_id, &package, source));
+        in_background(move || installs.install(install_id, &package, source, is_update));
     }
 
     /// The user closes the window. An install that goes on then says in a message how it went.
@@ -212,9 +220,25 @@ impl PluginInstalls {
         }
     }
 
-    /// Removes what a crash left of an install.
-    pub fn remove_leftovers(&self) {
-        if let Err(err) = self.installer.remove_leftovers() {
+    /// Removes a plugin, and what it stored unless `keeps_data` says to keep that. Says in a message
+    /// that it is gone. It takes as long as an install that goes on now, so it is work for a
+    /// background thread.
+    pub fn remove(&self, module_id: &str, keeps_data: bool) -> Result<(), RemoveError> {
+        self.installer.remove(module_id, keeps_data).inspect_err(
+            |err| tracing::warn!(module = module_id, %err, "a plugin is not removed"),
+        )?;
+        tracing::info!(module = module_id, keeps_data, "removed a plugin");
+        let names = self.lifecycle.name_of(module_id).unwrap_or_default();
+        let name = names.get(ui_messages::language()).or(names.get("en"));
+        let name = isolated(name.map_or(module_id, String::as_str));
+        self.toasts
+            .raise(Toast::success("plugin_removed").param("name", name));
+        Ok(())
+    }
+
+    /// Removes what no installed plugin needs, such as what a crash left of an install.
+    pub fn remove_unused(&self) {
+        if let Err(err) = self.installer.remove_unused() {
             tracing::warn!(%err, "can't remove what a crash left in the plugins folder");
         }
     }
@@ -231,6 +255,7 @@ impl PluginInstalls {
                 id: install_id,
                 file: one_line(name.to_string_lossy()),
                 plugin: None,
+                update: None,
                 step: InstallStep::Checking,
             };
             Current {
@@ -244,17 +269,18 @@ impl PluginInstalls {
 
     fn check(&self, install_id: InstallId, read: Result<Package, PackageError>) {
         let read = read.map_err(InstallError::from).map(|package| {
-            let refusal = self.installer.check(&package).err();
-            (package, refusal)
+            let checked = self.installer.check(&package);
+            (package, checked)
         });
         self.update(install_id, |current| {
             current.shown.step = match read {
                 Err(err) => refused(&err),
-                Ok((package, refusal)) => {
+                Ok((package, checked)) => {
                     current.shown.plugin = Some(details(package.manifest()));
-                    match refusal {
-                        Some(err) => refused(&err),
-                        None => {
+                    match checked {
+                        Err(err) => refused(&err),
+                        Ok(update) => {
+                            current.shown.update = update;
                             current.package = Some(package);
                             InstallStep::Asking
                         }
@@ -264,15 +290,25 @@ impl PluginInstalls {
         });
     }
 
-    fn install(self: Arc<Self>, install_id: InstallId, package: &Package, source: PluginSource) {
+    fn install(
+        self: Arc<Self>,
+        install_id: InstallId,
+        package: &Package,
+        source: PluginSource,
+        is_update: bool,
+    ) {
         let manifest = package.manifest();
         let name = isolated(manifest.name.in_language(ui_messages::language()));
         let module_id = manifest.id.to_string();
         if let Err(err) = self.installer.install(package, source) {
             tracing::warn!(module = module_id, %err, "a plugin is not installed");
             if !self.update(install_id, |current| current.shown.step = refused(&err)) {
-                self.toasts
-                    .raise(Toast::error("plugin_not_installed").param("name", name));
+                let message = if is_update {
+                    "plugin_not_updated"
+                } else {
+                    "plugin_not_installed"
+                };
+                self.toasts.raise(Toast::error(message).param("name", name));
             }
             return;
         }
@@ -284,8 +320,12 @@ impl PluginInstalls {
             };
         });
         if !is_shown {
-            self.toasts
-                .raise(Toast::success("plugin_installed").param("name", name.clone()));
+            let message = if is_update {
+                Toast::success("plugin_updated").param("version", manifest.version.to_string())
+            } else {
+                Toast::success("plugin_installed")
+            };
+            self.toasts.raise(message.param("name", name.clone()));
         }
         let tasks = self.tasks.clone();
         tasks.spawn(async move {
@@ -375,19 +415,26 @@ fn refused(err: &InstallError) -> InstallStep {
         },
         InstallError::ReservedId => InstallRefusal::ReservedId,
         InstallError::AlreadyInstalled => InstallRefusal::AlreadyInstalled,
-        InstallError::OtherVersion { .. } => InstallRefusal::OtherVersion,
+        InstallError::Interface { .. } => InstallRefusal::BreaksInterface,
+        InstallError::DoesNotRun { .. } => InstallRefusal::DoesNotRun,
         InstallError::Save(_) | InstallError::Database(_) => InstallRefusal::NotSaved,
     };
-    let (detail, installed_version) = match err {
-        InstallError::Package(_) | InstallError::Save(_) | InstallError::Database(_) => {
-            (Some(one_line(err)), None)
-        }
-        InstallError::OtherVersion { installed } => (None, Some(installed.clone())),
-        InstallError::ReservedId | InstallError::AlreadyInstalled => (None, None),
+    let has_detail = matches!(
+        err,
+        InstallError::Package(_)
+            | InstallError::Interface { .. }
+            | InstallError::Save(_)
+            | InstallError::Database(_)
+    );
+    let (stop_reason, installed_version) = match err {
+        InstallError::Interface { installed, .. } => (None, Some(installed.clone())),
+        InstallError::DoesNotRun { installed, reason } => (Some(*reason), Some(installed.clone())),
+        _ => (None, None),
     };
     InstallStep::Refused {
         reason,
-        detail,
+        detail: has_detail.then(|| one_line(err)),
+        stop_reason,
         installed_version,
     }
 }
@@ -558,6 +605,16 @@ pub(crate) mod tests {
             }
         }
 
+        /// The user installs this version of the Jingles.
+        pub fn install(&self, version: &str) {
+            let file = self.package("jingles.slplugin", JINGLES, version);
+            self.installs.open(file, PluginSource::File);
+            let asking = self.until("jingles.slplugin", "asking");
+            self.installs.confirm(id_of(&asking));
+            let done = self.until_started("jingles.slplugin");
+            self.installs.close(id_of(&done));
+        }
+
         fn until_started(&self, file: &str) -> Value {
             loop {
                 let shown = self.until(file, "installed");
@@ -569,6 +626,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn write_package(path: &Path, id: &str, version: &str) {
+        write_package_with(path, id, version, EMPTY_LOGIC);
+    }
+
+    fn write_package_with(path: &Path, id: &str, version: &str, logic: &[u8]) {
         let manifest = format!(
             "id = \"{id}\"\nname = {{ en = \"Jingles\", nl = \"Deuntjes\" }}\n\
              version = \"{version}\"\nauthor = \"Alice\"\nhomepage = \"https://example.com/\"\n\
@@ -580,7 +641,7 @@ pub(crate) mod tests {
             .compression_method(zip::CompressionMethod::Stored);
         for (name, content) in [
             ("manifest.toml", manifest.as_bytes()),
-            ("logic.wasm", EMPTY_LOGIC),
+            ("logic.wasm", logic),
             ("ui/index.js", b"the window"),
         ] {
             zip.start_file(name, stored).unwrap();
@@ -680,13 +741,9 @@ pub(crate) mod tests {
         let again = shows(installed);
         assert_eq!(
             again["step"],
-            json!({"kind": "refused", "reason": "alreadyInstalled", "detail": null, "installedVersion": null})
+            json!({"kind": "refused", "reason": "alreadyInstalled", "detail": null, "stopReason": null, "installedVersion": null})
         );
         assert_eq!(again["plugin"]["moduleId"], JINGLES);
-
-        let other = shows(rig.package("newer.slplugin", JINGLES, "1.3.0"));
-        assert_eq!(other["step"]["reason"], "otherVersion");
-        assert_eq!(other["step"]["installedVersion"], "1.2.0");
 
         let reserved = shows(rig.package("deck.slplugin", "streamline.deck", "1.0.0"));
         assert_eq!(reserved["step"]["reason"], "reservedId");
@@ -704,17 +761,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn another_version_says_what_changes_and_takes_the_place_after_a_yes() {
+        let rig = Rig::new();
+        rig.install("1.2.0");
+
+        for (version, before, change) in [("1.3.0", "1.2.0", "newer"), ("1.0.0", "1.3.0", "older")]
+        {
+            let file = rig.package(&format!("{version}.slplugin"), JINGLES, version);
+            let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+            rig.installs.open(file, PluginSource::File);
+            let asking = rig.until(&name, "asking");
+            let update = json!({"installedVersion": before, "change": change, "affected": []});
+            assert_eq!(asking["update"], update);
+            assert_eq!(rig.installed()[0].version, before);
+
+            rig.installs.confirm(id_of(&asking));
+            let done = rig.until_started(&name);
+
+            assert_eq!(done["update"], update);
+            assert_eq!(done["step"]["stopReason"], Value::Null);
+            assert_eq!(rig.installed()[0].version, version);
+            rig.installs.close(id_of(&done));
+        }
+    }
+
+    #[test]
+    fn an_update_that_can_not_run_says_why_and_which_version_stays() {
+        let rig = Rig::new();
+        rig.install("1.2.0");
+        let file = rig.folder.path().join("broken.slplugin");
+        write_package_with(&file, JINGLES, "2.0.0", b"no component");
+
+        rig.installs.open(file, PluginSource::File);
+        rig.installs
+            .confirm(id_of(&rig.until("broken.slplugin", "asking")));
+        let refused = rig.until("broken.slplugin", "refused");
+
+        assert_eq!(
+            refused["step"],
+            json!({"kind": "refused", "reason": "doesNotRun", "detail": null, "stopReason": "failed", "installedVersion": "1.2.0"})
+        );
+        assert_eq!(rig.installed()[0].version, "1.2.0");
+    }
+
+    #[test]
     fn an_install_whose_window_was_closed_says_in_a_message_how_it_went() {
         let rig = Rig::new();
         let gone = 7;
         let package =
             |version| Package::read(&rig.package("a.slplugin", JINGLES, version)).unwrap();
+        let install = |package: &Package, is_update| {
+            Arc::clone(&rig.installs).install(gone, package, PluginSource::File, is_update);
+            rig.messages().pop().unwrap()
+        };
 
-        Arc::clone(&rig.installs).install(gone, &package("1.0.0"), PluginSource::File);
-        assert_eq!(rig.messages(), ["plugin_installed"]);
+        assert_eq!(install(&package("1.0.0"), false), "plugin_installed");
+        assert_eq!(install(&package("1.0.0"), false), "plugin_not_installed");
+        assert_eq!(install(&package("2.0.0"), true), "plugin_updated");
+        assert_eq!(install(&package("2.0.0"), true), "plugin_not_updated");
+    }
 
-        Arc::clone(&rig.installs).install(gone, &package("2.0.0"), PluginSource::File);
-        assert_eq!(rig.messages(), ["plugin_installed", "plugin_not_installed"]);
+    #[test]
+    fn a_plugin_that_is_removed_says_so_with_its_name() {
+        let rig = Rig::new();
+        rig.install("1.2.0");
+
+        rig.installs.remove(JINGLES, true).unwrap();
+        let again = rig.installs.remove(JINGLES, true);
+
+        assert_eq!(rig.installed(), []);
+        assert_eq!(rig.messages(), ["plugin_removed"]);
+        let message = &rig.field(toasts::INTERFACE)[0];
+        assert_eq!(message["params"]["name"], "\u{2068}Jingles\u{2069}");
+        assert_eq!(again, Err(RemoveError::NotInstalled));
     }
 
     #[test]
@@ -724,6 +843,9 @@ pub(crate) mod tests {
                 "plugin_installed",
                 "plugin_not_installed",
                 "plugin_installed_stopped",
+                "plugin_updated",
+                "plugin_not_updated",
+                "plugin_removed",
                 "plugin_folder_new",
                 "plugin_folder_install",
                 "plugin_files",

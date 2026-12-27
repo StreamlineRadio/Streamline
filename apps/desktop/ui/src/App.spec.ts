@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
 import type { ModuleSwitch, SettingsForm_Serialize as SettingsForm } from './lib/bindings';
 import { overwriteGetLocale } from './paraglide/runtime.js';
+import { WindowModel } from './windows/window-model.svelte';
 
 const {
 	appVersion,
@@ -25,6 +26,8 @@ const {
 	layoutSave,
 	layoutUpdateInstance,
 	pluginInstallClose,
+	pluginNeededBy,
+	pluginRemove,
 	windowDefaults,
 	windowDefaultsMerge,
 	deckSeek,
@@ -49,6 +52,8 @@ const {
 	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	pluginInstallClose: vi.fn(async () => null),
+	pluginNeededBy: vi.fn(async () => []),
+	pluginRemove: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
@@ -76,6 +81,8 @@ vi.mock('./lib/bindings', () => ({
 		layoutSave,
 		layoutUpdateInstance,
 		pluginInstallClose,
+		pluginNeededBy,
+		pluginRemove,
 		windowDefaults,
 		windowDefaultsMerge,
 		deckSeek,
@@ -1681,6 +1688,7 @@ describe('App', () => {
 						homepage: null,
 						windowSize: { width: 400, height: 300 }
 					},
+					update: null,
 					step
 				}
 			}
@@ -1808,6 +1816,106 @@ describe('App', () => {
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(question()).not.toBeInTheDocument();
 			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		describe('and the question about removing one', () => {
+			const jingles = { builtIn: false, enabled: true, hidden: false, name: { en: 'Jingles' } };
+			const deck = { builtIn: true, enabled: true, hidden: false, name: null };
+			const installed = (modules: object) => ({
+				instance: 'host',
+				interface: 'streamline:modules@1',
+				state: { modules, settings: {} }
+			});
+			const crashed = {
+				instance: 'jingles-1',
+				interface: 'streamline:module@1',
+				state: { moduleId: 'com.alice.jingles', status: 'stopped', stopReason: 'crashed' }
+			};
+			const entries = [
+				installed({ 'com.alice.jingles': jingles, 'streamline.deck': deck }),
+				crashed
+			];
+			const removeWindow = () => screen.queryByRole('dialog', { name: 'Remove a plugin' });
+			let forgetSettings: MockInstance<WindowModel['forgetSettings']>;
+
+			beforeEach(() => {
+				pluginRemove.mockClear();
+				forgetSettings = vi.spyOn(WindowModel.prototype, 'forgetSettings');
+				const settingsJson = '{"volume":3}';
+				const window = { ...deckLayout.instances[0], id: 'jingles-1', settingsJson };
+				layoutActive.mockResolvedValue({
+					...deckLayout,
+					instances: [{ ...window, moduleId: 'com.alice.jingles' }]
+				});
+			});
+
+			it('removes the plugin of a window that does not run', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				expect(removeWindow()).toHaveTextContent('It is in use.');
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', true);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+			});
+
+			it('stays until the plugin is gone for good, and says so when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(installed({}));
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries);
+				fail();
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+			});
+
+			it('empties the settings of its windows here too, when the user does not keep them', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				pluginRemove.mockImplementationOnce(async () => {
+					await theStoreHas(installed({}));
+					return null;
+				});
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', false);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+				expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles');
+			});
+
+			it('lists only plugins in the menu, and is alone until it is answered', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
+				expect(within(submenu).getAllByRole('menuitem')).toHaveLength(1);
+				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Jingles' }));
+
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+				expect(removeWindow()).toBeInTheDocument();
+				expect(installWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }), quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(question()).toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Cancel' }));
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			});
 		});
 	});
 });

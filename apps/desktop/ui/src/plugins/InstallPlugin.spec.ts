@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	InstallRefusal,
 	OpenInstall_Serialize as OpenInstall,
-	StopReason
+	StopReason,
+	VersionChange
 } from '../lib/bindings';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import InstallPlugin from './InstallPlugin.svelte';
@@ -24,12 +25,23 @@ const plugin = {
 	homepage: 'https://example.com/',
 	windowSize: { width: 400, height: 300 }
 };
-const asking: OpenInstall = { id: 5, file: 'jingles.slplugin', plugin, step: { kind: 'asking' } };
+const asking: OpenInstall = {
+	id: 5,
+	file: 'jingles.slplugin',
+	plugin,
+	update: null,
+	step: { kind: 'asking' }
+};
+const updating = (change: VersionChange, affected: Record<string, string>[] = []) => ({
+	...asking,
+	update: { installedVersion: '1.0.0', change, affected }
+});
 const runs: OpenInstall['step'] = { kind: 'installed', isStarting: false, stopReason: null };
 const refusedFor = (reason: InstallRefusal): OpenInstall['step'] => ({
 	kind: 'refused',
 	reason,
 	detail: null,
+	stopReason: null,
 	installedVersion: null
 });
 
@@ -40,9 +52,9 @@ const status = () => screen.getByRole('status');
 /** The user has had the time to see the question. */
 const lookAtIt = () => vi.advanceTimersByTime(600);
 
-function renderWindow(install: OpenInstall, showsWindows = true) {
+function renderWindow(install: OpenInstall, showsWindows = true, onAir = false) {
 	const onopenwindow = vi.fn(async () => {});
-	const { rerender } = render(InstallPlugin, { install, showsWindows, onopenwindow });
+	const { rerender } = render(InstallPlugin, { install, onAir, showsWindows, onopenwindow });
 	return {
 		onopenwindow,
 		becomes: (step: OpenInstall['step']) => rerender({ install: { ...install, step } })
@@ -298,12 +310,80 @@ describe('InstallPlugin', () => {
 		expect(button('Open its window')).toHaveClass('invisible');
 	});
 
+	it.each([
+		['newer', 'Update a plugin', 'update it to version 1.2.0?', 'Update'],
+		['older', 'Go back to an older version', 'go back to version 1.2.0?', 'Go back'],
+		['same', 'Update a plugin', 'another file with the same version', 'Replace']
+	] as const)('asks first about a version that is %s', async (change, title, question, label) => {
+		renderWindow(updating(change));
+
+		expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument();
+		expect(status()).toHaveTextContent('You have version 1.0.0 of this plugin');
+		expect(status()).toHaveTextContent(question);
+		expect(status()).toHaveTextContent('Installing a plugin is at your own risk.');
+		expect(status()).not.toHaveTextContent('You are on air.');
+		expect(button('Cancel')).toHaveFocus();
+		expect(screen.getAllByRole('button', { name: label }).at(-1)).toBeInTheDocument();
+	});
+
+	it('warns on air that the plugin stops for a moment, and names the plugins that use it', () => {
+		renderWindow(updating('older', [{ en: 'Wall' }]), true, true);
+
+		expect(status()).toHaveTextContent('You are on air. The stream and the decks go on');
+		expect(status()).toHaveTextContent('may stop working: \u2068Wall\u2069');
+		expect(status()).toHaveTextContent('What version 1.0.0 saved may not work');
+	});
+
+	it('says nothing about windows for a plugin without one', () => {
+		renderWindow({ ...updating('newer'), plugin: { ...plugin, windowSize: null } });
+
+		expect(status()).toHaveTextContent('The plugin starts again, with the settings it has now.');
+		expect(status()).not.toHaveTextContent('Its windows');
+	});
+
+	it('says which version the user has after an update', async () => {
+		const { becomes } = renderWindow({ ...updating('newer'), step: { kind: 'installing' } });
+		expect(status()).toHaveTextContent('Installing version 1.2.0.');
+
+		await becomes(runs);
+
+		expect(status()).toHaveTextContent('You have version 1.2.0 now.');
+		expect(button('Open its window')).toHaveAttribute('aria-disabled', 'false');
+	});
+
+	it.each<[StopReason, string]>([
+		['crashed', 'It crashed when it started.'],
+		['hung', 'It took too long to start.'],
+		['failed', "It can't be loaded."],
+		['untested', 'It was never tested with this version of Streamline.'],
+		['interfaceMissing', "It needs another plugin that isn't installed or doesn't run."],
+		['interfaceClash', "It can't work together with another plugin that you have."],
+		['appTooOld', 'It needs a newer version of Streamline.']
+	])('says why an update is not done, and which version stays: %s', (stopReason, text) => {
+		const step = { ...refusedFor('doesNotRun'), stopReason, installedVersion: '1.0.0' };
+		renderWindow({ ...updating('newer'), step } as OpenInstall);
+
+		expect(status()).toHaveTextContent(
+			`Version 1.2.0 doesn't run here, so you keep version 1.0.0. ${text}`
+		);
+		expect(status()).not.toHaveTextContent('starts by itself');
+		expect(button('Open its window')).toBeUndefined();
+	});
+
+	it('says that the version stays when an update is not saved', () => {
+		renderWindow({ ...updating('newer'), step: refusedFor('notSaved') });
+
+		expect(status()).toHaveTextContent('so you keep version 1.0.0.');
+		expect(status()).not.toHaveTextContent("isn't installed");
+	});
+
 	it('names the version that stays, in the language of the app', () => {
 		overwriteGetLocale(() => 'nl');
-		const step = { ...refusedFor('otherVersion'), installedVersion: '1.0.0' };
+		const step = { ...refusedFor('breaksInterface'), installedVersion: '1.0.0' };
 		renderWindow({ ...asking, step } as OpenInstall);
 
-		expect(status()).toHaveTextContent('Je hebt al versie 1.0.0 van deze plugin.');
+		expect(screen.getByRole('dialog', { name: 'Een plugin bijwerken' })).toBeInTheDocument();
+		expect(status()).toHaveTextContent('Je houdt versie 1.0.0.');
 		expect(screen.getByText('Deuntjes')).toBeInTheDocument();
 	});
 });

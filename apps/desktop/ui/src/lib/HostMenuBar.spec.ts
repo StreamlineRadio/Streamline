@@ -25,8 +25,10 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	dmabufRenderer: false,
 	version: '1.2.3',
 	backgroundModules: [],
+	plugins: [],
 	onbringwindowsintoview: vi.fn(),
 	onopensettings: vi.fn(),
+	onremoveplugin: vi.fn(),
 	...overrides
 });
 
@@ -254,12 +256,39 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Install plugin…', 'Modules without a window', 'Audio host']);
+				).toEqual(['Install plugin…', 'Remove plugin', 'Modules without a window', 'Audio host']);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
 			}
 		);
+
+		describe('the plugins to remove', () => {
+			const entry = () => screen.getByRole('menuitem', { name: 'Remove plugin' });
+
+			it('are greyed out while none is installed', async () => {
+				render(HostMenuBar, props());
+				await openMenu('Settings');
+
+				expect(entry()).toBeDisabled();
+			});
+
+			it('ask about the one that the user chooses', async () => {
+				const onremoveplugin = vi.fn();
+				const plugins = [
+					{ moduleId: 'com.alice.logger', name: 'Logger' },
+					{ moduleId: 'com.example.hello', name: 'Hello' }
+				];
+				render(HostMenuBar, props({ plugins, onremoveplugin }));
+				await openMenu('Settings');
+
+				await fireEvent.click(entry());
+				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
+				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Hello' }));
+
+				expect(onremoveplugin).toHaveBeenCalledExactlyOnceWith('com.example.hello');
+			});
+		});
 
 		describe('the modules without a window', () => {
 			const entry = () => screen.getByRole('menuitem', { name: 'Modules without a window' });
@@ -312,7 +341,13 @@ describe('HostMenuBar', () => {
 					within(menu)
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Install plugin…', 'Modules without a window', 'Graphics', 'Audio host']);
+				).toEqual([
+					'Install plugin…',
+					'Remove plugin',
+					'Modules without a window',
+					'Graphics',
+					'Audio host'
+				]);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
 				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();

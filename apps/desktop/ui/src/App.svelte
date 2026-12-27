@@ -8,7 +8,7 @@
 		type AudioHost,
 		type ModuleInstance,
 		type ModuleMessages as MessagesOfModule,
-		type ModuleSwitch,
+		type ModuleSwitch_Serialize as ModuleSwitch,
 		type OpenDialog,
 		type OpenInstall_Serialize as OpenInstall,
 		type OpenToast,
@@ -30,6 +30,7 @@
 	import { pluginSettings } from './modules/plugin-settings';
 	import { m } from './paraglide/messages.js';
 	import InstallPlugin from './plugins/InstallPlugin.svelte';
+	import RemovePlugin from './plugins/RemovePlugin.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
 	import { shownSettings, type PageSettings, type WindowSetting } from './windows/window-settings';
@@ -91,6 +92,24 @@
 	let openModuleId = $state<string>();
 	const openModule = $derived(backgroundModules.find(({ moduleId }) => moduleId === openModuleId));
 
+	const plugins = $derived(
+		Object.entries(moduleSwitches ?? {})
+			.filter(([, { builtIn }]) => !builtIn)
+			.map(([moduleId, { name }]) => ({ moduleId, name: name ? inLanguageOfApp(name) : moduleId }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
+	/** The one that the user is asked about, also while it is no longer one of `plugins`. */
+	let removed = $state.raw<{ moduleId: string; name: string }>();
+	const askToRemove = (moduleId: string) =>
+		(removed = plugins.find((plugin) => plugin.moduleId === moduleId));
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
+
+	function useOf(moduleId: string) {
+		if (windowManager?.hasWindowOf(moduleId)) return 'inWindows';
+		// Only a plugin without a window has its state under its own id.
+		return store.state(moduleId, 'streamline:module@1')?.available ? 'inBackground' : 'none';
+	}
+
 	// One that is turned off takes its settings along, and doesn't open them when it comes back.
 	$effect(() => {
 		if (!openModule) openModuleId = undefined;
@@ -147,8 +166,10 @@
 		{dmabufRenderer}
 		{version}
 		{backgroundModules}
+		{plugins}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 		onopensettings={(moduleId) => (openModuleId = moduleId)}
+		onremoveplugin={askToRemove}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
@@ -181,6 +202,7 @@
 						moduleId={moduleWindow.moduleId}
 						{store}
 						{showToast}
+						onremove={() => askToRemove(moduleWindow.moduleId)}
 						resizable
 					/>
 				{/if}
@@ -216,15 +238,32 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
-<!-- A question of the app goes first. Next to each other the two would share the focus and the keys. -->
-{#if openInstall && openDialogs.length === 0}
-	{#key openInstall.id}
-		<InstallPlugin
-			install={openInstall}
-			showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
-			onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+<!-- One question at a time, and one of the app goes first. Next to each other they would share the
+focus and the keys. -->
+{#if openDialogs.length === 0}
+	{#if removed}
+		{@const { moduleId, name } = removed}
+		<RemovePlugin
+			{moduleId}
+			{name}
+			use={useOf(moduleId)}
+			{onAir}
+			onremoved={(keepsData) => {
+				windowManager?.pluginRemoved(moduleId, keepsData);
+				removed = undefined;
+			}}
+			onclose={() => (removed = undefined)}
 		/>
-	{/key}
+	{:else if openInstall}
+		{#key openInstall.id}
+			<InstallPlugin
+				install={openInstall}
+				{onAir}
+				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
+				onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+			/>
+		{/key}
+	{/if}
 {/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

@@ -73,6 +73,23 @@ impl UnpackCache {
         Ok(folder)
     }
 
+    /// Deletes what is unpacked of the packages that nobody uses any more. The rest goes on when one
+    /// of them can't be deleted, as on Windows while a file in it is open.
+    pub(crate) fn keep_only(&self, is_used: impl Fn(&str) -> bool) -> io::Result<()> {
+        for entry in entries_of(&self.folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(TEMPORARY_PREFIX) || is_used(&name) {
+                continue;
+            }
+            if let Err(err) = fs::remove_dir_all(entry.path()) {
+                tracing::warn!(%err, folder = &*name, "can't remove what an old plugin left in the cache");
+            }
+        }
+        Ok(())
+    }
+
     /// Next to the folders of the packages, because a folder can only be renamed on its own disk.
     /// It goes away when it is dropped, unless the app crashes first.
     fn new_temporary(&self) -> io::Result<TempDir> {
@@ -97,6 +114,16 @@ impl UnpackCache {
             }
         }
         Ok(())
+    }
+}
+
+/// What is in a folder, which is nothing when there is no such folder.
+pub(crate) fn entries_of(
+    folder: &Path,
+) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    match fs::read_dir(folder) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None.into_iter().flatten()),
+        entries => Ok(Some(entries?).into_iter().flatten()),
     }
 }
 

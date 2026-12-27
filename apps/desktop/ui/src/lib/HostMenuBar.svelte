@@ -9,8 +9,10 @@
 		dmabufRenderer,
 		version,
 		backgroundModules,
+		plugins,
 		onbringwindowsintoview,
-		onopensettings
+		onopensettings,
+		onremoveplugin
 	}: {
 		audioHost: AudioHost;
 		snapWindows: boolean;
@@ -18,8 +20,11 @@
 		version: string;
 		/** The modules without a window that have settings. */
 		backgroundModules: { moduleId: string; name: string }[];
+		/** Those that are installed. */
+		plugins: { moduleId: string; name: string }[];
 		onbringwindowsintoview: () => void;
 		onopensettings: (moduleId: string) => void;
+		onremoveplugin: (moduleId: string) => void;
 	} = $props();
 
 	const hostLabels: Record<AudioHost, () => string> = {
@@ -90,6 +95,16 @@
 			label: m.menu_settings(),
 			entries: [
 				{ id: 'install-plugin', label: m.plugin_install_menu(), onchoose: installPlugin },
+				{
+					id: 'remove-plugin',
+					label: m.plugin_remove_menu(),
+					disabled: plugins.length === 0,
+					entries: plugins.map(({ moduleId, name }) => ({
+						id: moduleId,
+						label: name,
+						onchoose: () => onremoveplugin(moduleId)
+					}))
+				},
 				{
 					id: 'background-modules',
 					label: m.settings_background_modules(),

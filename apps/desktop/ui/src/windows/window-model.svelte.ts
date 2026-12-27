@@ -302,6 +302,14 @@ export class WindowModel {
 		}
 	}
 
+	/** The host has forgotten what the user chose for the module and its windows. */
+	forgetSettings(moduleId: string) {
+		delete this.windowDefaults[moduleId];
+		for (const moduleWindow of this.windows) {
+			if (moduleWindow.moduleId === moduleId) moduleWindow.settingsJson = '{}';
+		}
+	}
+
 	#pointerRect(moduleWindow: ModuleInstance) {
 		return this.#pointer?.instanceId === moduleWindow.id
 			? this.#pointer.rect

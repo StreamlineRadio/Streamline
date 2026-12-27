@@ -72,6 +72,9 @@ describe('installing a plugin', () => {
 			});`
 		);
 	const pageText = () => run<string>('return document.body.innerText;');
+	/** Each version of a plugin has a copy with its own name, so a new one never writes over the old. */
+	const isCopyOfJingles = (name: string) =>
+		new RegExp(`^${JINGLES.replaceAll('.', '\\.')}_[0-9a-f]{16}\\.slplugin$`).test(name);
 	const copies = async () => {
 		const names = await readdir(path.join(dataDir, 'plugins')).catch(() => []);
 		return names.filter((name) => name.endsWith('.slplugin'));
@@ -100,7 +103,6 @@ describe('installing a plugin', () => {
 				packModule(moduleId, { 'index.js': SCRIPT }, { name: 'Jingles', version });
 			await writeFile(path.join(dropIn, 'from-the-folder.slplugin'), pack(JINGLES, '1.0.0'));
 			await writeFile(file('jingles.slplugin'), pack(JINGLES, '1.0.0'));
-			await writeFile(file('jingles-2.slplugin'), pack(JINGLES, '2.0.0'));
 			await writeFile(file('next.slplugin'), pack('com.example.next', '1.0.0'));
 			await writeFile(file('own-deck.slplugin'), pack('streamline.deck', '1.0.0'));
 			await writeFile(file('damaged.slplugin'), 'not a zip');
@@ -172,9 +174,11 @@ describe('installing a plugin', () => {
 		await dialogSays('It works in a window of its own.', COMPILE_TIMEOUT_MS);
 
 		assert.deepEqual(await places(), whileAsked);
-		assert.deepEqual(await copies(), [`${JINGLES}.slplugin`]);
+		const [copy, ...others] = await copies();
+		assert.ok(isCopyOfJingles(copy), copy);
+		assert.deepEqual(others, []);
 		assert.deepEqual(
-			await readFile(path.join(dataDir, 'plugins', `${JINGLES}.slplugin`)),
+			await readFile(path.join(dataDir, 'plugins', copy)),
 			await readFile(file('jingles.slplugin'))
 		);
 		await press('Open its window');
@@ -206,15 +210,15 @@ describe('installing a plugin', () => {
 		await sleep(1000);
 
 		await dialogSays('Installing a plugin is at your own risk.');
-		assert.deepEqual(await copies(), [`${JINGLES}.slplugin`]);
+		assert.equal((await copies()).length, 1);
 		assert.equal(await run<string>('return document.activeElement.innerText.trim();'), 'Cancel');
 		await press('Cancel');
 		await dialogIsGone();
 	});
 
 	it('refuses what it can not install, one file at a time, and moves nothing meanwhile', async () => {
-		await drop('jingles-2.slplugin', 'own-deck.slplugin', 'damaged.slplugin');
-		await dialogSays('You already have version 1.0.0 of this plugin.');
+		await drop('jingles.slplugin', 'own-deck.slplugin', 'damaged.slplugin');
+		await dialogSays('This plugin is already installed.');
 		const first = await places();
 		await press('Close');
 		await dialogSays("This plugin says that it is a part of Streamline, and it isn't.");
@@ -224,7 +228,7 @@ describe('installing a plugin', () => {
 		assert.deepEqual(await places(), first);
 		await press('Close');
 		await dialogIsGone();
-		assert.deepEqual(await copies(), [`${JINGLES}.slplugin`]);
+		assert.equal((await copies()).length, 1);
 	});
 
 	it('has the plugin after a restart, and no second message about the file in the folder', async () => {

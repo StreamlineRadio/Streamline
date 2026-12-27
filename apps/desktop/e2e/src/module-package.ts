@@ -142,14 +142,18 @@ export const packBackgroundModule = (
 	moduleId: string,
 	name: string,
 	ui: Record<string, string> = {},
-	{ isSingleton = false, settings = '' }: { isSingleton?: boolean; settings?: string } = {}
+	{
+		isSingleton = false,
+		settings = '',
+		version = '1.0.0'
+	}: { isSingleton?: boolean; settings?: string; version?: string } = {}
 ): Buffer => {
 	const hasWindow = 'index.js' in ui;
 	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
 	return pack({
 		'manifest.toml': `id = "${moduleId}"
 name = "${name}"
-version = "1.0.0"
+version = "${version}"
 author = "E2E"
 hostApi = "^1.1.0"
 kind = "${hasWindow ? 'window' : 'headless'}"

@@ -77,6 +77,8 @@ const APP_COMMANDS: &[&str] = &[
     "plugin_install_pick",
     "plugin_install_confirm",
     "plugin_install_close",
+    "plugin_needed_by",
+    "plugin_remove",
     "secret_store",
     "secret_server",
     "secret_use_for_server",

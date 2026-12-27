@@ -1393,6 +1393,23 @@ describe('WindowModel', () => {
 		});
 	});
 
+	it('forgets the settings of a module that is gone, and of no other', async () => {
+		const settingsJson = '{"x":3}';
+		const model = await modelWithDefaults(
+			{ 'com.a': '{"x":1}', 'com.b': '{"x":2}' },
+			instance('a', { moduleId: 'com.a', settingsJson }),
+			instance('b', { moduleId: 'com.b', settingsJson })
+		);
+
+		model.forgetSettings('com.a');
+
+		expect(model.windows.map((moduleWindow) => moduleWindow.settingsJson)).toEqual([
+			'{}',
+			settingsJson
+		]);
+		expect([model.defaultsOf('com.a'), model.defaultsOf('com.b')]).toEqual(['{}', '{"x":2}']);
+	});
+
 	describe('bringIntoView', () => {
 		async function smallAppWith(...instances: ModuleInstance[]) {
 			const model = await modelWith(...instances);

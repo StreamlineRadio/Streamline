@@ -23,6 +23,7 @@
 		store,
 		showToast,
 		settings,
+		onremove,
 		resizable = false
 	}: {
 		windowId: string;
@@ -30,6 +31,8 @@
 		store: HostStore;
 		showToast?: ShowToast;
 		settings?: PageSettings;
+		/** Asks to remove the plugin, which a window that shows no page has a button for. */
+		onremove?: () => void;
 		resizable?: boolean;
 	} = $props();
 
@@ -133,6 +136,8 @@
 			</div>
 			{#if stopReason === 'notInstalled'}
 				{@render button(m.plugin_install_menu(), pickPlugin)}
+			{:else if onremove}
+				{@render button(m.plugin_remove_ask(), onremove)}
 			{/if}
 		</div>
 	</div>
@@ -140,7 +145,12 @@
 	<div class={['flex overflow-auto p-4', messagePlace]}>
 		<div class="m-auto flex flex-col items-center gap-3 text-center text-sm">
 			<p role="status" class="text-primary-300">{message}</p>
-			{@render button(m.module_load_again(), loadAgain)}
+			<div class="flex flex-wrap justify-center gap-2">
+				{@render button(m.module_load_again(), loadAgain)}
+				{#if onremove}
+					{@render button(m.plugin_remove_ask(), onremove)}
+				{/if}
+			</div>
 		</div>
 	</div>
 {:else}

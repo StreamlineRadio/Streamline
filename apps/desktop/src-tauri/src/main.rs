@@ -27,6 +27,7 @@ mod output_commands;
 mod plugin_discovery;
 mod plugin_folder;
 mod plugin_installs;
+mod plugin_removal;
 mod plugins;
 mod second_launch;
 mod secrets;
@@ -222,12 +223,12 @@ fn main() {
         Arc::clone(&toasts),
         runtime.handle().clone(),
     );
-    let plugin_folder = PluginFolder {
+    let plugin_folder = Arc::new(PluginFolder {
         installs: Arc::clone(&plugin_installs),
         toasts: Arc::clone(&toasts),
         db_writer: Arc::clone(&db_writer),
         tasks: runtime.handle().clone(),
-    };
+    });
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);
@@ -394,6 +395,8 @@ fn main() {
         }
     };
     let plugin_installs_at_start = Arc::clone(&plugin_installs);
+    let plugin_folder_at_start = Arc::clone(&plugin_folder);
+    let plugin_discovery_at_start = Arc::clone(&plugin_discovery);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -420,6 +423,8 @@ fn main() {
         .manage(module_lifecycle)
         .manage(module_switches)
         .manage(plugin_installs)
+        .manage(plugin_folder)
+        .manage(plugin_discovery)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {
@@ -441,13 +446,15 @@ fn main() {
                 move |handover| take_launch(&handover)
             })?;
             tauri::async_runtime::spawn_blocking(move || {
-                plugin_installs_at_start.remove_leftovers();
+                plugin_installs_at_start.remove_unused();
                 take_launch(&Handover::of_this_process());
             });
             let database = app.state::<AppPaths>().db();
-            match plugin_discovery.scan() {
+            match plugin_discovery_at_start.scan() {
                 Ok(scan) => {
-                    tauri::async_runtime::spawn(plugin_folder.announce_found(scan, database));
+                    tauri::async_runtime::spawn(
+                        plugin_folder_at_start.announce_found(scan, database),
+                    );
                 }
                 Err(err) => tracing::warn!(%err, "can't look for plugins"),
             }

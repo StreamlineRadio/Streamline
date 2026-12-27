@@ -110,6 +110,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::plugin_installs::plugin_install_pick::<R>,
             crate::plugin_installs::plugin_install_confirm,
             crate::plugin_installs::plugin_install_close,
+            crate::plugin_removal::plugin_needed_by,
+            crate::plugin_removal::plugin_remove::<R>,
             crate::secrets::secret_store,
             crate::secrets::secret_server,
             crate::secrets::secret_use_for_server,

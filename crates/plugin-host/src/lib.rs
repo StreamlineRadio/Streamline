@@ -65,16 +65,17 @@ pub use discovery::{
     Candidate, Discovery, EXTENSION as PACKAGE_EXTENSION, Installed, Offer, PackageFile, Refusal,
     Relation, discover, is_package_file,
 };
-pub use install::{InstallError, Installer};
+pub use install::{InstallError, Installer, PluginUpdate, VersionChange};
 pub use lifecycle::{
     InstalledPackage, LifecycleParts, MODULE_INTERFACE, MODULES_INSTANCE, MODULES_INTERFACE,
-    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, StopReason,
-    SwitchError,
+    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, RemoveError,
+    StopReason, SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_messages::{MODULE_MESSAGES_INTERFACE, ModuleMessage, ModuleMessages};
 pub use module_state::MAX_STATE_BYTES;
 pub use modules::{Module, Modules, Sender};
+pub use names::Name;
 pub use one_line::one_line;
 pub use package::{Package, PackageError};
 pub use payload::MAX_PAYLOAD_BYTES;

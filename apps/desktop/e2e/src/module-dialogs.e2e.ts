@@ -124,6 +124,23 @@ describe('the dialogs that a module opens, in the real app', () => {
 		await waitUntil('the page in the dialog', () => isThere(`${PAGE}:not(.invisible)`));
 		await dialogsArePlaced(app.ui);
 	};
+	/** Longer than a window waits with the next dialog, which it asks for all the time. */
+	const noneOpensAnyMore = async () => {
+		const seen = await run<boolean>(
+			`return new Promise((resolve) => {
+				const end = performance.now() + arguments[1];
+				const look = () => {
+					if (document.querySelector(arguments[0])) resolve(true);
+					else if (performance.now() < end) requestAnimationFrame(look);
+					else resolve(false);
+				};
+				look();
+			});`,
+			DIALOG,
+			PAUSE_AFTER_CLOSE_MS + 1000
+		);
+		assert.equal(seen, false);
+	};
 	const dialogIsGone = () => waitUntil('the dialog to close', async () => !(await isThere(DIALOG)));
 	const nameInPage = () =>
 		inFrame(PAGE, () => run<string>(`return document.querySelector('input').value;`));
@@ -357,8 +374,9 @@ describe('the dialogs that a module opens, in the real app', () => {
 	it('do not open while the user works in another window', async () => {
 		await pressInWindow('later');
 		await press('[data-window-id="deck"] [data-drag-handle]');
+		// A look at the answer gives the focus back to its window, so it comes after the module has asked.
+		await noneOpensAnyMore();
 		await waitForAnswer('denied');
-		assert.equal(await isThere(DIALOG), false);
 	});
 
 	it('go when the module crashes', async () => {
@@ -384,23 +402,6 @@ describe('the dialogs that a module opens, in the real app', () => {
 		const start = (name: string) =>
 			inFrame('[data-window-id="hostile"] iframe', () => app.ui.click(`.${name}`));
 		const DECK = '[data-window-id="deck"] [data-drag-handle]';
-		/** Longer than a window waits with the next dialog, which it asks for all the time. */
-		const noneOpensAnyMore = async () => {
-			const seen = await run<boolean>(
-				`return new Promise((resolve) => {
-					const end = performance.now() + arguments[1];
-					const look = () => {
-						if (document.querySelector(arguments[0])) resolve(true);
-						else if (performance.now() < end) requestAnimationFrame(look);
-						else resolve(false);
-					};
-					look();
-				});`,
-				DIALOG,
-				PAUSE_AFTER_CLOSE_MS + 1000
-			);
-			assert.equal(seen, false);
-		};
 
 		afterEach(reload);
 

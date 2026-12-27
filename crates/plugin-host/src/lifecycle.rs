@@ -18,9 +18,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::window_defaults;
 use streamline_db::plugins::{self, Plugin};
-use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
+use streamline_db::{Connection, Writer, module_instances, module_storage};
+use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, Manifest, ModuleId};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -28,6 +29,7 @@ use tokio::time::timeout;
 use wasmtime::component::Linker;
 
 use crate::compiler::{Attempt, Line, Place};
+use crate::description::broken_interfaces;
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -37,7 +39,8 @@ use crate::settings_form::SettingsForm;
 use crate::switches::{self, Switch};
 use crate::{
     Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
-    LoadError, Module, ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache, module_texts,
+    LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles, UnpackCache,
+    module_texts,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -179,6 +182,8 @@ pub struct ModuleSwitch {
     pub enabled: bool,
     /// Its windows are away while it runs on.
     pub hidden: bool,
+    /// By language. Only of a plugin, once it was read here.
+    pub name: Option<Name>,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -187,6 +192,26 @@ pub struct ModuleSwitch {
 pub enum SwitchError {
     #[error("there is no such module")]
     UnknownModule,
+    #[error("the database failed: {0}")]
+    Db(String),
+}
+
+/// Why another version didn't take the place of a plugin, which runs as it did then.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UpdateError {
+    #[error("it can't run")]
+    DoesNotRun(StopReason),
+    #[error("the database failed: {0}")]
+    Database(#[from] streamline_db::Error),
+}
+
+/// Why a plugin wasn't removed. Nothing changed then.
+#[derive(Debug, PartialEq, Eq, thiserror::Error, Serialize, Type)]
+#[serde(tag = "kind", content = "message", rename_all = "camelCase")]
+pub enum RemoveError {
+    /// Also for a built-in module.
+    #[error("there is no such plugin")]
+    NotInstalled,
     #[error("the database failed: {0}")]
     Db(String),
 }
@@ -261,10 +286,20 @@ enum Load {
     Failed(StopReason),
 }
 
+/// An installed plugin and its place among the others.
+struct Placed {
+    /// In [`State::order`].
+    position: usize,
+    package: InstalledPackage,
+    /// `None` when it still has to be loaded.
+    loaded: Option<Arc<Loaded>>,
+}
+
 /// A plugin to start instances of.
 struct Loaded {
     module_id: String,
     module: Module,
+    ui_files: UiFiles,
     brings: Vec<Arc<Description>>,
     requires: Vec<InterfaceId>,
     is_headless: bool,
@@ -366,6 +401,14 @@ impl State {
         self.next_run += 1;
         self.next_run
     }
+
+    fn names_of(&self, module_ids: Vec<String>) -> Vec<Name> {
+        let name = |module_id: String| {
+            let known = self.names.get(&module_id).cloned();
+            known.unwrap_or_else(|| Name::from([("en".to_owned(), module_id)]))
+        };
+        module_ids.into_iter().map(name).collect()
+    }
 }
 
 impl ModuleLifecycle {
@@ -462,13 +505,10 @@ impl ModuleLifecycle {
     ) -> Result<(), streamline_db::Error> {
         let _switching = lock(&self.switching);
         let module_id = plugin.module_id.clone();
-        let written = self.parts.db_writer.write(move |conn| {
+        self.write(move |conn| {
             plugins::save(conn, &plugin)?;
             switches::write(conn, &plugin.module_id, Switch::default())
         })?;
-        written
-            .blocking_recv()
-            .map_err(|_| streamline_db::Error::WriterStopped)??;
         let mut state = self.lock();
         state.switches.insert(module_id.clone(), Switch::default());
         state.asked_for.insert(module_id);
@@ -477,13 +517,206 @@ impl ModuleLifecycle {
         Ok(())
     }
 
+    /// Has another version take the place of an installed plugin. That one runs on while the new one
+    /// is loaded, and is back at once when the new one doesn't start in all its windows. The
+    /// database comes last, so a crash on the way leaves the old one. Its switches stay, and it
+    /// counts as installed last: when its interfaces clash with those of another, that one runs on.
+    ///
+    /// Blocks for as long as all that takes, so it can't be called on a thread of the runtime.
+    pub(crate) fn replace(
+        self: &Arc<Self>,
+        plugin: Plugin,
+        package: InstalledPackage,
+    ) -> Result<(), UpdateError> {
+        let module_id = plugin.module_id.clone();
+        let name = self.lock().names.get(&module_id).cloned();
+        let outcome = self
+            .parts
+            .tasks
+            .block_on(self.try_to_replace(plugin, package));
+        if let (Err(_), Some(name)) = (&outcome, name) {
+            self.remember_name(&module_id, &name);
+        }
+        outcome
+    }
+
+    async fn try_to_replace(
+        self: &Arc<Self>,
+        plugin: Plugin,
+        package: InstalledPackage,
+    ) -> Result<(), UpdateError> {
+        let module_id = plugin.module_id.clone();
+        let run = self.lock().next_run();
+        let place = self.compile_line.place(run);
+        let loaded = self
+            .read_and_compile(package.clone(), place, true)
+            .await
+            .map_err(UpdateError::DoesNotRun)?;
+        let old = {
+            let mut state = self.lock();
+            let old = self.take_out(&mut state, &module_id);
+            let latest = Placed {
+                position: state.order.len(),
+                package,
+                loaded: Some(Arc::new(loaded)),
+            };
+            self.put_in(&mut state, latest);
+            self.update(&mut state);
+            old
+        };
+        let started = self
+            .until(|state| self.known_to_start(state, &module_id))
+            .await;
+        let outcome = match started {
+            Ok(()) => self.record(plugin).await.map_err(UpdateError::Database),
+            Err(reason) => Err(UpdateError::DoesNotRun(reason)),
+        };
+        if outcome.is_err()
+            && let Some(old) = old
+        {
+            let mut state = self.lock();
+            self.take_out(&mut state, &module_id);
+            self.put_in(&mut state, old);
+            self.update(&mut state);
+        }
+        outcome
+    }
+
+    async fn record(&self, plugin: Plugin) -> Result<(), streamline_db::Error> {
+        let save = move |conn: &Connection| plugins::save(conn, &plugin);
+        let committed = self.parts.db_writer.write(save)?.await;
+        committed.map_err(|_| streamline_db::Error::WriterStopped)?
+    }
+
+    /// Stops a plugin, which isn't installed any more, and forgets what it stored unless `keeps_data`
+    /// says to keep it. Its windows stay where they are and say that it isn't installed. Waits for the
+    /// database, and changes nothing when that fails.
+    pub(crate) fn remove(
+        self: &Arc<Self>,
+        module_id: &str,
+        keeps_data: bool,
+    ) -> Result<(), RemoveError> {
+        let _switching = lock(&self.switching);
+        // It stops first, so it stores nothing after this.
+        let removed = {
+            let mut state = self.lock();
+            let removed = self.take_out(&mut state, module_id);
+            self.update(&mut state);
+            removed.ok_or(RemoveError::NotInstalled)?
+        };
+        let id = module_id.to_owned();
+        let written = self.write(move |conn| {
+            plugins::remove(conn, &id)?;
+            switches::forget(conn, &id)?;
+            if !keeps_data {
+                module_storage::remove_all(conn, &id)?;
+                module_instances::forget_settings(conn, &id)?;
+                window_defaults::forget(conn, &id)?;
+            }
+            Ok(())
+        });
+        let mut state = self.lock();
+        if let Err(err) = written {
+            self.put_in(&mut state, removed);
+            self.update(&mut state);
+            return Err(RemoveError::Db(err.to_string()));
+        }
+        state.switches.remove(module_id);
+        drop(state);
+        self.forget_the_code_of_gone_plugins();
+        Ok(())
+    }
+
+    /// Whether the package with this SHA-256 is that of a plugin.
+    pub(crate) fn uses(&self, sha256: &str) -> bool {
+        let state = self.lock();
+        let mut packages = state.installed.iter().flat_map(HashMap::values);
+        packages.any(|package| package.sha256 == sha256)
+    }
+
+    /// The name of a plugin that was ever read here, by language.
+    pub fn name_of(&self, module_id: &str) -> Option<Name> {
+        self.lock().names.get(module_id).cloned()
+    }
+
+    /// The names of the plugins that run now, and can't without this one.
+    pub fn stopped_without(&self, module_id: &str) -> Vec<Name> {
+        let state = self.lock();
+        let stopped = self.stopped_by(&state, module_id, None);
+        state.names_of(stopped)
+    }
+
+    /// The names of the plugins that run now, and may not work when this package takes the place of
+    /// the version with these interfaces: they need something that it doesn't have.
+    pub(crate) fn affected_by(&self, package: &Package, before: &[Arc<Description>]) -> Vec<Name> {
+        let module_id = package.manifest().id.as_str();
+        let state = self.lock();
+        let mut affected = self.stopped_by(&state, module_id, Some(package));
+        let broken: Vec<_> = broken_interfaces(before, package.descriptions())
+            .map(|broken| broken.interface)
+            .collect();
+        let users = state.loads.iter().filter_map(|(other, load)| match load {
+            Load::Ready(loaded)
+                if other != module_id
+                    && !state.obstacles.contains_key(other)
+                    && loaded.requires.iter().any(|it| broken.contains(it)) =>
+            {
+                Some(other.clone())
+            }
+            _ => None,
+        });
+        affected.extend(users);
+        affected.sort();
+        affected.dedup();
+        state.names_of(affected)
+    }
+
+    /// The ids of the plugins that have an obstacle once this one is gone, or is this package, and
+    /// have none now.
+    fn stopped_by(&self, state: &State, module_id: &str, update: Option<&Package>) -> Vec<String> {
+        let requires = update.map(|package| requires(package.manifest()));
+        let mut plugins: Vec<_> = state
+            .order
+            .iter()
+            .filter_map(|it| {
+                let Some(Load::Ready(loaded)) = state.loads.get(it.as_str()) else {
+                    return None;
+                };
+                let (brings, requires) = if it == module_id {
+                    (update?.descriptions(), requires.as_ref()?)
+                } else {
+                    (&*loaded.brings, &loaded.requires)
+                };
+                Some(LoadedPlugin {
+                    module_id: it,
+                    brings,
+                    requires,
+                    waits_for_its_maker: false,
+                })
+            })
+            .collect();
+        // An update counts as installed last.
+        plugins.sort_by_key(|plugin| plugin.module_id == module_id);
+        let after = Offers::settle(&plugins, |it| self.parts.modules.app_has(it));
+        let stopped = after.obstacles.into_keys();
+        stopped
+            .filter(|it| it != module_id && !state.obstacles.contains_key(it))
+            .collect()
+    }
+
     /// Waits until it is known whether an installed plugin can run, and gives the reason when it
     /// can't. A plugin with windows only runs in those, so it can once it is loaded.
     pub async fn can_run(&self, module_id: &str) -> Result<(), StopReason> {
+        self.until(|state| self.known_to_run(state, module_id))
+            .await
+    }
+
+    /// Waits until this is known.
+    async fn until<T>(&self, known: impl Fn(&State) -> Option<T>) -> T {
         let mut changes = self.changes.subscribe();
         loop {
-            let known = self.known_to_run(&self.lock(), module_id);
-            if let Some(outcome) = known {
+            let outcome = known(&self.lock());
+            if let Some(outcome) = outcome {
                 return outcome;
             }
             // It never fails: the sender is as old as `self`.
@@ -620,8 +853,29 @@ impl ModuleLifecycle {
 
     /// Has the package take the place of the one with its id, which stops.
     fn take(&self, state: &mut State, package: InstalledPackage) {
-        let module_id = package.id.to_string();
-        self.unload(state, &module_id);
+        self.take_out(state, package.id.as_str());
+        let position = state.order.len();
+        let loaded = None;
+        self.put_in(
+            state,
+            Placed {
+                position,
+                package,
+                loaded,
+            },
+        );
+    }
+
+    /// Stops the plugin with all its instances. `None` when there is no such plugin.
+    fn take_out(&self, state: &mut State, module_id: &str) -> Option<Placed> {
+        let package = state.installed.as_mut()?.remove(module_id)?;
+        let position = state.order.iter().position(|it| it == module_id)?;
+        state.order.remove(position);
+        let loaded = match state.loads.get(module_id) {
+            Some(Load::Ready(loaded)) => Some(Arc::clone(loaded)),
+            _ => None,
+        };
+        self.unload(state, module_id);
         state.instances.retain(|instance_id, instance| {
             let is_of_another = instance.module_id != module_id;
             if !is_of_another {
@@ -629,10 +883,67 @@ impl ModuleLifecycle {
             }
             is_of_another
         });
-        state.order.retain(|other| *other != module_id);
-        state.order.push(module_id.clone());
+        Some(Placed {
+            position,
+            package,
+            loaded,
+        })
+    }
+
+    fn put_in(&self, state: &mut State, plugin: Placed) {
+        let module_id = plugin.package.id.to_string();
+        state.order.insert(plugin.position, module_id.clone());
         let installed = state.installed.get_or_insert_default();
-        installed.insert(module_id, package);
+        installed.insert(module_id.clone(), plugin.package);
+        match plugin.loaded {
+            Some(loaded) if state.switch(&module_id).enabled => self.has_loaded(state, loaded),
+            _ => {}
+        }
+    }
+
+    /// It can start now, and webviews can load its UI.
+    fn has_loaded(&self, state: &mut State, loaded: Arc<Loaded>) {
+        let form = loaded.form.as_ref();
+        let has_page = form.is_some_and(|it| it.page_height.is_some());
+        if !loaded.is_headless || has_page {
+            let module_id = loaded.module_id.parse().expect("it is of a manifest");
+            self.parts.uis.allow(module_id, loaded.ui_files.clone());
+        }
+        let module_id = loaded.module_id.clone();
+        state.loads.insert(module_id, Load::Ready(loaded));
+    }
+
+    /// Whether a plugin that was just put in runs in each of its windows. `None` while one of them
+    /// starts, and also when the app quits: nobody finds out any more.
+    fn known_to_start(&self, state: &State, module_id: &str) -> Option<Result<(), StopReason>> {
+        if state.is_quitting {
+            return None;
+        }
+        if let Err(reason) = self.known_to_run(state, module_id)? {
+            return Some(Err(reason));
+        }
+        let mut outcome = Ok(());
+        let instances = state.instances.values();
+        for instance in instances.filter(|it| it.module_id == module_id) {
+            match instance.status {
+                InstanceStatus::Starting => return None,
+                InstanceStatus::Running => {}
+                InstanceStatus::Stopped(reason) => outcome = Err(reason),
+            }
+        }
+        Some(outcome)
+    }
+
+    /// Waits for the commit.
+    fn write(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<(), streamline_db::Error> + Send + 'static,
+    ) -> Result<(), streamline_db::Error> {
+        self.parts
+            .db_writer
+            .write(write)?
+            .blocking_recv()
+            .map_err(|_| streamline_db::Error::WriterStopped)?
     }
 
     /// `None` while it is being loaded, starts, or waits for another one that is being loaded.
@@ -868,21 +1179,12 @@ impl ModuleLifecycle {
             Some(Load::Busy(task)) if task.run == run => {}
             _ => return,
         }
-        let load = match loaded {
-            Ok((loaded, ui_files)) => {
-                let has_page = loaded
-                    .form
-                    .as_ref()
-                    .is_some_and(|it| it.page_height.is_some());
-                if !loaded.is_headless || has_page {
-                    let module_id = loaded.module_id.parse().expect("it is of a manifest");
-                    self.parts.uis.allow(module_id, ui_files);
-                }
-                Load::Ready(Arc::new(loaded))
+        match loaded {
+            Ok(loaded) => self.has_loaded(&mut state, Arc::new(loaded)),
+            Err(reason) => {
+                state.loads.insert(module_id, Load::Failed(reason));
             }
-            Err(reason) => Load::Failed(reason),
-        };
-        state.loads.insert(module_id, load);
+        }
         self.update(&mut state);
     }
 
@@ -891,7 +1193,7 @@ impl ModuleLifecycle {
         package: InstalledPackage,
         place: Place,
         is_asked_for: bool,
-    ) -> Result<(Loaded, UiFiles), StopReason> {
+    ) -> Result<Loaded, StopReason> {
         let module_id = package.id.clone();
         let ReadPackage {
             manifest,
@@ -932,21 +1234,17 @@ impl ModuleLifecycle {
                     reason
                 }
             })?;
-        let loaded = Loaded {
+        Ok(Loaded {
             module_id: module_id.to_string(),
             module,
+            ui_files,
             brings: descriptions,
-            requires: manifest
-                .requires
-                .iter()
-                .map(|requirement| requirement.interface.clone())
-                .collect(),
+            requires: requires(&manifest),
             is_headless: manifest.kind == Kind::Headless,
             is_singleton: manifest.singleton,
             settings: ModuleSettings::new(&manifest),
             form: SettingsForm::new(&manifest),
-        };
-        Ok((loaded, ui_files))
+        })
     }
 
     /// Keeps the name for when the module is gone.
@@ -954,6 +1252,7 @@ impl ModuleLifecycle {
         let mut state = self.lock();
         if state.names.get(module_id) != Some(name) {
             state.names.insert(module_id.to_owned(), name.clone());
+            self.publish_switches(&mut state);
             names::save(&self.parts.db_writer, module_id, name);
         }
     }
@@ -1135,6 +1434,7 @@ impl ModuleLifecycle {
                     built_in: self.is_built_in(&module_id),
                     enabled,
                     hidden,
+                    name: state.names.get(&module_id).cloned(),
                 };
                 (module_id, json!(switch))
             })
@@ -1183,6 +1483,11 @@ fn fields(module_state: &ModuleState) -> Map<String, Value> {
 pub(crate) fn failed(module_id: &ModuleId, err: &dyn std::error::Error) -> StopReason {
     tracing::warn!(module = %module_id, %err, "a module can't be loaded");
     StopReason::Failed
+}
+
+fn requires(manifest: &Manifest) -> Vec<InterfaceId> {
+    let requirements = manifest.requires.iter();
+    requirements.map(|it| it.interface.clone()).collect()
 }
 
 fn why(crash: &Crash) -> StopReason {
@@ -1958,7 +2263,11 @@ defaultSize = { width = 480, height = 320 }
         rig.lifecycle.installed([impostor, rig.jingles()]);
         rig.follow(&[("deck", DECK)]);
         rig.until("deck", RUNNING);
-        let switch = |built_in, enabled, hidden| json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden});
+        rig.until_the_name_is_saved();
+        let switch = |built_in: bool, enabled, hidden| {
+            let name = (!built_in).then(|| json!({"en": "Jingles"}));
+            json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden, "name": name})
+        };
         assert_eq!(
             rig.switches(),
             json!({DECK: switch(true, true, false), JINGLES: switch(false, true, false)})

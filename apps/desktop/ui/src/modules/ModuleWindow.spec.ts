@@ -24,7 +24,11 @@ vi.mock('../lib/bindings', () => ({
 
 const MODULE_ID = 'com.alice.jingles';
 
-async function renderWindow(first: Partial<ModuleState> = {}, settings?: PageSettings) {
+async function renderWindow(
+	first: Partial<ModuleState> = {},
+	settings?: PageSettings,
+	onremove?: () => void
+) {
 	const store = new HostStore();
 	await store.connect();
 	const { onmessage } = storeSubscribe.mock.calls[0][0] as {
@@ -58,6 +62,7 @@ async function renderWindow(first: Partial<ModuleState> = {}, settings?: PageSet
 			store,
 			showToast: () => () => {},
 			settings,
+			onremove,
 			resizable: true
 		},
 		context: new Map([[METER_CANVAS, new MeterCanvas()]])
@@ -225,6 +230,27 @@ describe('ModuleWindow', () => {
 
 		expect(screen.getByRole('status')).toHaveTextContent(message);
 		expect(loadAgain()).toBeInTheDocument();
+	});
+
+	it.each<StopReason>(['crashed', 'changed', 'failed', 'interfaceMissing', 'appTooOld'])(
+		'has a button to remove a plugin that does not run: %s',
+		async (stopReason) => {
+			const onremove = vi.fn();
+			await renderWindow({ status: 'stopped', stopReason }, undefined, onremove);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Remove plugin…' }));
+
+			expect(onremove).toHaveBeenCalledOnce();
+		}
+	);
+
+	it('has no such button for a plugin that is gone or that runs', async () => {
+		const { becomes } = await renderWindow(missing, undefined, vi.fn());
+		const remove = () => screen.queryByRole('button', { name: 'Remove plugin…' });
+
+		expect(remove()).not.toBeInTheDocument();
+		await becomes({ status: 'running' });
+		expect(remove()).not.toBeInTheDocument();
 	});
 
 	const missing: Partial<ModuleState> = {

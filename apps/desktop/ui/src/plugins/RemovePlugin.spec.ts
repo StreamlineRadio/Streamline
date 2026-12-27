@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick, type ComponentProps } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import { PluginRemoval } from './plugin-removal.svelte';
 import RemovePlugin from './RemovePlugin.svelte';
 
 const { pluginNeededBy, pluginRemove } = vi.hoisted(() => ({
@@ -19,9 +20,9 @@ const keep = () => screen.getByRole('checkbox', { name: /^Keep its settings/ });
 function renderQuestion(overrides: Partial<ComponentProps<typeof RemovePlugin>> = {}) {
 	const onremoved = vi.fn();
 	const onclose = vi.fn();
-	const plugin = { moduleId: 'com.alice.jingles', name: 'Jingles', onAir: false };
+	const removal = new PluginRemoval('com.alice.jingles', 'Jingles', onremoved);
 	const use = 'inWindows' as const;
-	render(RemovePlugin, { ...plugin, use, onremoved, onclose, ...overrides });
+	render(RemovePlugin, { removal, use, onAir: false, onclose, ...overrides });
 	return { onremoved, onclose };
 }
 

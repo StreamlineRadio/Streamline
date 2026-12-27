@@ -267,6 +267,26 @@ describe('updating and removing a plugin', () => {
 		assert.equal((await copies()).length, 1);
 	});
 
+	it('has the question about removing one in view, however small the window is', async (test) => {
+		await app.ui.resizeWindow(800, 300);
+		test.after(() => app.ui.resizeWindow(1280, 800));
+
+		await chooseToRemove('Jingles');
+
+		// The browser scrolls to what has the focus a moment later.
+		await sleep(300);
+		assert.deepEqual(
+			await run(
+				`const dialog = document.querySelector(arguments[0]);
+				return [dialog.scrollTop, dialog.scrollHeight > dialog.clientHeight];`,
+				DIALOG
+			),
+			[0, true]
+		);
+		await press('Cancel');
+		await dialogIsGone();
+	});
+
 	it('removes a plugin, whose window waits in its place until it is installed again', async () => {
 		const windowBefore = await placesOf(WINDOW);
 		const asked = await chooseToRemove('Jingles');

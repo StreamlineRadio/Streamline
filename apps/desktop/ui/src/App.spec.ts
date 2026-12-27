@@ -1895,6 +1895,58 @@ describe('App', () => {
 				expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles');
 			});
 
+			it('is as the user left it after a question of the app', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+
+				await theStoreHas(...entries, quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries);
+
+				expect(within(removeWindow()!).getByRole('checkbox')).not.toBeChecked();
+			});
+
+			it('goes on behind a question of the app, and says it when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				await theStoreHas(...entries);
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries, quitQuestion);
+				fail();
+				await theStoreHas(...entries);
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+				expect(pluginRemove).toHaveBeenCalledOnce();
+			});
+
+			it('is over when the plugin went away behind a question of the app', async () => {
+				let finish = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((done) => (finish = () => done(null))));
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				finish();
+				await vi.waitFor(() =>
+					expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles')
+				);
+				await theStoreHas(installed({}));
+
+				expect(removeWindow()).not.toBeInTheDocument();
+			});
+
 			it('lists only plugins in the menu, and is alone until it is answered', async () => {
 				render(App);
 				await theStoreHas(...entries);

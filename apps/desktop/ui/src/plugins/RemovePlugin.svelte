@@ -4,52 +4,43 @@
 	import { m } from '../paraglide/messages.js';
 	import { dropHeldKey, focusInPlace, isLeftOver } from './question-buttons';
 	import { listOfNames } from './plugin-names';
+	import type { PluginRemoval } from './plugin-removal.svelte';
 	import PluginFacts from './PluginFacts.svelte';
 
-	/** Asks whether to remove a plugin, and removes it. The same size and places whatever happens. */
+	/** Asks whether to remove a plugin. The same size and places whatever happens. */
 	let {
-		moduleId,
-		name,
+		removal,
 		use,
 		onAir,
-		onremoved,
 		onclose
 	}: {
-		moduleId: string;
-		name: string;
+		removal: PluginRemoval;
 		/** What the plugin does now, as far as the user can notice. */
 		use: 'inWindows' | 'inBackground' | 'none';
 		onAir: boolean;
-		onremoved: (keepsData: boolean) => void;
 		onclose: () => void;
 	} = $props();
 
-	let step = $state<'asking' | 'removing' | 'failed'>('asking');
-	let keepsData = $state(true);
+	let step = $derived(removal.step);
 	let neededBy = $state.raw<Record<string, string>[]>([]);
 
 	$effect(() => {
 		commands
-			.pluginNeededBy(moduleId)
+			.pluginNeededBy(removal.moduleId)
 			.then((names) => (neededBy = names))
 			.catch((err) => console.warn('cannot find out which plugins need this one', err));
 	});
 
-	async function remove() {
-		if (step === 'removing') return;
-		step = 'removing';
-		try {
-			await commands.pluginRemove(moduleId, keepsData);
-			onremoved(keepsData);
-		} catch (err) {
-			console.warn('cannot remove the plugin', err);
-			step = 'failed';
-		}
-	}
-
 	/** Nothing can cancel a removal, and when it fails the user has to read that. */
 	function close() {
 		if (step !== 'removing') onclose();
+	}
+
+	/** When the question comes from a menu, WebKit still scrolls to the button after this. Only
+	`scrollTo` calls that off, also when the dialog is at its top. */
+	function takeFocus(button: HTMLButtonElement) {
+		focusInPlace(button);
+		requestAnimationFrame(() => button.closest('[role="dialog"]')?.scrollTo(0, 0));
 	}
 
 	const buttonClass =
@@ -92,15 +83,15 @@
 	<PluginFacts
 		label={m.plugin_remove_about()}
 		facts={[
-			{ label: m.plugin_install_name(), value: name },
-			{ label: m.plugin_install_id(), value: moduleId }
+			{ label: m.plugin_install_name(), value: removal.name },
+			{ label: m.plugin_install_id(), value: removal.moduleId }
 		]}
 	/>
 	<label class="flex shrink-0 cursor-pointer items-start gap-2 text-primary-100">
 		<input
 			type="checkbox"
 			class="mt-0.5 rounded border-primary-400 bg-primary-900 text-secondary-600 focus:ring-secondary-500"
-			bind:checked={keepsData}
+			bind:checked={removal.keepsData}
 			disabled={step === 'removing'}
 		/>
 		<span class="min-w-0">
@@ -116,7 +107,7 @@
 				aria-disabled={step === 'removing'}
 				onclick={(event) => isLeftOver(event) || close()}
 				onkeydown={dropHeldKey}
-				{@attach focusInPlace}
+				{@attach takeFocus}
 			>
 				{m.plugin_install_cancel()}
 			</button>
@@ -124,7 +115,7 @@
 				type="button"
 				class={buttonClass}
 				aria-disabled={step === 'removing'}
-				onclick={(event) => isLeftOver(event) || remove()}
+				onclick={(event) => isLeftOver(event) || removal.remove()}
 				onkeydown={dropHeldKey}
 			>
 				{m.plugin_remove_confirm()}

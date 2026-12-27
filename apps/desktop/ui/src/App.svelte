@@ -30,6 +30,7 @@
 	import { pluginSettings } from './modules/plugin-settings';
 	import { m } from './paraglide/messages.js';
 	import InstallPlugin from './plugins/InstallPlugin.svelte';
+	import { PluginRemoval } from './plugins/plugin-removal.svelte';
 	import RemovePlugin from './plugins/RemovePlugin.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
@@ -99,9 +100,16 @@
 			.sort((first, second) => first.name.localeCompare(second.name))
 	);
 	/** The one that the user is asked about, also while it is no longer one of `plugins`. */
-	let removed = $state.raw<{ moduleId: string; name: string }>();
-	const askToRemove = (moduleId: string) =>
-		(removed = plugins.find((plugin) => plugin.moduleId === moduleId));
+	let removal = $state.raw<PluginRemoval>();
+	function askToRemove(moduleId: string) {
+		const plugin = plugins.find((plugin) => plugin.moduleId === moduleId);
+		removal =
+			plugin &&
+			new PluginRemoval(moduleId, plugin.name, (keepsData) => {
+				windowManager?.pluginRemoved(moduleId, keepsData);
+				removal = undefined;
+			});
+	}
 	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
 
 	function useOf(moduleId: string) {
@@ -241,18 +249,12 @@
 <!-- One question at a time, and one of the app goes first. Next to each other they would share the
 focus and the keys. -->
 {#if openDialogs.length === 0}
-	{#if removed}
-		{@const { moduleId, name } = removed}
+	{#if removal}
 		<RemovePlugin
-			{moduleId}
-			{name}
-			use={useOf(moduleId)}
+			{removal}
+			use={useOf(removal.moduleId)}
 			{onAir}
-			onremoved={(keepsData) => {
-				windowManager?.pluginRemoved(moduleId, keepsData);
-				removed = undefined;
-			}}
-			onclose={() => (removed = undefined)}
+			onclose={() => (removal = undefined)}
 		/>
 	{:else if openInstall}
 		{#key openInstall.id}

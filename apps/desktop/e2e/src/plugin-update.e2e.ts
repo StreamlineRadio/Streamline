@@ -7,12 +7,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { assertNothingWentWrong, readStats } from './health.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
-import { moduleScript, packBackgroundModule, packModule } from './module-package.ts';
+import { moduleScript, packIdleModule, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const JINGLES = 'com.example.jingles';
-const WORKER = 'test.background';
+const WORKER = 'com.example.worker';
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LC_ALL: 'C.UTF-8', LANGUAGE: 'en' };
 const SETTINGS = `
 [[settings]]
@@ -136,14 +137,15 @@ describe('updating and removing a plugin', () => {
 		await press(name, MENU_ITEM);
 		return dialogSays('Do you want to remove this plugin?');
 	};
-	const installJingles = async (name: string) => {
+	const install = async (name: string, done: string) => {
 		await drop(name);
 		await dialogSays('Installing a plugin is at your own risk.');
 		await confirm('Install');
-		await dialogSays('The plugin is installed.', COMPILE_TIMEOUT_MS);
+		await dialogSays(done, COMPILE_TIMEOUT_MS);
 		await press('Close');
 		await dialogIsGone();
 	};
+	const installJingles = (name: string) => install(name, 'The plugin is installed.');
 
 	before(
 		async () => {
@@ -162,7 +164,7 @@ describe('updating and removing a plugin', () => {
 				pack('3.0.0', { controls: ['com.example.nobody:notes@1'] })
 			);
 			await writeFile(path.join(dataDir, 'plugins', 'drop-in', 'j.slplugin'), pack('1.0.0'));
-			await writeFile(file('background.slplugin'), packBackgroundModule(WORKER, 'Worker'));
+			await writeFile(file('worker.slplugin'), packIdleModule(WORKER, 'Worker'));
 			await writeFile(file('song.wav'), silentWav(120));
 			await start();
 			await installJingles('jingles-1.slplugin');
@@ -245,6 +247,13 @@ describe('updating and removing a plugin', () => {
 		);
 
 		assert.match(await textOf(DIALOG), /It needs another plugin/);
+		for (const keys of [[KEYS.tab], [KEYS.shift, KEYS.tab]]) {
+			for (let presses = 1; presses <= 5; presses++) {
+				await app.ui.press(...keys);
+				const inDialog = 'return document.activeElement.closest(arguments[0]) !== null;';
+				assert.ok(await run<boolean>(inDialog, DIALOG), `Tab left the window at press ${presses}`);
+			}
+		}
 		await press('Close');
 		await dialogIsGone();
 		await pageIsOf('2.0.0');
@@ -265,6 +274,22 @@ describe('updating and removing a plugin', () => {
 
 		await pageIsOf('1.0.0');
 		assert.equal((await copies()).length, 1);
+	});
+
+	it('updates one that is turned off, says that it still is, and has the new version once it is on', async () => {
+		await rpc('module_set_enabled', { moduleId: JINGLES, enabled: false });
+		await drop('jingles-2.slplugin');
+		await dialogSays('update it to version 2.0.0?');
+		await confirm('Update');
+
+		const done = await dialogSays('You have version 2.0.0 now.');
+
+		assert.match(done, /The plugin is still turned off\./);
+		assert.ok(!done.includes('The button below'));
+		await press('Close');
+		await dialogIsGone();
+		await rpc('module_set_enabled', { moduleId: JINGLES, enabled: true });
+		await pageIsOf('2.0.0');
 	});
 
 	it('has the question about removing one in view, however small the window is', async (test) => {
@@ -323,9 +348,13 @@ describe('updating and removing a plugin', () => {
 	});
 
 	it('removes a plugin without a window', async () => {
-		await installJingles('background.slplugin');
-		await chooseToRemove('Worker');
-		await dialogSays('It works in the background now, and stops at once.');
+		// The question can only say that it works once it does.
+		await install('worker.slplugin', 'It has no window and works in the background.');
+
+		assert.match(
+			await chooseToRemove('Worker'),
+			/It works in the background now, and stops at once\./
+		);
 
 		await press('Remove');
 

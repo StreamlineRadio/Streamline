@@ -169,6 +169,22 @@ ${settings}`,
 	});
 };
 
+/**
+ * A `.slplugin` of a module without a window that does nothing. That of `packBackgroundModule` can take
+ * more than ten seconds to compile on a busy computer, and runs only after that. This one doesn't.
+ */
+export const packIdleModule = (moduleId: string, name: string): Buffer =>
+	pack({
+		'manifest.toml': `id = "${moduleId}"
+name = "${name}"
+version = "1.0.0"
+author = "E2E"
+hostApi = "^1.0.0"
+kind = "headless"
+`,
+		'logic.wasm': EMPTY_COMPONENT
+	});
+
 const inUi = (ui: Record<string, string>) =>
 	Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]));
 

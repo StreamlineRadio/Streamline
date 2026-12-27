@@ -237,3 +237,13 @@ Has a title for the listeners. Every Deck window shows this too, under the same 
 | `isPlaying`     | boolean          | Whether it can be heard now. A paused deck keeps its `nowPlaying`.                                  |
 | `lastStartedAt` | number or `null` | When it last started, in milliseconds since 1970. The one that started last is the newest.          |
 | `sendMetadata`  | boolean          | Whether the title may go to the listeners. A Deck always says `true`, it has no setting for it yet. |
+
+Several can play at once, such as two decks. To show one song, take the source that started last, among those that play and have a title. With [`followState`](./js-sdk.md#following-others) that is:
+
+```ts
+const song = [...sources.values()]
+	.filter((source) => source.isPlaying && source.nowPlaying)
+	.sort((one, other) => (other.lastStartedAt ?? 0) - (one.lastStartedAt ?? 0))[0]?.nowPlaying;
+```
+
+Any field can be missing, as in a deck that couldn't start. When you send the title to listeners, also leave out the sources with `sendMetadata` `false`.

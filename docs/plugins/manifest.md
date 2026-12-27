@@ -1,6 +1,105 @@
-# Manifest: settings and host API versions
+# The manifest
 
-This page covers two parts of a plugin's `manifest.toml`: the settings the app shows for your module, and `hostApi`.
+Every plugin has a `manifest.toml`. It says what the plugin is, what it uses and what the user can set. It is a [TOML](https://toml.io) file in the folder of your plugin, and it goes into the package as it is.
+
+Here is a window plugin with every field but those of the settings, which have [a part of their own](#settings) below:
+
+```toml
+id = "com.alice.jingles"
+name = { en = "Jingles", nl = "Deuntjes" }
+version = "1.2.0"
+author = "Alice"
+homepage = "https://example.org/jingles"
+hostApi = "^1.1.0"
+kind = "window"
+singleton = false
+implements = ["com.alice:playlist@1"]
+
+[ui]
+defaultSize = { width = 480, height = 320 }
+minimumSize = { width = 320, height = 200 }
+popout = true
+
+[[requires]]
+interface = "streamline:deck@1"
+access = "control"
+```
+
+| Field            | Needed       | What it is                                                            |
+| ---------------- | ------------ | --------------------------------------------------------------------- |
+| `id`             | yes          | [Which plugin it is](#id)                                             |
+| `name`           | yes          | [What the user sees](#name-author-version-and-homepage)               |
+| `version`        | yes          | [The version of your plugin](#name-author-version-and-homepage)       |
+| `author`         | yes          | [Who made it](#name-author-version-and-homepage)                      |
+| `homepage`       | no           | [Your website](#name-author-version-and-homepage)                     |
+| `hostApi`        | yes          | [The versions of the host API](#host-api-versions) that it works with |
+| `kind`           | yes          | [A window, or none](#kind-and-singleton)                              |
+| `singleton`      | no           | [One state for all windows](#kind-and-singleton)                      |
+| `[ui]`           | for a window | [The size of the window](#ui)                                         |
+| `implements`     | no           | [The interfaces that it has for others](#implements)                  |
+| `[[requires]]`   | no           | [The interfaces that it uses](#requires)                              |
+| `[[settings]]`   | no           | [The settings that the user can change](#settings)                    |
+| `[settingsPage]` | no           | [Your own part of the settings dialog](#your-own-part-of-the-dialog)  |
+
+[`streamline-plugin validate`](./getting-started.md#checking) checks the file and says on which line it goes wrong. Streamline checks a package by the same rules. A field that isn't on this page is refused, and the file is 64 KiB at most. In TOML, what comes after a `[table]` belongs to that table. So put the fields without one above the first table.
+
+## id
+
+`id` says which plugin it is: who made it, then its name, such as `com.alice.jingles`. Start with something that is yours, such as your domain backwards. Keep it the same in every version, because layouts remember your windows by it.
+
+- Lowercase letters, digits, hyphens and dots, with at least one dot.
+- No part between the dots is empty, or starts or ends with a hyphen.
+- 100 characters at most.
+- It doesn't start with `con.`, `prn.`, `aux.`, `nul.`, `com0.` to `com9.` or `lpt0.` to `lpt9.`. Windows keeps those names for devices.
+- `streamline.` at the start is for the plugins that come with Streamline.
+
+## name, author, version and homepage
+
+`name` is what the user sees, such as in the window that installs your plugin and in your [dialogs](./ui.md#dialogs). It is a text for each language, as in the example above, or one text for all of them: `name = "Jingles"`. A language is two or three lowercase letters such as `nl`, with a region after it if you need one, such as `pt-BR`. `en` has to be there, and a user whose language isn't there sees it.
+
+`name` and `author` are one line of 1 to 100 characters each. Characters that nobody sees, such as those that turn the direction of the text, are refused.
+
+`version` is a [semantic version](https://semver.org) such as `1.2.0` or `2.0.0-beta.1`. `1.2` and `v1.2.0` are refused. It has 100 characters at most.
+
+`homepage` is a `https://` or `http://` address without a user name or password. Before the user installs your plugin, they see it together with the name, version, author and id.
+
+## kind and singleton
+
+With `kind = "window"` your plugin has windows in the layout. It needs `[ui]`, and its package needs a page, `ui/index.js`.
+
+With `kind = "headless"` it has no window and runs in the background. It can't have `[ui]` or `singleton = true`. The user finds its settings in the Settings menu, under "Modules without a window".
+
+With `singleton = true` all windows of your plugin share one state and one set of settings, which belong to the app and not to a layout. The user can still open several windows. It is `false` when you leave it out.
+
+## ui
+
+`[ui]` is only for a window plugin.
+
+- `defaultSize`: the size of a new window. You need it.
+- `minimumSize`: the window can't get smaller than this. It is 200 x 150 when you leave it out.
+- `popout`: whether the window may leave the main window and become a window of its own. It is `true` when you leave it out. Streamline has no way yet for the user to do that.
+
+A size is `{ width = 480, height = 320 }`, in CSS pixels. The frame and the title bar that Streamline draws are in it, so your page gets a bit less. A width is from 200 to 10000 and a height from 150 to 10000. `defaultSize` is not smaller than `minimumSize`.
+
+## implements
+
+`implements` has the interfaces that your plugin offers to others, such as `["com.alice:playlist@1"]`. Each one is:
+
+- an [interface of the app](./interfaces.md), such as `streamline:now-playing-source@1`, or
+- [one of your own](./own-interfaces.md). Its name starts with your `id` without the last part, so `com.alice.jingles` can have `com.alice:playlist@1`. A WIT file in `interfaces/` describes it.
+
+Your [logic](./rust-sdk.md) does the commands and shows the state, so a plugin with `implements` needs logic.
+
+## requires
+
+Each `[[requires]]` table names one interface of the app or of another plugin that yours uses, as in the example above.
+
+- `interface`: its name with the major version, such as `streamline:deck@1`.
+- `access`: `read` gives its state and events. `control` gives those and its commands.
+
+Name each interface once. Your plugin doesn't run when neither the app nor an installed plugin has the interface. `validate` refuses a `streamline:` interface that your version of Streamline doesn't have.
+
+In `implements` and in `requires`, two interfaces can't have the same name in WIT, which writes `com.alice` as `com-alice`.
 
 ## Settings
 
@@ -45,11 +144,11 @@ default = ""
 
 Every setting has these fields:
 
-- `key`: the name your module reads the value by. Letters and digits, a letter first, 100 characters at most.
+- `key`: the name your module reads the value by. Letters and digits, a letter first, 100 characters at most. No two settings have the same key.
 - `label`: a text, or one per language with at least `en`. One line of 100 characters at most.
 - `type`: `switch`, `number`, `choice` or `text`.
 - `default`: the value until the user picks another. It has to fit the setting.
-- `shared` (optional): whether all windows of the module have one value. It is true for a singleton and a headless module, and false for any other.
+- `shared` (optional): whether all windows of the module have one value. It is true for a singleton and a headless module, and false for any other. A headless module can't set it to `false`.
 - `form` (optional): `false` leaves the setting out of the form, because your own part of the dialog shows it. It is true without it.
 
 The other fields depend on the type. A field of another type is refused.
@@ -60,6 +159,8 @@ The other fields depend on the type. A field of another type is refused.
 | `number` | `minimum`, `maximum`, `step`, and optionally `unit`                 |
 | `choice` | `choices`: 1 to 50 tables with a `value` of their own and a `label` |
 | `text`   | `maxLength`: 1 to 1000 characters. `default` is one line            |
+
+The `value` and the `label` of a choice are one line each, and so is the `default` of a text.
 
 For a number, `minimum` and `maximum` are from -1000000000 to 1000000000 and `step` is from 0.000001 to 1000000000. `nan` and `inf` are refused. The `step` can't be tiny next to the numbers: `minimum` and `maximum` are at most 1000000000000 steps away from 0. With a `maximum` of 1000000000 the smallest `step` is 0.001. A value has to be `minimum` plus a whole number of steps, so with `minimum = 1` and `step = 2` the values are 1, 3, 5 and so on. A `unit` has 16 characters at most.
 
@@ -96,7 +197,7 @@ A `text` setting is not for a password or a token. The app keeps it as plain tex
 
 ## Host API versions
 
-`hostApi` says which versions of the host API your module works with. The version of the app that loads it has to be among them.
+`hostApi` says which versions of the host API your module works with. You need it. The version of the app that loads your module has to be among them.
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
 - `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages. So do a `[settingsPage]` and a [dialog](./ui.md#dialogs) of your window.

@@ -15,6 +15,8 @@ use crate::mp3_frame::whole_frames;
 
 /// LAME needs this much room for its last frames.
 const FLUSH_BUFFER_SIZE: usize = 7_200;
+/// From here on every frame has room for the LAME tag, at every sample rate we offer.
+const LOWEST_KBPS_WITH_TAG: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitrateMode {
@@ -48,11 +50,20 @@ impl Mp3Codec {
     /// Like [`Mp3Codec::new`], for one file. It starts with a silent frame, which the final header
     /// turns into the LAME tag: the length of the audio, a table to seek with, and how much a player
     /// has to skip at the start and the end to play the audio and nothing else.
+    ///
+    /// Below 64 kbps the bitrate is always [`BitrateMode::Variable`].
     pub fn for_file(
         bitrate_kbps: u32,
         mode: BitrateMode,
         format: PcmFormat,
     ) -> Result<Self, CodecError> {
+        // LAME writes the tag in a frame of the constant bitrate, and leaves it out when it doesn't
+        // fit. Its variable mode has a larger frame for it.
+        let mode = if bitrate_kbps < LOWEST_KBPS_WITH_TAG {
+            BitrateMode::Variable
+        } else {
+            mode
+        };
         Self::start(bitrate_kbps, mode, format, true)
     }
 
@@ -267,6 +278,53 @@ mod tests {
                         assert_eq!(whole_frames(chunk), Ok(chunk.len()), "{context}");
                         assert!(chunk.len() >= 4, "{context}");
                     }
+                }
+            }
+        }
+    }
+
+    /// How many samples a player keeps of the file, by its LAME tag.
+    fn length_in_tag(tag: &[u8], samples_per_frame: usize) -> usize {
+        let start = tag
+            .windows(4)
+            .position(|name| name == b"Info" || name == b"Xing")
+            .unwrap();
+        let frames = u32::from_be_bytes(tag[start + 8..start + 12].try_into().unwrap()) as usize;
+        let [first, second, third] = tag[start + 141..start + 144] else {
+            unreachable!()
+        };
+        // Two numbers of 12 bits: what to skip at the start, and at the end.
+        let skipped = [
+            usize::from(first) << 4 | usize::from(second) >> 4,
+            (usize::from(second) & 0xF) << 8 | usize::from(third),
+        ];
+        frames * samples_per_frame - skipped[0] - skipped[1]
+    }
+
+    #[test]
+    fn every_file_has_its_length_in_the_tag() {
+        for sample_rate in [22_050, 32_000, 44_100, 48_000] {
+            for channels in [1, 2] {
+                let format = PcmFormat {
+                    sample_rate,
+                    channels,
+                };
+                let samples_per_frame = if sample_rate <= 24_000 { 576 } else { 1_152 };
+                for kbps in (8..=320).filter(|&kbps| lame_bitrate(kbps, sample_rate).is_some()) {
+                    let context = format!("{sample_rate} Hz, {channels} channels, {kbps} kbps");
+                    let mut codec =
+                        Mp3Codec::for_file(kbps, BitrateMode::Constant, format).unwrap();
+                    let mut file = Vec::new();
+                    let frames = sample_rate as usize / 2;
+                    let pcm = &tone(format)[..frames * channels];
+                    codec.encode(pcm, &mut file).unwrap();
+                    codec.finish(&mut file).unwrap();
+
+                    let tag = codec.final_header().expect(&context);
+
+                    assert_eq!(whole_frames(&tag), Ok(tag.len()), "{context}");
+                    assert_eq!(file[..3], tag[..3], "{context}");
+                    assert_eq!(length_in_tag(&tag, samples_per_frame), frames, "{context}");
                 }
             }
         }

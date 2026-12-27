@@ -262,8 +262,9 @@ fn no_file_gets_larger_than_the_limit_and_nothing_is_lost_between_them() {
     // Silence first: a codec that aims at an average then has bits to spare for the noise.
     let mut pcm = vec![0.0; FRAMES];
     pcm.extend(noise(FRAMES / 2));
-    let makers: [(&str, u64, MakeCodec); 5] = [
+    let makers: [(&str, u64, MakeCodec); 6] = [
         ("mp3", 60_000, mp3(320)),
+        ("mp3", 6_000, mp3(32)),
         (
             "ogg",
             20_000,
@@ -475,4 +476,20 @@ fn a_codec_that_cannot_be_made_starts_no_encoder() {
     let refused = Encoder::start_files(mp3(33), Rotation::default(), |_| {});
 
     assert!(refused.is_err());
+}
+
+/// Below 64 kbps the tag doesn't fit in a frame of the constant bitrate.
+#[test]
+fn an_mp3_of_a_low_bitrate_plays_as_what_went_in() {
+    let pcm = sweep(FRAMES);
+    for bitrate_kbps in [32, 40, 48, 64] {
+        let (mut reader, _) = encode(mp3(bitrate_kbps), Rotation::default(), &pcm);
+
+        let file = files(&mut reader).remove(0).0;
+
+        let played = play_bytes("mp3", &file);
+        assert_eq!(played.len(), pcm.len(), "{bitrate_kbps} kbps");
+        let error_db = error_db(&played, &pcm);
+        assert!(error_db < -20.0, "{bitrate_kbps} kbps: {error_db} dB");
+    }
 }

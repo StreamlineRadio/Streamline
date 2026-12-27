@@ -6,6 +6,7 @@ mod byte_ring;
 mod config;
 mod convert;
 mod encoder;
+mod flac;
 mod mp3;
 mod mp3_frame;
 mod ogg_pages;
@@ -13,6 +14,7 @@ mod opus;
 mod pcm_ring;
 mod stream_tags;
 mod vorbis;
+mod written;
 
 pub use config::{ConfigError, ConfigField, validate_config};
 pub use convert::PcmFormat;
@@ -20,6 +22,7 @@ pub use encoder::{
     ByteReader, Codec, CodecError, Dropouts, Encoder, EncoderState, EncoderStatus, INPUT_CHANNELS,
     INPUT_SAMPLE_RATE, STATUS_INTERVAL,
 };
+pub use flac::FlacCodec;
 pub use mp3::{BitrateMode, Mp3Codec};
 pub use opus::OpusCodec;
 pub use pcm_ring::PcmWriter;

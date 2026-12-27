@@ -8,6 +8,11 @@ const CHECKSUM: Range<usize> = 22..26;
 /// The number of lengths that come after it. They add up to the length of the body.
 const LENGTHS: usize = 26;
 
+/// Whether these are the pages of an Ogg stream, or another format.
+pub(crate) fn are_pages(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS")
+}
+
 /// The serial number of the first page.
 pub(crate) fn serial(pages: &[u8]) -> u32 {
     let mut serial = [0; 4];

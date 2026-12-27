@@ -1,6 +1,8 @@
 //! Host core: state store, worker pools, shutdown, health, secrets, settings and the single running
 //! instance.
 
+#[cfg(target_os = "linux")]
+pub mod appimage;
 pub mod dialogs;
 pub mod health;
 pub mod launch;

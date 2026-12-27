@@ -5265,6 +5265,7 @@ name = "streamline"
 version = "0.0.1"
 dependencies = [
  "assert_no_alloc",
+ "base64 0.23.1",
  "block2 0.6.2",
  "gtk",
  "libc",
@@ -5358,6 +5359,7 @@ dependencies = [
 name = "streamline-core"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "cpu-time",
  "dirs",
  "hmac",

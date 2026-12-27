@@ -302,6 +302,22 @@ describe('the list of plugins', () => {
 		await closeList();
 	});
 
+	it('has the focus on the switch after a double-click on the button to load it again', async () => {
+		await openList();
+		await crash('jingles-1');
+		await says(row(JINGLES), CRASHED);
+		await scrollTo(loadAgain(JINGLES));
+		const [{ x, y, width, height }] = await placesOf(loadAgain(JINGLES));
+		const button = { x: x + width / 2, y: y + height / 2 };
+
+		await app.ui.clickAt(button);
+		await says(row(JINGLES), 'Running.');
+		await app.ui.clickAt(button);
+
+		assert.equal(await inFocus(), `enabled ${JINGLES}`);
+		await closeList();
+	});
+
 	it('has a message for a plugin without a window that stopped, and none for one with a window', async () => {
 		await crash('jingles-1');
 		await says('[data-window-id="jingles-1"]', CRASHED);

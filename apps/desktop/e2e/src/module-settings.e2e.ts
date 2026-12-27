@@ -272,8 +272,11 @@ describe('the settings of modules, in the real app', () => {
 	};
 	/** With the focus on the button that opened the settings. */
 	const closeList = async (moduleId: string) => {
-		const opener = `[data-control="settings ${moduleId}"] button:focus`;
-		await waitUntil('the list to be back', () => isThere(opener));
+		const opener = `[data-control="settings ${moduleId}"] button`;
+		// Not through `:focus`, which matches nothing while another window has the focus.
+		await waitUntil('the list to be back', () =>
+			run<boolean>('return document.activeElement.matches(arguments[0]);', opener)
+		);
 		await app.ui.press(KEYS.escape);
 		await waitUntil('the list to close', async () => !(await isThere(LIST)));
 	};

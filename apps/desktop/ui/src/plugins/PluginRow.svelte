@@ -146,18 +146,27 @@
 				<p>{status}</p>
 			{/if}
 		</div>
-		<button
-			bind:this={loadButton}
-			type="button"
-			class={[
-				'shrink-0 rounded border border-primary-700 bg-primary-800 px-2 py-1 text-xs text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none',
-				{ invisible: !loadsAgain }
-			]}
-			aria-label={m.plugins_load_again_of({ name })}
-			data-control="load {moduleId}"
-			onclick={() => list.loadAgain(moduleId)}
+		<!-- Once the button is gone, the second press of a double-click would take the focus to the dialog. -->
+		<div
+			role="presentation"
+			class="shrink-0"
+			onmousedown={(event) => {
+				if (!loadsAgain) event.preventDefault();
+			}}
 		>
-			{m.module_load_again()}
-		</button>
+			<button
+				bind:this={loadButton}
+				type="button"
+				class={[
+					'rounded border border-primary-700 bg-primary-800 px-2 py-1 text-xs text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none',
+					{ invisible: !loadsAgain }
+				]}
+				aria-label={m.plugins_load_again_of({ name })}
+				data-control="load {moduleId}"
+				onclick={() => list.loadAgain(moduleId)}
+			>
+				{m.module_load_again()}
+			</button>
+		</div>
 	</div>
 </li>

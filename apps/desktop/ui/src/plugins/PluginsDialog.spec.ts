@@ -243,6 +243,18 @@ describe('PluginsDialog', () => {
 
 			expect(toggle('On: Jingles')).toHaveFocus();
 		});
+
+		it('leaves the focus there when the second press of a double-click finds no button any more', async () => {
+			const { rerender } = renderList({ [JINGLES]: stopped('crashed') });
+			// What the browser presses once the button is invisible.
+			const place = loadAgain()!.parentElement!;
+			expect(await fireEvent.mouseDown(loadAgain()!)).toBe(true);
+
+			await rerender({ modules: { [JINGLES]: listed({ status: 'starting' }) } });
+
+			expect(await fireEvent.mouseDown(place)).toBe(false);
+			expect(await fireEvent.mouseDown(statusOf(JINGLES))).toBe(true);
+		});
 	});
 
 	describe('the switches', () => {

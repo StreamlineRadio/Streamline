@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::support::{icecast_config, mp3_source};
+use crate::support::{icecast_config, mp3_source, title};
 
 /// `ICECAST_MAX_SOURCES` in `dev/docker-compose.test.yml`.
 const MAX_SOURCES: usize = 10;
@@ -269,7 +269,7 @@ async fn the_server_shows_the_station_details() {
 }
 
 /// The title the server shows for the mount, once it has one.
-async fn title(icecast: &Icecast, mount: &str) -> Option<String> {
+async fn shown_title(icecast: &Icecast, mount: &str) -> Option<String> {
     let listed = sources(icecast).await;
     let source = listed.iter().find(|source| {
         source["listenurl"]
@@ -284,7 +284,7 @@ async fn title(icecast: &Icecast, mount: &str) -> Option<String> {
 async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
     let deadline = Instant::now() + within;
     loop {
-        let shown = title(icecast, mount).await;
+        let shown = shown_title(icecast, mount).await;
         if shown.as_deref() == Some(expected) {
             return;
         }
@@ -305,7 +305,7 @@ async fn the_server_shows_each_title_within_a_few_seconds() {
     let mount = mount("title");
     let icecast_config = source_config(&icecast, &mount);
     let pump = go_live(&icecast, &icecast_config).await;
-    let (titles, mut receiver) = watch::channel("Test Artist - First Title".to_owned());
+    let (titles, mut receiver) = watch::channel(title("Test Artist - First Title"));
     let sending = tokio::spawn(async move { send_titles(&icecast_config, &mut receiver).await });
 
     wait_for_title(
@@ -315,7 +315,7 @@ async fn the_server_shows_each_title_within_a_few_seconds() {
         Duration::from_secs(2),
     )
     .await;
-    titles.send("Café ☃ & 100% 日本".to_owned()).unwrap();
+    titles.send(title("Café ☃ & 100% 日本")).unwrap();
 
     wait_for_title(
         &icecast,
@@ -333,7 +333,7 @@ async fn a_title_with_a_wrong_password_is_refused() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let (_titles, mut receiver) = watch::channel(title("Title"));
 
     let outcome = send_titles(
         &icecast_config(icecast.port, &mount("title-password"), "not-the-password"),
@@ -349,7 +349,7 @@ async fn a_title_for_a_mount_without_a_source_is_refused() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let (_titles, mut receiver) = watch::channel(title("Title"));
 
     let outcome = send_titles(
         &source_config(&icecast, &mount("title-gone")),
@@ -372,7 +372,7 @@ async fn an_ogg_mount_takes_no_title_updates() {
         ..source_config(&icecast, &mount)
     };
     let pump = go_live(&icecast, &icecast_config).await;
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let (_titles, mut receiver) = watch::channel(title("Title"));
 
     let outcome = send_titles(&icecast_config, &mut receiver).await;
 

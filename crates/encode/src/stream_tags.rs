@@ -15,6 +15,19 @@ pub struct StreamTags {
 }
 
 impl StreamTags {
+    /// The one line that a stream without tags of its own has for them, like MP3: "Artist - Title",
+    /// or what there is of the two. Cleaned and cut like [`tag_text`] does.
+    pub fn line(&self) -> String {
+        let [artist, title] =
+            [&self.artist, &self.title].map(|tag| tag_text(tag.as_deref().unwrap_or_default()));
+        let separator = if artist.is_empty() || title.is_empty() {
+            ""
+        } else {
+            " - "
+        };
+        tag_text(&format!("{artist}{separator}{title}"))
+    }
+
     /// The names and values of the comments. A tag without text gets none.
     pub(crate) fn comments(&self) -> impl Iterator<Item = (&'static str, String)> {
         [("TITLE", &self.title), ("ARTIST", &self.artist)]
@@ -48,6 +61,36 @@ mod tests {
         assert_eq!(tag_text(" \tArtist - Title\r\n"), "Artist - Title");
         assert_eq!(tag_text("A\u{0}B\u{7f}C\u{85}D"), "ABCD");
         assert_eq!(tag_text("  \r\n"), "");
+    }
+
+    #[test]
+    fn a_line_has_the_artist_and_the_title_or_the_one_that_is_there() {
+        for (artist, title, line) in [
+            (
+                Some(" The Artist\n"),
+                Some("A Title"),
+                "The Artist - A Title",
+            ),
+            (None, Some("Artist - Title"), "Artist - Title"),
+            (Some("\t"), Some("Title"), "Title"),
+            (Some("Artist"), Some(" "), "Artist"),
+            (None, None, ""),
+        ] {
+            let tags = StreamTags {
+                artist: artist.map(str::to_owned),
+                title: title.map(str::to_owned),
+            };
+            assert_eq!(tags.line(), line);
+        }
+    }
+
+    #[test]
+    fn a_line_is_cut_at_256_characters() {
+        let tags = StreamTags {
+            artist: Some("a".repeat(300)),
+            title: Some("t".repeat(300)),
+        };
+        assert_eq!(tags.line(), "a".repeat(256));
     }
 
     #[test]

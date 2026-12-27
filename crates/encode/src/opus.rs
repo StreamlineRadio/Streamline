@@ -2,6 +2,7 @@
 
 use std::mem;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use ogg::{PacketWriteEndInfo, PacketWriter};
 use opusic_c::{Application, Bitrate, Channels, ErrorCode, SampleRate};
@@ -151,6 +152,12 @@ impl Codec for OpusCodec {
         self.next_tags = Some(tags);
     }
 
+    fn stream_headers(&self) -> Option<Arc<[u8]>> {
+        self.stream
+            .as_ref()
+            .map(|stream| Arc::clone(&stream.headers))
+    }
+
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
         let mut audio = mem::take(&mut self.pending);
         audio.extend_from_slice(pcm);
@@ -188,6 +195,7 @@ impl Codec for OpusCodec {
 }
 
 struct LogicalStream {
+    headers: Arc<[u8]>,
     pages: PacketWriter<'static, Vec<u8>>,
     serial: u32,
     /// How many samples the packets so far decode to, with the pre-skip.
@@ -204,15 +212,19 @@ impl LogicalStream {
         out: &mut Vec<u8>,
     ) -> Result<Self, CodecError> {
         let mut stream = Self {
+            headers: Arc::default(),
             pages: PacketWriter::new(Vec::new()),
             // Every logical stream of a chain needs another one.
             serial: getrandom::u32().map_err(|err| CodecError(format!("no serial: {err}")))?,
             granule: 0,
             packets_in_page: 0,
         };
+        let mut headers = Vec::new();
         for header in [head(format, pre_skip), comment_header(tags)] {
-            stream.write_packet(header, PacketWriteEndInfo::EndPage, 0, out)?;
+            stream.write_packet(header, PacketWriteEndInfo::EndPage, 0, &mut headers)?;
         }
+        out.extend_from_slice(&headers);
+        stream.headers = headers.into();
         Ok(stream)
     }
 

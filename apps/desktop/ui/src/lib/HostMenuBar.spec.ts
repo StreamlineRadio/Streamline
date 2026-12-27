@@ -5,15 +5,18 @@ import english from '../../messages/en.json';
 import dutch from '../../messages/nl.json';
 import HostMenuBar from './HostMenuBar.svelte';
 
-const { audioHosts, openHelpLink, openLogsFolder, settingsSet } = vi.hoisted(() => ({
-	audioHosts: vi.fn(),
-	openHelpLink: vi.fn(),
-	openLogsFolder: vi.fn(),
-	settingsSet: vi.fn()
-}));
+const { audioHosts, openHelpLink, openLogsFolder, pluginInstallPick, settingsSet } = vi.hoisted(
+	() => ({
+		audioHosts: vi.fn(),
+		pluginInstallPick: vi.fn(async () => null),
+		openHelpLink: vi.fn(),
+		openLogsFolder: vi.fn(),
+		settingsSet: vi.fn()
+	})
+);
 
 vi.mock('./bindings', () => ({
-	commands: { audioHosts, openHelpLink, openLogsFolder, settingsSet }
+	commands: { audioHosts, openHelpLink, openLogsFolder, pluginInstallPick, settingsSet }
 }));
 
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
@@ -49,6 +52,15 @@ const itemTexts = () =>
 		.map((entry) => entry.textContent?.trim());
 
 describe('HostMenuBar', () => {
+	it('lets the user pick a plugin from Settings', async () => {
+		render(HostMenuBar, props());
+		await openMenu('Settings');
+
+		await fireEvent.click(item('Install plugin…'));
+
+		expect(pluginInstallPick).toHaveBeenCalledOnce();
+	});
+
 	beforeEach(() => {
 		runOn(WEBKITGTK_USER_AGENT);
 		audioHosts.mockReset();
@@ -242,7 +254,7 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Modules without a window', 'Audio host']);
+				).toEqual(['Install plugin…', 'Modules without a window', 'Audio host']);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
@@ -300,7 +312,7 @@ describe('HostMenuBar', () => {
 					within(menu)
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Modules without a window', 'Graphics', 'Audio host']);
+				).toEqual(['Install plugin…', 'Modules without a window', 'Graphics', 'Audio host']);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
 				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
@@ -326,6 +338,8 @@ describe('HostMenuBar', () => {
 				render(HostMenuBar, props());
 				await hostsAreKnown();
 				await openMenu('Settings');
+				await waitFor(() => expect(item('Install plugin…')).toHaveFocus());
+				await fireEvent.keyDown(item('Install plugin…'), { key: 'ArrowDown' });
 				await waitFor(() => expect(graphicsItem()).toHaveFocus());
 
 				await fireEvent.keyDown(graphicsItem(), { key: 'ArrowRight' });
@@ -492,6 +506,8 @@ describe('HostMenuBar', () => {
 					render(HostMenuBar, props());
 					await hostsAreKnown();
 					await openMenu('Settings');
+					await waitFor(() => expect(item('Install plugin…')).toHaveFocus());
+					await fireEvent.keyDown(item('Install plugin…'), { key: 'ArrowDown' });
 					await waitFor(() => expect(graphicsItem()).toHaveFocus());
 
 					await fireEvent.keyDown(graphicsItem(), { key: 'ArrowDown' });

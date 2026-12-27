@@ -11,13 +11,16 @@ import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { PageSettings } from '../windows/window-settings';
 import ModuleWindow from './ModuleWindow.svelte';
 
-const { moduleLoadAgain, storeAck, storeSubscribe } = vi.hoisted(() => ({
+const { moduleLoadAgain, pluginInstallPick, storeAck, storeSubscribe } = vi.hoisted(() => ({
+	pluginInstallPick: vi.fn(async () => null),
 	moduleLoadAgain: vi.fn(),
 	storeAck: vi.fn(),
 	storeSubscribe: vi.fn()
 }));
 
-vi.mock('../lib/bindings', () => ({ commands: { moduleLoadAgain, storeAck, storeSubscribe } }));
+vi.mock('../lib/bindings', () => ({
+	commands: { moduleLoadAgain, pluginInstallPick, storeAck, storeSubscribe }
+}));
 
 const MODULE_ID = 'com.alice.jingles';
 
@@ -238,7 +241,8 @@ describe('ModuleWindow', () => {
 		expect(screen.getByText('Jingles')).toBeInTheDocument();
 		expect(screen.getByText(MODULE_ID)).toBeInTheDocument();
 		expect(placeholder).toContainElement(screen.getByText(MODULE_ID));
-		expect(screen.queryByRole('button')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Install plugin…' }));
+		expect(pluginInstallPick).toHaveBeenCalledOnce();
 		expect(frame()).not.toBeInTheDocument();
 	});
 

@@ -5,7 +5,8 @@
 //! `{x, y, dragged}`, or null when no files are over the window. `dragged` is `{files, folders}`:
 //! whether there are files and folders among them, or null until the disk has said so. Only drops
 //! and drags on the main window count: the position is in that window, and the event reaches every
-//! subscriber of the store, so a pop-out would hit-test it in the wrong window.
+//! subscriber of the store, so a pop-out would hit-test it in the wrong window. The webview doesn't
+//! hear of a plugin that is dropped, wherever that is: it goes to whoever installs it.
 
 #[cfg(not(target_os = "windows"))]
 mod native;
@@ -16,11 +17,12 @@ mod webview2;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_plugin_host::is_package_file;
 
 #[cfg(target_os = "macos")]
 pub use native::on_window_event;
@@ -43,6 +45,7 @@ pub struct DroppedFiles {
     drops: Mutex<VecDeque<Vec<PathBuf>>>,
     /// Held while it is published, so the webview gets the changes in order.
     drag: Mutex<Drag>,
+    install: OnceLock<Box<dyn Fn(PathBuf) + Send + Sync>>,
 }
 
 /// The files that are dragged over the window now.
@@ -77,9 +80,17 @@ impl DroppedFiles {
             store,
             drops: Mutex::default(),
             drag: Mutex::new(Drag::default()),
+            install: OnceLock::new(),
         };
         this.publish(&this.drag());
         this
+    }
+
+    /// `install` gets every plugin that the user drops on the window. It must not wait: a drop comes
+    /// in on the main thread.
+    pub fn install_with(&self, install: impl Fn(PathBuf) + Send + Sync + 'static) {
+        let is_first = self.install.set(Box::new(install)).is_ok();
+        debug_assert!(is_first, "one place installs plugins");
     }
 
     /// The user drags `paths` onto the window, at `x`, `y` in CSS pixels of it. Which of them are
@@ -166,6 +177,11 @@ impl DroppedFiles {
     /// Without paths it only ends the drag.
     pub fn dropped(&self, paths: Vec<PathBuf>, x: f64, y: f64, shift: bool) {
         self.left();
+        let (plugins, paths): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|path| is_package_file(path));
+        if let Some(install) = self.install.get() {
+            plugins.into_iter().for_each(install);
+        }
         if paths.is_empty() {
             return;
         }
@@ -218,14 +234,14 @@ pub fn outermost<P: AsRef<Path>>(paths: Vec<P>) -> Vec<P> {
 }
 
 /// Asks the disk what is among the paths, until it knows there are both. `None` once they are not
-/// dragged any more. A network path is left out: opening one would send the user's Windows
+/// dragged any more. A plugin is left out, as no window in there takes it. A network path is left out: opening one would send the user's Windows
 /// credentials to its server, and an add refuses it. So is a path that isn't UTF-8, which the
 /// webview doesn't get, and one that is in a dragged folder already.
 fn kinds_of(paths: &[PathBuf], still_dragged: impl Fn() -> bool) -> Option<Kinds> {
     let mut kinds = Kinds::default();
     let readable = paths
         .iter()
-        .filter(|path| !is_network_path(path) && path.to_str().is_some())
+        .filter(|path| !is_network_path(path) && path.to_str().is_some() && !is_package_file(path))
         .collect();
     for path in outermost::<&PathBuf>(readable) {
         if !still_dragged() {
@@ -305,6 +321,33 @@ mod tests {
             payload,
             Some(json!({"paths": ["/music/a.mp3"], "x": 120.5, "y": 80.0, "shift": false}))
         );
+    }
+
+    #[test]
+    fn a_plugin_goes_to_whoever_installs_it_and_the_rest_of_the_drop_to_the_webview() {
+        let store = Arc::new(Store::new(1));
+        let dropped = DroppedFiles::new(Arc::clone(&store));
+        let installed = Arc::new(Mutex::new(Vec::new()));
+        dropped.install_with({
+            let installed = Arc::clone(&installed);
+            move |path| installed.lock().unwrap().push(path)
+        });
+
+        let of_both = dropped_payload(&store, || {
+            let paths = ["/a.slplugin", "/music/a.mp3", "/B.SLPLUGIN"].map(PathBuf::from);
+            dropped.dropped(paths.to_vec(), 1.0, 2.0, false);
+        });
+        let of_a_plugin = dropped_payload(&store, || {
+            dropped.dropped(vec!["/c.slplugin".into()], 1.0, 2.0, false);
+        });
+
+        assert_eq!(of_both.unwrap()["paths"], json!(["/music/a.mp3"]));
+        assert_eq!(of_a_plugin, None);
+        assert_eq!(
+            *installed.lock().unwrap(),
+            ["/a.slplugin", "/B.SLPLUGIN", "/c.slplugin"].map(PathBuf::from)
+        );
+        assert!(!dropped.contains(Path::new("/a.slplugin")));
     }
 
     #[test]

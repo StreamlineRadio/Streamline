@@ -10,6 +10,7 @@
 		type ModuleMessages as MessagesOfModule,
 		type ModuleSwitch,
 		type OpenDialog,
+		type OpenInstall_Serialize as OpenInstall,
 		type OpenToast,
 		type SettingsForm_Serialize as SettingsForm
 	} from './lib/bindings';
@@ -28,6 +29,7 @@
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { pluginSettings } from './modules/plugin-settings';
 	import { m } from './paraglide/messages.js';
+	import InstallPlugin from './plugins/InstallPlugin.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
 	import { shownSettings, type PageSettings, type WindowSetting } from './windows/window-settings';
@@ -47,6 +49,9 @@
 
 	const openToasts = $derived(
 		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
+	);
+	const openInstall = $derived(
+		(store.state('host', 'streamline:plugin-install@1')?.open ?? null) as OpenInstall | null
 	);
 	const moduleMessages = $derived(
 		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
@@ -92,7 +97,7 @@
 	});
 
 	/** No window shows before the host said what is off, or some would come and go at the start. */
-	function isShown({ moduleId }: ModuleInstance) {
+	function isShown({ moduleId }: { moduleId: string }) {
 		if (!moduleSwitches) return false;
 		const moduleSwitch = moduleSwitches[moduleId];
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
@@ -211,5 +216,14 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
+{#if openInstall}
+	{#key openInstall.id}
+		<InstallPlugin
+			install={openInstall}
+			showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
+			onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+		/>
+	{/key}
+{/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

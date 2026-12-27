@@ -150,6 +150,11 @@ impl Package {
         })
     }
 
+    /// The whole file.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }

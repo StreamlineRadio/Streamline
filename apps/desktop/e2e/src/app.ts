@@ -23,6 +23,8 @@ const SECOND_LAUNCH_TIMEOUT_MS = 30_000;
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
 	environment?: Record<string, string>;
+	/** The arguments that the app gets, such as the file that the user opens with it. */
+	args?: string[];
 	/**
 	 * A data folder of the caller's, for a run that starts on the data of an earlier one. `stop`
 	 * leaves it, and its data, where they are. Without one the run gets a new folder, which `stop`
@@ -189,6 +191,7 @@ const startDriver = async (environment: NodeJS.ProcessEnv): Promise<Driver> => {
  */
 export const startApp = async ({
 	environment,
+	args = [],
 	dataDir: givenDataDir
 }: StartOptions = {}): Promise<RunningApp> => {
 	if (!existsSync(appPath)) {
@@ -211,7 +214,7 @@ export const startApp = async ({
 	try {
 		await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
 		driver = await startDriver(appEnvironment(dataDir, environment));
-		ui = await Session.create(driver.url, appPath);
+		ui = await Session.create(driver.url, appPath, args);
 		inspect = await DevInspect.connect(dataDir);
 	} catch (err) {
 		const driverOutput = driver ? `\ntauri-driver said:\n${driver.output()}` : '';

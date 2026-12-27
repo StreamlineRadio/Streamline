@@ -4,7 +4,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ use streamline_plugin_api::{Manifest, ModuleId};
 use crate::{BrokenInterface, Bundled, Description, Package, PackageError, check_update};
 
 /// What the file of a package ends in.
-const EXTENSION: &str = "slplugin";
+pub const EXTENSION: &str = "slplugin";
 
 /// What a scan found.
 #[derive(Debug)]
@@ -161,7 +160,7 @@ fn read_drop_in(
             return None;
         }
         match entry {
-            Ok(entry) if is_package_name(&entry.file_name()) => paths.push(entry.path()),
+            Ok(entry) if is_package_file(&entry.path()) => paths.push(entry.path()),
             Ok(_) => {}
             Err(err) => tracing::warn!(%err, "can't read an entry of the drop-in folder"),
         }
@@ -182,9 +181,9 @@ fn read_drop_in(
     Some((read, None))
 }
 
-fn is_package_name(name: &OsStr) -> bool {
-    Path::new(name)
-        .extension()
+/// Whether the file is a package by its name.
+pub fn is_package_file(path: &Path) -> bool {
+    path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 

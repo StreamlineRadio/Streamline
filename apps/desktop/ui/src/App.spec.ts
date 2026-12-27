@@ -22,7 +22,9 @@ const {
 	settingsSet,
 	libraryPage,
 	libraryCheck,
+	layoutSave,
 	layoutUpdateInstance,
+	pluginInstallClose,
 	windowDefaults,
 	windowDefaultsMerge,
 	deckSeek,
@@ -43,7 +45,9 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	libraryCheck: vi.fn(async () => null),
+	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
+	pluginInstallClose: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
@@ -67,7 +71,9 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet,
 		libraryPage,
 		libraryCheck,
+		layoutSave,
 		layoutUpdateInstance,
+		pluginInstallClose,
 		windowDefaults,
 		windowDefaultsMerge,
 		deckSeek
@@ -1654,5 +1660,45 @@ describe('App', () => {
 			expect(screen.getByRole('heading', { name: 'Streamline' })).toBeInTheDocument();
 			await vi.waitFor(() => expect(warn).toHaveBeenCalled());
 		});
+	});
+
+	it('shows the window that installs a plugin, and then the window of that plugin', async () => {
+		layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+		render(App);
+		const install = (step: object) => ({
+			kind: 'snapshot',
+			epoch: 1,
+			seq: 0,
+			entries: [
+				{
+					instance: 'host',
+					interface: 'streamline:plugin-install@1',
+					state: {
+						open: {
+							id: 5,
+							file: 'jingles.slplugin',
+							plugin: {
+								moduleId: 'com.alice.jingles',
+								name: { en: 'Jingles' },
+								version: '1.0.0',
+								author: 'Alice',
+								homepage: null,
+								windowSize: { width: 400, height: 300 }
+							},
+							step
+						}
+					}
+				}
+			]
+		});
+		const [{ onmessage }] = subscriptions[0];
+		onmessage([install({ kind: 'asking' })]);
+		await screen.findByRole('dialog', { name: 'Install a plugin' });
+		onmessage([install({ kind: 'installed', isStarting: false, stopReason: null })]);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+
+		expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
+		expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
 	});
 });

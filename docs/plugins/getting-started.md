@@ -91,7 +91,20 @@ A `.slplugin` is a zip with this in it, without a folder around it:
 
 A package is 200 MB at most, also unpacked, and has 5,000 files and folders at most. The names in it only have letters without accents, digits and common signs, and two names can't differ in only capitals.
 
+## Installing
+
+There are four ways to install a `.slplugin`:
+
+- **Install plugin…** in the Settings menu of Streamline
+- dropping the file on the window of Streamline
+- opening the file with Streamline
+- putting the file in the folder `plugins/drop-in` in the data folder of Streamline. At the next start Streamline shows a message about it, once per file, with a button to install it
+
+Each one opens the same window. It shows the name, version, maker, website and id from your manifest, and says that installing a plugin is at the user's own risk. The user has to agree. Then Streamline keeps a copy of the package, and the plugin runs at once. The file itself stays where it is.
+
+Streamline refuses a package that `streamline-plugin validate` refuses, and an id that starts with `streamline.`. It can't replace an installed plugin with another version yet (#267). To try a new build of your own plugin, first delete the copy, `plugins/<id>.slplugin` in the data folder. Then install the new file.
+
 ## What there isn't yet
 
-- installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/plugin-tool.e2e.ts` does that with a new plugin
+- updating a plugin and removing one (#267)
 - signing a package, and putting it in an index

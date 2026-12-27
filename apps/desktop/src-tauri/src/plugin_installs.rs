@@ -1,0 +1,738 @@
+//! The window that installs a plugin: it says what the plugin is, asks, and says how it went. Every
+//! way to start one ends in [`PluginInstalls::open`], with one file at a time in the window and the
+//! others waiting behind it. The webview shows what is in the store, and answers. It never names a
+//! file, and it can only say yes to the package that the user sees.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use serde::Serialize;
+use serde_json::{Map, json};
+use specta::Type;
+use streamline_core::priority::lower_to_lowest;
+use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::toasts::{Toast, Toasts};
+use streamline_plugin_api::{Manifest, ManifestError};
+use streamline_plugin_host::{
+    InstallError, Installer, ModuleLifecycle, PACKAGE_EXTENSION, Package, PackageError,
+    PluginSource, StopReason, one_line,
+};
+use tauri::{AppHandle, Runtime, State, Window};
+use tauri_plugin_dialog::DialogExt;
+use tokio::runtime::Handle;
+
+use crate::system::picked;
+use crate::ui_messages;
+
+pub const INTERFACE: &str = "streamline:plugin-install@1";
+const FIELD: &str = "open";
+
+/// How many files can wait for the window. More than this is no choice of a user, so the rest is
+/// left out.
+const MAX_WAITING: usize = 16;
+
+pub type InstallId = u32;
+
+/// What the window shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenInstall {
+    pub id: InstallId,
+    /// The name of the file.
+    pub file: String,
+    /// `null` until the file is read, and when it isn't a package.
+    pub plugin: Option<PluginDetails>,
+    pub step: InstallStep,
+}
+
+/// What a plugin says about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDetails {
+    pub module_id: String,
+    /// By language, and always in English.
+    pub name: BTreeMap<String, String>,
+    pub version: String,
+    pub author: String,
+    pub homepage: Option<String>,
+    /// Of a new window. `null` for a plugin without one.
+    pub window_size: Option<WindowSize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct WindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InstallStep {
+    /// The file is being read.
+    Checking,
+    /// It waits for the user.
+    Asking,
+    Installing,
+    Installed {
+        /// Whether it runs is not known yet.
+        is_starting: bool,
+        /// Why it can't run.
+        stop_reason: Option<StopReason>,
+    },
+    Refused {
+        reason: InstallRefusal,
+        /// What exactly is wrong, in English, for the maker of the plugin.
+        detail: Option<String>,
+        /// For `otherVersion`.
+        installed_version: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallRefusal {
+    Unreadable,
+    /// It is something else, or damaged.
+    NotAPlugin,
+    TooLarge,
+    /// There is a file in it that no package may have, such as a link or one with a path that leaves
+    /// the package.
+    ForbiddenFile,
+    /// It needs another version of the host API.
+    OtherStreamline,
+    /// Its maker has to repair it.
+    Mistake,
+    /// It has an id that is for what comes with the app.
+    ReservedId,
+    AlreadyInstalled,
+    OtherVersion,
+    NotSaved,
+}
+
+pub struct PluginInstalls {
+    installer: Installer,
+    lifecycle: Arc<ModuleLifecycle>,
+    store: Arc<Store>,
+    toasts: Arc<Toasts>,
+    tasks: Handle,
+    /// Held while it is published, so the webview gets the changes in order.
+    state: Mutex<Installs>,
+}
+
+#[derive(Default)]
+struct Installs {
+    next_id: InstallId,
+    current: Option<Current>,
+    waiting: VecDeque<PluginFile>,
+}
+
+struct PluginFile {
+    path: PathBuf,
+    source: PluginSource,
+}
+
+struct Current {
+    file: PluginFile,
+    shown: OpenInstall,
+    /// What the user is asked about, as it was read.
+    package: Option<Package>,
+}
+
+impl PluginInstalls {
+    pub fn new(
+        installer: Installer,
+        lifecycle: Arc<ModuleLifecycle>,
+        store: Arc<Store>,
+        toasts: Arc<Toasts>,
+        tasks: Handle,
+    ) -> Arc<Self> {
+        store.register_interface(
+            INTERFACE,
+            InterfaceSchema::new().field(FIELD, FieldType::Json),
+        );
+        let installs = PluginInstalls {
+            installer,
+            lifecycle,
+            store,
+            toasts,
+            tasks,
+            state: Mutex::default(),
+        };
+        installs.publish(&installs.lock());
+        Arc::new(installs)
+    }
+
+    /// Opens the window for a file, once those before it are done. Returns at once. A file that is in
+    /// the window or waits for it doesn't come twice.
+    pub fn open(self: &Arc<Self>, path: PathBuf, source: PluginSource) {
+        let mut state = self.lock();
+        let is_known = state.current.iter().any(|it| it.file.path == path)
+            || state.waiting.iter().any(|it| it.path == path);
+        if is_known {
+            return;
+        }
+        if state.waiting.len() == MAX_WAITING {
+            tracing::warn!("too many plugins wait to be installed, left one out");
+            return;
+        }
+        state.waiting.push_back(PluginFile { path, source });
+        if state.current.is_none() {
+            self.show_next(&mut state);
+        }
+    }
+
+    /// The user agrees to install what the window shows.
+    pub fn confirm(self: &Arc<Self>, install_id: InstallId) {
+        let mut state = self.lock();
+        let Some(current) = state.current(install_id) else {
+            return;
+        };
+        // Without a package there is no question, or it has its answer.
+        let Some(package) = current.package.take() else {
+            return;
+        };
+        let source = current.file.source;
+        current.shown.step = InstallStep::Installing;
+        self.publish(&state);
+        let installs = Arc::clone(self);
+        in_background(move || installs.install(install_id, &package, source));
+    }
+
+    /// The user closes the window. An install that goes on then says in a message how it went.
+    pub fn close(self: &Arc<Self>, install_id: InstallId) {
+        let mut state = self.lock();
+        if state.current(install_id).is_some() {
+            self.show_next(&mut state);
+        }
+    }
+
+    /// Removes what a crash left of an install.
+    pub fn remove_leftovers(&self) {
+        if let Err(err) = self.installer.remove_leftovers() {
+            tracing::warn!(%err, "can't remove what a crash left in the plugins folder");
+        }
+    }
+
+    fn show_next(self: &Arc<Self>, state: &mut Installs) {
+        state.current = state.waiting.pop_front().map(|file| {
+            let install_id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let installs = Arc::clone(self);
+            let path = file.path.clone();
+            in_background(move || installs.check(install_id, Package::read(&path)));
+            let name = file.path.file_name().unwrap_or_default();
+            let shown = OpenInstall {
+                id: install_id,
+                file: one_line(name.to_string_lossy()),
+                plugin: None,
+                step: InstallStep::Checking,
+            };
+            Current {
+                file,
+                shown,
+                package: None,
+            }
+        });
+        self.publish(state);
+    }
+
+    fn check(&self, install_id: InstallId, read: Result<Package, PackageError>) {
+        let read = read.map_err(InstallError::from).map(|package| {
+            let refusal = self.installer.check(&package).err();
+            (package, refusal)
+        });
+        self.update(install_id, |current| {
+            current.shown.step = match read {
+                Err(err) => refused(&err),
+                Ok((package, refusal)) => {
+                    current.shown.plugin = Some(details(package.manifest()));
+                    match refusal {
+                        Some(err) => refused(&err),
+                        None => {
+                            current.package = Some(package);
+                            InstallStep::Asking
+                        }
+                    }
+                }
+            };
+        });
+    }
+
+    fn install(self: Arc<Self>, install_id: InstallId, package: &Package, source: PluginSource) {
+        let manifest = package.manifest();
+        let name = isolated(manifest.name.in_language(ui_messages::language()));
+        let module_id = manifest.id.to_string();
+        if let Err(err) = self.installer.install(package, source) {
+            tracing::warn!(module = module_id, %err, "a plugin is not installed");
+            if !self.update(install_id, |current| current.shown.step = refused(&err)) {
+                self.toasts
+                    .raise(Toast::error("plugin_not_installed").param("name", name));
+            }
+            return;
+        }
+        tracing::info!(module = module_id, version = %manifest.version, "installed a plugin");
+        let is_shown = self.update(install_id, |current| {
+            current.shown.step = InstallStep::Installed {
+                is_starting: true,
+                stop_reason: None,
+            };
+        });
+        if !is_shown {
+            self.toasts
+                .raise(Toast::success("plugin_installed").param("name", name.clone()));
+        }
+        let tasks = self.tasks.clone();
+        tasks.spawn(async move {
+            let stop_reason = self.lifecycle.can_run(&module_id).await.err();
+            let is_shown = self.update(install_id, |current| {
+                current.shown.step = InstallStep::Installed {
+                    is_starting: false,
+                    stop_reason,
+                };
+            });
+            if !is_shown && stop_reason.is_some() {
+                self.toasts
+                    .raise(Toast::warning("plugin_installed_stopped").param("name", name));
+            }
+        });
+    }
+
+    /// False when the user closed that window.
+    fn update(&self, install_id: InstallId, change: impl FnOnce(&mut Current)) -> bool {
+        let mut state = self.lock();
+        let Some(current) = state.current(install_id) else {
+            return false;
+        };
+        change(current);
+        self.publish(&state);
+        true
+    }
+
+    fn publish(&self, state: &Installs) {
+        let shown = state.current.as_ref().map(|current| &current.shown);
+        let changes = Map::from_iter([(FIELD.to_owned(), json!(shown))]);
+        self.store
+            .publish("host", INTERFACE, changes)
+            .expect("the interface has the field");
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Installs> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Installs {
+    fn current(&mut self, install_id: InstallId) -> Option<&mut Current> {
+        self.current.as_mut().filter(|it| it.shown.id == install_id)
+    }
+}
+
+/// For a text of a plugin in a sentence of the app. One in Hebrew would otherwise move the words
+/// around it.
+pub(crate) fn isolated(text: &str) -> String {
+    format!("\u{2068}{text}\u{2069}")
+}
+
+fn details(manifest: &Manifest) -> PluginDetails {
+    PluginDetails {
+        module_id: manifest.id.to_string(),
+        name: manifest.name.by_language().clone(),
+        version: manifest.version.to_string(),
+        author: manifest.author.clone(),
+        homepage: manifest.homepage.as_ref().map(ToString::to_string),
+        window_size: manifest.ui.map(|ui| WindowSize {
+            width: ui.default_size.width,
+            height: ui.default_size.height,
+        }),
+    }
+}
+
+fn refused(err: &InstallError) -> InstallStep {
+    let reason = match err {
+        InstallError::Package(err) => match err {
+            PackageError::Read(_) => InstallRefusal::Unreadable,
+            PackageError::Damaged(_) | PackageError::Missing(_) => InstallRefusal::NotAPlugin,
+            PackageError::TooLarge | PackageError::TooManyEntries => InstallRefusal::TooLarge,
+            PackageError::Name { .. }
+            | PackageError::Twice(_)
+            | PackageError::SameName(..)
+            | PackageError::SpecialFile(_)
+            | PackageError::Encrypted(_)
+            | PackageError::Compression(_) => InstallRefusal::ForbiddenFile,
+            PackageError::Manifest(
+                ManifestError::HostApi { .. } | ManifestError::NeverTested { .. },
+            ) => InstallRefusal::OtherStreamline,
+            PackageError::Manifest(_) | PackageError::Interface(_) | PackageError::Panicked => {
+                InstallRefusal::Mistake
+            }
+            PackageError::Unpack(_) => InstallRefusal::NotSaved,
+        },
+        InstallError::ReservedId => InstallRefusal::ReservedId,
+        InstallError::AlreadyInstalled => InstallRefusal::AlreadyInstalled,
+        InstallError::OtherVersion { .. } => InstallRefusal::OtherVersion,
+        InstallError::Save(_) | InstallError::Database(_) => InstallRefusal::NotSaved,
+    };
+    let (detail, installed_version) = match err {
+        InstallError::Package(_) | InstallError::Save(_) | InstallError::Database(_) => {
+            (Some(one_line(err)), None)
+        }
+        InstallError::OtherVersion { installed } => (None, Some(installed.clone())),
+        InstallError::ReservedId | InstallError::AlreadyInstalled => (None, None),
+    };
+    InstallStep::Refused {
+        reason,
+        detail,
+        installed_version,
+    }
+}
+
+/// Not on the background pool, which can be busy with the library for an hour. A disk that hangs
+/// keeps the thread, and the user can close the window.
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    let name = "plugin-installer";
+    let started = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        lower_to_lowest(name);
+        work();
+    });
+    if let Err(err) = started {
+        tracing::error!(%err, "the {name} thread did not start");
+    }
+}
+
+/// Lets the user pick a plugin, and opens the window for it.
+#[tauri::command]
+pub async fn plugin_install_pick<R: Runtime>(
+    app: AppHandle<R>,
+    window: Window<R>,
+    installs: State<'_, Arc<PluginInstalls>>,
+) -> Result<(), String> {
+    let plugins = ui_messages::text(ui_messages::language(), "plugin_files");
+    let dialog = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter(plugins, &[PACKAGE_EXTENSION]);
+    let files = picked(dialog, |dialog, send| {
+        dialog.pick_file(|file| send(file.into_iter().collect()));
+    })
+    .await?;
+    for file in files {
+        installs.open(file, PluginSource::File);
+    }
+    Ok(())
+}
+
+/// The user agrees to install the plugin that the window shows.
+#[tauri::command]
+pub async fn plugin_install_confirm(
+    installs: State<'_, Arc<PluginInstalls>>,
+    install_id: InstallId,
+) -> Result<(), ()> {
+    installs.confirm(install_id);
+    Ok(())
+}
+
+/// The user closes the window, which also says no when it asks something.
+#[tauri::command]
+pub async fn plugin_install_close(
+    installs: State<'_, Arc<PluginInstalls>>,
+    install_id: InstallId,
+) -> Result<(), ()> {
+    installs.close(install_id);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use serde_json::Value;
+    use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
+    use streamline_core::toasts;
+    use streamline_db::plugins;
+    use streamline_plugin_host::UnpackCache;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::module_switches::tests::lifecycle;
+    use crate::ui_messages::MESSAGE_FILES;
+
+    const WAIT: Duration = Duration::from_secs(20);
+    pub(crate) const JINGLES: &str = "com.alice.jingles";
+    /// A component with nothing in it, which starts and runs.
+    const EMPTY_LOGIC: &[u8] = b"\0asm\x0d\0\x01\0";
+
+    /// The installs of an app with the built-in modules and no plugins.
+    pub(crate) struct Rig {
+        pub folder: TempDir,
+        pub store: Arc<Store>,
+        pub toasts: Arc<Toasts>,
+        pub installs: Arc<PluginInstalls>,
+        lifecycle: Arc<ModuleLifecycle>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.lifecycle.shutdown();
+        }
+    }
+
+    impl Rig {
+        pub fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::new(1));
+            let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+            let lifecycle = lifecycle(&store, folder.path());
+            let installer = Installer::new(
+                Arc::clone(&lifecycle),
+                Arc::new(UnpackCache::new(folder.path().join("unpacked"))),
+                streamline_db::open(&folder.path().join("modules.db")).unwrap(),
+                folder.path().join("plugins"),
+            );
+            let installs = PluginInstalls::new(
+                installer,
+                Arc::clone(&lifecycle),
+                Arc::clone(&store),
+                Arc::clone(&toasts),
+                tauri::async_runtime::handle().inner().clone(),
+            );
+            Rig {
+                folder,
+                store,
+                toasts,
+                installs,
+                lifecycle,
+            }
+        }
+
+        pub fn installed(&self) -> Vec<plugins::Plugin> {
+            let database = self.folder.path().join("modules.db");
+            plugins::list(&streamline_db::open(&database).unwrap()).unwrap()
+        }
+
+        /// A package in the folder of the test.
+        pub fn package(&self, name: &str, id: &str, version: &str) -> PathBuf {
+            let path = self.folder.path().join(name);
+            write_package(&path, id, version);
+            path
+        }
+
+        pub fn field(&self, interface: &str) -> Value {
+            let everything = tauri::async_runtime::block_on(async {
+                self.store.subscribe(QUEUE_CAPACITY).messages().await
+            });
+            let [StoreMessage::Snapshot { entries, .. }, ..] = &everything[..] else {
+                panic!("{everything:?} does not start with a snapshot");
+            };
+            let entry = entries.iter().find(|it| it.interface == interface);
+            entry.expect("it is registered").state["open"].clone()
+        }
+
+        /// The keys of the messages of the app.
+        pub fn messages(&self) -> Vec<String> {
+            let open = self.field(toasts::INTERFACE);
+            let keys = open.as_array().unwrap().iter();
+            keys.map(|toast| toast["messageKey"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        /// The window once it shows this step of this file.
+        pub fn until(&self, file: &str, step: &str) -> Value {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let shown = self.field(INTERFACE);
+                if shown["file"] == file && shown["step"]["kind"] == step {
+                    return shown;
+                }
+                assert!(Instant::now() < deadline, "{shown} is not {step} of {file}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn until_started(&self, file: &str) -> Value {
+            loop {
+                let shown = self.until(file, "installed");
+                if shown["step"]["isStarting"] == false {
+                    return shown;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_package(path: &Path, id: &str, version: &str) {
+        let manifest = format!(
+            "id = \"{id}\"\nname = {{ en = \"Jingles\", nl = \"Deuntjes\" }}\n\
+             version = \"{version}\"\nauthor = \"Alice\"\nhomepage = \"https://example.com/\"\n\
+             hostApi = \"^1.0.0\"\nkind = \"window\"\n\
+             ui = {{ defaultSize = {{ width = 400, height = 300 }} }}\n"
+        );
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [
+            ("manifest.toml", manifest.as_bytes()),
+            ("logic.wasm", EMPTY_LOGIC),
+            ("ui/index.js", b"the window"),
+        ] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn id_of(shown: &Value) -> InstallId {
+        shown["id"].as_u64().unwrap() as InstallId
+    }
+
+    #[test]
+    fn the_window_asks_and_then_installs_and_says_that_it_runs() {
+        let rig = Rig::new();
+        let file = rig.package("jingles.slplugin", JINGLES, "1.2.0");
+        assert_eq!(rig.field(INTERFACE), Value::Null);
+
+        rig.installs.open(file.clone(), PluginSource::File);
+        let asking = rig.until("jingles.slplugin", "asking");
+
+        assert_eq!(
+            asking["plugin"],
+            json!({
+                "moduleId": JINGLES,
+                "name": {"en": "Jingles", "nl": "Deuntjes"},
+                "version": "1.2.0",
+                "author": "Alice",
+                "homepage": "https://example.com/",
+                "windowSize": {"width": 400, "height": 300},
+            })
+        );
+        assert_eq!(rig.installed(), []);
+
+        rig.installs.confirm(id_of(&asking));
+        let installed = rig.until_started("jingles.slplugin");
+
+        assert_eq!(installed["step"]["stopReason"], Value::Null);
+        assert_eq!(rig.installed()[0].source, PluginSource::File);
+        assert!(file.exists());
+        assert_eq!(rig.messages(), [""; 0]);
+        rig.installs.close(id_of(&installed));
+        assert_eq!(rig.field(INTERFACE), Value::Null);
+    }
+
+    #[test]
+    fn closing_the_question_installs_nothing_and_shows_the_next_file() {
+        let rig = Rig::new();
+        let first = rig.package("first.slplugin", "com.alice.first", "1.0.0");
+        let second = rig.package("second.slplugin", "com.alice.second", "1.0.0");
+        for file in [&first, &first, &second, &second] {
+            rig.installs.open(file.clone(), PluginSource::File);
+        }
+        let of_first = id_of(&rig.until("first.slplugin", "asking"));
+
+        rig.installs.close(of_first);
+        let asking = rig.until("second.slplugin", "asking");
+        // A press that was meant for the window before it.
+        rig.installs.confirm(of_first);
+        rig.installs.close(of_first);
+
+        assert_eq!(rig.until("second.slplugin", "asking"), asking);
+        rig.installs.close(id_of(&asking));
+        assert_eq!(rig.field(INTERFACE), Value::Null);
+        assert_eq!(rig.installed(), []);
+    }
+
+    #[test]
+    fn a_flood_of_files_is_cut_off() {
+        let rig = Rig::new();
+
+        for number in 0..100 {
+            let file = rig.folder.path().join(format!("{number}.slplugin"));
+            rig.installs.open(file, PluginSource::File);
+        }
+
+        assert_eq!(rig.installs.lock().waiting.len(), MAX_WAITING);
+    }
+
+    #[test]
+    fn what_cannot_be_installed_says_why() {
+        let rig = Rig::new();
+        let shows = |file: PathBuf| {
+            let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+            rig.installs.open(file, PluginSource::File);
+            let shown = rig.until(&name, "refused");
+            rig.installs.close(id_of(&shown));
+            shown
+        };
+        let installed = rig.package("jingles.slplugin", JINGLES, "1.2.0");
+        rig.installs.open(installed.clone(), PluginSource::File);
+        rig.installs
+            .confirm(id_of(&rig.until("jingles.slplugin", "asking")));
+        let done = rig.until_started("jingles.slplugin");
+        rig.installs.close(id_of(&done));
+
+        let again = shows(installed);
+        assert_eq!(
+            again["step"],
+            json!({"kind": "refused", "reason": "alreadyInstalled", "detail": null, "installedVersion": null})
+        );
+        assert_eq!(again["plugin"]["moduleId"], JINGLES);
+
+        let other = shows(rig.package("newer.slplugin", JINGLES, "1.3.0"));
+        assert_eq!(other["step"]["reason"], "otherVersion");
+        assert_eq!(other["step"]["installedVersion"], "1.2.0");
+
+        let reserved = shows(rig.package("deck.slplugin", "streamline.deck", "1.0.0"));
+        assert_eq!(reserved["step"]["reason"], "reservedId");
+
+        let missing = shows(rig.folder.path().join("missing.slplugin"));
+        assert_eq!(missing["step"]["reason"], "unreadable");
+
+        let text = rig.folder.path().join("te\u{202e}xt.slplugin");
+        fs::write(&text, "not a zip").unwrap();
+        rig.installs.open(text, PluginSource::File);
+        let shown = rig.until(r"te\u{202e}xt.slplugin", "refused");
+        assert_eq!(shown["step"]["reason"], "notAPlugin");
+        assert_eq!(shown["plugin"], Value::Null);
+        assert!(shown["step"]["detail"].is_string());
+    }
+
+    #[test]
+    fn an_install_whose_window_was_closed_says_in_a_message_how_it_went() {
+        let rig = Rig::new();
+        let gone = 7;
+        let package =
+            |version| Package::read(&rig.package("a.slplugin", JINGLES, version)).unwrap();
+
+        Arc::clone(&rig.installs).install(gone, &package("1.0.0"), PluginSource::File);
+        assert_eq!(rig.messages(), ["plugin_installed"]);
+
+        Arc::clone(&rig.installs).install(gone, &package("2.0.0"), PluginSource::File);
+        assert_eq!(rig.messages(), ["plugin_installed", "plugin_not_installed"]);
+    }
+
+    #[test]
+    fn the_app_has_the_messages_in_every_language() {
+        for (language, messages) in MESSAGE_FILES {
+            for key in [
+                "plugin_installed",
+                "plugin_not_installed",
+                "plugin_installed_stopped",
+                "plugin_folder_new",
+                "plugin_folder_install",
+                "plugin_files",
+            ] {
+                assert!(
+                    messages.contains(&format!("\"{key}\"")),
+                    "{key} in {language}"
+                );
+            }
+        }
+    }
+}

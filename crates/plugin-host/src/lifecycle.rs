@@ -221,6 +221,8 @@ pub struct ModuleLifecycle {
     reading_defaults: Mutex<()>,
     /// Locked before anything of [`Modules`] and the store.
     state: Mutex<State>,
+    /// Tells that something of `state` changed.
+    changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -418,6 +420,7 @@ impl ModuleLifecycle {
                 names: names::load(conn)?,
                 ..State::default()
             }),
+            changes: watch::Sender::new(()),
         });
         lifecycle.update(&mut lifecycle.lock());
         Ok(lifecycle)
@@ -428,7 +431,7 @@ impl ModuleLifecycle {
     /// module. The compiled code of plugins that no call has named since the start is deleted.
     pub fn installed(self: &Arc<Self>, packages: impl IntoIterator<Item = InstalledPackage>) {
         let mut state = self.lock();
-        let mut installed = state.installed.take().unwrap_or_default();
+        state.installed.get_or_insert_default();
         for package in packages {
             let module_id = package.id.to_string();
             if self.is_built_in(&module_id) {
@@ -438,27 +441,54 @@ impl ModuleLifecycle {
                 );
                 continue;
             }
-            if installed.get(&module_id) == Some(&package) {
-                continue;
+            if state.package(&module_id) != Some(&package) {
+                self.take(&mut state, package);
             }
-            self.unload(&mut state, &module_id);
-            state.instances.retain(|instance_id, instance| {
-                let is_of_another = instance.module_id != module_id;
-                if !is_of_another {
-                    self.parts.modules.stop(instance_id);
-                }
-                is_of_another
-            });
-            state.order.retain(|other| *other != module_id);
-            state.order.push(module_id.clone());
-            installed.insert(module_id, package);
         }
-        state.installed = Some(installed);
         self.update(&mut state);
         let lifecycle = Arc::clone(self);
         self.parts
             .tasks
             .spawn_blocking(move || lifecycle.forget_the_code_of_gone_plugins());
+    }
+
+    /// Records the plugin whose package was just put in its place, and starts it. It is on and shown,
+    /// whatever the user chose for an earlier one with its id. Waits for the database, and changes
+    /// nothing when that fails.
+    pub(crate) fn install(
+        self: &Arc<Self>,
+        plugin: Plugin,
+        package: InstalledPackage,
+    ) -> Result<(), streamline_db::Error> {
+        let _switching = lock(&self.switching);
+        let module_id = plugin.module_id.clone();
+        let written = self.parts.db_writer.write(move |conn| {
+            plugins::save(conn, &plugin)?;
+            switches::write(conn, &plugin.module_id, Switch::default())
+        })?;
+        written
+            .blocking_recv()
+            .map_err(|_| streamline_db::Error::WriterStopped)??;
+        let mut state = self.lock();
+        state.switches.insert(module_id.clone(), Switch::default());
+        state.asked_for.insert(module_id);
+        self.take(&mut state, package);
+        self.update(&mut state);
+        Ok(())
+    }
+
+    /// Waits until it is known whether an installed plugin can run, and gives the reason when it
+    /// can't. A plugin with windows only runs in those, so it can once it is loaded.
+    pub async fn can_run(&self, module_id: &str) -> Result<(), StopReason> {
+        let mut changes = self.changes.subscribe();
+        loop {
+            let known = self.known_to_run(&self.lock(), module_id);
+            if let Some(outcome) = known {
+                return outcome;
+            }
+            // It never fails: the sender is as old as `self`.
+            let _ = changes.changed().await;
+        }
     }
 
     /// Goes by the module windows of the active layout. A window that comes gets an instance, that
@@ -586,6 +616,43 @@ impl ModuleLifecycle {
         }
         self.update(&mut state);
         Ok(())
+    }
+
+    /// Has the package take the place of the one with its id, which stops.
+    fn take(&self, state: &mut State, package: InstalledPackage) {
+        let module_id = package.id.to_string();
+        self.unload(state, &module_id);
+        state.instances.retain(|instance_id, instance| {
+            let is_of_another = instance.module_id != module_id;
+            if !is_of_another {
+                self.parts.modules.stop(instance_id);
+            }
+            is_of_another
+        });
+        state.order.retain(|other| *other != module_id);
+        state.order.push(module_id.clone());
+        let installed = state.installed.get_or_insert_default();
+        installed.insert(module_id, package);
+    }
+
+    /// `None` while it is being loaded, starts, or waits for another one that is being loaded.
+    fn known_to_run(&self, state: &State, module_id: &str) -> Option<Result<(), StopReason>> {
+        let is_headless = match state.loads.get(module_id) {
+            Some(Load::Busy(_)) => return None,
+            Some(Load::Failed(reason)) => return Some(Err(*reason)),
+            Some(Load::Ready(loaded)) => loaded.is_headless,
+            // It was turned off, or the app quits.
+            None => return Some(Ok(())),
+        };
+        match self.status(state, module_id, module_id) {
+            (_, Some(reason)) => Some(Err(reason)),
+            (ModuleStatus::Starting, None)
+                if is_headless || state.obstacles.contains_key(module_id) =>
+            {
+                None
+            }
+            _ => Some(Ok(())),
+        }
     }
 
     /// Not installed, so no switch of it counts: there is nothing to turn on again.
@@ -982,6 +1049,7 @@ impl ModuleLifecycle {
             }
         }
         state.published = shown;
+        self.changes.send_replace(());
     }
 
     fn module_state(&self, state: &State, module_id: &str, instance_id: &str) -> ModuleState {

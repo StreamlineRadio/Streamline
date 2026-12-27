@@ -281,6 +281,23 @@ fn only_the_main_window_closes_toasts() {
     assert!(denied.to_string().contains("not allowed"), "{denied}");
 }
 
+#[test]
+fn only_the_main_window_installs_plugins() {
+    for command in ["plugin_install_confirm", "plugin_install_close"] {
+        // No arguments, so the command itself refuses it, but the ACL does not.
+        let refused = invoke_from("main", command).expect_err("it has no arguments");
+        assert!(!refused.to_string().contains("not allowed"), "{refused}");
+    }
+    for command in [
+        "plugin_install_pick",
+        "plugin_install_confirm",
+        "plugin_install_close",
+    ] {
+        let denied = invoke_from("module-wall-1", command).expect_err("a pop-out may install");
+        assert!(denied.to_string().contains("not allowed"), "{denied}");
+    }
+}
+
 /// Those of the modules without a window.
 #[test]
 fn only_the_main_window_closes_the_messages_of_modules() {

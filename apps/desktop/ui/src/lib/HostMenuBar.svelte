@@ -69,6 +69,12 @@
 			.catch((err) => console.warn('cannot save the DMABUF renderer setting', err));
 	}
 
+	function installPlugin() {
+		commands
+			.pluginInstallPick()
+			.catch((err) => console.warn('cannot let the user pick a plugin', err));
+	}
+
 	function chooseSnapWindows() {
 		commands
 			.settingsSet('ui.snapWindows', !snapWindows)
@@ -83,6 +89,7 @@
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
+				{ id: 'install-plugin', label: m.plugin_install_menu(), onchoose: installPlugin },
 				{
 					id: 'background-modules',
 					label: m.settings_background_modules(),

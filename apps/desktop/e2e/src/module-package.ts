@@ -63,12 +63,16 @@ export const packModule = (
 		controls = [],
 		brings = {},
 		isSingleton = false,
-		settings = ''
+		settings = '',
+		name = 'E2E',
+		version = '1.0.0'
 	}: {
 		controls?: string[];
 		brings?: Record<string, string>;
 		isSingleton?: boolean;
 		settings?: string;
+		name?: string;
+		version?: string;
 	} = {}
 ): Buffer => {
 	const requires = controls.map(
@@ -79,8 +83,8 @@ access = "control"
 `
 	);
 	const manifest = `id = "${moduleId}"
-name = "E2E"
-version = "1.0.0"
+name = "${name}"
+version = "${version}"
 author = "E2E"
 hostApi = "^1.0.0"
 kind = "window"

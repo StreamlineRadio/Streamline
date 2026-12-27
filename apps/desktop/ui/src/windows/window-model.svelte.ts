@@ -214,6 +214,39 @@ export class WindowModel {
 		}
 	}
 
+	/**
+	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
+	 * id.
+	 */
+	async open(moduleId: string, size: Size) {
+		const existing = this.#stackingOrder()
+			.reverse()
+			.find((candidate) => candidate.moduleId === moduleId);
+		if (existing) {
+			this.bringToFront(existing.id);
+			return existing.id;
+		}
+		const layout = await commands.layoutActive();
+		if (!layout) throw new Error('there is no active layout');
+		const width = Math.min(size.width, this.viewport.width);
+		const height = Math.min(size.height, this.viewport.height);
+		const added: ModuleInstance = {
+			id: crypto.randomUUID(),
+			moduleId,
+			title: '',
+			x: Math.round((this.viewport.width - width) / 2),
+			y: Math.round((this.viewport.height - height) / 2),
+			width,
+			height,
+			zIndex: this.windows.length + 1,
+			minimized: false,
+			settingsJson: '{}'
+		};
+		await commands.layoutSave({ ...layout, instances: [...layout.instances, added] });
+		this.windows.push(added);
+		return added.id;
+	}
+
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow || this.frontId === instanceId) return;

@@ -25,6 +25,8 @@ mod native_quit;
 mod navigation;
 mod output_commands;
 mod plugin_discovery;
+mod plugin_folder;
+mod plugin_installs;
 mod plugins;
 mod second_launch;
 mod secrets;
@@ -67,6 +69,7 @@ use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
 use streamline_core::secrets::{OsKeychain, Secrets};
 use streamline_core::settings::Settings;
+use streamline_core::single_instance::Handover;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_core::window_defaults::WindowDefaults;
@@ -75,8 +78,8 @@ use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
-    CompileCache, CompileProgram, InstalledPackage, LifecycleParts, ModuleLifecycle, ModuleUis,
-    Modules, UnpackCache, compile_if_asked, ui_protocol,
+    CompileCache, CompileProgram, InstalledPackage, Installer, LifecycleParts, ModuleLifecycle,
+    ModuleUis, Modules, PluginSource, UnpackCache, compile_if_asked, is_package_file, ui_protocol,
 };
 use tauri::Manager;
 
@@ -86,6 +89,8 @@ use crate::encoder_configs::EncoderConfigs;
 use crate::file_drop::DroppedFiles;
 use crate::module_switches::ModuleSwitches;
 use crate::plugin_discovery::PluginDiscovery;
+use crate::plugin_folder::PluginFolder;
+use crate::plugin_installs::PluginInstalls;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -183,6 +188,7 @@ fn main() {
     let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces::all()));
     // Whoever starts and stops modules lets the webviews load their UI here.
     let module_uis = Arc::new(ModuleUis::default());
+    let unpack_cache = Arc::new(UnpackCache::new(paths.plugin_unpack_cache()));
     let module_lifecycle = start_modules(
         &lifecycle,
         LifecycleParts {
@@ -190,7 +196,7 @@ fn main() {
             modules: Arc::clone(&modules),
             uis: Arc::clone(&module_uis),
             built_ins: plugin_discovery::bundled(),
-            unpack_cache: Arc::new(UnpackCache::new(paths.plugin_unpack_cache())),
+            unpack_cache: Arc::clone(&unpack_cache),
             compile_program: CompileProgram::this_app()
                 .expect("the system knows which program runs"),
             compile_cache: Arc::new(CompileCache::new(paths.plugin_compile_cache())),
@@ -204,6 +210,24 @@ fn main() {
         &window_defaults,
         &paths.plugins(),
     );
+    let plugin_installs = PluginInstalls::new(
+        Installer::new(
+            Arc::clone(&module_lifecycle),
+            unpack_cache,
+            streamline_db::open(&paths.db()).expect("the database opens"),
+            paths.plugins(),
+        ),
+        Arc::clone(&module_lifecycle),
+        Arc::clone(&store),
+        Arc::clone(&toasts),
+        runtime.handle().clone(),
+    );
+    let plugin_folder = PluginFolder {
+        installs: Arc::clone(&plugin_installs),
+        toasts: Arc::clone(&toasts),
+        db_writer: Arc::clone(&db_writer),
+        tasks: runtime.handle().clone(),
+    };
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);
@@ -305,6 +329,10 @@ fn main() {
     );
 
     let dropped_files = Arc::new(DroppedFiles::new(Arc::clone(&store)));
+    dropped_files.install_with({
+        let plugin_installs = Arc::clone(&plugin_installs);
+        move |path| plugin_installs.open(path, PluginSource::File)
+    });
     let launch_requests = Arc::new(LaunchRequests::default());
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
@@ -355,7 +383,17 @@ fn main() {
     let library_at_start = Arc::clone(&library);
     let settings_at_start = Arc::clone(&settings);
     let instance_at_start = Arc::clone(&instance);
-    let launch_requests_at_start = Arc::clone(&launch_requests);
+    let take_launch = {
+        let launch_requests = Arc::clone(&launch_requests);
+        let plugin_installs = Arc::clone(&plugin_installs);
+        move |handover: &Handover| {
+            launch_requests.receive(handover);
+            for file in launch_requests.take_files(is_package_file) {
+                plugin_installs.open(file, PluginSource::File);
+            }
+        }
+    };
+    let plugin_installs_at_start = Arc::clone(&plugin_installs);
     let exit_code = builder
         .manage(lifecycle)
         .invoke_handler(ipc::builder().invoke_handler())
@@ -381,6 +419,7 @@ fn main() {
         .manage(modules)
         .manage(module_lifecycle)
         .manage(module_switches)
+        .manage(plugin_installs)
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {
@@ -397,11 +436,20 @@ fn main() {
                 server_question::NativeQuestion(app.handle().clone()),
             ))));
             lifecycle::start(app, in_background)?;
-            second_launch::listen(&instance_at_start, app.handle(), move |handover| {
-                launch_requests_at_start.receive(&handover);
+            second_launch::listen(&instance_at_start, app.handle(), {
+                let take_launch = take_launch.clone();
+                move |handover| take_launch(&handover)
             })?;
-            if let Err(err) = plugin_discovery.scan() {
-                tracing::warn!(%err, "can't look for plugins");
+            tauri::async_runtime::spawn_blocking(move || {
+                plugin_installs_at_start.remove_leftovers();
+                take_launch(&Handover::of_this_process());
+            });
+            let database = app.state::<AppPaths>().db();
+            match plugin_discovery.scan() {
+                Ok(scan) => {
+                    tauri::async_runtime::spawn(plugin_folder.announce_found(scan, database));
+                }
+                Err(err) => tracing::warn!(%err, "can't look for plugins"),
             }
             tauri::async_runtime::spawn_blocking(move || {
                 library::resume_adding(&library_at_start);

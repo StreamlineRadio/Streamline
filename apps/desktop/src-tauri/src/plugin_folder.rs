@@ -3,6 +3,7 @@
 //! file gets no other one, unless it changes.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -10,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use streamline_core::pool::JobHandle;
 use streamline_core::toasts::{Toast, ToastOutcome, Toasts};
 use streamline_db::{Connection, Writer, settings};
-use streamline_plugin_host::{Candidate, Discovery, PluginSource, one_line};
+use streamline_plugin_host::{Candidate, Discovery, PluginSource, Refusal, one_line};
 use tokio::runtime::Handle;
 
 use crate::plugin_installs::{PluginInstalls, isolated};
@@ -22,6 +23,7 @@ const SEEN_KEY: &str = "pluginFolder.seen";
 type Files = BTreeMap<String, String>;
 
 pub struct PluginFolder {
+    pub path: PathBuf,
     pub installs: Arc<PluginInstalls>,
     pub toasts: Arc<Toasts>,
     pub db_writer: Arc<Writer>,
@@ -53,21 +55,12 @@ impl PluginFolder {
             tracing::warn!(%err, "can't read which files of the plugin folder the user saw");
             Files::new()
         });
-        let files: Vec<_> = found
-            .candidates
-            .iter()
-            .filter_map(|candidate| Some((candidate, name(&candidate.path)?)))
-            .filter_map(|(candidate, name)| Some((candidate, name, stamp(&candidate.path)?)))
-            .collect();
-        let here: Arc<Files> = Arc::new(
-            files
-                .iter()
-                .map(|(_, name, stamp)| (name.clone(), stamp.clone()))
-                .collect(),
-        );
-        for (candidate, name, stamp) in files {
+        for candidate in &found.candidates {
+            let Some((name, stamp)) = named(&candidate.path) else {
+                continue;
+            };
             if seen.get(&name) != Some(&stamp) && !is_installed(candidate, found) {
-                self.announce_file(&candidate.path, name, Arc::clone(&here));
+                self.announce_file(&candidate.path, name, stamp);
             }
         }
     }
@@ -77,17 +70,24 @@ impl PluginFolder {
     pub async fn leave_out(self: Arc<Self>, scan: JobHandle<Option<Discovery>>, module_id: String) {
         if let Ok(Some(found)) = scan.join().await {
             let left_out = tauri::async_runtime::spawn_blocking(move || {
-                self.remember(files_of(&module_id, &found), |_, _| true);
+                self.remember(files_of(&module_id, &found));
             });
             left_out.await.expect("asking for files does not panic");
         }
     }
 
-    /// Adds files that the user saw to those that are kept, which are the ones that `stays` says so of.
-    fn remember(&self, files: Files, stays: impl Fn(&str, &str) -> bool + Send + 'static) {
+    /// Adds files that the user saw, and forgets those that are gone or changed since.
+    fn remember(&self, files: Files) {
+        let folder = self.path.clone();
         let written = self.db_writer.write(move |conn| {
             let mut seen = seen(conn)?;
-            seen.retain(|name, stamp| stays(name, stamp));
+            if let Ok(entries) = fs::read_dir(folder) {
+                let here: Files = entries
+                    .flatten()
+                    .filter_map(|it| named(&it.path()))
+                    .collect();
+                seen.retain(|name, stamp| here.get(name) == Some(stamp));
+            }
             seen.extend(files);
             let stored = serde_json::to_string(&seen).expect("names and stamps are JSON");
             settings::set(conn, SEEN_KEY, &stored)
@@ -97,7 +97,7 @@ impl PluginFolder {
         }
     }
 
-    fn announce_file(self: &Arc<Self>, path: &Path, name: String, here: Arc<Files>) {
+    fn announce_file(self: &Arc<Self>, path: &Path, name: String, stamp: String) {
         let message = Toast::info("plugin_folder_new").param("file", isolated(&one_line(&name)));
         let (_, answer) = self
             .toasts
@@ -110,10 +110,7 @@ impl PluginFolder {
             else {
                 return;
             };
-            let file = here.get(&name).map(|stamp| (name, stamp.clone()));
-            folder.remember(file.into_iter().collect(), move |other, stamp| {
-                here.get(other).is_some_and(|it| it == stamp)
-            });
+            folder.remember(Files::from([(name, stamp)]));
             if outcome == ToastOutcome::Clicked {
                 folder.installs.open(path, PluginSource::DropIn);
             }
@@ -138,13 +135,18 @@ fn is_installed(candidate: &Candidate, found: &Discovery) -> bool {
 
 /// Every version of the plugin that the scan found in the folder.
 fn files_of(module_id: &str, found: &Discovery) -> Files {
-    let candidates = found.candidates.iter().filter(|candidate| {
-        let offer = candidate.outcome.as_ref();
-        offer.is_ok_and(|offer| offer.manifest.id.as_str() == module_id)
+    let candidates = found.candidates.iter();
+    let of_plugin = candidates.filter(|candidate| match &candidate.outcome {
+        Ok(offer) => offer.manifest.id.as_str() == module_id,
+        Err(Refusal::SameModule { module_id: id, .. }) => id.as_str() == module_id,
+        Err(_) => false,
     });
-    candidates
-        .filter_map(|it| Some((name(&it.path)?, stamp(&it.path)?)))
-        .collect()
+    of_plugin.filter_map(|it| named(&it.path)).collect()
+}
+
+/// The file by its name, as it is on the disk now.
+fn named(path: &Path) -> Option<(String, String)> {
+    Some((name(path)?, stamp(path)?))
 }
 
 fn name(path: &Path) -> Option<String> {
@@ -160,11 +162,11 @@ fn stamp(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
+    use streamline_core::pool::{BackgroundPool, Lane};
     use streamline_core::toasts;
     use streamline_db::plugins;
     use streamline_plugin_host::discover;
@@ -187,6 +189,7 @@ mod tests {
             let drop_in = rig.folder.path().join("drop-in");
             fs::create_dir(&drop_in).unwrap();
             let folder = Arc::new(PluginFolder {
+                path: drop_in.clone(),
                 installs: Arc::clone(&rig.installs),
                 toasts: Arc::clone(&rig.toasts),
                 db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
@@ -220,12 +223,27 @@ mod tests {
             .collect()
         }
 
+        /// The user removes the Jingles, and the app has remembered their files.
+        fn remove(&self) {
+            let before = self.remembered();
+            self.rig.installs.remove(JINGLES, true).unwrap();
+            let found = self.scan(&streamline_db::open(&self.database).unwrap());
+            let pool = BackgroundPool::new();
+            let scan = pool.submit(Lane::Bulk, "scan", move |_| Some(found));
+            let folder = Arc::clone(&self.folder);
+            let left_out = folder.leave_out(scan.unwrap(), JINGLES.to_owned());
+            tauri::async_runtime::block_on(left_out);
+            self.until_other_than(&before);
+        }
+
+        /// The open messages about files.
         fn open(&self) -> Vec<Value> {
-            self.rig
-                .field(toasts::INTERFACE)
-                .as_array()
-                .unwrap()
-                .clone()
+            let open = self.rig.field(toasts::INTERFACE);
+            let messages = open.as_array().unwrap().iter();
+            messages
+                .filter(|toast| toast["messageKey"] == "plugin_folder_new")
+                .cloned()
+                .collect()
         }
 
         /// The user answers the only message, and the app has remembered it.
@@ -286,20 +304,52 @@ mod tests {
             "com.alice.other",
             "1.0.0",
         );
-        app.rig.installs.remove(JINGLES, true).unwrap();
-        let conn = streamline_db::open(&app.database).unwrap();
-        let pool = streamline_core::pool::BackgroundPool::new();
-        let found = app.scan(&conn);
-        let lane = streamline_core::pool::Lane::Bulk;
-        let scan = pool.submit(lane, "scan", move |_| Some(found)).unwrap();
 
-        let folder = Arc::clone(&app.folder);
-        tauri::async_runtime::block_on(folder.leave_out(scan, JINGLES.to_owned()));
-        app.until_other_than(&None);
+        app.remove();
 
         assert_eq!(app.start(), ["other.slplugin"]);
         write_package(&file, JINGLES, "2.0.0");
         assert_eq!(app.start(), ["jingles.slplugin", "other.slplugin"]);
+    }
+
+    #[test]
+    fn several_versions_of_a_plugin_that_was_removed_do_not_ask_again() {
+        let app = App::new();
+        app.rig.install("2.0.0");
+        for version in ["1.0.0", "2.0.0"] {
+            let file = app.drop_in.join(format!("jingles-{version}.slplugin"));
+            write_package(&file, JINGLES, version);
+        }
+
+        app.remove();
+
+        assert_eq!(app.start(), [""; 0]);
+    }
+
+    #[test]
+    fn an_answer_to_an_older_message_keeps_what_the_app_learned_since() {
+        let app = App::new();
+        app.rig.install("1.0.0");
+        for name in ["gone.slplugin", "changed.slplugin"] {
+            fs::write(app.drop_in.join(name), "a file that the user saw").unwrap();
+            app.start();
+            app.answer(false);
+        }
+        write_package(
+            &app.drop_in.join("other.slplugin"),
+            "com.alice.other",
+            "1.0.0",
+        );
+        assert_eq!(app.start(), ["other.slplugin"]);
+
+        write_package(&app.drop_in.join("jingles.slplugin"), JINGLES, "1.0.0");
+        app.remove();
+        fs::remove_file(app.drop_in.join("gone.slplugin")).unwrap();
+        fs::write(app.drop_in.join("changed.slplugin"), "another").unwrap();
+        app.answer(false);
+
+        assert_eq!(app.start(), ["changed.slplugin"]);
+        assert!(!app.remembered().unwrap().contains("gone.slplugin"));
     }
 
     #[test]

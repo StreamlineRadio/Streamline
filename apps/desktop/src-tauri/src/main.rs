@@ -224,6 +224,7 @@ fn main() {
         runtime.handle().clone(),
     );
     let plugin_folder = Arc::new(PluginFolder {
+        path: paths.plugin_drop_in(),
         installs: Arc::clone(&plugin_installs),
         toasts: Arc::clone(&toasts),
         db_writer: Arc::clone(&db_writer),

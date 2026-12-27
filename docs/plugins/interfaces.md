@@ -143,6 +143,8 @@ The name of a folder loses the spaces around it, and is cut to 255 characters. T
 
 The answer of `createFolder` can come before the new folder is in `folders`.
 
+The user has no limit on how deep, how many or how large the folders are. Every change of a folder sends all of `folders`, and your logic has 16 MiB of memory for everything. With `Followed` of [the Rust SDK](./rust-sdk.md#reading-others) that is enough for about 15,000 folders. With more, logic that follows the library crashes when it gets them.
+
 #### Entries
 
 Use the `id` of an entry to move it, to remove it, or to put something above it with `beforeId`. Without a `beforeId`, or when that entry is no longer there, songs go to the bottom.
@@ -173,7 +175,8 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 - `intoItself`: a folder can't go into itself, or into a folder that is in it.
 - `allMedia`: `all-media` can't be renamed, moved or deleted, has no folders in it, and takes no songs from a folder.
 - `tooDeep`: the folder, or one in it, would be more than 32 levels deep.
-- `tooManyFolders`: the library has 10,000 folders. The user can still make more.
+- `tooManyFolders`: the library has 10,000 folders.
+- `treeTooLarge`: `folders` in the state would take more than 1 MiB as JSON. 10,000 folders fit when their names have 33 letters on average. You can still move and delete folders then, and give them names that aren't longer.
 - `tooMany`: you gave more songs, entries or paths than the command takes. Nothing is done then.
 - `internal`: something went wrong in the app. The log of the app has the cause.
 
@@ -211,6 +214,8 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. The app
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
 
 A folder that is made, renamed, moved or deleted has no event. It changes `folders`, and `revision` goes up with it.
+
+A move to the place where a folder or an entry is already, or a rename to the same name, succeeds and changes nothing. So `revision` stays the same, and nothing is sent.
 
 A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
 

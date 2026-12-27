@@ -111,18 +111,18 @@ impl Library {
             existing_list(conn, &from)?;
             existing_list(conn, &to)?;
             let position = spot.position(conn, &to)?;
-            let (entry_ids, song_ids): (Vec<i64>, Vec<String>) =
-                folder_entries::entries_of(conn, &from, &entry_ids)?
-                    .into_iter()
-                    .map(|entry| (entry.id, entry.song_id))
-                    .unzip();
+            let entries = folder_entries::entries_of(conn, &from, &entry_ids)?;
+            let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
             let (new_ids, lists) = if transfer == Transfer::Add || (from == ALL_MEDIA && from != to)
             {
+                let song_ids: Vec<&String> = entries.iter().map(|entry| &entry.song_id).collect();
                 let added = folder_entries::insert(conn, &to, position, &song_ids)?;
                 (added, vec![to])
             } else if from == to {
                 let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
-                (moved, vec![from])
+                // When these keep their places, so do the others.
+                let stayed = folder_entries::entries_of(conn, &from, &entry_ids)? == entries;
+                (moved, changed_if(!stayed, [from]))
             } else {
                 let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
                 (moved, vec![from, to])
@@ -958,7 +958,7 @@ mod tests {
                 test.library.add_entries(pop, 0, &songs[0..1]).unwrap();
             },
             |test, pop, _, ids| {
-                test.library.move_entries(pop, &ids[0..1], pop, 5).unwrap();
+                test.library.move_entries(pop, &ids[0..1], pop, 0).unwrap();
             },
             |test, pop, _, ids| {
                 test.library.remove_entries(pop, &ids[0..1]).unwrap();

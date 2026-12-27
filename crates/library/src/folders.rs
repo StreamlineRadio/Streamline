@@ -67,10 +67,10 @@ impl Library {
     ) -> Result<String, Error> {
         let (folder_id, name) = (folder_id.to_owned(), trimmed_name(name)?);
         self.change(move |conn| {
-            if folder_id == ALL_MEDIA {
-                return Err(Error::AllMediaFixed);
+            let folder = folder_to_rename(conn, &folder_id)?;
+            if folder.name == name {
+                return Ok(Changed::lists(folder_id, Vec::new()));
             }
-            let folder = existing(conn, &folder_id)?;
             match folders::rename(conn, &folder_id, &name) {
                 Ok(_) => Changed::tree(conn, folder_id, Vec::new()),
                 Err(err) if is_clash(&err) && on_clash == OnNameClash::Number => {
@@ -239,6 +239,14 @@ pub(crate) fn create(conn: &Connection, folder: &Folder) -> Result<(), Error> {
     }
     folders::create(conn, folder)
         .map_err(|err| clash_error(conn, folder.parent_id.as_deref(), &folder.name, err))
+}
+
+/// The folder as it is before it gets another name, when it is there and isn't All media.
+pub(crate) fn folder_to_rename(conn: &Connection, folder_id: &str) -> Result<Folder, Error> {
+    if folder_id == ALL_MEDIA {
+        return Err(Error::AllMediaFixed);
+    }
+    existing(conn, folder_id)
 }
 
 /// The folder as it is before a move into `parent_id`, when both are there and neither is All media.

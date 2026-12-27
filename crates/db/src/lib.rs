@@ -62,6 +62,8 @@ pub enum Error {
     TooManyFolders,
     #[error("a module cannot put a folder at this many levels")]
     FolderTooDeep,
+    #[error("the folders of the library are too much data for a module")]
+    FolderTreeTooLarge,
     #[error("a folder cannot be merged into a folder it is in")]
     MergeIntoOuterFolder,
     #[error("the item is already in the library")]

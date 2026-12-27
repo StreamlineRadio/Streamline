@@ -165,9 +165,11 @@ interface commands {
 	/// id. The name loses the spaces around it, and is cut to 255 characters. Fails with `nameTaken`
 	/// when a folder there has that name, ignoring capitals, with `nameEmpty`, with `folderGone` when
 	/// the other folder isn't there, with `allMedia` for a folder in that list, with `tooDeep` for one
-	/// at more than 32 levels, and with `tooManyFolders` when the library has 10,000.
+	/// at more than 32 levels, with `tooManyFolders` when the library has 10,000, and with
+	/// `treeTooLarge` when the state `folders` would take more than 1 MiB.
 	create-folder: func(name: string, parent-id: option<string>) -> result<string, call-error>;
-	/// Gives a folder another name, with the rules and the reasons of `create-folder`.
+	/// Gives a folder another name, with the rules and the reasons of `create-folder`. A name that isn't
+	/// longer never fails with `treeTooLarge`.
 	rename-folder: func(folder-id: string, name: string) -> result<_, call-error>;
 	/// Moves a folder with everything in it, into another folder or to another place in its own. It
 	/// keeps its id. Fails like `create-folder`, and with `intoItself` when the other folder is the

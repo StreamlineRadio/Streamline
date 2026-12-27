@@ -34,6 +34,11 @@ interface commands {
 	watch: func(folder-id: string) -> result<_, call-error>;
 	/// The titles as it read them the last time, or the error that it got.
 	watched: func() -> result<list<string>, call-error>;
+
+	/// Follows the library with `Followed` of the SDK, and does nothing else with it.
+	follow-with-the-sdk: func() -> result<_, call-error>;
+	/// How many folders that has, or nothing before it has the library.
+	folder-count: func() -> result<option<u32>, call-error>;
 }
 
 world librarian {

@@ -198,10 +198,14 @@ export interface LibraryCommands {
 	 * id. The name loses the spaces around it, and is cut to 255 characters. Fails with `nameTaken`
 	 * when a folder there has that name, ignoring capitals, with `nameEmpty`, with `folderGone` when
 	 * the other folder isn't there, with `allMedia` for a folder in that list, with `tooDeep` for one
-	 * at more than 32 levels, and with `tooManyFolders` when the library has 10,000.
+	 * at more than 32 levels, with `tooManyFolders` when the library has 10,000, and with
+	 * `treeTooLarge` when the state `folders` would take more than 1 MiB.
 	 */
 	createFolder(payload: { name: string; parentId?: string | null }): string;
-	/** Gives a folder another name, with the rules and the reasons of `createFolder`. */
+	/**
+	 * Gives a folder another name, with the rules and the reasons of `createFolder`. A name that isn't
+	 * longer never fails with `treeTooLarge`.
+	 */
 	renameFolder(payload: { folderId: string; name: string }): null;
 	/**
 	 * Moves a folder with everything in it, into another folder or to another place in its own. It

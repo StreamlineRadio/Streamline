@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use exports::test::librarian::commands;
 use streamline_sdk::library::{
-    self, AddEntriesRequest, AddOutcome, AddRequest, DeleteOutcome, INSTANCE, ListQuery,
+    self, AddEntriesRequest, AddOutcome, AddRequest, DeleteOutcome, Folder, INSTANCE, ListQuery,
     MoveEntriesRequest, MoveFolderRequest, Page, Song, SongRef,
 };
-use streamline_sdk::state::{self, Entry, Message};
+use streamline_sdk::state::{self, Entry, Followed, Message};
 use streamline_sdk::{CallError, Module};
 
 // The commands of this module have the types of the library in them, and those have to be the ones of
@@ -30,6 +30,8 @@ struct Librarian {
     shown: BTreeMap<String, String>,
     events: Vec<String>,
     watched: Option<Watched>,
+    /// The library as a plugin has it that uses the SDK for that.
+    followed: Option<Followed<library::State>>,
 }
 
 /// A folder of which this keeps the titles, as a list on the screen would.
@@ -44,6 +46,10 @@ impl Module for Librarian {
     }
 
     fn receive(&mut self, message: Message) {
+        if let Some(followed) = &mut self.followed {
+            followed.apply(&message).expect("the SDK has its type");
+            return;
+        }
         match &message {
             Message::Snapshot(entries) => {
                 entries.iter().for_each(|entry| self.show(entry));
@@ -188,6 +194,27 @@ impl commands::Guest for Librarian {
             None => Err(CallError::Failed("nothing".to_owned())),
         })
     }
+
+    fn follow_with_the_sdk() -> Result<(), CallError> {
+        Librarian::with(|librarian| {
+            librarian.followed = Some(Followed::new(library::INTERFACE));
+        });
+        Ok(state::subscribe(&[library::INTERFACE])?)
+    }
+
+    fn folder_count() -> Result<Option<u32>, CallError> {
+        Ok(Librarian::with(|librarian| {
+            let all = librarian.followed.as_ref()?.all().ok()?;
+            Some(count(&all.get(INSTANCE)?.folders))
+        }))
+    }
+}
+
+fn count(folders: &[Folder]) -> u32 {
+    folders
+        .iter()
+        .map(|folder| 1 + count(&folder.children))
+        .sum()
 }
 
 /// The values are JSON already, and the names need no escapes.

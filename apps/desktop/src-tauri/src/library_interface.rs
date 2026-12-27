@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, folders};
 use streamline_library::{
-    ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, OnNameClash, PAGE_SIZE,
-    PickedPath, SearchQuery, Spot, Transfer, read_page,
+    ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath,
+    SearchQuery, Spot, Transfer, read_page,
 };
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
@@ -340,7 +340,7 @@ impl Desk {
             LibraryCommand::RenameFolder { folder_id, name } => queues.change(sender, move || {
                 let name = cut(&name, MAX_FOLDER_NAME_CHARS);
                 library
-                    .rename_folder(&folder_id, &name, OnNameClash::Refuse)
+                    .rename_folder_for_module(&folder_id, &name)
                     .map_err(refusal)?;
                 Ok(Value::Null)
             }),
@@ -685,6 +685,7 @@ fn refusal(err: streamline_db::Error) -> CommandError {
         Error::FolderIntoItself => failed("intoItself"),
         Error::AllMediaFixed | Error::AlreadyInLibrary => failed("allMedia"),
         Error::FolderTooDeep => failed("tooDeep"),
+        Error::FolderTreeTooLarge => failed("treeTooLarge"),
         Error::TooManyFolders => failed("tooManyFolders"),
         err => {
             tracing::error!(%err, "the library couldn't do a command of a module");
@@ -766,6 +767,7 @@ mod tests {
             let librarian = interfaces::library()
                 .commands()
                 .chain(["titles", "follow", "shown", "events", "watch", "watched"])
+                .chain(["followWithTheSdk", "folderCount"])
                 .fold(InterfaceSchema::new(), InterfaceSchema::command);
             let all = interfaces::all()
                 .into_iter()
@@ -1627,6 +1629,51 @@ mod tests {
         );
     }
 
+    /// The logic of a plugin has 16 MiB. It has the tree as text, as values and in the types of the SDK
+    /// while it reads it.
+    #[test]
+    fn a_plugin_that_follows_the_largest_tree_that_plugins_can_make_goes_on() {
+        let shop = Shop::new();
+        // 32 levels take the most memory, because each folder has a list of its own in it.
+        shop.write(|conn| {
+            conn.execute(
+                "WITH RECURSIVE numbers (number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < 9999
+                 )
+                 INSERT INTO folders (id, parent_id, name, name_key, created_at, position)
+                 SELECT printf('%036d', number),
+                     iif(number % 32 = 1, NULL, printf('%036d', number - 1)),
+                     printf('%033d', number), number, 0, number FROM numbers",
+                [],
+            )?;
+            Ok(())
+        });
+        shop.logic("followWithTheSdk", Value::Null).unwrap();
+
+        let wait_for_folders = |count: u32| {
+            let deadline = Instant::now() + WAIT;
+            while shop.logic("folderCount", Value::Null).unwrap() != json!(count) {
+                assert!(Instant::now() < deadline, "no {count} folders");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let last = shop.make(None, "Last");
+        wait_for_folders(10_000);
+        let long = "\u{1F3B5}".repeat(255);
+        let refused = (1..=20).find_map(|number| {
+            let renamed = json!({"folderId": format!("{number:036}"), "name": long});
+            shop.logic("renameFolder", renamed).err()
+        });
+
+        assert_eq!(refused, Some(failed("treeTooLarge")));
+        let bytes = shop.state()["folders"].to_string().len();
+        assert!((1_030_000..=1 << 20).contains(&bytes), "{bytes} bytes");
+        shop.logic("deleteFolder", json!({"folderId": last}))
+            .unwrap();
+        wait_for_folders(9_999);
+    }
+
     #[test]
     fn a_plugin_adds_moves_and_removes_entries_by_their_ids() {
         let shop = Shop::new();
@@ -1782,7 +1829,7 @@ mod tests {
         assert_eq!(undo(), Value::Null);
 
         shop.library
-            .move_folder(&intro, None, None, OnNameClash::Refuse)
+            .move_folder(&intro, None, None, streamline_library::OnNameClash::Refuse)
             .unwrap();
         shop.make(None, "New");
         assert_eq!(undo(), json!("move"));

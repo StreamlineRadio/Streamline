@@ -360,16 +360,14 @@ fn tree_json(folders: &[Folder]) -> Value {
             .get(&parent_id)
             .into_iter()
             .flatten()
-            .map(|folder| {
-                json!({
-                    "id": folder.id,
-                    "name": folder.name,
-                    "children": nodes(children, Some(&folder.id)),
-                })
-            })
+            .map(|folder| folder_json(folder, nodes(children, Some(&folder.id))))
             .collect()
     }
     nodes(&children, None)
+}
+
+fn folder_json(folder: &Folder, children: Value) -> Value {
+    json!({"id": folder.id, "name": folder.name, "children": children})
 }
 
 impl Library {

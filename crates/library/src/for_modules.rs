@@ -3,12 +3,15 @@
 
 use std::collections::HashMap;
 
+use serde_json::json;
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
 use streamline_db::{Error, folder_entries};
 
 use crate::entries::{changed_if, existing_list};
-use crate::folders::{clash_error, create, folder_to_move, new_folder};
-use crate::{Changed, Library, Spot, UndoChange};
+use crate::folders::{
+    clash_error, create, folder_to_move, folder_to_rename, new_folder, trimmed_name,
+};
+use crate::{Changed, Library, Spot, UndoChange, folder_json};
 
 /// A module makes no folder in a library that has this many. Every window gets the whole tree with
 /// every change of it.
@@ -17,6 +20,10 @@ pub const MAX_FOLDERS_FOR_MODULES: usize = 10_000;
 /// The most levels that a module puts folders at. The JSON of the tree has two levels for each of
 /// them, and serde_json, which the logic of a module reads it with, takes 127.
 const MAX_FOLDER_LEVELS_FOR_MODULES: usize = 32;
+
+/// The most bytes that a module makes the JSON of the tree, which every module that follows the library
+/// gets whole. The logic of a module has 16 MiB for all of its memory.
+const MAX_TREE_BYTES_FOR_MODULES: usize = 1 << 20;
 
 impl Library {
     /// Creates a folder as [`Library::create_folder`] does, within the limits for modules.
@@ -33,7 +40,33 @@ impl Library {
                 return Err(Error::TooManyFolders);
             }
             refuse_too_deep(&tree, &folder.id)?;
+            refuse_too_large(&tree)?;
             Ok(Changed::with_tree(folder.id, tree))
+        })
+    }
+
+    /// Renames a folder as [`Library::rename_folder`] does, within the limits for modules. A name that a
+    /// folder there has already is refused. A tree that is too large already can still get shorter
+    /// names.
+    pub fn rename_folder_for_module(&self, folder_id: &str, name: &str) -> Result<(), Error> {
+        let (folder_id, name) = (folder_id.to_owned(), trimmed_name(name)?);
+        self.change(move |conn| {
+            let old = folder_to_rename(conn, &folder_id)?;
+            let renamed = Folder {
+                name,
+                ..old.clone()
+            };
+            if renamed == old {
+                return Ok(Changed::lists((), Vec::new()));
+            }
+            let parent_id = old.parent_id.as_deref();
+            folders::rename(conn, &folder_id, &renamed.name)
+                .map_err(|err| clash_error(conn, parent_id, &renamed.name, err))?;
+            let tree = folders::list(conn)?;
+            if json_bytes(&renamed) > json_bytes(&old) {
+                refuse_too_large(&tree)?;
+            }
+            Ok(Changed::with_tree((), tree))
         })
     }
 
@@ -51,9 +84,13 @@ impl Library {
         self.change(move |conn| {
             let parent_id = parent_id.as_deref();
             let folder = folder_to_move(conn, &folder_id, parent_id)?;
+            let old_tree = folders::list(conn)?;
             folders::place(conn, &folder_id, parent_id, before_id.as_deref())
                 .map_err(|err| clash_error(conn, parent_id, &folder.name, err))?;
             let tree = folders::list(conn)?;
+            if tree == old_tree {
+                return Ok(Changed::lists((), Vec::new()));
+            }
             refuse_too_deep(&tree, &folder_id)?;
             Ok(Changed {
                 undo: UndoChange::MovedByModule(folder_id),
@@ -96,6 +133,19 @@ impl Library {
     }
 }
 
+/// Refuses a tree that is too large for the modules that follow it. A move never makes it larger.
+fn refuse_too_large(tree: &[Folder]) -> Result<(), Error> {
+    if tree.iter().map(json_bytes).sum::<usize>() > MAX_TREE_BYTES_FOR_MODULES {
+        return Err(Error::FolderTreeTooLarge);
+    }
+    Ok(())
+}
+
+/// What a folder takes in the JSON of the tree, with the comma after it.
+fn json_bytes(folder: &Folder) -> usize {
+    folder_json(folder, json!([])).to_string().len() + 1
+}
+
 /// Refuses a folder that is too deep for a module, or that has one in it that is. The tree has each
 /// folder after the one that it is in.
 fn refuse_too_deep(tree: &[Folder], folder_id: &str) -> Result<(), Error> {
@@ -115,7 +165,7 @@ fn refuse_too_deep(tree: &[Folder], folder_id: &str) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use streamline_db::folder_entries::{SortDirection, SortField};
 
     use super::*;
@@ -264,6 +314,91 @@ mod tests {
         make(&test, None, "Of the user");
     }
 
+    /// `count` folders at the top, named after their number, with this many digits.
+    fn seed(test: &TestLibrary, count: i64, digits: i64) {
+        test.write(move |conn| {
+            conn.execute(
+                "WITH RECURSIVE numbers (number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1
+                 )
+                 INSERT INTO folders (id, name, name_key, created_at, position)
+                 SELECT printf('%036d', number), printf('%0*d', ?2, number),
+                     printf('%0*d', ?2, number), 0, number FROM numbers",
+                [count, digits],
+            )?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_module_makes_no_tree_that_is_too_large_to_follow() {
+        let test = TestLibrary::new();
+        seed(&test, 3_220, 255);
+        let create = |name: &str| test.library.create_folder_for_module(None, name);
+        let tree_bytes = || test.library_state()["folders"].to_string().len();
+        let long = |number: usize| format!("{number:a>255}");
+
+        let made: Vec<String> = (0..6)
+            .map(|number| create(&long(number)).unwrap())
+            .collect();
+
+        assert!(tree_bytes() <= MAX_TREE_BYTES_FOR_MODULES);
+        let before = test.library_state();
+        let refused = create(&long(6));
+        assert!(
+            matches!(refused, Err(Error::FolderTreeTooLarge)),
+            "{refused:?}"
+        );
+        assert_eq!(test.library_state(), before);
+        // There is room for a short name, and then not for a longer one.
+        let short = create("Short").unwrap();
+        let before = test.library_state();
+        let refused = test.library.rename_folder_for_module(&short, &long(6));
+        assert!(
+            matches!(refused, Err(Error::FolderTreeTooLarge)),
+            "{refused:?}"
+        );
+        assert_eq!(test.library_state(), before);
+        test.library
+            .rename_folder_for_module(&short, "Shorter")
+            .unwrap();
+        test.library
+            .move_folder_for_module(&short, Some(&made[0]), None)
+            .unwrap();
+        assert!(tree_bytes() <= MAX_TREE_BYTES_FOR_MODULES);
+    }
+
+    #[test]
+    fn a_module_can_make_a_tree_of_the_user_smaller_that_is_too_large() {
+        let test = TestLibrary::new();
+        seed(&test, 3_300, 255);
+        let folder = |number: usize| format!("{number:036}");
+        let rename = |number: usize, name: &str| {
+            test.library.rename_folder_for_module(&folder(number), name)
+        };
+
+        let created = test.library.create_folder_for_module(None, "New");
+        assert!(
+            matches!(created, Err(Error::FolderTreeTooLarge)),
+            "{created:?}"
+        );
+        rename(1, "Short").unwrap();
+        rename(1, "short").unwrap();
+        let renamed = rename(1, "Longer");
+        assert!(
+            matches!(renamed, Err(Error::FolderTreeTooLarge)),
+            "{renamed:?}"
+        );
+        test.library
+            .move_folder_for_module(&folder(2), Some(&folder(1)), None)
+            .unwrap();
+        make(&test, None, "Of the user");
+        for number in 3..100 {
+            test.library.delete_folder(&folder(number)).unwrap();
+        }
+        test.library.create_folder_for_module(None, "New").unwrap();
+    }
+
     #[test]
     fn songs_go_into_a_folder_above_an_entry_and_unknown_ones_are_skipped() {
         let test = TestLibrary::new();
@@ -304,6 +439,76 @@ mod tests {
             ));
         }
         assert_eq!(test.library_state(), before);
+    }
+
+    #[test]
+    fn a_change_of_a_module_that_changes_nothing_is_no_change() {
+        let test = TestLibrary::new();
+        let songs = test.add_to_library(&["/m/b.mp3", "/m/a.mp3", "/m/c.mp3"]);
+        let show = make(&test, None, "Show");
+        let (first, last) = (make(&test, Some(&show), "First"), make(&test, None, "Last"));
+        test.library.add_songs(&show, &songs, Spot::Bottom).unwrap();
+        let place = |folder_id: &str, parent_id: Option<&str>, before_id: Option<&str>| {
+            test.library
+                .move_folder_for_module(folder_id, parent_id, before_id)
+                .unwrap();
+        };
+        let stays = |undo: &str, change: &dyn Fn()| {
+            let before = test.library_state();
+            assert_ne!(before[undo], Value::Null);
+            change();
+            assert_eq!(test.library_state(), before);
+        };
+
+        test.library
+            .move_folder(&last, Some(&show), None, Refuse)
+            .unwrap();
+        stays("undoFolders", &|| {
+            place(&last, Some(&show), None);
+            place(&last, Some(&show), Some(&last));
+            place(&last, Some(&show), Some("nope"));
+            place(&first, Some(&show), Some(&last));
+            place(&show, None, None);
+            for name in ["Last", " Last "] {
+                test.library.rename_folder_for_module(&last, name).unwrap();
+                test.library.rename_folder(&last, name, Refuse).unwrap();
+            }
+        });
+
+        test.library
+            .sort(&show, SortField::FileName, SortDirection::Ascending)
+            .unwrap();
+        let ids = test.entry_ids_of(&show);
+        stays("undoSortFolderId", &|| {
+            for (entry_ids, spot, expected) in [
+                (&ids[..], Spot::Bottom, &ids[..]),
+                (&ids[..], Spot::Before(ids[1]), &ids[..]),
+                (&ids[..1], Spot::Before(ids[0]), &ids[..1]),
+                (&ids[..1], Spot::Before(ids[1]), &ids[..1]),
+                (&ids[1..], Spot::Bottom, &ids[1..]),
+            ] {
+                let moved = test
+                    .library
+                    .transfer_entries(&show, entry_ids, &show, spot, Transfer::Move)
+                    .unwrap();
+                let now: Vec<i64> = moved.iter().map(|entry| entry.after).collect();
+                assert_eq!(now, expected);
+            }
+        });
+        assert_eq!(test.entry_ids_of(&show), ids);
+
+        // The capitals are a change, and so is a gap that closes.
+        let revision = || test.library_state()["revision"].as_u64().unwrap();
+        let before = revision();
+        test.library
+            .rename_folder_for_module(&last, "LAST")
+            .unwrap();
+        let ends = [ids[0], ids[2]];
+        test.library
+            .transfer_entries(&show, &ends, &show, Spot::Before(ids[1]), Transfer::Move)
+            .unwrap();
+        assert_eq!(revision(), before + 2);
+        assert_eq!(test.entry_ids_of(&show), [ids[0], ids[2], ids[1]]);
     }
 
     #[test]
@@ -407,9 +612,9 @@ mod tests {
             .unwrap();
         test.library.create_folder_for_module(None, "More").unwrap();
         assert_eq!(undo_sort(), json!(show));
-        let spot = Spot::Before(ids[0].unwrap());
+        let spot = Spot::Before(ids[1].unwrap());
         test.library
-            .transfer_entries(&show, &[ids[1].unwrap()], &show, spot, Transfer::Move)
+            .transfer_entries(&show, &[ids[0].unwrap()], &show, spot, Transfer::Move)
             .unwrap();
         assert_eq!(undo_sort(), Value::Null);
     }

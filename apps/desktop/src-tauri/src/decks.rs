@@ -477,17 +477,18 @@ pub(crate) mod tests {
             self.play_file(instance, &long_song(self.directory.path(), name), name);
         }
 
-        /// Plays 30 s in which every sample is one higher than the last one, from 1 to 16,384 and
-        /// then again. The tap gets what an encoder would.
+        /// Plays 3 minutes in which every sample is one higher than the last one, from 1 to 16,384
+        /// and then again. The tap gets what an encoder would.
         #[cfg(debug_assertions)]
         pub(crate) fn play_counting_song(&self, instance: &str) -> TapReader {
-            let samples: Vec<i16> = (1..=16_384).cycle().take(30 * 48_000).collect();
-            let song = write_song(self.directory.path(), "counting", 48_000, &samples);
+            let samples: Vec<i16> = (1..=16_384).collect();
+            let times = 180 * 48_000 / samples.len();
+            let song = write_song(self.directory.path(), "counting", 48_000, &samples, times);
             self.play_file(instance, &song, "counting");
             self.engine.add_tap(0).unwrap()
         }
 
-        /// The blocks that the engine was too late for, on a machine that is busy.
+        /// The blocks that the engine was too late for. Each is silence in the tap.
         #[cfg(debug_assertions)]
         pub(crate) fn late_blocks(&self) -> u64 {
             self.engine.stats()["lateBlocks"].as_u64().unwrap()

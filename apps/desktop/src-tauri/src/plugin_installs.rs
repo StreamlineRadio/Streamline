@@ -548,6 +548,8 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    #[cfg(debug_assertions)]
+    use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
     use streamline_core::toasts;
     use streamline_db::plugins;
@@ -949,11 +951,14 @@ pub(crate) mod tests {
         assert_eq!(rig.installed()[0].version, "1.2.0");
     }
 
-    /// Not one sample of the song is missing in what the encoders get, and nothing else comes
-    /// between.
+    /// The encoders get every sample of the song once and in order. A block that the engine is too
+    /// late for goes out as silence and the song goes on after it, which happens on a busy machine
+    /// without any plugin too. So there may be some silence, but not much more at once than another
+    /// thread had to wait for its turn.
     #[cfg(debug_assertions)]
     #[test]
-    fn a_song_plays_on_without_a_gap_while_a_plugin_comes_changes_and_goes() {
+    fn a_song_skips_and_repeats_no_sample_while_a_plugin_comes_changes_and_goes() {
+        const LONGEST_SILENCE: Duration = Duration::from_millis(250);
         let crashes_at_its_start = wat::parse_str(
             "(component
                 (core module $module (func $start unreachable) (start $start))
@@ -975,18 +980,18 @@ pub(crate) mod tests {
         let (listens, is_over) = mpsc::channel::<()>();
         let encoder = thread::spawn(move || {
             let mut blocks = Vec::new();
+            let mut longest_wait = Duration::ZERO;
+            let mut waited_from = Instant::now();
             while is_over.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                longest_wait = longest_wait.max(waited_from.elapsed());
+                waited_from = Instant::now();
                 blocks.extend(iter::from_fn(|| tap.pop()));
             }
-            (blocks, tap.dropped_blocks())
+            (blocks, tap.dropped_blocks(), longest_wait)
         });
 
-        for version in ["1.0.0", "1.1.0"] {
-            let file = format!("{version}.slplugin");
-            let path = rig.folder.path().join(&file);
-            write_package_with(&path, JINGLES, version, EMPTY_LOGIC);
-            rig.install_file(&file);
-        }
+        rig.install("1.0.0");
+        rig.install("1.1.0");
         rig.installs.open(broken, PluginSource::File);
         rig.installs
             .confirm(id_of(&rig.until("broken.slplugin", "asking")));
@@ -1000,14 +1005,22 @@ pub(crate) mod tests {
         });
 
         drop(listens);
-        let (blocks, dropped) = encoder.join().unwrap();
+        let (blocks, dropped, longest_wait) = encoder.join().unwrap();
         assert_eq!(dropped, 0, "the test was too slow for the tap");
-        let (late, played): (Vec<_>, Vec<_>) = blocks
-            .into_iter()
-            .partition(|block| block.as_flattened().iter().all(|sample| *sample == 0.0));
-        assert!(late.len() as u64 <= decks.late_blocks(), "{}", late.len());
+        let is_silent = |block: &Block| block.as_flattened().iter().all(|sample| *sample == 0.0);
+        let runs = || blocks.chunk_by(|block, next| is_silent(block) == is_silent(next));
+        let silent_blocks = runs().filter(|run| is_silent(&run[0])).map(<[Block]>::len);
+        let late: usize = silent_blocks.clone().sum();
+        assert!(late as u64 <= decks.late_blocks(), "{late} silent blocks");
+        let longest = silent_blocks.max().unwrap_or_default() * BLOCK_FRAMES;
+        let silence = Duration::from_secs_f64(longest as f64 / f64::from(SAMPLE_RATE));
+        assert!(
+            silence <= longest_wait + LONGEST_SILENCE,
+            "{silence:?} of silence, and another thread waited {longest_wait:?} at most"
+        );
         for channel in 0..2 {
-            let samples: Vec<_> = played.iter().flat_map(|block| block[channel]).collect();
+            let played = blocks.iter().filter(|block| !is_silent(block));
+            let samples: Vec<_> = played.flat_map(|block| block[channel]).collect();
             assert!(!samples.is_empty());
             let next = |sample: f32| (sample * 32_768.0) as u32 % 16_384 + 1;
             let gap = samples

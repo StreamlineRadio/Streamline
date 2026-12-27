@@ -55,6 +55,21 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		assert.doesNotMatch(libraries, /libwebkit2gtk|libpipewire/);
 	});
 
+	it('has the licenses of everything in it', async () => {
+		await user.run(appImage, ['--appimage-extract', 'usr/share/*']);
+		const share = path.join(user.home, 'squashfs-root/usr/share');
+		const doc = path.join(share, 'doc');
+		// The copyright files of the packages leave the text of these to a folder of the system.
+		for (const name of ['Apache-2.0', 'GPL-2', 'GPL-3', 'LGPL-2', 'LGPL-2.1', 'MPL-2.0']) {
+			await stat(path.join(share, 'common-licenses', name));
+		}
+		const notices = (name: string) => readFile(path.join(doc, 'streamline', name), 'utf8');
+		assert.match(await notices('bundled-packages.txt'), /^libwebkit2gtk-4\.1-0 /m);
+		assert.match(await notices('rust-crates.txt'), /^tauri \d/m);
+		assert.match(await notices('npm-packages.md'), /^## svelte - /m);
+		assert.match(await notices('tool-notices.txt'), /^type2-runtime$/m);
+	});
+
 	it('shows its window, and makes itself the program for plugin files', async () => {
 		user.start(appImage);
 
@@ -122,6 +137,32 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		await user.quit();
 	});
 
+	it('opens plugin files without FUSE too, when the user started it that way', async () => {
+		const normalEntry = await readFile(user.entry, 'utf8');
+		const temporary = path.join(user.home, 'tmp');
+		await mkdir(temporary);
+		user.environment.TMPDIR = temporary;
+		user.start(appImage, ['--appimage-extract-and-run']);
+		await user.window();
+		await user.logSays(/plugin files open in this AppImage from now on/, 3);
+
+		await user.open('gio', await plugin('vierde'));
+		await user.logSays(TOOK_A_FILE, 4);
+
+		// The second Streamline ran from the same files, and must not take them away at its end.
+		await sleep(3_000);
+		assert.match(await readFile(user.entry, 'utf8'), /^Exec=.* --appimage-extract-and-run /m);
+		const [unpacked] = await readdir(temporary);
+		await stat(path.join(temporary, unpacked, 'usr/bin/streamline'));
+
+		await user.quit();
+		delete user.environment.TMPDIR;
+		user.start(appImage);
+		await user.logSays(/plugin files open in this AppImage from now on/, 4);
+		assert.equal(await readFile(user.entry, 'utf8'), normalEntry);
+		await user.quit();
+	});
+
 	it('leaves another program that the user chose for plugin files', async () => {
 		const applications = path.join(user.dataHome, 'applications');
 		const other = 'other.desktop';
@@ -136,7 +177,7 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		appImage = again;
 
 		user.start(appImage);
-		await user.logSays(/plugin files open in this AppImage from now on/, 3);
+		await user.logSays(/plugin files open in this AppImage from now on/, 5);
 
 		assert.equal(await defaultApp(), other);
 	});

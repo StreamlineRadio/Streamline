@@ -11,6 +11,7 @@ on:
       - apps/desktop/src-tauri/src/file_type.rs
       - apps/desktop/src-tauri/tauri.conf.json
       - crates/core/src/appimage.rs
+      - scripts/third-party-notices.ts
       - tools/appimage/**
 
 permissions:
@@ -134,10 +135,16 @@ jobs:
       - name: Start it, and open plugin files with it
         run: tools/appimage/check.sh desktop
 
+      # The package of the driver brings WebKitGTK, which the driver itself doesn't use. The files go away again, so
+      # that only the WebKitGTK of the AppImage is left.
       - name: Install PulseAudio, and the driver that presses the buttons
         run: |
           apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils ${{ matrix.webdriver }}
-          if ldconfig --print-cache | grep libpipewire; then exit 1; fi
+          dpkg --listfiles libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 | while read -r file; do
+            if [ -n "$file" ] && [ ! -d "$file" ]; then rm "$file"; fi
+          done
+          ldconfig
+          if ldconfig --print-cache | grep -E 'libwebkit2gtk|libjavascriptcoregtk|libpipewire'; then exit 1; fi
 
       - name: Play a song on PulseAudio, without PipeWire on the system
         run: SOUND_SERVER=pulseaudio tools/appimage/check.sh sound

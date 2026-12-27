@@ -6,10 +6,11 @@
 //! their default programs (`mimeapps.list`) alone, so another program that they chose for plugin
 //! files stays the one.
 //!
-//! The entry says which AppImage it is for. As long as that is this one, nothing is written, so
-//! what the user changes in the entry stays too.
+//! The entry has a mark of what the app wrote. As long as the app would write the same, it writes
+//! nothing, so what the user changes in the entry stays too.
 
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,8 +39,7 @@ pub fn register_app_image(app: &App) {
             let Some(file) = app_image.file() else {
                 return Ok(false);
             };
-            let version = env!("CARGO_PKG_VERSION");
-            Registration::new(&data, &identifier, file, version)?
+            Registration::new(&data, &identifier, file, app_image.is_unpacked())?
                 .register(|program, folder| run(&app_image, program, folder))
         });
         match registered {
@@ -72,10 +72,10 @@ fn run(app_image: &AppImage, program: &str, folder: &Path) -> io::Result<()> {
 struct Registration {
     entry_file: PathBuf,
     entry: String,
-    /// The lines of the entry that say which AppImage it is for.
-    marks: [String; 2],
     type_file: PathBuf,
+    file_type: String,
     icon_file: PathBuf,
+    icon: &'static [u8],
     applications: PathBuf,
     mime: PathBuf,
 }
@@ -85,31 +85,25 @@ impl Registration {
         data_folder: &Path,
         identifier: &str,
         app_image: &Path,
-        version: &str,
+        is_unpacked: bool,
     ) -> io::Result<Self> {
         let path = app_image
             .to_str()
             .ok_or_else(|| io::Error::other("the path of the AppImage is not UTF-8"))?;
         // A desktop hides the entry when the file of TryExec is gone.
-        let marks = [
-            format!("TryExec={}", string_value(path)),
-            format!("X-AppImage-Version={version}"),
-        ];
         let entry = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Streamline\n\
              Exec={} %F\n\
-             {}\n\
+             TryExec={}\n\
              Icon={identifier}\n\
              Terminal=false\n\
              Categories=AudioVideo;Audio;Music;\n\
              MimeType={PLUGIN_TYPE};\n\
-             StartupWMClass=streamline\n\
-             {}\n",
-            exec_program(path),
-            marks[0],
-            marks[1],
+             StartupWMClass=streamline\n",
+            exec_program(path, is_unpacked),
+            string_value(path),
         );
         let applications = data_folder.join("applications");
         let mime = data_folder.join("mime");
@@ -117,9 +111,10 @@ impl Registration {
         Ok(Self {
             entry_file: applications.join(format!("{identifier}.desktop")),
             entry,
-            marks,
             type_file: mime.join(format!("packages/{identifier}.xml")),
+            file_type: type_definition(),
             icon_file: icons.join(format!("{identifier}.png")),
+            icon: ICON,
             applications,
             mime,
         })
@@ -129,9 +124,10 @@ impl Registration {
     fn register(&self, update: impl Fn(&str, &Path) -> io::Result<()>) -> io::Result<bool> {
         let is_new = !self.is_written();
         if is_new {
-            write(&self.icon_file, ICON)?;
-            write(&self.type_file, type_definition().as_bytes())?;
-            write(&self.entry_file, self.entry.as_bytes())?;
+            write(&self.icon_file, self.icon)?;
+            write(&self.type_file, self.file_type.as_bytes())?;
+            let marked_entry = format!("{}{}\n", self.entry, self.mark());
+            write(&self.entry_file, marked_entry.as_bytes())?;
         }
         // The desktop reads the databases that these programs make from the files.
         let update_type = is_new || !has_plugin_type(&self.mime.join("globs2"));
@@ -149,12 +145,19 @@ impl Registration {
     }
 
     fn is_written(&self) -> bool {
-        let entry = fs::read_to_string(&self.entry_file).unwrap_or_default();
-        self.marks
-            .iter()
-            .all(|mark| entry.lines().any(|line| line == mark))
+        let mark = self.mark();
+        fs::read_to_string(&self.entry_file)
+            .is_ok_and(|entry| entry.lines().any(|line| line == mark))
             && self.type_file.is_file()
             && self.icon_file.is_file()
+    }
+
+    /// The last line of the entry. It changes with everything that the app writes. The version of
+    /// the app wouldn't do, because every test build has the same one.
+    fn mark(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        (&self.entry, &self.file_type, self.icon).hash(&mut hasher);
+        format!("X-Streamline-Mark={:016x}", hasher.finish())
     }
 }
 
@@ -204,17 +207,21 @@ fn type_definition() -> String {
 ///
 /// GLib looks for the program with every percent sign still written twice, finds none, and ignores
 /// the entry. As an argument of a shell it is fine.
-fn exec_program(path: &str) -> String {
+///
+/// An AppImage that was unpacked to start it can't start another way, so the line says so. The
+/// runtime unpacks into the same folder every time and removes that at the end, also when a running
+/// Streamline still needs it: a plugin file that the user opens starts a second one, which only
+/// hands the file over. `NO_CLEANUP` has the runtime leave the folder.
+fn exec_program(path: &str, is_unpacked: bool) -> String {
     let is_plain =
         |character: char| character.is_ascii_alphanumeric() || "/._-+".contains(character);
-    if path.chars().all(is_plain) {
-        return path.to_owned();
-    }
-    let program = exec_argument(path);
-    if path.contains('%') {
-        format!("sh -c {} {program}", exec_argument(r#"exec "$0" "$@""#))
-    } else {
-        program
+    let shell = |script| format!("sh -c {} {}", exec_argument(script), exec_argument(path));
+    match (path.chars().all(is_plain), is_unpacked) {
+        (true, false) => path.to_owned(),
+        (true, true) => format!("env NO_CLEANUP=1 {path} --appimage-extract-and-run"),
+        (false, true) => shell(r#"export NO_CLEANUP=1; exec "$0" --appimage-extract-and-run "$@""#),
+        (false, false) if path.contains('%') => shell(r#"exec "$0" "$@""#),
+        (false, false) => exec_argument(path),
     }
 }
 
@@ -268,24 +275,44 @@ mod tests {
             }
         }
 
-        fn start(&self, app_image: impl AsRef<Path>, version: &str) -> io::Result<bool> {
-            Registration::new(self.data.path(), IDENTIFIER, app_image.as_ref(), version)?.register(
-                |program, folder| {
-                    let folder_name = folder.strip_prefix(self.data.path()).unwrap();
-                    let ran = format!("{program} {}", folder_name.display());
-                    self.updated.borrow_mut().push(ran);
-                    // The part of the real databases that the app looks at.
-                    if program == "update-mime-database" {
-                        fs::write(
-                            folder.join("globs2"),
-                            format!("50:{PLUGIN_TYPE}:*.slplugin\n"),
-                        )
-                    } else {
-                        let line = format!("{PLUGIN_TYPE}={IDENTIFIER}.desktop;\n");
-                        fs::write(folder.join("mimeinfo.cache"), line)
-                    }
-                },
+        fn start(&self, app_image: impl AsRef<Path>) -> io::Result<bool> {
+            self.register(&self.registration(app_image, false)?)
+        }
+
+        /// A start with `--appimage-extract-and-run`.
+        fn start_unpacked(&self, app_image: impl AsRef<Path>) -> io::Result<bool> {
+            self.register(&self.registration(app_image, true)?)
+        }
+
+        fn registration(
+            &self,
+            app_image: impl AsRef<Path>,
+            is_unpacked: bool,
+        ) -> io::Result<Registration> {
+            Registration::new(
+                self.data.path(),
+                IDENTIFIER,
+                app_image.as_ref(),
+                is_unpacked,
             )
+        }
+
+        fn register(&self, registration: &Registration) -> io::Result<bool> {
+            registration.register(|program, folder| {
+                let folder_name = folder.strip_prefix(self.data.path()).unwrap();
+                let ran = format!("{program} {}", folder_name.display());
+                self.updated.borrow_mut().push(ran);
+                // The part of the real databases that the app looks at.
+                if program == "update-mime-database" {
+                    fs::write(
+                        folder.join("globs2"),
+                        format!("50:{PLUGIN_TYPE}:*.slplugin\n"),
+                    )
+                } else {
+                    let line = format!("{PLUGIN_TYPE}={IDENTIFIER}.desktop;\n");
+                    fs::write(folder.join("mimeinfo.cache"), line)
+                }
+            })
         }
 
         fn read(&self, file: &str) -> String {
@@ -315,10 +342,11 @@ mod tests {
         }
     }
 
-    fn exec_line(app_image: &str) -> String {
-        let desktop = Desktop::new();
-        desktop.start(app_image, "1.0.0").unwrap();
-        let entry = desktop.read(ENTRY);
+    fn exec_line(app_image: &str, is_unpacked: bool) -> String {
+        let entry = Desktop::new()
+            .registration(app_image, is_unpacked)
+            .unwrap()
+            .entry;
         let line = entry.lines().find(|line| line.starts_with("Exec="));
         line.unwrap().to_owned()
     }
@@ -327,7 +355,7 @@ mod tests {
     fn the_first_start_writes_the_entry_the_type_and_the_icon_and_nothing_else() {
         let desktop = Desktop::new();
 
-        assert!(desktop.start(APP_IMAGE, "1.0.0").unwrap());
+        assert!(desktop.start(APP_IMAGE).unwrap());
 
         assert_eq!(
             desktop.updated(),
@@ -346,8 +374,10 @@ mod tests {
                 TYPE
             ]
         );
+        let entry = desktop.read(ENTRY);
+        let (lines, mark) = entry.split_once("X-Streamline-Mark=").unwrap();
         assert_eq!(
-            desktop.read(ENTRY),
+            lines,
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Streamline\n\
@@ -357,8 +387,11 @@ mod tests {
              Terminal=false\n\
              Categories=AudioVideo;Audio;Music;\n\
              MimeType=application/x-streamline-plugin;\n\
-             StartupWMClass=streamline\n\
-             X-AppImage-Version=1.0.0\n"
+             StartupWMClass=streamline\n"
+        );
+        assert!(
+            mark.ends_with('\n') && mark.trim_end().len() == 16,
+            "{mark:?}"
         );
         let file_type = desktop.read(TYPE);
         assert!(file_type.contains(r#"<mime-type type="application/x-streamline-plugin">"#));
@@ -372,13 +405,13 @@ mod tests {
     #[test]
     fn a_start_where_nothing_changed_leaves_everything_as_the_user_has_it() {
         let desktop = Desktop::new();
-        desktop.start(APP_IMAGE, "1.0.0").unwrap();
+        desktop.start(APP_IMAGE).unwrap();
         desktop.updated();
         let entry = desktop.data.path().join(ENTRY);
         let changed = desktop.read(ENTRY).replace("Name=Streamline", "Name=Radio");
         fs::write(&entry, &changed).unwrap();
 
-        assert!(!desktop.start(APP_IMAGE, "1.0.0").unwrap());
+        assert!(!desktop.start(APP_IMAGE).unwrap());
 
         assert_eq!(desktop.read(ENTRY), changed);
         assert!(desktop.updated().is_empty());
@@ -387,10 +420,10 @@ mod tests {
     #[test]
     fn an_appimage_that_moved_gets_the_entry() {
         let desktop = Desktop::new();
-        desktop.start(APP_IMAGE, "1.0.0").unwrap();
+        desktop.start(APP_IMAGE).unwrap();
         desktop.updated();
 
-        assert!(desktop.start("/opt/Streamline.AppImage", "1.0.0").unwrap());
+        assert!(desktop.start("/opt/Streamline.AppImage").unwrap());
 
         let entry = desktop.read(ENTRY);
         assert!(entry.contains("\nExec=/opt/Streamline.AppImage %F\n"));
@@ -399,28 +432,72 @@ mod tests {
         assert_eq!(desktop.updated().len(), 2);
     }
 
+    /// Every test build has the same version, so what is in the files decides.
     #[test]
-    fn another_version_writes_the_files_again() {
+    fn an_appimage_with_another_entry_type_or_icon_writes_the_files_again() {
+        let changes: [fn(&mut Registration); 3] = [
+            |old| old.entry = old.entry.replace("Categories=AudioVideo;", "Categories="),
+            |old| old.file_type = old.file_type.replace("Streamline plugin", "Plugin"),
+            |old| old.icon = b"an old icon",
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            let desktop = Desktop::new();
+            let mut old = desktop.registration(APP_IMAGE, false).unwrap();
+            change(&mut old);
+            desktop.register(&old).unwrap();
+            desktop.updated();
+
+            assert!(desktop.start(APP_IMAGE).unwrap(), "change {number}");
+
+            assert_eq!(desktop.updated().len(), 2);
+            assert!(desktop.read(ENTRY).contains("Categories=AudioVideo;Audio;"));
+            assert!(desktop.read(TYPE).contains("Streamline plugin"));
+            let icon = fs::read(desktop.data.path().join(ICON_FILE)).unwrap();
+            assert_eq!(icon, ICON);
+            assert!(!desktop.start(APP_IMAGE).unwrap());
+        }
+    }
+
+    /// `NO_CLEANUP` is for the runtime of the AppImage. Without it, a plugin file that the user opens
+    /// while Streamline runs takes the unpacked files of the running Streamline away.
+    #[test]
+    fn an_appimage_that_ran_unpacked_is_started_unpacked() {
+        for (app_image, line) in [
+            (
+                APP_IMAGE,
+                "Exec=env NO_CLEANUP=1 /home/dj/Apps/Streamline.AppImage --appimage-extract-and-run %F",
+            ),
+            (
+                "/100% a=b/één.AppImage",
+                r#"Exec=sh -c "export NO_CLEANUP=1; exec \\"\\$0\\" --appimage-extract-and-run \\"\\$@\\"" "/100%% a=b/één.AppImage" %F"#,
+            ),
+        ] {
+            assert_eq!(exec_line(app_image, true), line);
+        }
+    }
+
+    #[test]
+    fn a_start_with_and_without_unpacking_each_write_their_own_entry() {
         let desktop = Desktop::new();
-        desktop.start(APP_IMAGE, "1.0.0").unwrap();
-        desktop.updated();
-        fs::write(desktop.data.path().join(TYPE), "that of an old version").unwrap();
+        desktop.start(APP_IMAGE).unwrap();
+        let normal = desktop.read(ENTRY);
 
-        assert!(desktop.start(APP_IMAGE, "1.0.1").unwrap());
+        assert!(desktop.start_unpacked(APP_IMAGE).unwrap());
+        assert!(desktop.read(ENTRY).contains("--appimage-extract-and-run"));
+        assert!(!desktop.start_unpacked(APP_IMAGE).unwrap());
 
-        assert!(desktop.read(ENTRY).contains("\nX-AppImage-Version=1.0.1\n"));
-        assert!(desktop.read(TYPE).contains("*.slplugin"));
-        assert_eq!(desktop.updated().len(), 2);
+        assert!(desktop.start(APP_IMAGE).unwrap());
+        assert_eq!(desktop.read(ENTRY), normal);
     }
 
     #[test]
     fn a_file_that_is_gone_comes_back() {
         for file in [ENTRY, TYPE, ICON_FILE] {
             let desktop = Desktop::new();
-            desktop.start(APP_IMAGE, "1.0.0").unwrap();
+            desktop.start(APP_IMAGE).unwrap();
             fs::remove_file(desktop.data.path().join(file)).unwrap();
 
-            assert!(desktop.start(APP_IMAGE, "1.0.0").unwrap(), "{file}");
+            assert!(desktop.start(APP_IMAGE).unwrap(), "{file}");
 
             assert!(desktop.data.path().join(file).is_file(), "{file}");
         }
@@ -450,7 +527,7 @@ mod tests {
                 r#"Exec="/a\nExec=rm\t.AppImage" %F"#,
             ),
         ] {
-            assert_eq!(exec_line(app_image), line, "{app_image:?}");
+            assert_eq!(exec_line(app_image, false), line, "{app_image:?}");
         }
     }
 
@@ -459,7 +536,7 @@ mod tests {
     #[test]
     fn a_path_with_a_percent_sign_is_an_argument_of_a_shell() {
         assert_eq!(
-            exec_line("/100% $x/a.AppImage"),
+            exec_line("/100% $x/a.AppImage", false),
             r#"Exec=sh -c "exec \\"\\$0\\" \\"\\$@\\"" "/100%% \\$x/a.AppImage" %F"#
         );
     }
@@ -467,14 +544,14 @@ mod tests {
     #[test]
     fn a_path_with_a_backslash_or_a_new_line_is_the_same_path_in_every_line() {
         let desktop = Desktop::new();
-        desktop.start("/a\\b\nc.AppImage", "1.0.0").unwrap();
+        desktop.start("/a\\b\nc.AppImage").unwrap();
 
         assert!(
             desktop
                 .read(ENTRY)
                 .contains("\nTryExec=/a\\\\b\\nc.AppImage\n")
         );
-        assert!(!desktop.start("/a\\b\nc.AppImage", "1.0.0").unwrap());
+        assert!(!desktop.start("/a\\b\nc.AppImage").unwrap());
     }
 
     #[test]
@@ -482,7 +559,7 @@ mod tests {
         let desktop = Desktop::new();
         let app_image = Path::new(OsStr::from_bytes(b"/caf\xe9.AppImage"));
 
-        assert!(desktop.start(app_image, "1.0.0").is_err());
+        assert!(desktop.start(app_image).is_err());
 
         assert!(desktop.files().is_empty());
     }
@@ -492,15 +569,13 @@ mod tests {
         let desktop = Desktop::new();
         fs::write(desktop.data.path().join("applications"), "no folder").unwrap();
 
-        assert!(desktop.start(APP_IMAGE, "1.0.0").is_err());
+        assert!(desktop.start(APP_IMAGE).is_err());
     }
 
     #[test]
     fn a_database_that_could_not_be_updated_gets_another_try_at_the_next_start() {
         let desktop = Desktop::new();
-        let registration =
-            Registration::new(desktop.data.path(), IDENTIFIER, APP_IMAGE.as_ref(), "1.0.0")
-                .unwrap();
+        let registration = desktop.registration(APP_IMAGE, false).unwrap();
         let tried = RefCell::new(0);
         let failed = registration.register(|_, _| {
             *tried.borrow_mut() += 1;
@@ -511,11 +586,11 @@ mod tests {
         let changed = format!("{}# mine\n", desktop.read(ENTRY));
         fs::write(desktop.data.path().join(ENTRY), &changed).unwrap();
 
-        assert!(desktop.start(APP_IMAGE, "1.0.0").unwrap());
+        assert!(desktop.start(APP_IMAGE).unwrap());
 
         assert_eq!(desktop.updated().len(), 2);
         assert_eq!(desktop.read(ENTRY), changed, "the files were there already");
-        assert!(!desktop.start(APP_IMAGE, "1.0.0").unwrap());
+        assert!(!desktop.start(APP_IMAGE).unwrap());
     }
 
     #[test]

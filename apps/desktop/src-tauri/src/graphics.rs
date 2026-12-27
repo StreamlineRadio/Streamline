@@ -402,7 +402,7 @@ mod tests {
             .env("APPDIR", test_program.parent().unwrap())
             .env("OWD", home.path())
             .env(
-                "STREAMLINE_HOST_ENVIRONMENT",
+                "STREAMLINE_HOST_ENVIRONMENT_0",
                 BASE64_STANDARD.encode(host_environment),
             )
             .env("LD_LIBRARY_PATH", "/of/the/appimage");

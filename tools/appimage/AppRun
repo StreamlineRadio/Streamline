@@ -6,12 +6,24 @@ appdir="$(dirname "$(readlink --canonicalize "$0")")"
 
 # What is set from here on is for Streamline alone. The programs that Streamline starts, such as a
 # file manager, get the environment and the folder that are here now (crates/core/src/appimage.rs).
-STREAMLINE_HOST_ENVIRONMENT="$(
-	env --unset=APPDIR --unset=APPIMAGE --unset=ARGV0 --unset=FUSERMOUNT_PROG --unset=OWD --null |
-		base64 --wrap=0
+# It takes more than one variable, because Linux allows at most 128 KiB for each.
+unset "${!STREAMLINE_HOST_ENVIRONMENT_@}"
+host_environment="$(
+	env --unset=APPDIR --unset=APPIMAGE --unset=ARGV0 --unset=FUSERMOUNT_PROG --unset=NO_CLEANUP \
+		--unset=OWD --null | base64 --wrap=0
 )"
-export STREAMLINE_HOST_ENVIRONMENT
+part_length=100000
+for ((part = 0; part * part_length < ${#host_environment}; part++)); do
+	export "STREAMLINE_HOST_ENVIRONMENT_$part=${host_environment:part * part_length:part_length}"
+done
 export OWD="$PWD"
+
+# The runtime of the AppImage sets both. When someone unpacks the AppImage and runs this file, they
+# can come from a terminal that is another AppImage.
+if [ "$(readlink --canonicalize "${APPDIR:-}")" != "$appdir" ]; then
+	unset APPIMAGE
+	export APPDIR="$appdir"
+fi
 
 source "$appdir/apprun-hooks/linuxdeploy-plugin-gtk.sh"
 

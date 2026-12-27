@@ -264,6 +264,35 @@ export class Session {
 	}
 
 	/**
+	 * The apps of the other test files run at the same time on the same display. When one of their
+	 * windows opens or closes, the page gets a mouse move from where the mouse of the display is,
+	 * with no button down. In the middle of a press that turns a click into a drag, and a drag
+	 * follows it. The driver's own moves have the button set while it is down, so while the left
+	 * button is down the page drops the moves that have none. Nothing is pressed again: a click the
+	 * app loses stays lost.
+	 */
+	async #ignoreMovesOfTheSystemInAPress(): Promise<void> {
+		await this.executeScript(
+			`if (window.ignoresMovesOfTheSystem) return null;
+			window.ignoresMovesOfTheSystem = true;
+			let isDown = false;
+			const follow = (event) => {
+				if (event.isTrusted) isDown = event.type === 'pointerdown' && event.button === 0;
+			};
+			const drop = (event) => {
+				if (!isDown || !event.isTrusted || event.buttons !== 0) return;
+				event.preventDefault();
+				event.stopImmediatePropagation();
+			};
+			for (const type of ['pointerdown', 'pointerup', 'pointercancel']) {
+				window.addEventListener(type, follow, true);
+			}
+			for (const type of ['pointermove', 'mousemove']) window.addEventListener(type, drop, true);
+			return null;`
+		);
+	}
+
+	/**
 	 * Presses and releases a mouse button once at `at`, in viewport pixels, with the keys held that
 	 * `modifiers` names. `button` 2 is the right one. WebKitGTK's driver never lets go of the right
 	 * button: after a right click, the page gets no pointer events for the left button any more, so
@@ -276,6 +305,7 @@ export class Session {
 			modifiers = []
 		}: { button?: number; modifiers?: (keyof typeof MODIFIER_KEYS)[] } = {}
 	): Promise<void> {
+		await this.#ignoreMovesOfTheSystemInAPress();
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{
@@ -345,6 +375,7 @@ export class Session {
 			{ type: 'pointerDown', button: 0 },
 			{ type: 'pointerUp', button: 0 }
 		];
+		await this.#ignoreMovesOfTheSystemInAPress();
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{

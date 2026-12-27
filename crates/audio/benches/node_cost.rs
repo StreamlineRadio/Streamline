@@ -1,0 +1,118 @@
+//! What a node costs the render thread per block. Every case renders a chain of the same node, and
+//! the time over a chain without it is divided over its nodes:
+//! `cargo bench -p streamline-audio --bench node_cost`
+
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
+use streamline_audio::live_key::LiveKey;
+use streamline_audio::utility::{Bus, GainHandle, add_meter};
+use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+
+const NODES: usize = 64;
+const BLOCKS_PER_ROUND: u32 = 200;
+const ROUNDS: usize = 101;
+
+/// The same noise in every block.
+struct Noise(Box<Block>);
+
+impl Noise {
+    fn new() -> Self {
+        let mut state = 1_u32;
+        let mut block = [[0.0; BLOCK_FRAMES]; CHANNELS];
+        for sample in block.as_flattened_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = state as f32 / u32::MAX as f32 - 0.5;
+        }
+        Self(Box::new(block))
+    }
+}
+
+impl Node for Noise {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+        *output = *self.0;
+    }
+}
+
+/// A `Bus` that also sets a live key.
+struct Shows(LiveKey<f32>);
+
+impl Node for Shows {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        *output = inputs[0];
+        self.0.set(output[0][0]);
+    }
+}
+
+/// Noise into a chain of `NODES` nodes that `add` makes.
+fn chain(mut add: impl FnMut(&mut GraphBuilder, u32) -> NodeId) -> Graph {
+    let mut builder = GraphBuilder::new();
+    let mut last = builder.add(Noise::new());
+    for index in 0..NODES {
+        let node = add(&mut builder, index as u32);
+        builder.connect(last, node);
+        last = node;
+    }
+    let output_node = builder.add(Bus);
+    builder.connect(last, output_node);
+    builder.compile(output_node).unwrap()
+}
+
+/// The median time of a block, with `before_block` run before each one.
+fn block_time(mut graph: Graph, mut before_block: impl FnMut(u32)) -> Duration {
+    let mut rounds: Vec<Duration> = (0..ROUNDS)
+        .map(|_| {
+            let started = Instant::now();
+            for block in 0..BLOCKS_PER_ROUND {
+                before_block(block);
+                graph.render();
+                black_box(graph.output());
+            }
+            started.elapsed() / BLOCKS_PER_ROUND
+        })
+        .collect();
+    rounds.sort();
+    rounds[ROUNDS / 2]
+}
+
+fn main() {
+    let empty = {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Noise::new());
+        let output_node = builder.add(Bus);
+        builder.connect(source, output_node);
+        block_time(builder.compile(output_node).unwrap(), |_| {})
+    };
+    let gains: Vec<GainHandle> = (0..NODES).map(|_| GainHandle::default()).collect();
+    let gain_chain = || chain(|builder, index| builder.add(gains[index as usize].node()));
+    let key = LiveKey::new(0.0);
+    let cases = [
+        (
+            "bus",
+            block_time(chain(|builder, _| builder.add(Bus)), |_| {}),
+        ),
+        ("gain", block_time(gain_chain(), |_| {})),
+        (
+            "gain, always in a ramp",
+            block_time(gain_chain(), |block| {
+                for gain in &gains {
+                    gain.set_gain_db(if block % 2 == 0 { -0.1 } else { 0.0 });
+                }
+            }),
+        ),
+        ("meter", block_time(chain(add_meter), |_| {})),
+        (
+            "bus that sets a live key",
+            block_time(chain(|builder, _| builder.add(Shows(key.clone()))), |_| {}),
+        ),
+    ];
+    let block_nanos = BLOCK_FRAMES as f64 / f64::from(SAMPLE_RATE) * 1e9;
+    for (name, time) in cases {
+        let nanos = time.saturating_sub(empty).as_nanos() as f64 / NODES as f64;
+        println!(
+            "{name}: {nanos:.0} ns per block, {:.4}% of the time a block has",
+            nanos / block_nanos * 100.0
+        );
+    }
+}

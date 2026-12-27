@@ -2,35 +2,103 @@
 //! ramps to it, so a change never lands as a step.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
 /// Parameter changes ramp over 10 ms.
-const RAMP_FRAMES: usize = SAMPLE_RATE as usize / 100;
+const RAMP_FRAMES: u32 = SAMPLE_RATE / 100;
+
+/// A linear ramp to `end`. Its value is counted back from the end, so it lands on it exactly.
+#[derive(Clone, Copy)]
+struct Ramp {
+    end: f32,
+    step: f32,
+    frames_left: u32,
+}
+
+impl Ramp {
+    fn at(value: f32) -> Self {
+        Self {
+            end: value,
+            step: 0.0,
+            frames_left: 0,
+        }
+    }
+
+    fn between(start: f32, end: f32) -> Self {
+        Self {
+            end,
+            step: (end - start) / RAMP_FRAMES as f32,
+            frames_left: RAMP_FRAMES,
+        }
+    }
+
+    fn value(&self) -> f32 {
+        self.end - self.step * self.frames_left as f32
+    }
+}
+
+/// What the control side and the render sides of a parameter share.
+struct SharedParameter {
+    target: AtomicU32,
+    /// Where the last rendered block left the ramp, once there is one. Only the render thread uses
+    /// these, so that a ramp goes on in the next graph.
+    has_rendered: AtomicBool,
+    ramp_end: AtomicU32,
+    ramp_step: AtomicU32,
+    ramp_frames_left: AtomicU32,
+}
+
+impl SharedParameter {
+    fn target(&self) -> f32 {
+        f32::from_bits(self.target.load(Ordering::Relaxed))
+    }
+
+    fn last_ramp(&self) -> Option<Ramp> {
+        self.has_rendered.load(Ordering::Relaxed).then(|| Ramp {
+            end: f32::from_bits(self.ramp_end.load(Ordering::Relaxed)),
+            step: f32::from_bits(self.ramp_step.load(Ordering::Relaxed)),
+            frames_left: self.ramp_frames_left.load(Ordering::Relaxed),
+        })
+    }
+
+    fn keep(&self, ramp: Ramp) {
+        self.ramp_end.store(ramp.end.to_bits(), Ordering::Relaxed);
+        self.ramp_step.store(ramp.step.to_bits(), Ordering::Relaxed);
+        self.ramp_frames_left
+            .store(ramp.frames_left, Ordering::Relaxed);
+        self.has_rendered.store(true, Ordering::Relaxed);
+    }
+}
 
 /// The control side of a parameter. Setting it never locks. A clone sets the same parameter.
 #[derive(Clone)]
 pub struct ParameterHandle {
-    target: Arc<AtomicU32>,
+    shared: Arc<SharedParameter>,
 }
 
 impl ParameterHandle {
     pub fn new(initial: f32) -> Self {
         Self {
-            target: Arc::new(AtomicU32::new(initial.to_bits())),
+            shared: Arc::new(SharedParameter {
+                target: AtomicU32::new(initial.to_bits()),
+                has_rendered: AtomicBool::new(false),
+                ramp_end: AtomicU32::new(0),
+                ramp_step: AtomicU32::new(0),
+                ramp_frames_left: AtomicU32::new(0),
+            }),
         }
     }
 
-    /// A new render side that starts at the current target. A graph built later takes one, so
-    /// the parameter keeps its value across the rebuild.
+    /// A new render side. The node of a graph built later takes one, and its first block goes on
+    /// where the last block of the one before stopped, also in the middle of a ramp. When none
+    /// has rendered yet, it starts at the current target.
     pub fn attach(&self) -> Parameter {
-        let current = f32::from_bits(self.target.load(Ordering::Relaxed));
         Parameter {
-            target: self.target.clone(),
-            ramp_end: current,
-            ramp_step: 0.0,
-            frames_left: 0,
+            shared: Arc::clone(&self.shared),
+            ramp: Ramp::at(self.target()),
+            has_started: false,
         }
     }
 
@@ -38,22 +106,21 @@ impl ParameterHandle {
     /// A NaN or infinite value is ignored: it would turn the output into NaN for good.
     pub fn set(&self, value: f32) {
         if value.is_finite() {
-            self.target.store(value.to_bits(), Ordering::Relaxed);
+            self.shared.target.store(value.to_bits(), Ordering::Relaxed);
         }
     }
 
     /// The value the parameter ramps to: the one set last.
     pub fn target(&self) -> f32 {
-        f32::from_bits(self.target.load(Ordering::Relaxed))
+        self.shared.target()
     }
 }
 
 /// The render side of a parameter, owned by a node. Reading it never locks or allocates.
 pub struct Parameter {
-    target: Arc<AtomicU32>,
-    ramp_end: f32,
-    ramp_step: f32,
-    frames_left: usize,
+    shared: Arc<SharedParameter>,
+    ramp: Ramp,
+    has_started: bool,
 }
 
 pub fn parameter(initial: f32) -> (ParameterHandle, Parameter) {
@@ -67,28 +134,32 @@ impl Parameter {
     /// per channel: it moves the ramp on. A new target starts a linear ramp from the value the
     /// last block ended on, so a change made mid-ramp has no jump.
     pub fn next_block(&mut self) -> [f32; BLOCK_FRAMES] {
-        let target = f32::from_bits(self.target.load(Ordering::Relaxed));
-        if target.to_bits() != self.ramp_end.to_bits() {
-            self.ramp_step = (target - self.value()) / RAMP_FRAMES as f32;
-            self.ramp_end = target;
-            self.frames_left = RAMP_FRAMES;
+        self.take_over();
+        let target = self.shared.target();
+        if target.to_bits() != self.ramp.end.to_bits() {
+            self.ramp = Ramp::between(self.ramp.value(), target);
         }
         let mut values = [0.0; BLOCK_FRAMES];
         for value in &mut values {
-            self.frames_left = self.frames_left.saturating_sub(1);
-            *value = self.value();
+            self.ramp.frames_left = self.ramp.frames_left.saturating_sub(1);
+            *value = self.ramp.value();
         }
+        self.shared.keep(self.ramp);
         values
     }
 
     /// Starts the ramp to the target over from `value`.
     pub fn ramp_from(&mut self, value: f32) {
-        self.ramp_step = (self.ramp_end - value) / RAMP_FRAMES as f32;
-        self.frames_left = RAMP_FRAMES;
+        self.take_over();
+        self.ramp = Ramp::between(value, self.ramp.end);
     }
 
-    fn value(&self) -> f32 {
-        self.ramp_end - self.ramp_step * self.frames_left as f32
+    /// Before its first block, goes on with the ramp of the render side that rendered last.
+    fn take_over(&mut self) {
+        if !self.has_started {
+            self.has_started = true;
+            self.ramp = self.shared.last_ramp().unwrap_or(self.ramp);
+        }
     }
 }
 
@@ -98,6 +169,8 @@ mod tests {
     use crate::graph::GraphBuilder;
     use crate::test_nodes::{RampedGain, Sine, sine_sample};
     use std::thread;
+
+    const RAMP_FRAMES: usize = super::RAMP_FRAMES as usize;
 
     fn render_blocks(parameter: &mut Parameter, blocks: usize) -> Vec<f32> {
         (0..blocks).flat_map(|_| parameter.next_block()).collect()
@@ -216,6 +289,48 @@ mod tests {
         assert_eq!(render_blocks(&mut second, 1), vec![0.75; BLOCK_FRAMES]);
         handle.set(0.25);
         assert_eq!(render_blocks(&mut second, 2).pop(), Some(0.25));
+    }
+
+    /// Three blocks of a ramp from 0 to 1, with another render side from the block `replaced_at`
+    /// on. That one is attached before the first block, as the nodes of a graph that is sent
+    /// later are.
+    fn ramp_with_a_new_render_side(replaced_at: Option<usize>) -> Vec<f32> {
+        let (handle, mut current) = parameter(0.0);
+        let mut next = Some(handle.attach());
+        handle.set(1.0);
+        let mut values = Vec::new();
+        for block in 0..3 {
+            if replaced_at == Some(block) {
+                current = next.take().unwrap();
+            }
+            values.extend(current.next_block());
+        }
+        values
+    }
+
+    #[test]
+    fn a_ramp_goes_on_in_a_render_side_that_takes_over_halfway() {
+        let expected = ramp_with_a_new_render_side(None);
+        let replaced = ramp_with_a_new_render_side(Some(1));
+
+        let first_change = (0..expected.len())
+            .find(|&frame| replaced[frame].to_bits() != expected[frame].to_bits());
+        assert_eq!(first_change, None);
+    }
+
+    #[test]
+    fn a_value_set_right_before_another_render_side_takes_over_ramps_from_the_last_block() {
+        let (handle, mut first) = parameter(1.0);
+        render_blocks(&mut first, 1);
+
+        handle.set(0.0);
+        let values = render_blocks(&mut handle.attach(), 2);
+
+        for (index, value) in values[..RAMP_FRAMES].iter().enumerate() {
+            let expected = 1.0 - (index + 1) as f32 / RAMP_FRAMES as f32;
+            assert!((value - expected).abs() < 1e-5, "frame {index}: {value}");
+        }
+        assert_eq!(values[RAMP_FRAMES - 1], 0.0);
     }
 
     #[test]

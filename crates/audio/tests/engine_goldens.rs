@@ -20,6 +20,7 @@ use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render};
 use streamline_audio::tap::{TapHandle, tap_ring};
+use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 /// The largest difference allowed between a rendered sample and its reference, about -80 dBFS.
@@ -64,7 +65,7 @@ impl Tone {
 }
 
 impl Node for Tone {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         for index in 0..BLOCK_FRAMES {
             let sample = if self.heard.contains(&self.frame) {
                 (TAU * self.frequency * self.frame as f64 / f64::from(SAMPLE_RATE)).sin() as f32
@@ -95,7 +96,7 @@ impl Impulses {
 }
 
 impl Node for Impulses {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         for index in 0..BLOCK_FRAMES {
             let value = self
                 .spikes
@@ -113,8 +114,8 @@ impl Node for Impulses {
 struct Gain(f32);
 
 impl Node for Gain {
-    fn process(&mut self, input: &Block, output: &mut Block) {
-        for (output_channel, input_channel) in output.iter_mut().zip(input) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        for (output_channel, input_channel) in output.iter_mut().zip(&inputs[0]) {
             for (output_sample, input_sample) in output_channel.iter_mut().zip(input_channel) {
                 *output_sample = input_sample * self.0;
             }
@@ -341,6 +342,92 @@ fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
             .at(Duration::from_millis(105), || master.set_muted(true)),
     )
     .unwrap()
+}
+
+/// A tone through a gain node, with `script` changing the gain.
+fn render_through_gain(gain: &GainHandle, script: Script<'_>) -> Rendered {
+    let mut builder = GraphBuilder::new();
+    let tone = builder.add(Tone::new(440.0, [0.4, 0.2]));
+    let output_node = builder.add(gain.node());
+    builder.connect(tone, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(&mut graph, Duration::from_millis(100), script).unwrap()
+}
+
+/// Down 12 dB, then to silence, then up 6 dB, each with time to settle.
+fn render_gain_steps() -> Rendered {
+    let gain = GainHandle::default();
+    render_through_gain(
+        &gain,
+        Script::new()
+            .at(Duration::from_millis(10), || gain.set_gain_db(-12.0))
+            .at(Duration::from_millis(40), || {
+                gain.set_gain_db(f32::NEG_INFINITY)
+            })
+            .at(Duration::from_millis(70), || gain.set_gain_db(6.0)),
+    )
+}
+
+/// The gain turns around in the middle of a ramp, twice.
+fn render_gain_change_during_ramp() -> Rendered {
+    let gain = GainHandle::default();
+    render_through_gain(
+        &gain,
+        Script::new()
+            .at(Duration::from_millis(16), || {
+                gain.set_gain_db(f32::NEG_INFINITY)
+            })
+            .at(Duration::from_millis(21), || gain.set_gain_db(6.0))
+            .at(Duration::from_millis(26), || gain.set_gain_db(-20.0)),
+    )
+}
+
+/// Three tones, each through its own gain, into a bus with a meter behind it. One of them goes
+/// down on the way.
+fn render_utility_bus() -> Rendered {
+    let mut builder = GraphBuilder::new();
+    let bus = builder.add(Bus);
+    let meter = add_meter(&mut builder, 1);
+    let output_node = builder.add(Bus);
+    let gains: [GainHandle; 3] = Default::default();
+    let tones = [
+        (330.0, [0.4, 0.4], -6.0),
+        (1_000.0, [0.3, 0.1], 0.0),
+        (2_500.0, [0.1, 0.2], 3.0),
+    ];
+    for ((frequency, amplitude, gain_db), gain) in tones.into_iter().zip(&gains) {
+        let tone = builder.add(Tone::new(frequency, amplitude));
+        gain.set_gain_db(gain_db);
+        let gain_node = builder.add(gain.node());
+        builder.connect(tone, gain_node);
+        builder.connect(gain_node, bus);
+    }
+    builder.connect(bus, meter);
+    builder.connect(meter, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(60),
+        Script::new().at(Duration::from_millis(30), || gains[1].set_gain_db(-12.0)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_steps_of_a_gain_match_their_golden() {
+    assert_matches_golden("gain_steps", &render_gain_steps());
+}
+
+#[test]
+fn a_gain_change_during_a_ramp_matches_its_golden() {
+    assert_matches_golden("gain_change_during_ramp", &render_gain_change_during_ramp());
+}
+
+#[test]
+fn a_bus_of_gains_matches_its_golden() {
+    assert_matches_golden("utility_bus", &render_utility_bus());
 }
 
 #[test]

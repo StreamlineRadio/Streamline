@@ -19,6 +19,7 @@ use crate::engine::{Clock, Engine};
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
 use crate::levels::level_ring;
+use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::player::PlayerHandle;
@@ -28,6 +29,7 @@ use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
 use crate::test_device::{DEVICE_THREAD, silent_device};
 use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
+use crate::utility::{Bus, GainHandle, add_meter};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
@@ -129,6 +131,56 @@ fn handing_the_limiter_to_a_new_graph_does_not_allocate() {
             current.render();
             receiver.swap_in(&mut current);
             current.render();
+        }),
+        0
+    );
+}
+
+#[test]
+fn the_utility_nodes_do_not_allocate_also_when_a_ramp_goes_on_in_a_new_graph() {
+    let gain = GainHandle::default();
+    let utility_graph = || {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.5));
+        let gain_node = builder.add(gain.node());
+        let meter = add_meter(&mut builder, 1);
+        let bus = builder.add(Bus);
+        builder.connect(source, gain_node);
+        builder.connect(gain_node, meter);
+        builder.connect(meter, bus);
+        builder.connect(source, bus);
+        builder.compile(bus).unwrap()
+    };
+    let mut current = Box::new(utility_graph());
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(utility_graph());
+
+    assert_eq!(
+        allocations_in(|| {
+            current.render();
+            gain.set_gain_db(-6.0);
+            current.render();
+            receiver.swap_in(&mut current);
+            current.render();
+            gain.set_gain_db(f32::NEG_INFINITY);
+            for _ in 0..3 {
+                current.render();
+            }
+        }),
+        0
+    );
+    assert_eq!(*current.output(), [[0.5; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn setting_and_reading_a_live_key_does_not_allocate() {
+    let key = LiveKey::new(0.0);
+    let reader = key.clone();
+
+    assert_eq!(
+        allocations_in(|| {
+            key.set(-6.0);
+            assert_eq!(reader.get(), -6.0);
         }),
         0
     );
@@ -495,7 +547,7 @@ fn the_render_loop_does_not_allocate_with_a_tap_through_a_swap_and_late_blocks()
 struct Once<F>(Option<F>);
 
 impl<F: FnOnce() + Send> Node for Once<F> {
-    fn process(&mut self, _input: &Block, _output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], _output: &mut Block) {
         if let Some(work) = self.0.take() {
             work();
         }

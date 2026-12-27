@@ -2370,7 +2370,7 @@ mod tests {
     struct DropFlag(Arc<AtomicBool>);
 
     impl Node for DropFlag {
-        fn process(&mut self, _input: &Block, output: &mut Block) {
+        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
             *output = SILENCE;
         }
     }

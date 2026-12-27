@@ -19,7 +19,7 @@ use streamline_audio::{BLOCK_FRAMES, Block};
 struct Busy(Duration);
 
 impl Node for Busy {
-    fn process(&mut self, _input: &Block, _output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], _output: &mut Block) {
         let started = Instant::now();
         while started.elapsed() < self.0 {
             hint::spin_loop();

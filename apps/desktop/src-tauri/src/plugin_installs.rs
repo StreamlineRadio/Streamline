@@ -554,8 +554,6 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     use streamline_plugin_host::ModuleWindow;
     use streamline_plugin_host::UnpackCache;
-    #[cfg(debug_assertions)]
-    use streamline_test_module::{BACKGROUND_WASM, PLAYLIST_WASM, PLAYLIST_WIT, RAW_WIT};
     use tempfile::TempDir;
 
     use super::*;
@@ -565,7 +563,7 @@ pub(crate) mod tests {
     const WAIT: Duration = Duration::from_secs(20);
     pub(crate) const JINGLES: &str = "com.alice.jingles";
     /// A component with nothing in it, which starts and runs.
-    const EMPTY_LOGIC: &[u8] = b"\0asm\x0d\0\x01\0";
+    pub(crate) const EMPTY_LOGIC: &[u8] = b"\0asm\x0d\0\x01\0";
 
     /// The installs of an app with the built-in modules and no plugins.
     pub(crate) struct Rig {
@@ -667,14 +665,24 @@ pub(crate) mod tests {
             self.install_file("jingles.slplugin");
         }
 
-        /// The user installs this file in the folder of the test.
+        /// The user installs this file in the folder of the test, and it runs.
         pub fn install_file(&self, name: &str) {
+            assert_eq!(
+                self.install_and_start(name),
+                Value::Null,
+                "{name} doesn't run"
+            );
+        }
+
+        /// The user installs this file in the folder of the test. Gives why it doesn't run, or null.
+        pub fn install_and_start(&self, name: &str) -> Value {
             self.installs
                 .open(self.folder.path().join(name), PluginSource::File);
             let asking = self.until(name, "asking");
             self.installs.confirm(id_of(&asking));
             let done = self.until_started(name);
             self.installs.close(id_of(&done));
+            done["step"]["stopReason"].clone()
         }
 
         #[cfg(debug_assertions)]
@@ -700,19 +708,21 @@ pub(crate) mod tests {
         write_package_with(path, id, version, EMPTY_LOGIC);
     }
 
-    /// A plugin of Alice without a window. All of these bring the same interfaces.
+    /// A plugin of Alice without a window. All of these bring the same interface, which has no
+    /// commands, so the logic doesn't have to export anything.
     #[cfg(debug_assertions)]
-    pub(crate) fn write_background_package(path: &Path, id: &str) {
+    pub(crate) fn write_background_package(path: &Path, id: &str, logic: &[u8]) {
+        const LOG_WIT: &str = "package com-alice:log@1.0.0;\n\
+            interface state { record fields { lines: u32 } }\n";
         let manifest = format!(
             "id = \"{id}\"\nname = \"Logger\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\
              hostApi = \"^1.0.0\"\nkind = \"headless\"\n\
-             implements = [\"com.alice:playlist@1\", \"com.alice:raw@1\"]\n"
+             implements = [\"com.alice:log@1\"]\n"
         );
         let files = [
             ("manifest.toml", manifest.as_bytes()),
-            ("logic.wasm", PLAYLIST_WASM),
-            ("interfaces/playlist.wit", PLAYLIST_WIT.as_bytes()),
-            ("interfaces/raw.wit", RAW_WIT.as_bytes()),
+            ("logic.wasm", logic),
+            ("interfaces/log.wit", LOG_WIT.as_bytes()),
         ];
         write_zip(path, &files);
     }
@@ -974,7 +984,7 @@ pub(crate) mod tests {
         for version in ["1.0.0", "1.1.0"] {
             let file = format!("{version}.slplugin");
             let path = rig.folder.path().join(&file);
-            write_package_with(&path, JINGLES, version, BACKGROUND_WASM);
+            write_package_with(&path, JINGLES, version, EMPTY_LOGIC);
             rig.install_file(&file);
         }
         rig.installs.open(broken, PluginSource::File);

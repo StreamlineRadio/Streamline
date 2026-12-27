@@ -9,12 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# Adds `Disk`, with which a test makes a disk that fails or hangs. The app never turns it on.
+test-disk = []
 # Adds `connect_trusting` and `send_titles_trusting`, which let a test trust its own certificate
 # authority. The tests turn it on through the dev-dependency on this crate, and the app never does.
 test-roots = []
 
 [dependencies]
 base64 = "0.23"
+jiff = "1"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 secrecy = "0.10"
@@ -28,7 +31,7 @@ tracing = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 serde_json = "1"
 streamline-media = { path = "../media" }
-streamline-stream = { path = ".", features = ["test-roots"] }
+streamline-stream = { path = ".", features = ["test-disk", "test-roots"] }
 streamline-test-servers = { path = "../../dev/test-servers" }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

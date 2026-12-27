@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach, onTestFinished } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte';
 import { createRawSnippet, type ComponentProps } from 'svelte';
 
@@ -195,6 +195,22 @@ describe('the focus of a Modal', () => {
 			expect(close).toHaveFocus();
 		}
 	);
+
+	it('goes round before a control at the end that nobody sees', async () => {
+		// jsdom has no layout, and so doesn't have this.
+		HTMLElement.prototype.checkVisibility = function (this: HTMLElement) {
+			return getComputedStyle(this).visibility === 'visible';
+		};
+		onTestFinished(() => void Reflect.deleteProperty(HTMLElement.prototype, 'checkVisibility'));
+		const { close, cancel, save } = renderDialog();
+		save.style.visibility = 'hidden';
+		cancel.focus();
+
+		expect(await pressTab()).toBe(true);
+		expect(close).toHaveFocus();
+		expect(await pressTab(true)).toBe(true);
+		expect(cancel).toHaveFocus();
+	});
 
 	it('comes into the dialog with Tab and Shift+Tab from outside it', async () => {
 		const { close, save } = renderDialog();

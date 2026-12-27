@@ -22,7 +22,9 @@
 		).filter(
 			(control) =>
 				control.tabIndex >= 0 &&
-				!control.matches(':disabled, [hidden] *, [inert] *, [hidden], [inert]')
+				!control.matches(':disabled, [hidden] *, [inert] *, [hidden], [inert]') &&
+				// Older versions of WebKit don't have it.
+				control.checkVisibility?.({ visibilityProperty: true }) !== false
 		);
 
 	/** The browser moves Tab through the dialog. At its ends, and from outside it, Tab goes round. */

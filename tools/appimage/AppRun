@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Starts Streamline from the AppImage. It takes the place of the AppRun of linuxdeploy.
+set -e
+
+appdir="$(dirname "$(readlink --canonicalize "$0")")"
+
+# What is set from here on is for Streamline alone. The programs that Streamline starts, such as a
+# file manager, get the environment and the folder that are here now (crates/core/src/appimage.rs).
+STREAMLINE_HOST_ENVIRONMENT="$(
+	env --unset=APPDIR --unset=APPIMAGE --unset=ARGV0 --unset=FUSERMOUNT_PROG --unset=OWD --null |
+		base64 --wrap=0
+)"
+export STREAMLINE_HOST_ENVIRONMENT
+export OWD="$PWD"
+
+source "$appdir/apprun-hooks/linuxdeploy-plugin-gtk.sh"
+
+export PIPEWIRE_CONFIG_DIR="$appdir/usr/share/pipewire"
+export PIPEWIRE_MODULE_DIR="$appdir/usr/lib/pipewire-0.3"
+export SPA_PLUGIN_DIR="$appdir/usr/lib/spa-0.2"
+
+exec "$appdir/AppRun.wrapped" "$@"

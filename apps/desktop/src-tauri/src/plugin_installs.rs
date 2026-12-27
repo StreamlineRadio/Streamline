@@ -223,7 +223,7 @@ impl PluginInstalls {
     /// Removes a plugin, and what it stored unless `keeps_data` says to keep that. Says in a message
     /// that it is gone. It takes as long as an install that goes on now, so it is work for a
     /// background thread.
-    pub fn remove(&self, module_id: &str, keeps_data: bool) -> Result<(), RemoveError> {
+    pub fn remove(self: &Arc<Self>, module_id: &str, keeps_data: bool) -> Result<(), RemoveError> {
         self.installer.remove(module_id, keeps_data).inspect_err(
             |err| tracing::warn!(module = module_id, %err, "a plugin is not removed"),
         )?;
@@ -233,7 +233,38 @@ impl PluginInstalls {
         let name = isolated(name.map_or(module_id, String::as_str));
         self.toasts
             .raise(Toast::success("plugin_removed").param("name", name));
+        self.check_again(module_id);
         Ok(())
+    }
+
+    /// What the window says about a file of this plugin depends on the version that was installed.
+    fn check_again(self: &Arc<Self>, module_id: &str) {
+        let mut state = self.lock();
+        let Some(current) = &mut state.current else {
+            return;
+        };
+        let shown = &mut current.shown;
+        let is_outdated = matches!(
+            shown.step,
+            InstallStep::Asking | InstallStep::Refused { .. }
+        ) && shown
+            .plugin
+            .as_ref()
+            .is_some_and(|it| it.module_id == module_id);
+        if !is_outdated {
+            return;
+        }
+        shown.step = InstallStep::Checking;
+        shown.plugin = None;
+        shown.update = None;
+        let install_id = shown.id;
+        let package = current.package.take();
+        let path = current.file.path.clone();
+        self.publish(&state);
+        let installs = Arc::clone(self);
+        in_background(move || {
+            installs.check(install_id, package.map_or_else(|| Package::read(&path), Ok));
+        });
     }
 
     /// Removes what no installed plugin needs, such as what a crash left of an install.
@@ -685,6 +716,48 @@ pub(crate) mod tests {
         assert_eq!(rig.messages(), [""; 0]);
         rig.installs.close(id_of(&installed));
         assert_eq!(rig.field(INTERFACE), Value::Null);
+    }
+
+    #[test]
+    fn a_question_about_a_plugin_that_is_removed_meanwhile_is_asked_again() {
+        let rig = Rig::new();
+        for (file, version, step) in [
+            ("newer.slplugin", "2.0.0", "asking"),
+            ("same.slplugin", "1.0.0", "refused"),
+        ] {
+            rig.install("1.0.0");
+            let path = rig.package(file, JINGLES, version);
+            rig.installs.open(path, PluginSource::File);
+            let before = rig.until(file, step);
+
+            rig.installs.remove(JINGLES, true).unwrap();
+
+            let asking = rig.until(file, "asking");
+            assert_eq!(asking["update"], Value::Null, "{before}");
+            assert_eq!(asking["plugin"], before["plugin"]);
+            rig.installs.confirm(id_of(&asking));
+            let installed = rig.until_started(file);
+            assert_eq!(rig.installed()[0].version, version);
+            rig.installs.close(id_of(&installed));
+            rig.installs.remove(JINGLES, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_removal_leaves_the_window_of_another_plugin_and_of_an_install_that_is_done() {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+        let other = rig.package("other.slplugin", "com.alice.other", "1.0.0");
+        rig.installs.open(other, PluginSource::File);
+        let asking = rig.until("other.slplugin", "asking");
+
+        rig.installs.remove(JINGLES, true).unwrap();
+        assert_eq!(rig.field(INTERFACE), asking);
+
+        rig.installs.confirm(id_of(&asking));
+        let installed = rig.until_started("other.slplugin");
+        rig.installs.remove("com.alice.other", true).unwrap();
+        assert_eq!(rig.field(INTERFACE), installed);
     }
 
     #[test]

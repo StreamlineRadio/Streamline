@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { commands } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
 import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import type { PageMessage } from '../module-page/page-message';
@@ -65,6 +66,7 @@ describe('ModuleFrame', () => {
 		clearMocks();
 		overwriteGetLocale(() => 'en');
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 
 	it('opens the page of the module, in a sandbox without an origin', () => {
@@ -179,6 +181,20 @@ describe('ModuleFrame', () => {
 		await says(frame, 'letGo');
 
 		expect(isShown(frame)).toBe(true);
+	});
+
+	it('asks the system about a press on Windows when the page says that there is one', async () => {
+		vi.stubGlobal('chrome', { webview: {} });
+		const moduleDragInput = vi
+			.spyOn(commands, 'moduleDragInput')
+			.mockResolvedValue({ pointer: null, keys: null, lastPress: null });
+		const { frame } = renderFrame();
+		await says(frame, 'opened');
+		expect(moduleDragInput).not.toHaveBeenCalled();
+
+		await says(frame, 'pressed');
+
+		expect(moduleDragInput).toHaveBeenCalledExactlyOnceWith('jingles-1');
 	});
 
 	it('has the focus like any other control once the user works in the module', async () => {

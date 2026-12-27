@@ -59,11 +59,15 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
         Arc::clone(&app.state::<Arc<crate::file_drop::DroppedFiles>>()),
         crate::app_origins(app.config().build.dev_url.as_ref()),
     )?;
-    #[cfg(target_os = "linux")]
-    crate::select_popup::watch(
-        &app.get_webview_window(MAIN_WINDOW)
-            .ok_or("the main window is gone")?,
-    )?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let window = app
+            .get_webview_window(MAIN_WINDOW)
+            .ok_or("the main window is gone")?;
+        #[cfg(target_os = "linux")]
+        crate::select_popup::watch(&window)?;
+        crate::last_press::watch(&window)?;
+    }
     Ok(())
 }
 

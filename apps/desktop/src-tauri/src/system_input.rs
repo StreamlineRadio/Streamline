@@ -13,14 +13,17 @@ pub struct HeldKeys {
     pub copy: bool,
 }
 
-/// A place in a window, in physical pixels from the top left of what the webview fills.
+/// Where the pointer is in a window, in physical pixels from the top left of what the webview fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
-pub struct PointerPlace {
+pub struct Pointer {
     pub x: i32,
     pub y: i32,
-    /// Another window is over it, such as an open list of a `<select>` in this one.
+    /// Another window is over that place, such as an open list of a `<select>` in this one.
     pub is_covered: bool,
+    /// The main mouse button is down for a press in this window. A finger or a pen is no mouse
+    /// button.
+    pub is_pressed: bool,
 }
 
 /// Whether [`held_keys`] is right whichever program has the focus. Under Wayland GDK only hears of
@@ -78,28 +81,24 @@ pub fn held_keys() -> HeldKeys {
     }
 }
 
-/// Where the pointer is in `window` while the main mouse button is down, for a press in that window.
-/// A finger or a pen is no mouse button. Only Windows is asked: the webviews of Linux and macOS show
-/// a press by themselves.
+/// Only Windows is asked: the webviews of Linux and macOS show a press by themselves.
 #[cfg(target_os = "windows")]
-pub fn pressed_at<R: Runtime>(window: &Window<R>) -> Option<PointerPlace> {
+pub fn pointer<R: Runtime>(window: &Window<R>) -> Option<Pointer> {
     let handle = window.hwnd().ok()?;
-    if !is_down(main_button()) || !has_mouse(handle) {
-        return None;
-    }
     let (pointer, corner) = (
         window.cursor_position().ok()?.cast::<i32>(),
         window.inner_position().ok()?,
     );
-    Some(PointerPlace {
+    Some(Pointer {
         x: pointer.x - corner.x,
         y: pointer.y - corner.y,
         is_covered: !is_in(handle, window_at(pointer.x, pointer.y)),
+        is_pressed: is_down(main_button()) && has_mouse(handle),
     })
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn pressed_at<R: Runtime>(_window: &Window<R>) -> Option<PointerPlace> {
+pub fn pointer<R: Runtime>(_window: &Window<R>) -> Option<Pointer> {
     None
 }
 

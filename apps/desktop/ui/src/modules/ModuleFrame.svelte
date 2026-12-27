@@ -117,6 +117,8 @@
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
 			void dialogs?.hearPress(frame);
+		} else if (data.event === 'pressed' || data.event === 'letGo') {
+			connection?.hear(data.event);
 		} else if (data.event === 'loaded' || data.event === 'failed') {
 			progress = data.event;
 		}

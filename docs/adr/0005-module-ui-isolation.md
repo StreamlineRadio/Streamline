@@ -137,6 +137,7 @@ This is what WebKitGTK does (2026-12-26, with a real X11 pointer and through Web
 - After a press in a frame, that frame has the pointer until the user lets go. Its page also gets the moves outside of the frame. The page of the app and the other frames hear nothing. Only `display: none` on the frame ends that, and it blanks the page.
 - In that time the app does see `:active` on the frame, for as long as the button is down, and `:hover` while the pointer is over it. The page can't change either.
 - After the user lets go, the app gets a `pointerover` with the place and the keys. When the pointer keeps still, that only comes about 0.2 seconds after something in the page changes. Without our help that is the clock in the status bar, up to a second later. So the app changes something itself as soon as the button is up (`layOutPage`). Nothing of that shows.
+- `:active` is on the frame for a press with any button. It also stays there when the press opens a list of a `<select>` or a menu: that has the mouse when the user lets go, so WebKit never hears of it. When it closes, the app hears of the pointer again, and `:active` goes away. That looks just like the end of a drag.
 - With a still pointer, the keys in that event are those of the last key that went down or up. After the user lets go of Shift, it keeps saying Shift until the next key.
 - A drag of the browser itself (HTML5) doesn't leave the frame at all: WebKit refuses it between frames with different origins.
 - `navigator.userActivation` says nothing here. It turns on and off with every script that Tauri runs in the page.
@@ -153,6 +154,8 @@ So the page passes the pointer on, and the app trusts little of it. Take a hosti
 - The browser itself tells it where the pointer is until the user lets go, also outside of the frame. That is so for every press in a frame, and we can't stop it. The app never tells.
 - It can send as many moves as it likes. The app looks at one for each frame that it draws.
 
+So a press outside of an open list, or a click after Escape closed it, could drop a song of a hostile module on what is under the pointer. A drag with the middle button could too. The system does know where a press was, with which button, and what had the mouse. So on Linux and macOS the app also keeps the last press in its main window (`last_press.rs`, #876). When the button is up, that has to be a press of the main button in the frame, with no list or menu open since. Otherwise nothing drops. GTK tells about a press before WebKit hears of it (`button-press-event`), and that something else has the mouse (`grab-notify`). On macOS that is a monitor of the events of the app (`NSEvent`) and the notification that a menu opens. The app asks for this in `module_drag_input`, at the moment that it also asks for the keys. When there was no press yet, as with WebDriver, it goes on without.
+
 WKWebView on macOS does what WebKitGTK does. WebView2 on Windows does not:
 
 - It never shows the app `:active` on the frame.
@@ -163,7 +166,7 @@ WKWebView on macOS does what WebKitGTK does. WebView2 on Windows does not:
 - An open context menu has the mouse for as long as it is open, also outside of the menu. So the app hears nothing when the pointer goes from the frame to a deck. The menu of the app itself (Alt+Space) does the same. The press that closes the menu does arrive where the pointer is: in the page of the app, or in the page of another module. An open list or date picker doesn't do this. The app hears where the pointer goes outside of those.
 - After a click with the middle button in a page that can scroll, the page scrolls along with the pointer until the next press. In that time the app hears nothing of the pointer. When the next press is on a deck, the app doesn't hear that one either, only that the user lets go. In another module it looks the same.
 
-So on Windows the page of the app can't tell a drag from a click, and it asks the system (`modules/frame-press.ts`). The command `module_drag_input` says where the pointer is in the window for as long as the main mouse button is down for a press in that window, and which of Shift, Ctrl and Alt are held (`system_input.rs`). The user presses in a frame when the button is down, and that frame is what the pointer was over when the button was last up. `:hover` can't say that, because a quick drag can take it off the frame before the message of the page arrives. The pointer is outside when the element at its place is not that frame. The app asks at most once for each frame that it draws, and only from when a module says that the user presses in it until the user lets go.
+So on Windows the page of the app can't tell a drag from a click, and it asks the system (`modules/frame-press.ts`). The command `module_drag_input` says where the pointer is in the window, whether the main mouse button is down for a press in that window, and which of Shift, Ctrl and Alt are held (`system_input.rs`). The user presses in a frame when the button is down, and that frame is what the pointer was over when the button was last up. `:hover` can't say that, because a quick drag can take it off the frame before the message of the page arrives. The pointer is outside when the element at its place is not that frame. The app asks at most once for each frame that it draws, and only when a module says that the user presses or lets go in it, and from such a press until the user lets go.
 
 The answer of the system can overtake what the app hears of the pointer. The app mostly hears of an event within 17 ms, but I also saw 37 ms. Say that the pointer rests on a hostile frame, and the user goes on to a deck and presses there. Then the answer can say that the button is down before the app hears that the pointer left the frame. So the app goes by the time in each event (`timeStamp`), and not by when it hears of it:
 
@@ -177,9 +180,11 @@ A click on an option in an open list is no press in the frame, but it looks like
 
 The user can also press on the `<select>` itself, and let go in the list. That is a press in the frame, and the webview keeps the mouse. So the system also says whether another window covers the place of the pointer. Then the pointer is not over what the app has there, and nothing drops.
 
-The press that closes a context menu, or that ends the scrolling after a click with the middle button, is a press in the window of the app again. But for the app the pointer is still over the frame that it was in before. So a press or a letting go anywhere else ends what a module says about a press in its frame (`doneElsewhere` in `modules/frame-press.ts`). The app hears that itself when it is in its own page. For another module the script of the host says it from the page of that module (`pressed` and `letGo` in `module-page/page-message.ts`). That script listens before the code of the module runs, so the module can't keep it quiet. A module can also say it when it isn't so. Then the drag of another module ends, and it can't do more than that.
+The press that closes a context menu, or that ends the scrolling after a click with the middle button, is a press in the window of the app again. But for the app the pointer is still over the frame that it was in before. So a press or a letting go anywhere else ends what a module says about a press in its frame (`newsFromElsewhere` in `modules/frame-press.ts`). The app hears that itself when it is in its own page. For another module the script of the host says it from the page of that module (`pressed` and `letGo` in `module-page/page-message.ts`). That script listens before the code of the module runs, so the module can't keep it quiet.
 
-On Linux and macOS the checks with `:active` and `:hover` stay, and only the keys at the drop come from the command.
+A module can also say it when it isn't so, a thousand times a second, and so end each drag of another module. So the app only believes a press that a page reports when the system says that the pointer is over that page (#876). While a drag goes on that surely began in its frame, which is when the pointer was still in it at the first answer of the system, that isn't enough: the pointer can also be over the other page because the user drags over it. The app sees the button down in every frame that it draws. So a report only ends such a drag when the app didn't see it down for 100 ms, as when it hung. Nobody lets go, goes to another page and presses there in less.
+
+On Linux and macOS the checks with `:active` and `:hover` stay, and only the keys at the drop and the last press come from the command.
 
 A module gains nothing by it:
 
@@ -196,22 +201,56 @@ I measured this on 2026-12-26 in the debug app, with a mouse and keys that a pro
 - A hostile module said all the time that the user pressed in it. It was refused while the pointer was only over it, and while the user dragged over it from another module, from the Library or from another program. On Windows I also had the pointer go over it 0 to 20 ms after a press in another module, 45 times. A click in it gave it no drop either.
 - On Windows the pointer also rested on the hostile module, and then the user went on and pressed on a deck, in another module or in another program, 0 to 30 ms after the pointer got there. The module got nothing in 435 tries. Before the checks on the time, its songs dropped in 10 of 330.
 - A quick drag still works there. Of 84 drags from a module to a deck in 40 to 120 ms, and 35 that left the window of the module 0 to 10 ms after the press, all arrived.
-- An open list of a `<select>` hung over a deck and over another module on Windows, and the user clicked on an option while the hostile module said all the time that the user pressed in it. The same with a context menu, and with a date picker over the deck. A song of that module dropped in all 24 tries of each. It also did when the user pressed on an option and let go on the deck beside the list, and when the user pressed on the `<select>`, let go in the list and then went on to the deck. With the checks of #870 nothing dropped in 360 tries, also not over the background or with a `<datalist>`. I didn't try this on Linux and macOS.
-- The user also pressed outside of what was open, on the deck or in the other module, while the hostile module said all the time that the user pressed in it. 24 tries each, or 48 where it says so. Before `doneElsewhere` its song dropped in these cases:
+- An open list of a `<select>` hung over a deck and over another module on Windows, and the user clicked on an option while the hostile module said all the time that the user pressed in it. The same with a context menu, and with a date picker over the deck. A song of that module dropped in all 24 tries of each. It also did when the user pressed on an option and let go on the deck beside the list, and when the user pressed on the `<select>`, let go in the list and then went on to the deck. With the checks of #870 nothing dropped in 360 tries, also not over the background or with a `<datalist>`.
+- The user also pressed outside of what was open, on the deck or in the other module, while the hostile module said all the time that the user pressed in it. 24 tries each, or 48 where it says so. Before a press elsewhere ended that, its song dropped in these cases:
   - With a context menu open: in 24 tries on the deck, and in none in the other module. In 8 when the user went on to the deck right after the press in the other module.
   - While the page scrolled along with the pointer: in 24 on the deck and in 24 in the other module. In 8 when the user went on to the deck after that, and in all 48 of both when the user went on at once.
   - With the menu of the app itself open: in 1 on the deck and in none in the other module.
   - With a list or a date picker open, after Escape closed a menu, or after a press on the title bar: in none.
-- With `doneElsewhere` nothing dropped in any of those cases.
+- Now nothing drops in any of those cases.
 - The app hung on Windows for 150 to 400 ms while the user clicked in the hostile module, went on and pressed on the deck or in another module. Nothing dropped in 96 tries, and also not in 96 tries before the app asked the system once more. So I only saw that case in a test.
 - For #870 I did 300 more drags of 40 and 60 ms on Windows, before it and three times with it. 295 arrived before it, and 295, 296 and 295 with it. In the 21 drags of 40 ms of the series above I once missed 2 with it, and another time 1. All of these misses took 40 ms and only left the window of the module in the last 15 ms, so the app never got an answer with the pointer outside. Only a program is that quick.
 
+On 2026-12-27 I did the same on Linux and macOS for #876: the pointer in what a hostile module opened over a deck or over another module, while that module said all the time that the user pressed in it and dropped songs. 24 tries each, on X11, on Wayland (the fake input of KWin) and on macOS 26. Before the app looked at the last press, this many of its songs dropped:
+
+| What the user does                                               | X11 | Wayland | macOS |
+| ---------------------------------------------------------------- | --- | ------- | ----- |
+| presses on the deck with a list open                             | 19  | 14      | 0     |
+| presses in the other module with a list open                     | 14  | 11      | 0     |
+| closes a list with Escape, pointer over the deck                 | 16  | 0       | 16    |
+| closes a list with Escape, pointer over the other module         | 14  | 10      | 12    |
+| presses on the deck with a context menu open                     | 0   | 1       | 0     |
+| closes a context menu with Escape, pointer over the deck         | 2   | 0       | 3     |
+| closes a context menu with Escape, pointer over the other module | 15  | 9       | 10    |
+| drags to the deck with the middle button                         | 15  | 12      | 3     |
+| drags to the other module with the middle button                 | 14  | 12      | 1     |
+
+Now none does: 0 in 912 tries on X11, 0 in 912 on Wayland and 0 in 1056 on macOS. That is with the cases above, and with these, where nothing dropped before either:
+
+- A click on an option, in a context menu, on a day in a date picker and on a suggestion of a `<datalist>`.
+- A press in one of those that the user lets go beside it, on the deck or on the other module.
+- A press on the `<select>` or with the right button that the user lets go in the list or menu.
+- A press outside of an open date picker or `<datalist>`, and a press after a click with the middle button.
+
+On macOS the list of a `<datalist>` is as wide as its field, so it never hung over anything else.
+
+Real drags work as before, 216 on each: to a deck, to the other module, in 40 to 120 ms, out of the window at once, and after a list or a menu was open. On X11 and macOS all arrived. On Wayland 214 arrived before and 215 now. The one that didn't took 60 ms, and the app drew nothing while the pointer was outside of the module. For macOS I have no count from before, because GitHub had no machine for it.
+
+On Windows a hostile module also said all the time that the user pressed or let go in it, while the user dragged songs from another module to a deck, some of them over the hostile one and some in 60 ms. Before #876 none of 288 arrived. Now all 288 do. Of 200 drags of 40 and 60 ms without that, all arrived before and after.
+
 These checks depend on what a webview does later on. On Linux and macOS, if `:active` works but `:hover` stays true, every drag out of a module ends after a second and nobody hears why. If `:hover` stays false, nothing keeps a module from turning a click into a drop, because the pointer then always counts as outside. On Windows, if the app no longer hears the pointer come over a frame, every drag out of a module is refused. If it no longer hears the pointer leave, a module can take a press elsewhere for its own. If WebView2 no longer takes the mouse for a press in a page, every drag out of a module is refused as well.
 
-Two limits stay on Windows:
+These limits stay on Windows:
 
-- When a press in one module closes the context menu of another, the first can't drag songs yet. It can once the pointer has left it and come back. That was so before `doneElsewhere` as well: 0 of 10 drags arrived with the press that closed the menu, and 0 of 10 after a click that closed it.
+- When a press in one module closes the context menu of another, that same press can't drag songs: 0 of 48 arrived. The next one can: 24 of 24. Before #876 that one was refused too, 0 of 10.
+- When a program goes from one module to another and presses there in the same moment, the answer of the system can overtake the event of the pointer. Then that drag is refused: 4 of 8 before #876 and 5 of 8 with it. With 10 ms or more in between, all 88 arrived, before and with it.
+- A page that hangs says late that the user pressed or let go in it. That can refuse or end a drag elsewhere, and a hostile page can do the same on purpose. It takes one of these: the pointer was already outside of the module where the drag began at the first answer of the system, or the pointer is over the page that hangs and the app itself didn't see the button for 100 ms.
 - When the user ends the scrolling with a press on a deck or on another module, that window can show until the user lets go that it takes the songs of a hostile module. Nothing drops.
+
+And these on Linux and macOS:
+
+- While a list or a menu of a hostile module is open, the window under the pointer can show that it takes songs. Nothing drops.
+- After a choice in a list on X11, WebKitGTK doesn't tell the page of the next press. So the first drag after that doesn't start: 0 of 3 arrived, before #876 as well. After a click it works again.
 
 One more thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
 

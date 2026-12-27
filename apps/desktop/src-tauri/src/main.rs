@@ -11,6 +11,7 @@ mod first_run;
 #[cfg(target_os = "linux")]
 mod graphics;
 mod ipc;
+mod last_press;
 mod layouts;
 mod library;
 mod library_interface;

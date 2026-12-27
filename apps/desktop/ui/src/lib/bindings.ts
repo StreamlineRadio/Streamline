@@ -543,24 +543,22 @@ export type DragInput = DragInput_Serialize | DragInput_Deserialize;
 
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Deserialize = {
-	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
-	 *  in it. Always null on Linux and macOS, where the webview shows it.
-	 */
-	pressedAt?: PointerPlace | null,
+	/**  In the window that asks. Always null on Linux and macOS, where the webview shows a press. */
+	pointer?: Pointer | null,
 	/**  Null where the system can't tell, as under Wayland. */
 	keys?: HeldKeys | null,
+	/**  Of the main window, on Linux and macOS. Null when it saw none yet. */
+	lastPress?: LastPress | null,
 };
 
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Serialize = {
-	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
-	 *  in it. Always null on Linux and macOS, where the webview shows it.
-	 */
-	pressedAt: PointerPlace | null,
+	/**  In the window that asks. Always null on Linux and macOS, where the webview shows a press. */
+	pointer: Pointer | null,
 	/**  Null where the system can't tell, as under Wayland. */
 	keys: HeldKeys | null,
+	/**  Of the main window, on Linux and macOS. Null when it saw none yet. */
+	lastPress: LastPress | null,
 };
 
 export type EncoderError = 
@@ -815,6 +813,12 @@ export type InvalidField = {
 
 /**  Any JSON value. */
 export type Json = unknown;
+
+export type LastPress = 
+/**  With the main button, in the page or in a frame there. In CSS pixels from its top left. */
+{ kind: "inPage"; x: number; y: number } | 
+/**  It was another button, or a list or menu had the mouse since. */
+{ kind: "elsewhere" };
 
 /**
  *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
@@ -1277,12 +1281,17 @@ export type PathProblem =
 /**  A located file that is not of a kind the decoders play. */
 "notAudio";
 
-/**  A place in a window, in physical pixels from the top left of what the webview fills. */
-export type PointerPlace = {
+/**  Where the pointer is in a window, in physical pixels from the top left of what the webview fills. */
+export type Pointer = {
 	x: number,
 	y: number,
-	/**  Another window is over it, such as an open list of a `<select>` in this one. */
+	/**  Another window is over that place, such as an open list of a `<select>` in this one. */
 	isCovered: boolean,
+	/**
+	 *  The main mouse button is down for a press in this window. A finger or a pen is no mouse
+	 *  button.
+	 */
+	isPressed: boolean,
 };
 
 export type RefusedPath = {

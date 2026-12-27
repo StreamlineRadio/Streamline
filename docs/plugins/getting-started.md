@@ -45,7 +45,7 @@ The texts are only in English. For another language, copy `en.json` to a file su
 
 There is no licence in it. Choose one before you share the plugin.
 
-`sdk/examples` has two more plugins to look at. `hello-window` controls the decks from its window, and `hello-module` has no window.
+`sdk/examples` has three more plugins to look at. `hello-window` controls the decks from its window, `now-playing` shows the song that can be heard now without any logic of its own, and `hello-module` has no window.
 
 ## Building and packing
 

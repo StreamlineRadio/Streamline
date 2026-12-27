@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::gdk::ffi::GDK_BUTTON_RELEASE;
-use gtk::gdk::{BUTTON_PRIMARY, EventButton, EventType, ModifierType};
-use gtk::glib::Propagation;
+use gtk::gdk::{BUTTON_PRIMARY, Event, EventButton, EventType, ModifierType, Rectangle};
+use gtk::glib::{Propagation, Value};
 use gtk::prelude::*;
 use tauri::{Runtime, WebviewWindow};
 
@@ -19,8 +19,25 @@ use tauri::{Runtime, WebviewWindow};
 struct Press {
     event: EventButton,
     /// Only then the release may come late. It can get lost in other ways, such as when the screen
-    /// locks, and there a late one could click on a button that the user held.
+    /// locks or a right click opens a menu, and there a late one would click on what the user held.
     opened_list: bool,
+}
+
+/// Whether this very press opened the list, by the arguments of `show-option-menu`: the event that
+/// did it, which is NULL for the keyboard, and the place of the box.
+fn opens_list(press: &EventButton, arguments: &[Value]) -> bool {
+    let (Ok(Some(event)), Ok(place_of_box)) = (
+        arguments[2].get::<Option<Event>>(),
+        arguments[3].get::<Rectangle>(),
+    ) else {
+        return false;
+    };
+    let (x, y) = press.position();
+    event.button() == Some(BUTTON_PRIMARY)
+        && event.time() == press.time()
+        && place_of_box
+            .intersect(&Rectangle::new(x as i32, y as i32, 1, 1))
+            .is_some()
 }
 
 /// These run before the handlers of WebKit.
@@ -31,9 +48,9 @@ pub fn watch<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
 
         let press = Rc::clone(&last_press);
         // By name, because its event can be NULL, see `select_popup`.
-        webview.connect_local("show-option-menu", false, move |_| {
+        webview.connect_local("show-option-menu", false, move |arguments| {
             if let Some(press) = press.borrow_mut().as_mut() {
-                press.opened_list = true;
+                press.opened_list |= opens_list(&press.event, arguments);
             }
             Some(false.to_value())
         });

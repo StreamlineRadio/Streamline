@@ -265,5 +265,41 @@ describe('songs of a hostile module while the user does something else, in the r
 
 			await waitUntil('the window at its new place', async () => (await titleBar())[0] > x);
 		});
+
+		it('clicks on no button that the user held before, when the keyboard opened the list', async () => {
+			const held = await run<{ x: number; y: number }>(
+				`const button = document.createElement('button');
+				const box = document.createElement('select');
+				button.textContent = 'Stop';
+				box.append(new Option('one'), new Option('two'));
+				const place = document.createElement('div');
+				place.style.cssText = 'position: fixed; left: 800px; top: 100px; z-index: 9999';
+				place.append(button, box);
+				document.body.append(place);
+				window.box = box;
+				window.heard = [];
+				for (const type of ['pointerdown', 'pointerup', 'mouseup', 'click']) {
+					button.addEventListener(type, () => window.heard.push(type));
+				}
+				const { x, y } = button.getBoundingClientRect();
+				return { x: x + screenX + 8, y: y + screenY + 8 };`
+			);
+			// A right click opens a menu, and that has the mouse when the user lets go of both buttons.
+			await display.useMouse(
+				...['mousemove', held.x, held.y, 'mousedown', 1, 'sleep', 0.1],
+				...['mousedown', 3, 'sleep', 0.2, 'mouseup', 3, 'mouseup', 1, 'sleep', 0.2],
+				...['key', 'Escape', 'sleep', 0.3]
+			);
+			await run('window.box.focus(); return null;');
+			await display.useMouse(
+				...['key', 'Return', 'sleep', 0.3, 'key', 'Down', 'sleep', 0.1],
+				...['key', 'Return', 'sleep', 0.3]
+			);
+			assert.equal(await run<string>('return window.box.value;'), 'two');
+
+			await display.useMouse('mousemove', ...background, 'click', 1, 'sleep', 0.3);
+
+			assert.deepEqual(await run<string[]>('return window.heard;'), ['pointerdown']);
+		});
 	});
 });

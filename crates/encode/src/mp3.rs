@@ -35,12 +35,32 @@ pub struct Mp3Codec {
 }
 
 impl Mp3Codec {
-    /// An encoder for PCM in `format`. The sample rate picks the bitrates: MPEG-2 from 8 to 160
-    /// kbps up to 24 kHz, MPEG-1 from 32 to 320 kbps above.
+    /// An encoder of a stream, for PCM in `format`. The sample rate picks the bitrates: MPEG-2 from
+    /// 8 to 160 kbps up to 24 kHz, MPEG-1 from 32 to 320 kbps above.
     pub fn new(
         bitrate_kbps: u32,
         mode: BitrateMode,
         format: PcmFormat,
+    ) -> Result<Self, CodecError> {
+        Self::start(bitrate_kbps, mode, format, false)
+    }
+
+    /// Like [`Mp3Codec::new`], for one file. It starts with a silent frame, which the final header
+    /// turns into the LAME tag: the length of the audio, a table to seek with, and how much a player
+    /// has to skip at the start and the end to play the audio and nothing else.
+    pub fn for_file(
+        bitrate_kbps: u32,
+        mode: BitrateMode,
+        format: PcmFormat,
+    ) -> Result<Self, CodecError> {
+        Self::start(bitrate_kbps, mode, format, true)
+    }
+
+    fn start(
+        bitrate_kbps: u32,
+        mode: BitrateMode,
+        format: PcmFormat,
+        with_tag: bool,
     ) -> Result<Self, CodecError> {
         let bitrate = lame_bitrate(bitrate_kbps, format.sample_rate).ok_or_else(|| {
             CodecError(format!(
@@ -48,7 +68,7 @@ impl Mp3Codec {
                 format.sample_rate
             ))
         })?;
-        let lame = build(bitrate, mode, format).map_err(lame_error)?;
+        let lame = build(bitrate, mode, format, with_tag).map_err(lame_error)?;
         Ok(Self {
             lame,
             format,
@@ -93,12 +113,19 @@ impl Codec for Mp3Codec {
         out.append(&mut self.scratch);
         Ok(())
     }
+
+    fn final_header(&self) -> Option<Vec<u8>> {
+        let mut tag = Vec::with_capacity(self.lame.lame_tag_size());
+        self.lame.lame_tag_encode_to_vec(&mut tag)?;
+        Some(tag)
+    }
 }
 
 fn build(
     bitrate: Bitrate,
     mode: BitrateMode,
     format: PcmFormat,
+    with_tag: bool,
 ) -> Result<mp3lame_encoder::Encoder, BuildError> {
     let mut builder = Builder::new().ok_or(BuildError::NoMem)?;
     builder.set_num_channels(format.channels as u8)?;
@@ -106,8 +133,7 @@ fn build(
     // Without this LAME picks its own output rate for low bitrates, and resamples to it.
     builder.set_output_sample_rate(NonZeroU32::new(format.sample_rate))?;
     builder.set_brate(bitrate)?;
-    // The Xing/LAME tag only makes sense in a file LAME can seek back into.
-    builder.set_to_write_vbr_tag(false)?;
+    builder.set_to_write_vbr_tag(with_tag)?;
     if mode == BitrateMode::Variable {
         builder.set_vbr_mode(VbrMode::Abr)?;
         set_average_bitrate(&mut builder, bitrate)?;

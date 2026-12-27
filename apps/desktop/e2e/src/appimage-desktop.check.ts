@@ -80,6 +80,9 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		await user.screenshot('desktop-first-start');
 		const file = await plugin('een');
 		assert.equal(await user.run('xdg-mime', ['query', 'filetype', file]), PLUGIN_TYPE);
+		const icon = await user.run('gio', ['info', '--attributes=standard::icon', file]);
+		assert.match(icon, /standard::icon: com\.streamlineradio\.Streamline,/);
+		assert.doesNotMatch(icon, /application-x-generic/);
 		assert.equal(await defaultApp(), ENTRY);
 		await user.run('desktop-file-validate', [user.entry]);
 	});

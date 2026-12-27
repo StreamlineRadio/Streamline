@@ -132,7 +132,7 @@ impl Registration {
             entry_file: applications.join(format!("{identifier}.desktop")),
             entry,
             type_file: mime.join(format!("packages/{identifier}.xml")),
-            file_type: type_definition(),
+            file_type: type_definition(identifier),
             icon_file: icons.join(format!("{identifier}.png")),
             icon: ICON,
             applications,
@@ -197,7 +197,10 @@ fn write(file: &Path, content: &[u8]) -> io::Result<()> {
 
 /// A `.slplugin` is a zip, and the type says so. Otherwise a program that looks at the content of a
 /// file and not only at its name takes it for any other zip.
-fn type_definition() -> String {
+///
+/// The icon is there twice, because GTK 4 takes the generic icon of the theme of the user before the
+/// icon of an app, which is in no theme. Files in Debian 12 and Ubuntu 24.04 would show a blank page.
+fn type_definition(icon: &str) -> String {
     let names: String = MESSAGE_FILES
         .iter()
         .map(|(language, _)| {
@@ -215,6 +218,8 @@ fn type_definition() -> String {
          <mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n\
          \t<mime-type type=\"{PLUGIN_TYPE}\">\n\
          {names}\
+         \t\t<icon name=\"{icon}\"/>\n\
+         \t\t<generic-icon name=\"{icon}\"/>\n\
          \t\t<sub-class-of type=\"application/zip\"/>\n\
          \t\t<glob pattern=\"*.slplugin\"/>\n\
          \t</mime-type>\n\
@@ -422,6 +427,9 @@ mod tests {
         assert!(file_type.contains(r#"<glob pattern="*.slplugin"/>"#));
         assert!(file_type.contains("<comment>Streamline plugin</comment>"));
         assert!(file_type.contains(r#"<comment xml:lang="nl">Streamline-plugin</comment>"#));
+        // Without this a file manager looks for an icon with the name of the type.
+        assert!(file_type.contains(r#"<icon name="com.streamlineradio.Streamline"/>"#));
+        assert!(file_type.contains(r#"<generic-icon name="com.streamlineradio.Streamline"/>"#));
         let icon = fs::read(desktop.data.path().join(ICON_FILE)).unwrap();
         assert_eq!(icon, ICON);
     }

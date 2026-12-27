@@ -15,7 +15,19 @@ GitHub builds it in the workflow `Linux bundle`, on PRs that change the packagin
 
 An AppImage mounts itself with FUSE. The desktop versions of Debian and Ubuntu have what it needs, `fusermount3` from the package `fuse3`. Ubuntu 24.04 no longer has the older `libfuse2`, which many AppImages ask for. This one doesn't need it.
 
-On a system without FUSE you can still try it from a terminal with `./Streamline_*.AppImage --appimage-extract-and-run`. That unpacks everything into a temporary folder and removes it at the end. Don't use it next to a Streamline that already runs that way: the second one removes the folder of the first.
+On a system without FUSE you can still start it, from a terminal with `./Streamline_*.AppImage --appimage-extract-and-run`. That unpacks everything into a folder in `/tmp`, which takes about 370 MB, and removes it at the end. Don't use it next to a Streamline that already runs that way: the second one removes the folder of the first.
+
+After such a start, the menu and `.slplugin` files start Streamline this way too, until you start it normally again. They leave the folder in `/tmp`, because a Streamline that already runs may need it. With Streamline closed you can remove it: `rm -r /tmp/appimage_extracted_*`.
+
+## Before you start another version
+
+The AppImage uses the same library, settings and plugins as every other Streamline on your account, in `~/.local/share/com.streamlineradio.Streamline` (or in `$XDG_DATA_HOME`). When a newer version changes the database, that goes one way: an older Streamline then stops at the start, before it shows a window. So close Streamline and copy the folder first:
+
+```bash
+cp -a ~/.local/share/com.streamlineradio.Streamline ~/streamline-before-the-test
+```
+
+To go back, close Streamline and put the copy in its place. Without a copy there is still the backup that Streamline makes before it changes the database, next to it as `streamline.db.v<number>.bak`. Remove `streamline.db-wal` and `streamline.db-shm` if they are there, and rename the backup with the highest number to `streamline.db`. You lose what you changed after the backup.
 
 ## What it needs from your system
 
@@ -37,7 +49,7 @@ At the start the AppImage makes `.slplugin` files open in it. It writes these fi
 
 Then it has your system read them, with `update-mime-database` and `update-desktop-database`. Those two keep their own files in `mime` and `applications`. They come from the packages `shared-mime-info` and `desktop-file-utils`, which a desktop has.
 
-It writes them again only when something changed: you moved the AppImage, you started another version, or one of the files is gone. If you chose another program for `.slplugin` files, that choice stays. When it can't write the files, there is a line about it in the log and Streamline starts as usual.
+It writes them again only when something changed: you moved the AppImage, you started one that writes other files, or one of the files is gone. If you chose another program for `.slplugin` files, that choice stays. When it can't write the files, there is a line about it in the log and Streamline starts as usual.
 
 A development build never writes them.
 
@@ -48,19 +60,19 @@ update-mime-database ~/.local/share/mime
 update-desktop-database ~/.local/share/applications
 ```
 
-Your library, settings and plugins are in `~/.local/share/com.streamlineradio.Streamline`, the same folder that every Streamline on your account uses.
-
 ## Building it
 
 `tools/appimage/build.sh` builds it into `target/release/bundle/appimage`. An AppImage runs on systems as old as the one it was built on, so the workflow builds it in a container with Debian 12. One that you build on a newer system is only for that system and newer ones. The packages that the build needs are in `.github/workflows/linux-bundle.yml`.
 
-| File                             | What it does                                                                                        |
-| -------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `tools/appimage/build.sh`        | Gets the tools and has the Tauri bundler make the AppImage                                          |
-| `tools/appimage/pack.sh`         | The last step of the bundler: adds PipeWire and the licenses, and packs the file                    |
-| `tools/appimage/AppRun`          | Starts Streamline, and keeps the environment of your system for the programs that Streamline starts |
-| `tools/appimage/check.sh`        | Checks the AppImage on a clean system in the workflow                                               |
-| `tools/appimage/tauri.conf.json` | The settings of the bundler                                                                         |
+| File                              | What it does                                                                                        |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `tools/appimage/build.sh`         | Gets the tools and has the Tauri bundler make the AppImage                                          |
+| `tools/appimage/pack.sh`          | The last step of the bundler: adds PipeWire and the licenses, and packs the file                    |
+| `tools/appimage/AppRun`           | Starts Streamline, and keeps the environment of your system for the programs that Streamline starts |
+| `tools/appimage/check.sh`         | Checks the AppImage on a clean system in the workflow                                               |
+| `tools/appimage/tool-notices.txt` | The licenses and the sources of AppRun and the runtime                                              |
+| `scripts/third-party-notices.ts`  | Collects the licenses of the crates and the npm packages                                            |
+| `tools/appimage/tauri.conf.json`  | The settings of the bundler                                                                         |
 
 `build.sh` checks the SHA-256 of every tool it downloads: AppRun, linuxdeploy, appimagetool and the runtime at the start of the AppImage. The build stops when the bundler gets a tool that isn't in that list. The packages of Debian aren't pinned: they are the ones that Debian 12 has on the day of the build, and apt checks their signatures. The container is `debian:12`, without a digest, for the same reason.
 
@@ -68,6 +80,13 @@ The workflow starts the AppImage on Debian 12, Ubuntu 24.04 and Ubuntu 26.04. It
 
 ## Licenses
 
-Streamline is AGPL-3.0-only. The libraries in the AppImage are unchanged packages of Debian. The list, with the version and the source package of each, is `usr/share/doc/streamline/bundled-packages.txt` in the AppImage, and the license of each is in `usr/share/doc/<package>/copyright`. The build log shows the list too.
+Streamline is AGPL-3.0-only. What comes with it, and where that is written down in the AppImage, in `usr/share/doc`:
+
+- The libraries come from packages of Debian. `streamline/bundled-packages.txt` has the version and the source package of each, and `<package>/copyright` the license. Texts that a license file refers to are in `usr/share/common-licenses`. The build log shows the list too.
+- The Rust crates are in `streamline/rust-crates.txt`, and the Rust standard library in `streamline/COPYRIGHT-library.html`.
+- The npm packages in the UI are in `streamline/npm-packages.md`.
+- AppRun, the GTK script of linuxdeploy and the runtime at the start of the AppImage are in `streamline/tool-notices.txt`, with their sources.
+
+The build changes the Debian libraries in two ways. linuxdeploy strips the debug symbols and sets the RUNPATH, so that a library finds the others in the AppImage. The Tauri bundler replaces `/usr` in the WebKitGTK libraries by `././`, so that WebKitGTK finds its own programs there. The source code is Debian's: look up the source package and version from the list at [snapshot.debian.org](https://snapshot.debian.org), which keeps every version. The crates and npm packages are unchanged, and their versions are in `Cargo.lock` and `pnpm-lock.yaml`.
 
 To look inside, run `./Streamline_*.AppImage --appimage-extract`. It unpacks everything into the folder `squashfs-root`.

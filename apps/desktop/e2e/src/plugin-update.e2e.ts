@@ -131,10 +131,20 @@ describe('updating and removing a plugin', () => {
 		await dialogIsGone();
 		await pageIsOf(version);
 	};
-	const chooseToRemove = async (name: string) => {
+	const openList = async () => {
 		await press('Settings', MENU_ITEM);
-		await press('Remove plugin', MENU_ITEM);
-		await press(name, MENU_ITEM);
+		await press('Plugins…', MENU_ITEM);
+		return dialogSays('Part of Streamline');
+	};
+	/** The list is back after the question. */
+	const closeList = async () => {
+		await dialogSays('Part of Streamline');
+		await press('Close');
+		await dialogIsGone();
+	};
+	const chooseToRemove = async (moduleId: string) => {
+		await openList();
+		await app.ui.click(`[data-control="remove ${moduleId}"] button`);
 		return dialogSays('Do you want to remove this plugin?');
 	};
 	const install = async (name: string, done: string) => {
@@ -296,7 +306,7 @@ describe('updating and removing a plugin', () => {
 		await app.ui.resizeWindow(800, 300);
 		test.after(() => app.ui.resizeWindow(1280, 800));
 
-		await chooseToRemove('Jingles');
+		await chooseToRemove(JINGLES);
 
 		// The browser scrolls to what has the focus a moment later.
 		await sleep(300);
@@ -309,18 +319,18 @@ describe('updating and removing a plugin', () => {
 			[0, true]
 		);
 		await press('Cancel');
-		await dialogIsGone();
+		await closeList();
 	});
 
 	it('removes a plugin, whose window waits in its place until it is installed again', async () => {
 		const windowBefore = await placesOf(WINDOW);
-		const asked = await chooseToRemove('Jingles');
+		const asked = await chooseToRemove(JINGLES);
 		assert.match(asked, /Its windows stay where they are, with nothing in them\./);
 		assert.equal(await run('return document.activeElement.innerText.trim();'), 'Cancel');
 
 		await press('Remove');
 
-		await dialogIsGone();
+		await closeList();
 		await waitUntil('the empty window', async () => (await textOf(WINDOW)).includes(PLACEHOLDER));
 		assert.deepEqual(await placesOf(WINDOW), windowBefore);
 		assert.deepEqual(await copies(), []);
@@ -332,10 +342,10 @@ describe('updating and removing a plugin', () => {
 	});
 
 	it('forgets the settings when the user wants that, also after a restart', async () => {
-		await chooseToRemove('Jingles');
+		await chooseToRemove(JINGLES);
 		await app.ui.click(`${DIALOG} input[type="checkbox"]`);
 		await press('Remove');
-		await dialogIsGone();
+		await closeList();
 		assert.equal(await settingsJson(), '{}');
 
 		await app.stop();
@@ -352,21 +362,14 @@ describe('updating and removing a plugin', () => {
 		await install('worker.slplugin', 'It has no window and works in the background.');
 
 		assert.match(
-			await chooseToRemove('Worker'),
+			await chooseToRemove(WORKER),
 			/It works in the background now, and stops at once\./
 		);
 
 		await press('Remove');
 
-		await dialogIsGone();
+		await dialogSays('You have no plugins installed.');
 		assert.deepEqual(await copies(), []);
-		await press('Settings', MENU_ITEM);
-		assert.equal(
-			await run<boolean>(
-				`return [...document.querySelectorAll('[role="menuitem"]')]
-					.find((entry) => entry.innerText.trim() === 'Remove plugin').disabled;`
-			),
-			true
-		);
+		await closeList();
 	});
 });

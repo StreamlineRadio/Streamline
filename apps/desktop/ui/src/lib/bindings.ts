@@ -310,6 +310,12 @@ export const commands = {
 	 * user closes one or when its time is over.
 	 */
 	moduleMessageClose: (moduleId: string, messageId: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_message_close", { moduleId, messageId }, options),
+	/** Looks in the plugin folder for what the user can still install from there. */
+	pluginFolderFiles: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin_folder_files", undefined, options),
+	/** Opens the window that installs this file of the plugin folder. */
+	pluginFolderInstall: (file: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_install", { file }, options),
+	/** Opens the folder that the user puts plugins in. It is made first when it isn't there yet. */
+	pluginFolderOpen: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_open", undefined, options),
 	/** Lets the user pick a plugin, and opens the window for it. */
 	pluginInstallPick: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_pick", undefined, options),
 	/** The user agrees to install the plugin that the window shows. */
@@ -1129,6 +1135,53 @@ export type LibrarySortDirection = "ascending" | "descending";
 /**  What "Sort all" sorts by. */
 export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
 
+/**  A module in the list of plugins: what it is, what the user can switch of it and how it does. */
+export type ListedModule = ListedModule_Serialize | ListedModule_Deserialize;
+
+/**  A module in the list of plugins: what it is, what the user can switch of it and how it does. */
+export type ListedModule_Deserialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. Only of a plugin, once it was read here. */
+	name?: { [key in string]: string } | null,
+	/**  Only of a plugin. A built-in module has that of the app. */
+	version?: string | null,
+	/**
+	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
+	 *  known.
+	 */
+	hasWindows: boolean,
+	/**  In all its windows together: one that is stopped goes first. */
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stop?: ModuleStop_Deserialize | null,
+};
+
+/**  A module in the list of plugins: what it is, what the user can switch of it and how it does. */
+export type ListedModule_Serialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. Only of a plugin, once it was read here. */
+	name: { [key in string]: string } | null,
+	/**  Only of a plugin. A built-in module has that of the app. */
+	version: string | null,
+	/**
+	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
+	 *  known.
+	 */
+	hasWindows: boolean,
+	/**  In all its windows together: one that is stopped goes first. */
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stop: ModuleStop_Serialize | null,
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
@@ -1248,29 +1301,29 @@ export type ModuleStatus =
 /**  The user turned the module off. */
 "off";
 
-/**  What the user can switch of a module. */
-export type ModuleSwitch = ModuleSwitch_Serialize | ModuleSwitch_Deserialize;
+/**  Why a module is stopped. */
+export type ModuleStop = ModuleStop_Serialize | ModuleStop_Deserialize;
 
-/**  What the user can switch of a module. */
-export type ModuleSwitch_Deserialize = {
-	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
-	builtIn: boolean,
-	enabled: boolean,
-	/**  Its windows are away while it runs on. */
-	hidden: boolean,
-	/**  By language. Only of a plugin, once it was read here. */
-	name?: { [key in string]: string } | null,
+/**  Why a module is stopped. */
+export type ModuleStop_Deserialize = {
+	reason: StopReason,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface?: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule?: string | null,
+	/**  It still runs in another of its windows. */
+	runsOn: boolean,
 };
 
-/**  What the user can switch of a module. */
-export type ModuleSwitch_Serialize = {
-	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
-	builtIn: boolean,
-	enabled: boolean,
-	/**  Its windows are away while it runs on. */
-	hidden: boolean,
-	/**  By language. Only of a plugin, once it was read here. */
-	name: { [key in string]: string } | null,
+/**  Why a module is stopped. */
+export type ModuleStop_Serialize = {
+	reason: StopReason,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule: string | null,
+	/**  It still runs in another of its windows. */
+	runsOn: boolean,
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */

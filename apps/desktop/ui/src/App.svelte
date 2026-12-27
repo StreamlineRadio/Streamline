@@ -6,9 +6,9 @@
 	import {
 		commands,
 		type AudioHost,
+		type ListedModule_Serialize as ListedModule,
 		type ModuleInstance,
 		type ModuleMessages as MessagesOfModule,
-		type ModuleSwitch_Serialize as ModuleSwitch,
 		type OpenDialog,
 		type OpenInstall_Serialize as OpenInstall,
 		type OpenToast,
@@ -30,7 +30,9 @@
 	import { pluginSettings } from './modules/plugin-settings';
 	import { m } from './paraglide/messages.js';
 	import InstallPlugin from './plugins/InstallPlugin.svelte';
+	import { PluginList } from './plugins/plugin-list.svelte';
 	import { PluginRemoval } from './plugins/plugin-removal.svelte';
+	import PluginsDialog from './plugins/PluginsDialog.svelte';
 	import RemovePlugin from './plugins/RemovePlugin.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
@@ -71,8 +73,8 @@
 		store.state('host', 'streamline:settings@1')?.['library.checkAllMediaAtStart'] === true
 	);
 
-	const moduleSwitches = $derived(
-		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
+	const listedModules = $derived(
+		store.state('host', 'streamline:modules@1')?.modules as Record<string, ListedModule> | undefined
 	);
 
 	/** Of every plugin that is loaded and has something to set, by module id. */
@@ -82,33 +84,24 @@
 	const settingsOfPlugins = $derived(
 		new Map(Object.entries(settingsForms).map(([id, form]) => [id, pluginSettings(form)]))
 	);
-	/** The plugins without a window, which have no gear for their settings. */
-	const backgroundModules = $derived(
-		Object.entries(settingsForms)
-			.filter(([, { isHeadless }]) => isHeadless)
-			.map(([moduleId, { name }]) => ({ moduleId, name: inLanguageOfApp(name) }))
-			.sort((first, second) => first.name.localeCompare(second.name))
-	);
-	/** The one of those whose settings are open. */
-	let openModuleId = $state<string>();
-	const openModule = $derived(backgroundModules.find(({ moduleId }) => moduleId === openModuleId));
+	/** The list of plugins while it is open, also when another dialog is in its place. */
+	let pluginList = $state.raw<PluginList>();
 
-	const plugins = $derived(
-		Object.entries(moduleSwitches ?? {})
-			.filter(([, { builtIn }]) => !builtIn)
-			.map(([moduleId, { name }]) => ({ moduleId, name: name ? inLanguageOfApp(name) : moduleId }))
-			.sort((first, second) => first.name.localeCompare(second.name))
-	);
-	/** The one that the user is asked about, also while it is no longer one of `plugins`. */
+	const nameOf = (moduleId: string) => {
+		const name = listedModules?.[moduleId]?.name;
+		return name ? inLanguageOfApp(name) : moduleId;
+	};
+	/** A plugin without a window, whose settings are open from the list. */
+	let openModuleId = $state<string>();
+	const openForm = $derived(openModuleId === undefined ? undefined : settingsForms[openModuleId]);
+
+	/** The one that the user is asked about, also while it is no longer one of the modules. */
 	let removal = $state.raw<PluginRemoval>();
 	function askToRemove(moduleId: string) {
-		const plugin = plugins.find((plugin) => plugin.moduleId === moduleId);
-		removal =
-			plugin &&
-			new PluginRemoval(moduleId, plugin.name, (keepsData) => {
-				windowManager?.pluginRemoved(moduleId, keepsData);
-				removal = undefined;
-			});
+		removal = new PluginRemoval(moduleId, nameOf(moduleId), (keepsData) => {
+			windowManager?.pluginRemoved(moduleId, keepsData);
+			removal = undefined;
+		});
 	}
 	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
 
@@ -120,14 +113,14 @@
 
 	// One that is turned off takes its settings along, and doesn't open them when it comes back.
 	$effect(() => {
-		if (!openModule) openModuleId = undefined;
+		if (!openForm) openModuleId = undefined;
 	});
 
 	/** No window shows before the host said what is off, or some would come and go at the start. */
 	function isShown({ moduleId }: { moduleId: string }) {
-		if (!moduleSwitches) return false;
-		const moduleSwitch = moduleSwitches[moduleId];
-		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
+		if (!listedModules) return false;
+		const listed = listedModules[moduleId];
+		return !listed || (listed.enabled && !listed.hidden);
 	}
 
 	/**
@@ -173,11 +166,8 @@
 		{snapWindows}
 		{dmabufRenderer}
 		{version}
-		{backgroundModules}
-		{plugins}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
-		onopensettings={(moduleId) => (openModuleId = moduleId)}
-		onremoveplugin={askToRemove}
+		onopenplugins={() => (pluginList = new PluginList())}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
@@ -225,15 +215,15 @@
 {#snippet pageInSettings(windowId: string, moduleId: string, settings: PageSettings)}
 	<ModuleWindow {windowId} {moduleId} {store} {settings} />
 {/snippet}
-{#if openModule && windowManager}
-	{@const { moduleId, name } = openModule}
-	{@const pageHeight = settingsForms[moduleId].pageHeight}
+{#if openModuleId && openForm && windowManager}
+	{@const moduleId = openModuleId}
+	{@const { pageHeight } = openForm}
 	{#snippet pageContent(settings: PageSettings)}
 		{@render pageInSettings(moduleId, moduleId, settings)}
 	{/snippet}
 	{#key moduleId}
 		<WindowSettings
-			windowTitle={name}
+			windowTitle={inLanguageOfApp(openForm.name)}
 			settings={shownSettings(settingsOfPlugins.get(moduleId) ?? [], {
 				window: '{}',
 				defaults: windowManager.defaultsOf(moduleId),
@@ -246,8 +236,8 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
-<!-- One question at a time, and one of the app goes first. Next to each other they would share the
-focus and the keys. -->
+<!-- One dialog at a time, and a question of the app goes first. Next to each other they would share the
+focus and the keys. The list of plugins is last: it is where the user came from. -->
 {#if openDialogs.length === 0}
 	{#if removal}
 		<RemovePlugin
@@ -262,11 +252,26 @@ focus and the keys. -->
 				install={openInstall}
 				{onAir}
 				isOff={!!openInstall.plugin &&
-					moduleSwitches?.[openInstall.plugin.moduleId]?.enabled === false}
+					listedModules?.[openInstall.plugin.moduleId]?.enabled === false}
 				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
-				onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+				onopenwindow={async (moduleId, size) => {
+					await windowManager?.openWindow(moduleId, size);
+					// The list would be back in front of that window.
+					pluginList = undefined;
+				}}
 			/>
 		{/key}
+	{:else if pluginList && listedModules && !openForm}
+		<PluginsDialog
+			list={pluginList}
+			modules={listedModules}
+			appVersion={version}
+			hasWindowOf={(moduleId) => windowManager?.hasWindowOf(moduleId) ?? false}
+			hasSettings={(moduleId) => settingsForms[moduleId]?.isHeadless ?? false}
+			onopensettings={(moduleId) => (openModuleId = moduleId)}
+			onremove={askToRemove}
+			onclose={() => (pluginList = undefined)}
+		/>
 	{/if}
 {/if}
 <DialogHost dialogs={openDialogs} />

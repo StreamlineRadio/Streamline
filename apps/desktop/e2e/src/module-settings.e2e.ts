@@ -35,7 +35,9 @@ const PAGE_THAT_HANGS = 'export const mount = () => new Promise(() => {});';
 /** The app waits 10 seconds for such a page. */
 const SLOW_TIMEOUT_MS = 20_000;
 
-const DIALOG = '[role="dialog"]';
+/** The list of plugins, which is back after the settings of one without a window. */
+const LIST = '[role="dialog"]:has([data-control])';
+const DIALOG = '[role="dialog"]:not(:has([data-control]))';
 const PAGE = `${DIALOG} iframe`;
 const CLOSE = `${DIALOG} button[title="Close"]`;
 
@@ -258,14 +260,25 @@ describe('the settings of modules, in the real app', () => {
 		await waitUntil('the dialog', () => isThere(DIALOG));
 		await dialogsArePlaced(app.ui);
 	};
-	const openLogger = async () => {
+	const openList = async () => {
 		await app.ui.click('[data-testid="menu-settings"]');
-		await app.ui.click('[data-testid="menu-settings-background-modules"]');
-		await waitUntil('its name', () =>
-			isThere(`[data-testid="menu-settings-background-modules-${LOGGER}"]`)
-		);
-		await app.ui.click(`[data-testid="menu-settings-background-modules-${LOGGER}"]`);
+		await app.ui.click('[data-testid="menu-settings-plugins"]');
+		await waitUntil('the list of plugins', () => isThere(LIST));
+	};
+	const openFromList = async (moduleId: string) => {
+		await openList();
+		await app.ui.click(`[data-control="settings ${moduleId}"] button`);
 		await waitUntil('the dialog', () => isThere(DIALOG));
+	};
+	/** With the focus on the button that opened the settings. */
+	const closeList = async (moduleId: string) => {
+		const opener = `[data-control="settings ${moduleId}"] button:focus`;
+		await waitUntil('the list to be back', () => isThere(opener));
+		await app.ui.press(KEYS.escape);
+		await waitUntil('the list to close', async () => !(await isThere(LIST)));
+	};
+	const openLogger = async () => {
+		await openFromList(LOGGER);
 		await dialogsArePlaced(app.ui);
 	};
 	const dialogIsGone = () => waitUntil('the dialog to close', async () => !(await isThere(DIALOG)));
@@ -404,7 +417,7 @@ describe('the settings of modules, in the real app', () => {
 	});
 
 	afterEach(async () => {
-		if (!(await isThere(DIALOG))) return;
+		if (!(await isThere('[role="dialog"]'))) return;
 		await app.ui.reload();
 		await ignoreFocusLossOfTheSystem(app);
 		await waitUntil('the windows', () =>
@@ -435,7 +448,7 @@ describe('the settings of modules, in the real app', () => {
 		);
 	});
 
-	it('of one without a window open from the Settings menu, and reach its logic', async () => {
+	it('of one without a window open from the list of plugins, and reach its logic', async () => {
 		const before = await measureApp();
 		await openLogger();
 		await pageIsThere();
@@ -449,16 +462,18 @@ describe('the settings of modules, in the real app', () => {
 		assert.deepEqual(await defaultsOf(LOGGER), { titles: false, color: 'blue' });
 		await press(CLOSE);
 		await dialogIsGone();
+		await closeList(LOGGER);
 		assert.deepEqual(await measureApp(), before);
 	});
 
-	it('of one without a window give the focus back to the menu that opened them', async () => {
+	it('of one without a window give the focus back to the list, and that to the menu', async () => {
 		await openLogger();
 		await pageIsThere();
 
 		await app.ui.press(KEYS.escape);
 
 		await dialogIsGone();
+		await closeList(LOGGER);
 		await waitUntil('the title of the menu', async () => (await inFocus()) === 'Settings');
 		await app.ui.press(KEYS.enter);
 		await waitUntil('the menu', () => isThere('[role="menu"]'));
@@ -498,6 +513,7 @@ describe('the settings of modules, in the real app', () => {
 			await typeColor('blue');
 			await press(CLOSE);
 			await dialogIsGone();
+			await closeList(LOGGER);
 
 			await waitForSetting(LOGGER, 'color', 'blue');
 			await waitUntil('the last color on disk', async () => {
@@ -635,6 +651,7 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal(await roleInFocus(), 'switch');
 			await press(CLOSE);
 			await dialogIsGone();
+			await closeList(LOGGER);
 		});
 
 		it('passes the keys on: Tab goes through that part, and Escape closes the dialog', async () => {
@@ -903,42 +920,25 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal((await readIn(LOGGER)).titles, false);
 		});
 
-		it('open from the menu of the smallest app, also of a module with the longest name', async () => {
-			const entryOf = (moduleId: string) =>
-				`[data-testid="menu-settings-background-modules-${moduleId}"]`;
+		it('open from the list in the smallest app, also of a module with the longest name', async () => {
 			const heightOfHeader = async () =>
 				(await placeOf(`${DIALOG} button[title="Sluiten"]`)).y - (await placeOf(DIALOG)).y;
-			const openFromMenu = async (moduleId: string) => {
-				await app.ui.click('[data-testid="menu-settings"]');
-				await app.ui.click('[data-testid="menu-settings-background-modules"]');
-				await waitUntil('the names', () => isThere(entryOf(moduleId)));
-				const outside = await run<string[]>(
-					`const menu = document.querySelector('[data-level="sub"]');
-					const { left, right, top, bottom } = menu.getBoundingClientRect();
-					return [
-						left < 0 && 'left', right > window.innerWidth && 'right',
-						top < 0 && 'top', bottom > window.innerHeight && 'bottom',
-						menu.scrollWidth > menu.clientWidth && 'scrolls sideways'
-					].filter(Boolean);`
-				);
-				assert.deepEqual(outside, []);
-				await app.ui.click(entryOf(moduleId));
-				await waitUntil('the dialog', () => isThere(DIALOG));
-			};
 			await resizeApp(SMALL_WINDOW);
 			try {
-				await openFromMenu(LOGGER);
+				await openFromList(LOGGER);
 				const height = await heightOfHeader();
 				await app.ui.press(KEYS.escape);
 				await dialogIsGone();
+				await closeList(LOGGER);
 
-				await openFromMenu(LONG_NAME);
+				await openFromList(LONG_NAME);
 
 				assert.equal(await heightOfHeader(), height);
 				const { tooWide } = await measureSmallDialog();
 				assert.equal(tooWide, false);
 				await app.ui.press(KEYS.escape);
 				await dialogIsGone();
+				await closeList(LONG_NAME);
 			} finally {
 				await resizeApp(NORMAL_WINDOW);
 			}

@@ -7,6 +7,13 @@ export const isLeftOver = (event: MouseEvent) => event.detail > 1;
 export const focusInPlace = (button: HTMLButtonElement | undefined) =>
 	button?.focus({ preventScroll: true });
 
+/** The same, also when the question comes from a menu: WebKit then still scrolls to the button after
+this. Only `scrollTo` calls that off, also when the dialog is at its top. */
+export function takeFocus(button: HTMLButtonElement) {
+	focusInPlace(button);
+	requestAnimationFrame(() => button.closest('[role="dialog"]')?.scrollTo(0, 0));
+}
+
 export function dropHeldKey(event: KeyboardEvent) {
 	if (event.repeat && event.key === 'Enter') event.preventDefault();
 }

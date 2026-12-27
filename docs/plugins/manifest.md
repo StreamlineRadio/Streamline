@@ -6,7 +6,7 @@ This page covers two parts of a plugin's `manifest.toml`: the settings the app s
 
 Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. A change is saved at once.
 
-The user opens the dialog with the gear in the title bar of your window. For a module without a window it is in the Settings menu, under "Modules without a window".
+The user opens the dialog with the gear in the title bar of your window. For a module without a window it is behind the gear in the list of plugins, under "Plugins…" in the Settings menu.
 
 ```toml
 [[settings]]

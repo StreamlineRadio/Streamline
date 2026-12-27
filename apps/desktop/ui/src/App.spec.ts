@@ -3,7 +3,10 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
-import type { ModuleSwitch, SettingsForm_Serialize as SettingsForm } from './lib/bindings';
+import type {
+	ListedModule_Serialize as ListedModule,
+	SettingsForm_Serialize as SettingsForm
+} from './lib/bindings';
 import { overwriteGetLocale } from './paraglide/runtime.js';
 import { WindowModel } from './windows/window-model.svelte';
 
@@ -25,6 +28,8 @@ const {
 	libraryCheck,
 	layoutSave,
 	layoutUpdateInstance,
+	moduleSetEnabled,
+	pluginFolderFiles,
 	pluginInstallClose,
 	pluginNeededBy,
 	pluginRemove,
@@ -51,6 +56,8 @@ const {
 	libraryCheck: vi.fn(async () => null),
 	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
+	moduleSetEnabled: vi.fn(async () => true),
+	pluginFolderFiles: vi.fn(async () => []),
 	pluginInstallClose: vi.fn(async () => null),
 	pluginNeededBy: vi.fn(async () => []),
 	pluginRemove: vi.fn(async () => null),
@@ -80,6 +87,8 @@ vi.mock('./lib/bindings', () => ({
 		libraryCheck,
 		layoutSave,
 		layoutUpdateInstance,
+		moduleSetEnabled,
+		pluginFolderFiles,
 		pluginInstallClose,
 		pluginNeededBy,
 		pluginRemove,
@@ -119,19 +128,23 @@ const deckLayout = {
 	]
 };
 
-const switches = (modules: Record<string, ModuleSwitch>) => ({
+/** The names have Unicode isolates around them. */
+const settingsOf = (name: string) => `Settings of \u2068${name}\u2069`;
+const REMOVE_JINGLES = 'Remove \u2068Jingles\u2069…';
+
+const listing = (modules: Record<string, Partial<ListedModule>>) => ({
 	instance: 'host',
 	interface: 'streamline:modules@1',
 	state: { modules }
 });
 
 /** The host always has them in a snapshot. Until the app has them it shows no window. */
-function withModuleSwitches(message: unknown) {
+function withListedModules(message: unknown) {
 	const { kind, entries } = message as { kind: string; entries?: { interface: string }[] };
 	if (kind !== 'snapshot' || entries?.some((entry) => entry.interface === 'streamline:modules@1')) {
 		return message;
 	}
-	return { ...(message as object), entries: [...(entries ?? []), switches({})] };
+	return { ...(message as object), entries: [...(entries ?? []), listing({})] };
 }
 
 describe('App', () => {
@@ -148,7 +161,7 @@ describe('App', () => {
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
 			const onmessage = (messages: unknown[]) =>
-				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live: [] });
+				onUpdate.onmessage({ messages: messages.map(withListedModules), live: [] });
 			subscriptions.push([{ onmessage }]);
 			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries: [] }]);
 		});
@@ -339,7 +352,7 @@ describe('App', () => {
 		const switchTo = async (seq: number, enabled: boolean, hidden: boolean) => {
 			const modules = { 'com.alice.jingles': { builtIn: false, enabled, hidden } };
 			subscriptions[0][0].onmessage([
-				{ kind: 'patch', epoch: 1, seq, ...switches({}), changes: { modules } }
+				{ kind: 'patch', epoch: 1, seq, ...listing({}), changes: { modules } }
 			]);
 			await tick();
 		};
@@ -709,7 +722,15 @@ describe('App', () => {
 		const show = (settings: Record<string, SettingsForm>) => ({
 			instance: 'host',
 			interface: 'streamline:modules@1',
-			state: { modules: {}, settings }
+			state: {
+				modules: Object.fromEntries(
+					Object.entries(settings).map(([moduleId, { name, isHeadless }]) => [
+						moduleId,
+						{ builtIn: false, enabled: true, hidden: false, name, hasWindows: !isHeadless }
+					])
+				),
+				settings
+			}
 		});
 
 		async function openWith(settings: Record<string, SettingsForm>) {
@@ -736,10 +757,11 @@ describe('App', () => {
 			await fireEvent.change(field());
 		}
 		const applyButtons = () => screen.queryAllByRole('button', { name: /default|all windows/ });
-		const settingsMenu = async () => {
+		const openFromList = async (name: string) => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
-			const entry = screen.getByRole('menuitem', { name: 'Modules without a window' });
-			await fireEvent.click(entry);
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Plugins…' }));
+			await fireEvent.click(screen.getByRole('button', { name: settingsOf(name) }));
+			return screen.findByRole('dialog', { name: 'Settings' });
 		};
 
 		afterEach(() => overwriteGetLocale(() => 'en'));
@@ -774,15 +796,13 @@ describe('App', () => {
 			expect(field()).toHaveValue('25');
 		});
 
-		it('of one without a window open from the Settings menu, in front of the whole app', async () => {
+		it('of one without a window open from the list of plugins, which is back after them', async () => {
 			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
 			await openWith({ [NOTES]: form(), [LOGGER]: logger });
-			await settingsMenu();
-			expect(screen.queryByRole('menuitem', { name: 'Notes' })).not.toBeInTheDocument();
 
-			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
+			const dialog = await openFromList('Logger');
 
-			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			expect(screen.getAllByRole('dialog')).toEqual([dialog]);
 			expect(dialog).toHaveTextContent('Logger');
 			expect(dialog.closest('[data-modal]')).not.toBeNull();
 			expect(applyButtons()).toEqual([]);
@@ -791,15 +811,19 @@ describe('App', () => {
 			await vi.waitFor(() => expect(field()).toHaveValue('25'));
 
 			await fireEvent.keyDown(window, { key: 'Escape' });
-			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			const list = screen.getByRole('dialog', { name: 'Plugins' });
+			expect(screen.getAllByRole('dialog')).toEqual([list]);
+			expect(within(list).getByRole('button', { name: settingsOf('Logger') })).toHaveFocus();
+			expect(
+				within(list).queryByRole('button', { name: settingsOf('Notes') })
+			).not.toBeInTheDocument();
 		});
 
 		it('go when it is turned off, and stay closed when it is back', async () => {
 			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
 			await openWith({ [LOGGER]: logger });
-			await settingsMenu();
-			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
-			await screen.findByRole('dialog', { name: 'Settings' });
+			await openFromList('Logger');
+			const settingsDialog = () => screen.queryByRole('dialog', { name: 'Settings' });
 			const change = async (seq: number, settings: Record<string, SettingsForm>) => {
 				const about = { epoch: 1, instance: 'host', interface: 'streamline:modules@1' };
 				subscriptions[0][0].onmessage([{ kind: 'patch', seq, ...about, changes: { settings } }]);
@@ -807,10 +831,10 @@ describe('App', () => {
 			};
 
 			await change(1, {});
-			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(settingsDialog()).not.toBeInTheDocument();
 			await change(2, { [LOGGER]: logger });
 
-			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			expect(settingsDialog()).not.toBeInTheDocument();
 		});
 
 		it('have the page of the plugin in the dialog, for the window that it was opened from', async () => {
@@ -854,10 +878,8 @@ describe('App', () => {
 						changes: { moduleId, status: 'running', run: 1, instanceId }
 					}
 				]);
-				if (isHeadless) {
-					await settingsMenu();
-					await fireEvent.click(screen.getByRole('menuitem', { name: 'Notes' }));
-				} else await openSettings('A');
+				if (isHeadless) await openFromList('Notes');
+				else await openSettings('A');
 				const page = await screen.findByTitle<HTMLIFrameElement>(`${moduleId}: Settings`);
 				// The places of the windows are saved by now.
 				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
@@ -873,7 +895,9 @@ describe('App', () => {
 				}
 				// The page sends it after what it saves, so by then all of that is here.
 				port1.postMessage(JSON.stringify({ id: 1, kind: 'escape' }));
-				await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+				await vi.waitFor(() =>
+					expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument()
+				);
 				expect(answers).toHaveLength(1);
 				for (let answered = 0; answered < 3; answered++) {
 					await vi.waitFor(() => expect(answers.length).toBeGreaterThan(answered));
@@ -1735,7 +1759,7 @@ describe('App', () => {
 			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
 
 			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
-			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+			await vi.waitFor(() => expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5));
 		});
 
 		it.each([
@@ -1860,6 +1884,12 @@ describe('App', () => {
 				crashed
 			];
 			const removeWindow = () => screen.queryByRole('dialog', { name: 'Remove a plugin' });
+			const pluginList = () => screen.queryByRole('dialog', { name: 'Plugins' });
+			async function openList() {
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Plugins…' }));
+				return within(pluginList()!);
+			}
 			let forgetSettings: MockInstance<WindowModel['forgetSettings']>;
 
 			beforeEach(() => {
@@ -1894,9 +1924,8 @@ describe('App', () => {
 				};
 				render(App);
 				await theStoreHas(entries[0]);
-				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
-				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
-				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Jingles' }));
+				const list = await openList();
+				await fireEvent.click(list.getByRole('button', { name: REMOVE_JINGLES }));
 				expect(removeWindow()).not.toHaveTextContent('works in the background');
 
 				const [{ onmessage }] = subscriptions[0];
@@ -1993,14 +2022,12 @@ describe('App', () => {
 				expect(removeWindow()).not.toBeInTheDocument();
 			});
 
-			it('lists only plugins in the menu, and is alone until it is answered', async () => {
+			it('is alone until it is answered, and gives its place back to the list', async () => {
 				render(App);
 				await theStoreHas(...entries);
-				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
-				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
-				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
-				expect(within(submenu).getAllByRole('menuitem')).toHaveLength(1);
-				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Jingles' }));
+				const list = await openList();
+				await fireEvent.click(list.getByRole('button', { name: REMOVE_JINGLES }));
+				expect(pluginList()).not.toBeInTheDocument();
 
 				await theStoreHas(...entries, install({ kind: 'asking' }));
 				expect(removeWindow()).toBeInTheDocument();
@@ -2013,7 +2040,110 @@ describe('App', () => {
 				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Cancel' }));
 				expect(removeWindow()).not.toBeInTheDocument();
 				expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+				expect(pluginList()).not.toBeInTheDocument();
+
+				await theStoreHas(...entries);
+				const remove = within(pluginList()!).getByRole('button', { name: REMOVE_JINGLES });
+				expect(remove).toHaveFocus();
 			});
+
+			it('comes back to the list with the focus on Close when the plugin is gone', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				const list = await openList();
+				await fireEvent.click(list.getByRole('button', { name: REMOVE_JINGLES }));
+				pluginRemove.mockImplementationOnce(async () => {
+					await theStoreHas(installed({ 'streamline.deck': deck }));
+					return null;
+				});
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await vi.waitFor(() => expect(pluginList()).toBeInTheDocument());
+				expect(pluginList()).toHaveTextContent('You have no plugins installed.');
+				expect(within(pluginList()!).getByText('Close')).toHaveFocus();
+			});
+		});
+
+		it('makes way for the window of a plugin that was installed from the list', async () => {
+			render(App);
+			await theStoreHas();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Plugins…' }));
+			const list = () => screen.queryByRole('dialog', { name: 'Plugins' });
+			expect(list()).toBeInTheDocument();
+			await theStoreHas(install({ kind: 'installed', isStarting: false, stopReason: null }));
+			expect(list()).not.toBeInTheDocument();
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+			await theStoreHas();
+
+			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		});
+	});
+
+	describe('the list of plugins', () => {
+		const deck = { builtIn: true, enabled: true, hidden: false, name: null, hasWindows: true };
+		const theStoreHas = async (...entries: object[]) => {
+			subscriptions[0][0].onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries }]);
+			await tick();
+		};
+		const deckQuestion = {
+			instance: 'host',
+			interface: 'streamline:dialogs@1',
+			state: {
+				open: [
+					{
+						id: 3,
+						titleKey: 'quit_on_air_title',
+						messageKey: 'quit_on_air_message',
+						buttons: [{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }],
+						cancelChoice: 'cancel',
+						isWarning: false
+					}
+				]
+			}
+		};
+		const list = () => screen.queryByRole('dialog', { name: 'Plugins' });
+		const deckSwitch = () => within(list()!).getByRole('switch', { name: 'On: Deck' });
+		async function open() {
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+			render(App);
+			await theStoreHas(listing({ 'streamline.deck': deck }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Plugins…' }));
+		}
+
+		it('has the version of the app with a module that comes with it', async () => {
+			await open();
+
+			await vi.waitFor(() => expect(list()).toHaveTextContent('streamline.deck Version 1.2.3'));
+		});
+
+		it('makes way for the question of the app about a module, and is back in the same place', async () => {
+			let answer!: (isChanged: boolean) => void;
+			moduleSetEnabled.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+			await open();
+			deckSwitch().focus();
+			await fireEvent.click(deckSwitch());
+			expect(moduleSetEnabled).toHaveBeenCalledExactlyOnceWith('streamline.deck', false);
+
+			await theStoreHas(listing({ 'streamline.deck': deck }), deckQuestion);
+			expect(list()).not.toBeInTheDocument();
+			answer(false);
+			await theStoreHas(listing({ 'streamline.deck': deck }));
+
+			expect(deckSwitch()).toHaveFocus();
+			await vi.waitFor(() => expect(deckSwitch()).toBeChecked());
+		});
+
+		it('closes with Escape', async () => {
+			await open();
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+
+			expect(list()).not.toBeInTheDocument();
 		});
 	});
 });

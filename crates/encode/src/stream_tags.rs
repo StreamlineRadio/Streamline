@@ -15,11 +15,44 @@ pub struct StreamTags {
 }
 
 impl StreamTags {
-    /// The names and values of the comments. Without NUL characters, because libvorbis takes C
-    /// strings and `vorbis_rs` refuses one with a NUL inside.
+    /// The names and values of the comments. A tag without text gets none.
     pub(crate) fn comments(&self) -> impl Iterator<Item = (&'static str, String)> {
         [("TITLE", &self.title), ("ARTIST", &self.artist)]
             .into_iter()
-            .filter_map(|(name, value)| Some((name, value.as_ref()?.replace('\0', ""))))
+            .map(|(name, value)| (name, tag_text(value.as_deref().unwrap_or_default())))
+            .filter(|(_, value)| !value.is_empty())
+    }
+}
+
+/// The most characters of a tag. In a title request to Icecast a character takes up to 12 bytes,
+/// and Icecast drops a request of 4096 bytes or more. In an Ogg stream the tags have to stay far
+/// smaller than the ring to the sink, which drops a chunk that doesn't fit.
+const MAX_TAG_CHARS: usize = 256;
+
+/// A title or an artist as listeners get it: no control characters, no space around it, at most 256
+/// characters.
+pub fn tag_text(text: &str) -> String {
+    let one_line: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    one_line.trim().chars().take(MAX_TAG_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tag_has_no_control_characters_or_surrounding_space() {
+        assert_eq!(tag_text(" \tArtist - Title\r\n"), "Artist - Title");
+        assert_eq!(tag_text("A\u{0}B\u{7f}C\u{85}D"), "ABCD");
+        assert_eq!(tag_text("  \r\n"), "");
+    }
+
+    #[test]
+    fn a_tag_is_cut_at_256_characters() {
+        assert_eq!(tag_text(&"é".repeat(300)), "é".repeat(256));
+        assert_eq!(tag_text(&"a".repeat(256)), "a".repeat(256));
     }
 }

@@ -224,6 +224,45 @@ fn asking_for_another_stream_before_any_audio_only_changes_the_tags() {
 }
 
 #[test]
+fn tags_are_cleaned_and_cut_to_256_characters() {
+    for kind in KINDS {
+        let format = format(48_000, 2);
+        let long = StreamTags {
+            title: Some(format!(" \tCafé\0\r\n☃ {}", "é".repeat(1_000_000))),
+            artist: Some(" \r\n".to_owned()),
+        };
+        let mut codec = kind.codec(128, format, StreamTags::default());
+        codec.start_stream(long);
+
+        let streams = logical_streams(&encode(&mut *codec, &tone(format, 10_000)));
+
+        let title = format!("TITLE=Café☃ {}", "é".repeat(250));
+        assert_eq!(kind.decode(&streams[0]).comments, [title], "{kind:?}");
+    }
+}
+
+/// A chunk that doesn't fit in the ring is dropped, and the header pages would go with it.
+#[test]
+fn the_longest_tags_fit_in_the_ring_at_the_lowest_bitrate() {
+    let longest = Some("\u{1F3B5}".repeat(100_000));
+    let tags = StreamTags {
+        title: longest.clone(),
+        artist: longest,
+    };
+    for (kind, bitrate_kbps, sample_rate) in [(Kind::Opus, 6, 48_000), (Kind::Vorbis, 22, 22_050)] {
+        let codec = kind.codec(bitrate_kbps, format(sample_rate, 1), tags.clone());
+
+        // `encode_in_an_encoder` checks that nothing was dropped.
+        let streams = logical_streams(&encode_in_an_encoder(
+            codec,
+            &[&tone(format(48_000, 2), 48_000)],
+        ));
+
+        assert_eq!(kind.decode(&streams[0]).comments.len(), 2, "{kind:?}");
+    }
+}
+
+#[test]
 fn a_stream_asked_for_right_before_the_end_never_starts() {
     for kind in KINDS {
         let format = format(48_000, 2);

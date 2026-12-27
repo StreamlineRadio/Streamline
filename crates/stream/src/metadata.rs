@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
+use streamline_encode::tag_text;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -19,9 +20,6 @@ use crate::{IcecastConfig, StreamError};
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// Icecast drops a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
-/// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
-/// the rest of a head of a typical size.
-const MAX_TITLE_CHARS: usize = 256;
 /// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 /// What Icecast answers, with status 200, to a mount that can't take a title, like an Ogg stream.
@@ -103,7 +101,7 @@ where
         if failed && titles.has_changed().is_err() {
             return Ok(());
         }
-        let title = song(&titles.borrow_and_update());
+        let title = tag_text(&titles.borrow_and_update());
         first = false;
         failed = false;
         if title.is_empty() {
@@ -218,15 +216,6 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
     head_with_authorization(icecast_config, &before_authorization, &after_authorization)
 }
 
-/// The title as it is sent: no control characters, no space around it, at most 256 characters.
-fn song(title: &str) -> String {
-    single_line(title)
-        .trim()
-        .chars()
-        .take(MAX_TITLE_CHARS)
-        .collect()
-}
-
 /// Everything but letters, digits and `-._~` as `%XX` per byte, so the text can't end its query
 /// value or start another one.
 fn percent_encode(text: &str) -> String {
@@ -263,19 +252,6 @@ mod tests {
         assert_eq!(percent_encode(""), "");
     }
 
-    #[test]
-    fn the_song_has_no_control_characters_or_surrounding_space() {
-        assert_eq!(song(" \tArtist - Title\r\n"), "Artist - Title");
-        assert_eq!(song("A\u{0}B\u{7f}C\u{85}D"), "ABCD");
-        assert_eq!(song("  \r\n"), "");
-    }
-
-    #[test]
-    fn the_song_is_cut_at_256_characters() {
-        assert_eq!(song(&"é".repeat(300)), "é".repeat(256));
-        assert_eq!(song(&"a".repeat(256)), "a".repeat(256));
-    }
-
     fn icecast_config(mount: &str, password: &str) -> IcecastConfig {
         IcecastConfig {
             host: "127.0.0.1".to_owned(),
@@ -302,7 +278,7 @@ mod tests {
     fn the_longest_request_head_fits_the_limit_of_icecast() {
         let icecast_config = icecast_config("/a-mount-of-a-typical-length.mp3", "typical-password");
 
-        let head = request_head(&icecast_config, &song(&"\u{1F3B5}".repeat(1_000)));
+        let head = request_head(&icecast_config, &tag_text(&"\u{1F3B5}".repeat(1_000)));
 
         assert!(head.len() < 4096, "{}", head.len());
     }

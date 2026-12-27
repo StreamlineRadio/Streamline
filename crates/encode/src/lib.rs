@@ -22,5 +22,5 @@ pub use encoder::{
 pub use mp3::{BitrateMode, Mp3Codec};
 pub use opus::OpusCodec;
 pub use pcm_ring::PcmWriter;
-pub use stream_tags::{OGG_CONTENT_TYPE, StreamTags};
+pub use stream_tags::{OGG_CONTENT_TYPE, StreamTags, tag_text};
 pub use vorbis::VorbisCodec;

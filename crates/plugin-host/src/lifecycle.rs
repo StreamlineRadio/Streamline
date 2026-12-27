@@ -834,13 +834,18 @@ impl ModuleLifecycle {
             .map(|(instance_id, instance)| {
                 let module_id = &instance.module_id;
                 let is_loaded = matches!(state.loads.get(module_id), Some(Load::Ready(_)));
+                // While others are loaded it is undecided, and still stopped.
+                let has_obstacle = matches!(
+                    state.obstacles.get(module_id),
+                    Some(Obstacle::Clash { .. } | Obstacle::Missing { .. })
+                );
                 let mut windows = state.windows.iter();
                 let has_window = windows.any(|it| state.instance_id(&it.id) == *instance_id);
                 StoppedRun {
                     module_id: module_id.clone(),
                     run: instance.task.run,
                     is_unseen: is_loaded
-                        && !state.obstacles.contains_key(module_id)
+                        && !has_obstacle
                         && (state.switch(module_id).hidden || !has_window),
                 }
             })

@@ -68,6 +68,8 @@ mod tests {
     use crate::plugin_installs::tests::{JINGLES, Rig, write_background_package};
 
     const LOGGER: &str = "com.alice.logger";
+    /// Of the same maker, so the Logger can't start while this one is loaded.
+    const RECORDER: &str = "com.alice.recorder";
 
     fn app_with_a_logger() -> Rig {
         let rig = Rig::new();
@@ -97,13 +99,17 @@ mod tests {
     fn until_listed(rig: &Rig, status: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let jingles = rig.state(MODULES_INTERFACE)["modules"][JINGLES].clone();
+            let jingles = listed(rig, JINGLES);
             if jingles["status"] == status {
                 return;
             }
             assert!(Instant::now() < deadline, "{jingles} is not {status}");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn listed(rig: &Rig, module_id: &str) -> Value {
+        rig.state(MODULES_INTERFACE)["modules"][module_id].clone()
     }
 
     /// There is no new message, also not after a while.
@@ -167,6 +173,37 @@ mod tests {
         until(&rig, 0);
         rig.lifecycle.set_enabled(LOGGER, true).unwrap();
         assert_no_message(&rig);
+    }
+
+    #[test]
+    fn the_message_stays_while_another_plugin_of_the_same_maker_is_loaded() {
+        let rig = app_with_a_logger();
+        rig.lifecycle.crash(LOGGER);
+        let before = until(&rig, 1);
+        write_background_package(&rig.folder.path().join("recorder.slplugin"), RECORDER);
+
+        rig.install_file("recorder.slplugin");
+        rig.until_it_runs(RECORDER);
+
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(until(&rig, 1), before);
+    }
+
+    #[test]
+    fn a_crash_while_another_plugin_of_the_same_maker_is_loaded_has_a_message() {
+        let rig = app_with_a_logger();
+        write_background_package(&rig.folder.path().join("recorder.slplugin"), RECORDER);
+
+        thread::scope(|scope| {
+            scope.spawn(|| rig.install_file("recorder.slplugin"));
+            while listed(&rig, RECORDER) == Value::Null {
+                thread::yield_now();
+            }
+            rig.lifecycle.crash(LOGGER);
+        });
+        rig.until_it_runs(RECORDER);
+
+        until(&rig, 1);
     }
 
     #[test]

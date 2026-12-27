@@ -548,6 +548,8 @@ pub(crate) mod tests {
     use streamline_core::toasts;
     use streamline_db::plugins;
     use streamline_plugin_host::UnpackCache;
+    #[cfg(debug_assertions)]
+    use streamline_test_module::{PLAYLIST_WASM, PLAYLIST_WIT, RAW_WIT};
     use tempfile::TempDir;
 
     use super::*;
@@ -689,16 +691,19 @@ pub(crate) mod tests {
         write_package_with(path, id, version, EMPTY_LOGIC);
     }
 
-    /// A plugin without a window, which does nothing.
+    /// A plugin of Alice without a window. All of these bring the same interfaces.
     #[cfg(debug_assertions)]
     pub(crate) fn write_background_package(path: &Path, id: &str) {
         let manifest = format!(
             "id = \"{id}\"\nname = \"Logger\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\
-             hostApi = \"^1.0.0\"\nkind = \"headless\"\n"
+             hostApi = \"^1.0.0\"\nkind = \"headless\"\n\
+             implements = [\"com.alice:playlist@1\", \"com.alice:raw@1\"]\n"
         );
         let files = [
             ("manifest.toml", manifest.as_bytes()),
-            ("logic.wasm", EMPTY_LOGIC),
+            ("logic.wasm", PLAYLIST_WASM),
+            ("interfaces/playlist.wit", PLAYLIST_WIT.as_bytes()),
+            ("interfaces/raw.wit", RAW_WIT.as_bytes()),
         ];
         write_zip(path, &files);
     }

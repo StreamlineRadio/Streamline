@@ -16,12 +16,12 @@ output_plugin="$tools/linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appi
 download() {
 	local url="$1" sha256="$2" file="$3"
 	mkdir -p "$(dirname "$file")"
-	[ -f "$file" ] || curl --silent --show-error --fail --location --output "$file" "$url"
+	curl --silent --show-error --fail --location --output "$file" "$url"
 	echo "$sha256  $file" | sha256sum --check
 	chmod +x "$file"
 }
 
-rm -rf "$tools"
+rm -rf "$tools" target/appimage-tools
 download \
 	https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
 	f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f \
@@ -38,6 +38,9 @@ download \
 	https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
 	2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
 	target/appimage-tools/runtime
+# AppImageLauncher stops an AppImage with a question. It goes by these three bytes, and the bundler
+# takes them out of linuxdeploy too.
+dd if=/dev/zero of=target/appimage-tools/appimagetool bs=1 seek=8 count=3 conv=notrunc status=none
 # The last step of linuxdeploy is ours: pack.sh packs with the two tools above.
 install -D --mode 755 tools/appimage/pack.sh "$output_plugin"
 

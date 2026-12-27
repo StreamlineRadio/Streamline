@@ -34,9 +34,13 @@ for module in adapter client-device client-node metadata protocol-native rt sess
 done
 cp "$system_libs/spa-0.2/support/libspa-support.so" "$libs/spa-0.2/support/"
 cp "$system_libs/spa-0.2/audioconvert/libspa-audioconvert.so" "$libs/spa-0.2/audioconvert/"
-cp /usr/share/pipewire/client.conf /usr/share/pipewire/client-rt.conf "$appdir/usr/share/pipewire/"
+cp /usr/share/pipewire/client.conf "$appdir/usr/share/pipewire/"
 
 install --mode 755 "$STREAMLINE_ROOT/tools/appimage/AppRun" "$appdir/AppRun"
+
+# Streamline puts itself in the menu (apps/desktop/src-tauri/src/file_type.rs). This line keeps
+# programs that do that for every AppImage, such as AppImageLauncher, from adding it again.
+echo "X-AppImage-Integrate=false" >>"$appdir/usr/share/applications/Streamline.desktop"
 
 elf_files() {
 	find "$appdir/usr" -type f -print0 | while IFS= read -r -d '' file; do
@@ -46,12 +50,25 @@ elf_files() {
 	done
 }
 
+# The package that a library in the AppImage came from. Most are in the same place on the system, but
+# linuxdeploy takes some out of a folder of their own.
+package_of() {
+	local name="${1#"$libs"/}" place file
+	for place in "$system_libs/$name" "/usr/lib/$name" \
+		"$(find "$system_libs" -name "$(basename "$name")" -print -quit)"; do
+		[ -e "$place" ] || continue
+		file="$(realpath "$place")"
+		# Debian 12 knows some files by their place from before /lib was a link to /usr/lib.
+		{ dpkg --search "$file" "${file#/usr}" 2>/dev/null || true; } | cut -d : -f 1 | head -n 1
+		return
+	done
+}
+
 # What is in there and under which license, for the people who get the AppImage.
 docs="$appdir/usr/share/doc"
 install -D --mode 644 "$STREAMLINE_ROOT/LICENSE" "$docs/streamline/copyright"
 elf_files | grep --invert-match '/usr/bin/streamline$' | while read -r file; do
-	package="$(dpkg --search "*/$(basename "$file")" | grep --invert-match '^diversion' |
-		head -n 1 | cut -d : -f 1)"
+	package="$(package_of "$file")"
 	if [ -z "$package" ]; then
 		echo "No package has ${file#"$appdir"/}" >&2
 		exit 1

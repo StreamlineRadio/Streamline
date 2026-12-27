@@ -201,7 +201,7 @@ describe('openModulePage', () => {
 		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed']);
 
 		window.dispatchEvent(new FocusEvent('focus'));
-		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed', 'used']);
+		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed', 'focused']);
 	});
 
 	it('tells it that the user presses or lets go in it, also when the module hides that', async () => {

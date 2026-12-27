@@ -58,6 +58,8 @@
 	let pageOpened = false;
 	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
+	/** The user pressed elsewhere since, and the browser left the focus here, as on a title bar. */
+	let hasOldFocus = false;
 
 	// Before the page is updated, so what is known of the frame of one run never counts for the next.
 	$effect.pre(() => {
@@ -111,9 +113,11 @@
 			pageOpened = true;
 			progress = 'loading';
 			if (ports[0]) connection?.open(ports[0]);
-		} else if (data.event === 'used') {
-			// The page of the app hears nothing of a press or the focus in a frame.
-			if (document.activeElement === frame) {
+		} else if (data.event === 'used' || data.event === 'focused') {
+			// The page of the app hears nothing of a press or the focus in a frame. On a busy computer it
+			// hears of the focus after the user has pressed in another window.
+			const isOutdated = data.event === 'focused' && hasOldFocus;
+			if (document.activeElement === frame && !isOutdated) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
 			void dialogs?.hearPress(frame);
@@ -124,6 +128,17 @@
 		}
 	}
 
+	function onPointerDown() {
+		pointerIsDown = true;
+		hasOldFocus = document.activeElement === frame;
+	}
+
+	function onPointerUp() {
+		pointerIsDown = false;
+		// A press on most other places does take the focus out of the frame, right after it began.
+		hasOldFocus &&= document.activeElement === frame;
+	}
+
 	/** A frame does not tell an error from a page, but only the page of a module says it is there. */
 	function onLoad() {
 		if (!pageOpened) progress = 'failed';
@@ -132,9 +147,10 @@
 
 <svelte:window
 	onmessage={onMessage}
-	onpointerdowncapture={() => (pointerIsDown = true)}
-	onpointerupcapture={() => (pointerIsDown = false)}
-	onpointercancelcapture={() => (pointerIsDown = false)}
+	onpointerdowncapture={onPointerDown}
+	onpointerupcapture={onPointerUp}
+	onpointercancelcapture={onPointerUp}
+	onfocusincapture={() => (hasOldFocus = false)}
 />
 
 {#if run !== null && hasOwnPage}

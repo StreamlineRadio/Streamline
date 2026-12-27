@@ -225,13 +225,18 @@ impl Encoders {
                     }
                 });
             }
-            FileStatus::Failed(path, error) => {
+            FileStatus::Failed {
+                path,
+                error,
+                has_output,
+            } => {
                 let path = path.display().to_string();
                 tracing::error!(encoder_id, path, %error, "the recording stopped");
                 let message_key = match &error {
                     FileError::Missing => "recording_stopped_missing",
                     FileError::NotWritable => "recording_stopped_not_writable",
-                    FileError::DiskFull => "recording_stopped_disk_full",
+                    FileError::DiskFull if has_output => "recording_stopped_disk_full",
+                    FileError::DiskFull => "recording_stopped_no_room",
                     FileError::TooLarge => "recording_stopped_too_large",
                     FileError::Failed(_) => "recording_stopped_failed",
                 };
@@ -347,6 +352,14 @@ mod tests {
     }
 
     impl OutputFile for BadDisk {
+        fn is_empty(&self) -> io::Result<bool> {
+            Ok(matches!(self, Self::Fails(_)))
+        }
+
+        fn remove(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         fn sync(&mut self) -> io::Result<()> {
             match self {
                 Self::FailsAtTheEnd(kind) => Err((*kind).into()),
@@ -490,7 +503,7 @@ mod tests {
             (
                 ErrorKind::StorageFull,
                 "diskFull",
-                "recording_stopped_disk_full",
+                "recording_stopped_no_room",
             ),
             (
                 ErrorKind::FileTooLarge,

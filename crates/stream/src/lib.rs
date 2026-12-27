@@ -1,6 +1,7 @@
 //! Streaming clients and file output.
 
 mod error;
+mod file_name;
 mod file_output;
 mod icecast;
 mod metadata;
@@ -11,7 +12,7 @@ mod test_tls;
 
 pub use error::StreamError;
 #[cfg(feature = "test-disk")]
-pub use file_output::{Disk, OutputFile};
+pub use file_output::{Disk, OutputFile, RealDisk};
 pub use file_output::{FileError, FileOutput, FileStatus};
 pub use icecast::{IcecastClient, IcecastConfig};
 #[cfg(feature = "test-roots")]

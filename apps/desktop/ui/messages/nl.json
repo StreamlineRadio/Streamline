@@ -32,6 +32,7 @@
 	"recording_stopped_missing": "De opname is gestopt: Streamline kan de map of het bestand {file} niet vinden.",
 	"recording_stopped_not_writable": "De opname is gestopt: Streamline mag niet schrijven naar {file}.",
 	"recording_stopped_disk_full": "De opname is gestopt: de schijf is vol. Alles tot dat moment staat in {file}.",
+	"recording_stopped_no_room": "De opname is gestopt: de schijf is vol. Er was geen ruimte voor {file}.",
 	"recording_stopped_too_large": "De opname is gestopt: de schijf kan geen grotere bestanden aan. Alles tot dat moment staat in {file}.",
 	"recording_stopped_failed": "De opname is gestopt: de schijf of netwerkmap van {file} werkt niet.",
 	"secret_not_stored": "Streamline kon het wachtwoord niet opslaan. De stream gebruikt het deze sessie uit het geheugen. Vul het na een herstart opnieuw in.",

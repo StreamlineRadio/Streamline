@@ -5606,6 +5606,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
+ "same-file",
  "secrecy",
  "serde_json",
  "streamline-encode",
@@ -5618,6 +5619,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

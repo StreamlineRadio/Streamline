@@ -14,7 +14,7 @@ use streamline_encode::{
     OpusCodec, PcmFormat, PcmWriter, Rotation, StreamTags, VorbisCodec,
 };
 use streamline_media::{Deck, DeckEvent};
-use streamline_stream::{Disk, FileError, FileOutput, FileStatus, OutputFile};
+use streamline_stream::{Disk, FileError, FileOutput, FileStatus, OutputFile, RealDisk};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -314,19 +314,32 @@ fn a_recording_without_audio_makes_no_file() {
     assert!(names(folder.path()).is_empty());
 }
 
-/// Records until the thread stops, and gives the file and the error it stopped with.
-fn failure(mut recording: Recording) -> (PathBuf, FileError) {
-    let deadline = Instant::now() + WAIT;
-    let pcm = sweep(4_800);
-    while !recording.output.is_finished() {
-        assert!(Instant::now() < deadline, "it never stopped");
-        recording.pcm.push(&pcm);
-        thread::sleep(Duration::from_millis(5));
+/// The status of a recording that stopped at a file with audio in it.
+fn stopped(path: PathBuf, error: FileError) -> FileStatus {
+    FileStatus::Failed {
+        path,
+        error,
+        has_output: true,
     }
-    match recording.stop().0.pop() {
-        Some(FileStatus::Failed(path, err)) => (path, err),
-        other => panic!("{other:?}"),
+}
+
+/// The status of a recording that stopped before anything was written to its file.
+fn stopped_empty(path: PathBuf, error: FileError) -> FileStatus {
+    FileStatus::Failed {
+        path,
+        error,
+        has_output: false,
     }
+}
+
+/// Records up to the 2 seconds that the ring to the encoder holds, until the thread stops by itself.
+/// Gives the status it stopped with.
+fn failure(mut recording: Recording, pcm: &[f32]) -> FileStatus {
+    recording.pcm.push(pcm);
+    assert!(recording.output.wait_until(Instant::now() + WAIT));
+    let (mut statuses, encoder_status) = recording.stop();
+    assert_eq!(encoder_status.dropouts.pcm, 0);
+    statuses.pop().unwrap()
 }
 
 #[test]
@@ -334,10 +347,10 @@ fn a_folder_that_is_not_there_is_an_error_and_is_not_made() {
     let folder = tempfile::tempdir().unwrap();
     let template = folder.path().join("USB stick/show.{format}");
 
-    let failed = failure(Recording::start(&template, "flac", flac()));
+    let failed = failure(Recording::start(&template, "flac", flac()), &sweep(10_000));
 
     let path = folder.path().join("USB stick/show.flac");
-    assert_eq!(failed, (path, FileError::Missing));
+    assert_eq!(failed, stopped_empty(path, FileError::Missing));
     assert!(names(folder.path()).is_empty());
 }
 
@@ -345,9 +358,12 @@ fn a_folder_that_is_not_there_is_an_error_and_is_not_made() {
 fn a_template_without_a_whole_folder_is_an_error() {
     let template = Path::new("show.{format}");
 
-    let failed = failure(Recording::start(template, "flac", flac()));
+    let failed = failure(Recording::start(template, "flac", flac()), &sweep(10_000));
 
-    assert_eq!(failed, (template.to_owned(), FileError::Missing));
+    assert_eq!(
+        failed,
+        stopped_empty(template.to_owned(), FileError::Missing)
+    );
 }
 
 #[cfg(unix)]
@@ -361,16 +377,14 @@ fn a_folder_that_cannot_be_written_to_is_an_error() {
         return;
     }
 
-    let failed = failure(Recording::start(
-        &folder.path().join("show"),
-        "flac",
-        flac(),
-    ));
+    let recording = Recording::start(&folder.path().join("show"), "flac", flac());
+    let failed = failure(recording, &sweep(10_000));
 
-    assert_eq!(failed.1, FileError::NotWritable);
+    let path = folder.path().join("show.flac");
+    assert_eq!(failed, stopped_empty(path, FileError::NotWritable));
 }
 
-/// Waits until the file has audio in it.
+/// Records the first two blocks of the sweep, and waits until the file has some of them.
 fn wait_for_audio(recording: &mut Recording) -> PathBuf {
     recording.pcm.push(&sweep(2 * BLOCK_FRAMES));
     let path = match recording.files.recv_timeout(WAIT).unwrap() {
@@ -386,6 +400,58 @@ fn wait_for_audio(recording: &mut Recording) -> PathBuf {
 }
 
 /// Without the check, a recording would go on in a file that nobody can open.
+#[test]
+fn a_file_that_is_deleted_halfway_is_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut recording = Recording::start(&folder.path().join("show"), "flac", flac());
+    let path = wait_for_audio(&mut recording);
+
+    fs::remove_file(&path).unwrap();
+
+    let (statuses, _) = recording.stop();
+    assert_eq!(statuses, [stopped(path, FileError::Missing)]);
+}
+
+/// Not on Windows, where the name isn't always free before the file is closed.
+#[cfg(unix)]
+#[test]
+fn a_deleted_file_is_an_error_when_another_one_has_its_name() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut recording = Recording::start(&folder.path().join("show"), "flac", flac());
+    let path = wait_for_audio(&mut recording);
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "another show").unwrap();
+
+    let (statuses, _) = recording.stop();
+    assert_eq!(statuses, [stopped(path.clone(), FileError::Missing)]);
+    assert_eq!(fs::read_to_string(path).unwrap(), "another show");
+}
+
+/// What a delete does on drives that keep the file until everybody has closed it, like most USB
+/// sticks and network shares. Until then the name can't be opened, and isn't free either.
+#[cfg(windows)]
+#[test]
+fn a_file_that_goes_once_it_is_closed_is_an_error() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let folder = tempfile::tempdir().unwrap();
+    let mut recording = Recording::start(&folder.path().join("show"), "flac", flac());
+    let path = wait_for_audio(&mut recording);
+
+    let deleter = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
+        .unwrap();
+    drop(deleter);
+
+    let (statuses, _) = recording.stop();
+    assert_eq!(statuses, [stopped(path, FileError::Missing)]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_that_is_deleted_halfway_is_an_error() {
@@ -398,10 +464,9 @@ fn a_folder_that_is_deleted_halfway_is_an_error() {
     fs::remove_dir_all(&shows).unwrap();
 
     let (statuses, _) = recording.stop();
-    assert_eq!(statuses, [FileStatus::Failed(path, FileError::Missing)]);
+    assert_eq!(statuses, [stopped(path, FileError::Missing)]);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_file_that_is_moved_halfway_gets_the_rest() {
     let folder = tempfile::tempdir().unwrap();
@@ -426,6 +491,8 @@ enum Trouble {
     FailsToSync(ErrorKind),
     /// Every write after this many bytes waits until the gate opens.
     HangsAfter(u64, Gate),
+    /// Takes nothing: every write waits until the gate opens, and then gives this error.
+    HangsAndFails(Gate, ErrorKind),
 }
 
 /// Closed until it is opened.
@@ -460,19 +527,19 @@ impl TroubledDisk {
 }
 
 struct TroubledFile {
-    file: File,
+    file: Box<dyn OutputFile>,
     trouble: Trouble,
     written: Arc<AtomicU64>,
 }
 
 impl Disk for TroubledDisk {
     fn create_folder(&mut self, path: &Path) -> io::Result<()> {
-        fs::create_dir(path)
+        RealDisk.create_folder(path)
     }
 
     fn create_file(&mut self, path: &Path) -> io::Result<Box<dyn OutputFile>> {
         Ok(Box::new(TroubledFile {
-            file: File::create_new(path)?,
+            file: RealDisk.create_file(path)?,
             trouble: self.trouble.clone(),
             written: Arc::clone(&self.written),
         }))
@@ -490,6 +557,10 @@ impl Write for TroubledFile {
             Trouble::HangsAfter(limit, gate) if written >= *limit => {
                 gate.wait();
                 bytes.len()
+            }
+            Trouble::HangsAndFails(gate, kind) => {
+                gate.wait();
+                return Err((*kind).into());
             }
             _ => bytes.len(),
         };
@@ -510,6 +581,14 @@ impl Seek for TroubledFile {
 }
 
 impl OutputFile for TroubledFile {
+    fn is_empty(&self) -> io::Result<bool> {
+        self.file.is_empty()
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        self.file.remove()
+    }
+
     fn sync(&mut self) -> io::Result<()> {
         match self.trouble {
             Trouble::FailsToSync(kind) => Err(kind.into()),
@@ -530,6 +609,7 @@ fn on_troubled_disk(trouble: Trouble) -> (Recording, TempDir) {
 
 #[test]
 fn what_is_written_before_the_disk_fails_plays() {
+    let pcm = sweep(90_000);
     for (kind, err) in [
         (ErrorKind::StorageFull, FileError::DiskFull),
         (ErrorKind::QuotaExceeded, FileError::DiskFull),
@@ -540,18 +620,49 @@ fn what_is_written_before_the_disk_fails_plays() {
             FileError::Failed("other error".to_owned()),
         ),
     ] {
-        let (recording, _folder) = on_troubled_disk(Trouble::FailsAfter(100_000, kind));
+        let (recording, folder) = on_troubled_disk(Trouble::FailsAfter(50_000, kind));
 
-        let (path, failed) = failure(recording);
+        let failed = failure(recording, &pcm);
 
-        assert_eq!(failed, err);
-        assert_eq!(fs::metadata(&path).unwrap().len(), 100_000);
-        // Every push starts the same sweep again.
+        let path = folder.path().join("show.flac");
+        assert_eq!(failed, stopped(path.clone(), err));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 50_000);
         let played = play(&path);
-        let pcm = sweep(4_800).repeat(20);
         assert!(played.len() >= 2 * 4 * BLOCK_FRAMES, "{}", played.len());
         assert!(pcm.starts_with(&played));
     }
+}
+
+#[test]
+fn a_file_that_gets_nothing_is_removed() {
+    let (recording, folder) = on_troubled_disk(Trouble::FailsAfter(0, ErrorKind::StorageFull));
+    fs::write(folder.path().join("other"), "").unwrap();
+
+    let failed = failure(recording, &sweep(10_000));
+
+    let path = folder.path().join("show.flac");
+    assert_eq!(failed, stopped_empty(path, FileError::DiskFull));
+    assert_eq!(names(folder.path()), ["other"]);
+}
+
+/// Somebody moves the new file away, and puts another one in its place.
+#[test]
+fn another_file_with_the_name_of_an_empty_one_stays() {
+    let gate = Gate::default();
+    let (mut recording, folder) =
+        on_troubled_disk(Trouble::HangsAndFails(gate.clone(), ErrorKind::StorageFull));
+    recording.pcm.push(&sweep(2 * BLOCK_FRAMES));
+    let FileStatus::Writing(path) = recording.files.recv_timeout(WAIT).unwrap() else {
+        panic!("it never started");
+    };
+    fs::rename(&path, folder.path().join("moved")).unwrap();
+    fs::write(&path, "").unwrap();
+    gate.open();
+
+    let (statuses, _) = recording.stop();
+
+    assert_eq!(statuses, [stopped_empty(path, FileError::DiskFull)]);
+    assert_eq!(names(folder.path()), ["moved", "show.flac"]);
 }
 
 /// A network share can take everything, and only say at the end that it is full.
@@ -567,7 +678,7 @@ fn an_error_at_the_end_of_a_file_is_not_lost() {
         statuses,
         [
             FileStatus::Writing(path.clone()),
-            FileStatus::Failed(path, FileError::DiskFull)
+            stopped(path, FileError::DiskFull)
         ]
     );
 }
@@ -635,7 +746,8 @@ fn a_disk_that_hangs_too_long_costs_the_oldest_audio_which_is_counted() {
         maker(|| Ok(InASmallRing(FlacCodec::new(FORMAT)?))),
     );
     let pcm = sweep(90_000);
-    recording.pcm.push(&pcm);
+    let path = wait_for_audio(&mut recording);
+    recording.pcm.push(&pcm[4 * BLOCK_FRAMES..]);
     // The encoder doesn't wait for the disk: it is done with all of the audio while the disk hangs.
     drop(recording.encoder);
     gate.open();
@@ -645,7 +757,6 @@ fn a_disk_that_hangs_too_long_costs_the_oldest_audio_which_is_counted() {
     let status = recording.encoder_statuses.try_iter().last().unwrap();
     assert_eq!(status.seconds_encoded, 90_000.0 / 48_000.0);
     assert!(status.dropouts.net > 0);
-    let path = folder.path().join("show.flac");
     let bytes = fs::metadata(&path).unwrap().len();
     assert_eq!(bytes, status.bytes - status.dropouts.net);
     let played = play(&path);

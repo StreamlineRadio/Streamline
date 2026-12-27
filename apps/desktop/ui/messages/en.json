@@ -32,6 +32,7 @@
 	"recording_stopped_missing": "The recording stopped: Streamline can't find the folder or the file {file}.",
 	"recording_stopped_not_writable": "The recording stopped: Streamline isn't allowed to write to {file}.",
 	"recording_stopped_disk_full": "The recording stopped: the disk is full. {file} has everything up to then.",
+	"recording_stopped_no_room": "The recording stopped: the disk is full. There was no room for {file}.",
 	"recording_stopped_too_large": "The recording stopped: the drive doesn't take larger files. {file} has everything up to then.",
 	"recording_stopped_failed": "The recording stopped: the drive or the network share of {file} doesn't work.",
 	"secret_not_stored": "Streamline couldn't store the password. The stream uses it from memory for this session. Enter it again after a restart.",

@@ -11,8 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jiff::ZonedDateTime;
+use same_file::Handle;
 use streamline_encode::ByteReader;
 
+use crate::file_name::has_a_name;
 use crate::path_template::FilePath;
 
 /// How often the thread looks for new output.
@@ -56,7 +58,12 @@ pub enum FileStatus {
     /// A file was started.
     Writing(PathBuf),
     /// The recording stopped at this file. Nothing more is written.
-    Failed(PathBuf, FileError),
+    Failed {
+        path: PathBuf,
+        error: FileError,
+        /// Whether something was written to the file. One that got nothing is gone again.
+        has_output: bool,
+    },
 }
 
 /// The file system, or what a test puts in its place.
@@ -69,11 +76,16 @@ pub trait Disk: Send + 'static {
 }
 
 pub trait OutputFile: Write + Seek + Send {
+    fn is_empty(&self) -> io::Result<bool>;
+
+    /// Removes the file from its folder. Another file that has its name by now stays.
+    fn remove(&mut self) -> io::Result<()>;
+
     /// Waits until everything that was written is on the disk.
     fn sync(&mut self) -> io::Result<()>;
 }
 
-struct RealDisk;
+pub struct RealDisk;
 
 impl Disk for RealDisk {
     fn create_folder(&mut self, path: &Path) -> io::Result<()> {
@@ -114,6 +126,17 @@ impl Seek for RealFile {
 }
 
 impl OutputFile for RealFile {
+    fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.file.metadata()?.len() == 0)
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if self.has_its_path()? {
+            fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> io::Result<()> {
         match self.file.sync_data() {
             // Some network shares have no such thing.
@@ -130,15 +153,14 @@ impl OutputFile for RealFile {
 impl RealFile {
     /// Writing to a file that was deleted goes well, and nobody ever sees it back.
     fn is_deleted(&self) -> io::Result<bool> {
-        if self.path.try_exists()? {
-            return Ok(false);
-        }
-        // One that was only moved goes on.
-        #[cfg(unix)]
-        let has_a_name = std::os::unix::fs::MetadataExt::nlink(&self.file.metadata()?) > 0;
-        #[cfg(not(unix))]
-        let has_a_name = false;
-        Ok(!has_a_name)
+        // A file that was only moved has a name. Some file systems count no names at all, so the
+        // path is looked at too. On Windows it can't be opened while the file waits to go.
+        Ok(!has_a_name(&self.file)? && !self.has_its_path().unwrap_or(false))
+    }
+
+    /// Whether this file is at the path it was made at, and not another one.
+    fn has_its_path(&self) -> io::Result<bool> {
+        Ok(Handle::from_path(&self.path)? == Handle::from_file(self.file.try_clone()?)?)
     }
 }
 
@@ -155,7 +177,8 @@ impl FileOutput {
     ///
     /// The first file is made when the encoder has its first output, and each next one when the
     /// encoder starts it. A file that exists already is never touched: the new one gets a number
-    /// after its name. `on_status` runs on the thread. After [`FileStatus::Failed`] it ends.
+    /// after its name. `on_status` runs on the thread. After [`FileStatus::Failed`] it ends. A file
+    /// that got nothing by then is removed.
     pub fn start(
         template: String,
         extension: &'static str,
@@ -186,8 +209,13 @@ impl FileOutput {
         let thread = thread::Builder::new()
             .name("file-output".into())
             .spawn(move || {
-                if let Err(err) = recorder.record(&mut on_status) {
-                    on_status(FileStatus::Failed(recorder.path, err));
+                if let Err(error) = recorder.record(&mut on_status) {
+                    let has_output = recorder.keep_file_with_output();
+                    on_status(FileStatus::Failed {
+                        path: recorder.path,
+                        error,
+                        has_output,
+                    });
                 }
             })?;
         Ok(Self {
@@ -234,6 +262,7 @@ struct Recorder<D> {
     encoder_is_done: Arc<AtomicBool>,
     /// The path of the last file that was made or tried.
     path: PathBuf,
+    /// The file at that path, until it is complete.
     file: Option<OpenFile>,
 }
 
@@ -297,14 +326,31 @@ impl<D: Disk> Recorder<D> {
     }
 
     fn complete_file(&mut self, final_header: Option<Vec<u8>>) -> Result<(), FileError> {
-        let Some(OpenFile { mut file, .. }) = self.file.take() else {
+        let Some(OpenFile { file, .. }) = &mut self.file else {
             return Ok(());
         };
         if let Some(final_header) = final_header {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&final_header)?;
         }
-        Ok(file.sync()?)
+        file.sync()?;
+        self.file = None;
+        Ok(())
+    }
+
+    /// After an error: removes the file when nothing was written to it. Returns whether there is
+    /// something in it.
+    fn keep_file_with_output(&mut self) -> bool {
+        let Some(OpenFile { file, .. }) = &mut self.file else {
+            return false;
+        };
+        if !file.is_empty().unwrap_or(false) {
+            return true;
+        }
+        if let Err(err) = file.remove() {
+            tracing::warn!(path = %self.path.display(), %err, "cannot remove an empty recording");
+        }
+        false
     }
 }
 

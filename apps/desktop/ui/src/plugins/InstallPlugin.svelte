@@ -198,13 +198,15 @@
 
 <Modal {title} onClose={close} width="34rem">
 	<!-- What Streamline says comes first, so a small window shows it without scrolling. -->
+	<!-- It has room for the longest usual question, so nothing moves between the steps. In a window too
+	low for that it grows with its text and only the dialog scrolls. -->
 	<!-- In the tab order, so the keyboard can scroll a text that is longer than its place. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div
 		role="group"
 		aria-label={title}
 		tabindex="0"
-		class="h-60 shrink-0 overflow-y-auto rounded pr-3 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+		class="min-h-80 shrink-0 rounded pr-3 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none [@media(min-height:50rem)]:h-80 [@media(min-height:50rem)]:overflow-y-auto"
 	>
 		<div role="status" class="flex flex-col gap-3 text-primary-100 select-text">
 			{#if step.kind === 'checking'}

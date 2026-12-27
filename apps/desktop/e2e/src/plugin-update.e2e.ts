@@ -372,4 +372,66 @@ describe('updating and removing a plugin', () => {
 		assert.deepEqual(await copies(), []);
 		await closeList();
 	});
+
+	it('shows all of its longest usual question, and keeps its buttons in place', async () => {
+		const pack = (version: string, author: string, ui: Record<string, string> = {}) =>
+			packModule(JINGLES, { 'index.js': '', ...ui }, { name: 'Jingles', version, author });
+		await writeFile(file('jingles-of-alice.slplugin'), pack('2.0.0', 'Stichting Voorbeeldradio'));
+		// Large, so the window still reads it when it opens.
+		const padding = { 'padding.txt': 'x'.repeat(30_000_000) };
+		await writeFile(
+			file('jingles-of-bob.slplugin'),
+			pack('1.0.0', 'Community Radio Example', padding)
+		);
+		await app.stop();
+		const dutch = { ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' };
+		app = await startApp({ environment: dutch, dataDir });
+		await drop('jingles-of-alice.slplugin');
+		await dialogSays('op eigen risico');
+		await confirm('Installeren');
+		await dialogSays('De plugin is geïnstalleerd.', COMPILE_TIMEOUT_MS);
+		await press('Sluiten');
+		await dialogIsGone();
+		await setOnAir(true);
+		// Every state the window has, also those that are gone before a test can look.
+		await run(
+			`window.statesOfDialog = [];
+			new MutationObserver(() => {
+				const dialog = document.querySelector(arguments[0]);
+				const buttons = dialog?.querySelectorAll('[data-scrolls-along] button') ?? [];
+				if (buttons.length === 0) return;
+				const places = [dialog, ...buttons, dialog.querySelector('dl')].map((element) => {
+					const { x, y, width, height } = element.getBoundingClientRect();
+					return [x, y, width, height];
+				});
+				window.statesOfDialog.push({ text: dialog.innerText, places: JSON.stringify(places) });
+			}).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });`,
+			DIALOG
+		);
+
+		await drop('jingles-of-bob.slplugin');
+		const asked = await dialogSays('Wil je terug naar versie 1.0.0?');
+		assert.match(asked, /Er wordt uitgezonden\./);
+		assert.match(asked, /van een andere maker/);
+		const overflow = await run<number[]>(
+			`const box = document.querySelector(arguments[0] + ' [role="group"]');
+			const body = box.parentElement;
+			return [box.scrollHeight - box.clientHeight, body.scrollHeight - body.clientHeight];`,
+			DIALOG
+		);
+		assert.deepEqual(overflow, [0, 0], 'the box of the question or the window scrolls');
+
+		await confirm('Teruggaan');
+		await dialogSays('Je hebt nu versie 1.0.0.', COMPILE_TIMEOUT_MS);
+
+		const states = await run<{ text: string; places: string }[]>('return window.statesOfDialog;');
+		assert.ok(
+			states.some(({ text }) => text.includes('Het bestand wordt gelezen')),
+			'the window was not seen while it read the file'
+		);
+		assert.equal(new Set(states.map(({ places }) => places)).size, 1, 'something moved');
+		await press('Sluiten');
+		await dialogIsGone();
+		await setOnAir(false);
+	});
 });

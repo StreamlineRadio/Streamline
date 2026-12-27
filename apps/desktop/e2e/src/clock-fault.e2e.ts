@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { readStats } from './health.ts';
@@ -15,8 +16,8 @@ import {
 	uniqueMount,
 	type StreamingRun
 } from './stream.ts';
-import { listenForBreaks } from './tone-breaks.ts';
-import { toneWav } from './tone-wav.ts';
+import { assertOnlyLateBlocks, BLOCK_FRAMES, decodePart, measureTone } from './tone-breaks.ts';
+import { SAMPLE_RATE, toneWav } from './tone-wav.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -26,11 +27,9 @@ const TONE_SECONDS = 120;
 const HEARD_SECONDS = 2;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
-const BLOCK_MS = 256 / 48;
+const QUIET_TIMEOUT_MS = 20_000;
 /** A CI runner made 10 in one run. Together they may not be a longer gap than a listener may wait. */
-const MAX_LATE_BLOCKS = MAX_GAP_MS / BLOCK_MS;
-/** A late block is 5 ms of silence. It can lie across two windows of 25 ms, and the tone jumps after it. */
-const BREAKS_PER_LATE_BLOCK = 3;
+const MAX_LATE_BLOCKS = (MAX_GAP_MS / 1_000) * (SAMPLE_RATE / BLOCK_FRAMES);
 
 const instance = (id: string, moduleId: string, y: number, height: number) => ({
 	id,
@@ -45,6 +44,12 @@ const instance = (id: string, moduleId: string, y: number, height: number) => ({
 	settingsJson: '{}'
 });
 
+/** A place in the stream, with how many late blocks are before it. */
+interface Mark {
+	byte: number;
+	lateBlocks: number;
+}
+
 const hasSoundServer = await canRunSoundServer();
 
 /**
@@ -56,7 +61,8 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 		const mount = uniqueMount('clock');
 		let soundServer: SoundServer;
 		let streamingRun: StreamingRun;
-		let lateBlocksBefore: number;
+		/** One for each time the app had played on the device for a while. */
+		const marks: Mark[] = [];
 
 		const engineClock = async () => (await readStats(streamingRun.probe)).engine.clock;
 
@@ -80,6 +86,25 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 			await waitUntil('the stream to go on', async () => listener.bytes >= bytes);
 			assert.equal(listener.hasEnded, false, 'Icecast hung up on the listener');
 		};
+
+		const countLateBlocks = async () =>
+			Number((await readStats(streamingRun.probe)).engine.lateBlocks);
+
+		/**
+		 * What the listener hears now, the engine rendered a moment ago. So the count of late blocks
+		 * only fits a place in the stream when no block was late for longer than that moment.
+		 */
+		const markStream = async (): Promise<Mark> =>
+			waitUntil(
+				'a while without a late block',
+				async () => {
+					const lateBlocks = await countLateBlocks();
+					await Promise.all([hearMore(), sleep(HEARD_SECONDS * 1_000)]);
+					const byte = streamingRun.listener.bytes;
+					return (await countLateBlocks()) === lateBlocks && { byte, lateBlocks };
+				},
+				QUIET_TIMEOUT_MS
+			);
 
 		/** Plays the tone on the output of the sound server, before the stream starts. */
 		const playTone = async (app: RunningApp): Promise<void> => {
@@ -126,7 +151,6 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 				equals: true,
 				timeoutMs: 10_000
 			});
-			lateBlocksBefore = Number((await readStats(app.inspect)).engine.lateBlocks);
 		};
 
 		const playsOnDevice = async (): Promise<void> => {
@@ -137,7 +161,7 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 			);
 			await waitUntil('the device as the clock', async () => (await engineClock()) === 'device');
 			await waitUntil('an empty status line', async () => (await statusLine()) === '');
-			await hearMore();
+			marks.push(await markStream());
 		};
 
 		const playsNowhere = async (): Promise<void> => {
@@ -187,10 +211,12 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 
 		it('gave the listener the tone all the while, without a gap or a jump', async (test) => {
 			const { listener, probe } = streamingRun;
-			const { engine, health } = await readStats(probe);
+			assert.equal(marks.length, 3, 'the device did not play before, between and after its losses');
+			const [first, , last] = marks;
+			const { health } = await readStats(probe);
 			const longestWaitMs = listener.takeLongestGapMs();
-			const heardTone = await listenForBreaks(listener.heard);
-			const lateBlocks = Number(engine.lateBlocks) - lateBlocksBefore;
+			const lateBlocks = last.lateBlocks - first.lateBlocks;
+			const heardTone = measureTone(await decodePart(listener.heard, first.byte, last.byte));
 			test.diagnostic(JSON.stringify({ ...heardTone, longestWaitMs, lateBlocks }));
 
 			assert.equal(health.encoderDropoutsPcm, 0);
@@ -199,8 +225,7 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 			// Without real-time priority a few late blocks are expected, and each is silence in the stream.
 			const allowedLateBlocks = Number(health.realtimeFallbacks) > 0 ? MAX_LATE_BLOCKS : 0;
 			assert.ok(lateBlocks <= allowedLateBlocks, `${lateBlocks} blocks were late`);
-			const allowedBreaks = lateBlocks * BREAKS_PER_LATE_BLOCK;
-			assert.ok(heardTone.breaks.length <= allowedBreaks, JSON.stringify(heardTone.breaks));
+			assertOnlyLateBlocks(heardTone, lateBlocks);
 		});
 	});
 });

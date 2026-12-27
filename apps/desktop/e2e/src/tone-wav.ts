@@ -1,7 +1,11 @@
 import { silentWav } from './silent-wav.ts';
 
 export const SAMPLE_RATE = 48_000;
-export const TONE_HZ = 440;
+/**
+ * A lost block of the engine, 256 frames, shifts this tone. Only 375 lost blocks, 2 s, add up to
+ * whole periods. For 440 Hz that is 75.
+ */
+export const TONE_HZ = 512;
 const AMPLITUDE = 0.5;
 
 /** A 16-bit stereo WAV of a sine at half of full scale, about -9 dBFS: something the meters show. */

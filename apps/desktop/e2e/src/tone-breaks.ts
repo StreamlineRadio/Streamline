@@ -2,15 +2,41 @@ import assert from 'node:assert/strict';
 import { MPEGDecoder } from 'mpg123-decoder';
 import { SAMPLE_RATE, TONE_HZ } from './tone-wav.ts';
 
-/** 25 ms, which is 11 whole periods of the tone. */
-const WINDOW_FRAMES = 1_200;
-/** A listener joins in the middle of the stream, so its first MP3 frames miss the data before them. */
-const SKIPPED_SECONDS = 0.5;
-/** Far above what the encoder does to the tone, and far below what one lost block does. */
-const PHASE_TOLERANCE_FRAMES = 0.5;
-const LEVEL_TOLERANCE = 0.05;
-
+/** What the engine renders at once, and so what it can lose or send as silence. */
+export const BLOCK_FRAMES = 256;
 const PERIOD_FRAMES = SAMPLE_RATE / TONE_HZ;
+/** 31 ms, which is 16 whole periods of the tone. */
+const WINDOW_FRAMES = 1_500;
+/** Ten frames of a 128 kbps MP3. The first ones after a cut miss the data before them. */
+const LEAD_IN_BYTES = 3_840;
+const LEAD_IN_SAMPLES = 11_520;
+
+/** One lost block shifts the tone by 25 frames. The encoder shifts it by a few hundredths. */
+const JUMP_TOLERANCE_FRAMES = 0.5;
+/** No number of lost blocks below 375 shifts the tone by less than a quarter of a frame. */
+const SHIFT_TOLERANCE_FRAMES = 0.1;
+const LEVEL_TOLERANCE = 0.05;
+/** The tone itself is below this share of its level for a twelfth of a period. */
+const QUIET_LEVEL = 0.25;
+/** The silence of a late block can lie across two windows, and the tone has jumped in the next one. */
+const BREAKS_PER_LATE_BLOCK = 3;
+/**
+ * 80 ms. A silent device is lost after 100 ms (ADR 0003), so a timer that makes up for that time
+ * puts some 17 silent blocks in a row on air. A thread without real-time priority is rarely this late.
+ */
+const MAX_LATE_BLOCKS_IN_A_ROW = 15;
+
+/** The part of an MP3 between two of its bytes, decoded. The first of them is past `LEAD_IN_BYTES`. */
+export const decodePart = async (mp3: Uint8Array, from: number, to: number) => {
+	assert.ok(from >= LEAD_IN_BYTES, `${from} bytes is too early in the stream`);
+	const decoder = new MPEGDecoder({ enableGapless: false });
+	await decoder.ready;
+	const decoded = decoder.decode(mp3.subarray(from - LEAD_IN_BYTES, to));
+	decoder.free();
+	assert.equal(decoded.sampleRate, SAMPLE_RATE);
+	assert.deepEqual(decoded.errors, []);
+	return decoded.channelData[0].subarray(LEAD_IN_SAMPLES);
+};
 
 interface ToneWindow {
 	level: number;
@@ -32,54 +58,71 @@ const toneWindow = (samples: Float32Array): ToneWindow => {
 	};
 };
 
-/** How many frames the tone jumps between two phases, by the shortest way. */
-const jump = (from: number, to: number): number => {
+/** The shortest way from one place in a period to another, in frames. */
+const shift = (from: number, to: number): number => {
 	const frames = to - from;
 	return frames - Math.round(frames / PERIOD_FRAMES) * PERIOD_FRAMES;
 };
 
+const longestQuietFrames = (samples: Float32Array, quietLevel: number): number => {
+	let longest = 0;
+	let quiet = 0;
+	for (const sample of samples) {
+		quiet = Math.abs(sample) < quietLevel ? quiet + 1 : 0;
+		longest = Math.max(longest, quiet);
+	}
+	return longest;
+};
+
 export interface HeardTone {
 	seconds: number;
-	/** Where the tone is not the one of the 25 ms before: silence, or a jump in its phase. */
+	/** Where the tone is not the one of the window before: silence, or a jump in its phase. */
 	breaks: { atSecond: number; level: number; jumpedFrames: number }[];
-	/** The furthest the phase ever was from where it started. Without a break, what the encoder does. */
-	largestDriftFrames: number;
+	/** From the first window to the last: 25.25 for each silent block, and -25.25 for each lost one. */
+	shiftedFrames: number;
+	longestSilenceFrames: number;
 }
 
-/**
- * Looks for gaps in an MP3 of `toneWav`. A lost or a silent block of 256 frames is never a whole
- * number of periods, so the phase jumps there. Only 75 blocks in a row are, which is why the caller
- * also checks that the app counted no dropouts.
- */
-export const listenForBreaks = async (mp3: Uint8Array): Promise<HeardTone> => {
-	const decoder = new MPEGDecoder({ enableGapless: false });
-	await decoder.ready;
-	const { channelData, sampleRate, errors } = decoder.decode(mp3);
-	decoder.free();
-	assert.equal(sampleRate, SAMPLE_RATE);
-	assert.deepEqual(errors, []);
-	const samples = channelData[0].subarray(SKIPPED_SECONDS * SAMPLE_RATE);
-
+/** What is left of the tone of `toneWav` in samples of it. They start and end in the whole tone. */
+export const measureTone = (samples: Float32Array): HeardTone => {
 	const windows: ToneWindow[] = [];
 	for (let start = 0; start + WINDOW_FRAMES <= samples.length; start += WINDOW_FRAMES) {
 		windows.push(toneWindow(samples.subarray(start, start + WINDOW_FRAMES)));
 	}
 	const levels = windows.map(({ level }) => level).sort((a, b) => a - b);
 	const usualLevel = levels[Math.floor(levels.length / 2)];
-	assert.ok(usualLevel > 0.1, `the stream has no tone: its level is ${usualLevel}`);
+	assert.ok(usualLevel > 0.1, `there is no tone: its level is ${usualLevel}`);
 
-	const breaks: HeardTone['breaks'] = [];
-	let largestDriftFrames = 0;
-	windows.forEach(({ level, phase }, i) => {
-		const jumpedFrames = i === 0 ? 0 : jump(windows[i - 1].phase, phase);
-		if (
-			Math.abs(jumpedFrames) > PHASE_TOLERANCE_FRAMES ||
-			Math.abs(level / usualLevel - 1) > LEVEL_TOLERANCE
-		) {
-			const atSecond = SKIPPED_SECONDS + (i * WINDOW_FRAMES) / SAMPLE_RATE;
-			breaks.push({ atSecond, level, jumpedFrames });
-		}
-		largestDriftFrames = Math.max(largestDriftFrames, Math.abs(jump(windows[0].phase, phase)));
+	const breaks = windows.flatMap(({ level, phase }, i) => {
+		const jumpedFrames = i === 0 ? 0 : shift(windows[i - 1].phase, phase);
+		const isWhole =
+			Math.abs(jumpedFrames) <= JUMP_TOLERANCE_FRAMES &&
+			Math.abs(level / usualLevel - 1) <= LEVEL_TOLERANCE;
+		return isWhole ? [] : [{ atSecond: (i * WINDOW_FRAMES) / SAMPLE_RATE, level, jumpedFrames }];
 	});
-	return { seconds: samples.length / SAMPLE_RATE, breaks, largestDriftFrames };
+	return {
+		seconds: samples.length / SAMPLE_RATE,
+		breaks,
+		shiftedFrames: shift(windows[0].phase, windows[windows.length - 1].phase),
+		longestSilenceFrames: longestQuietFrames(samples, usualLevel * QUIET_LEVEL)
+	};
+};
+
+/**
+ * Fails when the tone misses more than the blocks the app counted as late in it. Each of those is a
+ * block of silence, after which the tone goes on where it was, so together they shift it by a known
+ * number of frames. A block that was lost or silent without being counted shifts it further.
+ */
+export const assertOnlyLateBlocks = (heardTone: HeardTone, lateBlocks: number): void => {
+	const report = JSON.stringify({ ...heardTone, lateBlocks });
+	assert.ok(heardTone.breaks.length <= lateBlocks * BREAKS_PER_LATE_BLOCK, `breaks: ${report}`);
+	const uncountedFrames = shift(-lateBlocks * BLOCK_FRAMES, heardTone.shiftedFrames);
+	assert.ok(
+		Math.abs(uncountedFrames) <= SHIFT_TOLERANCE_FRAMES,
+		`shifted by ${uncountedFrames} frames that no late block explains: ${report}`
+	);
+	assert.ok(
+		heardTone.longestSilenceFrames <= MAX_LATE_BLOCKS_IN_A_ROW * BLOCK_FRAMES,
+		`silent for too long: ${report}`
+	);
 };

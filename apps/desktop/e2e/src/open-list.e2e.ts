@@ -230,4 +230,40 @@ describe('songs of a hostile module while the user does something else, in the r
 
 		await waitUntil('the song in the deck', async () => (await deckTitle()) === 'one');
 	});
+
+	describe('the first press after the list has closed', () => {
+		const titleBar = async (): Promise<[x: number, y: number]> => {
+			const { x, y } = await run<{ x: number; y: number }>(
+				`const { x, y } = document
+					.querySelector('[data-window-id="queue-1"] [data-drag-handle]').getBoundingClientRect();
+				return { x: x + screenX, y: y + screenY };`
+			);
+			return [x + 60, y + 8];
+		};
+		const drag = ([x, y]: [x: number, y: number], to: [x: number, y: number]) =>
+			display.useMouse(
+				...['mousemove', x, y, 'mousedown', 1, 'sleep', 0.1],
+				...['mousemove', x + 10, y + 10, 'sleep', 0.1, 'mousemove', ...to, 'sleep', 0.3],
+				...['mouseup', 1]
+			);
+
+		it('drags a song of the module, after a choice', async () => {
+			await openList();
+			await display.useMouse('mousemove', list[0], list[1] + 40, 'sleep', 0.1, 'click', 1);
+
+			await drag(row, deck);
+
+			await waitUntil('the song in the deck', async () => (await deckTitle()) === 'one');
+		});
+
+		it('drags the window of the module, after Escape', async () => {
+			await openList();
+			await display.useMouse('key', 'Escape');
+			const [x, y] = await titleBar();
+
+			await drag([x, y], [x + 40, y + 30]);
+
+			await waitUntil('the window at its new place', async () => (await titleBar())[0] > x);
+		});
+	});
 });

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { launchAgain, startApp, type RunningApp } from './app.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packBackgroundModule, packModule } from './module-package.ts';
@@ -55,6 +56,11 @@ describe('installing a plugin', () => {
 				label
 			)
 		);
+	/** The button does nothing until the user can have seen the question. */
+	const confirm = async () => {
+		await sleep(700);
+		await press('Install');
+	};
 	/** The dialog and all that has a place of its own in it. */
 	const places = () =>
 		run<Place[]>(
@@ -94,6 +100,7 @@ describe('installing a plugin', () => {
 			await writeFile(path.join(dropIn, 'from-the-folder.slplugin'), pack(JINGLES, '1.0.0'));
 			await writeFile(file('jingles.slplugin'), pack(JINGLES, '1.0.0'));
 			await writeFile(file('jingles-2.slplugin'), pack(JINGLES, '2.0.0'));
+			await writeFile(file('next.slplugin'), pack('com.example.next', '1.0.0'));
 			await writeFile(file('own-deck.slplugin'), pack('streamline.deck', '1.0.0'));
 			await writeFile(file('damaged.slplugin'), 'not a zip');
 			await writeFile(
@@ -101,7 +108,7 @@ describe('installing a plugin', () => {
 				packBackgroundModule('test.background', 'Worker')
 			);
 			// What a crash leaves when it comes half way an install.
-			await writeFile(path.join(dataDir, 'plugins', 'installing-1'), 'half');
+			await writeFile(path.join(dataDir, 'plugins', '.installing_1'), 'half');
 			await start();
 		},
 		{ timeout: 120_000 }
@@ -135,7 +142,7 @@ describe('installing a plugin', () => {
 		assert.equal(focused, 'Cancel');
 		const whileAsked = await places();
 
-		await press('Install');
+		await confirm();
 		await dialogSays('It works in a window of its own.', COMPILE_TIMEOUT_MS);
 
 		assert.deepEqual(await places(), whileAsked);
@@ -158,6 +165,26 @@ describe('installing a plugin', () => {
 		await dialogIsGone();
 	});
 
+	it('does not take the second click of a double-click for a yes to the next plugin', async () => {
+		await drop('jingles.slplugin', 'next.slplugin');
+		await dialogSays('This plugin is already installed.');
+		const [x, y] = await run<[number, number]>(
+			`const { x, y, width, height } = [...document.querySelectorAll('[role="dialog"] button')]
+				.at(-1).getBoundingClientRect();
+			return [x + width / 2, y + height / 2];`
+		);
+
+		await app.ui.clickAt({ x, y });
+		await dialogSays('com.example.next');
+		await app.ui.clickAt({ x, y });
+		await sleep(1000);
+
+		await dialogSays('Installing a plugin is at your own risk.');
+		assert.deepEqual(await copies(), [`${JINGLES}.slplugin`]);
+		await press('Cancel');
+		await dialogIsGone();
+	});
+
 	it('refuses what it can not install, one file at a time, and moves nothing meanwhile', async () => {
 		await drop('jingles-2.slplugin', 'own-deck.slplugin', 'damaged.slplugin');
 		await dialogSays('You already have version 1.0.0 of this plugin.');
@@ -175,7 +202,7 @@ describe('installing a plugin', () => {
 
 	it('has the plugin after a restart, and no second message about the file in the folder', async () => {
 		await app.stop();
-		assert.ok(!(await readdir(path.join(dataDir, 'plugins'))).includes('installing-1'));
+		assert.ok(!(await readdir(path.join(dataDir, 'plugins'))).includes('.installing_1'));
 
 		await start([file('background.slplugin')]);
 
@@ -185,7 +212,7 @@ describe('installing a plugin', () => {
 	});
 
 	it('installs the file that the app was opened with, which works without a window', async () => {
-		await press('Install');
+		await confirm();
 
 		const done = await dialogSays('works in the background', COMPILE_TIMEOUT_MS);
 

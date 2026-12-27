@@ -17,8 +17,9 @@ use crate::lifecycle::InstalledPackage;
 use crate::unpack_cache::rename;
 use crate::{ModuleLifecycle, Package, PackageError, UnpackCache};
 
-/// What the name of a copy starts with until it is whole.
-const UNFINISHED_PREFIX: &str = "installing-";
+/// What the name of a copy starts with until it is whole. No id of a module can start with a dot or
+/// have an underscore, so the copy of an installed plugin never has it.
+const UNFINISHED_PREFIX: &str = ".installing_";
 
 /// Why a package can't be installed. Nothing changed then.
 #[derive(Debug, thiserror::Error)]
@@ -185,6 +186,7 @@ mod tests {
 
     use streamline_core::store::Store;
     use streamline_db::Writer;
+    use streamline_plugin_api::ModuleId;
     use tempfile::TempDir;
     use tokio::time::timeout;
 
@@ -480,7 +482,11 @@ mod tests {
         let rig = Rig::new();
         rig.install(logger()).unwrap();
         let plugins = rig.folder.path().join("plugins");
-        fs::write(plugins.join("installing-x1y2z3"), &logger()[..100]).unwrap();
+        fs::write(
+            plugins.join(format!("{UNFINISHED_PREFIX}x1y2z3")),
+            &logger()[..100],
+        )
+        .unwrap();
         fs::write(plugins.join("by-hand.slplugin"), "of the user").unwrap();
 
         let rig = rig.restart();
@@ -490,6 +496,35 @@ mod tests {
         copies.sort();
         assert_eq!(copies, ["by-hand.slplugin", "com.alice.logger.slplugin"]);
         assert_eq!(rig.rows().len(), 1);
+    }
+
+    #[test]
+    fn the_clean_up_leaves_every_installed_plugin_whatever_its_id_is() {
+        let rig = Rig::new();
+        for id in ["installing-kit.alice", "installing.alice", "tmp.alice"] {
+            rig.install(plugin(id, "1.0.0", STARTS)).unwrap();
+        }
+
+        let rig = rig.restart();
+        rig.installer.remove_leftovers().unwrap();
+
+        let mut copies = rig.copies();
+        copies.sort();
+        assert_eq!(
+            copies,
+            [
+                "installing-kit.alice.slplugin",
+                "installing.alice.slplugin",
+                "tmp.alice.slplugin"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_module_can_have_an_id_that_starts_like_an_unfinished_copy() {
+        for rest in ["kit.alice", "x1y2z3", "a.b.c"] {
+            assert!(ModuleId::try_from(format!("{UNFINISHED_PREFIX}{rest}")).is_err());
+        }
     }
 
     #[test]

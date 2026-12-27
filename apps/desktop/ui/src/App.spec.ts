@@ -1662,43 +1662,105 @@ describe('App', () => {
 		});
 	});
 
-	it('shows the window that installs a plugin, and then the window of that plugin', async () => {
-		layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
-		render(App);
+	describe('the window that installs a plugin', () => {
 		const install = (step: object) => ({
-			kind: 'snapshot',
-			epoch: 1,
-			seq: 0,
-			entries: [
-				{
-					instance: 'host',
-					interface: 'streamline:plugin-install@1',
-					state: {
-						open: {
-							id: 5,
-							file: 'jingles.slplugin',
-							plugin: {
-								moduleId: 'com.alice.jingles',
-								name: { en: 'Jingles' },
-								version: '1.0.0',
-								author: 'Alice',
-								homepage: null,
-								windowSize: { width: 400, height: 300 }
-							},
-							step
-						}
-					}
+			instance: 'host',
+			interface: 'streamline:plugin-install@1',
+			state: {
+				open: {
+					id: 5,
+					file: 'jingles.slplugin',
+					plugin: {
+						moduleId: 'com.alice.jingles',
+						name: { en: 'Jingles' },
+						version: '1.0.0',
+						author: 'Alice',
+						homepage: null,
+						windowSize: { width: 400, height: 300 }
+					},
+					step
 				}
-			]
+			}
 		});
-		const [{ onmessage }] = subscriptions[0];
-		onmessage([install({ kind: 'asking' })]);
-		await screen.findByRole('dialog', { name: 'Install a plugin' });
-		onmessage([install({ kind: 'installed', isStarting: false, stopReason: null })]);
+		const quitQuestion = {
+			instance: 'host',
+			interface: 'streamline:dialogs@1',
+			state: {
+				open: [
+					{
+						id: 3,
+						titleKey: 'quit_on_air_title',
+						messageKey: 'quit_on_air_message',
+						buttons: [
+							{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+							{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+						],
+						cancelChoice: 'cancel',
+						isWarning: false
+					}
+				]
+			}
+		};
+		const theStoreHas = async (...entries: object[]) => {
+			const [{ onmessage }] = subscriptions[0];
+			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries }]);
+			await tick();
+		};
+		const installWindow = () => screen.queryByRole('dialog', { name: 'Install a plugin' });
+		const question = () => screen.queryByRole('dialog', { name: 'On air' });
 
-		await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+		beforeEach(() => {
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+			pluginInstallClose.mockClear();
+			dialogAnswer.mockClear();
+		});
 
-		expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
-		expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+		it('makes way for the window of that plugin', async () => {
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(installWindow()).toBeInTheDocument();
+			await theStoreHas(install({ kind: 'installed', isStarting: false, stopReason: null }));
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+
+			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
+			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+		});
+
+		it('waits for a question of the app, which keeps the focus and the keys', async () => {
+			render(App);
+			await theStoreHas(quitQuestion);
+			const cancel = within(question()!).getByRole('button', { name: 'Cancel' });
+			expect(cancel).toHaveFocus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(cancel).toHaveFocus();
+			await fireEvent.keyDown(cancel, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		it('goes away for a question of the app, and is back after it with the focus on Cancel', async () => {
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			within(installWindow()!).getByRole('button', { name: 'Install' }).focus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(within(question()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(question()).not.toBeInTheDocument();
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
 	});
 });

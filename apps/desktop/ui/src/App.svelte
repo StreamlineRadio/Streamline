@@ -216,7 +216,8 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
-{#if openInstall}
+<!-- A question of the app goes first. Next to each other the two would share the focus and the keys. -->
+{#if openInstall && openDialogs.length === 0}
 	{#key openInstall.id}
 		<InstallPlugin
 			install={openInstall}

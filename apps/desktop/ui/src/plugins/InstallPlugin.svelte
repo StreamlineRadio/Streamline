@@ -47,8 +47,10 @@
 		notInstalled: m.module_not_installed,
 		interfaceMissing: m.plugin_install_needs_module,
 		interfaceClash: m.plugin_install_clash,
-		appTooOld: m.plugin_install_refused_other_streamline
+		appTooOld: m.plugin_install_app_too_old
 	};
+	/** Shorter than this nobody reads a question. */
+	const MINIMUM_LOOK_MS = 500;
 
 	const plugin = $derived(install.plugin);
 	const step = $derived(install.step);
@@ -75,6 +77,11 @@
 	let closeButton = $state<HTMLButtonElement>();
 	let actionButton = $state<HTMLButtonElement>();
 
+	let askedAt = 0;
+	$effect(() => {
+		if (isAsking) askedAt = performance.now();
+	});
+
 	$effect(() => {
 		if (!hasAction && document.activeElement === actionButton) closeButton?.focus();
 	});
@@ -85,8 +92,16 @@
 			.catch((err) => console.warn('cannot close the install of a plugin', err));
 	}
 
+	// With several files the next one is in the same place at once, so what is left of a press on the
+	// window before it lands on this one: the second click of a double-click, or a key that is held.
+	const isLeftOver = (event: MouseEvent) => event.detail > 1;
+	function dropHeldKey(event: KeyboardEvent) {
+		if (event.repeat && event.key === 'Enter') event.preventDefault();
+	}
+
 	async function act() {
 		if (isAsking) {
+			if (performance.now() - askedAt < MINIMUM_LOOK_MS) return;
 			commands
 				.pluginInstallConfirm(install.id)
 				.catch((err) => console.warn('cannot install the plugin', err));
@@ -187,7 +202,8 @@
 				bind:this={closeButton}
 				type="button"
 				class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-				onclick={close}
+				onclick={(event) => isLeftOver(event) || close()}
+				onkeydown={dropHeldKey}
 				{@attach focusOnShow}
 			>
 				{@render label(
@@ -204,7 +220,8 @@
 					!hasAction && 'invisible'
 				]}
 				aria-disabled={!isAsking && !canOpenWindow}
-				onclick={act}
+				onclick={(event) => isLeftOver(event) || act()}
+				onkeydown={dropHeldKey}
 			>
 				{@render label(m.plugin_install_confirm(), m.plugin_install_open_window(), isInstalled)}
 			</button>

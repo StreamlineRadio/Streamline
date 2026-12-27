@@ -1,6 +1,10 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { InstallRefusal, OpenInstall_Serialize as OpenInstall } from '../lib/bindings';
+import type {
+	InstallRefusal,
+	OpenInstall_Serialize as OpenInstall,
+	StopReason
+} from '../lib/bindings';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import InstallPlugin from './InstallPlugin.svelte';
 
@@ -33,6 +37,9 @@ const refusedFor = (reason: InstallRefusal): OpenInstall['step'] => ({
 const button = (name: string) => screen.queryAllByRole('button', { name }).at(-1);
 const status = () => screen.getByRole('status');
 
+/** The user has had the time to see the question. */
+const lookAtIt = () => vi.advanceTimersByTime(600);
+
 function renderWindow(install: OpenInstall, showsWindows = true) {
 	const onopenwindow = vi.fn(async () => {});
 	const { rerender } = render(InstallPlugin, { install, showsWindows, onopenwindow });
@@ -46,9 +53,11 @@ describe('InstallPlugin', () => {
 	beforeEach(() => {
 		pluginInstallClose.mockClear();
 		pluginInstallConfirm.mockClear();
+		vi.useFakeTimers({ toFake: ['performance'] });
 	});
 
 	afterEach(() => {
+		vi.useRealTimers();
 		overwriteGetLocale(() => 'en');
 	});
 
@@ -74,15 +83,63 @@ describe('InstallPlugin', () => {
 		renderWindow(asking);
 
 		expect(status()).toHaveTextContent('Installing a plugin is at your own risk.');
-		expect(status()).toHaveTextContent('see where the files are on this computer');
-		expect(status()).toHaveTextContent('change or delete those files');
+		expect(status()).toHaveTextContent(
+			'It can read and change your Library, see where the files are on this computer, and delete those files. It can also control the decks, even when you are on air.'
+		);
 		expect(button('Cancel')).toHaveFocus();
 		expect(pluginInstallConfirm).not.toHaveBeenCalled();
 
-		await fireEvent.click(button('Install')!);
+		lookAtIt();
+		await fireEvent.click(button('Install')!, { detail: 1 });
 
 		expect(pluginInstallConfirm).toHaveBeenCalledExactlyOnceWith(5);
 		expect(pluginInstallClose).not.toHaveBeenCalled();
+	});
+
+	it('installs nothing on a press that comes before the user can have seen the question', async () => {
+		const { becomes } = renderWindow({ ...asking, step: { kind: 'checking' } });
+		lookAtIt();
+		await becomes({ kind: 'asking' });
+
+		await fireEvent.click(button('Install')!, { detail: 1 });
+		vi.advanceTimersByTime(400);
+		await fireEvent.click(button('Install')!, { detail: 1 });
+		expect(pluginInstallConfirm).not.toHaveBeenCalled();
+		expect(button('Install')).toHaveAttribute('aria-disabled', 'false');
+
+		vi.advanceTimersByTime(200);
+		await fireEvent.click(button('Install')!, { detail: 1 });
+		expect(pluginInstallConfirm).toHaveBeenCalledExactlyOnceWith(5);
+	});
+
+	it('takes the second click of a double-click for one on the window before it', async () => {
+		renderWindow(asking);
+		lookAtIt();
+
+		await fireEvent.click(button('Install')!, { detail: 2 });
+		await fireEvent.click(button('Cancel')!, { detail: 2 });
+
+		expect(pluginInstallConfirm).not.toHaveBeenCalled();
+		expect(pluginInstallClose).not.toHaveBeenCalled();
+	});
+
+	it.each(['Install', 'Cancel'])('does nothing for a key that is held down on %s', (name) => {
+		renderWindow(asking);
+		lookAtIt();
+
+		// The browser makes a click of every one that is not prevented.
+		const isNotPrevented = (repeat: boolean) => {
+			const event = new KeyboardEvent('keydown', {
+				key: 'Enter',
+				repeat,
+				cancelable: true,
+				bubbles: true
+			});
+			return button(name)!.dispatchEvent(event);
+		};
+
+		expect(isNotPrevented(true)).toBe(false);
+		expect(isNotPrevented(false)).toBe(true);
 	});
 
 	it.each(['Cancel', 'Close'])('installs nothing after %s', async (name) => {
@@ -155,6 +212,35 @@ describe('InstallPlugin', () => {
 
 		expect(status()).toHaveTextContent('The plugin is installed.');
 		expect(status()).toHaveTextContent('This module crashed and has stopped.');
+	});
+
+	it.each<StopReason>([
+		'crashed',
+		'hung',
+		'changed',
+		'failed',
+		'untested',
+		'interfaceMissing',
+		'interfaceClash',
+		'appTooOld'
+	])('does not say that nothing is installed about a plugin that is: %s', (stopReason) => {
+		renderWindow({ ...asking, step: { kind: 'installed', isStarting: false, stopReason } });
+
+		expect(status()).toHaveTextContent('The plugin is installed.');
+		expect(status()).not.toHaveTextContent('Nothing is installed');
+	});
+
+	it.each([
+		['en', "It doesn't run, because it needs a newer version of Streamline."],
+		['nl', 'De plugin draait niet, omdat er een nieuwere versie van Streamline voor nodig is.']
+	] as const)('says that a plugin needs a newer Streamline, in %s', (language, message) => {
+		overwriteGetLocale(() => language);
+		renderWindow({
+			...asking,
+			step: { kind: 'installed', isStarting: false, stopReason: 'appTooOld' }
+		});
+
+		expect(status()).toHaveTextContent(message);
 	});
 
 	it.each<[InstallRefusal, string]>([

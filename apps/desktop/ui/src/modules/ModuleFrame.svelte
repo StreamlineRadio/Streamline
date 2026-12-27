@@ -66,6 +66,7 @@
 		progress = 'loading';
 		hasOwnPage = true;
 		pageOpened = false;
+		hasOldFocus = false;
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
 		connection = untrack(() => {

@@ -218,12 +218,12 @@ describe('ModuleFrame', () => {
 
 	describe('after a press elsewhere that leaves the focus in the frame', () => {
 		async function pressElsewhere() {
-			const { container, frame } = renderFrame();
+			const { container, rerender, frame } = renderFrame();
 			const activeElement = vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
 			await fireEvent.pointerDown(document.body);
 			const onfocusin = vi.fn();
 			container.addEventListener('focusin', onfocusin);
-			return { frame, activeElement, onfocusin };
+			return { rerender, frame, activeElement, onfocusin };
 		}
 
 		it('does not count the focus that the page had before', async () => {
@@ -263,6 +263,19 @@ describe('ModuleFrame', () => {
 			await says(frame, 'focused');
 
 			expect(onfocusin).toHaveBeenCalledOnce();
+		});
+
+		it('counts the focus of the page of the next run', async () => {
+			const { rerender, activeElement, onfocusin } = await pressElsewhere();
+			await fireEvent.pointerUp(document.body);
+
+			await rerender({ run: 2 });
+			const nextFrame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
+			activeElement.mockReturnValue(nextFrame);
+			await says(nextFrame, 'focused');
+
+			expect(onfocusin).toHaveBeenCalledOnce();
+			expect(onfocusin.mock.calls[0][0].target).toBe(nextFrame);
 		});
 	});
 

@@ -78,3 +78,80 @@ jobs:
           path: target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 7
+
+  # The images have as good as nothing in them, so a library that the AppImage forgets to bring is really missing.
+  check:
+    name: Check on ${{ matrix.image }}
+    needs: build
+    # The kernel of the oldest Ubuntu that Streamline supports, for FUSE.
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      # An AppImage mounts itself with FUSE.
+      options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:12
+            webdriver: webkit2gtk-driver
+          - image: ubuntu:24.04
+            webdriver: webkit2gtk-driver
+          - image: ubuntu:26.04
+            webdriver: webkitgtk-webdriver
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # The second line has the libraries that AppImages leave to the system, as each desktop has them.
+      - name: Install what every desktop has
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            alsa-utils libegl1 libfontconfig1 libfreetype6 libfribidi0 libgbm1 libgl1 libgl1-mesa-dri libharfbuzz0b libsm6 \
+            libwayland-client0 libx11-xcb1 fonts-dejavu-core \
+            ca-certificates dbus dbus-x11 desktop-file-utils fuse3 libglib2.0-bin shared-mime-info xdg-utils \
+            imagemagick libatomic1 openbox xauth xdotool xvfb
+          useradd --create-home dj
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: streamline-appimage
+          path: bundle
+
+      - run: chmod +x bundle/*.AppImage
+
+      - name: Start it, and open plugin files with it
+        run: tools/appimage/check.sh desktop
+
+      - name: Install PulseAudio, and the driver that presses the buttons
+        run: |
+          apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils ${{ matrix.webdriver }}
+          if ldconfig --print-cache | grep libpipewire; then exit 1; fi
+
+      - name: Play a song on PulseAudio, without PipeWire on the system
+        run: SOUND_SERVER=pulseaudio tools/appimage/check.sh sound
+
+      - run: apt-get install -y --no-install-recommends pipewire pipewire-bin wireplumber
+
+      - name: Play a song on PipeWire
+        run: SOUND_SERVER=pipewire tools/appimage/check.sh sound
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshots-${{ strategy.job-index }}
+          path: /tmp/screenshots
+          retention-days: 7

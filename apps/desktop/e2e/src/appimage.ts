@@ -1,4 +1,5 @@
-import { execFile, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,12 +20,14 @@ const execute = promisify(execFile);
 export class CleanUser {
 	readonly home: string;
 	readonly environment: NodeJS.ProcessEnv;
+	readonly #started: ChildProcess[] = [];
 
 	private constructor(home: string, runtimeFolder: string) {
 		this.home = home;
 		this.environment = {
 			PATH: process.env.PATH,
 			DISPLAY: process.env.DISPLAY,
+			XAUTHORITY: process.env.XAUTHORITY,
 			DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
 			HOME: home,
 			XDG_RUNTIME_DIR: runtimeFolder,
@@ -38,7 +41,7 @@ export class CleanUser {
 		const root = await mkdtemp(path.join(tmpdir(), 'streamline-appimage-'));
 		const home = path.join(root, 'home');
 		const runtimeFolder = path.join(root, 'run');
-		await mkdir(home);
+		await mkdir(path.join(home, '.config'), { recursive: true });
 		await mkdir(runtimeFolder, { mode: 0o700 });
 		return new CleanUser(home, runtimeFolder);
 	}
@@ -66,13 +69,23 @@ export class CleanUser {
 	}
 
 	/** Starts a program that goes on, as a double-click does. What it says goes to our own output. */
-	start(program: string, args: string[] = []): void {
-		spawn(program, args, {
+	start(program: string, args: string[] = [], cwd = this.home): ChildProcess {
+		const started = spawn(program, args, {
 			env: this.environment,
-			cwd: this.home,
+			cwd,
 			stdio: ['ignore', 'inherit', 'inherit'],
 			detached: true
-		}).unref();
+		});
+		started.unref();
+		this.#started.push(started);
+		return started;
+	}
+
+	/** Has the desktop open a file. The app that it starts keeps the output open, so `run` would wait. */
+	async open(program: 'gio' | 'xdg-open', target: string): Promise<void> {
+		const opener = this.start(program, program === 'gio' ? ['open', target] : [target]);
+		const [exitCode] = (await once(opener, 'exit')) as [number | null];
+		if (exitCode !== 0) throw new Error(`${program} ended with ${exitCode}`);
 	}
 
 	async log(): Promise<string> {
@@ -139,6 +152,10 @@ export class CleanUser {
 
 	async remove(): Promise<void> {
 		await this.quit();
+		// The run of the checks ends when nothing has its output open any more.
+		this.#started
+			.filter((started) => started.exitCode === null && started.signalCode === null)
+			.forEach((started) => started.kill());
 		await rm(path.dirname(this.home), { recursive: true, force: true });
 	}
 }

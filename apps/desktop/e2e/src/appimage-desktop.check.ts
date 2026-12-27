@@ -81,7 +81,7 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 	});
 
 	it('starts with the file that the user opens, and installs it', async () => {
-		await user.run('gio', ['open', await plugin('één plugin (kopie)')]);
+		await user.open('gio', await plugin('één plugin (kopie)'));
 
 		await user.window();
 		await user.logSays(TOOK_A_FILE);
@@ -97,7 +97,7 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 	it('gets a file that the user opens while it runs, also as a URL', async () => {
 		const file = await plugin('tweede 100% één');
 
-		await user.run('gio', ['open', pathToFileURL(file).href]);
+		await user.open('gio', pathToFileURL(file).href);
 
 		await user.logSays(TOOK_A_FILE, 2);
 		await pressInstall();
@@ -115,7 +115,7 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		await user.logSays(/plugin files open in this AppImage from now on/, 2);
 
 		assert.match(await readFile(user.entry, 'utf8'), new RegExp(`^TryExec=${moved}$`, 'm'));
-		await user.run('xdg-open', [await plugin('derde')]);
+		await user.open('xdg-open', await plugin('derde'));
 		await user.logSays(TOOK_A_FILE, 3);
 		await sleep(1_000);
 		await user.screenshot('desktop-moved');
@@ -127,7 +127,7 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		const other = 'other.desktop';
 		await writeFile(
 			path.join(applications, other),
-			`[Desktop Entry]\nType=Application\nName=Other\nExec=true %f\nMimeType=${PLUGIN_TYPE};\n`
+			`[Desktop Entry]\nType=Application\nName=Other\nExec=/usr/bin/true %f\nMimeType=${PLUGIN_TYPE};\n`
 		);
 		await user.run('xdg-mime', ['default', other, PLUGIN_TYPE]);
 		await waitUntil('the choice of the user', async () => (await defaultApp()) === other);

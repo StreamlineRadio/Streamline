@@ -24,6 +24,13 @@ tools="$STREAMLINE_ROOT/target/appimage-tools"
 system_libs="/usr/lib/$(dpkg-architecture --query DEB_HOST_MULTIARCH)"
 libs="$appdir/usr/lib"
 
+# See apps/desktop/src-tauri/tests/release_has_no_debug_bridges.rs for these.
+if grep --quiet --text --fixed-strings --regexp=dev-inspect.json --regexp=stall_db_writer \
+	--regexp=__MCP_BRIDGE_READY__ "$appdir/usr/bin/streamline"; then
+	echo "The app is a debug build" >&2
+	exit 1
+fi
+
 # The app doesn't start without libpipewire, and linuxdeploy leaves it to the system. A library of
 # one version can't work with the modules and the settings of another, so they all come along.
 mkdir -p "$libs/pipewire-0.3" "$libs/spa-0.2/support" "$libs/spa-0.2/audioconvert" \
@@ -85,7 +92,7 @@ cat "$docs/streamline/bundled-packages.txt"
 elf_files | while read -r file; do
 	objdump --private-headers "$file" | awk '$1 == "NEEDED" { print $2 }'
 done | sort --unique | while read -r library; do
-	[ -e "$libs/$library" ] || echo "$library"
+	[ -n "$(find "$libs" -name "$library" -print -quit)" ] || echo "$library"
 done >"$docs/streamline/system-libraries.txt"
 echo "Libraries that the system has to have:"
 cat "$docs/streamline/system-libraries.txt"

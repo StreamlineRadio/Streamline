@@ -3,12 +3,14 @@ name: Linux bundle
 # Builds the AppImage for testing and checks it on the oldest systems that Streamline supports. It publishes nothing:
 # the AppImage is only an artifact of the run.
 on:
-  push:
-    branches: [tauri/pkg-09-linux-test-bundle]
   workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/linux-bundle.yml
+      - apps/desktop/e2e/src/appimage*
+      - apps/desktop/src-tauri/src/file_type.rs
+      - apps/desktop/src-tauri/tauri.conf.json
+      - crates/core/src/appimage.rs
       - tools/appimage/**
 
 permissions:

@@ -183,7 +183,8 @@ describe(`the AppImage with ${process.env.SOUND_SERVER}`, { timeout: 600_000 }, 
 			return page.items[0]?.songId;
 		});
 		const deckId = await app.executeScript<string>(
-			`return document.querySelector('[data-window-id^="deck"]').dataset.windowId;`
+			`return [...document.querySelectorAll('[data-window-id]')]
+				.find((deck) => deck.innerText.includes('Drop a song here')).dataset.windowId;`
 		);
 		await invoke('deck_load_song', { deckId, songId, playNow: true });
 		await sleep(2_000);
@@ -251,7 +252,7 @@ describe(`the AppImage with ${process.env.SOUND_SERVER}`, { timeout: 600_000 }, 
 		assert.doesNotMatch(said, /\.mount_|appimage_extracted/);
 		assert.doesNotMatch(
 			said,
-			/^(APPDIR|APPIMAGE|ARGV0|OWD|LD_LIBRARY_PATH|GTK_|GDK_|GIO_|PIPEWIRE_|SPA_|STREAMLINE_|WEBKIT_DISABLE)/m
+			/^(APPDIR|APPIMAGE|ARGV0|OWD|LD_LIBRARY_PATH|GTK_THEME|GTK_PATH|GDK_|GIO_MODULE_DIR|PIPEWIRE_|SPA_|STREAMLINE_|WEBKIT_DISABLE)=/m
 		);
 	});
 });

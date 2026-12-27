@@ -192,9 +192,10 @@ describe('the types of the interfaces of the app', () => {
 	});
 
 	it('gets answers to every command of the library', async () => {
-		const outer = await inApp<string>('library_create_folder', { parentId: null, name: 'B' });
-		await inApp('library_create_folder', { parentId: outer, name: 'Inside' });
-		await inApp('library_create_folder', { parentId: null, name: 'A' });
+		const outer = await send('library', LIBRARY, 'createFolder', { name: 'B' });
+		const inside = { parentId: outer, name: 'Inside' };
+		const inner = await send('library', LIBRARY, 'createFolder', inside);
+		const other = await send('library', LIBRARY, 'createFolder', { name: 'A' });
 		await inApp('library_sort_folders', { parentId: null });
 		await waitUntil(
 			'the sorted folders',
@@ -219,6 +220,28 @@ describe('the types of the interfaces of the app', () => {
 		const [gone, one, two] = page.entries.map(({ song }) => song);
 		const songs = [{ id: one.id }, { path: two.path }, { id: 'none' }];
 		await send('library', LIBRARY, 'findSongs', { songs });
+
+		const added = await send('library', LIBRARY, 'addEntries', {
+			request: { folderId: inner, songs: [one.id, 'none', two.id] }
+		});
+		assert.deepEqual(
+			added.map((entry) => entry !== null),
+			[true, false, true]
+		);
+		const [entry] = added;
+		assert.ok(entry !== null);
+		const moved = await send('library', LIBRARY, 'moveEntries', {
+			request: { fromFolderId: inner, entries: [entry, 9_999], toFolderId: other }
+		});
+		assert.deepEqual(
+			moved.map((id) => id !== null),
+			[true, false]
+		);
+		await send('library', LIBRARY, 'removeEntries', { folderId: other, entries: [entry] });
+		await send('library', LIBRARY, 'renameFolder', { folderId: other, name: 'C' });
+		const toInner = { folderId: other, parentId: inner };
+		await send('library', LIBRARY, 'moveFolder', { request: toInner });
+		await send('library', LIBRARY, 'deleteFolder', { folderId: other });
 
 		await rm(gone.path);
 		await send('deck-1', DECK, 'load', { song: gone.id });

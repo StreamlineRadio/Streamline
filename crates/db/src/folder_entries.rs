@@ -95,19 +95,17 @@ pub fn insert(
     Ok(ids)
 }
 
-/// Whether every one of the songs has an entry in `all-media`.
-pub fn all_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<bool, Error> {
+/// Whether each of the songs has an entry in `all-media`.
+pub fn are_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<Vec<bool>, Error> {
     let mut in_library = conn.prepare(
         "SELECT EXISTS (
              SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
          )",
     )?;
-    for song_id in song_ids {
-        if !in_library.query_row([song_id.as_ref()], |row| row.get::<_, bool>(0))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    song_ids
+        .iter()
+        .map(|song_id| Ok(in_library.query_row([song_id.as_ref()], |row| row.get(0))?))
+        .collect()
 }
 
 /// Moves the entries with these ids to `position` of the same folder, and returns the ids of
@@ -190,6 +188,20 @@ pub fn move_to(
 const ENTRIES_IN_ORDER: &str = "SELECT id, song_id, position FROM folder_entries
      WHERE id IN (SELECT value FROM json_each(?2)) AND +folder_id = ?1
      ORDER BY position";
+
+/// The entries of the folder with these ids, in the order of the folder. An id that is not an entry
+/// of this folder is skipped.
+pub fn entries_of(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+) -> Result<Vec<Entry>, Error> {
+    let entries = conn
+        .prepare(ENTRIES_IN_ORDER)?
+        .query_map(params![folder_id, ids_json(entry_ids)], from_row)?
+        .collect::<Result<_, _>>()?;
+    Ok(entries)
+}
 
 /// The songs of the folder's entries with these ids, in the order of the folder. An id that is
 /// not an entry of this folder is skipped.
@@ -747,10 +759,10 @@ mod tests {
         insert(&conn, ALL_MEDIA, 0, &["a"]).unwrap();
         insert(&conn, "pop", 0, &["b"]).unwrap();
 
-        assert!(all_in_library(&conn, &["a"]).unwrap());
-        assert!(!all_in_library(&conn, &["a", "b"]).unwrap());
-        assert!(!all_in_library(&conn, &["nope"]).unwrap());
-        assert!(all_in_library(&conn, &[] as &[&str]).unwrap());
+        assert_eq!(
+            are_in_library(&conn, &["a", "b", "nope", "a"]).unwrap(),
+            [true, false, false, true]
+        );
     }
 
     fn pop_and_rock(conn: &Connection) -> (Vec<i64>, Vec<i64>) {

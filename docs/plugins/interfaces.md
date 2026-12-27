@@ -98,20 +98,27 @@ The songs of the user, in lists. There is one library, and it always runs. The i
 
 When the app starts, your plugin can be there before the library is. A command is `unavailable` then. Subscribe to the interface, and send your first command once you get the state of `library`.
 
-A list is `all-media`, which has every song, or a folder. The folders are in the state. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
+A list is `all-media`, which has every song, or a folder. The folders are in the state, as a tree, so `read` is enough to show them. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
 
 ### Commands
 
-| Command                           | What it does                                                                                                                                                                                                                                         |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `readList(query)`                 | Reads a page of a list. The query is `{folderId, text, offset, limit}`. A page has at most 200 entries, and that many when you leave out `limit`. With a `text` it has only the songs with all of those words in their title, artist, album or path. |
-| `findSongs(songs)`                | Looks up at most 200 songs, each by `{id}` or `{path}`. The answer has them in the same order, with `null` for one that isn't in the library.                                                                                                        |
-| `addFiles(request)`               | Adds at most 200 files and folders to the bottom of a list. The request is `{paths, folderId}`. It gives the `importId`, and the paths that it refused.                                                                                              |
-| `stopAdding(importId)`            | Stops an add, also one that waits. What it added stays.                                                                                                                                                                                              |
-| `removeSongs(songs)`              | Takes at most 1000 songs out of every list, by their ids. The files stay on the disk.                                                                                                                                                                |
-| `deleteFiles(songs, permanently)` | Deletes the files of at most 200 songs from the disk, and takes the songs out of the library. The files go to the trash, or are gone for good when `permanently` is true.                                                                            |
+| Command                            | What it does                                                                                                                                                                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readList(query)`                  | Reads a page of a list. The query is `{folderId, text, offset, limit}`. A page has at most 200 entries, and that many when you leave out `limit`. With a `text` it has only the songs with all of those words in their title, artist, album or path.           |
+| `findSongs(songs)`                 | Looks up at most 200 songs, each by `{id}` or `{path}`. The answer has them in the same order, with `null` for one that isn't in the library.                                                                                                                  |
+| `addFiles(request)`                | Adds at most 200 files and folders to the bottom of a list. The request is `{paths, folderId}`. It gives the `importId`, and the paths that it refused.                                                                                                        |
+| `stopAdding(importId)`             | Stops an add, also one that waits. What it added stays.                                                                                                                                                                                                        |
+| `removeSongs(songs)`               | Takes at most 1000 songs out of every list, by their ids. The files stay on the disk.                                                                                                                                                                          |
+| `deleteFiles(songs, permanently)`  | Deletes the files of at most 200 songs from the disk, and takes the songs out of the library. The files go to the trash, or are gone for good when `permanently` is true.                                                                                      |
+| `createFolder(name, parentId)`     | Makes a folder at the bottom of another one, or of the top without `parentId`, and gives its id.                                                                                                                                                               |
+| `renameFolder(folderId, name)`     | Gives a folder another name.                                                                                                                                                                                                                                   |
+| `moveFolder(request)`              | Moves a folder with everything in it. The request is `{folderId, parentId, beforeId}`. It goes into `parentId`, or to the top without one, above the folder `beforeId` there.                                                                                  |
+| `deleteFolder(folderId)`           | Deletes a folder with the folders in it. The songs stay in the library.                                                                                                                                                                                        |
+| `addEntries(request)`              | Puts at most 1000 songs in a folder, by their ids and in the order given. The request is `{folderId, songs, beforeId}`. The answer has the id of each new entry in the same order, with `null` for a song that isn't in the library.                           |
+| `moveEntries(request)`             | Moves at most 1000 entries to another list, or to another place in their own. The request is `{fromFolderId, entries, toFolderId, beforeId}`. The answer has the ids that the entries have now in the same order, with `null` for one that wasn't in the list. |
+| `removeEntries(folderId, entries)` | Takes at most 1000 entries out of a folder, by their ids. The songs stay in the library.                                                                                                                                                                       |
 
-The user isn't asked before any of these, also not before files are deleted. Ask it yourself when your plugin should.
+The user isn't asked before any of these, also not before files or folders are deleted. Ask it yourself when your plugin should.
 
 A song is `{id, title, artist, album, duration, path, missing}`. The `id` is the one that `load` of a deck takes. A song gets another id when its file changes, for example when someone edits its tags. The `path` stays the same then, so keep that one when you want to find the song again later. When the file moves, both are new. A folder can have the same song twice. That's why each entry of a page has an `id` of its own next to its `song`.
 
@@ -128,11 +135,47 @@ A song is `{id, title, artist, album, duration, path, missing}`. The `id` is the
 
 When `removalFailed` is true, the files are deleted but the songs are still in the library. `removeSongs` takes them out.
 
+#### Folders
+
+The name of a folder loses the spaces around it, and is cut to 255 characters. Two folders in the same place can't have the same name, and capitals don't count for that. `createFolder`, `renameFolder` and `moveFolder` fail with `nameTaken` then. They don't join the two folders and don't make up another name, so try one yourself, such as `Jingles (1)`. No folder can be called `All media`.
+
+`moveFolder` puts the folder at the bottom when you leave out `beforeId`, or when that folder is no longer in the place that it goes to. The id of a folder stays the same when it gets another name or another place.
+
+The answer of `createFolder` can come before the new folder is in `folders`.
+
+#### Entries
+
+Use the `id` of an entry to move it, to remove it, or to put something above it with `beforeId`. Without a `beforeId`, or when that entry is no longer there, songs go to the bottom.
+
+An entry keeps its id for as long as it is in its list, also when the user sorts the list or edits the tags of the file. In another list it gets a new id, which is in the answer of `moveEntries`. An id is never used again for another entry. There is one way in which an old id comes back: the user moved a folder onto one with the same name, which joined the two, and undoes that.
+
+An id that is no longer in the list isn't an error. `moveEntries` answers `null` for it, and `removeEntries` skips it. `removeEntries` does nothing for a folder that is gone either.
+
+`moveEntries` keeps the order that the entries have in their list, whatever the order of your request.
+
+`all-media` is different in three ways:
+
+- `moveEntries` out of it adds the songs to the folder. They stay in `all-media`.
+- `removeEntries` from it takes the songs out of the library and out of every folder, as `removeSongs` does.
+- Nothing can be put in it by the id of a song or an entry, because it has every song already. `addEntries` to it, and `moveEntries` to it from a folder, fail with `allMedia`. Moving entries to another place in it is fine.
+
+#### Undo
+
+There is no undo for what a plugin does. The Library has an Undo button for the last sort or move of the user, and your changes don't show up there. That button stays, except when you move the folder that the user moved last, or change the list or the level of folders that they sorted last. If you deleted that folder or the one it was in, the Library tells the user that it can't go back.
+
+#### Reasons
+
 A command can fail with one of the errors of `call-error`. `failed` comes with one of these reasons:
 
 - `folderGone`: there is no list with this id.
+- `nameTaken`: a folder in that place has this name already.
+- `nameEmpty`: the name has nothing but spaces.
+- `intoItself`: a folder can't go into itself, or into a folder that is in it.
+- `allMedia`: `all-media` can't be renamed, moved or deleted, has no folders in it, and takes no songs from a folder.
+- `tooDeep`: the folder, or one in it, would be more than 32 levels deep.
+- `tooManyFolders`: the library has 10,000 folders. The user can still make more.
+- `tooMany`: you gave more songs, entries or paths than the command takes. Nothing is done then.
 - `internal`: something went wrong in the app. The log of the app has the cause.
-- `tooMany`: you gave more songs or paths than the command takes. Nothing is done then.
 
 More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell.
 
@@ -166,6 +209,8 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. The app
 | `listsChanged` | `{revision, folderIds}` | Songs came into these lists, left them or got another place, or a song in them changed, such as one whose file is missing now. `folderIds` is `null` when more than 200 lists changed, and then it can be any of them. |
 
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
+
+A folder that is made, renamed, moved or deleted has no event. It changes `folders`, and `revision` goes up with it.
 
 A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
 

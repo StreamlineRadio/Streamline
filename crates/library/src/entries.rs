@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use streamline_db::folder_entries::{self, SortDirection, SortField, Sorted};
+use streamline_db::folder_entries::{self, MovedEntry, SortDirection, SortField, Sorted};
 use streamline_db::folders::{self, ALL_MEDIA};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::songs::{self, Song};
@@ -20,6 +20,21 @@ pub enum Spot {
     Line(i64),
     /// Below the last entry, however long the list is by then.
     Bottom,
+    /// Above the entry with this id, or at the bottom when that isn't in the list any more.
+    Before(i64),
+}
+
+impl Spot {
+    pub(crate) fn position(self, conn: &Connection, folder_id: &str) -> Result<i64, Error> {
+        let found = match self {
+            Self::Line(position) => Some(position),
+            Self::Bottom => None,
+            Self::Before(entry_id) => folder_entries::entries_of(conn, folder_id, &[entry_id])?
+                .pop()
+                .map(|entry| entry.position),
+        };
+        found.map_or_else(|| folder_entries::count(conn, folder_id), Ok)
+    }
 }
 
 /// What a change does with the entries it takes to a list.
@@ -47,7 +62,9 @@ impl Library {
         let (folder_id, song_ids) = (folder_id.to_owned(), song_ids.to_vec());
         self.change(move |conn| {
             existing_list(conn, &folder_id)?;
-            if folder_id != ALL_MEDIA && !folder_entries::all_in_library(conn, &song_ids)? {
+            if folder_id != ALL_MEDIA
+                && folder_entries::are_in_library(conn, &song_ids)?.contains(&false)
+            {
                 return Err(Error::NotInLibrary);
             }
             let entry_ids = folder_entries::insert(conn, &folder_id, position, &song_ids)?;
@@ -65,20 +82,21 @@ impl Library {
         to_folder_id: &str,
         position: i64,
     ) -> Result<Vec<i64>, Error> {
-        self.transfer_entries(
+        let moved = self.transfer_entries(
             from_folder_id,
             entry_ids,
             to_folder_id,
             Spot::Line(position),
             Transfer::Move,
-        )
+        )?;
+        Ok(moved.into_iter().map(|entry| entry.after).collect())
     }
 
-    /// Moves entries to a spot of a list, or adds their items there, and returns the ids of the
-    /// entries in their new place, in the order they keep among themselves. Inside one list a
-    /// move keeps the ids. To another list a move removes them and inserts their items, in one
-    /// transaction, so they get new ids. Out of All media a move adds, since the items stay in
-    /// the library. An id that is not an entry of `from_folder_id` is skipped.
+    /// Moves entries to a spot of a list, or adds their items there, and returns each with its id
+    /// in the new place, in the order they keep among themselves. Inside one list a move keeps
+    /// the ids. To another list a move removes them and inserts their items, in one transaction,
+    /// so they get new ids. Out of All media a move adds, since the items stay in the library.
+    /// An id that is not an entry of `from_folder_id` is skipped.
     pub fn transfer_entries(
         &self,
         from_folder_id: &str,
@@ -86,20 +104,22 @@ impl Library {
         to_folder_id: &str,
         spot: Spot,
         transfer: Transfer,
-    ) -> Result<Vec<i64>, Error> {
+    ) -> Result<Vec<MovedEntry>, Error> {
         let (from, to) = (from_folder_id.to_owned(), to_folder_id.to_owned());
         let entry_ids = entry_ids.to_vec();
         self.change(move |conn| {
             existing_list(conn, &from)?;
             existing_list(conn, &to)?;
-            let position = match spot {
-                Spot::Line(position) => position,
-                Spot::Bottom => folder_entries::count(conn, &to)?,
-            };
-            let (moved, lists) = if transfer == Transfer::Add || (from == ALL_MEDIA && from != to) {
-                let song_ids = folder_entries::song_ids_of(conn, &from, &entry_ids)?;
-                let moved = folder_entries::insert(conn, &to, position, &song_ids)?;
-                (moved, vec![to])
+            let position = spot.position(conn, &to)?;
+            let (entry_ids, song_ids): (Vec<i64>, Vec<String>) =
+                folder_entries::entries_of(conn, &from, &entry_ids)?
+                    .into_iter()
+                    .map(|entry| (entry.id, entry.song_id))
+                    .unzip();
+            let (new_ids, lists) = if transfer == Transfer::Add || (from == ALL_MEDIA && from != to)
+            {
+                let added = folder_entries::insert(conn, &to, position, &song_ids)?;
+                (added, vec![to])
             } else if from == to {
                 let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
                 (moved, vec![from])
@@ -107,7 +127,12 @@ impl Library {
                 let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
                 (moved, vec![from, to])
             };
-            let lists = changed_if(!moved.is_empty(), lists);
+            let lists = changed_if(!new_ids.is_empty(), lists);
+            let moved = entry_ids
+                .into_iter()
+                .zip(new_ids)
+                .map(|(before, after)| MovedEntry { before, after })
+                .collect();
             Ok(Changed::lists(moved, lists))
         })
     }
@@ -295,12 +320,12 @@ fn cut_search_text(text: &str) -> String {
         .join(" ")
 }
 
-fn existing_list(conn: &Connection, folder_id: &str) -> Result<(), Error> {
+pub(crate) fn existing_list(conn: &Connection, folder_id: &str) -> Result<(), Error> {
     folders::get(conn, folder_id)?.ok_or(Error::FolderNotFound)?;
     Ok(())
 }
 
-fn changed_if(changed: bool, lists: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(crate) fn changed_if(changed: bool, lists: impl IntoIterator<Item = String>) -> Vec<String> {
     if changed {
         lists.into_iter().collect()
     } else {
@@ -311,7 +336,7 @@ fn changed_if(changed: bool, lists: impl IntoIterator<Item = String>) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use streamline_db::folder_entries::{SortDirection, SortField};
+    use streamline_db::folder_entries::{MovedEntry, SortDirection, SortField};
     use streamline_db::folders::ALL_MEDIA;
     use streamline_db::song_search::{PAGE_SIZE, SearchPage, SearchQuery};
     use streamline_db::{Error, folder_entries, pending_imports, songs};
@@ -561,8 +586,44 @@ mod tests {
             test.paths_of(&rock),
             ["/m/a.mp3", "/m/a.mp3", "/m/e.mp3", "/m/b.mp3", "/m/b.mp3"]
         );
-        assert_eq!(added, test.entry_ids_of(&rock)[1..3]);
-        assert_eq!(at_bottom, test.entry_ids_of(&rock)[4..]);
+        let rock_ids = test.entry_ids_of(&rock);
+        let now = |before, after| MovedEntry { before, after };
+        assert_eq!(added, [now(ids[0], rock_ids[1]), now(ids[4], rock_ids[2])]);
+        assert_eq!(at_bottom, [now(ids[1], rock_ids[4])]);
+        assert_no_gaps(&test, &rock);
+    }
+
+    #[test]
+    fn entries_go_above_another_one_or_to_the_bottom_once_that_is_gone() {
+        let test = TestLibrary::new();
+        let (pop, songs, ids) = pop_with_five(&test);
+        let rock = test.library.create_folder(None, "Rock").unwrap();
+        let rock_ids = test.library.add_entries(&rock, 0, &songs[0..2]).unwrap();
+        let transfer = |entry_ids: &[i64], to: &str, before| {
+            test.library
+                .transfer_entries(&pop, entry_ids, to, Spot::Before(before), Transfer::Move)
+                .unwrap()
+        };
+
+        let moved = transfer(&[ids[4], 9_999, ids[2]], &rock, rock_ids[1]);
+        assert_eq!(
+            test.paths_of(&rock),
+            ["/m/a.mp3", "/m/c.mp3", "/m/e.mp3", "/m/b.mp3"]
+        );
+        let now = test.entry_ids_of(&rock);
+        let pairs: Vec<_> = moved.iter().map(|it| (it.before, it.after)).collect();
+        assert_eq!(pairs, [(ids[2], now[1]), (ids[4], now[2])]);
+
+        let within = transfer(&[ids[3]], &pop, ids[0]);
+        assert_eq!((within[0].before, within[0].after), (ids[3], ids[3]));
+        assert_eq!(test.entry_ids_of(&pop), [ids[3], ids[0], ids[1]]);
+        // The entry has to be in the list that they go to.
+        for not_there in [rock_ids[0], ids[4], 9_999] {
+            transfer(&ids[3..4], &pop, ids[0]);
+            transfer(&ids[3..4], &pop, not_there);
+            assert_eq!(test.entry_ids_of(&pop), [ids[0], ids[1], ids[3]]);
+        }
+        assert_no_gaps(&test, &pop);
         assert_no_gaps(&test, &rock);
     }
 

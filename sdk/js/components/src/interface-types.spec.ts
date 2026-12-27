@@ -52,6 +52,14 @@ describe('hostApi.rpc', () => {
 			expectTypeOf(
 				rpc('library', LIBRARY, 'readList', { query })
 			).resolves.toEqualTypeOf<LibraryPage>();
+			const folder = { name: 'Jingles', parentId: null };
+			expectTypeOf(rpc('library', LIBRARY, 'createFolder', folder)).resolves.toBeString();
+			const move = { folderId: 'a', beforeId: 'b' };
+			expectTypeOf(rpc('library', LIBRARY, 'moveFolder', { request: move })).resolves.toBeNull();
+			const add = { folderId: 'a', songs: ['b'], beforeId: 3 };
+			expectTypeOf(rpc('library', LIBRARY, 'addEntries', { request: add })).resolves.toEqualTypeOf<
+				(number | null)[]
+			>();
 			const isPlaying = true as boolean;
 			expectTypeOf(rpc('deck-1', DECK, isPlaying ? 'pause' : 'play')).resolves.toBeNull();
 		});
@@ -71,6 +79,8 @@ describe('hostApi.rpc', () => {
 			void rpc('deck-1', DECK, 'seek', { seconds: 3, exact: true });
 			// @ts-expect-error a song has one of the two
 			void rpc('library', LIBRARY, 'findSongs', { songs: [{ title: 'a' }] });
+			// @ts-expect-error the id of an entry is a number
+			void rpc('library', LIBRARY, 'removeEntries', { folderId: 'a', entries: ['b'] });
 			// @ts-expect-error it has no commands
 			void rpc('master', 'streamline:master@1', 'play');
 		});

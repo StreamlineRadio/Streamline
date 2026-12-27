@@ -50,18 +50,9 @@ impl Library {
     /// name is saved without spaces at its ends. A name a folder there has already, ignoring
     /// capitals, is refused with [`Error::FolderNameTaken`].
     pub fn create_folder(&self, parent_id: Option<&str>, name: &str) -> Result<String, Error> {
-        let folder = Folder {
-            id: Uuid::new_v4().to_string(),
-            parent_id: parent_id.map(str::to_owned),
-            name: trimmed_name(name)?,
-            created_at: now_millis(),
-        };
+        let folder = new_folder(parent_id, name)?;
         self.change(move |conn| {
-            if let Some(parent_id) = &folder.parent_id {
-                existing(conn, parent_id)?;
-            }
-            folders::create(conn, &folder)
-                .map_err(|err| clash_error(conn, folder.parent_id.as_deref(), &folder.name, err))?;
+            create(conn, &folder)?;
             Changed::tree(conn, folder.id, Vec::new())
         })
     }
@@ -116,15 +107,9 @@ impl Library {
     ) -> Result<String, Error> {
         let (folder_id, parent_id) = (folder_id.to_owned(), parent_id.map(str::to_owned));
         self.change(move |conn| {
-            if folder_id == ALL_MEDIA || parent_id.as_deref() == Some(ALL_MEDIA) {
-                return Err(Error::AllMediaFixed);
-            }
-            let folder = existing(conn, &folder_id)?;
-            if let Some(parent_id) = &parent_id {
-                existing(conn, parent_id)?;
-            }
-            let above = folders_above(conn, &folder)?;
             let parent_id = parent_id.as_deref();
+            let folder = folder_to_move(conn, &folder_id, parent_id)?;
+            let above = folders_above(conn, &folder)?;
             let before_id = line
                 .as_ref()
                 .and_then(|line| line.before_folder_id.as_deref());
@@ -239,6 +224,39 @@ pub(crate) fn trimmed_name(name: &str) -> Result<String, Error> {
     }
 }
 
+pub(crate) fn new_folder(parent_id: Option<&str>, name: &str) -> Result<Folder, Error> {
+    Ok(Folder {
+        id: Uuid::new_v4().to_string(),
+        parent_id: parent_id.map(str::to_owned),
+        name: trimmed_name(name)?,
+        created_at: now_millis(),
+    })
+}
+
+pub(crate) fn create(conn: &Connection, folder: &Folder) -> Result<(), Error> {
+    if let Some(parent_id) = &folder.parent_id {
+        existing(conn, parent_id)?;
+    }
+    folders::create(conn, folder)
+        .map_err(|err| clash_error(conn, folder.parent_id.as_deref(), &folder.name, err))
+}
+
+/// The folder as it is before a move into `parent_id`, when both are there and neither is All media.
+pub(crate) fn folder_to_move(
+    conn: &Connection,
+    folder_id: &str,
+    parent_id: Option<&str>,
+) -> Result<Folder, Error> {
+    if folder_id == ALL_MEDIA || parent_id == Some(ALL_MEDIA) {
+        return Err(Error::AllMediaFixed);
+    }
+    let folder = existing(conn, folder_id)?;
+    if let Some(parent_id) = parent_id {
+        existing(conn, parent_id)?;
+    }
+    Ok(folder)
+}
+
 fn existing(conn: &Connection, folder_id: &str) -> Result<Folder, Error> {
     folders::get(conn, folder_id)?.ok_or(Error::FolderNotFound)
 }
@@ -268,7 +286,12 @@ pub(crate) fn free_name(
 }
 
 /// A taken name that is All media's says so, because All media is never offered to merge into.
-fn clash_error(conn: &Connection, parent_id: Option<&str>, name: &str, err: Error) -> Error {
+pub(crate) fn clash_error(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    name: &str,
+    err: Error,
+) -> Error {
     if !matches!(err, Error::FolderNameTaken) {
         return err;
     }

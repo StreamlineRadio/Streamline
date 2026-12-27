@@ -17,7 +17,8 @@ use streamline_db::Writer;
 use streamline_db::folder_entries::{SortDirection, SortField};
 use streamline_db::folders::ALL_MEDIA;
 use streamline_library::{
-    ImportRequest, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath, ReadGate, SearchQuery,
+    ImportRequest, LIBRARY_INSTANCE, Library, MAX_FOLDERS_FOR_MODULES, PAGE_SIZE, PickedPath,
+    ReadGate, SearchQuery, Spot, Transfer,
 };
 
 const SIZE: u32 = 100_000;
@@ -184,6 +185,77 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     let below = library.page(&query("", 200)).unwrap();
     assert_eq!(below.total, left + 200);
     assert_eq!(below.items[0].entry_id, top);
+}
+
+/// What a module does with one command, at its limits: 1,000 entries of a folder that has every song,
+/// and a tree of 10,000 folders.
+#[test]
+#[ignore = "measures speed; run it by hand in a release build"]
+fn the_largest_changes_of_a_module_stay_within_their_time_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let seeded = streamline_db::open(&path).unwrap();
+    seeded.execute_batch(SEED).unwrap();
+    seeded
+        .execute(
+            "WITH RECURSIVE numbers (number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1
+             )
+             INSERT INTO folders (id, name, name_key, created_at, position)
+             SELECT 'f' || number, 'f' || number, 'f' || number, 0, number FROM numbers",
+            [MAX_FOLDERS_FOR_MODULES as i64 - 2],
+        )
+        .unwrap();
+    let library = Library::new(
+        streamline_db::open(&path).unwrap(),
+        Arc::new(Writer::spawn(seeded)),
+        Arc::new(Store::new(1)),
+        BackgroundPool::new(),
+        Arc::new(ReadGate::new()),
+    );
+    library.publish().unwrap();
+    let limit = Duration::from_secs(1);
+
+    let full = timed("make a folder in a tree of 10,000", limit, || {
+        library.create_folder_for_module(None, "Full").unwrap()
+    });
+    let other = timed("make the last folder of 10,000", limit, || {
+        library
+            .create_folder_for_module(Some(&full), "Other")
+            .unwrap()
+    });
+    timed("move a folder in a tree of 10,000", limit, || {
+        library
+            .move_folder_for_module(&other, None, Some("f1"))
+            .unwrap();
+    });
+    let songs: Vec<String> = (0..SIZE).map(|number| format!("s{number}")).collect();
+    let entries = library.add_entries(&full, 0, &songs).unwrap();
+
+    let batch = &songs[..1_000];
+    let added = timed("add 1,000 at the top of 100,000", limit, || {
+        let top = Spot::Before(entries[0]);
+        library.add_songs(&full, batch, top).unwrap()
+    });
+    let added: Vec<i64> = added.into_iter().flatten().collect();
+    assert_eq!(added.len(), 1_000);
+    timed("move 1,000 to the bottom of 100,000", limit, || {
+        library
+            .transfer_entries(&full, &added, &full, Spot::Bottom, Transfer::Move)
+            .unwrap()
+    });
+    let moved = timed("move 1,000 to another folder", limit, || {
+        library
+            .transfer_entries(&full, &added, &other, Spot::Bottom, Transfer::Move)
+            .unwrap()
+    });
+    assert_eq!(moved.len(), 1_000);
+    timed("remove 1,000 of 100,000", limit, || {
+        library.remove_entries(&full, &entries[..1_000]).unwrap()
+    });
+    timed("delete a folder with 99,000", limit, || {
+        library.delete_folder(&full).unwrap()
+    });
 }
 
 /// Waits until the list of adds in the store was not empty and then is.

@@ -20,6 +20,7 @@ mod entries;
 mod files;
 mod folder_undo;
 mod folders;
+mod for_modules;
 mod import;
 
 use folder_undo::FolderUndo;
@@ -29,6 +30,7 @@ pub use entries::{Spot, Transfer, read_page};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folder_undo::MissingSongs;
 pub use folders::{FolderLine, NameClash, OnNameClash};
+pub use for_modules::MAX_FOLDERS_FOR_MODULES;
 pub use import::{FolderClash, ImportError, ImportRequest};
 pub use streamline_db::GoBackProblem;
 pub use streamline_db::folder_entries::{SortDirection, SortField};
@@ -205,6 +207,9 @@ enum UndoChange {
     SetFolders(Arc<FolderUndo>),
     /// Forgets the last change of folders.
     ClearFolders,
+    /// A module moved this folder. The undo of a move of the user goes when that was the same folder,
+    /// because it is no longer where the user moved it to.
+    MovedByModule(String),
 }
 
 impl<T> Changed<T> {
@@ -228,9 +233,17 @@ impl<T> Changed<T> {
     /// Reads the tree after the change, on the writer's connection.
     fn tree(conn: &Connection, value: T, lists: Vec<String>) -> Result<Self, Error> {
         Ok(Self {
-            tree: Some(streamline_db::folders::list(conn)?),
-            ..Self::lists(value, lists)
+            lists,
+            ..Self::with_tree(value, streamline_db::folders::list(conn)?)
         })
+    }
+
+    /// A change of the tree alone, which is this one after it.
+    fn with_tree(value: T, tree: Vec<Folder>) -> Self {
+        Self {
+            tree: Some(tree),
+            ..Self::lists(value, Vec::new())
+        }
     }
 }
 
@@ -280,6 +293,13 @@ impl Changes {
                 self.sort_undo = None;
             }
             UndoChange::ClearFolders => self.folder_undo = None,
+            UndoChange::MovedByModule(folder_id) => {
+                if let Some(FolderUndo::Move(moved)) = self.folder_undo.as_deref()
+                    && moved.kept_id() == folder_id
+                {
+                    self.folder_undo = None;
+                }
+            }
             UndoChange::Clear(sorted) => {
                 if self
                     .sort_undo

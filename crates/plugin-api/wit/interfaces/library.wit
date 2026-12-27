@@ -22,6 +22,8 @@ interface types {
 
 	/// A song in a list. A folder can have the same song twice, so the place has an id too.
 	record entry {
+		/// It stays the same when the entry gets another place in its list, and when the file of the
+		/// song changes. In another list the entry gets a new one. No other entry ever gets it.
 		id: u64,
 		song: song,
 	}
@@ -93,6 +95,36 @@ interface types {
 		/// `unknownSong` or `failed`. More can come.
 		reason: string,
 	}
+
+	record move-folder-request {
+		folder-id: string,
+		/// The folder that it goes into. Nothing for the top.
+		parent-id: option<string>,
+		/// The folder there that it goes above. It goes to the bottom without one, and also when that
+		/// one isn't there any more.
+		before-id: option<string>,
+	}
+
+	record add-entries-request {
+		/// A folder. `all-media` has every song already.
+		folder-id: string,
+		/// The ids of at most 1,000 songs. A folder can have the same song twice.
+		songs: list<string>,
+		/// The entry of the folder that they go above. They go to the bottom without one, and also when
+		/// that one isn't there any more.
+		before-id: option<u64>,
+	}
+
+	record move-entries-request {
+		/// The list that they are in.
+		from-folder-id: string,
+		/// The ids of at most 1,000 entries. They keep the order of their list, whatever the order here.
+		entries: list<u64>,
+		/// The list that they go to, which can be the same one.
+		to-folder-id: string,
+		/// The entry of that list that they go above, as in `add-entries-request`.
+		before-id: option<u64>,
+	}
 }
 
 /// The songs of the user, in lists. There is one library, and it always runs. The id of its instance
@@ -103,11 +135,11 @@ interface types {
 /// The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
 /// the module stops or the app quits.
 ///
-/// More songs or paths than a command takes fail with `tooMany`, and then nothing is done. More
-/// reasons can come.
+/// More songs, entries or paths than a command takes fail with `tooMany`, and then nothing is done.
+/// More reasons can come.
 interface commands {
 	use streamline:host/types@1.0.0.{call-error};
-	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome, move-folder-request, add-entries-request, move-entries-request};
 
 	/// Reads a page of a list, or searches it. Fails with `folderGone` when the list isn't there. A
 	/// page with very long texts can be `too-large`: ask for it with a smaller `limit`.
@@ -128,12 +160,41 @@ interface commands {
 	/// Deletes the files of at most 200 songs from the disk, and takes the songs out of the library.
 	/// The files go to the trash of the system, or for good with `permanently`. The user isn't asked.
 	delete-files: func(songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+
+	/// Makes a folder at the bottom of another one, or of the top without `parent-id`, and gives its
+	/// id. The name loses the spaces around it, and is cut to 255 characters. Fails with `nameTaken`
+	/// when a folder there has that name, ignoring capitals, with `nameEmpty`, with `folderGone` when
+	/// the other folder isn't there, with `allMedia` for a folder in that list, with `tooDeep` for one
+	/// at more than 32 levels, and with `tooManyFolders` when the library has 10,000.
+	create-folder: func(name: string, parent-id: option<string>) -> result<string, call-error>;
+	/// Gives a folder another name, with the rules and the reasons of `create-folder`.
+	rename-folder: func(folder-id: string, name: string) -> result<_, call-error>;
+	/// Moves a folder with everything in it, into another folder or to another place in its own. It
+	/// keeps its id. Fails like `create-folder`, and with `intoItself` when the other folder is the
+	/// folder itself or one in it.
+	move-folder: func(request: move-folder-request) -> result<_, call-error>;
+	/// Deletes a folder with the folders in it. The songs stay in the library. The user isn't asked,
+	/// and there is no undo. Fails with `folderGone`, and with `allMedia` for that list.
+	delete-folder: func(folder-id: string) -> result<_, call-error>;
+
+	/// Puts songs in a folder, in the order given. Gives the ids of their entries in the same order,
+	/// with nothing for a song that isn't in the library. Fails with `folderGone`, and with `allMedia`
+	/// for that list.
+	add-entries: func(request: add-entries-request) -> result<list<option<u64>>, call-error>;
+	/// Moves entries to another list, or to another place in their own. Out of `all-media` it adds
+	/// their songs to the folder, and they stay there too. Gives the ids that the entries have now, in
+	/// the order of the request, with nothing for one that wasn't in the list. Fails with `folderGone`
+	/// when one of the lists isn't there, and with `allMedia` for a move from a folder to that list.
+	move-entries: func(request: move-entries-request) -> result<list<option<u64>>, call-error>;
+	/// Takes at most 1,000 entries out of a folder, by their ids. Their songs stay in the library. Out
+	/// of `all-media` it does what `remove-songs` does. An entry that isn't in the list is skipped.
+	remove-entries: func(folder-id: string, entries: list<u64>) -> result<_, call-error>;
 }
 
 /// The same functions, with the instance to call as their first parameter.
 interface client {
 	use streamline:host/types@1.0.0.{call-error};
-	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome, move-folder-request, add-entries-request, move-entries-request};
 
 	read-list: func(instance: string, query: list-query) -> result<page, call-error>;
 	find-songs: func(instance: string, songs: list<song-ref>) -> result<list<option<song>>, call-error>;
@@ -141,6 +202,13 @@ interface client {
 	stop-adding: func(instance: string, import-id: u64) -> result<_, call-error>;
 	remove-songs: func(instance: string, songs: list<string>) -> result<_, call-error>;
 	delete-files: func(instance: string, songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+	create-folder: func(instance: string, name: string, parent-id: option<string>) -> result<string, call-error>;
+	rename-folder: func(instance: string, folder-id: string, name: string) -> result<_, call-error>;
+	move-folder: func(instance: string, request: move-folder-request) -> result<_, call-error>;
+	delete-folder: func(instance: string, folder-id: string) -> result<_, call-error>;
+	add-entries: func(instance: string, request: add-entries-request) -> result<list<option<u64>>, call-error>;
+	move-entries: func(instance: string, request: move-entries-request) -> result<list<option<u64>>, call-error>;
+	remove-entries: func(instance: string, folder-id: string, entries: list<u64>) -> result<_, call-error>;
 }
 
 interface state {

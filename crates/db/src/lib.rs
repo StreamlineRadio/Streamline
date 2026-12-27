@@ -58,6 +58,10 @@ pub enum Error {
     FolderNameEmpty,
     #[error("\"All media\" is the name of the fixed list with every item")]
     FolderNameOfAllMedia,
+    #[error("a module cannot make a folder in a library with this many")]
+    TooManyFolders,
+    #[error("a module cannot put a folder at this many levels")]
+    FolderTooDeep,
     #[error("a folder cannot be merged into a folder it is in")]
     MergeIntoOuterFolder,
     #[error("the item is already in the library")]

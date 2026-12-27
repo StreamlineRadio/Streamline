@@ -112,6 +112,7 @@ The commands of the app are functions with the id of the instance in front:
 ```rust
 deck::load(deck_id, song_id)?;
 let page = library::read_list(library::INSTANCE, &query)?;
+let jingles = library::create_folder(library::INSTANCE, "Jingles", None)?;
 ```
 
 The manifest needs `access = "control"` for that. A plugin only asks for the interfaces whose functions it uses, so the rest of the SDK doesn't have to be in your manifest.

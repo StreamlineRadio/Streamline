@@ -135,6 +135,34 @@ fn the_library_has_these_commands_with_these_types() {
             "delete-files",
             "(songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;",
         ),
+        (
+            "create-folder",
+            "(name: string, parent-id: option<string>) -> result<string, call-error>;",
+        ),
+        (
+            "rename-folder",
+            "(folder-id: string, name: string) -> result<_, call-error>;",
+        ),
+        (
+            "move-folder",
+            "(request: move-folder-request) -> result<_, call-error>;",
+        ),
+        (
+            "delete-folder",
+            "(folder-id: string) -> result<_, call-error>;",
+        ),
+        (
+            "add-entries",
+            "(request: add-entries-request) -> result<list<option<u64>>, call-error>;",
+        ),
+        (
+            "move-entries",
+            "(request: move-entries-request) -> result<list<option<u64>>, call-error>;",
+        ),
+        (
+            "remove-entries",
+            "(folder-id: string, entries: list<u64>) -> result<_, call-error>;",
+        ),
     ];
 
     assert_commands(LIBRARY_WIT, &interfaces::library(), commands);
@@ -192,6 +220,31 @@ fn the_values_of_the_library_have_these_types() {
         (
             "record failed-delete",
             vec!["song: string,", "reason: string,"],
+        ),
+        (
+            "record move-folder-request",
+            vec![
+                "folder-id: string,",
+                "parent-id: option<string>,",
+                "before-id: option<string>,",
+            ],
+        ),
+        (
+            "record add-entries-request",
+            vec![
+                "folder-id: string,",
+                "songs: list<string>,",
+                "before-id: option<u64>,",
+            ],
+        ),
+        (
+            "record move-entries-request",
+            vec![
+                "from-folder-id: string,",
+                "entries: list<u64>,",
+                "to-folder-id: string,",
+                "before-id: option<u64>,",
+            ],
         ),
     ]);
 

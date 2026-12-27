@@ -34,7 +34,12 @@ const asking: OpenInstall = {
 };
 const updating = (change: VersionChange, affected: Record<string, string>[] = []) => ({
 	...asking,
-	update: { installedVersion: '1.0.0', change, affected }
+	update: { installedVersion: '1.0.0', installedAuthor: null, change, affected }
+});
+const fromAnotherMaker = (change: VersionChange, author: string, installedAuthor: string) => ({
+	...asking,
+	plugin: { ...plugin, author },
+	update: { ...updating(change).update, installedAuthor }
 });
 const runs: OpenInstall['step'] = { kind: 'installed', isStarting: false, stopReason: null };
 const refusedFor = (reason: InstallRefusal): OpenInstall['step'] => ({
@@ -324,6 +329,47 @@ describe('InstallPlugin', () => {
 		expect(status()).not.toHaveTextContent('You are on air.');
 		expect(button('Cancel')).toHaveFocus();
 		expect(screen.getAllByRole('button', { name: label }).at(-1)).toBeInTheDocument();
+	});
+
+	it.each<VersionChange>(['newer', 'older', 'same'])(
+		'says that a version that is %s is from another maker, with the focus on Cancel',
+		(change) => {
+			renderWindow(fromAnotherMaker(change, 'Bob', 'Alice'));
+
+			expect(status()).toHaveTextContent(
+				'This version is from another maker: \u2068Bob\u2069. Yours is from \u2068Alice\u2069.'
+			);
+			expect(button('Cancel')).toHaveFocus();
+		}
+	);
+
+	it('says nothing about the maker of a version from the same one', () => {
+		renderWindow(updating('newer'));
+
+		expect(status()).not.toHaveTextContent('maker:');
+	});
+
+	it('says in Dutch that a version is from another maker', () => {
+		overwriteGetLocale(() => 'nl');
+		renderWindow(fromAnotherMaker('newer', 'Bob', 'Alice'));
+
+		expect(status()).toHaveTextContent(
+			'Deze versie is van een andere maker: \u2068Bob\u2069. Die van jou is van \u2068Alice\u2069.'
+		);
+	});
+
+	it('cuts the long name of a maker in the sentence, with all of it in the title', () => {
+		const long = 'The Very Long Named Radio Foundation of Example Town and Surroundings';
+		renderWindow(fromAnotherMaker('newer', ` ${long} `, 'Alice'));
+
+		const sentence = screen.getByText(/another maker/);
+		expect(sentence).toHaveTextContent(
+			'This version is from another maker: \u2068The Very Long Named Radio Foundation of…\u2069. Yours is from \u2068Alice\u2069.'
+		);
+		expect(sentence).toHaveAttribute(
+			'title',
+			`This version is from another maker: \u2068${long}\u2069. Yours is from \u2068Alice\u2069.`
+		);
 	});
 
 	it('warns on air that the plugin stops for a moment, and names the plugins that use it', () => {

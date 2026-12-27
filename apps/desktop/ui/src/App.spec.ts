@@ -1769,7 +1769,12 @@ describe('App', () => {
 		])('says after an update what the switches of the plugin are: %o', async (switches, text) => {
 			const jingles = { builtIn: false, name: { en: 'Jingles' }, ...switches };
 			const installed = install({ kind: 'installed', isStarting: false, stopReason: null });
-			const update = { installedVersion: '0.9.0', change: 'newer', affected: [] };
+			const update = {
+				installedVersion: '0.9.0',
+				installedAuthor: null,
+				change: 'newer',
+				affected: []
+			};
 			const open = { ...installed.state.open, update };
 			render(App);
 

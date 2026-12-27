@@ -72,6 +72,8 @@ impl From<PackageError> for InstallError {
 #[serde(rename_all = "camelCase")]
 pub struct PluginUpdate {
     pub installed_version: String,
+    /// Who made the installed one, when the package names another maker.
+    pub installed_author: Option<String>,
     pub change: VersionChange,
     /// The names of the plugins that run now and may not work any more after it, by language.
     pub affected: Vec<Name>,
@@ -153,8 +155,11 @@ impl Installer {
                 }
             })?;
         }
+        let installed_author = copy.manifest().author.trim();
         let update = PluginUpdate {
             installed_version: row.version.clone(),
+            installed_author: (manifest.author.trim() != installed_author)
+                .then(|| installed_author.to_owned()),
             change,
             affected: self.lifecycle.affected_by(package, copy.descriptions()),
         };
@@ -626,6 +631,7 @@ mod tests {
                 update,
                 PluginUpdate {
                     installed_version: before,
+                    installed_author: None,
                     change,
                     affected: vec![]
                 }
@@ -650,6 +656,47 @@ mod tests {
 
         assert_eq!(update.change, VersionChange::Same);
         rig.has_only("1.2.0", &other);
+    }
+
+    fn made_by(author: &str, version: &str) -> Vec<u8> {
+        let manifest = manifest(LOGGER, version).replace("Alice", author);
+        package(&[
+            file("manifest.toml", manifest),
+            stored_file("logic.wasm", wat::parse_str(STARTS).unwrap()),
+        ])
+    }
+
+    #[test]
+    fn a_version_from_another_maker_says_who_made_the_installed_one() {
+        let rig = Rig::new();
+        rig.install(made_by("Alice", "1.2.0")).unwrap();
+
+        // Newer, older, and another file with the same version.
+        for version in ["2.0.0", "1.0.0", "1.2.0"] {
+            let other = read(&made_by("Bob", version));
+            let update = rig.installer.check(&other).unwrap().unwrap();
+            assert_eq!(
+                update.installed_author.as_deref(),
+                Some("Alice"),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_spaces_around_the_name_of_a_maker_do_not_count() {
+        let rig = Rig::new();
+        rig.install(made_by("Alice ", "1.2.0")).unwrap();
+
+        for (author, installed) in [
+            ("  Alice", None),
+            ("alice", Some("Alice")),
+            ("Al ice", Some("Alice")),
+        ] {
+            let other = read(&made_by(author, "2.0.0"));
+            let update = rig.installer.check(&other).unwrap().unwrap();
+            assert_eq!(update.installed_author.as_deref(), installed, "{author:?}");
+        }
     }
 
     #[test]

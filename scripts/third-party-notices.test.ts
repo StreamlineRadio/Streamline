@@ -121,6 +121,39 @@ describe('the notices of the crates', () => {
 		assert.match(text, /^bare 1\.0\.0, by The maker of bare: licenses\/MIT\.txt$/m);
 	});
 
+	it('have the texts of files such as LICENSE_MIT', () => {
+		const text = notices({
+			app: { needs: [{ name: 'plugin' }] },
+			plugin: { files: { LICENSE_MIT: 'Text of MIT', 'LICENSE_APACHE-2.0': 'Text of Apache' } }
+		});
+
+		assert.ok(text.includes('Text of MIT') && text.includes('Text of Apache'));
+		assert.doesNotMatch(text, /licenses\/MIT\.txt/);
+	});
+
+	it('do not take the summary of an .spdx file for a license', () => {
+		const text = notices({
+			app: { needs: [{ name: 'summary' }] },
+			summary: { files: { 'LICENSE.spdx': 'SPDXVersion: SPDX-2.1' } }
+		});
+
+		assert.ok(!text.includes('SPDXVersion'));
+		assert.match(text, /^summary 1\.0\.0, .*: licenses\/MIT\.txt$/m);
+	});
+
+	it('add the standard text for a crate that only names its makers, or has the license of another', () => {
+		for (const file of ['AUTHORS', 'NOTICE', 'COPYRIGHT', 'vendored/LICENSE']) {
+			const text = notices({
+				app: { needs: [{ name: 'named' }] },
+				named: { files: { [file]: `Text of ${file}` } }
+			});
+			rmSync(path.join(folder, 'named'), { recursive: true });
+
+			assert.ok(text.includes(`Text of ${file}`), file);
+			assert.match(text, /^named 1\.0\.0, .*: licenses\/MIT\.txt$/m, file);
+		}
+	});
+
 	it('fail for a crate without any text', () => {
 		for (const license of ['Unknown-1.0', 'MIT AND Unknown-1.0']) {
 			const crates = { app: { needs: [{ name: 'bare' }] }, bare: { license } };

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { type Dirent, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -9,8 +9,11 @@ import { pathToFileURL } from 'node:url';
  */
 
 const TARGET = 'x86_64-unknown-linux-gnu';
-const LICENSE_FILE = /^(licen[cs]es?|copying|copyright|notice|unlicense|authors)\b/i;
-const CODE_FILE = /\.(c|cc|css|go|h|html|js|json|pl|py|rs|sh|toml|ts|yml)$/i;
+const LICENSE_FILE = /^(licen[cs]es?|copying|unlicense)(?![a-z0-9])/i;
+/** They come along, but don't have the text of a license. */
+const NOTICE_FILE = /^(copyright|notice|authors)(?![a-z0-9])/i;
+/** An `.spdx` file only names the license. */
+const OTHER_FILE = /\.(c|cc|css|go|h|html|js|json|pl|py|rs|sh|spdx|toml|ts|yml)$/i;
 /** These two leave code of theirs in the UI, but not as a module that Vite sees. */
 const CODE_GENERATORS = ['tailwindcss', '@inlang/paraglide-js'];
 const LINE = '-'.repeat(80);
@@ -61,11 +64,13 @@ const cratesIn = ({ packages, resolve }: CargoMetadata, app: string): Crate[] =>
 };
 
 /** Also the ones deeper down, which are of the C libraries that a crate brings. */
-const licenseTexts = (crate: Crate): string[] =>
+const noticeFiles = (crate: Crate): Dirent[] =>
 	readdirSync(path.dirname(crate.manifest_path), { recursive: true, withFileTypes: true })
-		.filter((file) => file.isFile() && LICENSE_FILE.test(file.name) && !CODE_FILE.test(file.name))
-		.map((file) => readFileSync(path.join(file.parentPath, file.name), 'utf8'))
-		.map((text) => text.replaceAll('\r\n', '\n').trim());
+		.filter((file) => file.isFile() && !OTHER_FILE.test(file.name))
+		.filter(({ name }) => LICENSE_FILE.test(name) || NOTICE_FILE.test(name));
+
+const textOf = (file: Dirent): string =>
+	readFileSync(path.join(file.parentPath, file.name), 'utf8').replaceAll('\r\n', '\n').trim();
 
 /** The files with the standard texts of one of the licenses that the crate lets us choose from. */
 const standardTexts = (crate: Crate, folder: string): string[] => {
@@ -82,7 +87,7 @@ const standardTexts = (crate: Crate, folder: string): string[] => {
 	return found;
 };
 
-/** `standardFolder` has the texts for the crates without a license file, such as `MIT.txt`. */
+/** `standardFolder` has the texts for the crates that come without theirs, such as `MIT.txt`. */
 export const crateNotices = (
 	metadata: CargoMetadata,
 	app: string,
@@ -92,14 +97,18 @@ export const crateNotices = (
 	const cratesByText = new Map<string, string[]>();
 	const withoutText: string[] = [];
 	for (const crate of crates) {
-		const texts = new Set(licenseTexts(crate));
-		for (const text of texts) {
+		const files = noticeFiles(crate);
+		for (const text of new Set(files.map(textOf))) {
 			cratesByText.set(text, [...(cratesByText.get(text) ?? []), nameOf(crate)]);
 		}
-		if (texts.size === 0) {
-			const files = standardTexts(crate, standardFolder).map((file) => `licenses/${file}`);
+		const hasLicense = files.some(
+			({ name, parentPath }) =>
+				LICENSE_FILE.test(name) && parentPath === path.dirname(crate.manifest_path)
+		);
+		if (!hasLicense) {
+			const standard = standardTexts(crate, standardFolder).map((file) => `licenses/${file}`);
 			const makers = crate.authors.join(', ') || 'its contributors';
-			withoutText.push(`${nameOf(crate)}, by ${makers}: ${files.join(', ')}`);
+			withoutText.push(`${nameOf(crate)}, by ${makers}: ${standard.join(', ')}`);
 		}
 	}
 	return [
@@ -107,7 +116,7 @@ export const crateNotices = (
 		crates
 			.map((crate) => [nameOf(crate), crate.license, crate.repository].filter(Boolean).join(', '))
 			.join('\n'),
-		'These come without a license file. The standard text of their license is in the file behind them.',
+		'These come without the text of their license. The standard text is in the file behind them.',
 		withoutText.join('\n'),
 		...[...cratesByText].map(([text, names]) => `${LINE}\n${names.join(', ')}\n${LINE}\n\n${text}`)
 	].join('\n\n');

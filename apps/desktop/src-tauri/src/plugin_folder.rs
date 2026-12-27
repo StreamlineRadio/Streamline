@@ -1,27 +1,32 @@
 //! Tells the user once about each new file in the plugin folder, in a message with a button that
 //! opens the install window. A message stays until the user does something with it. After that the
 //! file gets no other one, unless it changes.
+//!
+//! The list of plugins asks here which files are not installed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use streamline_core::pool::JobHandle;
+use streamline_core::pool::{BackgroundPool, JobHandle, Lane};
 use streamline_core::toasts::{Toast, ToastId, ToastOutcome, Toasts};
 use streamline_db::{Connection, Writer, settings};
 use streamline_plugin_host::{
-    Candidate, Discovery, PluginSource, Refusal, is_package_file, one_line,
+    Candidate, Discovery, Package, PackageError, PluginSource, Refusal, is_package_file, one_line,
 };
 use tauri::State;
 use tokio::runtime::Handle;
 
-use crate::plugin_discovery::PluginDiscovery;
 use crate::plugin_installs::{PluginInstalls, isolated};
 
 /// In the `settings` table.
 const SEEN_KEY: &str = "pluginFolder.seen";
+
+/// Of the job that reads the files for the list of plugins.
+const READ_JOB_KEY: &str = "plugin-folder-files";
 
 /// The files by name, each with what tells it from a later one with that name.
 type Files = BTreeMap<String, String>;
@@ -34,6 +39,16 @@ pub struct PluginFolder {
     pub tasks: Handle,
     /// The last one about each file, by its name.
     pub messages: Mutex<HashMap<String, ToastId>>,
+    pub pool: BackgroundPool,
+    /// What the list of plugins knows of each file, by its name. Held while the files are read.
+    pub known: Arc<tokio::sync::Mutex<BTreeMap<String, KnownFile>>>,
+}
+
+pub struct KnownFile {
+    /// `None` when the file has to be read again.
+    stamp: Option<String>,
+    /// `None` when it is no package.
+    sha256: Option<String>,
 }
 
 impl PluginFolder {
@@ -103,14 +118,46 @@ impl PluginFolder {
         }
     }
 
+    /// The names of the files that are not installed, also of those that can't be: the window that
+    /// installs one says why. `None` when it can't look now.
+    ///
+    /// A package can be 200 MB. So one look at a time reads files, and only those that are new or
+    /// changed since the look before it.
+    async fn not_installed(self: &Arc<Self>) -> Option<Vec<String>> {
+        let mut known = Arc::clone(&self.known).lock_owned().await;
+        let folder = Arc::clone(self);
+        let look = self.pool.submit(Lane::Bulk, READ_JOB_KEY, move |cancel| {
+            let mut before = mem::take(&mut *known);
+            for path in package_files(&folder.path) {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let name = name(&path)?;
+                // Asked before the file is read, so a change during that counts at the next look.
+                let stamp = stamp(&path);
+                let file = before.remove(&name);
+                let file = file.filter(|file| stamp.is_some() && file.stamp == stamp);
+                known.insert(name, file.unwrap_or_else(|| read(&path, stamp)));
+            }
+            let is_installed = |file: &KnownFile| {
+                let sha256 = file.sha256.as_ref();
+                sha256.is_some_and(|sha256| folder.installs.is_installed(sha256))
+            };
+            let others = known.iter().filter(|(_, file)| !is_installed(file));
+            Some(others.map(|(name, _)| name.clone()).collect())
+        });
+        look.inspect_err(|err| tracing::warn!(%err, "can't look for files in the plugin folder"))
+            .ok()?
+            .join()
+            .await
+            .ok()?
+    }
+
     /// Opens the window that installs the file with this name. A name that isn't of a package in the
     /// folder, such as one with a path in it, does nothing.
     fn install(&self, file: &str) {
-        let entries = fs::read_dir(&self.path).into_iter().flatten().flatten();
-        let mut paths = entries.map(|entry| entry.path());
-        let is_asked_for =
-            |path: &PathBuf| is_package_file(path) && name(path).as_deref() == Some(file);
-        let Some(path) = paths.find(is_asked_for) else {
+        let mut paths = package_files(&self.path).into_iter();
+        let Some(path) = paths.find(|path| name(path).as_deref() == Some(file)) else {
             return;
         };
         // Its message would go on about a new file. The button on it does the same.
@@ -162,24 +209,10 @@ fn is_installed(candidate: &Candidate, found: &Discovery) -> bool {
     installed.any(|it| it.id == *id && it.sha256 == *sha256)
 }
 
-/// The names of the files in the plugin folder that are not installed, also of those that can't be:
-/// the window that installs one says why.
-fn not_installed(found: &Discovery) -> Vec<String> {
-    let candidates = found.candidates.iter();
-    let others = candidates.filter(|candidate| !is_installed(candidate, found));
-    others.filter_map(|it| name(&it.path)).collect()
-}
-
 /// Looks in the plugin folder for what the user can still install from there.
 #[tauri::command]
-pub async fn plugin_folder_files(
-    discovery: State<'_, Arc<PluginDiscovery>>,
-) -> Result<Vec<String>, ()> {
-    let scan = discovery
-        .scan()
-        .map_err(|err| tracing::warn!(%err, "can't look for files in the plugin folder"))?;
-    let found = scan.join().await.map_err(|_| ())?;
-    Ok(found.as_ref().map(not_installed).unwrap_or_default())
+pub async fn plugin_folder_files(folder: State<'_, Arc<PluginFolder>>) -> Result<Vec<String>, ()> {
+    folder.not_installed().await.ok_or(())
 }
 
 /// Opens the window that installs this file of the plugin folder.
@@ -205,6 +238,23 @@ fn files_of(module_id: &str, found: &Discovery) -> Files {
     of_plugin.filter_map(|it| named(&it.path)).collect()
 }
 
+/// The files that are packages by their name. None when the folder can't be read.
+fn package_files(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let paths = entries.map(|entry| entry.path());
+    paths.filter(|path| is_package_file(path)).collect()
+}
+
+fn read(path: &Path, stamp: Option<String>) -> KnownFile {
+    let package = Package::read(path);
+    // A disk that is away, or a file that another program holds, can be read the next time.
+    let is_unread = matches!(package, Err(PackageError::Read(_)));
+    KnownFile {
+        stamp: stamp.filter(|_| !is_unread),
+        sha256: package.ok().map(|package| package.sha256().to_owned()),
+    }
+}
+
 /// The file by its name, as it is on the disk now.
 fn named(path: &Path) -> Option<(String, String)> {
     Some((name(path)?, stamp(path)?))
@@ -227,11 +277,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
-    use streamline_core::pool::{BackgroundPool, Lane};
     use streamline_core::toasts;
     use streamline_db::plugins;
     use streamline_plugin_host::discover;
@@ -260,6 +310,8 @@ mod tests {
                 db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
                 tasks: tauri::async_runtime::handle().inner().clone(),
                 messages: Mutex::default(),
+                pool: BackgroundPool::new(),
+                known: Arc::default(),
             });
             App {
                 rig,
@@ -270,7 +322,7 @@ mod tests {
         }
 
         fn not_installed(&self) -> Vec<String> {
-            not_installed(&self.scan(&streamline_db::open(&self.database).unwrap()))
+            tauri::async_runtime::block_on(self.folder.not_installed()).unwrap()
         }
 
         fn scan(&self, conn: &Connection) -> Discovery {
@@ -298,7 +350,7 @@ mod tests {
             let before = self.remembered();
             self.rig.installs.remove(JINGLES, true).unwrap();
             let found = self.scan(&streamline_db::open(&self.database).unwrap());
-            let pool = BackgroundPool::new();
+            let pool = &self.folder.pool;
             let scan = pool.submit(Lane::Bulk, "scan", move |_| Some(found));
             let folder = Arc::clone(&self.folder);
             let left_out = folder.leave_out(scan.unwrap(), JINGLES.to_owned());
@@ -423,15 +475,25 @@ mod tests {
     }
 
     #[test]
+    fn another_version_of_an_installed_plugin_gets_a_message() {
+        let app = App::new();
+        for version in ["1.0.0", "2.0.0"] {
+            let file = app.drop_in.join(format!("jingles-{version}.slplugin"));
+            write_package(&file, JINGLES, version);
+        }
+
+        app.rig.install("1.0.0");
+
+        assert_eq!(app.start(), ["jingles-2.0.0.slplugin"]);
+    }
+
+    #[test]
     fn the_files_that_are_not_installed_are_listed_with_another_version_of_an_installed_one() {
         let app = App::new();
         assert_eq!(app.not_installed(), [""; 0]);
         for version in ["1.0.0", "2.0.0"] {
-            write_package(
-                &app.drop_in.join(format!("jingles-{version}.slplugin")),
-                JINGLES,
-                version,
-            );
+            let file = app.drop_in.join(format!("jingles-{version}.slplugin"));
+            write_package(&file, JINGLES, version);
         }
         fs::write(app.drop_in.join("broken.slplugin"), "half copied").unwrap();
         fs::write(app.drop_in.join("notes.txt"), "no plugin").unwrap();
@@ -445,9 +507,103 @@ mod tests {
         app.rig.install("1.0.0");
 
         assert_eq!(app.not_installed(), [everything[0], everything[2]]);
-        assert_eq!(app.start(), [everything[0], everything[2]]);
         app.rig.installs.remove(JINGLES, true).unwrap();
-        assert_eq!(app.not_installed(), everything);
+        fs::remove_file(app.drop_in.join(everything[0])).unwrap();
+        assert_eq!(app.not_installed(), everything[1..]);
+    }
+
+    #[test]
+    fn a_file_is_only_read_again_for_the_list_once_it_changed() {
+        let app = App::new();
+        app.rig.install("1.0.0");
+        let path = app.drop_in.join("jingles.slplugin");
+        write_package(&path, JINGLES, "1.0.0");
+        assert_eq!(app.not_installed(), [""; 0]);
+
+        let metadata = path.metadata().unwrap();
+        let changed = metadata.modified().unwrap();
+        fs::write(&path, vec![0; metadata.len() as usize]).unwrap();
+        let set_changed = |changed| {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(changed).unwrap();
+        };
+        set_changed(changed);
+        assert_eq!(app.not_installed(), [""; 0]);
+
+        set_changed(changed + Duration::from_secs(1));
+        assert_eq!(app.not_installed(), ["jingles.slplugin"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_disk_did_not_give_is_read_again_for_the_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = App::new();
+        app.rig.install("1.0.0");
+        let path = app.drop_in.join("jingles.slplugin");
+        write_package(&path, JINGLES, "1.0.0");
+        let set_mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+        set_mode(0o000);
+        app.not_installed();
+        set_mode(0o644);
+
+        assert_eq!(app.not_installed(), [""; 0]);
+    }
+
+    #[test]
+    fn one_look_at_a_time_reads_the_files_for_the_list() {
+        let app = App::new();
+        let pool = &app.folder.pool;
+        let threads = pool.thread_count(Lane::Bulk);
+        let all_busy = Arc::new(Barrier::new(threads + 1));
+        let go_on = Arc::new(Barrier::new(threads + 1));
+        for _ in 0..threads {
+            let (all_busy, go_on) = (Arc::clone(&all_busy), Arc::clone(&go_on));
+            let busy = move |_: &_| {
+                all_busy.wait();
+                go_on.wait();
+            };
+            pool.submit(Lane::Bulk, "busy", busy).unwrap();
+        }
+        all_busy.wait();
+
+        let looks: Vec<_> = (0..=Lane::Bulk.queue_limit())
+            .map(|_| {
+                let folder = Arc::clone(&app.folder);
+                tauri::async_runtime::spawn(async move { folder.not_installed().await })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        go_on.wait();
+
+        for look in looks {
+            let files = tauri::async_runtime::block_on(look).unwrap();
+            assert_eq!(files.unwrap(), [""; 0]);
+        }
+        assert_eq!(pool.refused_jobs(), 0);
+    }
+
+    #[test]
+    fn a_plugin_that_is_being_removed_is_in_the_list_again_before_the_database_knows() {
+        let app = App::new();
+        app.rig.install("1.0.0");
+        write_package(&app.drop_in.join("a.slplugin"), JINGLES, "1.0.0");
+        assert_eq!(app.not_installed(), [""; 0]);
+        let busy_database = streamline_db::open(&app.database).unwrap();
+        busy_database.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let installs = Arc::clone(&app.rig.installs);
+        let removal = thread::spawn(move || installs.remove(JINGLES, true));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.not_installed() != ["a.slplugin"] {
+            assert!(Instant::now() < deadline, "it is not in the list");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(app.rig.installed().len(), 1);
+        busy_database.execute_batch("ROLLBACK").unwrap();
+        removal.join().unwrap().unwrap();
     }
 
     #[test]

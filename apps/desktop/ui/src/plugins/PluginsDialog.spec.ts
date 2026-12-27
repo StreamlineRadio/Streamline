@@ -48,12 +48,13 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	hidden: false,
 	name: { en: 'Jingles', nl: 'Jingles en meer' },
 	version: '2.1.0',
+	sha256: 'ab',
 	hasWindows: true,
 	status: 'running',
 	stop: null,
 	...overrides
 });
-const deck = listed({ builtIn: true, name: null, version: null });
+const deck = listed({ builtIn: true, name: null, version: null, sha256: null });
 const stopped = (reason: StopReason, overrides: Partial<ListedModule['stop']> = {}) =>
 	listed({
 		status: 'stopped',
@@ -88,6 +89,7 @@ const closeButton = () => screen.getAllByRole('button', { name: 'Close' }).at(-1
 describe('PluginsDialog', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		pluginFolderFiles.mockResolvedValue([]);
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
 	});
 
@@ -314,6 +316,30 @@ describe('PluginsDialog', () => {
 			await fireEvent.click(toggle('Show windows: Deck'));
 			expect(statusOf(DECK)).not.toHaveTextContent("Streamline couldn't save this");
 		});
+
+		it('say that until the module does something else, or is loaded again', async () => {
+			const { rerender } = renderList({ [JINGLES]: listed() });
+			const failToHide = async () => {
+				moduleSetHidden.mockRejectedValueOnce(new Error('full'));
+				await fireEvent.click(toggle('Show windows: Jingles'));
+				await vi.waitFor(() =>
+					expect(statusOf(JINGLES)).toHaveTextContent("Streamline couldn't save this")
+				);
+			};
+			await failToHide();
+			await rerender({ modules: { [JINGLES]: listed(), [DECK]: deck } });
+			expect(statusOf(JINGLES)).toHaveTextContent("Streamline couldn't save this");
+
+			await rerender({ modules: { [JINGLES]: stopped('crashed') } });
+			expect(statusOf(JINGLES)).toHaveTextContent('crashed');
+			await failToHide();
+			await rerender({ modules: { [JINGLES]: stopped('hung') } });
+			expect(statusOf(JINGLES)).not.toHaveTextContent("Streamline couldn't save this");
+
+			await failToHide();
+			await fireEvent.click(button('Load again: Jingles'));
+			expect(statusOf(JINGLES)).not.toHaveTextContent("Streamline couldn't save this");
+		});
 	});
 
 	describe('the plugin folder', () => {
@@ -349,6 +375,26 @@ describe('PluginsDialog', () => {
 				expect(screen.queryByRole('region', { name: FILES })).not.toBeInTheDocument()
 			);
 			await vi.waitFor(() => expect(closeButton()).toHaveFocus());
+		});
+
+		it('is read again when other plugins are installed, and not for any other change', async () => {
+			const wall = listed({ sha256: 'cd' });
+			pluginFolderFiles.mockResolvedValue(['jingles.slplugin']);
+			const { rerender } = renderList({ 'org.bob.wall': wall });
+			await screen.findByRole('button', { name: 'Install jingles.slplugin' });
+			await rerender({ modules: { 'org.bob.wall': { ...wall, status: 'starting' } } });
+			expect(pluginFolderFiles).toHaveBeenCalledOnce();
+
+			pluginFolderFiles.mockResolvedValue([]);
+			await rerender({ modules: { 'org.bob.wall': wall, [JINGLES]: listed() } });
+			await vi.waitFor(() =>
+				expect(screen.queryByRole('region', { name: FILES })).not.toBeInTheDocument()
+			);
+
+			pluginFolderFiles.mockResolvedValue(['jingles.slplugin']);
+			await rerender({ modules: { 'org.bob.wall': wall, [JINGLES]: listed({ sha256: 'ef' }) } });
+			await screen.findByRole('region', { name: FILES });
+			expect(pluginFolderFiles).toHaveBeenCalledTimes(3);
 		});
 
 		it('opens in the file manager, and another file can be picked', async () => {

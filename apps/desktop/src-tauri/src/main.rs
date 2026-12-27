@@ -235,6 +235,8 @@ fn main() {
         db_writer: Arc::clone(&db_writer),
         tasks: runtime.handle().clone(),
         messages: Mutex::default(),
+        pool: background_pool.clone(),
+        known: Arc::default(),
     });
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));

@@ -1,4 +1,4 @@
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bindings';
 
 type Switch = 'enabled' | 'hidden';
@@ -7,8 +7,9 @@ type Switch = 'enabled' | 'hidden';
 export class PluginList {
 	/** The names of the files in the plugin folder that are not installed. */
 	files = $state.raw<string[]>([]);
-	/** The modules whose last change was not saved. */
-	readonly failed = new SvelteSet<string>();
+	/** The modules whose last change was not saved, each with how it did then. */
+	private readonly failed = new SvelteMap<string, string>();
+	private modules: Record<string, ListedModule> = {};
 	/** Where the user was, for when the dialog is back. */
 	readonly place: { scrollTop: number; control?: string } = { scrollTop: 0 };
 	private readonly changes = new SvelteMap<
@@ -26,6 +27,11 @@ export class PluginList {
 		return this.changes.get(`${which} ${moduleId}`)?.isDone === false;
 	}
 
+	/** Whether the last change was not saved, and the module still does what it did then. */
+	hasFailed(moduleId: string) {
+		return this.failed.has(moduleId);
+	}
+
 	async change(moduleId: string, which: Switch, value: boolean) {
 		const key = `${which} ${moduleId}`;
 		const change = { moduleId, which, value };
@@ -40,14 +46,30 @@ export class PluginList {
 		} catch (err) {
 			console.warn('cannot change the switch of a module', err);
 			this.changes.delete(key);
-			this.failed.add(moduleId);
+			this.failed.set(moduleId, JSON.stringify(this.modules[moduleId]));
 		}
 	}
 
-	/** Forgets the changes that the store has by now. An answer can be here before the store is. */
+	async loadAgain(moduleId: string) {
+		this.failed.delete(moduleId);
+		try {
+			await commands.moduleLoadAgain(moduleId);
+		} catch (err) {
+			console.warn('cannot load the module again', err);
+		}
+	}
+
+	/**
+	 * Goes by what the store has. It forgets the changes that are in there by now, as an answer can be
+	 * here before the store is, and the failed ones of a module that does something else by now.
+	 */
 	settle(modules: Record<string, ListedModule>) {
+		this.modules = modules;
 		for (const [key, { moduleId, which, value, isDone }] of this.changes) {
 			if (isDone && (modules[moduleId]?.[which] ?? value) === value) this.changes.delete(key);
+		}
+		for (const [moduleId, before] of this.failed) {
+			if (JSON.stringify(modules[moduleId]) !== before) this.failed.delete(moduleId);
 		}
 	}
 

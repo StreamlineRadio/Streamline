@@ -301,8 +301,9 @@ export const commands = {
 	/** Hides the windows of a module, which runs on, or shows them in their place again. */
 	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
 	/**
-	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a
-	 * headless module. A pop-out can only do this for its own window.
+	 * Starts the module in this window again after it stopped. `window_id` can also be the id of any
+	 * module: then everything of it that is stopped starts again, in all its windows. A pop-out can only
+	 * do this for its own window.
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
@@ -1149,6 +1150,8 @@ export type ListedModule_Deserialize = {
 	name?: { [key in string]: string } | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version?: string | null,
+	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
+	sha256?: string | null,
 	/**
 	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
 	 *  known.
@@ -1171,6 +1174,8 @@ export type ListedModule_Serialize = {
 	name: { [key in string]: string } | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version: string | null,
+	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
+	sha256: string | null,
 	/**
 	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
 	 *  known.

@@ -24,8 +24,6 @@ const LIST = `${DIALOG}:has([data-control])`;
 const MESSAGE = '[data-toast-id]:not([inert])';
 const CRASHED = 'This module crashed and has stopped.';
 const WORKS_IN_BACKGROUND = 'It works in the background, without a window.';
-/** The names have Unicode isolates around them, which the test doesn't have to know. */
-const WORKER_STOPPED = /The plugin \W*Worker\W* has stopped\./;
 
 type Place = { x: number; y: number; width: number; height: number };
 
@@ -46,14 +44,20 @@ describe('the list of plugins', () => {
 			async () => (await textOf(selector)).includes(text),
 			timeoutMs
 		);
-	const workerStopped = (isExpected: boolean) =>
-		waitUntil(`the message on the worker to ${isExpected ? 'come' : 'go'}`, async () => {
-			const messages = await run<string[]>(
-				'return [...document.querySelectorAll(arguments[0])].map((message) => message.innerText);',
-				MESSAGE
-			);
-			return messages.some((message) => WORKER_STOPPED.test(message)) === isExpected;
-		});
+	/** The name has Unicode isolates around it, which the test doesn't have to know. */
+	const hasMessageOf = async (name: string) => {
+		const messages = await run<string[]>(
+			'return [...document.querySelectorAll(arguments[0])].map((message) => message.innerText);',
+			MESSAGE
+		);
+		const stopped = new RegExp(`The plugin \\W*${name}\\W* has stopped\\.`);
+		return messages.some((message) => stopped.test(message));
+	};
+	const saysThatItStopped = (name: string, isExpected: boolean) =>
+		waitUntil(
+			`the message on ${name} to ${isExpected ? 'come' : 'go'}`,
+			async () => (await hasMessageOf(name)) === isExpected
+		);
 	const isThere = (selector: string) =>
 		run<boolean>('return document.querySelector(arguments[0]) !== null;', selector);
 	const inFocus = () =>
@@ -133,13 +137,13 @@ describe('the list of plugins', () => {
 			async () => (await isThere(`[data-window-id="${windowId}"]`)) === isExpected
 		);
 	/** The button to install does nothing until the user can have seen the question. */
-	const installFromFolder = async (file: string, done: string) => {
+	const installFromFolder = async (file: string, done?: string) => {
 		await app.ui.click(`${LIST} button[data-control="file ${file}"]`);
 		await says(DIALOG, 'Installing a plugin is at your own risk.');
 		assert.equal(await isThere(LIST), false);
 		await sleep(700);
 		await pressButton('Install');
-		await says(DIALOG, done, COMPILE_TIMEOUT_MS);
+		if (done) await says(DIALOG, done, COMPILE_TIMEOUT_MS);
 		await pressButton('Close');
 		await listIsBack();
 	};
@@ -203,9 +207,11 @@ describe('the list of plugins', () => {
 		await says(LIST, 'Jingles');
 		assert.match(await textOf(row(JINGLES)), /Version 1\.4\.0/);
 		assert.ok(await isThere(`${LIST} button[data-control="file worker.slplugin"]`));
-		await installFromFolder('worker.slplugin', 'The plugin is installed.');
+		// This one goes on after its window is closed.
+		await installFromFolder('worker.slplugin');
 
-		await says(row(WORKER), WORKS_IN_BACKGROUND);
+		await waitUntil('the worker', () => isThere(row(WORKER)), COMPILE_TIMEOUT_MS);
+		await says(row(WORKER), WORKS_IN_BACKGROUND, COMPILE_TIMEOUT_MS);
 		await waitUntil('the files to go', async () => {
 			return !(await textOf(LIST)).includes('not installed');
 		});
@@ -300,28 +306,53 @@ describe('the list of plugins', () => {
 		await crash('jingles-1');
 		await says('[data-window-id="jingles-1"]', CRASHED);
 		await crash(WORKER);
-		await workerStopped(true);
-		assert.doesNotMatch(await textOf('body'), /Jingles\W* has stopped\./);
+		await saysThatItStopped('Worker', true);
+		assert.equal(await hasMessageOf('Jingles'), false);
 
 		await pressButton('Load again', MESSAGE);
 
-		await workerStopped(false);
+		await saysThatItStopped('Worker', false);
 		await openList();
 		await says(row(WORKER), WORKS_IN_BACKGROUND);
 		await says(row(JINGLES), CRASHED);
 		await closeList();
 	});
 
+	it('has a message for a plugin that stopped while its windows are hidden, until they are back', async () => {
+		await openList();
+		await press(loadAgain(JINGLES));
+		await says(row(JINGLES), 'Running.');
+		await toggle('hidden', JINGLES);
+		await says(row(JINGLES), 'It runs on while its windows are hidden.');
+		await crash('jingles-1');
+		await saysThatItStopped('Jingles', true);
+		await says(row(JINGLES), CRASHED);
+
+		await toggle('hidden', JINGLES);
+		await says('[data-window-id="jingles-1"]', CRASHED);
+		await saysThatItStopped('Jingles', false);
+
+		await toggle('hidden', JINGLES);
+		await windowIsThere('jingles-1', false);
+		await sleep(300);
+		assert.equal(await hasMessageOf('Jingles'), false);
+		await toggle('hidden', JINGLES);
+		await press(loadAgain(JINGLES));
+		await says(row(JINGLES), 'Running.');
+		await closeList();
+	});
+
 	it('takes the message away when the plugin is turned off', async () => {
 		await crash(WORKER);
-		await workerStopped(true);
+		await saysThatItStopped('Worker', true);
 		await openList();
 
 		await toggle('enabled', WORKER);
 
-		await workerStopped(false);
+		await saysThatItStopped('Worker', false);
 		await toggle('enabled', WORKER);
 		await says(row(WORKER), CRASHED);
+		assert.equal(await hasMessageOf('Worker'), false);
 		await press(loadAgain(WORKER));
 		await says(row(WORKER), WORKS_IN_BACKGROUND);
 		await closeList();

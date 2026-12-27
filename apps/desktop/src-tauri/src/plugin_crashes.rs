@@ -1,7 +1,7 @@
-//! Says in a message that a plugin without a window stopped, with a button that loads it again. Any
-//! other plugin says that in its window.
+//! Says in a message that a plugin stopped, with a button that loads it again. Only when nothing else
+//! on the screen says so: a window of a plugin does, unless it is hidden.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use streamline_core::toasts::{Toast, ToastId, ToastOutcome, Toasts};
@@ -9,23 +9,33 @@ use streamline_plugin_host::ModuleLifecycle;
 
 use crate::plugin_installs::name_of;
 
-/// Shows one message for each time that a plugin stops, and takes it away once it isn't true any
-/// more. Never ends.
+/// Shows at most one message for each time that a plugin stops, and one at a time for each plugin. It
+/// goes once it isn't true any more, or a window says the same. Never ends.
 pub async fn tell(lifecycle: Arc<ModuleLifecycle>, toasts: Arc<Toasts>) {
     let mut changes = lifecycle.changes();
-    let mut told: HashMap<String, (u32, ToastId)> = HashMap::new();
+    let mut told: HashSet<u32> = HashSet::new();
+    let mut messages: HashMap<String, ToastId> = HashMap::new();
     loop {
-        let stopped = lifecycle.stopped_in_background();
-        told.retain(|module_id, (run, toast_id)| {
-            let is_true = stopped.get(module_id) == Some(run);
+        let stopped = lifecycle.stopped_runs();
+        messages.retain(|module_id, toast_id| {
+            let is_true = stopped
+                .iter()
+                .any(|it| it.is_unseen && it.module_id == *module_id);
             if !is_true {
                 toasts.close(*toast_id, false);
             }
             is_true
         });
-        for (module_id, run) in stopped {
-            told.entry(module_id.clone())
-                .or_insert_with(|| (run, tell_of(&lifecycle, &toasts, module_id)));
+        told.retain(|run| stopped.iter().any(|it| it.run == *run));
+        for stopped in stopped {
+            // One that a window showed counts as told too.
+            let is_new = told.insert(stopped.run);
+            let message = messages.get(&stopped.module_id);
+            let has_message = message.is_some_and(|toast_id| toasts.is_open(*toast_id));
+            if is_new && stopped.is_unseen && !has_message {
+                let toast_id = tell_of(&lifecycle, &toasts, stopped.module_id.clone());
+                messages.insert(stopped.module_id, toast_id);
+            }
         }
         if changes.changed().await.is_err() {
             return;
@@ -52,9 +62,10 @@ mod tests {
 
     use serde_json::Value;
     use streamline_core::toasts;
+    use streamline_plugin_host::{MODULES_INTERFACE, ModuleWindow};
 
     use super::*;
-    use crate::plugin_installs::tests::{Rig, write_background_package};
+    use crate::plugin_installs::tests::{JINGLES, Rig, write_background_package};
 
     const LOGGER: &str = "com.alice.logger";
 
@@ -65,6 +76,40 @@ mod tests {
         rig.install_file("logger.slplugin");
         tauri::async_runtime::spawn(tell(Arc::clone(&rig.lifecycle), Arc::clone(&rig.toasts)));
         rig
+    }
+
+    /// With the Jingles in these windows.
+    fn app_with_jingles(window_ids: &[&str]) -> Rig {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+        let windows = window_ids.iter().map(|id| ModuleWindow {
+            id: (*id).to_owned(),
+            module_id: JINGLES.to_owned(),
+            settings_json: "{}".to_owned(),
+        });
+        rig.lifecycle.follow(|| windows.collect());
+        until_listed(&rig, "running");
+        tauri::async_runtime::spawn(tell(Arc::clone(&rig.lifecycle), Arc::clone(&rig.toasts)));
+        rig
+    }
+
+    /// Waits until the list of plugins has this about the Jingles.
+    fn until_listed(rig: &Rig, status: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let jingles = rig.state(MODULES_INTERFACE)["modules"][JINGLES].clone();
+            if jingles["status"] == status {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{jingles} is not {status}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// There is no new message, also not after a while.
+    fn assert_no_message(rig: &Rig) {
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(rig.messages(), [""; 0]);
     }
 
     /// The messages, once there are this many.
@@ -120,6 +165,60 @@ mod tests {
         until(&rig, 1);
         rig.lifecycle.set_enabled(LOGGER, false).unwrap();
         until(&rig, 0);
+        rig.lifecycle.set_enabled(LOGGER, true).unwrap();
+        assert_no_message(&rig);
+    }
+
+    #[test]
+    fn a_crash_in_a_hidden_window_has_a_message_until_the_window_is_back() {
+        let rig = app_with_jingles(&["a"]);
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+
+        rig.lifecycle.crash("a");
+
+        let [message] = &until(&rig, 1)[..] else {
+            unreachable!();
+        };
+        assert_eq!(message["messageKey"], "plugin_stopped");
+        rig.lifecycle.set_hidden(JINGLES, false).unwrap();
+        until(&rig, 0);
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        assert_no_message(&rig);
+    }
+
+    #[test]
+    fn a_crash_that_a_window_showed_has_no_message_once_the_window_is_hidden() {
+        let rig = app_with_jingles(&["a"]);
+        rig.lifecycle.crash("a");
+        until_listed(&rig, "stopped");
+        assert_no_message(&rig);
+
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+
+        assert_no_message(&rig);
+    }
+
+    #[test]
+    fn a_plugin_that_stops_in_several_hidden_windows_has_one_message_for_all_of_them() {
+        let rig = app_with_jingles(&["a", "b", "c"]);
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        for window_id in ["a", "b", "c"] {
+            rig.lifecycle.crash(window_id);
+        }
+        while rig.lifecycle.stopped_runs().len() < 3 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(200));
+
+        let [message] = &until(&rig, 1)[..] else {
+            unreachable!();
+        };
+        assert!(rig.toasts.close(id_of(message), true));
+
+        until_listed(&rig, "running");
+        assert_eq!(rig.lifecycle.stopped_runs(), []);
+        rig.lifecycle.crash("b");
+        until(&rig, 1);
     }
 
     #[test]
@@ -136,6 +235,6 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         assert_eq!(rig.messages(), [""; 0]);
-        assert!(rig.lifecycle.stopped_in_background().contains_key(LOGGER));
+        assert!(rig.lifecycle.stopped_runs()[0].is_unseen);
     }
 }

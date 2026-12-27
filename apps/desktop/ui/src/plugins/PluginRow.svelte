@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { faGear, faTrash } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
-	import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bindings';
+	import type { ListedModule_Serialize as ListedModule } from '../lib/bindings';
 	import Switch from '../lib/Switch.svelte';
 	import { isolated } from '../modules/shown-text';
 	import { m } from '../paraglide/messages.js';
@@ -62,12 +62,6 @@
 			row?.querySelector('input')?.focus();
 		}
 	});
-
-	function loadAgain() {
-		commands
-			.moduleLoadAgain(moduleId)
-			.catch((err) => console.warn('cannot load the module again', err));
-	}
 
 	/** A switch that waits for the app keeps the focus, and does nothing. */
 	const unless = (isDisabled: boolean) => (event: MouseEvent) => {
@@ -146,7 +140,7 @@
 				listed.enabled && listed.stop ? 'text-warning-300' : 'text-primary-300'
 			]}
 		>
-			{#if list.failed.has(moduleId)}
+			{#if list.hasFailed(moduleId)}
 				<p class="text-danger-300">{m.plugins_change_failed()}</p>
 			{:else}
 				<p>{status}</p>
@@ -161,7 +155,7 @@
 			]}
 			aria-label={m.plugins_load_again_of({ name })}
 			data-control="load {moduleId}"
-			onclick={loadAgain}
+			onclick={() => list.loadAgain(moduleId)}
 		>
 			{m.module_load_again()}
 		</button>

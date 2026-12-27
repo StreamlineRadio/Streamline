@@ -716,7 +716,7 @@ mod tests {
             let told = scope.spawn(|| {
                 let mut told = false;
                 while !is_done.load(Ordering::Relaxed) {
-                    told |= !rig.lifecycle.stopped_in_background().is_empty();
+                    told |= !rig.lifecycle.stopped_runs().is_empty();
                 }
                 told
             });

@@ -265,6 +265,11 @@ impl PluginInstalls {
         });
     }
 
+    /// Whether the package with this SHA-256 is that of a plugin, as the list of plugins has it now.
+    pub fn is_installed(&self, sha256: &str) -> bool {
+        self.lifecycle.uses(sha256)
+    }
+
     /// Removes what no installed plugin needs, such as what a crash left of an install.
     pub fn remove_unused(&self) {
         if let Err(err) = self.installer.remove_unused() {
@@ -538,7 +543,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
     use streamline_core::toasts;
     use streamline_db::plugins;
@@ -610,6 +615,10 @@ pub(crate) mod tests {
         }
 
         pub fn field(&self, interface: &str) -> Value {
+            self.state(interface)["open"].clone()
+        }
+
+        pub fn state(&self, interface: &str) -> Value {
             let everything = tauri::async_runtime::block_on(async {
                 self.store.subscribe(QUEUE_CAPACITY).messages().await
             });
@@ -617,7 +626,7 @@ pub(crate) mod tests {
                 panic!("{everything:?} does not start with a snapshot");
             };
             let entry = entries.iter().find(|it| it.interface == interface);
-            entry.expect("it is registered").state["open"].clone()
+            json!(entry.expect("it is registered").state)
         }
 
         /// The keys of the messages of the app.
@@ -657,6 +666,7 @@ pub(crate) mod tests {
             self.installs.close(id_of(&done));
         }
 
+        #[cfg(debug_assertions)]
         pub fn until_it_runs(&self, module_id: &str) {
             let deadline = Instant::now() + WAIT;
             while tauri::async_runtime::block_on(self.lifecycle.can_run(module_id)).is_err() {
@@ -680,6 +690,7 @@ pub(crate) mod tests {
     }
 
     /// A plugin without a window, which does nothing.
+    #[cfg(debug_assertions)]
     pub(crate) fn write_background_package(path: &Path, id: &str) {
         let manifest = format!(
             "id = \"{id}\"\nname = \"Logger\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
 	import { windowTitle } from '../modules/window-title';
@@ -43,8 +42,18 @@
 	const builtIns = $derived(rows.filter(({ listed }) => listed.builtIn));
 	const plugins = $derived(rows.filter(({ listed }) => !listed.builtIn));
 
+	/** Changes when a plugin is installed, updated or removed. */
+	const packages = $derived(
+		Object.values(modules)
+			.map(({ sha256 }) => sha256)
+			.join()
+	);
+
 	$effect(() => list.settle(modules));
-	onMount(() => void list.lookForFiles());
+	$effect(() => {
+		void packages;
+		void list.lookForFiles();
+	});
 
 	const warn = (what: string) => (err: unknown) => console.warn(what, err);
 	const pickPlugin = () => commands.pluginInstallPick().catch(warn('cannot let the user pick'));

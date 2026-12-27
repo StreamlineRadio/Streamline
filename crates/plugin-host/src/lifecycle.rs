@@ -188,6 +188,8 @@ pub struct ListedModule {
     pub name: Option<Name>,
     /// Only of a plugin. A built-in module has that of the app.
     pub version: Option<String>,
+    /// Of the package of a plugin. It changes with every other package, also one of the same version.
+    pub sha256: Option<String>,
     /// Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
     /// known.
     pub has_windows: bool,
@@ -208,6 +210,15 @@ pub struct ModuleStop {
     pub other_module: Option<String>,
     /// It still runs in another of its windows.
     pub runs_on: bool,
+}
+
+/// A run of a module that ended with a crash, or because it hung or went over a limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedRun {
+    pub module_id: String,
+    pub run: u32,
+    /// The module is on, and no window on the screen says that it is stopped.
+    pub is_unseen: bool,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -657,7 +668,7 @@ impl ModuleLifecycle {
     }
 
     /// Whether the package with this SHA-256 is that of a plugin.
-    pub(crate) fn uses(&self, sha256: &str) -> bool {
+    pub fn uses(&self, sha256: &str) -> bool {
         let state = self.lock();
         let mut packages = state.installed.iter().flat_map(HashMap::values);
         packages.any(|package| package.sha256 == sha256)
@@ -811,19 +822,28 @@ impl ModuleLifecycle {
         self.lock().instance_id(window_id)
     }
 
-    /// The plugins without a window that crashed or hung, by module id, each with the number of the
-    /// run that ended so. Nothing on screen shows that these are gone.
-    pub fn stopped_in_background(&self) -> HashMap<String, u32> {
+    /// One for each instance that stopped by itself and didn't start again since. None of a version
+    /// that is only tried: the version before it is back at once.
+    pub fn stopped_runs(&self) -> Vec<StoppedRun> {
         let state = self.lock();
-        let is_headless = |module_id: &str| matches!(state.loads.get(module_id), Some(Load::Ready(loaded)) if loaded.is_headless);
-        let stopped = state.instances.iter().filter(|(id, instance)| {
+        let stopped = state.instances.iter().filter(|(_, instance)| {
             matches!(instance.status, InstanceStatus::Stopped(_))
-                && is_headless(id)
-                && !state.obstacles.contains_key(*id)
-                && state.on_trial.as_ref() != Some(id)
+                && state.on_trial.as_ref() != Some(&instance.module_id)
         });
         stopped
-            .map(|(id, instance)| (id.clone(), instance.task.run))
+            .map(|(instance_id, instance)| {
+                let module_id = &instance.module_id;
+                let is_loaded = matches!(state.loads.get(module_id), Some(Load::Ready(_)));
+                let mut windows = state.windows.iter();
+                let has_window = windows.any(|it| state.instance_id(&it.id) == *instance_id);
+                StoppedRun {
+                    module_id: module_id.clone(),
+                    run: instance.task.run,
+                    is_unseen: is_loaded
+                        && !state.obstacles.contains_key(module_id)
+                        && (state.switch(module_id).hidden || !has_window),
+                }
+            })
             .collect()
     }
 
@@ -1515,6 +1535,7 @@ impl ModuleLifecycle {
             hidden,
             name: state.names.get(module_id).cloned(),
             version: state.package(module_id).map(|it| it.version.clone()),
+            sha256: state.package(module_id).map(|it| it.sha256.clone()),
             has_windows,
             status,
             stop,
@@ -2391,7 +2412,9 @@ defaultSize = { width = 480, height = 320 }
     fn a_built_in_module_has_the_same_switches_and_keeps_its_place() {
         let rig = Rig::new();
         let impostor = rig.package(&manifest(DECK, "headless", ""), PEER_WASM);
-        rig.lifecycle.installed([impostor, rig.jingles()]);
+        let package = rig.jingles();
+        let sha256 = package.sha256.clone();
+        rig.lifecycle.installed([impostor, package]);
         rig.follow(&[("deck", DECK)]);
         rig.until("deck", RUNNING);
         rig.until_the_name_is_saved();
@@ -2399,13 +2422,13 @@ defaultSize = { width = 480, height = 320 }
         let deck = |enabled, status| {
             json!({
                 "builtIn": true, "enabled": enabled, "hidden": false, "name": null,
-                "version": null, "hasWindows": true, "status": status, "stop": null
+                "version": null, "sha256": null, "hasWindows": true, "status": status, "stop": null
             })
         };
         let jingles = |hidden| {
             json!({
                 "builtIn": false, "enabled": true, "hidden": hidden, "name": {"en": "Jingles"},
-                "version": "1.0.0", "hasWindows": true, "status": "running", "stop": null
+                "version": "1.0.0", "sha256": sha256, "hasWindows": true, "status": "running", "stop": null
             })
         };
         assert_eq!(
@@ -2544,7 +2567,7 @@ defaultSize = { width = 480, height = 320 }
     }
 
     #[test]
-    fn a_plugin_without_a_window_that_stopped_is_told_about_for_as_long_as_that_is_so() {
+    fn a_crash_is_unseen_while_the_module_is_on_and_no_window_on_the_screen_shows_it() {
         const LOGGER: &str = "com.alice.logger";
         let rig = Rig::new();
         let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
@@ -2552,29 +2575,61 @@ defaultSize = { width = 480, height = 320 }
         rig.follow(&[("a", JINGLES)]);
         rig.until("a", RUNNING);
         rig.until(LOGGER, RUNNING);
-        let stopped_runs = || rig.lifecycle.stopped_in_background();
-        assert_eq!(stopped_runs(), HashMap::new());
+        let crash_of = |module_id| {
+            let crashes = rig.lifecycle.stopped_runs();
+            crashes.into_iter().find(|it| it.module_id == module_id)
+        };
+        let is_unseen = |module_id| crash_of(module_id).unwrap().is_unseen;
+        assert_eq!(rig.lifecycle.stopped_runs(), []);
 
         rig.tell("a", "trap").unwrap_err();
         rig.until("a", stopped("crashed"));
-        assert_eq!(stopped_runs(), HashMap::new(), "its window says so");
+        assert!(!is_unseen(JINGLES), "its window says so");
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        assert!(is_unseen(JINGLES));
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert!(!is_unseen(JINGLES), "it is off");
 
         rig.tell(LOGGER, "trap").unwrap_err();
         rig.until(LOGGER, stopped("crashed"));
-        let first = stopped_runs();
-        assert!(first.contains_key(LOGGER), "{first:?}");
+        let first = crash_of(LOGGER).unwrap();
+        assert!(first.is_unseen);
         rig.lifecycle.set_enabled(LOGGER, false).unwrap();
-        assert_eq!(stopped_runs(), HashMap::new());
+        assert!(!is_unseen(LOGGER), "it is off");
         rig.lifecycle.set_enabled(LOGGER, true).unwrap();
         rig.until(LOGGER, stopped("crashed"));
-        assert_eq!(stopped_runs(), first);
+        assert_eq!(crash_of(LOGGER).as_ref(), Some(&first));
 
         rig.lifecycle.load_again(LOGGER);
         rig.until(LOGGER, RUNNING);
-        assert_eq!(stopped_runs(), HashMap::new());
+        assert_eq!(crash_of(LOGGER), None);
         rig.tell(LOGGER, "trap").unwrap_err();
         rig.until(LOGGER, stopped("crashed"));
-        assert_ne!(stopped_runs(), first, "it is another run");
+        assert_ne!(crash_of(LOGGER).unwrap().run, first.run);
+    }
+
+    #[test]
+    fn a_crash_of_a_singleton_is_unseen_once_none_of_its_windows_is_open() {
+        let rig = Rig::new();
+        let singleton = window_manifest("singleton = true");
+        rig.lifecycle
+            .installed([rig.package(&singleton, PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.tell(JINGLES, "trap").unwrap_err();
+        rig.until("a", stopped("crashed"));
+        let is_unseen = || {
+            let [crash] = &rig.lifecycle.stopped_runs()[..] else {
+                panic!("there is one crash");
+            };
+            crash.is_unseen
+        };
+        assert!(!is_unseen());
+
+        rig.follow(&[("b", JINGLES)]);
+        assert!(!is_unseen());
+        rig.follow(&[]);
+        assert!(is_unseen());
     }
 
     #[test]

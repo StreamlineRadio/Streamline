@@ -127,7 +127,7 @@ The user removes a plugin in the list of plugins, under **Plugins…** in the Se
 - open its settings, when it has settings and no window
 - remove it
 
-When a plugin without a window crashes or hangs, Streamline shows a message with a button to load it again. One with a window says so in that window.
+When a plugin without a window crashes or hangs, Streamline shows a message with a button to load it again. One with a window says so in that window, and gets the message too while its windows are hidden.
 
 ## What there isn't yet
 

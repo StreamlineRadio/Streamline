@@ -165,6 +165,10 @@ impl Toasts {
         (toast_id, outcome)
     }
 
+    pub fn is_open(&self, toast_id: ToastId) -> bool {
+        self.lock().open.iter().any(|toast| toast.id == toast_id)
+    }
+
     /// The webview closed the toast. Returns false when no toast with this id is open.
     pub fn close(&self, toast_id: ToastId, action_clicked: bool) -> bool {
         let mut inner = self.lock();

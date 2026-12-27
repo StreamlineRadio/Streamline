@@ -31,25 +31,37 @@ pub fn get() -> Option<LastPress> {
     LAST_PRESS.get()
 }
 
+/// Without a place it was in another window. Another button during a press of the main one changes
+/// nothing: the user can bump the wheel while dragging.
+#[cfg(not(target_os = "windows"))]
+fn hear_press(is_main_button: bool, is_main_down: bool, place: Option<(f64, f64)>) {
+    if is_main_down && !is_main_button {
+        return;
+    }
+    LAST_PRESS.set(Some(match place {
+        Some((x, y)) if is_main_button => LastPress::InPage {
+            x: x as i32,
+            y: y as i32,
+        },
+        _ => LastPress::Elsewhere,
+    }));
+}
+
 /// These run before the handlers of WebKit.
 #[cfg(target_os = "linux")]
 pub fn watch<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
-    use gtk::gdk::BUTTON_PRIMARY;
+    use gtk::gdk::{BUTTON_PRIMARY, ModifierType};
     use gtk::glib::Propagation;
     use gtk::prelude::*;
 
     window.with_webview(|platform_webview| {
         let webview = platform_webview.inner();
         webview.connect_button_press_event(|_, event| {
-            let (x, y) = event.position();
-            LAST_PRESS.set(Some(if event.button() == BUTTON_PRIMARY {
-                LastPress::InPage {
-                    x: x as i32,
-                    y: y as i32,
-                }
-            } else {
-                LastPress::Elsewhere
-            }));
+            hear_press(
+                event.button() == BUTTON_PRIMARY,
+                event.state().contains(ModifierType::BUTTON1_MASK),
+                Some(event.position()),
+            );
             Propagation::Proceed
         });
         webview.connect_grab_notify(|_, is_free_again| {
@@ -74,18 +86,13 @@ pub fn watch<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Resu
     };
     use objc2_foundation::NSNotificationCenter;
 
-    fn press_in(webview: &NSView, event: &NSEvent) -> LastPress {
-        let is_in_window = webview
-            .window()
-            .is_some_and(|window| window.windowNumber() == event.windowNumber());
-        if !is_in_window || event.r#type() != NSEventType::LeftMouseDown {
-            return LastPress::Elsewhere;
+    fn place_in(webview: &NSView, event: &NSEvent) -> Option<(f64, f64)> {
+        let window = webview.window()?;
+        if window.windowNumber() != event.windowNumber() {
+            return None;
         }
         let place = webview.convertPoint_fromView(event.locationInWindow(), None);
-        LastPress::InPage {
-            x: place.x as i32,
-            y: place.y as i32,
-        }
+        Some((place.x, place.y))
     }
 
     window.with_webview(|platform_webview| {
@@ -94,7 +101,12 @@ pub fn watch<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Resu
             .expect("the window has a webview");
         let on_press = RcBlock::new(move |event: NonNull<NSEvent>| {
             // SAFETY: AppKit gives the event for as long as this runs.
-            LAST_PRESS.set(Some(press_in(&webview, unsafe { event.as_ref() })));
+            let press = unsafe { event.as_ref() };
+            hear_press(
+                press.r#type() == NSEventType::LeftMouseDown,
+                NSEvent::pressedMouseButtons() & 1 != 0,
+                place_in(&webview, press),
+            );
             event.as_ptr()
         });
         let on_menu = RcBlock::new(|_| LAST_PRESS.set(Some(LastPress::Elsewhere)));
@@ -115,4 +127,36 @@ pub fn watch<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Resu
         // For as long as the app runs.
         mem::forget(watchers);
     })
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    const IN_PAGE: LastPress = LastPress::InPage { x: 12, y: 34 };
+    const PLACE: Option<(f64, f64)> = Some((12.5, 34.5));
+
+    #[test]
+    fn a_press_of_the_main_button_is_in_the_page() {
+        hear_press(true, true, PLACE);
+        assert_eq!(get(), Some(IN_PAGE));
+    }
+
+    #[test]
+    fn a_press_of_another_button_or_in_another_window_is_elsewhere() {
+        hear_press(true, false, PLACE);
+        hear_press(false, false, PLACE);
+        assert_eq!(get(), Some(LastPress::Elsewhere));
+
+        hear_press(true, false, PLACE);
+        hear_press(true, true, None);
+        assert_eq!(get(), Some(LastPress::Elsewhere));
+    }
+
+    #[test]
+    fn another_button_changes_nothing_while_the_main_one_is_down() {
+        hear_press(true, false, PLACE);
+        hear_press(false, true, Some((56.0, 78.0)));
+        assert_eq!(get(), Some(IN_PAGE));
+    }
 }

@@ -26,6 +26,7 @@ ruleTester.run('no-hardcoded-text', noHardcodedText, {
 		'<style>.a::after { content: "Hello"; }</style>',
 		'<script>let { placeholder = m.recording() } = $props();</script>',
 		'<script>let { size = "large" } = $props();</script>',
+		'<script>let { title, ...rest } = $props();</script>',
 		'<p>{count + 1}</p>',
 		'<p>{first + second}</p>',
 		'<span class={"w-" + size}>{m.x()}</span>',

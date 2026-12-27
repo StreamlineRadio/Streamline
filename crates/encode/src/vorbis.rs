@@ -84,6 +84,10 @@ impl Codec for VorbisCodec {
     }
 }
 
+/// The first encoder of the process fills the tables `findex` and `findex2`, which every encoder of
+/// libvorbis reads, and libvorbis has no lock for that (`_vp_psy_init` in psy.c, on SSE only).
+static BUILDING: Mutex<()> = Mutex::new(());
+
 struct LogicalStream {
     encoder: SendEncoder,
     written: Written,
@@ -118,7 +122,9 @@ impl LogicalStream {
             .minimum_page_data_size(Some(0))
             .comment_tags(tags.comments())
             .map_err(vorbis_error)?;
+        let building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
         let encoder = builder.build().map_err(|_| refused())?;
+        drop(building);
         Ok(Self {
             encoder: SendEncoder(encoder),
             written,
@@ -137,7 +143,9 @@ struct SendEncoder(VorbisEncoder<Written>);
 
 // SAFETY: what keeps `VorbisEncoder` from being `Send` are its pointers to the state of libvorbis
 // and libogg. It made that state, nothing else points to it, and neither library ties it to a
-// thread.
+// thread. What encoders share are the global tables of libvorbis. `BUILDING` guards the filling of
+// `findex` and `findex2`. The others are never changed: the FFT only writes a zero over the zero in
+// its `IP` tables.
 #[allow(unsafe_code)]
 unsafe impl Send for SendEncoder {}
 

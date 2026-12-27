@@ -452,3 +452,9 @@ export interface MasterLevel {
 	peak: [number, number];
 	rms: [number, number];
 }
+
+/** The fields that Streamline sends in `live` messages, by the name of the interface. */
+export const LIVE_FIELDS: Record<string, readonly string[]> = {
+	'streamline:deck@1': ['position', 'level'],
+	'streamline:master@1': ['level']
+};

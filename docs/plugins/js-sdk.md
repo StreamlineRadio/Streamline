@@ -212,6 +212,8 @@ You give the texts yourself. The few that a component has of its own, such as th
 
 `fakeHostApi` from `@streamline/components/testing` gives your window a `hostApi` without Streamline. You set the state, you send the events and you see the commands. It has the types of the real one, so a wrong name or field is an error in `pnpm check`.
 
+As in Streamline, what you set or send reaches your window after the call, as a copy. So wait with `await tick()` before you look, also right after `render`.
+
 Add the test packages in `ui/`:
 
 ```bash
@@ -268,15 +270,18 @@ it('shows the count of the logic and asks for one more', async () => {
 | `answer(interface, command, (payload) => answer)` | What a command gives. Throw in there to refuse it                   |
 | `toasts`                                          | The [messages](./ui.md#messages) that are open                      |
 
-A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages` and `theme`:
+A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages`, `theme` and `liveFields`:
 
 ```ts
 const fake = fakeHostApi({
 	language: 'nl',
 	messages: { en, nl },
-	theme: { '--color-primary-900': '#111827' }
+	theme: { '--color-primary-900': '#111827' },
+	liveFields: { 'com.alice:playlist@1': ['position'] }
 });
 ```
+
+[Live fields](./ui.md#state), such as the `position` of a deck, reach your window in messages of their own. The fake knows those of the app. Name those of an interface of a plugin in `liveFields`.
 
 A question of `hostApi.ask` is cancelled. To say yes, use `vi.spyOn(fake.hostApi, 'ask').mockResolvedValue(true)`. A dialog closes at once, and there are no songs to drag, no meters and no covers. The fake is for a window, not for a [part of the settings dialog](#a-part-of-the-settings-dialog) or a [page in a dialog](#a-page-in-a-dialog).
 

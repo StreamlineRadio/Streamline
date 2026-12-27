@@ -41,7 +41,7 @@ access = "control"
 | `[[settings]]`   | no           | [The settings that the user can change](#settings)                    |
 | `[settingsPage]` | no           | [Your own part of the settings dialog](#your-own-part-of-the-dialog)  |
 
-[`streamline-plugin validate`](./getting-started.md#checking) checks the file and says on which line it goes wrong. Streamline checks a package by the same rules. A field that isn't on this page is refused, and the file is 64 KiB at most. In TOML, what comes after a `[table]` belongs to that table. So put the fields without one above the first table.
+[`streamline-plugin validate`](./getting-started.md#checking) checks the file and says what is wrong and, where it can, on which line. Streamline checks a package by the same rules. A field that isn't on this page is refused, and the file is 64 KiB at most. In TOML, what comes after a `[table]` belongs to that table. So put the fields without one above the first table.
 
 ## id
 
@@ -89,6 +89,13 @@ A size is `{ width = 480, height = 320 }`, in CSS pixels. The frame and the titl
 - [one of your own](./own-interfaces.md). Its name starts with your `id` without the last part, so `com.alice.jingles` can have `com.alice:playlist@1`. A WIT file in `interfaces/` describes it.
 
 Your [logic](./rust-sdk.md) does the commands and shows the state, so a plugin with `implements` needs logic.
+
+An interface is written as `maker:name@major`, such as `com.alice:playlist@1`, here and in `requires`:
+
+- The maker and the name have lowercase letters, digits and hyphens. Both start with a letter.
+- The maker can have dots too. A hyphen or a dot has a letter or a digit on both sides.
+- The major version is a whole number from 1.
+- All of it is 100 characters at most.
 
 ## requires
 

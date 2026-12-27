@@ -11,6 +11,8 @@ it('shows the song that started last, and says so when nothing plays', async () 
 	const { hostApi, setState } = fakeHostApi({ messages: { en: messages } });
 	render(App, { hostApi });
 	const nowPlaying = { title: 'Jingle', artist: 'Alice', album: null };
+	// The state reaches the window a moment later, as in Streamline.
+	await tick();
 	screen.getByText('Nothing is playing');
 
 	setState('deck-1', SOURCE, { nowPlaying, isPlaying: true, lastStartedAt: 1 });

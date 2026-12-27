@@ -29,10 +29,12 @@ kind = "window"
 defaultSize = { width = 480, height = 320 }
 "#;
 
-fn toml_blocks(page: &str) -> impl Iterator<Item = &str> {
-    page.split("```toml\n")
+fn toml_blocks(page: &str) -> Vec<String> {
+    page.replace("\r\n", "\n")
+        .split("```toml\n")
         .skip(1)
-        .map(|rest| rest.split_once("```").expect("the block ends").0)
+        .map(|rest| rest.split_once("```").expect("the block ends").0.to_owned())
+        .collect()
 }
 
 /// Fields go above the first table, and tables below the last one.
@@ -46,13 +48,22 @@ fn whole(block: &str) -> String {
     }
 }
 
+/// Git on Windows can check the pages out with other line ends.
+#[test]
+fn a_page_with_the_line_ends_of_windows_has_the_same_blocks() {
+    let page = "Text\r\n\r\n```toml\r\nid = 1\r\nname = 2\r\n```\r\n";
+
+    assert_eq!(toml_blocks(page), ["id = 1\nname = 2\n"]);
+}
+
 #[test]
 fn every_manifest_in_the_docs_is_accepted() {
     let app_has = interfaces::all().map(|(interface, _)| interface);
     for (page, text) in PAGES {
-        assert!(toml_blocks(text).next().is_some(), "no TOML in {page}");
-        for block in toml_blocks(text) {
-            let manifest = Manifest::parse(&whole(block))
+        let blocks = toml_blocks(text);
+        assert!(!blocks.is_empty(), "no TOML in {page}");
+        for block in blocks {
+            let manifest = Manifest::parse(&whole(&block))
                 .unwrap_or_else(|err| panic!("{page}: {err}\n{block}"));
             for requirement in &manifest.requires {
                 let interface = &requirement.interface;
@@ -67,7 +78,7 @@ fn every_manifest_in_the_docs_is_accepted() {
 
 #[test]
 fn the_page_about_the_manifest_starts_with_a_whole_one() {
-    let block = toml_blocks(MANIFEST_PAGE).next().unwrap();
+    let block = &toml_blocks(MANIFEST_PAGE)[0];
 
     let manifest = Manifest::parse(block).unwrap_or_else(|err| panic!("{err}\n{block}"));
 

@@ -1,13 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { followState } from './follow-state';
 import type { StateMessage } from './host-api';
+import type { MasterLevel } from './interfaces';
 import { fakeHostApi, type FakeHostApi } from './testing';
 
 const DECK = 'streamline:deck@1';
+const MASTER = 'streamline:master@1';
 const LIBRARY = 'streamline:library@1';
 const PLAYLIST = 'com.alice:playlist@1';
 
 const deck1 = { instance: 'deck-1', interface: DECK };
+
+/** When all that was sent has arrived. */
+const arrival = () => new Promise<void>((resolve) => setTimeout(resolve));
+
+/** A listener of one interface, with all that it got. */
+function follower(fake: FakeHostApi, interfaceName: string) {
+	const messages: StateMessage[] = [];
+	const stop = fake.hostApi.state.subscribe([interfaceName], (message) =>
+		messages.push(message as StateMessage)
+	);
+	return { messages, stop };
+}
 
 beforeEach(() => {
 	document.documentElement.removeAttribute('lang');
@@ -15,33 +29,36 @@ beforeEach(() => {
 });
 
 describe('the state of a fake hostApi', () => {
-	it('is what a test set before and after the window followed it', () => {
+	it('is what a test set before and after the window followed it', async () => {
 		const fake = fakeHostApi();
 		fake.setState('deck-1', DECK, { isPlaying: false, volume: 1 });
 		const listener = vi.fn();
 
 		followState(fake.hostApi, DECK, listener);
+		await arrival();
 		expect(listener).toHaveBeenLastCalledWith(
 			new Map([['deck-1', { isPlaying: false, volume: 1 }]])
 		);
 
 		fake.setState('deck-1', DECK, { isPlaying: true });
+		await arrival();
 		expect(listener).toHaveBeenLastCalledWith(
 			new Map([['deck-1', { isPlaying: true, volume: 1 }]])
 		);
 
 		fake.removeState('deck-1', DECK);
+		await arrival();
 		expect(listener).toHaveBeenLastCalledWith(new Map());
 	});
 
-	it('comes in the messages that Streamline sends', () => {
+	it('comes in the messages that Streamline sends', async () => {
 		const fake = fakeHostApi();
-		const messages: StateMessage[] = [];
-		fake.hostApi.state.subscribe([DECK], (message) => messages.push(message as StateMessage));
+		const { messages } = follower(fake, DECK);
 
 		fake.setState('deck-1', DECK, { isPlaying: true });
 		fake.sendEvent('deck-1', DECK, 'ended', { loadId: 3 });
 		fake.removeState('deck-1', DECK);
+		await arrival();
 
 		expect(messages).toEqual([
 			{ kind: 'snapshot', entries: [] },
@@ -51,27 +68,127 @@ describe('the state of a fake hostApi', () => {
 		]);
 	});
 
-	it('only goes to who follows that interface, until they stop', () => {
+	it('has the live fields of the app in messages of their own', async () => {
 		const fake = fakeHostApi();
-		fake.setState('library', LIBRARY, { revision: 1 });
-		const listener = vi.fn();
-		const stop = fake.hostApi.state.subscribe([DECK], listener);
+		const deck = follower(fake, DECK);
+		const master = follower(fake, MASTER);
+		const level: MasterLevel = { peak: [1, 1], rms: [1, 1] };
 
-		fake.setState('library', LIBRARY, { revision: 2 });
-		expect(listener).toHaveBeenCalledExactlyOnceWith({ kind: 'snapshot', entries: [] });
+		fake.setState('deck-1', DECK, { isPlaying: true, position: 0 });
+		fake.setState('deck-1', DECK, { position: 1.5 });
+		fake.setState('master', MASTER, { level });
+		await arrival();
 
-		stop();
-		fake.setState('deck-1', DECK, { isPlaying: true });
-		expect(listener).toHaveBeenCalledOnce();
+		expect(deck.messages.slice(1)).toEqual([
+			{ kind: 'patch', ...deck1, changes: { isPlaying: true } },
+			{ kind: 'live', ...deck1, changes: { position: 0 } },
+			{ kind: 'live', ...deck1, changes: { position: 1.5 } }
+		]);
+		// A new instance starts with a patch, which is empty when all that it has is live.
+		expect(master.messages.slice(1)).toEqual([
+			{ kind: 'patch', instance: 'master', interface: MASTER, changes: {} },
+			{ kind: 'live', instance: 'master', interface: MASTER, changes: { level } }
+		]);
+		const whole = follower(fake, DECK);
+		await arrival();
+		expect(whole.messages).toEqual([
+			{ kind: 'snapshot', entries: [{ ...deck1, state: { isPlaying: true, position: 1.5 } }] }
+		]);
 	});
 
-	it('can be of another plugin', () => {
+	it('has the live fields of another plugin that the test names', async () => {
+		const fake = fakeHostApi({ liveFields: { [PLAYLIST]: ['position'] } });
+		const { messages } = follower(fake, PLAYLIST);
+
+		fake.setState('list-1', PLAYLIST, { songs: [], position: 2 });
+		await arrival();
+
+		const list = { instance: 'list-1', interface: PLAYLIST };
+		expect(messages.slice(1)).toEqual([
+			{ kind: 'patch', ...list, changes: { songs: [] } },
+			{ kind: 'live', ...list, changes: { position: 2 } }
+		]);
+	});
+
+	it('comes after the call, as in the app', async () => {
+		const fake = fakeHostApi();
+		const { messages } = follower(fake, DECK);
+		expect(messages).toEqual([]);
+
+		await arrival();
+		expect(messages).toEqual([{ kind: 'snapshot', entries: [] }]);
+
+		fake.setState('deck-1', DECK, { isPlaying: true });
+		expect(messages).toHaveLength(1);
+		await arrival();
+		expect(messages).toHaveLength(2);
+	});
+
+	it('comes in the order in which it was set, also from inside a listener', async () => {
+		const fake = fakeHostApi();
+		fake.hostApi.state.subscribe([DECK], (message) => {
+			if (message.kind === 'patch' && message.changes.volume === 1) {
+				fake.setState('deck-1', DECK, { volume: 0 });
+			}
+		});
+		const second = follower(fake, DECK);
+
+		fake.setState('deck-1', DECK, { volume: 1 });
+		await arrival();
+
+		expect(second.messages.slice(1)).toEqual([
+			{ kind: 'patch', ...deck1, changes: { volume: 1 } },
+			{ kind: 'patch', ...deck1, changes: { volume: 0 } }
+		]);
+	});
+
+	it('is a copy for each listener, as what comes through a port', async () => {
+		const fake = fakeHostApi();
+		const song = { id: 'a', title: 'Jingle', artist: null, album: null };
+		fake.hostApi.state.subscribe([DECK], (message) => {
+			if (message.kind === 'patch') message.changes.currentSong!.title = 'Mine';
+		});
+		const second = follower(fake, DECK);
+
+		fake.setState('deck-1', DECK, { currentSong: song });
+		song.title = 'Later';
+		await arrival();
+
+		expect(second.messages[1]).toEqual({
+			kind: 'patch',
+			...deck1,
+			changes: { currentSong: { ...song, title: 'Jingle' } }
+		});
+		const whole = follower(fake, DECK);
+		await arrival();
+		expect(whole.messages[0]).toMatchObject({
+			entries: [{ state: { currentSong: { title: 'Jingle' } } }]
+		});
+	});
+
+	it('only goes to who follows that interface, until they stop', async () => {
+		const fake = fakeHostApi();
+		fake.setState('library', LIBRARY, { revision: 1 });
+		const deck = follower(fake, DECK);
+
+		fake.setState('library', LIBRARY, { revision: 2 });
+		await arrival();
+		expect(deck.messages).toEqual([{ kind: 'snapshot', entries: [] }]);
+
+		fake.setState('deck-1', DECK, { isPlaying: true });
+		deck.stop();
+		await arrival();
+		expect(deck.messages).toHaveLength(1);
+	});
+
+	it('can be of another plugin', async () => {
 		const fake = fakeHostApi();
 		const listener = vi.fn();
 		followState(fake.hostApi, PLAYLIST, listener);
 
 		fake.setState('list-1', PLAYLIST, { songs: ['a'] });
 		fake.sendEvent('list-1', PLAYLIST, 'cleared', null);
+		await arrival();
 
 		expect(listener).toHaveBeenLastCalledWith(new Map([['list-1', { songs: ['a'] }]]));
 	});
@@ -88,6 +205,25 @@ describe('the commands of a fake hostApi', () => {
 			{ ...deck1, command: 'play', payload: {} },
 			{ ...deck1, command: 'seek', payload: { seconds: 3 } }
 		]);
+	});
+
+	it('refuse a payload that a port can not copy, such as a `$state` proxy', async () => {
+		const fake = fakeHostApi();
+		const songs = new Proxy(['a'], {});
+
+		await expect(fake.hostApi.rpc('library', LIBRARY, 'removeSongs', { songs })).rejects.toThrow();
+		expect(fake.commands).toEqual([]);
+	});
+
+	it('give a copy of the answer', async () => {
+		const fake = fakeHostApi();
+		const songs = ['a'];
+		fake.answer(PLAYLIST, 'songs', () => songs);
+
+		const answer = await fake.hostApi.rpc('list-1', PLAYLIST, 'songs');
+
+		expect(answer).toEqual(songs);
+		expect(answer).not.toBe(songs);
 	});
 
 	it('keep the payload as it was sent, as JSON', () => {

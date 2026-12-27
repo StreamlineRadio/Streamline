@@ -1,5 +1,5 @@
 import type { HostApi, InterfaceName, KnownName, StateMessage, StateOf } from './host-api.js';
-import type { AppInterfaces } from './interfaces.js';
+import { LIVE_FIELDS, type AppInterfaces } from './interfaces.js';
 import type { ModuleToast } from './module-toast.js';
 
 export interface FakeHostApiOptions {
@@ -11,6 +11,11 @@ export interface FakeHostApiOptions {
 	messages?: Record<string, Record<string, string>>;
 	/** The CSS variables that the theme puts on the page. */
 	theme?: Record<`--${string}`, string>;
+	/**
+	 * The live fields of interfaces of plugins, such as `{ 'com.alice:playlist@1': ['position'] }`.
+	 * Those of the app are known.
+	 */
+	liveFields?: Record<string, readonly string[]>;
 }
 
 /** A command that the window sent with `hostApi.rpc`, with its payload as it goes to Streamline. */
@@ -81,8 +86,8 @@ interface Subscription {
 type Change = Exclude<StateMessage, { kind: 'snapshot' }>;
 
 /**
- * A `hostApi` to test a window without Streamline. It tells a listener at once, so after a test
- * changes something only the page has to catch up.
+ * A `hostApi` to test a window without Streamline. As in the app, a listener gets copies, after the
+ * call that caused them. So wait, with `await tick()` of Svelte for one, before you look.
  *
  * A command gives `null` until `answer` says otherwise, a question is cancelled and a dialog is
  * closed. There are no songs to drag, no meters and no covers.
@@ -91,7 +96,8 @@ export function fakeHostApi({
 	instanceId = 'window-1',
 	language = 'en',
 	messages = {},
-	theme = {}
+	theme = {},
+	liveFields = {}
 }: FakeHostApiOptions = {}): FakeHostApi {
 	const states = new Map<string, State>();
 	const subscriptions = new Set<Subscription>();
@@ -104,12 +110,21 @@ export function fakeHostApi({
 	}
 	document.documentElement.lang = !messages[language] && messages.en ? 'en' : language;
 
+	const live = new Map(Object.entries({ ...liveFields, ...LIVE_FIELDS }));
 	const stateKey = (instance: string, interfaceName: string) =>
 		JSON.stringify([instance, interfaceName]);
 
+	/** As through a port: a copy of it as it is now, which arrives later, in the order of sending. */
+	function send(subscription: Subscription, message: StateMessage) {
+		const copy = structuredClone(message);
+		queueMicrotask(() => {
+			if (subscriptions.has(subscription)) subscription.listener(copy);
+		});
+	}
+
 	function tell(change: Change) {
-		for (const { interfaces, listener } of subscriptions) {
-			if (interfaces.includes(change.interface)) listener(change);
+		for (const subscription of subscriptions) {
+			if (subscription.interfaces.includes(change.interface)) send(subscription, change);
 		}
 	}
 
@@ -129,11 +144,12 @@ export function fakeHostApi({
 			command: string,
 			payload: object = {}
 		) => {
-			const sent = JSON.parse(JSON.stringify(payload)) as object;
+			// A port refuses what it can't copy, such as a `$state` proxy.
+			const sent = JSON.parse(JSON.stringify(structuredClone(payload))) as object;
 			commands.push({ instance, interface: interfaceName, command, payload: sent });
 			const answer = answers.get(`${interfaceName} ${command}`) as
 				((payload: object) => unknown) | undefined;
-			return answer?.(sent) ?? null;
+			return structuredClone(answer?.(sent) ?? null);
 		}) as HostApi['rpc'],
 		state: {
 			subscribe(interfaces, listener) {
@@ -145,7 +161,7 @@ export function fakeHostApi({
 				const entries = [...states.values()].filter((entry) =>
 					subscription.interfaces.includes(entry.interface)
 				);
-				subscription.listener({ kind: 'snapshot', entries } as StateMessage);
+				send(subscription, { kind: 'snapshot', entries } as StateMessage);
 				return () => void subscriptions.delete(subscription);
 			}
 		},
@@ -170,9 +186,21 @@ export function fakeHostApi({
 		toasts,
 		setState(instance, interfaceName: string, changes) {
 			const key = stateKey(instance, interfaceName);
-			const state = { ...states.get(key)?.state, ...(changes as object) };
-			states.set(key, { instance, interface: interfaceName, state });
-			tell({ kind: 'patch', instance, interface: interfaceName, changes: changes as object });
+			const before = states.get(key);
+			const source = { instance, interface: interfaceName };
+			const fields = Object.entries(structuredClone(changes) as object);
+			const isLive = ([field]: [string, unknown]) => !!live.get(interfaceName)?.includes(field);
+			const patched = fields.filter((field) => !isLive(field));
+			const latest = fields.filter(isLive);
+			const state = { ...before?.state, ...Object.fromEntries(fields) };
+			states.set(key, { ...source, state });
+			// A new instance starts with a patch, also an empty one.
+			if (!before || patched.length > 0) {
+				tell({ kind: 'patch', ...source, changes: Object.fromEntries(patched) });
+			}
+			if (latest.length > 0) {
+				tell({ kind: 'live', ...source, changes: Object.fromEntries(latest) });
+			}
 		},
 		removeState(instance, interfaceName: string) {
 			states.delete(stateKey(instance, interfaceName));

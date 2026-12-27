@@ -8,17 +8,19 @@ import App from './App.svelte';
 const DECK = 'streamline:deck@1';
 const SONG = { id: 'a', title: 'Jingle', artist: null, album: null };
 
-function openWindow() {
+async function openWindow() {
 	const fake = fakeHostApi({ messages: { en: messages } });
 	fake.setState('deck-1', DECK, { currentSong: SONG, isPlaying: false });
 	render(App, { hostApi: fake.hostApi });
+	// The state reaches the window a moment later, as in Streamline.
+	await tick();
 	const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 	return { ...fake, click };
 }
 
 describe('the window with the decks', () => {
 	it('plays the deck, and then pauses it', async () => {
-		const { commands, setState, click } = openWindow();
+		const { commands, setState, click } = await openWindow();
 		screen.getByText('Jingle');
 
 		await click('Play');
@@ -33,7 +35,7 @@ describe('the window with the decks', () => {
 	});
 
 	it('says so when the deck refuses', async () => {
-		const { answer, toasts, click } = openWindow();
+		const { answer, toasts, click } = await openWindow();
 		answer(DECK, 'play', () => {
 			throw new Error('nothing to play');
 		});
@@ -47,7 +49,7 @@ describe('the window with the decks', () => {
 	});
 
 	it('takes the song out only after a yes', async () => {
-		const { hostApi, commands, click } = openWindow();
+		const { hostApi, commands, click } = await openWindow();
 
 		await click('Take the song out');
 		expect(commands).toEqual([]);

@@ -188,7 +188,9 @@ impl Installer {
         self.unpack_cache.unpack(package)?;
         let package_file = copy_name(package);
         let path = self.folder.join(&package_file);
-        rename(&copy, &path).map_err(InstallError::Save)?;
+        rename(&copy, &path)
+            .and_then(|()| self.sync_folder())
+            .map_err(InstallError::Save)?;
         let plugin = Plugin {
             module_id: id.to_string(),
             version: package.manifest().version.to_string(),
@@ -267,6 +269,15 @@ impl Installer {
         copy.write_all(package.bytes())?;
         copy.as_file().sync_all()?;
         Ok(copy.into_temp_path())
+    }
+
+    /// Without it a power cut can take the new name of a copy away again, while the database already
+    /// says that this is the version to start. Windows can't sync a folder.
+    fn sync_folder(&self) -> io::Result<()> {
+        if cfg!(unix) {
+            fs::File::open(&self.folder)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 
@@ -732,6 +743,30 @@ mod tests {
         );
         rig.has_only("1.2.0", &logger());
         assert_eq!(rig.can_run(LOGGER), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_is_only_recorded_once_its_copy_survives_a_power_cut() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        let plugins = rig.folder.path().join("plugins");
+        // New files still fit in, but nobody can open the folder itself, and so not sync it.
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o300)).unwrap();
+        let is_superuser = fs::read_dir(&plugins).is_ok();
+
+        let newer = plugin(LOGGER, "2.0.0", STARTS);
+        let refused = rig.install(&newer);
+
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o755)).unwrap();
+        if !is_superuser {
+            assert!(matches!(refused, Err(InstallError::Save(_))), "{refused:?}");
+            assert_eq!(rig.rows()[0].version, "1.2.0");
+            assert!(rig.copies().contains(&copy_name(&read(&newer))));
+            assert_eq!(rig.can_run(LOGGER), Ok(()));
+        }
     }
 
     #[test]

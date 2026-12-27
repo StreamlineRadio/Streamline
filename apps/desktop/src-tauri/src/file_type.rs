@@ -15,13 +15,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use streamline_core::appimage::AppImage;
+use streamline_core::appimage::{AppImage, make_unpack_folder};
 use tauri::{App, Manager};
 
 use crate::ui_messages::{self, MESSAGE_FILES};
 
 const PLUGIN_TYPE: &str = "application/x-streamline-plugin";
 const ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
+
+/// Starts an AppImage without FUSE. It gets the AppImage, the folder to unpack into and the files.
+///
+/// The runtime unpacks into the folder of `TMPDIR`, and AppRun gives Streamline the one of the user
+/// back. The runtime uses the same files every time. A plugin file that the user opens while
+/// Streamline runs starts a second one, which only hands the file over, and at its end the files have
+/// to stay. `NO_CLEANUP` asks for that. The runtime of now leaves them anyway, because its cleanup
+/// does nothing with the C library it is built with.
+const UNPACKED_START: &str = r#"export STREAMLINE_HOST_TMPDIR="$TMPDIR" TMPDIR="$1" NO_CLEANUP=1; shift; exec "$0" --appimage-extract-and-run "$@""#;
 
 /// Does nothing in a debug build, and in an app that doesn't run from an AppImage. A failure is only
 /// a line in the log: the app works without this.
@@ -34,15 +43,23 @@ pub fn register_app_image(app: &App) {
     };
     let identifier = app.config().identifier.clone();
     let data_folder = app.path().data_dir();
+    let app_cache_folder = app.path().app_cache_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        let registered = data_folder.map_err(io::Error::other).and_then(|data| {
+        let register = || {
             let Some(file) = app_image.file() else {
                 return Ok(false);
             };
-            Registration::new(&data, &identifier, file, app_image.is_unpacked())?
+            let data_folder = data_folder.map_err(io::Error::other)?;
+            let unpack_folder = if app_image.is_unpacked() {
+                let app_cache_folder = app_cache_folder.map_err(io::Error::other)?;
+                Some(make_unpack_folder(&app_cache_folder)?)
+            } else {
+                None
+            };
+            Registration::new(&data_folder, &identifier, file, unpack_folder.as_deref())?
                 .register(|program, folder| run(&app_image, program, folder))
-        });
-        match registered {
+        };
+        match register() {
             Ok(true) => tracing::info!("plugin files open in this AppImage from now on"),
             Ok(false) => {}
             Err(err) => tracing::warn!(%err, "can't make plugin files open in this AppImage"),
@@ -81,15 +98,18 @@ struct Registration {
 }
 
 impl Registration {
-    fn new(
+    fn new<'a>(
         data_folder: &Path,
         identifier: &str,
-        app_image: &Path,
-        is_unpacked: bool,
+        app_image: &'a Path,
+        unpack_folder: Option<&'a Path>,
     ) -> io::Result<Self> {
-        let path = app_image
-            .to_str()
-            .ok_or_else(|| io::Error::other("the path of the AppImage is not UTF-8"))?;
+        let text_of = |path: &'a Path| {
+            path.to_str()
+                .ok_or_else(|| io::Error::other("a path of the AppImage is not UTF-8"))
+        };
+        let path = text_of(app_image)?;
+        let unpack_folder = unpack_folder.map(text_of).transpose()?;
         // A desktop hides the entry when the file of TryExec is gone.
         let entry = format!(
             "[Desktop Entry]\n\
@@ -102,7 +122,7 @@ impl Registration {
              Categories=AudioVideo;Audio;Music;\n\
              MimeType={PLUGIN_TYPE};\n\
              StartupWMClass=streamline\n",
-            exec_program(path, is_unpacked),
+            exec_program(path, unpack_folder),
             string_value(path),
         );
         let applications = data_folder.join("applications");
@@ -208,20 +228,23 @@ fn type_definition() -> String {
 /// GLib looks for the program with every percent sign still written twice, finds none, and ignores
 /// the entry. As an argument of a shell it is fine.
 ///
-/// An AppImage that was unpacked to start it can't start another way, so the line says so. The
-/// runtime unpacks into the same folder every time and removes that at the end, also when a running
-/// Streamline still needs it: a plugin file that the user opens starts a second one, which only
-/// hands the file over. `NO_CLEANUP` has the runtime leave the folder.
-fn exec_program(path: &str, is_unpacked: bool) -> String {
+/// An AppImage that was unpacked to start it can't start another way, so the line says so.
+fn exec_program(path: &str, unpack_folder: Option<&str>) -> String {
     let is_plain =
         |character: char| character.is_ascii_alphanumeric() || "/._-+".contains(character);
-    let shell = |script| format!("sh -c {} {}", exec_argument(script), exec_argument(path));
-    match (path.chars().all(is_plain), is_unpacked) {
-        (true, false) => path.to_owned(),
-        (true, true) => format!("env NO_CLEANUP=1 {path} --appimage-extract-and-run"),
-        (false, true) => shell(r#"export NO_CLEANUP=1; exec "$0" --appimage-extract-and-run "$@""#),
-        (false, false) if path.contains('%') => shell(r#"exec "$0" "$@""#),
-        (false, false) => exec_argument(path),
+    let app_image = exec_argument(path);
+    if let Some(folder) = unpack_folder {
+        let folder = exec_argument(folder);
+        format!(
+            "sh -c {} {app_image} {folder}",
+            exec_argument(UNPACKED_START)
+        )
+    } else if path.chars().all(is_plain) {
+        path.to_owned()
+    } else if path.contains('%') {
+        format!("sh -c {} {app_image}", exec_argument(r#"exec "$0" "$@""#))
+    } else {
+        app_image
     }
 }
 
@@ -259,6 +282,7 @@ mod tests {
     const APP_IMAGE: &str = "/home/dj/Apps/Streamline.AppImage";
     const ENTRY: &str = "applications/com.streamlineradio.Streamline.desktop";
     const TYPE: &str = "mime/packages/com.streamlineradio.Streamline.xml";
+    const UNPACK_FOLDER: &str = "/home/dj/.cache/com.streamlineradio.Streamline/appimage";
     const ICON_FILE: &str = "icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png";
 
     /// The data folder of a user, and what was run on it.
@@ -276,24 +300,24 @@ mod tests {
         }
 
         fn start(&self, app_image: impl AsRef<Path>) -> io::Result<bool> {
-            self.register(&self.registration(app_image, false)?)
+            self.register(&self.registration(app_image, None)?)
         }
 
         /// A start with `--appimage-extract-and-run`.
         fn start_unpacked(&self, app_image: impl AsRef<Path>) -> io::Result<bool> {
-            self.register(&self.registration(app_image, true)?)
+            self.register(&self.registration(app_image, Some(UNPACK_FOLDER))?)
         }
 
         fn registration(
             &self,
             app_image: impl AsRef<Path>,
-            is_unpacked: bool,
+            unpack_folder: Option<&str>,
         ) -> io::Result<Registration> {
             Registration::new(
                 self.data.path(),
                 IDENTIFIER,
                 app_image.as_ref(),
-                is_unpacked,
+                unpack_folder.map(Path::new),
             )
         }
 
@@ -342,9 +366,9 @@ mod tests {
         }
     }
 
-    fn exec_line(app_image: &str, is_unpacked: bool) -> String {
+    fn exec_line(app_image: &str, unpack_folder: Option<&str>) -> String {
         let entry = Desktop::new()
-            .registration(app_image, is_unpacked)
+            .registration(app_image, unpack_folder)
             .unwrap()
             .entry;
         let line = entry.lines().find(|line| line.starts_with("Exec="));
@@ -442,7 +466,7 @@ mod tests {
         ];
         for (number, change) in changes.into_iter().enumerate() {
             let desktop = Desktop::new();
-            let mut old = desktop.registration(APP_IMAGE, false).unwrap();
+            let mut old = desktop.registration(APP_IMAGE, None).unwrap();
             change(&mut old);
             desktop.register(&old).unwrap();
             desktop.updated();
@@ -458,22 +482,42 @@ mod tests {
         }
     }
 
-    /// `NO_CLEANUP` is for the runtime of the AppImage. Without it, a plugin file that the user opens
-    /// while Streamline runs takes the unpacked files of the running Streamline away.
     #[test]
     fn an_appimage_that_ran_unpacked_is_started_unpacked() {
-        for (app_image, line) in [
+        let script = r#""export STREAMLINE_HOST_TMPDIR=\\"\\$TMPDIR\\" TMPDIR=\\"\\$1\\" NO_CLEANUP=1; shift; exec \\"\\$0\\" --appimage-extract-and-run \\"\\$@\\"""#;
+        for (app_image, folder, arguments) in [
             (
                 APP_IMAGE,
-                "Exec=env NO_CLEANUP=1 /home/dj/Apps/Streamline.AppImage --appimage-extract-and-run %F",
+                UNPACK_FOLDER,
+                r#""/home/dj/Apps/Streamline.AppImage" "/home/dj/.cache/com.streamlineradio.Streamline/appimage""#,
             ),
             (
                 "/100% a=b/één.AppImage",
-                r#"Exec=sh -c "export NO_CLEANUP=1; exec \\"\\$0\\" --appimage-extract-and-run \\"\\$@\\"" "/100%% a=b/één.AppImage" %F"#,
+                "/50% één $x",
+                r#""/100%% a=b/één.AppImage" "/50%% één \\$x""#,
             ),
         ] {
-            assert_eq!(exec_line(app_image, true), line);
+            assert_eq!(
+                exec_line(app_image, Some(folder)),
+                format!("Exec=sh -c {script} {arguments} %F")
+            );
         }
+    }
+
+    #[test]
+    fn a_folder_to_unpack_into_that_is_not_utf_8_has_no_entry() {
+        let desktop = Desktop::new();
+        let folder = Path::new(OsStr::from_bytes(b"/cache \xff"));
+
+        assert!(
+            Registration::new(
+                desktop.data.path(),
+                IDENTIFIER,
+                APP_IMAGE.as_ref(),
+                Some(folder)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -527,7 +571,7 @@ mod tests {
                 r#"Exec="/a\nExec=rm\t.AppImage" %F"#,
             ),
         ] {
-            assert_eq!(exec_line(app_image, false), line, "{app_image:?}");
+            assert_eq!(exec_line(app_image, None), line, "{app_image:?}");
         }
     }
 
@@ -536,7 +580,7 @@ mod tests {
     #[test]
     fn a_path_with_a_percent_sign_is_an_argument_of_a_shell() {
         assert_eq!(
-            exec_line("/100% $x/a.AppImage", false),
+            exec_line("/100% $x/a.AppImage", None),
             r#"Exec=sh -c "exec \\"\\$0\\" \\"\\$@\\"" "/100%% \\$x/a.AppImage" %F"#
         );
     }
@@ -575,7 +619,7 @@ mod tests {
     #[test]
     fn a_database_that_could_not_be_updated_gets_another_try_at_the_next_start() {
         let desktop = Desktop::new();
-        let registration = desktop.registration(APP_IMAGE, false).unwrap();
+        let registration = desktop.registration(APP_IMAGE, None).unwrap();
         let tried = RefCell::new(0);
         let failed = registration.register(|_, _| {
             *tried.borrow_mut() += 1;

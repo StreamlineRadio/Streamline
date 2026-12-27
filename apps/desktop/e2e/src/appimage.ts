@@ -54,6 +54,11 @@ export class CleanUser {
 		return path.join(this.dataHome, 'applications', `${IDENTIFIER}.desktop`);
 	}
 
+	/** Where the entry has the AppImage unpack when there is no FUSE. */
+	get unpackFolder(): string {
+		return path.join(this.home, '.cache', IDENTIFIER, 'appimage');
+	}
+
 	get plugins(): string {
 		return path.join(this.dataHome, IDENTIFIER, 'plugins');
 	}
@@ -118,6 +123,13 @@ export class CleanUser {
 				}
 			})
 			.map(Number);
+	}
+
+	/** A variable that the running app has. */
+	variable(name: string): string | undefined {
+		const [pid] = this.#processes();
+		const variables = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+		return variables.find((line) => line.startsWith(`${name}=`))?.slice(name.length + 1);
 	}
 
 	/** Gives the window of the app, once it is there and the app has said so. */

@@ -146,14 +146,21 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		await user.window();
 		await user.logSays(/plugin files open in this AppImage from now on/, 3);
 
-		await user.open('gio', await plugin('vierde'));
-		await user.logSays(TOOK_A_FILE, 4);
-
-		// The second Streamline ran from the same files, and must not take them away at its end.
-		await sleep(3_000);
 		assert.match(await readFile(user.entry, 'utf8'), /^Exec=.* --appimage-extract-and-run /m);
-		const [unpacked] = await readdir(temporary);
-		await stat(path.join(temporary, unpacked, 'usr/bin/streamline'));
+		await user.quit();
+
+		await user.open('gio', await plugin('vierde'));
+		await user.window();
+		await user.logSays(TOOK_A_FILE, 4);
+		assert.equal((await stat(user.unpackFolder)).mode & 0o777, 0o700);
+		assert.equal(user.variable('APPDIR')?.startsWith(`${user.unpackFolder}/`), true);
+		assert.equal(user.variable('TMPDIR'), temporary);
+
+		// The second Streamline runs from the same files, and must not take them away at its end.
+		await user.open('gio', await plugin('vijfde'));
+		await user.logSays(TOOK_A_FILE, 5);
+		await sleep(3_000);
+		await stat(path.join(user.variable('APPDIR') ?? '', 'usr/bin/streamline'));
 
 		await user.quit();
 		delete user.environment.TMPDIR;

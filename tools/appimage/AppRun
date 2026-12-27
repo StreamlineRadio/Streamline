@@ -4,6 +4,14 @@ set -e
 
 appdir="$(dirname "$(readlink --canonicalize "$0")")"
 
+# The entry of a start without FUSE has the runtime unpack into a folder of Streamline
+# (apps/desktop/src-tauri/src/file_type.rs). From here on it is the temporary folder of the user again.
+if [ -n "${STREAMLINE_HOST_TMPDIR+set}" ]; then
+	export TMPDIR="$STREAMLINE_HOST_TMPDIR"
+	[ -n "$TMPDIR" ] || unset TMPDIR
+	unset STREAMLINE_HOST_TMPDIR
+fi
+
 # What is set from here on is for Streamline alone. The programs that Streamline starts, such as a
 # file manager, get the environment and the folder that are here now (crates/core/src/appimage.rs).
 # It takes more than one variable, because Linux allows at most 128 KiB for each.

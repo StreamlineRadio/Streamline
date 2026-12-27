@@ -99,7 +99,7 @@ cat "$docs/streamline/bundled-packages.txt"
 # The files above point to these.
 cp --recursive /usr/share/common-licenses "$appdir/usr/share/"
 
-# Rust has the notices of its standard library, and the texts for crates without a license file. It
+# Rust has the notices of its standard library, and the texts for crates that come without theirs. It
 # lacks two of those.
 rust_docs="$(rustc --print sysroot)/share/doc/rust"
 cp --recursive "$rust_docs/COPYRIGHT-library.html" "$rust_docs/licenses" "$docs/streamline/"

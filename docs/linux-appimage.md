@@ -15,9 +15,18 @@ GitHub builds it in the workflow `Linux bundle`, on PRs that change the packagin
 
 An AppImage mounts itself with FUSE. The desktop versions of Debian and Ubuntu have what it needs, `fusermount3` from the package `fuse3`. Ubuntu 24.04 no longer has the older `libfuse2`, which many AppImages ask for. This one doesn't need it.
 
-On a system without FUSE you can still start it, from a terminal with `./Streamline_*.AppImage --appimage-extract-and-run`. That unpacks everything into a folder in `/tmp`, which takes about 370 MB, and removes it at the end. Don't use it next to a Streamline that already runs that way: the second one removes the folder of the first.
+On a system without FUSE you can still start it, from a terminal:
 
-After such a start, the menu and `.slplugin` files start Streamline this way too, until you start it normally again. They leave the folder in `/tmp`, because a Streamline that already runs may need it. With Streamline closed you can remove it: `rm -r /tmp/appimage_extracted_*`.
+```bash
+STREAMLINE_HOST_TMPDIR="$TMPDIR" TMPDIR=~/.cache/com.streamlineradio.Streamline/appimage \
+  ./Streamline_*.AppImage --appimage-extract-and-run
+```
+
+That unpacks everything into your own cache folder, about 370 MB. Streamline itself keeps using the temporary folder that you have now, which is what the first variable is for.
+
+After such a start, the menu and `.slplugin` files start Streamline this way too, until you start it normally again. They use the same folder, in `$XDG_CACHE_HOME` if you have that and else in `~/.cache`.
+
+The files stay there, and every version leaves its own. With Streamline closed you can remove them all: `rm -r ~/.cache/com.streamlineradio.Streamline/appimage`.
 
 ## Before you start another version
 

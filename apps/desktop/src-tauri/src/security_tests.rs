@@ -90,94 +90,53 @@ fn main_window_may_open_a_help_link() {
     );
 }
 
-#[test]
-fn popout_window_cannot_call_shell_commands() {
-    assert!(invoke_from("module-deck-1", "app_version").is_err());
+/// The commands that a capability file gives to its windows.
+fn commands_in(capability: &str) -> Vec<String> {
+    let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
+    let permissions = capability["permissions"].as_array().unwrap().iter();
+    permissions
+        .map(|permission| {
+            let allowed = permission.as_str().unwrap().strip_prefix("allow-");
+            allowed.unwrap().replace('-', "_")
+        })
+        .collect()
 }
 
+/// The page of a plugin can be in such a window.
 #[test]
-fn popout_window_cannot_call_system_commands() {
-    for command in [
-        "open_url",
-        "open_help_link",
-        "reveal_path",
-        "open_logs_folder",
-        "os_info",
-        "pick_files",
-        "pick_folders",
-    ] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
+fn a_pop_out_calls_only_the_commands_of_the_module_host() {
+    let of_the_module_host = [
+        "module_rpc",
+        "module_subscribe",
+        "module_ack",
+        "module_unsubscribe",
+        "module_may_drag_songs",
+        "module_drag_input",
+        "module_load_again",
+        "store_ack",
+        "store_subscribe",
+    ];
+    let of_any_window = [
+        include_str!("../capabilities/main.json"),
+        include_str!("../capabilities/module-popout.json"),
+    ]
+    .into_iter()
+    .flat_map(commands_in);
+    let app = app();
+    app.manage(StoreSubscriptions::default());
+    let pop_out = WebviewWindowBuilder::new(&app, "module-wall-1", Default::default())
+        .build()
+        .expect("mock webview builds");
 
-#[test]
-fn popout_window_cannot_reach_the_secrets() {
-    for command in [
-        "secret_store",
-        "secret_server",
-        "secret_use_for_server",
-        "secret_cancel_use_for_server",
-        "secret_choose_fallback",
-        "secret_keep_in_memory",
-        "secret_delete",
-    ] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
-
-#[test]
-fn popout_window_cannot_reach_the_encoders() {
-    for command in [
-        "encoder_list",
-        "encoder_save",
-        "encoder_delete",
-        "encoder_start",
-        "encoder_stop",
-    ] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
-
-#[test]
-fn popout_window_cannot_reach_the_settings() {
-    for command in ["settings_get", "settings_set", "audio_hosts"] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
-
-#[test]
-fn popout_window_cannot_reach_the_layouts() {
-    for command in [
-        "layout_list",
-        "layout_load",
-        "layout_active",
-        "layout_save",
-        "layout_update_instance",
-        "layout_export",
-        "layout_import",
-        "window_defaults",
-        "window_defaults_merge",
-    ] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
+    for command in of_any_window {
+        // No arguments, so a command that gets through refuses it itself.
+        let origin = crate::ipc::WEBVIEW_ORIGIN;
+        let answer = send_from(&pop_out, origin, &command, InvokeBody::default());
+        let is_denied = answer.is_err_and(|err| err.to_string().contains("not allowed"));
+        assert_eq!(
+            is_denied,
+            !of_the_module_host.contains(&&*command),
+            "{command}"
         );
     }
 }
@@ -204,17 +163,6 @@ fn main_window_drives_the_deck() {
     }
 }
 
-#[test]
-fn popout_window_cannot_drive_the_deck_yet() {
-    for command in DECK_COMMANDS {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
-
 const OUTPUT_COMMANDS: [&str; 3] = ["output_devices", "output_select", "output_set_volume"];
 
 #[test]
@@ -227,18 +175,7 @@ fn main_window_drives_the_local_output() {
 }
 
 #[test]
-fn popout_window_cannot_drive_the_local_output_yet() {
-    for command in OUTPUT_COMMANDS {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
-    }
-}
-
-#[test]
-fn only_the_main_window_reaches_the_library() {
+fn main_window_reaches_the_library() {
     for command in [
         "library_page",
         "library_add",
@@ -267,22 +204,11 @@ fn only_the_main_window_reaches_the_library() {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
         assert!(!refused.to_string().contains("not allowed"), "{refused}");
-        let denied = invoke_from("module-library-1", command).expect_err(command);
-        assert!(
-            denied.to_string().contains("not allowed"),
-            "{command}: {denied}"
-        );
     }
 }
 
 #[test]
-fn only_the_main_window_closes_toasts() {
-    let denied = invoke_from("module-deck-1", "toast_close").expect_err("pop-out closed a toast");
-    assert!(denied.to_string().contains("not allowed"), "{denied}");
-}
-
-#[test]
-fn only_the_main_window_installs_plugins() {
+fn main_window_installs_plugins() {
     for command in [
         "plugin_folder_install",
         "plugin_install_confirm",
@@ -292,28 +218,15 @@ fn only_the_main_window_installs_plugins() {
         let refused = invoke_from("main", command).expect_err("it has no arguments");
         assert!(!refused.to_string().contains("not allowed"), "{refused}");
     }
-    for command in [
-        "plugin_folder_files",
-        "plugin_folder_install",
-        "plugin_folder_open",
-        "plugin_install_pick",
-        "plugin_install_confirm",
-        "plugin_install_close",
-    ] {
-        let denied = invoke_from("module-wall-1", command).expect_err("a pop-out may install");
-        assert!(denied.to_string().contains("not allowed"), "{denied}");
-    }
 }
 
 /// Those of the modules without a window.
 #[test]
-fn only_the_main_window_closes_the_messages_of_modules() {
+fn main_window_closes_the_messages_of_modules() {
     let command = "module_message_close";
     // No arguments, so the command itself refuses it, but the ACL does not.
     let refused = invoke_from("main", command).expect_err("it has no arguments");
     assert!(!refused.to_string().contains("not allowed"), "{refused}");
-    let denied = invoke_from("module-wall-1", command).expect_err("a pop-out closed a message");
-    assert!(denied.to_string().contains("not allowed"), "{denied}");
 }
 
 #[test]
@@ -322,14 +235,6 @@ fn main_window_may_answer_dialogs() {
         // No arguments, so the command itself refuses it, but the ACL does not.
         let refused = invoke_from("main", command).expect_err(command);
         assert!(!refused.to_string().contains("not allowed"), "{refused}");
-    }
-}
-
-#[test]
-fn only_the_main_window_answers_dialogs() {
-    for command in ["dialog_answer", "dialog_shown"] {
-        let denied = invoke_from("module-deck-1", command).expect_err(command);
-        assert!(denied.to_string().contains("not allowed"), "{denied}");
     }
 }
 

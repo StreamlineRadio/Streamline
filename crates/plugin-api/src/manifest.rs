@@ -1692,6 +1692,17 @@ default = ""
             &["`settings`", "askFirst", "twice"],
         );
         assert_refused(&format!("{WINDOW}\n[ui]\n"), &["line 12", "duplicate key"]);
+        assert_refused(
+            &with(WINDOW, r#"id = "com.alice.other""#),
+            &["line 8", "duplicate key"],
+        );
+        assert_refused(
+            &with(
+                WINDOW,
+                r#"requires = [{ interface = "acme:mixer@1", access = "read", access = "control" }]"#,
+            ),
+            &["line 8", "duplicate key"],
+        );
     }
 
     fn setting(key: &str) -> String {

@@ -282,15 +282,50 @@ fn without_that_a_module_reads_only_its_own_state() {
 
     host.subscribe("stranger", &[NOTES]).unwrap();
     host.publish("writer", "title", json!("Outro"));
+    let ring = json!({"interface": NOTES, "event": "rang", "payload": "1"});
+    host.tell("writer", "emit", ring).unwrap();
+    host.publish("writer", "level", json!(0.5));
     host.publish("stranger", "title", json!("Mine"));
+    host.publish("stranger", "level", json!(1));
 
     assert_eq!(
-        host.received("stranger", 2),
+        host.received("stranger", 3),
         [
             "snapshot [stranger test:notes@1]",
-            r#"patch stranger test:notes@1 title="Mine""#
+            r#"patch stranger test:notes@1 title="Mine""#,
+            "live stranger test:notes@1 level=1"
         ]
     );
+    host.modules.stop("writer");
+    host.publish("stranger", "title", Value::Null);
+    assert_eq!(
+        host.received("stranger", 1),
+        ["patch stranger test:notes@1 title=null"]
+    );
+}
+
+/// The app has no such interface for modules, so it runs as if its manifest didn't name it.
+#[test]
+fn a_module_cannot_pass_for_a_part_of_the_app() {
+    let host = Host::new();
+    let manifest = manifest_with(&format!(
+        "implements = [\"{NOTES}\", \"{RELAY}\", \"{SETTINGS}\"]\n\
+         [[requires]]\ninterface = \"{RELAY}\"\naccess = \"control\"\n"
+    ));
+    let impostor = host.load(PEER_WASM.to_vec(), &manifest).unwrap();
+    host.start(&["impostor"], &impostor);
+
+    let published = host.try_to_publish("impostor", SETTINGS, "theme", "\"light\"");
+
+    let unknown = failed(r#"StateError::UnknownInterface("streamline:settings@1")"#);
+    assert_eq!(published, unknown);
+    assert_eq!(host.subscribe("impostor", &[SETTINGS]), unknown);
+    let everything = host.store.subscribe(QUEUE_CAPACITY);
+    let settings: Vec<Source> = sources_in_snapshot(&everything)
+        .into_iter()
+        .filter(|(_, interface)| interface == SETTINGS)
+        .collect();
+    assert_eq!(settings, [source(("host", SETTINGS))]);
 }
 
 #[test]

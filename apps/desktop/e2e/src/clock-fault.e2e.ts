@@ -26,8 +26,9 @@ const TONE_SECONDS = 120;
 const HEARD_SECONDS = 2;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
-/** Some 100 ms, which is how long ADR 0003 lets a device be silent before the timer takes over. */
-const MAX_LATE_BLOCKS = 18;
+const BLOCK_MS = 256 / 48;
+/** A CI runner made 10 in one run. Together they may not be a longer gap than a listener may wait. */
+const MAX_LATE_BLOCKS = MAX_GAP_MS / BLOCK_MS;
 /** A late block is 5 ms of silence. It can lie across two windows of 25 ms, and the tone jumps after it. */
 const BREAKS_PER_LATE_BLOCK = 3;
 

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
-use streamline_audio::clock::{ClockSource, ClockState};
+use streamline_audio::clock::ClockState;
 use streamline_audio::device::{
     DeviceError, FoundOutput, HostFallback, OutputDevice, find_default_on_host_of, find_output,
     has_output_device, is_on_other_host, list_output_devices,
@@ -723,6 +723,8 @@ impl AudioEngine {
     /// The engine's clock and counters, for dev-inspect's `stats`.
     #[cfg(debug_assertions)]
     pub fn stats(&self) -> serde_json::Value {
+        use streamline_audio::clock::ClockSource;
+
         let stats = self.stats.snapshot();
         let output_device = self
             .lock()

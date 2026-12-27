@@ -17,6 +17,7 @@ const RECORDED_SECONDS = 3;
 const TONE_HZ = 440;
 const ALL_MEDIA = 'all-media';
 const COMPILE_TIMEOUT_MS = 60_000;
+const RECORDING_TIMEOUT_MS = 30_000;
 
 interface SoundServer {
 	/** What the log calls a device of it. */
@@ -108,13 +109,15 @@ describe(`the AppImage with ${process.env.SOUND_SERVER}`, { timeout: 600_000 }, 
 			env: user.environment,
 			stdio: ['ignore', 'pipe', 'inherit']
 		});
-		const chunks: Buffer[] = [];
-		recorder.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-		await sleep((RECORDED_SECONDS + 1) * 1000);
-		recorder.kill();
-		const sound = Buffer.concat(chunks);
 		const frames = RECORDED_SECONDS * RATE;
-		assert.ok(sound.length >= frames * 4, `${program} gave ${sound.length} bytes`);
+		let sound = Buffer.alloc(0);
+		recorder.stdout.on('data', (chunk: Buffer) => (sound = Buffer.concat([sound, chunk])));
+		// One second more, because the start can be from before the recorder got its place.
+		await waitUntil(
+			`${program} to record`,
+			async () => sound.length >= (frames + RATE) * 4,
+			RECORDING_TIMEOUT_MS
+		).finally(() => recorder.kill());
 		const start = sound.length - frames * 4 - (sound.length % 4);
 		let sum = 0;
 		let rises = 0;

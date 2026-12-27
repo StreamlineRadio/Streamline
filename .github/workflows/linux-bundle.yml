@@ -142,7 +142,11 @@ jobs:
       - name: Play a song on PulseAudio, without PipeWire on the system
         run: SOUND_SERVER=pulseaudio tools/appimage/check.sh sound
 
-      - run: apt-get install -y --no-install-recommends pipewire pipewire-bin wireplumber
+      # WirePlumber 0.4 stops when it can't follow who is logged in. A desktop has this folder.
+      - name: Install PipeWire
+        run: |
+          apt-get install -y --no-install-recommends pipewire pipewire-bin wireplumber
+          mkdir -p /run/systemd/users
 
       - name: Play a song on PipeWire
         run: SOUND_SERVER=pipewire tools/appimage/check.sh sound

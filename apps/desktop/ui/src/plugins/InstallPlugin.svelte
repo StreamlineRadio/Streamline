@@ -22,11 +22,14 @@
 	let {
 		install,
 		onAir,
+		isOff,
 		showsWindows,
 		onopenwindow
 	}: {
 		install: OpenInstall;
 		onAir: boolean;
+		/** Whether the user turned the plugin off. An update leaves it that way. */
+		isOff: boolean;
 		/** False for a plugin that is off or hidden, which a window of it would be too. */
 		showsWindows: boolean;
 		/** Opens the window of the plugin, or brings the one it has to the front. */
@@ -225,12 +228,14 @@
 				<p class="text-base font-semibold">
 					{update ? m.plugin_update_done(versions) : m.plugin_install_done()}
 				</p>
-				{#if step.isStarting}
+				{#if isOff}
+					<p>{m.plugin_update_still_off()}</p>
+				{:else if step.isStarting}
 					<p>{m.plugin_install_starting()}</p>
 				{:else if step.stopReason}
 					<p class="text-warning-300">{stopMessages[step.stopReason]()}</p>
 				{:else if plugin?.windowSize}
-					<p>{m.plugin_install_has_window()}</p>
+					<p>{showsWindows ? m.plugin_install_has_window() : m.plugin_update_still_hidden()}</p>
 				{:else}
 					<p>{m.plugin_install_in_background()}</p>
 				{/if}

@@ -136,6 +136,8 @@
 	"plugin_update_affected": "These plugins use it, and may stop working: {names}",
 	"plugin_update_installing": "Installing version {version}. The version you have goes on until this one can start.",
 	"plugin_update_done": "You have version {version} now.",
+	"plugin_update_still_off": "The plugin is still turned off.",
+	"plugin_update_still_hidden": "It works in a window of its own, which is still hidden.",
 	"plugin_update_confirm": "Update",
 	"plugin_update_replace": "Replace",
 	"plugin_update_refused_breaks_interface": "This version takes away something that other plugins can use. An update may not do that, and only its maker can solve it. You keep version {installed}.",

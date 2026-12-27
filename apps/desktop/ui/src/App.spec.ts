@@ -1738,6 +1738,30 @@ describe('App', () => {
 			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
 		});
 
+		it.each([
+			[{ enabled: false, hidden: false }, 'The plugin is still turned off.'],
+			[{ enabled: true, hidden: true }, 'which is still hidden.'],
+			[{ enabled: true, hidden: false }, 'The button below opens it.']
+		])('says after an update what the switches of the plugin are: %o', async (switches, text) => {
+			const jingles = { builtIn: false, name: { en: 'Jingles' }, ...switches };
+			const installed = install({ kind: 'installed', isStarting: false, stopReason: null });
+			const update = { installedVersion: '0.9.0', change: 'newer', affected: [] };
+			const open = { ...installed.state.open, update };
+			render(App);
+
+			await theStoreHas(
+				{
+					instance: 'host',
+					interface: 'streamline:modules@1',
+					state: { modules: { 'com.alice.jingles': jingles }, settings: {} }
+				},
+				{ ...installed, state: { open } }
+			);
+
+			const dialog = screen.getByRole('dialog', { name: 'Update a plugin' });
+			expect(dialog).toHaveTextContent(text);
+		});
+
 		it('waits for a question of the app, which keeps the focus and the keys', async () => {
 			render(App);
 			await theStoreHas(quitQuestion);
@@ -1859,6 +1883,28 @@ describe('App', () => {
 
 				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', true);
 				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+			});
+
+			it('says that a plugin without a window works once it does, also when it starts late', async () => {
+				layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+				const running = {
+					instance: 'com.alice.jingles',
+					interface: 'streamline:module@1',
+					state: { moduleId: 'com.alice.jingles', status: 'running', available: true }
+				};
+				render(App);
+				await theStoreHas(entries[0]);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Jingles' }));
+				expect(removeWindow()).not.toHaveTextContent('works in the background');
+
+				const [{ onmessage }] = subscriptions[0];
+				const { state: changes, ...entry } = running;
+				onmessage([{ kind: 'patch', epoch: 1, seq: 1, ...entry, changes }]);
+				await tick();
+
+				expect(removeWindow()).toHaveTextContent('It works in the background now');
 			});
 
 			it('stays until the plugin is gone for good, and says so when that fails', async () => {

@@ -136,6 +136,8 @@
 	"plugin_update_affected": "Deze plugins gebruiken deze plugin, en werken straks misschien niet meer: {names}",
 	"plugin_update_installing": "Versie {version} wordt geïnstalleerd. De versie die je hebt gaat door tot deze kan starten.",
 	"plugin_update_done": "Je hebt nu versie {version}.",
+	"plugin_update_still_off": "De plugin staat nog steeds uit.",
+	"plugin_update_still_hidden": "De plugin werkt in een eigen venster, en dat is nog steeds verborgen.",
 	"plugin_update_confirm": "Bijwerken",
 	"plugin_update_replace": "Vervangen",
 	"plugin_update_refused_breaks_interface": "In deze versie ontbreekt iets wat andere plugins kunnen gebruiken. Dat mag niet bij het bijwerken, en alleen de maker kan het oplossen. Je houdt versie {installed}.",

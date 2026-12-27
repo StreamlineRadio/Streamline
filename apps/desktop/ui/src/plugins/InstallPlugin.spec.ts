@@ -52,9 +52,9 @@ const status = () => screen.getByRole('status');
 /** The user has had the time to see the question. */
 const lookAtIt = () => vi.advanceTimersByTime(600);
 
-function renderWindow(install: OpenInstall, showsWindows = true, onAir = false) {
+function renderWindow(install: OpenInstall, showsWindows = true, onAir = false, isOff = false) {
 	const onopenwindow = vi.fn(async () => {});
-	const { rerender } = render(InstallPlugin, { install, onAir, showsWindows, onopenwindow });
+	const { rerender } = render(InstallPlugin, { install, onAir, isOff, showsWindows, onopenwindow });
 	return {
 		onopenwindow,
 		becomes: (step: OpenInstall['step']) => rerender({ install: { ...install, step } })
@@ -349,6 +349,27 @@ describe('InstallPlugin', () => {
 
 		expect(status()).toHaveTextContent('You have version 1.2.0 now.');
 		expect(button('Open its window')).toHaveAttribute('aria-disabled', 'false');
+	});
+
+	it.each([plugin.windowSize, null])(
+		'says that a plugin is still off after an update, with a window of %o',
+		(windowSize) => {
+			const install = { ...updating('newer'), plugin: { ...plugin, windowSize }, step: runs };
+			renderWindow(install, false, false, true);
+
+			expect(status()).toHaveTextContent(
+				/^You have version 1\.2\.0 now\. The plugin is still turned off\.$/
+			);
+			expect(button('Open its window')).toHaveClass('invisible');
+		}
+	);
+
+	it('says that a plugin is still hidden after an update, and names no button', () => {
+		renderWindow({ ...updating('newer'), step: runs }, false);
+
+		expect(status()).toHaveTextContent(
+			/^You have version 1\.2\.0 now\. It works in a window of its own, which is still hidden\.$/
+		);
 	});
 
 	it.each<[StopReason, string]>([

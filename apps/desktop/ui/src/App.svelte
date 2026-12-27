@@ -261,6 +261,8 @@ focus and the keys. -->
 			<InstallPlugin
 				install={openInstall}
 				{onAir}
+				isOff={!!openInstall.plugin &&
+					moduleSwitches?.[openInstall.plugin.moduleId]?.enabled === false}
 				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
 				onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
 			/>

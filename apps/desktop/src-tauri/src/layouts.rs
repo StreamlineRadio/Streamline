@@ -135,14 +135,15 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::path::Path;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_broadcast::test_host::snapshot_entry;
     use streamline_core::layouts::SAVE_DEBOUNCE;
     use streamline_core::store::{InterfaceSchema, Store};
     use streamline_db::Writer;
-    use streamline_plugin_host::{InstalledPackage, Modules, Package};
+    use streamline_plugin_host::{
+        InstalledPackage, MODULE_INTERFACE, Modules, Package, test_hooks,
+    };
     use streamline_test_module::BACKGROUND_WASM;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -411,9 +412,16 @@ mod tests {
         let commands = InterfaceSchema::new().command("act");
         let interface = (BACKGROUND.parse().unwrap(), commands);
         let modules = Arc::new(Modules::new(Arc::clone(&store), [interface]));
-        let lifecycle =
-            module_switches::tests::lifecycle_of(&store, dir.path(), Arc::clone(&modules));
-        lifecycle.installed([background_package(dir.path(), MODULE_ID, BACKGROUND)]);
+        let package = background_package(dir.path(), MODULE_ID, BACKGROUND);
+        let compile_cache = module_switches::tests::compile_cache(dir.path());
+        test_hooks::keep_code(&compile_cache, &package.id, BACKGROUND_WASM);
+        let lifecycle = module_switches::tests::lifecycle_of(
+            &store,
+            dir.path(),
+            Arc::clone(&modules),
+            [package],
+        );
+        let mut changes = lifecycle.changes();
         let app = mock_builder()
             .manage(open_layouts(&dir, &runtime))
             .manage(open_defaults(&dir))
@@ -437,11 +445,11 @@ mod tests {
         layout["instances"][0]["moduleId"] = json!(MODULE_ID);
         layout["instances"][0]["settingsJson"] = json!(r#"{"fade":2}"#);
         invoke(&window, "layout_save", json!({"layout": layout}));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while settings().is_none() {
-            assert!(Instant::now() < deadline, "the module doesn't run");
-            thread::sleep(Duration::from_millis(5));
+        let shown = || snapshot_entry(&store, "window-1", MODULE_INTERFACE);
+        while shown()["status"] == "starting" {
+            runtime.block_on(changes.changed()).unwrap();
         }
+        assert_eq!(shown()["status"], "running", "{:?}", shown());
         assert_eq!(settings(), Some(json!({"fade": 2, "wait": 1})));
 
         let changes = json!({"moduleId": MODULE_ID, "changesJson": r#"{"fade":3,"wait":3}"#});

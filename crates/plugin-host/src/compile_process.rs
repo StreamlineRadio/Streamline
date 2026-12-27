@@ -208,7 +208,21 @@ impl CompileProgram {
 /// For tests, where the program that runs is not the app.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
+    use streamline_plugin_api::ModuleId;
+
     use super::*;
+    use crate::compile_cache::{CodeKey, CompileCache, Saved};
+    use crate::runtime::engine;
+
+    /// Compiles a module and puts its code in the cache, for a test that is about something else. The
+    /// app does that with the lowest priority, and next to other tests it can take over its limit.
+    pub fn keep_code(cache: &CompileCache, module: &ModuleId, wasm: &[u8]) {
+        let key = CodeKey::new(&engine(), wasm, CompileLimits::default());
+        let code = engine().precompile_component(wasm).expect("it compiles");
+        cache
+            .save(module, &key, &Saved::Code(code))
+            .expect("the folder can be written");
+    }
 
     /// Compiles with other limits, and waits for it.
     #[cfg(test)]

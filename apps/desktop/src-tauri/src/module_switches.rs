@@ -198,7 +198,8 @@ pub(crate) mod tests {
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_plugin_host::{
-        CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache, test_hooks,
+        CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules,
+        UnpackCache, test_hooks,
     };
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -213,13 +214,19 @@ pub(crate) mod tests {
 
     /// The lifecycle of an app with the built-in modules and no plugins, with its data in `folder`.
     pub(crate) fn lifecycle(store: &Arc<Store>, folder: &Path) -> Arc<ModuleLifecycle> {
-        lifecycle_of(store, folder, Arc::new(Modules::new(Arc::clone(store), [])))
+        lifecycle_of(
+            store,
+            folder,
+            Arc::new(Modules::new(Arc::clone(store), [])),
+            [],
+        )
     }
 
     pub(crate) fn lifecycle_of(
         store: &Arc<Store>,
         folder: &Path,
         modules: Arc<Modules>,
+        plugins: impl IntoIterator<Item = InstalledPackage>,
     ) -> Arc<ModuleLifecycle> {
         let database = folder.join("modules.db");
         let parts = LifecycleParts {
@@ -229,7 +236,7 @@ pub(crate) mod tests {
             built_ins: crate::plugin_discovery::bundled(),
             unpack_cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
             compile_program: test_hooks::compile_program(),
-            compile_cache: Arc::new(CompileCache::new(folder.join("compiled"))),
+            compile_cache: Arc::new(compile_cache(folder)),
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
             language: "en".to_owned(),
@@ -237,8 +244,13 @@ pub(crate) mod tests {
         };
         let modules =
             ModuleLifecycle::new(parts, &streamline_db::open(&database).unwrap()).unwrap();
-        modules.installed([]);
+        modules.installed(plugins);
         modules
+    }
+
+    /// Where that lifecycle keeps the code of plugins.
+    pub(crate) fn compile_cache(folder: &Path) -> CompileCache {
+        CompileCache::new(folder.join("compiled"))
     }
 
     struct Fixture {

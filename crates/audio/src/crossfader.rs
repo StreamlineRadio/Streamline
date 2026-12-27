@@ -71,21 +71,12 @@ impl Default for CrossfaderHandle {
     fn default() -> Self {
         let position = 0.0;
         let curve = Curve::default();
-        let gains = curve.gains(position);
         Self {
             shared: Arc::new(Shared {
                 curve: AtomicCell::new(curve),
                 requested_position: AtomicCell::new(f32::NAN),
                 scheduled_ramp: Ring::new(1, WORDS_PER_RAMP),
-                fader: AtomicCell::new(Some(Box::new(Fader {
-                    position: Ramp::new(position, position, 1),
-                    waiting_ramp: None,
-                    curve,
-                    curve_gains: gains,
-                    gains,
-                    old_gains: gains,
-                    old_share: Ramp::new(0.0, 0.0, 1),
-                }))),
+                fader: AtomicCell::new(Some(Box::new(Fader::at_rest(curve, position)))),
                 frames_rendered: LiveKey::new(0),
                 position: LiveKey::new(position),
             }),
@@ -229,29 +220,51 @@ struct Fader {
 }
 
 impl Fader {
-    fn take_requests(&mut self, shared: &Shared) {
-        // Nothing was heard before the first block, so what is set by then takes no time.
-        let change_frames = if shared.frames_rendered.get() == 0 {
-            1
-        } else {
-            RAMP_FRAMES
-        };
-        let curve = shared.curve.load();
-        if curve != self.curve {
-            self.curve = curve;
-            self.go_to(curve.gains(self.position.value()), change_frames);
+    fn at_rest(curve: Curve, position: f32) -> Self {
+        let gains = curve.gains(position);
+        Self {
+            position: Ramp::new(position, position, 1),
+            waiting_ramp: None,
+            curve,
+            curve_gains: gains,
+            gains,
+            old_gains: gains,
+            old_share: Ramp::new(0.0, 0.0, 1),
         }
+    }
+
+    fn take_requests(&mut self, shared: &Shared) {
+        let curve = shared.curve.load();
         let position = shared.requested_position.swap(f32::NAN);
-        let is_on_its_way =
-            position == self.position.end && self.position.frames_left <= change_frames;
-        if !position.is_nan() && !is_on_its_way {
-            self.position = Ramp::new(self.position.value(), position, change_frames);
+        if shared.frames_rendered.get() == 0 {
+            // Nothing was heard yet, so what is set by now takes no time.
+            let position = if position.is_nan() {
+                self.position.end
+            } else {
+                position
+            };
+            *self = Self::at_rest(curve, position);
+        } else {
+            self.change_to(curve, position);
         }
         let scheduled_ramp = shared.scheduled_ramp.pop_with(|slot| {
             ScheduledRamp::from_words(array::from_fn(|word| slot[word].load(Ordering::Relaxed)))
         });
         if scheduled_ramp.is_some() {
             self.waiting_ramp = scheduled_ramp;
+        }
+    }
+
+    /// Starts what is new in these. A `position` of NaN is no new position.
+    fn change_to(&mut self, curve: Curve, position: f32) {
+        if curve != self.curve {
+            self.curve = curve;
+            self.go_to(curve.gains(self.position.value()), RAMP_FRAMES);
+        }
+        let is_on_its_way =
+            position == self.position.end && self.position.frames_left <= RAMP_FRAMES;
+        if !position.is_nan() && !is_on_its_way {
+            self.position = Ramp::new(self.position.value(), position, RAMP_FRAMES);
         }
     }
 
@@ -544,6 +557,30 @@ mod tests {
         let gains = render(&mut gains_graph(&crossfader), 1);
 
         assert_eq!(gains, [[0.75, 0.25]; BLOCK_FRAMES]);
+    }
+
+    #[test]
+    fn a_ramp_at_the_first_frame_starts_from_the_position_that_was_set() {
+        for curve in CURVES {
+            for frames in [2, 2_880] {
+                let mut crossfader = CrossfaderHandle::default();
+                crossfader.set_curve(curve);
+                crossfader.set_position(-1.0);
+                crossfader.ramp_at(0, 1.0, duration_of(frames as u64));
+
+                let gains = render(&mut gains_graph(&crossfader), 12);
+
+                assert_gains(&gains, |frame| {
+                    if curve == Curve::Cut {
+                        let cut_frames = frames.min(CHANGE_FRAMES);
+                        let position = line(-1.0, 1.0, frames / 2 - 1, cut_frames, frame);
+                        curve_of_electron(Curve::Linear, position)
+                    } else {
+                        curve_of_electron(curve, line(-1.0, 1.0, 0, frames, frame))
+                    }
+                });
+            }
+        }
     }
 
     #[test]

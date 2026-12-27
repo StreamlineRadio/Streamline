@@ -72,6 +72,9 @@ export const commands = {
 	 * its server. When there is none, the encoder stops and the answer is `noPassword`: ask the user,
 	 * and start with what they enter.
 	 * 
+	 * An encoder that records to files needs no password. Whether it can write its file shows in its
+	 * status.
+	 * 
 	 * Returns whether the encoder started. It did not when it was stopped while the keychain waited
 	 * on its unlock prompt.
 	 */
@@ -506,8 +509,16 @@ export type EncoderFailure =
 "certificate" | "tls" | "protocol" | 
 /**  None is stored or the keychain doesn't give it, and none was entered. */
 "noPassword" | 
-/**  The MP3 encoder failed. */
-"codec";
+/**  The encoder failed. */
+"codec" | 
+/**  The folder of the recording isn't there, or its file was deleted. */
+"fileMissing" | 
+/**  There is no permission to write the recording there. */
+"fileNotWritable" | "diskFull" | 
+/**  The drive doesn't take larger files. */
+"fileTooLarge" | 
+/**  The drive or the network share of the recording failed. */
+"fileFailed";
 
 /**  What the app checks on top of `validate_config`. */
 export type EncoderFieldError = 
@@ -515,8 +526,10 @@ export type EncoderFieldError =
 { kind: "invalidEncoderId" } | { kind: "missingName" };
 
 export type EncoderRunState = 
-/**  The first connection is being made. */
-"connecting" | "live" | 
+/**  The first connection is being made, or the first file. */
+"connecting" | 
+/**  The stream is on the server, or the recording is written to its file. */
+"live" | 
 /**  The connection was refused or dropped, and a new one is waiting or being made. */
 "reconnecting" | 
 /**  Stopped by an error that a retry can't fix. */
@@ -528,6 +541,7 @@ export type EncoderRunState =
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream.
  */
 export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
 
@@ -535,6 +549,7 @@ export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream.
  */
 export type EncoderStatusView_Deserialize = {
 	state: EncoderRunState,
@@ -556,7 +571,7 @@ export type EncoderStatusView_Deserialize = {
 	listeners?: number | null,
 	/**  Input frames at 48 kHz that never reached the encoder. */
 	dropoutsPcm: number,
-	/**  Encoded bytes the stream fell too far behind to send. */
+	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
 };
@@ -565,6 +580,7 @@ export type EncoderStatusView_Deserialize = {
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream.
  */
 export type EncoderStatusView_Serialize = {
 	state: EncoderRunState,
@@ -586,7 +602,7 @@ export type EncoderStatusView_Serialize = {
 	listeners: number | null,
 	/**  Input frames at 48 kHz that never reached the encoder. */
 	dropoutsPcm: number,
-	/**  Encoded bytes the stream fell too far behind to send. */
+	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
 };

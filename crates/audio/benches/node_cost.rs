@@ -5,6 +5,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
@@ -98,6 +99,17 @@ fn main() {
             node
         })
     };
+    let agcs = || -> Vec<AgcHandle> { (0..NODES).map(|_| AgcHandle::default()).collect() };
+    let agc_chain =
+        |agcs: &[AgcHandle]| chain(|builder, index| builder.add(agcs[index as usize].node()));
+    let agcs_at_rest = agcs();
+    let agcs_on_the_move = agcs();
+    let gated_agcs = agcs();
+    // The first one takes the noise down to where the gates of the others are closed.
+    gated_agcs[0].set_target_db(-30.0);
+    for agc in &gated_agcs[1..] {
+        agc.set_gate_db(-20.0);
+    }
     let key = LiveKey::new(0.0);
     let cases = [
         (
@@ -133,6 +145,19 @@ fn main() {
                     crossfader.set_curve(Curve::Linear);
                     let position = if block % 2 == 0 { -0.1 } else { 0.1 };
                     crossfader.ramp_at(0, position, Duration::from_millis(10));
+                }
+            }),
+        ),
+        (
+            "agc, with the level on the target",
+            block_time(agc_chain(&agcs_at_rest), |_| {}),
+        ),
+        ("agc, gated", block_time(agc_chain(&gated_agcs), |_| {})),
+        (
+            "agc, always in a ramp of its target",
+            block_time(agc_chain(&agcs_on_the_move), |block| {
+                for agc in &agcs_on_the_move {
+                    agc.set_target_db(if block % 2 == 0 { -24.0 } else { -12.0 });
                 }
             }),
         ),

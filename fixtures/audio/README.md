@@ -19,7 +19,7 @@ Small test files, one per format the deck has to load. `generate.sh` makes them 
 
 Everything is 44.1 kHz stereo except Opus, which is always 48 kHz (and mono in `opus-mono.opus`).
 
-`bad/` holds files that can't play, for the deck's failure handling.
+`bad/` holds files that can't play, for the deck's failure handling. `agc/` holds signals with a known level, for the automatic volume control.
 
 The committed files are 3 s long. To rebuild them, run `./generate.sh` from this directory. It needs ffmpeg with libmp3lame, libvorbis and libopus; set `FFMPEG` to use a specific binary.
 

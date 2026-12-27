@@ -16,10 +16,11 @@ Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit flo
 | `crossfader_equal_power.wav`  | the same ramp along the equal-power curve                                                      |
 | `crossfader_cut.wav`          | the same ramp along the cut curve, which goes over in 10 ms from the middle on                 |
 | `crossfader_changes.wav`      | the same tones: to B, back to A during that, another curve, then a ramp that is late           |
+| `agc.wav`                     | a loud tone into a fast AGC, whose window starts out empty and whose target rises on the way   |
 
 The sources are generated in the test, never decoded, so a render does not depend on a deck's read-ahead.
 
-A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. Platforms can differ in the last bit in two places: the limiter's release rate comes from `f32::exp`, and the equal-power curve of the crossfader from `f32::sin`.
+A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. Platforms can differ in the last bit in three places: the limiter's release rate comes from `f32::exp`, the equal-power curve of the crossfader from `f32::sin`, and the level and gain of the AGC from `f32::log10` and `f32::powf`.
 
 After a change that is meant to alter the output, rewrite the references:
 

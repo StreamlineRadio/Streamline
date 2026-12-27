@@ -35,6 +35,8 @@ pipewire = { version = "0.10.1", features = ["v0_3_53"] }
 cpal = { version = "0.18.2", features = ["custom"] }
 streamline-db = { path = "../db" }
 streamline-encode = { path = "../encode" }
+# Reads the AGC fixtures.
+symphonia = { version = "0.6.1", default-features = false, features = ["flac"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 

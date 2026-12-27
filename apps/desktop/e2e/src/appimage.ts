@@ -168,7 +168,9 @@ export class CleanUser {
 		this.#started
 			.filter((started) => started.exitCode === null && started.signalCode === null)
 			.forEach((started) => started.kill());
-		await rm(path.dirname(this.home), { recursive: true, force: true });
+		// The web processes end a moment after the app, and until then they write in the home folder.
+		const root = path.dirname(this.home);
+		await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 }
 

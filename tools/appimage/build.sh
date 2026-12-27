@@ -42,8 +42,9 @@ download \
 install -D --mode 755 tools/appimage/pack.sh "$output_plugin"
 
 tools_before="$(find "$tools" -type f | sort)"
-STREAMLINE_ROOT="$root" pnpm tauri build --bundles appimage --config tools/appimage/tauri.conf.json \
-	-- --locked
+# Without --verbose it doesn't say why linuxdeploy failed.
+STREAMLINE_ROOT="$root" pnpm tauri build --verbose --bundles appimage \
+	--config tools/appimage/tauri.conf.json -- --locked
 if [ "$(find "$tools" -type f | sort)" != "$tools_before" ]; then
 	echo "The Tauri bundler downloaded a tool that build.sh does not check. Pin it above:" >&2
 	diff <(echo "$tools_before") <(find "$tools" -type f | sort) >&2

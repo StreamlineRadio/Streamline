@@ -126,6 +126,7 @@ impl Rig {
         fs::write(&path, bytes).unwrap();
         InstalledPackage {
             id: id.parse().unwrap(),
+            version: "1.0.0".to_owned(),
             path,
             sha256,
         }

@@ -283,12 +283,19 @@ fn only_the_main_window_closes_toasts() {
 
 #[test]
 fn only_the_main_window_installs_plugins() {
-    for command in ["plugin_install_confirm", "plugin_install_close"] {
+    for command in [
+        "plugin_folder_install",
+        "plugin_install_confirm",
+        "plugin_install_close",
+    ] {
         // No arguments, so the command itself refuses it, but the ACL does not.
         let refused = invoke_from("main", command).expect_err("it has no arguments");
         assert!(!refused.to_string().contains("not allowed"), "{refused}");
     }
     for command in [
+        "plugin_folder_files",
+        "plugin_folder_install",
+        "plugin_folder_open",
         "plugin_install_pick",
         "plugin_install_confirm",
         "plugin_install_close",

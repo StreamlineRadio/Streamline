@@ -484,6 +484,7 @@ mod tests {
         let package = Package::read(&path).unwrap();
         InstalledPackage {
             id: package.manifest().id.clone(),
+            version: package.manifest().version.to_string(),
             sha256: package.sha256().to_owned(),
             path,
         }

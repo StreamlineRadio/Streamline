@@ -45,7 +45,7 @@ use crate::{
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
 pub const MODULE_INTERFACE: &str = "streamline:module@1";
-/// Has the [`ModuleSwitch`] of every module there is, by module id, in one field, and in another the
+/// Has the [`ListedModule`] of every module there is, by module id, in one field, and in another the
 /// [`SettingsForm`] of every plugin that is loaded and has something to set.
 pub const MODULES_INTERFACE: &str = "streamline:modules@1";
 pub const MODULES_INSTANCE: &str = "host";
@@ -83,6 +83,7 @@ pub struct ModuleWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledPackage {
     pub id: ModuleId,
+    pub version: String,
     pub path: PathBuf,
     /// Of the package at the install, in lowercase hex digits.
     pub sha256: String,
@@ -107,6 +108,7 @@ impl InstalledPackage {
             .ok()?;
         Some(InstalledPackage {
             id,
+            version: row.version,
             path: folder.join(row.package_file),
             sha256: row.sha256,
         })
@@ -173,10 +175,10 @@ pub enum StopReason {
     AppTooOld,
 }
 
-/// What the user can switch of a module.
+/// A module in the list of plugins: what it is, what the user can switch of it and how it does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
-pub struct ModuleSwitch {
+pub struct ListedModule {
     /// It comes with the app: it can be turned off or hidden, and not uninstalled.
     pub built_in: bool,
     pub enabled: bool,
@@ -184,6 +186,28 @@ pub struct ModuleSwitch {
     pub hidden: bool,
     /// By language. Only of a plugin, once it was read here.
     pub name: Option<Name>,
+    /// Only of a plugin. A built-in module has that of the app.
+    pub version: Option<String>,
+    /// Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
+    /// known.
+    pub has_windows: bool,
+    /// In all its windows together: one that is stopped goes first.
+    pub status: ModuleStatus,
+    /// Only of one that is stopped.
+    pub stop: Option<ModuleStop>,
+}
+
+/// Why a module is stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleStop {
+    pub reason: StopReason,
+    /// The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about.
+    pub interface: Option<String>,
+    /// The module that runs, for `interfaceClash`.
+    pub other_module: Option<String>,
+    /// It still runs in another of its windows.
+    pub runs_on: bool,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -262,6 +286,9 @@ struct State {
     /// The plugins that the user has turned on or has asked for again since their last load. One
     /// that went over a limit is compiled again then.
     asked_for: HashSet<String>,
+    /// The plugin that another version takes the place of now, by its id. That one goes again when it
+    /// doesn't start.
+    on_trial: Option<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
     windows: Vec<ModuleWindow>,
@@ -274,7 +301,7 @@ struct State {
     /// By instance id: see [`Loaded::instance_id`].
     instances: HashMap<String, Instance>,
     published: HashMap<String, ModuleState>,
-    published_switches: Value,
+    published_list: Value,
     published_forms: Value,
     next_run: u32,
     is_quitting: bool,
@@ -554,6 +581,7 @@ impl ModuleLifecycle {
             .map_err(UpdateError::DoesNotRun)?;
         let old = {
             let mut state = self.lock();
+            state.on_trial = Some(module_id.clone());
             let old = self.take_out(&mut state, &module_id);
             let latest = Placed {
                 position: state.order.len(),
@@ -571,14 +599,15 @@ impl ModuleLifecycle {
             Ok(()) => self.record(plugin).await.map_err(UpdateError::Database),
             Err(reason) => Err(UpdateError::DoesNotRun(reason)),
         };
+        let mut state = self.lock();
+        state.on_trial = None;
         if outcome.is_err()
             && let Some(old) = old
         {
-            let mut state = self.lock();
             self.take_out(&mut state, &module_id);
             self.put_in(&mut state, old);
-            self.update(&mut state);
         }
+        self.update(&mut state);
         outcome
     }
 
@@ -782,9 +811,30 @@ impl ModuleLifecycle {
         self.lock().instance_id(window_id)
     }
 
-    /// Starts what is stopped in this window, or the headless module with this id. When its package
-    /// didn't load, that is read again, and all windows of the module get another try. The others
-    /// stay as they are.
+    /// The plugins without a window that crashed or hung, by module id, each with the number of the
+    /// run that ended so. Nothing on screen shows that these are gone.
+    pub fn stopped_in_background(&self) -> HashMap<String, u32> {
+        let state = self.lock();
+        let is_headless = |module_id: &str| matches!(state.loads.get(module_id), Some(Load::Ready(loaded)) if loaded.is_headless);
+        let stopped = state.instances.iter().filter(|(id, instance)| {
+            matches!(instance.status, InstanceStatus::Stopped(_))
+                && is_headless(id)
+                && !state.obstacles.contains_key(*id)
+                && state.on_trial.as_ref() != Some(id)
+        });
+        stopped
+            .map(|(id, instance)| (id.clone(), instance.task.run))
+            .collect()
+    }
+
+    /// Gets a message whenever a module started, stopped or changed in another way.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    /// Starts what is stopped in this window, or all that is stopped of the module with this id. When
+    /// its package didn't load, that is read again, and all windows of the module get another try. The
+    /// others stay as they are.
     pub fn load_again(self: &Arc<Self>, id: &str) {
         let mut state = self.lock();
         let module_id = state
@@ -794,14 +844,11 @@ impl ModuleLifecycle {
             state.loads.remove(&module_id);
             state.asked_for.insert(module_id);
         }
-        let instance_id = state.instance_id(id);
-        if let Some(Instance {
-            status: InstanceStatus::Stopped(_),
-            ..
-        }) = state.instances.get(&instance_id)
-        {
-            state.instances.remove(&instance_id);
-        }
+        let of_window = state.instance_id(id);
+        state.instances.retain(|instance_id, instance| {
+            let is_asked_for = *instance_id == of_window || instance.module_id == id;
+            !is_asked_for || !matches!(instance.status, InstanceStatus::Stopped(_))
+        });
         self.update(&mut state);
     }
 
@@ -988,7 +1035,6 @@ impl ModuleLifecycle {
         self.update_offers(state);
         self.update_instances(state);
         self.publish(state);
-        self.publish_switches(state);
         self.publish_forms(state);
     }
 
@@ -1252,7 +1298,7 @@ impl ModuleLifecycle {
         let mut state = self.lock();
         if state.names.get(module_id) != Some(name) {
             state.names.insert(module_id.to_owned(), name.clone());
-            self.publish_switches(&mut state);
+            self.publish_list(&mut state);
             names::save(&self.parts.db_writer, module_id, name);
         }
     }
@@ -1348,6 +1394,7 @@ impl ModuleLifecycle {
             }
         }
         state.published = shown;
+        self.publish_list(state);
         self.changes.send_replace(());
     }
 
@@ -1355,21 +1402,7 @@ impl ModuleLifecycle {
         let (status, stop_reason) = self.status(state, module_id, instance_id);
         let available = status == ModuleStatus::Running;
         let instance = state.instances.get(instance_id).filter(|_| available);
-        let (interface, other_module) = match (stop_reason, state.obstacles.get(module_id)) {
-            (
-                Some(StopReason::InterfaceClash),
-                Some(Obstacle::Clash {
-                    interface,
-                    other_module,
-                    ..
-                }),
-            ) => (Some(interface.to_string()), Some(other_module.clone())),
-            (
-                Some(StopReason::InterfaceMissing | StopReason::AppTooOld),
-                Some(Obstacle::Missing { interface }),
-            ) => (Some(interface.to_string()), None),
-            _ => (None, None),
-        };
+        let (interface, other_module) = obstacle(state, module_id, stop_reason);
         let has_name = instance.is_some() || stop_reason == Some(StopReason::NotInstalled);
         ModuleState {
             module_id: module_id.to_owned(),
@@ -1422,27 +1455,87 @@ impl ModuleLifecycle {
         }
     }
 
-    fn publish_switches(&self, state: &mut State) {
+    /// How a module does in all its windows together, and whether it still runs in one of them when it
+    /// is stopped in another.
+    fn overall_status(
+        &self,
+        state: &State,
+        module_id: &str,
+    ) -> (ModuleStatus, Option<StopReason>, bool) {
+        let windows = state.windows.iter().filter(|it| it.module_id == module_id);
+        let statuses: Vec<_> = windows
+            .map(|window| self.status(state, module_id, &state.instance_id(&window.id)))
+            .collect();
+        if statuses.is_empty() {
+            let waits_for_a_window = !state.obstacles.contains_key(module_id)
+                && matches!(state.loads.get(module_id), Some(Load::Ready(loaded)) if !loaded.is_headless);
+            if waits_for_a_window {
+                return (ModuleStatus::Running, None, false);
+            }
+            let (status, reason) = self.status(state, module_id, module_id);
+            return (status, reason, false);
+        }
+        let has = |status| statuses.iter().any(|(it, _)| *it == status);
+        let (status, reason) = statuses
+            .iter()
+            .find(|(status, _)| *status == ModuleStatus::Stopped)
+            .or_else(|| {
+                statuses
+                    .iter()
+                    .find(|(status, _)| *status == ModuleStatus::Starting)
+            })
+            .unwrap_or(&statuses[0]);
+        (
+            *status,
+            *reason,
+            reason.is_some() && has(ModuleStatus::Running),
+        )
+    }
+
+    fn listed(&self, state: &State, module_id: &str) -> ListedModule {
+        let Switch { enabled, hidden } = state.switch(module_id);
+        let built_in = self.is_built_in(module_id);
+        let has_windows = match state.loads.get(module_id) {
+            Some(Load::Ready(loaded)) => !loaded.is_headless,
+            _ => built_in || state.windows.iter().any(|it| it.module_id == module_id),
+        };
+        let (status, stop_reason, runs_on) = self.overall_status(state, module_id);
+        let stop = stop_reason.map(|reason| {
+            let (interface, other_module) = obstacle(state, module_id, stop_reason);
+            ModuleStop {
+                reason,
+                interface,
+                other_module,
+                runs_on,
+            }
+        });
+        ListedModule {
+            built_in,
+            enabled,
+            hidden,
+            name: state.names.get(module_id).cloned(),
+            version: state.package(module_id).map(|it| it.version.clone()),
+            has_windows,
+            status,
+            stop,
+        }
+    }
+
+    fn publish_list(&self, state: &mut State) {
         let plugins = state.installed.iter().flat_map(HashMap::keys);
         let built_ins = self.parts.built_ins.ids().iter().map(ToString::to_string);
         let by_module: Map<String, Value> = plugins
             .cloned()
             .chain(built_ins)
             .map(|module_id| {
-                let Switch { enabled, hidden } = state.switch(&module_id);
-                let switch = ModuleSwitch {
-                    built_in: self.is_built_in(&module_id),
-                    enabled,
-                    hidden,
-                    name: state.names.get(&module_id).cloned(),
-                };
-                (module_id, json!(switch))
+                let listed = json!(self.listed(state, &module_id));
+                (module_id, listed)
             })
             .collect();
         let by_module = Value::Object(by_module);
-        if state.published_switches != by_module {
+        if state.published_list != by_module {
             self.publish_modules(MODULES_FIELD, by_module.clone());
-            state.published_switches = by_module;
+            state.published_list = by_module;
         }
     }
 
@@ -1470,6 +1563,29 @@ impl ModuleLifecycle {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+}
+
+/// The interface, and for a clash the module that runs, that keep a module from running.
+fn obstacle(
+    state: &State,
+    module_id: &str,
+    stop_reason: Option<StopReason>,
+) -> (Option<String>, Option<String>) {
+    match (stop_reason, state.obstacles.get(module_id)) {
+        (
+            Some(StopReason::InterfaceClash),
+            Some(Obstacle::Clash {
+                interface,
+                other_module,
+                ..
+            }),
+        ) => (Some(interface.to_string()), Some(other_module.clone())),
+        (
+            Some(StopReason::InterfaceMissing | StopReason::AppTooOld),
+            Some(Obstacle::Missing { interface }),
+        ) => (Some(interface.to_string()), None),
+        _ => (None, None),
     }
 }
 
@@ -1641,6 +1757,7 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             InstalledPackage {
                 id,
+                version: read.manifest().version.to_string(),
                 path,
                 sha256: read.sha256().to_owned(),
             }
@@ -1733,8 +1850,21 @@ mod tests {
                 .expect("it hangs")
         }
 
-        fn switches(&self) -> Value {
+        fn listed(&self) -> Value {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
+        }
+
+        /// How the list says that a module does, with why it is stopped.
+        fn until_listed(&self, module_id: &str, status: &str, stop: &Value) {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let listed = &self.listed()[module_id];
+                if listed["status"] == json!(status) && listed["stop"] == *stop {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{module_id} is {listed}");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn forms(&self) -> Value {
@@ -2081,6 +2211,7 @@ defaultSize = { width = 480, height = 320 }
 
         let jingles = InstalledPackage {
             id: JINGLES.parse().unwrap(),
+            version: "1.0.0".to_owned(),
             path: "/plugins/jingles.slplugin".into(),
             sha256: "ab".repeat(32),
         };
@@ -2264,13 +2395,22 @@ defaultSize = { width = 480, height = 320 }
         rig.follow(&[("deck", DECK)]);
         rig.until("deck", RUNNING);
         rig.until_the_name_is_saved();
-        let switch = |built_in: bool, enabled, hidden| {
-            let name = (!built_in).then(|| json!({"en": "Jingles"}));
-            json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden, "name": name})
+        rig.until_listed(JINGLES, "running", &Value::Null);
+        let deck = |enabled, status| {
+            json!({
+                "builtIn": true, "enabled": enabled, "hidden": false, "name": null,
+                "version": null, "hasWindows": true, "status": status, "stop": null
+            })
+        };
+        let jingles = |hidden| {
+            json!({
+                "builtIn": false, "enabled": true, "hidden": hidden, "name": {"en": "Jingles"},
+                "version": "1.0.0", "hasWindows": true, "status": "running", "stop": null
+            })
         };
         assert_eq!(
-            rig.switches(),
-            json!({DECK: switch(true, true, false), JINGLES: switch(false, true, false)})
+            rig.listed(),
+            json!({DECK: deck(true, "running"), JINGLES: jingles(false)})
         );
 
         rig.lifecycle.set_enabled(DECK, false).unwrap();
@@ -2279,13 +2419,85 @@ defaultSize = { width = 480, height = 320 }
         rig.assert_is("deck", OFF);
         assert!(!rig.lifecycle.is_enabled(DECK));
         assert_eq!(
-            rig.switches(),
-            json!({DECK: switch(true, false, false), JINGLES: switch(false, true, true)})
+            rig.listed(),
+            json!({DECK: deck(false, "off"), JINGLES: jingles(true)})
         );
         assert_eq!(
             rig.lifecycle.set_enabled("com.alice.gone", false),
             Err(SwitchError::UnknownModule)
         );
+    }
+
+    #[test]
+    fn the_list_says_when_a_module_stopped_in_some_of_its_windows_and_loads_only_those_again() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a", "b"]);
+        rig.until_listed(JINGLES, "running", &Value::Null);
+        let crashed = |runs_on: bool| {
+            json!({
+                "reason": "crashed", "interface": null, "otherModule": null, "runsOn": runs_on
+            })
+        };
+
+        rig.tell("b", "trap").unwrap_err();
+        rig.until_listed(JINGLES, "stopped", &crashed(true));
+        rig.tell("a", "count").unwrap();
+        rig.lifecycle.load_again(JINGLES);
+
+        rig.until_listed(JINGLES, "running", &Value::Null);
+        rig.assert_is("b", RUNNING);
+        assert_eq!(rig.tell("a", "count"), Ok(json!(2)), "it ran on");
+
+        for id in ["a", "b"] {
+            rig.tell(id, "trap").unwrap_err();
+        }
+        rig.until_listed(JINGLES, "stopped", &crashed(false));
+        rig.lifecycle.load_again(JINGLES);
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+    }
+
+    #[test]
+    fn the_list_says_why_a_plugin_without_a_window_does_not_run() {
+        const LOGGER: &str = "com.alice.logger";
+        const PLAYER: &str = "com.alice.player";
+        let rig = Rig::new();
+        let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
+        let original = fs::read(&logger.path).unwrap();
+        fs::write(&logger.path, "another file").unwrap();
+        let needs = "[[requires]]\ninterface = \"com.bob:notes@1\"\naccess = \"read\"\n";
+        let player = rig.package(&manifest(PLAYER, "headless", needs), PEER_WASM);
+
+        rig.lifecycle.installed([logger.clone(), player]);
+
+        let stop = |reason, interface| json!({"reason": reason, "interface": interface, "otherModule": null, "runsOn": false});
+        rig.until_listed(LOGGER, "stopped", &stop("failed", Value::Null));
+        rig.until_listed(
+            PLAYER,
+            "stopped",
+            &stop("interfaceMissing", json!("com.bob:notes@1")),
+        );
+        assert_eq!(rig.listed()[PLAYER]["hasWindows"], json!(false));
+
+        fs::write(&logger.path, original).unwrap();
+        rig.lifecycle.load_again(LOGGER);
+        rig.until_listed(LOGGER, "running", &Value::Null);
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        rig.until_listed(LOGGER, "off", &Value::Null);
+    }
+
+    #[test]
+    fn a_plugin_that_is_not_in_any_window_runs_as_far_as_the_list_says() {
+        let rig = Rig::new();
+        rig.lifecycle.installed([rig.jingles()]);
+
+        rig.until_listed(JINGLES, "running", &Value::Null);
+
+        assert_eq!(rig.listed()[JINGLES]["hasWindows"], json!(true));
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.listed()[JINGLES]["hasWindows"], json!(false));
+        rig.follow(&[("a", JINGLES)]);
+        assert_eq!(rig.listed()[JINGLES]["hasWindows"], json!(true));
     }
 
     #[test]
@@ -2329,6 +2541,40 @@ defaultSize = { width = 480, height = 320 }
         rig.lifecycle.set_enabled(LOGGER, false).unwrap();
         assert_eq!(rig.state(LOGGER), None);
         assert_eq!(rig.tell(LOGGER, "count"), Err(CommandError::Unavailable));
+    }
+
+    #[test]
+    fn a_plugin_without_a_window_that_stopped_is_told_about_for_as_long_as_that_is_so() {
+        const LOGGER: &str = "com.alice.logger";
+        let rig = Rig::new();
+        let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
+        rig.lifecycle.installed([logger, rig.jingles()]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.until(LOGGER, RUNNING);
+        let stopped_runs = || rig.lifecycle.stopped_in_background();
+        assert_eq!(stopped_runs(), HashMap::new());
+
+        rig.tell("a", "trap").unwrap_err();
+        rig.until("a", stopped("crashed"));
+        assert_eq!(stopped_runs(), HashMap::new(), "its window says so");
+
+        rig.tell(LOGGER, "trap").unwrap_err();
+        rig.until(LOGGER, stopped("crashed"));
+        let first = stopped_runs();
+        assert!(first.contains_key(LOGGER), "{first:?}");
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        assert_eq!(stopped_runs(), HashMap::new());
+        rig.lifecycle.set_enabled(LOGGER, true).unwrap();
+        rig.until(LOGGER, stopped("crashed"));
+        assert_eq!(stopped_runs(), first);
+
+        rig.lifecycle.load_again(LOGGER);
+        rig.until(LOGGER, RUNNING);
+        assert_eq!(stopped_runs(), HashMap::new());
+        rig.tell(LOGGER, "trap").unwrap_err();
+        rig.until(LOGGER, stopped("crashed"));
+        assert_ne!(stopped_runs(), first, "it is another run");
     }
 
     #[test]

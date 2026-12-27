@@ -151,6 +151,7 @@ pub fn load_package(modules: &Arc<ModuleLifecycle>, path: &Path) -> Result<Strin
     let module_id = package.manifest().id.clone();
     modules.installed([InstalledPackage {
         id: module_id.clone(),
+        version: package.manifest().version.to_string(),
         path: path.to_owned(),
         sha256: package.sha256().to_owned(),
     }]);

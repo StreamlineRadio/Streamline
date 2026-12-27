@@ -24,6 +24,7 @@ mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+mod plugin_crashes;
 mod plugin_discovery;
 mod plugin_folder;
 mod plugin_installs;
@@ -223,12 +224,17 @@ fn main() {
         Arc::clone(&toasts),
         runtime.handle().clone(),
     );
+    runtime.spawn(plugin_crashes::tell(
+        Arc::clone(&module_lifecycle),
+        Arc::clone(&toasts),
+    ));
     let plugin_folder = Arc::new(PluginFolder {
         path: paths.plugin_drop_in(),
         installs: Arc::clone(&plugin_installs),
         toasts: Arc::clone(&toasts),
         db_writer: Arc::clone(&db_writer),
         tasks: runtime.handle().clone(),
+        messages: Mutex::default(),
     });
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));

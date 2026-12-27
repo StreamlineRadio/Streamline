@@ -74,6 +74,8 @@ pub enum Refusal {
     #[error("the module is in {} files of the folder, and only one of them may be there", files.len())]
     SameModule {
         module_id: ModuleId,
+        /// Of this file, in lowercase hex digits.
+        sha256: String,
         /// Every file of the folder with this module, this one too, by path. The candidates of
         /// the module share the list.
         files: Arc<[PathBuf]>,
@@ -228,6 +230,7 @@ fn judge(
                     return Err(Refusal::SameModule {
                         files: Arc::clone(files),
                         module_id: manifest.id,
+                        sha256,
                     });
                 }
                 let relation = relation(&manifest, installed);
@@ -582,7 +585,7 @@ kind = "headless"
         for candidate in [first, second] {
             assert!(matches!(
                 refusal(candidate),
-                Refusal::SameModule { module_id, files }
+                Refusal::SameModule { module_id, files, .. }
                     if module_id.as_str() == "com.alice.logger"
                         && **files == [one.clone(), two.clone()]
             ));

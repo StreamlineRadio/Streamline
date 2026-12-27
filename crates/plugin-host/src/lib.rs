@@ -67,9 +67,9 @@ pub use discovery::{
 };
 pub use install::{InstallError, Installer, PluginUpdate, VersionChange};
 pub use lifecycle::{
-    InstalledPackage, LifecycleParts, MODULE_INTERFACE, MODULES_INSTANCE, MODULES_INTERFACE,
-    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, RemoveError,
-    StopReason, SwitchError,
+    InstalledPackage, LifecycleParts, ListedModule, MODULE_INTERFACE, MODULES_INSTANCE,
+    MODULES_INTERFACE, ModuleLifecycle, ModuleState, ModuleStatus, ModuleStop, ModuleWindow,
+    RemoveError, StopReason, SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_messages::{MODULE_MESSAGES_INTERFACE, ModuleMessage, ModuleMessages};

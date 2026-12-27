@@ -203,6 +203,7 @@ impl Installer {
         };
         let installed = InstalledPackage {
             id,
+            version: package.manifest().version.to_string(),
             path,
             sha256: package.sha256().to_owned(),
         };
@@ -312,6 +313,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -701,6 +703,30 @@ mod tests {
             assert_eq!(shown["stopReason"], Value::Null);
             assert_eq!(rig.restart().can_run(LOGGER), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_version_that_crashes_while_it_is_tried_is_not_told_about_as_a_plugin_that_stopped() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.can_run(LOGGER).unwrap();
+        let is_done = AtomicBool::new(false);
+
+        let told = thread::scope(|scope| {
+            let told = scope.spawn(|| {
+                let mut told = false;
+                while !is_done.load(Ordering::Relaxed) {
+                    told |= !rig.lifecycle.stopped_in_background().is_empty();
+                }
+                told
+            });
+            rig.install(plugin(LOGGER, "2.0.0", TRAPS_AT_START))
+                .unwrap_err();
+            is_done.store(true, Ordering::Relaxed);
+            told.join().unwrap()
+        });
+
+        assert!(!told);
     }
 
     #[test]

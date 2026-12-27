@@ -2,18 +2,22 @@
 //! opens the install window. A message stays until the user does something with it. After that the
 //! file gets no other one, unless it changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use streamline_core::pool::JobHandle;
-use streamline_core::toasts::{Toast, ToastOutcome, Toasts};
+use streamline_core::toasts::{Toast, ToastId, ToastOutcome, Toasts};
 use streamline_db::{Connection, Writer, settings};
-use streamline_plugin_host::{Candidate, Discovery, PluginSource, Refusal, one_line};
+use streamline_plugin_host::{
+    Candidate, Discovery, PluginSource, Refusal, is_package_file, one_line,
+};
+use tauri::State;
 use tokio::runtime::Handle;
 
+use crate::plugin_discovery::PluginDiscovery;
 use crate::plugin_installs::{PluginInstalls, isolated};
 
 /// In the `settings` table.
@@ -28,6 +32,8 @@ pub struct PluginFolder {
     pub toasts: Arc<Toasts>,
     pub db_writer: Arc<Writer>,
     pub tasks: Handle,
+    /// The last one about each file, by its name.
+    pub messages: Mutex<HashMap<String, ToastId>>,
 }
 
 impl PluginFolder {
@@ -97,11 +103,29 @@ impl PluginFolder {
         }
     }
 
+    /// Opens the window that installs the file with this name. A name that isn't of a package in the
+    /// folder, such as one with a path in it, does nothing.
+    fn install(&self, file: &str) {
+        let entries = fs::read_dir(&self.path).into_iter().flatten().flatten();
+        let mut paths = entries.map(|entry| entry.path());
+        let is_asked_for =
+            |path: &PathBuf| is_package_file(path) && name(path).as_deref() == Some(file);
+        let Some(path) = paths.find(is_asked_for) else {
+            return;
+        };
+        // Its message would go on about a new file. The button on it does the same.
+        let message = lock(&self.messages).remove(file);
+        if !message.is_some_and(|toast_id| self.toasts.close(toast_id, true)) {
+            self.installs.open(path, PluginSource::DropIn);
+        }
+    }
+
     fn announce_file(self: &Arc<Self>, path: &Path, name: String, stamp: String) {
         let message = Toast::info("plugin_folder_new").param("file", isolated(&one_line(&name)));
-        let (_, answer) = self
+        let (toast_id, answer) = self
             .toasts
             .raise_with_action(message, "plugin_folder_install");
+        lock(&self.messages).insert(name.clone(), toast_id);
         let folder = Arc::clone(self);
         let path = path.to_owned();
         self.tasks.spawn(async move {
@@ -127,10 +151,47 @@ fn seen(conn: &Connection) -> Result<Files, streamline_db::Error> {
 
 /// Whether this very package is installed already, as it is after the user installed it from here.
 fn is_installed(candidate: &Candidate, found: &Discovery) -> bool {
-    candidate.outcome.as_ref().is_ok_and(|offer| {
-        let mut installed = found.installed.iter();
-        installed.any(|it| it.id == offer.manifest.id && it.sha256 == offer.sha256)
-    })
+    let (id, sha256) = match &candidate.outcome {
+        Ok(offer) => (&offer.manifest.id, &offer.sha256),
+        Err(Refusal::SameModule {
+            module_id, sha256, ..
+        }) => (module_id, sha256),
+        Err(_) => return false,
+    };
+    let mut installed = found.installed.iter();
+    installed.any(|it| it.id == *id && it.sha256 == *sha256)
+}
+
+/// The names of the files in the plugin folder that are not installed, also of those that can't be:
+/// the window that installs one says why.
+fn not_installed(found: &Discovery) -> Vec<String> {
+    let candidates = found.candidates.iter();
+    let others = candidates.filter(|candidate| !is_installed(candidate, found));
+    others.filter_map(|it| name(&it.path)).collect()
+}
+
+/// Looks in the plugin folder for what the user can still install from there.
+#[tauri::command]
+pub async fn plugin_folder_files(
+    discovery: State<'_, Arc<PluginDiscovery>>,
+) -> Result<Vec<String>, ()> {
+    let scan = discovery
+        .scan()
+        .map_err(|err| tracing::warn!(%err, "can't look for files in the plugin folder"))?;
+    let found = scan.join().await.map_err(|_| ())?;
+    Ok(found.as_ref().map(not_installed).unwrap_or_default())
+}
+
+/// Opens the window that installs this file of the plugin folder.
+#[tauri::command]
+pub async fn plugin_folder_install(
+    folder: State<'_, Arc<PluginFolder>>,
+    file: String,
+) -> Result<(), ()> {
+    let folder = Arc::clone(&folder);
+    tauri::async_runtime::spawn_blocking(move || folder.install(&file))
+        .await
+        .map_err(|_| ())
 }
 
 /// Every version of the plugin that the scan found in the folder.
@@ -158,6 +219,10 @@ fn stamp(path: &Path) -> Option<String> {
     let metadata = path.metadata().ok()?;
     let changed = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(format!("{}-{}", metadata.len(), changed.as_millis()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -194,6 +259,7 @@ mod tests {
                 toasts: Arc::clone(&rig.toasts),
                 db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
                 tasks: tauri::async_runtime::handle().inner().clone(),
+                messages: Mutex::default(),
             });
             App {
                 rig,
@@ -201,6 +267,10 @@ mod tests {
                 database,
                 drop_in,
             }
+        }
+
+        fn not_installed(&self) -> Vec<String> {
+            not_installed(&self.scan(&streamline_db::open(&self.database).unwrap()))
         }
 
         fn scan(&self, conn: &Connection) -> Discovery {
@@ -350,6 +420,79 @@ mod tests {
 
         assert_eq!(app.start(), ["changed.slplugin"]);
         assert!(!app.remembered().unwrap().contains("gone.slplugin"));
+    }
+
+    #[test]
+    fn the_files_that_are_not_installed_are_listed_with_another_version_of_an_installed_one() {
+        let app = App::new();
+        assert_eq!(app.not_installed(), [""; 0]);
+        for version in ["1.0.0", "2.0.0"] {
+            write_package(
+                &app.drop_in.join(format!("jingles-{version}.slplugin")),
+                JINGLES,
+                version,
+            );
+        }
+        fs::write(app.drop_in.join("broken.slplugin"), "half copied").unwrap();
+        fs::write(app.drop_in.join("notes.txt"), "no plugin").unwrap();
+        let everything = [
+            "broken.slplugin",
+            "jingles-1.0.0.slplugin",
+            "jingles-2.0.0.slplugin",
+        ];
+        assert_eq!(app.not_installed(), everything);
+
+        app.rig.install("1.0.0");
+
+        assert_eq!(app.not_installed(), [everything[0], everything[2]]);
+        assert_eq!(app.start(), [everything[0], everything[2]]);
+        app.rig.installs.remove(JINGLES, true).unwrap();
+        assert_eq!(app.not_installed(), everything);
+    }
+
+    #[test]
+    fn a_file_from_the_list_opens_the_window_and_its_message_goes() {
+        let app = App::new();
+        for name in ["a.slplugin", "b.slplugin"] {
+            write_package(&app.drop_in.join(name), JINGLES, "1.0.0");
+        }
+        app.start();
+        let before = app.remembered();
+
+        app.folder.install("b.slplugin");
+
+        let asking = app.rig.until("b.slplugin", "asking");
+        app.until_other_than(&before);
+        let [message] = &app.open()[..] else {
+            panic!("there is one message left");
+        };
+        let file = message["params"]["file"].as_str().unwrap();
+        assert!(file.contains("a.slplugin"), "{file}");
+        app.rig
+            .installs
+            .close(asking["id"].as_u64().unwrap() as u32);
+
+        app.folder.install("b.slplugin");
+        app.rig.until("b.slplugin", "asking");
+    }
+
+    #[test]
+    fn only_a_package_in_the_folder_itself_can_be_installed_from_the_list() {
+        let app = App::new();
+        app.rig.package("outside.slplugin", JINGLES, "1.0.0");
+        fs::write(app.drop_in.join("notes.txt"), "no plugin").unwrap();
+
+        for file in [
+            "../outside.slplugin",
+            "outside.slplugin",
+            "notes.txt",
+            "..",
+            "",
+        ] {
+            app.folder.install(file);
+            let shown = app.rig.field(crate::plugin_installs::INTERFACE);
+            assert_eq!(shown, Value::Null, "{file:?}");
+        }
     }
 
     #[test]

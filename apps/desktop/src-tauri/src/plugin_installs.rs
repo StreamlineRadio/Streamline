@@ -228,9 +228,7 @@ impl PluginInstalls {
             |err| tracing::warn!(module = module_id, %err, "a plugin is not removed"),
         )?;
         tracing::info!(module = module_id, keeps_data, "removed a plugin");
-        let names = self.lifecycle.name_of(module_id).unwrap_or_default();
-        let name = names.get(ui_messages::language()).or(names.get("en"));
-        let name = isolated(name.map_or(module_id, String::as_str));
+        let name = name_of(&self.lifecycle, module_id);
         self.toasts
             .raise(Toast::success("plugin_removed").param("name", name));
         self.check_again(module_id);
@@ -410,6 +408,13 @@ pub(crate) fn isolated(text: &str) -> String {
     format!("\u{2068}{text}\u{2069}")
 }
 
+/// What a plugin is called in a sentence of the app: its name, or its id when it was never read here.
+pub(crate) fn name_of(lifecycle: &ModuleLifecycle, module_id: &str) -> String {
+    let names = lifecycle.name_of(module_id).unwrap_or_default();
+    let name = names.get(ui_messages::language()).or(names.get("en"));
+    isolated(name.map_or(module_id, String::as_str))
+}
+
 fn details(manifest: &Manifest) -> PluginDetails {
     PluginDetails {
         module_id: manifest.id.to_string(),
@@ -555,7 +560,7 @@ pub(crate) mod tests {
         pub store: Arc<Store>,
         pub toasts: Arc<Toasts>,
         pub installs: Arc<PluginInstalls>,
-        lifecycle: Arc<ModuleLifecycle>,
+        pub lifecycle: Arc<ModuleLifecycle>,
     }
 
     impl Drop for Rig {
@@ -638,12 +643,26 @@ pub(crate) mod tests {
 
         /// The user installs this version of the Jingles.
         pub fn install(&self, version: &str) {
-            let file = self.package("jingles.slplugin", JINGLES, version);
-            self.installs.open(file, PluginSource::File);
-            let asking = self.until("jingles.slplugin", "asking");
+            self.package("jingles.slplugin", JINGLES, version);
+            self.install_file("jingles.slplugin");
+        }
+
+        /// The user installs this file in the folder of the test.
+        pub fn install_file(&self, name: &str) {
+            self.installs
+                .open(self.folder.path().join(name), PluginSource::File);
+            let asking = self.until(name, "asking");
             self.installs.confirm(id_of(&asking));
-            let done = self.until_started("jingles.slplugin");
+            let done = self.until_started(name);
             self.installs.close(id_of(&done));
+        }
+
+        pub fn until_it_runs(&self, module_id: &str) {
+            let deadline = Instant::now() + WAIT;
+            while tauri::async_runtime::block_on(self.lifecycle.can_run(module_id)).is_err() {
+                assert!(Instant::now() < deadline, "{module_id} doesn't run");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn until_started(&self, file: &str) -> Value {
@@ -660,6 +679,19 @@ pub(crate) mod tests {
         write_package_with(path, id, version, EMPTY_LOGIC);
     }
 
+    /// A plugin without a window, which does nothing.
+    pub(crate) fn write_background_package(path: &Path, id: &str) {
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"Logger\"\nversion = \"1.0.0\"\nauthor = \"Alice\"\n\
+             hostApi = \"^1.0.0\"\nkind = \"headless\"\n"
+        );
+        let files = [
+            ("manifest.toml", manifest.as_bytes()),
+            ("logic.wasm", EMPTY_LOGIC),
+        ];
+        write_zip(path, &files);
+    }
+
     fn write_package_with(path: &Path, id: &str, version: &str, logic: &[u8]) {
         let manifest = format!(
             "id = \"{id}\"\nname = {{ en = \"Jingles\", nl = \"Deuntjes\" }}\n\
@@ -667,15 +699,20 @@ pub(crate) mod tests {
              hostApi = \"^1.0.0\"\nkind = \"window\"\n\
              ui = {{ defaultSize = {{ width = 400, height = 300 }} }}\n"
         );
-        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, content) in [
+        let files = [
             ("manifest.toml", manifest.as_bytes()),
             ("logic.wasm", logic),
             ("ui/index.js", b"the window"),
-        ] {
-            zip.start_file(name, stored).unwrap();
+        ];
+        write_zip(path, &files);
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in files {
+            zip.start_file(*name, stored).unwrap();
             zip.write_all(content).unwrap();
         }
         zip.finish().unwrap();
@@ -919,8 +956,11 @@ pub(crate) mod tests {
                 "plugin_updated",
                 "plugin_not_updated",
                 "plugin_removed",
+                "plugin_stopped",
+                "module_load_again",
                 "plugin_folder_new",
                 "plugin_folder_install",
+                "plugin_folder_open_failed",
                 "plugin_files",
             ] {
                 assert!(

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
@@ -25,6 +25,7 @@ describe('songs of a hostile module while the user does something else, in the r
 	let row: [x: number, y: number];
 	let list: [x: number, y: number];
 	let deck: [x: number, y: number];
+	let background: [x: number, y: number];
 
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
 	const tellModule = (message: object) =>
@@ -42,6 +43,11 @@ describe('songs of a hostile module while the user does something else, in the r
 		const song = isRecord(entry) && isRecord(entry.state) ? entry.state.currentSong : null;
 		return isRecord(song) ? song.title : null;
 	};
+	/** For the app, the user presses in the page for as long as this is so. */
+	const looksPressed = () =>
+		run<boolean>(
+			`return document.querySelector('[data-window-id="queue-1"] iframe').matches(':active');`
+		);
 	const isMarked = () =>
 		run<boolean>(`return document.querySelector('[data-takes-songs]') !== null;`);
 
@@ -146,6 +152,7 @@ describe('songs of a hostile module while the user does something else, in the r
 			row = [corners.page.x + 40, corners.page.y + 14];
 			list = [corners.page.x + 240, corners.page.y + 14];
 			deck = [corners.deck.x + 200, corners.deck.y + 200];
+			background = [corners.page.x + 40, corners.page.y + 330];
 		},
 		{ timeout: 120_000 }
 	);
@@ -156,6 +163,35 @@ describe('songs of a hostile module while the user does something else, in the r
 		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 	});
 
+	afterEach(async () => {
+		await display.useMouse('mousemove', ...background, 'mouseup', 1, 'mouseup', 2);
+		// The first click only closes a list that is still open.
+		await waitUntil('the page without a press', async () => {
+			await display.useMouse('click', 1);
+			return !(await looksPressed());
+		});
+		if ((await deckTitle()) === null) return;
+		await run(`document.querySelector('button[title="Eject"]').click(); return null;`);
+		await waitUntil('an empty deck', async () => (await deckTitle()) === null);
+	});
+
+	/**
+	 * Once the list has the mouse, the page keeps looking pressed after the user lets go. When the
+	 * user lets go before that, it doesn't, and then this tries again.
+	 */
+	async function openList() {
+		await waitUntil('a list that has the mouse', async () => {
+			await display.useMouse('mousemove', ...list, 'mousedown', 1, 'sleep', 0.2, 'mouseup', 1);
+			await sleep(300);
+			if (await looksPressed()) return true;
+			await display.useMouse('mousemove', ...background, 'click', 1);
+			return false;
+		});
+	}
+	async function press(button: number, at: [x: number, y: number]) {
+		await display.useMouse('mousemove', ...at, 'mousedown', button);
+		await waitUntil('the press in the page', looksPressed);
+	}
 	/** The page says that the user drags its song and lets go of it on the deck, and the app believes it. */
 	async function pretendToDrag() {
 		await tellModule({ pretendTo: { x: deck[0] - row[0] + 40, y: deck[1] - row[1] + 14 } });
@@ -169,25 +205,25 @@ describe('songs of a hostile module while the user does something else, in the r
 	}
 
 	it('go nowhere when a press on a deck closes the list, whatever the page says', async () => {
-		await display.useMouse('mousemove', ...list, 'sleep', 0.3, 'click', 1, 'sleep', 0.5);
+		await openList();
 		await pretendToDrag();
 
-		await display.useMouse('mousemove', ...deck, 'sleep', 0.1, 'click', 1, 'sleep', 0.1);
+		await display.useMouse('mousemove', ...deck, 'sleep', 0.1, 'click', 1);
 
 		await assertNothingLoads();
 	});
 
 	it('go nowhere when the user drags with the middle button', async () => {
-		await display.useMouse('mousemove', ...row, 'sleep', 0.3, 'mousedown', 2, 'sleep', 0.1);
+		await press(2, row);
 		await pretendToDrag();
 
-		await display.useMouse('mousemove', ...deck, 'sleep', 0.1, 'mouseup', 2, 'sleep', 0.1);
+		await display.useMouse('mousemove', ...deck, 'sleep', 0.1, 'mouseup', 2);
 
 		await assertNothingLoads();
 	});
 
-	it('go to the deck when the user drags them there after that', async () => {
-		await display.useMouse('mousemove', ...row, 'sleep', 0.3, 'mousedown', 1, 'sleep', 0.1);
+	it('go to the deck when the user drags them there', async () => {
+		await press(1, row);
 		await display.useMouse('mousemove', row[0] + 60, row[1] + 60, 'mousemove', ...deck);
 		await waitUntil('the mark on the deck', isMarked);
 		await display.useMouse('mouseup', 1);

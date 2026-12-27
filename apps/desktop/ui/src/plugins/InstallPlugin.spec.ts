@@ -358,17 +358,13 @@ describe('InstallPlugin', () => {
 		);
 	});
 
-	it('cuts the long name of a maker in the sentence, with all of it in the title', () => {
-		const long = 'The Very Long Named Radio Foundation of Example Town and Surroundings';
-		renderWindow(fromAnotherMaker('newer', ` ${long} `, 'Alice'));
+	it('shows both makers whole, also when their names differ only at the end', () => {
+		const installed = 'Foundation for Community Radio in Example North';
+		const offered = 'Foundation for Community Radio in Example South';
+		renderWindow(fromAnotherMaker('newer', ` ${offered} `, installed));
 
-		const sentence = screen.getByText(/another maker/);
-		expect(sentence).toHaveTextContent(
-			'This version is from another maker: \u2068The Very Long Named Radio Foundation of…\u2069. Yours is from \u2068Alice\u2069.'
-		);
-		expect(sentence).toHaveAttribute(
-			'title',
-			`This version is from another maker: \u2068${long}\u2069. Yours is from \u2068Alice\u2069.`
+		expect(status()).toHaveTextContent(
+			`This version is from another maker: \u2068${offered}\u2069. Yours is from \u2068${installed}\u2069.`
 		);
 	});
 

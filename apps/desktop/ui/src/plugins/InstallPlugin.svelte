@@ -87,8 +87,6 @@
 	};
 	/** Shorter than this nobody reads a question. */
 	const MINIMUM_LOOK_MS = 500;
-	/** Of the name of a maker in a sentence, so two of them don't push the rest of the text away. */
-	const LONGEST_MAKER = 40;
 
 	const plugin = $derived(install.plugin);
 	const step = $derived(install.step);
@@ -99,16 +97,14 @@
 			update?.installedVersion ?? (step.kind === 'refused' ? step.installedVersion : null) ?? ''
 	});
 	/** For an update whose package names another maker than the installed one. */
-	const otherMaker = $derived.by(() => {
-		const installed = update?.installedAuthor;
-		if (!plugin || !installed) return null;
-		const sentence = (shown: (name: string) => string) =>
-			m.plugin_update_other_maker({
-				maker: isolated(shown(plugin.author.trim())),
-				installed: isolated(shown(installed))
-			});
-		return { text: sentence(cutShort), whole: sentence((name) => name) };
-	});
+	const otherMaker = $derived(
+		plugin && update?.installedAuthor
+			? m.plugin_update_other_maker({
+					maker: isolated(plugin.author.trim()),
+					installed: isolated(update.installedAuthor)
+				})
+			: null
+	);
 	/** The one refusal of an update that comes without a question. */
 	const breaksInterface = $derived(step.kind === 'refused' && step.reason === 'breaksInterface');
 	const title = $derived(
@@ -139,13 +135,6 @@
 	const hasAction = $derived(
 		canOpenWindow || ['checking', 'asking', 'installing'].includes(step.kind)
 	);
-
-	function cutShort(name: string) {
-		const characters = [...name];
-		return characters.length > LONGEST_MAKER
-			? `${characters.slice(0, LONGEST_MAKER - 1).join('')}…`
-			: name;
-	}
 
 	let windowFailed = $state(false);
 	let closeButton = $state<HTMLButtonElement>();
@@ -226,7 +215,7 @@
 				{/if}
 				<p class="text-base font-semibold">{updateQuestions[update.change](versions)}</p>
 				{#if otherMaker}
-					<p class="wrap-anywhere text-warning-300" title={otherMaker.whole}>{otherMaker.text}</p>
+					<p class="wrap-anywhere text-warning-300">{otherMaker}</p>
 				{/if}
 				{#if update.affected.length > 0}
 					<p class="text-warning-300">

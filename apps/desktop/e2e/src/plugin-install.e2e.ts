@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { launchAgain, startApp, type RunningApp } from './app.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packBackgroundModule, packModule } from './module-package.ts';
+import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 
 const JINGLES = 'com.example.jingles';
@@ -103,6 +104,7 @@ describe('installing a plugin', () => {
 			await writeFile(file('next.slplugin'), pack('com.example.next', '1.0.0'));
 			await writeFile(file('own-deck.slplugin'), pack('streamline.deck', '1.0.0'));
 			await writeFile(file('damaged.slplugin'), 'not a zip');
+			await writeFile(file('dropped-along.wav'), silentWav(1));
 			await writeFile(
 				file('background.slplugin'),
 				packBackgroundModule('test.background', 'Worker')
@@ -130,6 +132,30 @@ describe('installing a plugin', () => {
 		await press('Cancel');
 		await dialogIsGone();
 		assert.deepEqual(await copies(), []);
+	});
+
+	it('adds a song that is dropped along with a plugin, also where the window then opens', async () => {
+		const at = await run<{ x: number; y: number }>(
+			`const { left, right } = document.querySelector('[data-folder-tree]')
+				.closest('[data-window-id]').getBoundingClientRect();
+			return { x: Math.min(Math.max(innerWidth / 2, left + 40), right - 40), y: innerHeight / 2 };`
+		);
+
+		await app.inspect.call('drop_files', {
+			paths: [file('jingles.slplugin'), file('dropped-along.wav')],
+			at
+		});
+
+		await dialogSays('Installing a plugin is at your own risk.');
+		assert.ok(
+			await run<boolean>(
+				`return !!document.elementFromPoint(arguments[0].x, arguments[0].y).closest('[role="dialog"]');`,
+				at
+			)
+		);
+		await waitUntil('the song', async () => (await pageText()).includes('dropped-along'));
+		await press('Cancel');
+		await dialogIsGone();
 	});
 
 	it('asks about a file that is dropped on the window, installs it, and opens its window', async () => {
@@ -181,6 +207,7 @@ describe('installing a plugin', () => {
 
 		await dialogSays('Installing a plugin is at your own risk.');
 		assert.deepEqual(await copies(), [`${JINGLES}.slplugin`]);
+		assert.equal(await run<string>('return document.activeElement.innerText.trim();'), 'Cancel');
 		await press('Cancel');
 		await dialogIsGone();
 	});

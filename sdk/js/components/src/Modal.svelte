@@ -121,7 +121,8 @@
 		if (event.key === 'Escape') {
 			// In a page of a plugin, Streamline then knows that the key was for this dialog.
 			event.preventDefault();
-			onClose();
+			// A key that is held was for the dialog that was here before.
+			if (!event.repeat) onClose();
 		}
 		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
 		if (event.key === 'Tab' || event.code === 'Tab') keepTabInside(event, openDialog);
@@ -190,7 +191,13 @@
 							{title}
 						</span>
 					</div>
-					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
+					<!-- The second click of a double-click was for the dialog that was here before. -->
+					<IconButton
+						icon={faXmark}
+						title={m.modal_close()}
+						onclick={(event) => event.detail > 1 || onClose()}
+						size="xs"
+					/>
 				</div>
 
 				<div

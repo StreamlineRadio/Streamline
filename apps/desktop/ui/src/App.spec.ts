@@ -28,6 +28,7 @@ const {
 	windowDefaults,
 	windowDefaultsMerge,
 	deckSeek,
+	deckLoadFile,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -51,6 +52,7 @@ const {
 	windowDefaults: vi.fn(async () => ({})),
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
+	deckLoadFile: vi.fn(async () => null),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -76,7 +78,8 @@ vi.mock('./lib/bindings', () => ({
 		pluginInstallClose,
 		windowDefaults,
 		windowDefaultsMerge,
-		deckSeek
+		deckSeek,
+		deckLoadFile
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -1744,6 +1747,50 @@ describe('App', () => {
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
 		});
+
+		it.each([
+			['that window', install({ kind: 'asking' })],
+			['a question of the app', quitQuestion]
+		])(
+			'takes a dropped song to where the user dropped it, before %s covers it',
+			async (_, over) => {
+				layoutActive.mockResolvedValue(deckLayout);
+				const { container } = render(App);
+				await theStoreHas();
+				await vi.waitFor(() =>
+					expect(container.querySelector('[data-deck-window]')).not.toBeNull()
+				);
+				document.elementsFromPoint = () => [
+					document.querySelector('[data-modal]') ??
+						container.querySelector('[data-deck-window] div')!
+				];
+				const [{ onmessage }] = subscriptions[0];
+
+				onmessage([
+					{
+						kind: 'event',
+						epoch: 1,
+						seq: 1,
+						instance: 'host',
+						interface: 'streamline:file-drop@1',
+						event: 'dropped',
+						payload: { paths: ['/music/a.mp3'], x: 40, y: 30, shift: false }
+					},
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 2,
+						instance: over.instance,
+						interface: over.interface,
+						changes: over.state
+					}
+				]);
+
+				await screen.findByRole('dialog');
+				expect(deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.mp3', false);
+				deckLoadFile.mockClear();
+			}
+		);
 
 		it('goes away for a question of the app, and is back after it with the focus on Cancel', async () => {
 			render(App);

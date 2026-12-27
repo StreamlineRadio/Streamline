@@ -179,17 +179,18 @@ impl DroppedFiles {
         self.left();
         let (plugins, paths): (Vec<_>, Vec<_>) =
             paths.into_iter().partition(|path| is_package_file(path));
+        if !paths.is_empty() {
+            let names: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+            let payload = json!({"paths": names, "x": x, "y": y, "shift": shift});
+            self.set(paths);
+            if let Err(err) = self.store.emit("host", INTERFACE, "dropped", payload) {
+                tracing::error!(?err, "the drop did not reach the webview");
+            }
+        }
+        // Last, as this can put a window over `x`, `y`. The webview looks at what is there as soon as
+        // it hears of the drop, and it hears of everything in this order.
         if let Some(install) = self.install.get() {
             plugins.into_iter().for_each(install);
-        }
-        if paths.is_empty() {
-            return;
-        }
-        let names: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
-        let payload = json!({"paths": names, "x": x, "y": y, "shift": shift});
-        self.set(paths);
-        if let Err(err) = self.store.emit("host", INTERFACE, "dropped", payload) {
-            tracing::error!(?err, "the drop did not reach the webview");
         }
     }
 
@@ -348,6 +349,40 @@ mod tests {
             ["/a.slplugin", "/B.SLPLUGIN", "/c.slplugin"].map(PathBuf::from)
         );
         assert!(!dropped.contains(Path::new("/a.slplugin")));
+    }
+
+    #[test]
+    fn the_webview_hears_of_the_files_before_a_window_for_a_plugin_can_be_over_them() {
+        const WINDOW: &str = "test:window@1";
+        let store = Arc::new(Store::new(1));
+        store.register_interface(
+            WINDOW,
+            InterfaceSchema::new().field("open", FieldType::Bool),
+        );
+        let dropped = DroppedFiles::new(Arc::clone(&store));
+        dropped.install_with({
+            let store = Arc::clone(&store);
+            move |_| {
+                let changes = Map::from_iter([("open".to_owned(), true.into())]);
+                store.publish("host", WINDOW, changes).unwrap();
+            }
+        });
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+
+        let paths = ["/a.slplugin", "/music/a.mp3"].map(PathBuf::from);
+        dropped.dropped(paths.to_vec(), 1.0, 2.0, false);
+
+        let messages = tauri::async_runtime::block_on(subscription.messages());
+        let interfaces: Vec<_> = messages
+            .into_iter()
+            .filter_map(|message| match message {
+                StoreMessage::Event { interface, .. } | StoreMessage::Patch { interface, .. } => {
+                    Some(interface)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(interfaces, [INTERFACE, WINDOW]);
     }
 
     #[test]

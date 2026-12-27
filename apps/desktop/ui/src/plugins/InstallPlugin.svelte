@@ -79,7 +79,9 @@
 
 	let askedAt = 0;
 	$effect(() => {
-		if (isAsking) askedAt = performance.now();
+		if (!isAsking) return;
+		askedAt = performance.now();
+		closeButton?.focus();
 	});
 
 	$effect(() => {
@@ -95,13 +97,18 @@
 	// With several files the next one is in the same place at once, so what is left of a press on the
 	// window before it lands on this one: the second click of a double-click, or a key that is held.
 	const isLeftOver = (event: MouseEvent) => event.detail > 1;
+	const isTooSoon = () => isAsking && performance.now() - askedAt < MINIMUM_LOOK_MS;
 	function dropHeldKey(event: KeyboardEvent) {
 		if (event.repeat && event.key === 'Enter') event.preventDefault();
 	}
+	/** A press that does nothing would still take the focus, and then Enter installs the plugin. */
+	function keepFocus(event: MouseEvent) {
+		if (isLeftOver(event) || isTooSoon()) event.preventDefault();
+	}
 
 	async function act() {
+		if (isTooSoon()) return;
 		if (isAsking) {
-			if (performance.now() - askedAt < MINIMUM_LOOK_MS) return;
 			commands
 				.pluginInstallConfirm(install.id)
 				.catch((err) => console.warn('cannot install the plugin', err));
@@ -220,6 +227,7 @@
 					!hasAction && 'invisible'
 				]}
 				aria-disabled={!isAsking && !canOpenWindow}
+				onmousedown={keepFocus}
 				onclick={(event) => isLeftOver(event) || act()}
 				onkeydown={dropHeldKey}
 			>

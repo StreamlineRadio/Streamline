@@ -123,6 +123,26 @@ describe('InstallPlugin', () => {
 		expect(pluginInstallClose).not.toHaveBeenCalled();
 	});
 
+	it('puts the focus on Cancel when the question appears, also when Install had it before', async () => {
+		const { becomes } = renderWindow({ ...asking, step: { kind: 'checking' } });
+		button('Install')!.focus();
+
+		await becomes({ kind: 'asking' });
+
+		expect(button('Cancel')).toHaveFocus();
+	});
+
+	it('gives Install no focus for a press that does nothing', async () => {
+		renderWindow(asking);
+		// The browser moves the focus unless the press is prevented.
+		const takesFocus = (detail: number) => fireEvent.mouseDown(button('Install')!, { detail });
+
+		expect(await takesFocus(1)).toBe(false);
+		lookAtIt();
+		expect(await takesFocus(2)).toBe(false);
+		expect(await takesFocus(1)).toBe(true);
+	});
+
 	it.each(['Install', 'Cancel'])('does nothing for a key that is held down on %s', (name) => {
 		renderWindow(asking);
 		lookAtIt();

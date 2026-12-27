@@ -15,6 +15,7 @@ use crate::backend::Backend;
 use crate::block_ring::block_ring;
 use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
 use crate::collector::uncollected;
+use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use crate::engine::{Clock, Engine};
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
@@ -170,6 +171,44 @@ fn the_utility_nodes_do_not_allocate_also_when_a_ramp_goes_on_in_a_new_graph() {
         0
     );
     assert_eq!(*current.output(), [[0.5; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp() {
+    let mut crossfader = CrossfaderHandle::default();
+    let crossfader_graph = |crossfader: &CrossfaderHandle| {
+        let mut builder = GraphBuilder::new();
+        let input_a = builder.add(Constant(0.5));
+        let input_b = builder.add(Constant(0.25));
+        let output_node = builder.add(crossfader.node());
+        builder.connect_to_input(input_a, output_node, INPUT_A);
+        builder.connect_to_input(input_b, output_node, INPUT_B);
+        builder.compile(output_node).unwrap()
+    };
+    let mut current = Box::new(crossfader_graph(&crossfader));
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(crossfader_graph(&crossfader));
+
+    assert_eq!(
+        allocations_in(|| {
+            current.render();
+            for curve in [Curve::Linear, Curve::Cut, Curve::EqualPower] {
+                crossfader.set_curve(curve);
+                crossfader.set_position(-1.0);
+                current.render();
+                let next_frame = crossfader.frames_rendered();
+                crossfader.ramp_at(next_frame + 9, 1.0, Duration::from_millis(10));
+                crossfader.ramp_at(next_frame + 10, 1.0, Duration::from_millis(10));
+                current.render();
+                receiver.swap_in(&mut current);
+                for _ in 0..3 {
+                    current.render();
+                }
+            }
+        }),
+        0
+    );
+    assert_eq!(*current.output(), [[0.25; BLOCK_FRAMES]; CHANNELS]);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
@@ -86,6 +87,17 @@ fn main() {
     };
     let gains: Vec<GainHandle> = (0..NODES).map(|_| GainHandle::default()).collect();
     let gain_chain = || chain(|builder, index| builder.add(gains[index as usize].node()));
+    let mut crossfaders: Vec<CrossfaderHandle> =
+        (0..NODES).map(|_| CrossfaderHandle::default()).collect();
+    let crossfader_chain = |crossfaders: &[CrossfaderHandle]| {
+        let mut noise = None;
+        chain(|builder, index| {
+            let noise = *noise.get_or_insert_with(|| builder.add(Noise::new()));
+            let node = builder.add(crossfaders[index as usize].node());
+            builder.connect_to_input(noise, node, INPUT_B);
+            node
+        })
+    };
     let key = LiveKey::new(0.0);
     let cases = [
         (
@@ -102,6 +114,28 @@ fn main() {
             }),
         ),
         ("meter", block_time(chain(add_meter), |_| {})),
+        (
+            "crossfader",
+            block_time(crossfader_chain(&crossfaders), |_| {}),
+        ),
+        (
+            "crossfader, always in an equal-power ramp",
+            block_time(crossfader_chain(&crossfaders), |block| {
+                for crossfader in &crossfaders {
+                    crossfader.set_position(if block % 2 == 0 { -0.1 } else { 0.1 });
+                }
+            }),
+        ),
+        (
+            "crossfader, always in a scheduled linear ramp",
+            block_time(crossfader_chain(&crossfaders), |block| {
+                for crossfader in &mut crossfaders {
+                    crossfader.set_curve(Curve::Linear);
+                    let position = if block % 2 == 0 { -0.1 } else { 0.1 };
+                    crossfader.ramp_at(0, position, Duration::from_millis(10));
+                }
+            }),
+        ),
         (
             "bus that sets a live key",
             block_time(chain(|builder, _| builder.add(Shows(key.clone()))), |_| {}),

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
 /// Parameter changes ramp over 10 ms.
-const RAMP_FRAMES: u32 = SAMPLE_RATE / 100;
+pub(crate) const RAMP_FRAMES: u32 = SAMPLE_RATE / 100;
 
 /// A linear ramp to `end`. Its value is counted back from the end, so it lands on it exactly.
 #[derive(Clone, Copy)]
@@ -93,7 +93,7 @@ impl ParameterHandle {
 
     /// A new render side. The node of a graph built later takes one, and its first block goes on
     /// where the last block of the one before stopped, also in the middle of a ramp. When none
-    /// has rendered yet, it starts at the current target.
+    /// has rendered yet, it starts at the current target. Put it in one graph at a time, once.
     pub fn attach(&self) -> Parameter {
         Parameter {
             shared: Arc::clone(&self.shared),

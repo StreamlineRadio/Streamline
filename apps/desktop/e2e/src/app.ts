@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type AddressInfo, type Server } from 'node:net';
@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DISCOVERY_FILE, DevInspect } from './dev-inspect.ts';
+import { killGroup, liveLeaders } from './process-groups.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
@@ -107,28 +108,6 @@ const startError = (err: unknown, driverOutput: string): Error => {
 	return new (err instanceof TakenPortError ? TakenPortError : Error)(message, { cause: err });
 };
 
-const liveDrivers = new Set<ChildProcess>();
-
-const killGroup = (driverProcess: ChildProcess): void => {
-	if (driverProcess.pid === undefined) return;
-	try {
-		if (process.platform === 'win32') driverProcess.kill();
-		else process.kill(-driverProcess.pid, 'SIGTERM');
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
-	}
-};
-
-const killLiveDrivers = (): void => liveDrivers.forEach(killGroup);
-
-process.once('exit', killLiveDrivers);
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-	process.once(signal, () => {
-		killLiveDrivers();
-		process.kill(process.pid, signal);
-	});
-}
-
 /**
  * The driver is the leader of a process group of its own, with the native driver and the app in
  * it. Every stop kills the whole group, also when the driver itself has exited: tauri-driver exits
@@ -148,7 +127,7 @@ const spawnDriver = async (
 			detached: process.platform !== 'win32'
 		}
 	);
-	liveDrivers.add(driverProcess);
+	liveLeaders.add(driverProcess);
 	let output = '';
 	for (const stream of [driverProcess.stdout, driverProcess.stderr]) {
 		stream.on('data', (chunk) => (output = (output + chunk).slice(-OUTPUT_KEPT_CHARS)));
@@ -179,7 +158,7 @@ const spawnDriver = async (
 	const stop = async () => {
 		killGroup(driverProcess);
 		await exited;
-		liveDrivers.delete(driverProcess);
+		liveLeaders.delete(driverProcess);
 	};
 	const url = `http://127.0.0.1:${port}`;
 	// Another run may have taken a port since twoFreePorts found it free. Then ours exits, or says so,
@@ -187,7 +166,7 @@ const spawnDriver = async (
 	// outlive the first answer by SETTLE_MS.
 	const ready = waitUntil('tauri-driver', async () => {
 		// A stopped driver ends the polls, which would keep the test file running.
-		if (!liveDrivers.has(driverProcess)) return true;
+		if (!liveLeaders.has(driverProcess)) return true;
 		const response = await fetch(`${url}/status`, { signal: AbortSignal.timeout(2000) });
 		return response.ok && !hasExited;
 	});

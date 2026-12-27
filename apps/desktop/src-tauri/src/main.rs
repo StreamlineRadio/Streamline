@@ -7,6 +7,8 @@ mod decks;
 mod encoder_commands;
 mod encoder_configs;
 mod file_drop;
+#[cfg(target_os = "linux")]
+mod file_type;
 mod first_run;
 #[cfg(target_os = "linux")]
 mod graphics;
@@ -458,6 +460,8 @@ fn main() {
                 plugin_installs_at_start.remove_unused();
                 take_launch(&Handover::of_this_process());
             });
+            #[cfg(target_os = "linux")]
+            file_type::register_app_image(app);
             let database = app.state::<AppPaths>().db();
             match plugin_discovery_at_start.scan() {
                 Ok(scan) => {

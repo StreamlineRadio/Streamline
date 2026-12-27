@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use streamline_core::appimage::AppImage;
 use streamline_core::settings::{self, SettingKey, SettingValue};
 
 const DISABLE_VARIABLE: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
@@ -72,14 +73,19 @@ fn restart_command(program: PathBuf, mut arguments: impl Iterator<Item = OsStrin
 /// Opens a page or folder with the program the system picks, like the opener plugin does, but
 /// without the variable and the mark of the app in that program's environment. Otherwise a
 /// browser or a file manager that starts here runs with the DMABUF renderer off, and a Streamline
-/// started from it takes the value for the user's. A variable of the user stays in.
+/// started from it takes the value for the user's. A variable of the user stays in. From an
+/// AppImage it doesn't get the variables of that either.
 ///
 /// The first launcher that takes the target wins. One that fails within a quarter of a second,
 /// or isn't there, gives way to the next. One that is still busy after that has taken it.
 pub fn open(target: impl AsRef<OsStr>) -> io::Result<()> {
+    let app_image = AppImage::of_this_process();
     let own_value = std::env::var_os(OWN_MARKER).is_some();
     let mut failure = io::Error::new(io::ErrorKind::NotFound, "no program to open it with");
     for mut launcher in ::open::commands(target) {
+        if let Some(app_image) = &app_image {
+            app_image.leave(&mut launcher);
+        }
         if own_value {
             launcher.env_remove(DISABLE_VARIABLE).env_remove(OWN_MARKER);
         }
@@ -124,6 +130,8 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    use base64::Engine;
+    use base64::prelude::BASE64_STANDARD;
     use streamline_core::settings::SettingKey;
     use tempfile::TempDir;
 
@@ -177,6 +185,14 @@ mod tests {
         variable: Option<&str>,
         launchers: Option<&Path>,
     ) -> Vec<String> {
+        said_by(probe_command(db_path, variable, launchers))
+    }
+
+    fn probe_command(
+        db_path: &OsString,
+        variable: Option<&str>,
+        launchers: Option<&Path>,
+    ) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", PROBE_TEST, "--nocapture", "--test-threads=1"])
@@ -189,6 +205,10 @@ mod tests {
         if let Some(dir) = launchers {
             command.env(PROBE_OPEN, "1").env("PATH", dir);
         }
+        command
+    }
+
+    fn said_by(mut command: Command) -> Vec<String> {
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -366,6 +386,40 @@ mod tests {
             "{environment:?}"
         );
         assert!(!environment.iter().any(|line| line.starts_with(OWN_MARKER)));
+    }
+
+    /// With the variables that `tools/appimage/AppRun` sets, and the folder of this test program as
+    /// the one of the AppImage.
+    #[test]
+    fn what_an_appimage_opens_gets_the_environment_and_the_folder_of_the_user() {
+        let (_db_dir, db_path) = database(Some(false));
+        let launchers = launchers(&[("xdg-open", "exit 0")]);
+        let home = tempfile::tempdir().unwrap();
+        let host_environment = format!("PATH={}\0OF_THE_USER=1\0", launchers.path().display());
+        let test_program = std::env::current_exe().unwrap();
+        let mut probe = probe_command(&db_path, None, Some(launchers.path()));
+        probe
+            .env("APPDIR", test_program.parent().unwrap())
+            .env("OWD", home.path())
+            .env(
+                "STREAMLINE_HOST_ENVIRONMENT",
+                BASE64_STANDARD.encode(host_environment),
+            )
+            .env("LD_LIBRARY_PATH", "/of/the/appimage");
+
+        assert_eq!(said_by(probe)[2], "open ok");
+
+        let environment = environment_of(&launchers, "xdg-open");
+        // The shell of the stand-in adds PWD, and some shells SHLVL and `_`.
+        assert!(environment.contains(&"OF_THE_USER=1".to_owned()));
+        let folder = home.path().canonicalize().unwrap();
+        assert!(environment.contains(&format!("PWD={}", folder.display())));
+        for name in ["APPDIR", "OWD", "STREAMLINE_", "LD_LIBRARY_PATH", "WEBKIT_"] {
+            assert!(
+                !environment.iter().any(|line| line.starts_with(name)),
+                "{name}: {environment:?}"
+            );
+        }
     }
 
     #[test]

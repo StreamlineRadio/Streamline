@@ -87,7 +87,9 @@ pub fn is_windows_device(name: &str) -> bool {
         name.strip_prefix(port)
             .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
     };
-    matches!(name, "con" | "prn" | "aux" | "nul") || is_port("com") || is_port("lpt")
+    matches!(name, "con" | "conin$" | "conout$" | "prn" | "aux" | "nul")
+        || is_port("com")
+        || is_port("lpt")
 }
 
 #[cfg(test)]

@@ -9,9 +9,10 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag};
 
 use crate::ReadGate;
-use crate::changed_file::ChangedFile;
+use crate::changed_file::{ChangedFile, read_at};
+use crate::comment_count::has_too_many_comments;
 use crate::gated_file::GatedFile;
-use crate::id3v2::{WithoutChapters, without_compressed_frames};
+use crate::id3v2::{Id3v2Tag, WithoutChapters, id3v2_tags, with_readable_tags};
 use crate::song_length::find_length;
 
 /// Tags and audio properties of one file, shaped like the `songs` columns.
@@ -94,13 +95,20 @@ pub(crate) fn metadata_of(path: &Path, file: io::Result<impl Read + Seek>) -> Me
 }
 
 /// Finds out what kind of file it is, by its bytes and else by its name, to read its tags with
-/// `options`. Compressed ID3v2 frames and chapters are left out.
+/// `options`. Compressed ID3v2 frames and chapters are left out. This fails, or the read of the tags
+/// does, when they have more entries than a normal file.
 pub(crate) fn probe<File: Read + Seek>(
     path: &Path,
-    file: File,
+    mut file: File,
     options: ParseOptions,
 ) -> io::Result<Probe<BufReader<WithoutChapters<ChangedFile<File>>>>> {
-    let file = BufReader::new(WithoutChapters::new(without_compressed_frames(file)?));
+    let tags = id3v2_tags(&mut file).unwrap_or_default();
+    if has_too_many_comments(&mut file, tags.last().map_or(0, Id3v2Tag::end)) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let has_chunks = read_at(&mut file, 0).is_ok_and(|start| [*b"RIFF", *b"FORM"].contains(&start));
+    let file = with_readable_tags(file, &tags)?;
+    let file = BufReader::new(WithoutChapters::new(file, has_chunks));
     let probe = match FileType::from_path(path) {
         Some(file_type) => Probe::with_file_type(file, file_type),
         None => Probe::new(file),

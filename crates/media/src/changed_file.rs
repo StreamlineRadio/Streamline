@@ -1,7 +1,7 @@
 //! A file that a reader sees with some of its bytes changed, to keep the reader from a part of it.
 //! The file itself stays as it is, and so do the positions in it.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use symphonia::core::io::MediaSource;
 
@@ -48,7 +48,7 @@ impl<File: Seek> Seek for ChangedFile<File> {
     }
 }
 
-impl MediaSource for ChangedFile<Box<dyn MediaSource>> {
+impl<File: MediaSource> MediaSource for ChangedFile<File> {
     fn is_seekable(&self) -> bool {
         self.file.is_seekable()
     }
@@ -67,4 +67,35 @@ pub(crate) fn read_at<const LENGTH: usize>(
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Reads the headers of a file one after the other, for finding out what to change. The steps
+/// between them can be small, so it reads ahead.
+pub(crate) struct Headers<File> {
+    file: BufReader<File>,
+    position: u64,
+}
+
+impl<File: Read + Seek> Headers<File> {
+    pub(crate) fn new(mut file: File) -> io::Result<Self> {
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            file: BufReader::new(file),
+            position: 0,
+        })
+    }
+
+    pub(crate) fn read_at<const LENGTH: usize>(&mut self, at: u64) -> io::Result<[u8; LENGTH]> {
+        let mut bytes = [0; LENGTH];
+        self.fill_at(at, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn fill_at(&mut self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.file.seek_relative(at as i64 - self.position as i64)?;
+        self.position = at;
+        self.file.read_exact(bytes)?;
+        self.position += bytes.len() as u64;
+        Ok(())
+    }
 }

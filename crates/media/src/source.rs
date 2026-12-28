@@ -17,12 +17,13 @@ use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
+use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
 use symphonia_adapter_libopus::OpusDecoder;
 
 use crate::end_tags::without_end_tags;
+use crate::hidden_tags::WithoutTags;
 use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::skipped_tag::SkippedTag;
-use crate::tag_pictures::without_pictures;
 use crate::vorbis_header::has_normal_codebooks;
 use crate::{LoadError, SeekMode};
 
@@ -637,11 +638,15 @@ fn codecs() -> &'static CodecRegistry {
     &CODECS
 }
 
-/// Symphonia's readers, which pass over ID3v2 tags.
+/// Symphonia's readers, which pass over the tags of a file.
 fn formats() -> &'static Probe {
     static FORMATS: LazyLock<Probe> = LazyLock::new(|| {
         let mut probe = Probe::new();
         probe.register_metadata_at_tier::<SkippedTag<'_>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<FlacReader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<IsoMp4Reader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<OggReader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<WavReader<'_>>>(Tier::Preferred);
         symphonia::default::register_enabled_formats(&mut probe);
         probe
     });
@@ -666,8 +671,8 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream without the pictures in its tags, with a check that it has bytes. A FLAC
-/// file ends where a tag at its end starts.
+/// A file's media stream, with a check that it has bytes. A FLAC file ends where a tag at its end
+/// starts.
 fn start_reading(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
@@ -681,7 +686,6 @@ fn start_reading(
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
         media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
     }
-    media = without_pictures(media).map_err(|err| LoadError::Io(err.kind()))?;
     let read_error = ReadError::default();
     let stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     Ok((stream, read_error))

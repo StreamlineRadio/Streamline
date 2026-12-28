@@ -7,16 +7,19 @@ mod cache_file;
 #[cfg(windows)]
 mod cancel_calls;
 mod changed_file;
+mod comment_count;
 mod cover_art;
 mod cue_points;
 mod deck;
 mod end_tags;
 mod engine_format;
 mod gated_file;
+mod hidden_tags;
 mod id3v2;
 mod load_error;
 mod loudness;
 mod metadata;
+mod ogg_comments;
 mod peaks;
 mod read_gate;
 mod seek_points;
@@ -24,7 +27,6 @@ mod skipped_tag;
 mod song_file;
 mod song_length;
 mod source;
-mod tag_pictures;
 #[cfg(test)]
 mod test_files;
 mod thumbnails;

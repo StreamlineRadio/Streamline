@@ -42,28 +42,41 @@ pub fn read_pages(bytes: &[u8]) -> Vec<Page> {
     pages
 }
 
+/// Packets that don't fit in their page go on in more pages, for a file with one stream.
 pub fn write_pages(pages: &[Page]) -> Vec<u8> {
+    const CONTINUED: u8 = 1;
     let mut bytes = Vec::new();
+    let mut more_pages = 0;
     for page in pages {
-        let mut lacing = Vec::new();
+        let mut lacing: Vec<u8> = Vec::new();
         for packet in &page.packets {
             lacing.extend(std::iter::repeat_n(255, packet.len() / 255));
             lacing.push((packet.len() % 255) as u8);
         }
-        let mut written = b"OggS\0".to_vec();
-        written.push(page.header_type);
-        written.extend_from_slice(&page.granule.to_le_bytes());
-        written.extend_from_slice(&page.serial.to_le_bytes());
-        written.extend_from_slice(&page.sequence.to_le_bytes());
-        written.extend_from_slice(&[0; 4]);
-        written.push(lacing.len() as u8);
-        written.extend_from_slice(&lacing);
-        for packet in &page.packets {
-            written.extend_from_slice(packet);
+        let content = page.packets.concat();
+        let mut content = content.as_slice();
+        let mut header_type = page.header_type;
+        for (part, lacing) in lacing.chunks(255).enumerate() {
+            more_pages += u32::from(part > 0);
+            let mut written = b"OggS\0".to_vec();
+            written.push(header_type);
+            written.extend_from_slice(&page.granule.to_le_bytes());
+            written.extend_from_slice(&page.serial.to_le_bytes());
+            written.extend_from_slice(&(page.sequence + more_pages).to_le_bytes());
+            written.extend_from_slice(&[0; 4]);
+            written.push(lacing.len() as u8);
+            written.extend_from_slice(lacing);
+            let length = lacing.iter().copied().map(usize::from).sum();
+            written.extend_from_slice(content.split_off(..length).unwrap());
+            let checksum = checksum(&written);
+            written[22..26].copy_from_slice(&checksum.to_le_bytes());
+            bytes.extend_from_slice(&written);
+            header_type = if lacing.ends_with(&[255]) {
+                page.header_type | CONTINUED
+            } else {
+                page.header_type
+            };
         }
-        let checksum = checksum(&written);
-        written[22..26].copy_from_slice(&checksum.to_le_bytes());
-        bytes.extend_from_slice(&written);
     }
     bytes
 }

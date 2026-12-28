@@ -3,6 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::changed_file::{Change, ChangedFile, read_at};
+use crate::comment_count::MAX_ENTRIES;
 
 pub(crate) const HEADER_BYTES: u64 = 10;
 const FRAME_HEADER_BYTES: u64 = 10;
@@ -23,6 +24,10 @@ const MAX_JUNK: u64 = 1024;
 
 /// How many chapters keep their name in a tag when it isn't certain where its frames start.
 const MAX_CHAPTERS: usize = 20;
+
+/// How much the tag reader reads at most, which is a limit for damaged files. It passes over the
+/// audio, so a normal file takes far less.
+const MAX_BYTES_READ: u64 = 512 * 1024 * 1024;
 
 /// How far the tag reader can go past the end of an ID3v2.3 tag with an unsynchronised extended
 /// header. It reads ahead for that header, and loses what it read.
@@ -117,21 +122,31 @@ fn synchsafe(bytes: [u8; 4]) -> u64 {
         .fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F))
 }
 
-/// `file`, whose reader passes over the compressed frames in its ID3v2 tags. We read none of
-/// those, and without this the tag reader leaves out the whole tag. A file that fails to read here
-/// is used as it is, and only a failure to go back to its start fails this.
-pub(crate) fn without_compressed_frames<File: Read + Seek>(
+/// `file`, which starts with `tags`, with two things changed in them that keep the tag reader from
+/// the rest. It would leave out a tag with compressed frames, and we read none of those, so it
+/// passes over them. And it skips a footer wherever a tag says that it has one, so a tag without
+/// says that too. A file that fails to read here is used as it is, and only a failure to go back to
+/// its start fails this.
+pub(crate) fn with_readable_tags<File: Read + Seek>(
     mut file: File,
+    tags: &[Id3v2Tag],
 ) -> io::Result<ChangedFile<File>> {
-    let changes = rename_compressed_frames(&mut file).unwrap_or_default();
+    let mut changes = rename_compressed_frames(&mut file, tags).unwrap_or_default();
+    let without_footer = tags
+        .iter()
+        .filter(|tag| tag.may_have_footer() && tag.footer_bytes == 0);
+    changes.extend(without_footer.map(|tag| (tag.at + 5, tag.flags & !HAS_FOOTER)));
     ChangedFile::new(file, changes)
 }
 
 /// Gives the compressed frames a name that no frame can have. The tag reader skips such a frame.
-fn rename_compressed_frames(file: &mut (impl Read + Seek)) -> io::Result<Vec<Change>> {
+fn rename_compressed_frames(
+    file: &mut (impl Read + Seek),
+    tags: &[Id3v2Tag],
+) -> io::Result<Vec<Change>> {
     let mut changes = Vec::new();
     let mut frames = 0;
-    for tag in id3v2_tags(file)? {
+    for tag in tags {
         // The bytes of these tags are not where the sizes of the frames say.
         let compressed = match (tag.version, tag.flags & (UNSYNCHRONISED | EXTENDED_HEADER)) {
             (3, 0) => 0x80,
@@ -159,8 +174,13 @@ fn rename_compressed_frames(file: &mut (impl Read + Seek)) -> io::Result<Vec<Cha
 /// of their own, and a damaged tag can have any number of them. We read neither, so they get a name
 /// that no frame can have, and the tag reader skips such a frame. Every tag that is read is looked
 /// at, wherever it is in the file, and nothing outside of the tags changes.
+///
+/// It fails to read when more than [`MAX_ENTRIES`] frames or other entries in tags went by, or
+/// [`MAX_BYTES_READ`]. FLAC and Ogg comments are counted before, see `comment_count`.
 pub(crate) struct WithoutChapters<File> {
     file: File,
+    /// It is a WAV or AIFF file.
+    has_chunks: bool,
     position: u64,
     /// The last 16 bytes, as one number because an array makes the whole read take 4 times as long.
     last_bytes: u128,
@@ -170,37 +190,79 @@ pub(crate) struct WithoutChapters<File> {
     frames: Option<Frames>,
     /// The names of chapters so far, in a tag without `frames`. A text can have one as well.
     chapters: usize,
+    /// In all ID3v2 tags together.
+    frame_count: u64,
+    /// In all other tags together.
+    entry_count: u64,
+    /// How many bytes it takes to the end of the item count of an APE tag.
+    item_count_in: u8,
+    bytes_read: u64,
 }
 
 impl<File> WithoutChapters<File> {
-    pub(crate) fn new(file: File) -> Self {
+    pub(crate) fn new(file: File, has_chunks: bool) -> Self {
         Self {
             file,
+            has_chunks,
             position: 0,
             last_bytes: 0,
             left: 0,
             frames: None,
             chapters: 0,
+            frame_count: 0,
+            entry_count: 0,
+            item_count_in: 0,
+            bytes_read: 0,
         }
     }
 
     /// What the tag reader gets for the next byte of a tag.
-    fn in_tag(&mut self, byte: u8) -> u8 {
-        let [.., first, second, before] = self.last_bytes.to_be_bytes();
-        let ends_name_to_change = match &mut self.frames {
-            Some(frames) => frames.ends_name_to_change(byte, before),
+    fn in_tag(&mut self, byte: u8, last_bytes: u128) -> u8 {
+        let [.., first, second, before] = last_bytes.to_be_bytes();
+        let must_be_skipped = match &mut self.frames {
+            Some(frames) => match frames.ends_name(byte, before) {
+                Some(Name::MustBeSkipped) => true,
+                Some(Name::IsRead) => {
+                    self.frame_count += 1;
+                    false
+                }
+                None => false,
+            },
             None => {
+                // In every version, the size after a name starts with this unless the frame is large.
+                let ends_name = byte & 0x7F == 0 && is_name([first, second, before]);
+                self.frame_count += u64::from(ends_name);
                 let is_chapter = is_chapter(&[first, second, before, byte]);
                 self.chapters += usize::from(is_chapter);
                 is_chapter && self.chapters > MAX_CHAPTERS
             }
         };
-        if ends_name_to_change { b' ' } else { byte }
+        if must_be_skipped { b' ' } else { byte }
+    }
+
+    /// Counts what can be an entry in a tag that isn't ID3v2, up to the last one of `last_bytes`.
+    fn count_entries(&mut self, last_bytes: u64) {
+        const APE_START: u64 = u64::from_be_bytes(*b"APETAGEX");
+        const MP4_ENTRY: u32 = u32::from_be_bytes(*b"data");
+        if self.item_count_in > 0 {
+            self.item_count_in -= 1;
+            if self.item_count_in == 0 {
+                self.entry_count += u64::from((last_bytes as u32).swap_bytes());
+            }
+        }
+        if last_bytes == APE_START {
+            // Its version and size come before the count.
+            self.item_count_in = 12;
+        }
+        if last_bytes as u32 == MP4_ENTRY || self.has_chunks && starts_chunk(last_bytes) {
+            self.entry_count += 1;
+        }
     }
 
     fn enter(&mut self, tag: &Id3v2Tag) {
-        let has_extended_header = tag.flags & EXTENDED_HEADER != 0;
-        let unsynchronised = tag.version == 3 && tag.flags & UNSYNCHRONISED != 0;
+        // In version 2.2, the flag means something else.
+        let has_extended_header = tag.version > 2 && tag.flags & EXTENDED_HEADER != 0;
+        let unsynchronised = tag.version < 4 && tag.flags & UNSYNCHRONISED != 0;
         let reader_loses_its_place = has_extended_header && unsynchronised;
         if self.left == 0 {
             self.chapters = 0;
@@ -228,19 +290,25 @@ impl<File: Read> Read for WithoutChapters<File> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.file.read(buffer)?;
         self.position += read as u64;
+        // In `self` it makes this loop slower.
+        let mut last_bytes = self.last_bytes;
         for byte in &mut buffer[..read] {
             if self.left > 0 {
                 self.left -= 1;
-                *byte = self.in_tag(*byte);
+                *byte = self.in_tag(*byte, last_bytes);
             }
-            self.last_bytes = self.last_bytes << 8 | u128::from(*byte);
-            let [_, _, _, _, _, _, header @ ..] = self.last_bytes.to_be_bytes();
-            if let Some(tag) = Id3v2Tag::from_header(0, header)
-                // The tag reader refuses chapters in version 2.2.
-                && tag.version > 2
-            {
+            last_bytes = last_bytes << 8 | u128::from(*byte);
+            self.count_entries(last_bytes as u64);
+            let [_, _, _, _, _, _, header @ ..] = last_bytes.to_be_bytes();
+            if let Some(tag) = Id3v2Tag::from_header(0, header) {
                 self.enter(&tag);
             }
+        }
+        self.last_bytes = last_bytes;
+        self.bytes_read += read as u64;
+        if self.frame_count.max(self.entry_count) > MAX_ENTRIES || self.bytes_read > MAX_BYTES_READ
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(read)
     }
@@ -253,6 +321,7 @@ impl<File: Seek> Seek for WithoutChapters<File> {
             self.position = position;
             self.last_bytes = 0;
             self.left = 0;
+            self.item_count_in = 0;
         }
         Ok(position)
     }
@@ -269,19 +338,33 @@ struct Frames {
     content_left: u64,
 }
 
+/// The name of a frame, and what the tag reader does with the frame.
+enum Name {
+    IsRead,
+    MustBeSkipped,
+}
+
 impl Frames {
-    /// Takes the next byte of the tag, and `before`, the one before it. Says whether it is the last
-    /// one of the name of a frame that the tag reader must skip.
-    fn ends_name_to_change(&mut self, byte: u8, before: u8) -> bool {
+    /// Takes the next byte of the tag, and `before`, the one before it. Says so when it is the last
+    /// one of the name of a frame.
+    fn ends_name(&mut self, byte: u8, before: u8) -> Option<Name> {
         if self.unsynchronised && before == 0xFF && byte == 0 {
-            return false;
+            return None;
         }
         if self.content_left > 0 {
             self.content_left -= 1;
-            return false;
+            return None;
         }
         self.header.push(byte);
         match *self.header.as_slice() {
+            // The tag reader refuses chapters in version 2.2.
+            [n0, n1, n2] if self.version == 2 => is_name([n0, n1, n2]).then_some(Name::IsRead),
+            [_, _, _, s0, s1, s2] if self.version == 2 => {
+                self.content_left = u64::from(u32::from_be_bytes([0, s0, s1, s2]));
+                self.header.clear();
+                None
+            }
+            _ if self.version == 2 => None,
             [s0, s1, s2, s3] if self.in_extended_header => {
                 let size = frame_size(self.version, [s0, s1, s2, s3]);
                 // From version 2.4 on, the size counts itself.
@@ -292,17 +375,37 @@ impl Frames {
                 };
                 self.in_extended_header = false;
                 self.header.clear();
-                false
+                None
             }
-            [n0, n1, n2, n3] => must_be_skipped(&[n0, n1, n2, n3]),
+            [n0, n1, n2, n3] if must_be_skipped(&[n0, n1, n2, n3]) => Some(Name::MustBeSkipped),
+            [n0, n1, n2, _] => is_name([n0, n1, n2]).then_some(Name::IsRead),
             [_, _, _, _, s0, s1, s2, s3, _, _] => {
                 self.content_left = frame_size(self.version, [s0, s1, s2, s3]);
                 self.header.clear();
-                false
+                None
             }
-            _ => false,
+            _ => None,
         }
     }
+}
+
+/// Whether the name of a frame can start with these bytes. All that comes after the frames is zeros.
+fn is_name(start: [u8; 3]) -> bool {
+    start
+        .iter()
+        .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9'))
+}
+
+/// Whether these 8 bytes can be the start of a chunk in a WAV or AIFF file: a name of four characters
+/// and then a size, of which half is 0 unless the chunk is large.
+fn starts_chunk(bytes: u64) -> bool {
+    let name = (bytes >> 32) as u32;
+    let size = bytes as u32;
+    (size >> 16 == 0 || size & 0xFFFF == 0)
+        && name
+            .to_be_bytes()
+            .iter()
+            .all(|byte| matches!(byte, b' '..=b'~'))
 }
 
 fn is_chapter(name: &[u8; 4]) -> bool {
@@ -347,7 +450,7 @@ mod tests {
     #[track_caller]
     fn assert_read_as(file: &[u8], expected: &[u8]) {
         for bytes_per_read in [1, 3, 10, 4_096] {
-            let mut file = WithoutChapters::new(Cursor::new(file));
+            let mut file = WithoutChapters::new(Cursor::new(file), false);
             let mut read = Vec::new();
             let mut buffer = vec![0; bytes_per_read];
             loop {
@@ -448,6 +551,34 @@ mod tests {
             &[tag(3, flags, &names), b"CTOC".to_vec()].concat(),
             &[tag(3, flags, &expected), b"CTO ".to_vec()].concat(),
         );
+    }
+
+    #[test]
+    fn a_tag_with_too_many_frames_fails_to_read() {
+        // The content of a frame can look like more frames.
+        let frames = |version| match version {
+            2 => b"TXX\0\0\x06TT2\0\0\0".to_vec(),
+            _ => frame(version, b"TXXX", b"TIT2\0\0\0\0\0\0"),
+        };
+        for version in 2..=4 {
+            for (count, is_read) in [(MAX_ENTRIES, true), (MAX_ENTRIES + 1, false)] {
+                let tag = tag(version, 0, &frames(version).repeat(count as usize));
+                let mut file = WithoutChapters::new(Cursor::new(tag), false);
+
+                let read = io::copy(&mut file, &mut io::sink());
+
+                assert_eq!(read.is_ok(), is_read, "{count} frames in 2.{version}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tag_reader_reads_no_more_than_the_limit() {
+        let mut file = WithoutChapters::new(io::repeat(0), false);
+        file.bytes_read = MAX_BYTES_READ - 10;
+
+        file.read_exact(&mut [0; 10]).unwrap();
+        file.read_exact(&mut [0]).unwrap_err();
     }
 
     #[test]

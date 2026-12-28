@@ -369,3 +369,301 @@ fn a_song_with_many_chapters_keeps_its_tags() {
         }
     }
 }
+
+/// More comments, or other entries of a tag, than any normal file has.
+const TOO_MANY: usize = 30_000;
+
+/// The comments of a FLAC or Ogg file.
+fn vorbis_comments(count: usize) -> Vec<u8> {
+    let comment = |text: &[u8]| [&(text.len() as u32).to_le_bytes(), text].concat();
+    [
+        comment(b"the program that wrote them"),
+        (count as u32 + 1).to_le_bytes().to_vec(),
+        comment(b"NOTE=a").repeat(count),
+        comment(b"TITLE=A title"),
+    ]
+    .concat()
+}
+
+fn flac_with_comments(count: usize) -> Vec<u8> {
+    const LAST: u8 = 0x80;
+    const COMMENTS: u8 = 4;
+    let song = fixture("flac.flac");
+    let block_end = |at: usize| {
+        let length = u32::from_be_bytes([0, song[at + 1], song[at + 2], song[at + 3]]);
+        at + 4 + length as usize
+    };
+    let first_block = &song[4..block_end(4)];
+    let mut at = 4;
+    while song[at] & LAST == 0 {
+        at = block_end(at);
+    }
+    let comments = vorbis_comments(count);
+    let mut header = (comments.len() as u32).to_be_bytes();
+    header[0] = LAST | COMMENTS;
+    let audio = &song[block_end(at)..];
+    [b"fLaC", first_block, &header, &comments, audio].concat()
+}
+
+fn ogg_with_comments(name: &str, signature: &[u8], count: usize) -> Vec<u8> {
+    let mut pages = read_pages(&fixture(name));
+    let comments = pages
+        .iter_mut()
+        .flat_map(|page| &mut page.packets)
+        .find(|packet| packet.starts_with(signature))
+        .unwrap();
+    *comments = [signature, &vorbis_comments(count), &[1]].concat();
+    write_pages(&pages)
+}
+
+/// Chunks of a WAV or AIFF file.
+fn iff_chunks(id: &[u8], content: &[u8], count: usize, size_bytes: fn(u32) -> [u8; 4]) -> Vec<u8> {
+    let size = size_bytes(content.len() as u32);
+    [id, &size, content].concat().repeat(count)
+}
+
+fn wav_with_comments(count: usize) -> Vec<u8> {
+    let format = [1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x40, 0x1F, 0, 0, 1, 0, 8, 0];
+    let own_tags = [
+        b"INFO",
+        iff_chunks(b"ICMT", b"a\0", count, u32::to_le_bytes).as_slice(),
+        &iff_chunks(b"INAM", b"A title\0", 1, u32::to_le_bytes),
+    ]
+    .concat();
+    let chunks: [(&[u8], &[u8]); 3] = [
+        (b"fmt ", &format),
+        (b"LIST", &own_tags),
+        (b"data", &[128; 8_000]),
+    ];
+    iff_file([b"RIFF", b"WAVE"], &chunks, u32::to_le_bytes)
+}
+
+fn m4a_with_comments(count: usize) -> Vec<u8> {
+    let atom = |kind: &[u8], content: &[u8]| {
+        let size = (8 + content.len() as u32).to_be_bytes();
+        [&size, kind, content].concat()
+    };
+    let text = |kind: &[u8], text: &[u8]| {
+        let data = [&[0, 0, 0, 1, 0, 0, 0, 0], text].concat();
+        atom(kind, &atom(b"data", &data))
+    };
+    let handler = [&[0; 8], b"mdirappl".as_slice(), &[0; 9]].concat();
+    let items = [
+        text(b"\xA9cmt", b"a").repeat(count),
+        text(b"\xA9nam", b"A title"),
+    ]
+    .concat();
+    let meta = [
+        [0; 4].to_vec(),
+        atom(b"hdlr", &handler),
+        atom(b"ilst", &items),
+    ]
+    .concat();
+    let tags = atom(b"udta", &atom(b"meta", &meta));
+    let mut song = fixture("aac-moov-end.m4a");
+    let moov = song.windows(4).rposition(|kind| kind == b"moov").unwrap() - 4;
+    let size = (song.len() - moov + tags.len()) as u32;
+    song[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+    [song, tags].concat()
+}
+
+fn ape_tag(count: usize) -> Vec<u8> {
+    const HAS_HEADER: u32 = 1 << 31;
+    const IS_HEADER: u32 = 1 << 29;
+    let item = |key: &str, value: &str| {
+        let size = (value.len() as u32).to_le_bytes();
+        [
+            &size,
+            [0; 4].as_slice(),
+            key.as_bytes(),
+            b"\0",
+            value.as_bytes(),
+        ]
+        .concat()
+    };
+    let mut items: Vec<u8> = (0..count)
+        .flat_map(|number| item(&format!("Note {number}"), "a"))
+        .collect();
+    items.extend(item("Title", "A title"));
+    let header_or_footer = |flags: u32| {
+        let fields = [2_000, items.len() as u32 + 32, count as u32 + 1, flags];
+        [
+            b"APETAGEX",
+            fields.map(u32::to_le_bytes).as_flattened(),
+            &[0; 8],
+        ]
+        .concat()
+    };
+    [
+        header_or_footer(HAS_HEADER | IS_HEADER),
+        items.clone(),
+        header_or_footer(HAS_HEADER),
+    ]
+    .concat()
+}
+
+/// A song of every kind, with this many comments or other entries in its tags and then its title.
+fn songs_with_entries(count: usize) -> Vec<(String, Vec<u8>)> {
+    let mp3 = fixture("mp3-vbr-notoc.mp3");
+    let audio_start = mp3
+        .windows(2)
+        .position(|bytes| bytes == [0xFF, 0xFB])
+        .unwrap();
+    let mp3 = &mp3[audio_start..];
+    let frames = |version: u8| {
+        let private: Vec<u8> = (0..count)
+            .flat_map(|number| id3v2_frame(version, "PRIV", format!("{number}\0").as_bytes()))
+            .collect();
+        [private, id3v2_frame(version, "TIT2", b"\0A title")].concat()
+    };
+    let old_frame =
+        |id: &[u8], text: &str| [id, &[0, 0, text.len() as u8], text.as_bytes()].concat();
+    let old_frames: Vec<u8> = (0..count)
+        .flat_map(|number| old_frame(b"TXX", &format!("\0{number}\0a")))
+        .chain(old_frame(b"TT2", "\0A title"))
+        .collect();
+    let raw_aac = fixture("silence/gap.aac");
+    let notes = iff_chunks(b"ANNO", b"a\0", count, u32::to_be_bytes);
+    let mut aiff = [
+        aiff(b""),
+        notes,
+        iff_chunks(b"NAME", b"A title\0", 1, u32::to_be_bytes),
+    ]
+    .concat();
+    let aiff_size = aiff.len() as u32 - 8;
+    aiff[4..8].copy_from_slice(&aiff_size.to_be_bytes());
+    let songs = [
+        ("id3v2.2.mp3", [&id3v2_tag(2, 0, &old_frames), mp3].concat()),
+        ("id3v2.3.mp3", [&id3v2_tag(3, 0, &frames(3)), mp3].concat()),
+        ("id3v2.4.mp3", [&id3v2_tag(4, 0, &frames(4)), mp3].concat()),
+        ("id3v2.aac", [id3v2_tag(4, 0, &frames(4)), raw_aac].concat()),
+        (
+            "id3v2.wav",
+            wav(b"A comment.", &id3v2_tag(3, 0, &frames(3))),
+        ),
+        ("ape at the start.mp3", [&ape_tag(count), mp3].concat()),
+        ("ape at the end.mp3", [mp3, &ape_tag(count)].concat()),
+        ("comments.flac", flac_with_comments(count)),
+        (
+            "vorbis.ogg",
+            ogg_with_comments("vorbis.ogg", b"\x03vorbis", count),
+        ),
+        (
+            "opus.opus",
+            ogg_with_comments("opus.opus", b"OpusTags", count),
+        ),
+        ("comments.wav", wav_with_comments(count)),
+        ("comments.m4a", m4a_with_comments(count)),
+        ("aiff.wav", aiff),
+    ];
+    songs.map(|(name, song)| (name.to_owned(), song)).into()
+}
+
+#[test]
+fn a_song_with_many_comments_keeps_its_tags() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    for (name, song) in songs_with_entries(500) {
+        let path = directory.path().join(&name);
+        fs::write(&path, song).unwrap();
+
+        assert_eq!(read_metadata(&path).title, "A title", "{name}");
+    }
+}
+
+#[test]
+fn a_damaged_file_over_the_limit_is_read_without_its_tags() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    for (name, song) in songs_with_entries(TOO_MANY) {
+        let path = directory.path().join(&name);
+        fs::write(&path, song).unwrap();
+        let read_gate = Arc::new(ReadGate::new());
+
+        let (metadata, peak) = peak_of(|| read_metadata(&path));
+        assert_eq!(metadata.title, name.rsplit_once('.').unwrap().0);
+        assert!(peak < 4 * MB, "{name}: the tags take {peak} bytes");
+
+        let cover = read_cover_picture(&path, &read_gate);
+        assert!(!matches!(cover, Ok(Some(_))), "{name}");
+
+        // Neither the analysis nor a deck knows AIFF.
+        if name != "aiff.wav" {
+            assert!(metadata.duration_sec.is_some(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_song_plays_without_reading_its_comments() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    let analyze = |name: &str, song: &[u8]| {
+        let path = directory.path().join(name);
+        fs::write(&path, song).unwrap();
+        let (analysis, peak) = peak_of(|| analyze(&path, &Arc::new(ReadGate::new()), || false));
+        (
+            analysis.unwrap_or_else(|err| panic!("{name}: {err:?}")),
+            peak,
+        )
+    };
+    let few = songs_with_entries(1);
+    let many = songs_with_entries(TOO_MANY);
+    for ((name, few), (_, many)) in few.into_iter().zip(many) {
+        if name == "aiff.wav" {
+            continue;
+        }
+        let (expected, expected_peak) = analyze(&name, &few);
+        // The start of the file can be damaged too. In an M4A file, that moves all of the audio.
+        let starts: &[&[u8]] = match name.as_str() {
+            "comments.m4a" => &[b""],
+            _ => &[b"", b"junk"],
+        };
+        for before in starts {
+            let (analysis, peak) = analyze(&name, &[*before, &many].concat());
+
+            assert_eq!(analysis.peaks, expected.peaks, "{name}");
+            let more = peak.saturating_sub(expected_peak);
+            // An Ogg file has them in one packet, which is read as a whole.
+            assert!(more < 2 * MB, "{name}: {more} bytes more");
+        }
+    }
+}
+
+/// Some programs say in the header of a tag that a footer follows it, and write none.
+#[test]
+fn a_song_after_a_tag_without_its_footer_keeps_its_tags() {
+    const HAS_FOOTER: u8 = 0x10;
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    for version in [3, 4] {
+        let tag = id3v2_tag(
+            version,
+            HAS_FOOTER,
+            &id3v2_frame(version, "TIT2", b"\0A title"),
+        );
+        let footer = [b"3DI", &tag[3..10]].concat();
+        for footer in [&[], footer.as_slice()] {
+            for name in ["flac.flac", "mp3-cbr.mp3"] {
+                let path = directory.path().join(name);
+                let song = fixture(name);
+                fs::write(&path, &song).unwrap();
+                let expected = read_metadata(&path);
+                fs::write(&path, [&tag, footer, &song].concat()).unwrap();
+
+                let metadata = read_metadata(&path);
+
+                let footer = footer.len();
+                assert_eq!(
+                    metadata.title, "A title",
+                    "{name}, 2.{version}, {footer} bytes"
+                );
+                assert_eq!(
+                    metadata.codec, expected.codec,
+                    "{name}, 2.{version}, {footer} bytes"
+                );
+                assert_eq!(metadata.duration_sec, expected.duration_sec);
+            }
+        }
+    }
+}

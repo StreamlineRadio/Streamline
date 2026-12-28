@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use streamline_core::window_place::{
-    KnownScreen, PlaceKeeper, Point, Reading, Rect, Screen, Size, WindowPlace,
+    DesktopPixels, KnownScreen, PlaceKeeper, Point, Reading, Rect, Screen, Size, WindowPlace,
 };
 use tauri::{AppHandle, Manager, Monitor, Runtime, WebviewWindow};
-#[cfg(not(target_os = "linux"))]
-use tauri::{PhysicalPosition, PhysicalSize};
+#[cfg(not(any(windows, target_os = "linux")))]
+use tauri::{LogicalPosition as DesktopPosition, LogicalSize as DesktopSize};
+#[cfg(windows)]
+use tauri::{PhysicalPosition as DesktopPosition, PhysicalSize as DesktopSize};
 
 use crate::lifecycle::MAIN_WINDOW;
 
@@ -54,21 +56,19 @@ pub(crate) fn apply<R: Runtime>(
     window: &WebviewWindow<R>,
     place: &WindowPlace,
 ) -> tauri::Result<()> {
-    use gtk::prelude::{GtkWindowExt, WidgetExt};
+    use gtk::prelude::GtkWindowExt;
 
     // Straight to GTK: Tauri queues these, and maximizes only after the window shows.
     let gtk_window = window.gtk_window()?;
+    // GTK counts in logical pixels, as the kept place does on Linux.
     if let Some(normal) = place.normal {
-        let scale = gtk_window.scale_factor().max(1);
-        let logical = |pixels: u32| (pixels as i32 / scale).max(1);
-        if let Some(position) = normal.position {
-            let (x, y) = (position.x / scale, position.y / scale);
+        if let Some(Point { x, y }) = normal.position {
             gtk_window.move_(x, y);
             if !place.maximized && !place.fullscreen {
                 move_again_once_shown(&gtk_window, x, y);
             }
         }
-        gtk_window.resize(logical(normal.size.width), logical(normal.size.height));
+        gtk_window.resize(normal.size.width as i32, normal.size.height as i32);
     }
     if place.maximized {
         gtk_window.maximize();
@@ -101,11 +101,12 @@ pub(crate) fn apply<R: Runtime>(
     place: &WindowPlace,
 ) -> tauri::Result<()> {
     if let Some(normal) = place.normal {
-        // The position first: a screen with another scale resizes the window that moves to it.
+        // The position first: on Windows, a screen with another scale resizes the window that
+        // moves to it.
         if let Some(position) = normal.position {
-            window.set_position(PhysicalPosition::new(position.x, position.y))?;
+            window.set_position(DesktopPosition::new(position.x, position.y))?;
         }
-        window.set_size(PhysicalSize::new(normal.size.width, normal.size.height))?;
+        window.set_size(DesktopSize::new(normal.size.width, normal.size.height))?;
     }
     if place.maximized {
         window.maximize()?;
@@ -155,7 +156,12 @@ pub(crate) fn read<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     match reading_of(&window) {
-        Ok(Some(reading)) => main_window_place.keeper.record(reading),
+        // Refused for now: it is read once more in a while.
+        Ok(Some(reading)) => {
+            if !main_window_place.keeper.record(reading) {
+                changed(app);
+            }
+        }
         Ok(None) => {}
         Err(err) => tracing::warn!(%err, "cannot read where the window is"),
     }
@@ -166,28 +172,25 @@ fn reading_of<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<Option<Rea
     if !window.is_visible()? {
         return Ok(None);
     }
-    let inner = window.inner_size()?;
+    let pixels = DesktopPixels::HERE;
+    let scale = window.scale_factor()?;
+    let size = content_size(window)?;
     let outer = window.outer_size()?;
+    let outer = pixels.size(outer.width, outer.height, scale);
     let position = if knows_its_position(window)? {
         let position = window.outer_position()?;
-        Some(Point {
-            x: position.x,
-            y: position.y,
-        })
+        Some(pixels.point(position.x, position.y, scale))
     } else {
         None
     };
     Ok(Some(Reading {
         position,
-        size: Size {
-            width: inner.width,
-            height: inner.height,
-        },
+        size,
         frame: Size {
-            width: outer.width.saturating_sub(inner.width),
-            height: outer.height.saturating_sub(inner.height),
+            width: outer.width.saturating_sub(size.width),
+            height: outer.height.saturating_sub(size.height),
         },
-        scale: window.scale_factor()?,
+        scale: pixels.per_logical_pixel(scale),
         maximized: window.is_maximized()?,
         fullscreen: is_full_screen(window)?,
         minimized: window.is_minimized()?,
@@ -197,10 +200,29 @@ fn reading_of<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<Option<Rea
             .iter()
             .map(|monitor| KnownScreen {
                 bounds: bounds_of(monitor),
-                scale: monitor.scale_factor(),
+                scale: pixels.per_logical_pixel(monitor.scale_factor()),
             })
             .collect(),
     }))
+}
+
+/// GTK's own size, which is what it takes back. Tauri's `inner_size` also has the title bar and
+/// the shadow that GTK draws itself where the system draws none, as GNOME on Wayland.
+#[cfg(target_os = "linux")]
+fn content_size<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<Size> {
+    use gtk::prelude::GtkWindowExt;
+
+    let (width, height) = window.gtk_window()?.size();
+    Ok(Size {
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn content_size<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<Size> {
+    let inner = window.inner_size()?;
+    Ok(DesktopPixels::HERE.size(inner.width, inner.height, window.scale_factor()?))
 }
 
 /// Wayland tells an app nothing about where its window is.
@@ -237,23 +259,26 @@ fn is_full_screen<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<bool> 
 
 fn screen_of(monitor: &Monitor) -> Screen {
     let work_area = monitor.work_area();
+    let scale = monitor.scale_factor();
     Screen {
         bounds: bounds_of(monitor),
-        work_area: Rect {
-            x: work_area.position.x,
-            y: work_area.position.y,
-            width: work_area.size.width,
-            height: work_area.size.height,
-        },
-        scale: monitor.scale_factor(),
+        work_area: DesktopPixels::HERE.rect(
+            work_area.position.x,
+            work_area.position.y,
+            work_area.size.width,
+            work_area.size.height,
+            scale,
+        ),
+        scale: DesktopPixels::HERE.per_logical_pixel(scale),
     }
 }
 
 fn bounds_of(monitor: &Monitor) -> Rect {
-    Rect {
-        x: monitor.position().x,
-        y: monitor.position().y,
-        width: monitor.size().width,
-        height: monitor.size().height,
-    }
+    DesktopPixels::HERE.rect(
+        monitor.position().x,
+        monitor.position().y,
+        monitor.size().width,
+        monitor.size().height,
+        monitor.scale_factor(),
+    )
 }

@@ -1,6 +1,6 @@
 //! The size and place of the main window: what of it is kept, in the `settings` table, and where
-//! the window opens again. All of it is in physical pixels of the desktop, and each data folder
-//! has its own.
+//! the window opens again. All of it is in the [`DesktopPixels`] of the system, and each data
+//! folder has its own.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,6 +12,64 @@ const KEY: &str = "mainWindow.place";
 /// Farther than any desktop reaches, and far from where the sums over it overflow.
 const MAX_PIXELS: u32 = 1 << 20;
 const SCALES: std::ops::RangeInclusive<f64> = 0.25..=16.0;
+
+/// What a system lays its screens out in, and what a place counts. Linux and macOS use logical
+/// pixels, in which a window keeps its size on a screen of any scale. Windows uses physical ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopPixels {
+    Logical,
+    Physical,
+}
+
+impl DesktopPixels {
+    pub const HERE: DesktopPixels = if cfg!(windows) {
+        DesktopPixels::Physical
+    } else {
+        DesktopPixels::Logical
+    };
+
+    /// How many of them a logical pixel takes on a screen of `scale`.
+    pub fn per_logical_pixel(self, scale: f64) -> f64 {
+        match self {
+            DesktopPixels::Logical => 1.0,
+            DesktopPixels::Physical => scale,
+        }
+    }
+
+    /// A place that Tauri gives in physical pixels, of a window or screen of `scale`.
+    pub fn point(self, x: i32, y: i32, scale: f64) -> Point {
+        let each = self.physical_pixels_each(scale);
+        Point {
+            x: (f64::from(x) / each).round() as i32,
+            y: (f64::from(y) / each).round() as i32,
+        }
+    }
+
+    /// A size that Tauri gives in physical pixels, of a window or screen of `scale`.
+    pub fn size(self, width: u32, height: u32, scale: f64) -> Size {
+        let each = self.physical_pixels_each(scale);
+        Size {
+            width: (f64::from(width) / each).round() as u32,
+            height: (f64::from(height) / each).round() as u32,
+        }
+    }
+
+    /// The bounds of a screen of `scale`, which Tauri gives in physical pixels.
+    pub fn rect(self, x: i32, y: i32, width: u32, height: u32, scale: f64) -> Rect {
+        let Point { x, y } = self.point(x, y, scale);
+        let Size { width, height } = self.size(width, height, scale);
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn physical_pixels_each(self, scale: f64) -> f64 {
+        scale / self.per_logical_pixel(scale)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
@@ -38,6 +96,7 @@ pub struct Screen {
     pub bounds: Rect,
     /// Without the panels.
     pub work_area: Rect,
+    /// [`DesktopPixels`] per logical pixel.
     pub scale: f64,
 }
 
@@ -57,7 +116,7 @@ pub struct NormalPlace {
     pub size: Size,
     /// What the title bar and the borders add to it.
     pub frame: Size,
-    /// Of the screen it was on.
+    /// [`DesktopPixels`] per logical pixel on the screen it was on.
     pub scale: f64,
 }
 
@@ -352,25 +411,31 @@ impl PlaceKeeper {
         Some(opening)
     }
 
-    /// Queues the write of what changed, and waits for nothing.
-    pub fn record(&self, reading: Reading) {
+    /// Queues the write of what changed, and waits for nothing. `false` when the writer refused
+    /// it for now, so that the window has to be read again.
+    #[must_use]
+    pub fn record(&self, reading: Reading) -> bool {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(place) = WindowPlace::after(kept.as_ref(), reading) else {
-            return;
+            return true;
         };
         if kept.as_ref() == Some(&place) {
-            return;
+            return true;
         }
         let Ok(text) = serde_json::to_string(&place) else {
-            return;
+            return true;
         };
         match self
             .db_writer
             .write(move |conn| streamline_db::settings::set(conn, KEY, &text))
         {
             Ok(_) => *kept = Some(place),
-            Err(err) => tracing::warn!(%err, "cannot keep the window place"),
+            Err(err) => {
+                tracing::warn!(%err, "cannot keep the window place");
+                return !matches!(err, streamline_db::Error::WriterFull);
+            }
         }
+        true
     }
 }
 
@@ -779,8 +844,8 @@ mod tests {
     fn what_was_recorded_is_where_the_window_opens_the_next_time() {
         let dir = tempfile::tempdir().unwrap();
         let (first, db_writer) = keeper(&dir);
-        first.record(reading(Point { x: 40, y: 50 }, size(900, 600)));
-        first.record(reading(Point { x: 2700, y: 90 }, size(1000, 700)));
+        assert!(first.record(reading(Point { x: 40, y: 50 }, size(900, 600))));
+        assert!(first.record(reading(Point { x: 2700, y: 90 }, size(1000, 700))));
         committed(&db_writer);
 
         let (second, _db_writer) = keeper(&dir);
@@ -793,12 +858,12 @@ mod tests {
     fn a_reading_that_changes_nothing_is_not_written() {
         let dir = tempfile::tempdir().unwrap();
         let (keeper, db_writer) = keeper(&dir);
-        keeper.record(reading(Point { x: 40, y: 50 }, size(900, 600)));
+        assert!(keeper.record(reading(Point { x: 40, y: 50 }, size(900, 600))));
         db_writer
             .write(|conn| streamline_db::settings::set(conn, KEY, "overwritten"))
             .unwrap();
 
-        keeper.record(reading(Point { x: 40, y: 50 }, size(900, 600)));
+        assert!(keeper.record(reading(Point { x: 40, y: 50 }, size(900, 600))));
         committed(&db_writer);
 
         let stored = streamline_db::settings::get_from_file(&dir.path().join("streamline.db"), KEY);
@@ -817,5 +882,73 @@ mod tests {
         let (next, _db_writer) = keeper(&dir);
 
         assert_eq!(next.opening(&three_screens(), None), None);
+    }
+
+    #[test]
+    fn logical_pixels_give_a_window_the_same_numbers_on_a_screen_of_any_scale() {
+        let pixels = DesktopPixels::Logical;
+
+        // A window of 800 by 500, which Tauri gives as 1600 by 1000 on a screen of scale 2.
+        assert_eq!(pixels.size(1600, 1000, 2.0), size(800, 500));
+        assert_eq!(pixels.size(800, 500, 1.0), size(800, 500));
+        assert_eq!(pixels.point(400, 200, 2.0), Point { x: 200, y: 100 });
+        assert_eq!(pixels.per_logical_pixel(2.0), 1.0);
+    }
+
+    /// In physical pixels a Retina screen of 1512 logical pixels wide would cover the screen right
+    /// of it, and a window there would open on the Retina screen.
+    #[test]
+    fn screens_of_mixed_scales_lie_side_by_side_in_logical_pixels() {
+        let pixels = DesktopPixels::Logical;
+
+        let retina = pixels.rect(0, 0, 3024, 1964, 2.0);
+        let external = pixels.rect(1512, 0, 1920, 1080, 1.0);
+
+        assert_eq!(retina, rect(0, 0, 1512, 982));
+        assert_eq!(external, rect(1512, 0, 1920, 1080));
+        assert_eq!(pixels.point(2000, 100, 1.0), Point { x: 2000, y: 100 });
+    }
+
+    #[test]
+    fn windows_lays_its_screens_out_in_physical_pixels() {
+        let pixels = DesktopPixels::Physical;
+
+        assert_eq!(pixels.size(1200, 750, 1.5), size(1200, 750));
+        assert_eq!(pixels.point(2700, 100, 1.5), Point { x: 2700, y: 100 });
+        assert_eq!(
+            pixels.rect(2560, 0, 3840, 2160, 1.5),
+            rect(2560, 0, 3840, 2160)
+        );
+        assert_eq!(pixels.per_logical_pixel(1.5), 1.5);
+    }
+
+    #[test]
+    fn a_write_that_a_full_queue_refuses_is_made_by_reading_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (keeper, db_writer) = keeper(&dir);
+        let (has_stalled, stalled) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        db_writer
+            .write(move |_| {
+                has_stalled.send(()).unwrap();
+                let _ = released.recv();
+                Ok(())
+            })
+            .unwrap();
+        stalled.recv().unwrap();
+        while db_writer.write(|_| Ok(())).is_ok() {}
+
+        let moved = reading(Point { x: 40, y: 50 }, size(900, 600));
+        assert!(!keeper.record(moved.clone()));
+
+        drop(release);
+        while db_writer.write(|_| Ok(())).is_err() {
+            std::thread::yield_now();
+        }
+        committed(&db_writer);
+        assert!(keeper.record(moved));
+        committed(&db_writer);
+        let stored = streamline_db::settings::get_from_file(&dir.path().join("streamline.db"), KEY);
+        assert!(stored.unwrap().is_some());
     }
 }

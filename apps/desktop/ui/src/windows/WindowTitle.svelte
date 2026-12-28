@@ -82,6 +82,6 @@
 			if (event.key === 'Enter' && event.repeat) event.preventDefault();
 		}}
 	>
-		{title}
+		<span class="cursor-text in-data-dragging:cursor-[inherit]">{title}</span>
 	</button>
 {/if}

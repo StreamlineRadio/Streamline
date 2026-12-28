@@ -39,8 +39,13 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 				allowFrom: '[data-drag-handle]',
 				modifiers: [interact.modifiers.restrictRect({ restriction: reach })],
 				listeners: {
+					// For what has a cursor of its own, which shows that of the drag meanwhile.
+					start: () => element.setAttribute('data-dragging', ''),
 					move: (event) => gestures.onMove(event.dx, event.dy, holdsBypassKey(event)),
-					end
+					end: () => {
+						element.removeAttribute('data-dragging');
+						end();
+					}
 				}
 			})
 			.resizable({

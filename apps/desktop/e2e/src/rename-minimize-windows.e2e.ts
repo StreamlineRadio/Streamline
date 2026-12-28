@@ -328,4 +328,53 @@ describe('renaming and minimizing module windows in the app', () => {
 		await app.ui.click(inWindow('gone', 'button[title="Restore"]'));
 		await waitUntil('its size', async () => (await windowPlaces('gone'))[0].height === 200);
 	});
+
+	it('shows the text cursor over a title, and the drag cursor beside it and in a drag', async () => {
+		const title = inWindow('library', TITLE);
+		const [bar] = await placesOf(title);
+		const text = await run<Place>(
+			`const range = document.createRange();
+			range.selectNodeContents(document.querySelector(arguments[0]));
+			const { x, y, width, height } = range.getBoundingClientRect();
+			return { x, y, width, height };`,
+			title
+		);
+		const onText = { x: text.x + text.width / 2, y: text.y + text.height / 2 };
+		const cursorAt = ({ x, y }: { x: number; y: number }) =>
+			run<string>(
+				'return getComputedStyle(document.elementFromPoint(arguments[0], arguments[1])).cursor;',
+				x,
+				y
+			);
+
+		await app.ui.movePointer(onText);
+		assert.equal(await cursorAt(onText), 'text');
+		const besideText = { x: bar.x + bar.width - 8, y: onText.y };
+		await app.ui.movePointer(besideText);
+		assert.equal(await cursorAt(besideText), 'move');
+
+		const [before] = await windowPlaces('library');
+		// A whole step of the grid, so the title text ends up under the pointer again.
+		const to = { x: onText.x, y: onText.y + 96 };
+		await app.ui.drag(onText, to, { hold: true });
+		const isOnText = await run<boolean>(
+			'return document.elementFromPoint(arguments[0], arguments[1]).matches("span");',
+			to.x,
+			to.y
+		);
+		const whileDragging = await cursorAt(to);
+		await app.ui.release();
+
+		assert.equal((await windowPlaces('library'))[0].y, before.y + 96);
+		assert.equal(isOnText, true);
+		assert.equal(whileDragging, 'move');
+
+		// Under its question the window can't be renamed.
+		await app.ui.click(inWindow('library', 'button[title="Close window"]'));
+		await waitUntil('the question', () => isThere(`${dialogsOf('library')} button`));
+		await dialogsArePlaced(app.ui);
+		await app.ui.movePointer(to);
+		assert.equal(await cursorAt(to), 'auto');
+		await app.ui.press(KEYS.escape);
+	});
 });

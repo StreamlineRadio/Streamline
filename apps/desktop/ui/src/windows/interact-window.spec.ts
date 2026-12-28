@@ -118,6 +118,16 @@ describe('interactWindow', () => {
 		expect(handlers.onMove).toHaveBeenCalledExactlyOnceWith(12, -4, true);
 	});
 
+	it('marks the window from the start of a drag to its end', () => {
+		const { element } = attach();
+
+		dragOptions().listeners.start();
+		expect(element).toHaveAttribute('data-dragging');
+
+		dragOptions().listeners.end();
+		expect(element).not.toHaveAttribute('data-dragging');
+	});
+
 	it('reports the end of a drag', () => {
 		const { handlers } = attach();
 

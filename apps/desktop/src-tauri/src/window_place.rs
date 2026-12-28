@@ -61,7 +61,7 @@ pub(crate) fn apply<R: Runtime>(
     // Straight to GTK: Tauri queues these, and maximizes only after the window shows.
     let gtk_window = window.gtk_window()?;
     let screens: Vec<Screen> = window.available_monitors()?.iter().map(screen_of).collect();
-    let opens_minimized = place.must_open_minimized(&screens);
+    let opens_minimized = place.must_open_minimized(&screens, knows_its_position(window)?);
     let (maximized, fullscreen) = (place.maximized, place.fullscreen);
     let set_state = move |gtk_window: &gtk::ApplicationWindow| {
         if maximized {

@@ -232,11 +232,15 @@ impl WindowPlace {
     /// holds. A window manager puts a new window on one screen before it reads that, and takes
     /// that for the place to go back to. So the window opens minimized, where it isn't seen, and
     /// is moved and maximized before it is restored.
-    pub fn must_open_minimized(&self, screens: &[Screen]) -> bool {
+    ///
+    /// Not where the window can't be placed, as on Wayland, also with a position that an X11
+    /// session kept: there is nothing to move it to.
+    pub fn must_open_minimized(&self, screens: &[Screen], can_be_placed: bool) -> bool {
         let Some(normal) = self.normal else {
             return false;
         };
-        (self.maximized || self.fullscreen)
+        can_be_placed
+            && (self.maximized || self.fullscreen)
             && normal.position.is_some_and(|position| {
                 let outer = normal.outer(position);
                 !screens
@@ -984,7 +988,7 @@ mod tests {
                     ..place(was, &screens[2], &screens)
                 };
 
-                assert!(place.must_open_minimized(&screens), "{name}");
+                assert!(place.must_open_minimized(&screens, true), "{name}");
             }
         }
     }
@@ -1014,7 +1018,19 @@ mod tests {
             ),
             ("never seen but maximized", maximized(None)),
         ] {
-            assert!(!place.must_open_minimized(&screens), "{name}");
+            assert!(!place.must_open_minimized(&screens, true), "{name}");
         }
+    }
+
+    /// A place kept on X11 has a position, which a Wayland session of the same screens reads too.
+    #[test]
+    fn no_window_opens_minimized_where_it_cannot_be_placed() {
+        let screens = three_screens();
+        let place = WindowPlace {
+            maximized: true,
+            ..place(normal(4600, 100, 1200, 800), &screens[2], &screens)
+        };
+
+        assert!(!place.must_open_minimized(&screens, false));
     }
 }

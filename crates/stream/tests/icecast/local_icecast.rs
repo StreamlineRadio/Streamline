@@ -24,9 +24,9 @@ const MAX_SOURCES: usize = 10;
 
 /// One test fills the server, and the others would be refused then. Tests that put sources on it
 /// take turns.
-static SOURCES: Mutex<()> = Mutex::const_new(());
+pub static SOURCES: Mutex<()> = Mutex::const_new(());
 
-fn mount(name: &str) -> String {
+pub fn mount(name: &str) -> String {
     format!("/str01-{name}-{}", process::id())
 }
 
@@ -79,7 +79,7 @@ async fn live_mounts(icecast: &Icecast) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(String, String)> {
+pub async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(String, String)> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mounts = live_mounts(icecast).await;
@@ -97,13 +97,13 @@ async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(Stri
 
 /// Drops the client and waits until Icecast has let go of the mount, so the next test finds the
 /// source slot free.
-async fn hang_up(icecast: &Icecast, mount: &str, pump: JoinHandle<StreamError>) {
+pub async fn hang_up(icecast: &Icecast, mount: &str, pump: JoinHandle<StreamError>) {
     pump.abort();
     let _ = pump.await;
     wait_for_mount(icecast, mount, false).await;
 }
 
-fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
+pub fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
     icecast_config(icecast.port, mount, &icecast.source_password)
 }
 

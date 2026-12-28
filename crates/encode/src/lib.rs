@@ -8,7 +8,10 @@ mod convert;
 mod encoder;
 mod mp3;
 mod mp3_frame;
+mod opus;
 mod pcm_ring;
+mod stream_tags;
+mod vorbis;
 
 pub use config::{ConfigError, ConfigField, validate_config};
 pub use convert::PcmFormat;
@@ -17,4 +20,7 @@ pub use encoder::{
     INPUT_SAMPLE_RATE, STATUS_INTERVAL,
 };
 pub use mp3::{BitrateMode, Mp3Codec};
+pub use opus::OpusCodec;
 pub use pcm_ring::PcmWriter;
+pub use stream_tags::{OGG_CONTENT_TYPE, StreamTags, tag_text};
+pub use vorbis::VorbisCodec;

@@ -3,14 +3,15 @@
 use std::any::Any;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::byte_ring::ByteRing;
 use crate::convert::{Converter, PcmFormat};
 use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
+use crate::stream_tags::StreamTags;
 
 /// The sample rate of the audio an encoder takes in: the engine's internal rate.
 pub const INPUT_SAMPLE_RATE: u32 = 48_000;
@@ -35,9 +36,17 @@ pub trait Codec: Send {
     fn bitrate_kbps(&self) -> u32;
 
     /// Encodes `pcm` and appends the output to `out`. The output of a call is whole frames of the
-    /// codec's format, so a chunk starts where a decoder can start. A codec that has only part of
-    /// a frame holds it back until the next call or [`Codec::finish`].
+    /// codec's format, so a chunk starts where a decoder can start. For Ogg it is whole pages, and
+    /// a decoder needs the header pages at the start of the logical stream too. A codec that has
+    /// only part of a frame or page holds it back until the next call or [`Codec::finish`].
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError>;
+
+    /// Ends the logical stream with the audio so far, and starts one with `tags` for the audio that
+    /// comes next: a chained Ogg stream, where the audio plays on without a gap. The change comes
+    /// with that audio. When none comes before [`Codec::finish`], no stream starts.
+    ///
+    /// The codecs that don't write Ogg do nothing: their titles go to the server on their own.
+    fn start_stream(&mut self, _tags: StreamTags) {}
 
     /// Flushes what the codec still holds when the encoder stops.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError>;
@@ -84,10 +93,15 @@ pub struct EncoderStatus {
     pub last_error: Option<CodecError>,
 }
 
+/// The tags of the logical stream the encoder thread has to start. Neither side is a real-time
+/// thread, so a short lock is fine.
+type NextTags = Arc<Mutex<Option<StreamTags>>>;
+
 /// A running encoder. Dropping it stops the thread: the encoder encodes what is already in the
 /// PCM ring, flushes the codec and sends a last status.
 pub struct Encoder {
     stop: Arc<AtomicBool>,
+    next_tags: NextTags,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -116,12 +130,14 @@ impl Encoder {
             listeners: AtomicU32::new(LISTENERS_UNKNOWN),
             buffering_events: AtomicU64::new(0),
         });
+        let next_tags = NextTags::default();
         let worker = Worker {
             codec,
             converter,
             converted: Vec::new(),
             input,
             output: Arc::clone(&output),
+            next_tags: Arc::clone(&next_tags),
             frames: 0,
             bytes: 0,
         };
@@ -132,10 +148,22 @@ impl Encoder {
             .spawn(move || worker.run(&thread_stop, on_status))?;
         let encoder = Encoder {
             stop,
+            next_tags,
             thread: Some(thread),
         };
         Ok((encoder, writer, ByteReader { output }))
     }
+
+    /// Starts a new logical stream with `tags`, see [`Codec::start_stream`]. It starts with the
+    /// audio that the encoder thread takes from the ring next. Of the tags that come before that,
+    /// the newest count.
+    pub fn start_stream(&self, tags: StreamTags) {
+        *lock(&self.next_tags) = Some(tags);
+    }
+}
+
+fn lock(next_tags: &NextTags) -> MutexGuard<'_, Option<StreamTags>> {
+    next_tags.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Encoder {
@@ -210,6 +238,7 @@ struct Worker {
     converted: Vec<f32>,
     input: PcmReader,
     output: Arc<Output>,
+    next_tags: NextTags,
     frames: u64,
     bytes: u64,
 }
@@ -257,6 +286,9 @@ impl Worker {
     }
 
     fn encode(&mut self, pcm: &[f32]) -> Result<(), CodecError> {
+        if let Some(tags) = lock(&self.next_tags).take() {
+            self.codec.start_stream(tags);
+        }
         self.converted.clear();
         self.converter.convert(pcm, &mut self.converted);
         self.encode_converted()?;

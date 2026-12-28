@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Map, json};
 use specta::Type;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use crate::store::{FieldType, InterfaceSchema, Store};
 
@@ -50,6 +52,7 @@ pub struct Dialog {
     message_key: String,
     buttons: Vec<DialogButton>,
     cancel_choice: String,
+    is_warning: bool,
 }
 
 impl Dialog {
@@ -66,7 +69,14 @@ impl Dialog {
             message_key: message_key.into(),
             buttons: Vec::new(),
             cancel_choice: cancel_choice.into(),
+            is_warning: false,
         }
+    }
+
+    /// Has the message in red, for a choice that takes something away at once.
+    pub fn warning(mut self) -> Self {
+        self.is_warning = true;
+        self
     }
 
     /// `label_key` is a Paraglide message key.
@@ -89,6 +99,8 @@ pub struct OpenDialog {
     pub message_key: String,
     pub buttons: Vec<DialogButton>,
     pub cancel_choice: String,
+    /// The message is in red.
+    pub is_warning: bool,
 }
 
 pub struct Dialogs {
@@ -130,11 +142,23 @@ impl Dialogs {
             message_key: dialog.message_key,
             buttons: dialog.buttons,
             cancel_choice: dialog.cancel_choice,
+            is_warning: dialog.is_warning,
         });
         inner.answers.insert(dialog_id, answer_sender);
         inner.shown.insert(dialog_id, shown_sender);
         self.publish(&inner);
         (dialog_id, answer, shown)
+    }
+
+    /// Opens a dialog and gives the choice of the user. `None` when the dialog was closed without
+    /// one, or when the webview didn't say within `shown_within` that it shows it.
+    pub async fn ask(&self, dialog: Dialog, shown_within: Duration) -> Option<String> {
+        let (dialog_id, answer, shown) = self.open(dialog);
+        if timeout(shown_within, shown).await.is_err() {
+            tracing::warn!(?shown_within, "the webview did not show a dialog");
+            self.close(dialog_id);
+        }
+        answer.await.ok()
     }
 
     /// The webview shows the dialog. Returns false when no such dialog is open.
@@ -240,6 +264,34 @@ mod tests {
         assert!(dialogs.answer(dialog_id, "quit".into()));
 
         assert_eq!(answer.blocking_recv().unwrap(), "quit");
+    }
+
+    #[test]
+    fn a_question_that_the_webview_doesnt_show_is_closed_without_an_answer() {
+        let (store, dialogs) = dialogs();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let shown_within = Duration::from_millis(50);
+
+        let unseen = runtime.block_on(dialogs.ask(quit_dialog(), shown_within));
+
+        assert_eq!(unseen, None);
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        assert_eq!(open_in(&subscription, &mut StoreMirror::default()), []);
+        let answered = runtime.block_on(async {
+            let ask = dialogs.ask(quit_dialog().warning(), shown_within);
+            let answer = async {
+                let dialog_id = dialogs.lock().open[0].id;
+                assert!(dialogs.lock().open[0].is_warning);
+                assert!(dialogs.shown(dialog_id));
+                tokio::time::sleep(2 * shown_within).await;
+                assert!(dialogs.answer(dialog_id, "quit".into()));
+            };
+            tokio::join!(ask, answer).0
+        });
+        assert_eq!(answered.as_deref(), Some("quit"));
     }
 
     #[test]
@@ -368,6 +420,7 @@ mod tests {
                     },
                 ],
                 cancel_choice: "cancel".into(),
+                is_warning: false,
             }]
         );
     }
@@ -420,7 +473,8 @@ mod tests {
                     {"choice": "quit", "labelKey": "quit_button"},
                     {"choice": "cancel", "labelKey": "cancel_button"}
                 ],
-                "cancelChoice": "cancel"
+                "cancelChoice": "cancel",
+                "isWarning": false
             }])
         );
     }

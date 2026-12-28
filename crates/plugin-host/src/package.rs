@@ -79,7 +79,7 @@ struct Entry {
 
 impl Package {
     /// Reads the file and leaves it as it is. That takes as long as the disk does, so it is work
-    /// for the background pool.
+    /// for a background thread.
     pub fn read(path: &Path) -> Result<Package, PackageError> {
         // To open a pipe waits for someone to write to it.
         if !fs::metadata(path).map_err(PackageError::Read)?.is_file() {
@@ -133,6 +133,17 @@ impl Package {
     /// The SHA-256 of the file, in lowercase hex digits.
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    /// The logic of the module, from the bytes that `sha256` is of.
+    pub fn logic(&self) -> Result<Vec<u8>, PackageError> {
+        let mut logic = Vec::new();
+        self.entries
+            .iter()
+            .find(|entry| entry.name == LOGIC)
+            .ok_or(PackageError::Missing(LOGIC))?
+            .copy_content(&self.bytes, &mut logic)?;
+        Ok(logic)
     }
 
     /// The files of the web UI, for a package that is unpacked in `folder`.

@@ -11,8 +11,8 @@ import PopOut from './PopOut.svelte';
 
 declare global {
 	interface Window {
-		/** The module that a pop-out window is for. The host sets it before the page (module_ui.rs). */
-		popOutModuleId?: string;
+		/** What a pop-out window is for. The host sets it before the page (module_ui.rs). */
+		popOut?: { windowId: string; moduleId: string };
 	}
 }
 
@@ -27,6 +27,6 @@ passFileDragsToHost();
 refuseOtherDrags();
 reloadWhenBroughtBack();
 
-const moduleId = window.popOutModuleId;
+const { popOut } = window;
 
-export default moduleId ? mount(PopOut, { target, props: { moduleId } }) : mount(App, { target });
+export default popOut ? mount(PopOut, { target, props: popOut }) : mount(App, { target });

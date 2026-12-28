@@ -3,12 +3,14 @@
 
 #[cfg(debug_assertions)]
 use std::path::Path;
+#[cfg(debug_assertions)]
+use std::sync::Arc;
 
 #[cfg(debug_assertions)]
 use streamline_core::paths::AppPaths;
-use streamline_plugin_host::{ModuleUis, ui_protocol};
 #[cfg(debug_assertions)]
-use streamline_plugin_host::{Package, PackageError, UnpackCache};
+use streamline_plugin_host::{InstalledPackage, ModuleLifecycle, Package, PackageError};
+use streamline_plugin_host::{ModuleUis, ui_protocol};
 use tauri::http::{Request, Response};
 use tauri::{AppHandle, Runtime};
 #[cfg(debug_assertions)]
@@ -126,35 +128,32 @@ pub fn open_pop_out<R: Runtime>(
 ) -> tauri::Result<()> {
     let builder =
         WebviewWindowBuilder::new(app, format!("module-{instance_id}"), WebviewUrl::default())
-            .initialization_script(pop_out_script(module_id))
+            .initialization_script(pop_out_script(instance_id, module_id))
             .title(module_id)
             .inner_size(480.0, 360.0)
             .data_directory(app.state::<AppPaths>().webview());
     crate::lifecycle::open(builder, crate::lifecycle::starts_in_background()).map(drop)
 }
 
-/// Tells the page which module it is for. It is not in the URL, or a link could make the window of
-/// the app a pop-out.
+/// Tells the page which window and module it is for. It is not in the URL, or a link could make the
+/// window of the app a pop-out.
 #[cfg(debug_assertions)]
-fn pop_out_script(module_id: &str) -> String {
-    format!(
-        "window.popOutModuleId = {};",
-        serde_json::Value::from(module_id)
-    )
+fn pop_out_script(instance_id: &str, module_id: &str) -> String {
+    let pop_out = serde_json::json!({"windowId": instance_id, "moduleId": module_id});
+    format!("window.popOut = {pop_out};")
 }
 
-/// Lets the webviews load the UI of the package at `path`, and gives the id of its module. Only
-/// dev-inspect does this until the app starts modules (#261).
+/// Runs the package at `path` as if it is installed, until the app quits, and gives the id of its
+/// module. Only dev-inspect does this until the user can install one (#266).
 #[cfg(debug_assertions)]
-pub fn load_package(
-    module_uis: &ModuleUis,
-    cache: &UnpackCache,
-    path: &Path,
-) -> Result<String, PackageError> {
+pub fn load_package(modules: &Arc<ModuleLifecycle>, path: &Path) -> Result<String, PackageError> {
     let package = Package::read(path)?;
-    let folder = cache.unpack(&package)?;
-    let module_id = &package.manifest().id;
-    module_uis.allow(module_id.clone(), package.ui_files(&folder));
+    let module_id = package.manifest().id.clone();
+    modules.installed([InstalledPackage {
+        id: module_id.clone(),
+        path: path.to_owned(),
+        sha256: package.sha256().to_owned(),
+    }]);
     Ok(module_id.to_string())
 }
 
@@ -188,8 +187,8 @@ mod tests {
     #[test]
     fn a_pop_out_says_which_module_it_is_for_outside_its_url() {
         assert_eq!(
-            pop_out_script(r#"a";alert("b"#),
-            r#"window.popOutModuleId = "a\";alert(\"b";"#
+            pop_out_script("a", r#"a";alert("b"#),
+            r#"window.popOut = {"moduleId":"a\";alert(\"b","windowId":"a"};"#
         );
     }
 }

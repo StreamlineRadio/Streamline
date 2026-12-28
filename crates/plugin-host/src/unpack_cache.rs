@@ -44,7 +44,7 @@ impl UnpackCache {
 
     /// Gives the folder with the files of the package, and unpacks them unless they are all there
     /// as they should be. A package that turns out to be damaged leaves nothing behind. Like
-    /// [`Package::read`] this is work for the background pool.
+    /// [`Package::read`] this is work for a background thread.
     pub fn unpack(&self, package: &Package) -> Result<PathBuf, PackageError> {
         let folder = self.folder.join(package.sha256());
         if package.is_unpacked_in(&folder) {

@@ -231,7 +231,8 @@ mod tests {
                     {"choice": "quit", "labelKey": "quit_on_air_quit"},
                     {"choice": "cancel", "labelKey": "quit_on_air_cancel"}
                 ],
-                "cancelChoice": "cancel"
+                "cancelChoice": "cancel",
+                "isWarning": false
             })]
         );
         assert!(fixture.on_air.is_on_air());

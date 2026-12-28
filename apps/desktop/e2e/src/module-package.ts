@@ -9,6 +9,9 @@ const VERSION = 20;
 /** The first day a zip can have, 1 January 1980. */
 const DATE = 0x21;
 
+/** The smallest logic there is: a WebAssembly component with nothing in it, which starts and runs. */
+const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+
 /** A `.slplugin` of a module with a window: a zip that stores the files as they are. */
 export const packModule = (moduleId: string, ui: Record<string, string>): Buffer => {
 	const manifest = `id = "${moduleId}"
@@ -21,10 +24,9 @@ kind = "window"
 [ui]
 defaultSize = { width = 480, height = 320 }
 `;
-	const files = Object.entries({
+	const files = Object.entries<string | Buffer>({
 		'manifest.toml': manifest,
-		// Nothing starts the logic of a module in the app yet.
-		'logic.wasm': 'none',
+		'logic.wasm': EMPTY_COMPONENT,
 		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]))
 	});
 	const contents: Buffer[] = [];
@@ -32,7 +34,7 @@ defaultSize = { width = 480, height = 320 }
 	let offset = 0;
 	for (const [name, content] of files) {
 		const nameBytes = Buffer.from(name);
-		const bytes = Buffer.from(content);
+		const bytes = typeof content === 'string' ? Buffer.from(content) : content;
 		// What the header of a file and its entry in the directory have in common.
 		const facts = Buffer.alloc(26);
 		facts.writeUInt16LE(VERSION, 0);

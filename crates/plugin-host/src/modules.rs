@@ -18,7 +18,7 @@ use crate::commands::{self, CommandError, Commands, Waits};
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
 use crate::payload::TypeReader;
-use crate::runtime::{CallError, Instance, ModuleRuntime};
+use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
 
 pub struct Modules {
     store: Arc<Store>,
@@ -35,6 +35,13 @@ pub struct Modules {
 /// A module that is loaded, to start instances of.
 pub struct Module {
     logic: Logic,
+    contract: Arc<Contract>,
+    commands: Arc<Commands>,
+}
+
+/// An instance after the start of its module, which the others don't find yet.
+pub(crate) struct Starting {
+    instance: Prepared,
     contract: Arc<Contract>,
     commands: Arc<Commands>,
 }
@@ -144,24 +151,32 @@ impl Modules {
         instance_id: &str,
         module: &Module,
     ) -> Result<(), CallError> {
-        let instance = runtime.prepare(&module.logic, instance_id).await?;
+        self.run(module.prepare(runtime, instance_id).await?);
+        Ok(())
+    }
+
+    /// The second half of `start`, which doesn't wait. The result tells when the instance ends.
+    pub(crate) fn run(&self, starting: Starting) -> Ended {
         let mut running = self.running();
-        self.remove(&mut running, instance_id);
-        for interface in &module.contract.implements {
+        let instance_id = starting.instance.id().to_owned();
+        self.remove(&mut running, &instance_id);
+        for interface in &starting.contract.implements {
             self.store
-                .publish(instance_id, interface, Map::new())
+                .publish(&instance_id, interface, Map::new())
                 .expect("every interface of a contract is in the store");
         }
+        // Not any earlier: it would find that it isn't running, and nothing tells it when it is.
+        // What it does with the store waits for the lock on `running`.
+        let instance = starting.instance.run();
+        let ended = instance.ended();
         let started = Running {
-            contract: Arc::clone(&module.contract),
-            commands: Arc::clone(&module.commands),
-            // Not any earlier: it would find that it isn't running, and nothing tells it when it
-            // is. What it does with the store waits for the lock on `running`.
-            instance: instance.run(),
+            contract: starting.contract,
+            commands: starting.commands,
+            instance,
         };
-        running.insert(instance_id.to_owned(), started);
-        self.update_uis(&running, instance_id);
-        Ok(())
+        running.insert(instance_id.clone(), started);
+        self.update_uis(&running, &instance_id);
+        ended
     }
 
     /// Stops an instance, whatever it is doing, and takes its state away.
@@ -216,6 +231,14 @@ impl Modules {
         }
     }
 
+    /// Has an instance end as if it crashed.
+    #[cfg(debug_assertions)]
+    pub(crate) fn crash(&self, instance_id: &str) {
+        if let Some(running) = self.running().get(instance_id) {
+            running.instance.crash();
+        }
+    }
+
     pub(crate) fn store(&self) -> &Store {
         &self.store
     }
@@ -256,6 +279,22 @@ impl Modules {
             }
             None => Err(CommandError::UnknownInterface),
         }
+    }
+}
+
+impl Module {
+    /// Makes an instance and runs the start of the module, which can take as long as the module
+    /// waits in the host. Dropping the future ends it.
+    pub(crate) async fn prepare(
+        &self,
+        runtime: &ModuleRuntime,
+        instance_id: &str,
+    ) -> Result<Starting, CallError> {
+        Ok(Starting {
+            instance: runtime.prepare(&self.logic, instance_id).await?,
+            contract: Arc::clone(&self.contract),
+            commands: Arc::clone(&self.commands),
+        })
     }
 }
 

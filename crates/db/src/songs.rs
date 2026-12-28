@@ -36,6 +36,9 @@ pub struct Song {
     /// The song id of the file that the analysis pass could not decode. A file that changed has
     /// a new id, so it gets another pass.
     pub analysis_failed_key: Option<String>,
+    /// The song id that the thumbnails of the cover in the cache go by. The analysis pass fills it,
+    /// like [`Song::peaks_key`]. `None` when the file has no cover that can be used.
+    pub artwork_key: Option<String>,
 }
 
 impl Song {
@@ -48,7 +51,7 @@ impl Song {
     }
 }
 
-/// What the analysis pass measured of a song's file.
+/// What the analysis pass found out about a song's file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SongAnalysis {
     /// `None` for a song that is silent or too short to measure.
@@ -59,6 +62,8 @@ pub struct SongAnalysis {
     pub cue_in_ms: i64,
     /// Where the audio ends, before the silence after it.
     pub cue_out_ms: i64,
+    /// The cache has thumbnails of its cover.
+    pub has_cover_art: bool,
 }
 
 /// The `songs` key: the first 32 hex digits of SHA-256 over `path|size|mtime`, so a file
@@ -132,9 +137,9 @@ pub fn get_by_path(conn: &Connection, path: &str) -> Result<Option<Song>, Error>
         .optional()?)
 }
 
-/// Records what the analysis pass measured of the song with this id. The peaks are keyed by that
-/// id. Returns false when no song has the id any more, because its file changed after the pass
-/// started: the result is for a file that no longer exists.
+/// Records what the analysis pass found out about the song with this id. The peaks and the cover
+/// are keyed by that id. Returns false when no song has the id any more, because its file changed
+/// after the pass started: the result is for a file that no longer exists.
 pub fn set_analysis(
     conn: &Connection,
     id: &str,
@@ -144,7 +149,8 @@ pub fn set_analysis(
     let updated = conn.execute(
         "UPDATE songs SET
              peaks_key = id, loudness_lufs = :loudness_lufs, true_peak_dbtp = :true_peak_dbtp,
-             cue_in_ms = :cue_in_ms, cue_out_ms = :cue_out_ms, analyzed_at = :analyzed_at
+             cue_in_ms = :cue_in_ms, cue_out_ms = :cue_out_ms,
+             artwork_key = CASE WHEN :has_cover_art THEN id END, analyzed_at = :analyzed_at
          WHERE id = :id",
         named_params! {
             ":id": id,
@@ -152,19 +158,21 @@ pub fn set_analysis(
             ":true_peak_dbtp": analysis.true_peak_dbtp,
             ":cue_in_ms": analysis.cue_in_ms,
             ":cue_out_ms": analysis.cue_out_ms,
+            ":has_cover_art": analysis.has_cover_art,
             ":analyzed_at": analyzed_at,
         },
     )?;
     Ok(updated > 0)
 }
 
-/// What the analysis pass measured of the song with this id. `None` when it has not analysed the
-/// file as it is now. Until it has, the song's cue points are 0 and its duration.
+/// What the analysis pass found out about the song with this id. `None` when it has not analysed
+/// the file as it is now. Until it has, the song's cue points are 0 and its duration.
 pub fn get_analysis(conn: &Connection, id: &str) -> Result<Option<SongAnalysis>, Error> {
     Ok(conn
         .query_row(
-            "SELECT loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms FROM songs
-             WHERE id = ?1 AND peaks_key = id",
+            "SELECT loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms,
+                 artwork_key IS id AS has_cover_art
+             FROM songs WHERE id = ?1 AND peaks_key = id",
             [id],
             |row| {
                 Ok(SongAnalysis {
@@ -172,6 +180,7 @@ pub fn get_analysis(conn: &Connection, id: &str) -> Result<Option<SongAnalysis>,
                     true_peak_dbtp: row.get("true_peak_dbtp")?,
                     cue_in_ms: row.get("cue_in_ms")?,
                     cue_out_ms: row.get("cue_out_ms")?,
+                    has_cover_art: row.get("has_cover_art")?,
                 })
             },
         )
@@ -380,6 +389,7 @@ pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
         peaks_key: row.get("peaks_key")?,
         analyzed_at: row.get("analyzed_at")?,
         analysis_failed_key: row.get("analysis_failed_key")?,
+        artwork_key: row.get("artwork_key")?,
     })
 }
 
@@ -411,6 +421,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            artwork_key: None,
         }
     }
 
@@ -812,6 +823,7 @@ mod tests {
         true_peak_dbtp: Some(0.5),
         cue_in_ms: 480,
         cue_out_ms: 181_020,
+        has_cover_art: true,
     };
 
     #[test]
@@ -852,6 +864,7 @@ mod tests {
             true_peak_dbtp: None,
             cue_in_ms: 0,
             cue_out_ms: 3_000,
+            has_cover_art: false,
         };
         for (path, analysis) in [("/music/a.mp3", ANALYSIS), ("/music/silent.mp3", silent)] {
             let song = song(path, 1024, 1);
@@ -862,6 +875,29 @@ mod tests {
 
             assert_eq!(get_analysis(&conn, &song.id).unwrap(), Some(analysis));
         }
+    }
+
+    #[test]
+    fn the_artwork_key_is_the_song_id_when_the_cache_has_a_cover_of_the_file_as_it_is_now() {
+        let (_dir, conn) = test_db();
+        let artwork_key = |id: &str| get(&conn, id).unwrap().unwrap().artwork_key;
+        let original = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &original).unwrap();
+        assert_eq!(artwork_key(&original.id), None);
+
+        set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+        assert_eq!(artwork_key(&original.id), Some(original.id.clone()));
+
+        // The file changes, and the new one has no cover.
+        let changed = song("/music/a.mp3", 1024, 2);
+        upsert(&conn, &changed).unwrap();
+        assert_ne!(artwork_key(&changed.id), Some(changed.id.clone()));
+        let without_cover = SongAnalysis {
+            has_cover_art: false,
+            ..ANALYSIS
+        };
+        set_analysis(&conn, &changed.id, &without_cover, 6_000).unwrap();
+        assert_eq!(artwork_key(&changed.id), None);
     }
 
     #[test]

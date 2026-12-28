@@ -13,7 +13,7 @@ use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueF
 use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song, SongAnalysis};
 use streamline_db::{Connection, Error, Writer, song_id};
-use streamline_media::{Analysis, AnalysisError, LoadError, ReadGate};
+use streamline_media::{Analysis, AnalysisError, LoadError, ReadGate, read_cover_art};
 
 use crate::{millis, now_millis};
 
@@ -49,9 +49,9 @@ pub enum AnalyzeError {
 }
 
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
-/// under the song id, and its loudness and cue points, which go in the song row. For a file that
-/// can't be decoded the row records that instead, and no pass reads it again. A file that can't be
-/// read is tried again.
+/// under the song id, and its loudness and cue points, which go in the song row. The cover in its
+/// tags goes to the cache too, as thumbnails. For a file that can't be decoded the row records that
+/// instead, and no pass reads it again. A file that can't be read is tried again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind.
@@ -322,15 +322,36 @@ impl Analyzer {
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
-        self.record(song, &analysis, cancel)
+        let has_cover_art = self.store_cover_art(song);
+        self.record(song, &analysis, has_cover_art, cancel)
     }
 
-    /// Writes what the pass measured of the song, and returns once that is committed. A song whose
-    /// file changed meanwhile has a new id by now, so nothing is written for it.
+    /// Puts the cover of the song in the cache. False when it has none, or none that can be used:
+    /// that is logged, and the rest of the analysis stands.
+    fn store_cover_art(&self, song: &Song) -> bool {
+        let reason = match read_cover_art(Path::new(&song.path), &self.read_gate) {
+            Ok(None) => return false,
+            Ok(Some(cover_art)) => match cover_art.store(&self.cache_dir, &song.id) {
+                Ok(()) => return true,
+                Err(err) => format!("cannot write to the cache: {err}"),
+            },
+            Err(err) => format!("{err:?}"),
+        };
+        tracing::warn!(
+            path = song.path,
+            reason,
+            "a song has a cover that cannot be used"
+        );
+        false
+    }
+
+    /// Writes what the pass found out about the song, and returns once that is committed. A song
+    /// whose file changed meanwhile has a new id by now, so nothing is written for it.
     fn record(
         &self,
         song: &Song,
         analysis: &Analysis,
+        has_cover_art: bool,
         cancel: &CancelToken,
     ) -> Result<(), AnalyzeError> {
         let measured = SongAnalysis {
@@ -338,6 +359,7 @@ impl Analyzer {
             true_peak_dbtp: analysis.loudness.true_peak_dbtp,
             cue_in_ms: analysis.cue_points.in_ms,
             cue_out_ms: analysis.cue_points.out_ms,
+            has_cover_art,
         };
         let analyzed_at = now_millis();
         let id = song.id.clone();
@@ -438,7 +460,11 @@ mod tests {
     use std::sync::mpsc;
     use std::time::SystemTime;
 
-    use streamline_core::media_protocol::peaks_path;
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::Picture;
+    use lofty::tag::{Tag, TagExt};
+    use streamline_core::media_protocol::{ART_SIZES, art_path, peaks_path};
     use streamline_core::pool::{JobError, QueuePlace};
     use streamline_db::Connection;
     use streamline_media::{PEAK_LEVELS, analyze_broken_file, read_seek_points};
@@ -460,6 +486,17 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/audio")
             .join(name)
+    }
+
+    fn set_cover(path: &Path, cover: &[u8]) {
+        let mut tag = Tag::new(lofty::read_from_path(path).unwrap().primary_tag_type());
+        tag.push_picture(Picture::unchecked(cover.to_vec()).build());
+        tag.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    /// Two halves, 64 x 32 pixels.
+    fn cover() -> Vec<u8> {
+        fs::read(fixture("../pictures/progressive.jpg")).unwrap()
     }
 
     struct Setup {
@@ -546,6 +583,7 @@ mod tests {
                 peaks_key: None,
                 analyzed_at: None,
                 analysis_failed_key: None,
+                artwork_key: None,
             };
             let to_write = song.clone();
             block_on(async {
@@ -557,6 +595,19 @@ mod tests {
                     .unwrap();
             });
             self.song(&song.path)
+        }
+
+        /// Like [`Setup::add_song`], for a file with these bytes as its cover.
+        fn add_song_with_cover(&self, fixture_name: &str, name: &str, cover: &[u8]) -> Song {
+            let path = self.music.join(name);
+            fs::copy(fixture(fixture_name), &path).unwrap();
+            set_cover(&path, cover);
+            self.scan(&path)
+        }
+
+        /// Which of the thumbnails of the song the cache has.
+        fn stored_art(&self, song: &Song) -> [bool; ART_SIZES.len()] {
+            ART_SIZES.map(|size| art_path(&self.cache, &song.id, size).is_file())
         }
 
         fn song(&self, path: &str) -> Song {
@@ -700,10 +751,86 @@ mod tests {
                     true_peak_dbtp: measured.loudness.true_peak_dbtp,
                     cue_in_ms: measured.cue_points.in_ms,
                     cue_out_ms: measured.cue_points.out_ms,
+                    has_cover_art: false,
                 }),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn an_analysis_stores_the_cover_and_sets_the_artwork_key() {
+        let setup = Setup::new();
+        for (fixture_name, name) in [
+            ("mp3-cbr.mp3", "a.mp3"),
+            ("flac.flac", "a.flac"),
+            ("aac-faststart.m4a", "a.m4a"),
+        ] {
+            let song = setup.add_song_with_cover(fixture_name, name, &cover());
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            let analyzed = setup.song(&song.path);
+            assert_eq!(analyzed.artwork_key.as_deref(), Some(song.id.as_str()));
+            assert!(setup.analyzed(&song), "{name}");
+            assert_eq!(setup.stored_art(&song), [true; _], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_song_without_a_cover_is_analysed_and_has_no_artwork_key() {
+        let setup = Setup::new();
+        let song = setup.add_song("mp3-cbr.mp3", "a.mp3");
+
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+        assert_eq!(setup.stored_art(&song), [false; _]);
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_used_does_not_fail_the_analysis() {
+        let setup = Setup::new();
+        let cut_off = &cover()[..200];
+        for (name, bytes) in [("cut-off.flac", cut_off), ("text.flac", b"not a picture")] {
+            let song = setup.add_song_with_cover("flac.flac", name, bytes);
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            assert!(setup.analyzed(&song), "{name}");
+            assert!(!setup.marked(&song), "{name}");
+            assert_eq!(setup.song(&song.path).artwork_key, None, "{name}");
+            assert_eq!(setup.stored_art(&song), [false; _], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_stored_does_not_fail_the_analysis() {
+        let setup = Setup::new();
+        fs::create_dir(&setup.cache).unwrap();
+        fs::write(setup.cache.join("art"), "a file where the folder goes").unwrap();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+    }
+
+    #[test]
+    fn a_song_that_loses_its_cover_loses_its_artwork_key() {
+        let setup = Setup::new();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        let without_cover = setup.add_song("flac.flac", "a.flac");
+        assert_ne!(without_cover.id, song.id);
+        setup.run(&without_cover, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&without_cover));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+        assert_eq!(setup.stored_art(&without_cover), [false; _]);
     }
 
     #[test]

@@ -925,6 +925,7 @@ pub(crate) fn read_song(
         peaks_key: None,
         analyzed_at: None,
         analysis_failed_key: None,
+        artwork_key: None,
     }
 }
 

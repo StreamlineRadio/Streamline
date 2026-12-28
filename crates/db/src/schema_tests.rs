@@ -88,6 +88,24 @@ fn v11_leaves_the_songs_of_before_it_to_be_analysed() {
 }
 
 #[test]
+fn v13_leaves_the_songs_of_before_it_without_a_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let before = open_with(&path, |conn| migrate::migrate_up_to(conn, 12)).unwrap();
+    before
+        .execute(
+            "INSERT INTO songs (id, path, file_size, file_mtime, added_at) VALUES ('a', '/music/a.mp3', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+    drop(before);
+
+    let conn = open(&path).unwrap();
+
+    assert_eq!(songs::get(&conn, "a").unwrap().unwrap().artwork_key, None);
+}
+
+#[test]
 fn v3_adds_the_tls_flag_to_encoder_configs_and_it_starts_off() {
     let (_dir, conn) = test_db();
     conn.execute(

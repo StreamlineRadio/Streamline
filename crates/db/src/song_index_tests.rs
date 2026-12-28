@@ -109,6 +109,7 @@ fn song(path: &str, file_mtime: i64, title: Option<&str>) -> Song {
         peaks_key: None,
         analyzed_at: None,
         analysis_failed_key: None,
+        artwork_key: None,
     }
 }
 
@@ -439,6 +440,7 @@ const CHANGES: [(&str, Change); 11] = [
             true_peak_dbtp: Some(-1.0),
             cue_in_ms: 0,
             cue_out_ms: 1_000,
+            has_cover_art: true,
         };
         songs::set_missing(conn, &song.id, !song.missing).unwrap()
             && songs::set_analysis(conn, &song.id, &analysis, 5).unwrap()

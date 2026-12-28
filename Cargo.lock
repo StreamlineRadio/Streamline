@@ -5470,6 +5470,7 @@ dependencies = [
  "audioadapter-buffers",
  "ebur128",
  "http",
+ "image",
  "libc",
  "lofty",
  "peak_alloc",

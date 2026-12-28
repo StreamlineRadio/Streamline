@@ -6,20 +6,21 @@
 //! are those of the two channels that a deck plays: a mono song is in both of them, and of a
 //! surround song only the front left and right are.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
 use streamline_core::media_protocol::{is_song_id, peaks_path};
 use symphonia::core::io::MediaSource;
-use tempfile::NamedTempFile;
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::broken_file::BrokenFile;
+use crate::cache_file::write_file;
 use crate::cue_points::CueFinder;
 use crate::engine_format::append_stereo;
+use crate::gated_file::GatedFile;
 use crate::loudness::LoudnessMeter;
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
@@ -42,6 +43,12 @@ pub enum AnalysisError {
     Failed(LoadError),
 }
 
+impl From<io::Error> for AnalysisError {
+    fn from(err: io::Error) -> Self {
+        AnalysisError::Failed(LoadError::Io(err.kind()))
+    }
+}
+
 /// Analyses the file at `path`. `cancelled` is asked between packets, and the pass returns
 /// [`AnalysisError::Cancelled`] as soon as it says yes.
 pub fn analyze(
@@ -49,7 +56,7 @@ pub fn analyze(
     read_gate: &Arc<ReadGate>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    let media = open(path, read_gate)?;
+    let media = GatedFile::open(path, read_gate)?;
     analyze_media(Box::new(media), extension_of(path), cancelled)
 }
 
@@ -63,16 +70,8 @@ pub fn analyze_broken_file(
     read_gate: &Arc<ReadGate>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    let media = BrokenFile::new(open(path, read_gate)?, broken_after, panics);
+    let media = BrokenFile::new(GatedFile::open(path, read_gate)?, broken_after, panics);
     analyze_media(Box::new(media), extension_of(path), cancelled)
-}
-
-fn open(path: &Path, read_gate: &Arc<ReadGate>) -> Result<GatedFile, AnalysisError> {
-    let file = File::open(path).map_err(|err| AnalysisError::Failed(LoadError::Io(err.kind())))?;
-    Ok(GatedFile {
-        file,
-        read_gate: Arc::clone(read_gate),
-    })
 }
 
 fn extension_of(path: &Path) -> Option<&str> {
@@ -170,48 +169,11 @@ pub fn read_seek_points(cache_dir: &Path, song_id: &str) -> Option<SeekPoints> {
     SeekPoints::from_bytes(&bytes)
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(directory)?;
-    let mut file = NamedTempFile::new_in(directory)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|err| err.error)?;
-    Ok(())
-}
-
-/// A file whose every read waits for the [`ReadGate`], so the pass yields to decks.
-struct GatedFile {
-    file: File,
-    read_gate: Arc<ReadGate>,
-}
-
-impl Read for GatedFile {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_gate.read(|| self.file.read(buffer))
-    }
-}
-
-impl Seek for GatedFile {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.file.seek(to)
-    }
-}
-
-impl MediaSource for GatedFile {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.file.metadata().ok().map(|metadata| metadata.len())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
-    use std::io::Cursor;
+    use std::fs::File;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::thread;
@@ -699,8 +661,7 @@ mod tests {
         }
     }
 
-    /// The fixture with the footer of an APEv2 tag that says the tag is longer than the file, so
-    /// a reader of the tag seeks to before the first byte.
+    /// The fixture with the footer of an APEv2 tag that says the tag is longer than the file.
     fn with_an_ape_footer_too_long(name: &str) -> Vec<u8> {
         let mut bytes = fs::read(fixture(name)).unwrap();
         let tag_length = u32::try_from(bytes.len()).unwrap() + 1_000;
@@ -713,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_that_the_bytes_of_the_file_ask_for_in_vain_is_not_a_read_error() {
+    fn an_ape_footer_that_says_its_tag_is_longer_than_the_file_changes_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let analyze_with_footer = |name: &str| {
             let path = directory.path().join(name);
@@ -721,7 +682,6 @@ mod tests {
             analyze(&path, &Arc::new(ReadGate::new()), || false)
         };
 
-        // A FLAC file is read without the footer.
         for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
             let result = analyze_with_footer(name);
 
@@ -729,25 +689,29 @@ mod tests {
         }
     }
 
-    /// A file on a drive that fails the seeks a file in memory refuses with `kind`.
-    struct FailingSeek {
+    /// A file on a drive that fails one seek.
+    struct OneBadSeek {
         inner: Cursor<Vec<u8>>,
-        kind: io::ErrorKind,
+        seeks: Arc<AtomicUsize>,
+        fails_at: usize,
     }
 
-    impl Read for FailingSeek {
+    impl Read for OneBadSeek {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             self.inner.read(buffer)
         }
     }
 
-    impl Seek for FailingSeek {
+    impl Seek for OneBadSeek {
         fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-            self.inner.seek(to).map_err(|_| self.kind.into())
+            if self.seeks.fetch_add(1, Ordering::SeqCst) == self.fails_at {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            self.inner.seek(to)
         }
     }
 
-    impl MediaSource for FailingSeek {
+    impl MediaSource for OneBadSeek {
         fn is_seekable(&self) -> bool {
             true
         }
@@ -759,16 +723,24 @@ mod tests {
 
     #[test]
     fn a_seek_that_the_drive_fails_fails_the_pass_even_when_the_decoder_goes_on() {
-        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav"] {
-            let media = FailingSeek {
-                inner: Cursor::new(with_an_ape_footer_too_long(name)),
-                kind: io::ErrorKind::ConnectionReset,
+        for name in FORMATS {
+            let path = fixture(name);
+            let run = |fails_at| {
+                let seeks = Arc::new(AtomicUsize::new(0));
+                let media = OneBadSeek {
+                    inner: Cursor::new(fs::read(&path).unwrap()),
+                    seeks: Arc::clone(&seeks),
+                    fails_at,
+                };
+                let result = analyze_media(Box::new(media), extension_of(&path), || false);
+                (result, seeks.load(Ordering::SeqCst))
             };
-            let extension = name.rsplit('.').next();
+            let (whole, seeks) = run(usize::MAX);
+            assert!(whole.is_ok() && seeks > 0, "{name}");
 
-            let result = analyze_media(Box::new(media), extension, || false);
-
-            assert_eq!(result, DROPPED, "{name}");
+            for fails_at in 0..seeks {
+                assert_eq!(run(fails_at).0, DROPPED, "{name}: seek {fails_at}");
+            }
         }
     }
 

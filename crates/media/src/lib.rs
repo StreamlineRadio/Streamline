@@ -3,12 +3,15 @@
 mod analysis;
 #[cfg(any(test, feature = "test-hooks"))]
 mod broken_file;
+mod cache_file;
 #[cfg(windows)]
 mod cancel_calls;
+mod cover_art;
 mod cue_points;
 mod deck;
 mod end_tags;
 mod engine_format;
+mod gated_file;
 mod load_error;
 mod loudness;
 mod metadata;
@@ -17,12 +20,15 @@ mod read_gate;
 mod seek_points;
 mod song_file;
 mod source;
+mod tag_pictures;
 #[cfg(test)]
 mod test_files;
+mod thumbnails;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use analysis::analyze_broken_file;
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
+pub use cover_art::{CoverArt, CoverArtError, read_cover_art};
 pub use cue_points::CuePoints;
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
 pub use load_error::LoadError;

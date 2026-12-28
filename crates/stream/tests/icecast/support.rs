@@ -3,7 +3,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use secrecy::SecretString;
-use streamline_encode::{BitrateMode, ByteReader, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat};
+use streamline_encode::{
+    BitrateMode, ByteReader, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, StreamTags,
+};
 use streamline_stream::IcecastConfig;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
@@ -27,6 +29,13 @@ pub fn icecast_config(port: u16, mount: &str, password: &str) -> IcecastConfig {
         channels: 2,
         #[cfg(debug_assertions)]
         connect_address: None,
+    }
+}
+
+pub fn title(text: &str) -> StreamTags {
+    StreamTags {
+        title: Some(text.to_owned()),
+        artist: None,
     }
 }
 

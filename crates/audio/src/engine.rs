@@ -61,6 +61,9 @@ pub struct StatsSnapshot {
     /// dozens of them, so this is not an underrun count. Errors from a stream that isn't live yet
     /// are dropped.
     pub device_backend_errors: u64,
+    /// Output devices that got no real-time priority for their callbacks. They play on at normal
+    /// priority. `realtime_priority` is the answer for the render thread, and health counts both.
+    pub device_realtime_refusals: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
     /// Newest blocks the output device's ring dropped because it had no room: the device
@@ -110,6 +113,7 @@ impl StatsHandle {
             refused_events: self.xruns.refused_events(),
             device_underruns: self.xruns.device_underruns(),
             device_backend_errors: self.xruns.device_backend_errors(),
+            device_realtime_refusals: self.xruns.device_realtime_refusals(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
             sink_dropped_blocks: self.sink.dropped_blocks(),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),

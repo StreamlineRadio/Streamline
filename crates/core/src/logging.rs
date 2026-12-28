@@ -63,6 +63,10 @@ pub fn mark_realtime_thread() {
     REALTIME_THREAD.set(true);
 }
 
+pub fn is_realtime_thread() -> bool {
+    REALTIME_THREAD.get()
+}
+
 fn build(
     log_dir: &Path,
     console: bool,
@@ -170,7 +174,7 @@ struct RealtimeGuard;
 impl<S: Subscriber> Layer<S> for RealtimeGuard {
     fn on_event(&self, _event: &Event<'_>, _context: Context<'_, S>) {
         debug_assert!(
-            !REALTIME_THREAD.get(),
+            !is_realtime_thread(),
             "a real-time thread logged; count the event instead"
         );
     }

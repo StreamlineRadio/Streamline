@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
+use streamline_core::logging;
 use streamline_media::{Deck, DeckEvent, SeekMode};
 
 use crate::agc::AgcHandle;
@@ -30,7 +31,7 @@ use crate::scheduler::{QUEUE_CAPACITY, timeline};
 use crate::sink::OutputSink;
 use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
-use crate::test_device::{DEVICE_THREAD, silent_device};
+use crate::test_device::{DEVICE_THREAD, silent_device, silent_device_on};
 use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
 use crate::utility::{Bus, GainHandle, add_meter};
 use crate::xruns::XrunCounters;
@@ -741,6 +742,119 @@ fn an_allocation_and_a_free_in_the_callbacks_of_a_device_are_counted() {
     assert_eq!(xruns.realtime_violations(), 3);
 }
 
+/// What the thread of a device's callbacks is like from its second callback on.
+#[derive(Debug, PartialEq, Eq)]
+struct CallbackThread {
+    /// Debug builds panic when it logs.
+    marked: bool,
+    realtime: bool,
+    refusals: u64,
+}
+
+fn callback_thread_of(device: &cpal::Device) -> CallbackThread {
+    let xruns = XrunCounters::default();
+    let stream_config = cpal::StreamConfig {
+        channels: CHANNELS as cpal::ChannelCount,
+        sample_rate: SAMPLE_RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (seen, thread_seen) = mpsc::channel();
+    let mut callbacks = 0;
+
+    let stream = build_output_stream::<f32>(
+        device,
+        stream_config,
+        Duration::from_secs(1),
+        &xruns,
+        move |_, _| {
+            callbacks += 1;
+            if callbacks == 2 {
+                assert_no_alloc::permit_alloc(|| {
+                    seen.send((logging::is_realtime_thread(), has_realtime_priority()))
+                        .unwrap();
+                });
+            }
+        },
+        |_| (),
+    )
+    .unwrap();
+    let (marked, realtime) = thread_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(stream);
+
+    assert_eq!(xruns.realtime_violations(), 0);
+    CallbackThread {
+        marked,
+        realtime,
+        refusals: xruns.device_realtime_refusals(),
+    }
+}
+
+/// Whether the kernel runs this thread as `SCHED_FIFO` or `SCHED_RR`.
+fn has_realtime_priority() -> bool {
+    // Policy is field 41. The fields after the name of the thread start with number 3.
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap_or_default();
+    stat.rsplit(") ")
+        .next()
+        .and_then(|fields| fields.split(' ').nth(41 - 3))
+        .is_some_and(|policy| ["1", "2"].contains(&policy))
+}
+
+#[test]
+fn a_device_that_gets_no_real_time_priority_is_counted_and_its_callbacks_go_on() {
+    let thread = callback_thread_of(&silent_device("refused"));
+
+    assert_eq!(
+        thread,
+        CallbackThread {
+            marked: true,
+            realtime: false,
+            refusals: 1,
+        }
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_plughw_card_asks_for_real_time_priority_in_its_first_callback() {
+    let device = silent_device_on(cpal::HostId::Alsa, "plughw:CARD=Test,DEV=0");
+
+    let thread = callback_thread_of(&device);
+
+    // Whether rtkit grants it depends on the machine.
+    assert!(thread.marked);
+    assert_eq!(thread.refusals, u64::from(!thread.realtime));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cpal_asks_for_a_raw_card_so_the_callback_does_not() {
+    let thread = callback_thread_of(&silent_device_on(cpal::HostId::Alsa, "hw:CARD=Test,DEV=0"));
+
+    assert_eq!(
+        thread,
+        CallbackThread {
+            marked: true,
+            realtime: false,
+            refusals: 0,
+        }
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_thread_that_talks_to_pulseaudio_may_log_and_stays_at_normal_priority() {
+    let thread = callback_thread_of(&silent_device_on(cpal::HostId::PulseAudio, "sink"));
+
+    assert_eq!(
+        thread,
+        CallbackThread {
+            marked: false,
+            realtime: false,
+            refusals: 0,
+        }
+    );
+}
+
 /// An engine that plays decks on a silent device, and says on which thread each of its graphs is
 /// freed.
 struct Studio {
@@ -899,6 +1013,8 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     assert_eq!(stats.realtime_violations, 0);
     assert_eq!(stats.full_collector_queues, 0);
     assert!(stats.device_backend_errors > 0, "no error callback ran");
+    // Each of the seven devices was refused before its stream was live.
+    assert_eq!(stats.device_realtime_refusals, 7);
     drop(studio.freed);
     let threads: Vec<String> = freed_on.iter().collect();
     assert!(threads.len() > 20, "{threads:?}");

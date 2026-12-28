@@ -5465,6 +5465,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
 ]

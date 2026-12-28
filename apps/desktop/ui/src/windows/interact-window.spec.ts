@@ -24,8 +24,8 @@ const { interactable, interact } = vi.hoisted(() => {
 
 vi.mock('interactjs', () => ({ default: interact }));
 
-function gestures(): { onMove: Mock; onResize: Mock; onEnd: Mock } {
-	return { onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
+function gestures(): { resizable: boolean; onMove: Mock; onResize: Mock; onEnd: Mock } {
+	return { resizable: true, onMove: vi.fn(), onResize: vi.fn(), onEnd: vi.fn() };
 }
 
 interface Place {
@@ -73,6 +73,13 @@ describe('interactWindow', () => {
 		interactable.unset.mockClear();
 	});
 
+	it('only moves a window that is not to be resized', () => {
+		attach({ ...gestures(), resizable: false });
+
+		expect(interactable.draggable).toHaveBeenCalledOnce();
+		expect(resizeOptions().enabled).toBe(false);
+	});
+
 	it('makes the element draggable and resizable', () => {
 		const { element } = attach();
 
@@ -109,6 +116,16 @@ describe('interactWindow', () => {
 		dragOptions().listeners.move({ dx: 12, dy: -4, ctrlKey: false, metaKey: false, [key]: true });
 
 		expect(handlers.onMove).toHaveBeenCalledExactlyOnceWith(12, -4, true);
+	});
+
+	it('marks the window from the start of a drag to its end', () => {
+		const { element } = attach();
+
+		dragOptions().listeners.start();
+		expect(element).toHaveAttribute('data-dragging');
+
+		dragOptions().listeners.end();
+		expect(element).not.toHaveAttribute('data-dragging');
 	});
 
 	it('reports the end of a drag', () => {

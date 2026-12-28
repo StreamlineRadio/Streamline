@@ -1,10 +1,9 @@
 // Shared by the Library specs. Importing it also mocks interact.js and sets up what jsdom lacks.
 import type { ModuleToast, ShowToast } from '@streamline/components';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
-import {} from 'svelte';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import type { FolderNode } from './folder-tree';
-import type { FolderChange } from './library-state';
+import type { FolderChange, SongChange } from './library-state';
 import Library from './Library.svelte';
 import type {
 	DeleteOutcome,
@@ -75,6 +74,7 @@ export type RenderOptions = {
 	imports?: ImportProgress[];
 	canUndoSort?: boolean;
 	undoableFolders?: FolderChange | null;
+	undoableSongs?: SongChange | null;
 	folders?: FolderNode[];
 	askBeforeRemoving?: boolean;
 	startFolderId?: string;
@@ -88,6 +88,7 @@ export function renderLibrary({
 	imports = [],
 	canUndoSort = false,
 	undoableFolders = null,
+	undoableSongs = null,
 	folders = [],
 	askBeforeRemoving = true,
 	startFolderId = 'all-media',
@@ -125,10 +126,12 @@ export function renderLibrary({
 			Array.from({ length: Math.max(0, Math.min(count, total - offset)) }, (_, i) => offset + i + 1)
 		),
 		move: vi.fn<LibraryHost['move']>(async () => null),
+		moveByKeys: vi.fn<LibraryHost['moveByKeys']>(async () => null),
 		sort: vi.fn<LibraryHost['sort']>(async () => null),
 		shuffle: vi.fn<LibraryHost['shuffle']>(async () => null),
 		copy: vi.fn<LibraryHost['copy']>(async () => null),
 		undoSort: vi.fn<LibraryHost['undoSort']>(async () => null),
+		undoSongs: vi.fn<LibraryHost['undoSongs']>(async () => ({ missing: 0, leftFolderId: null })),
 		remove: vi.fn<LibraryHost['remove']>(async () => null),
 		moveTo: vi.fn<LibraryHost['moveTo']>(async () => null),
 		addTo: vi.fn<LibraryHost['addTo']>(async () => null),
@@ -157,6 +160,7 @@ export function renderLibrary({
 		imports,
 		undoSortFolderId: canUndoSort ? startFolderId : null,
 		undoFolders: undoableFolders,
+		undoSongs: undoableSongs,
 		folders,
 		askBeforeRemoving,
 		startFolderId,
@@ -234,7 +238,7 @@ export const atLine = (line: number, scrolled = 0): Position => ({
 export const lineUnder = (y: number) =>
 	Math.round((y + list().scrollTop) / ROW_HEIGHT) * ROW_HEIGHT;
 
-/** A library of 10 songs whose host moves the songs at once but answers late, while the rows on the page stay as they were. */
+/** A library of 10 songs whose host moves the songs at once but answers late, while the rows on the page stay as they were. `move` gets the moves of the keys too. */
 export function renderWithSlowMoves(options: RenderOptions = {}) {
 	const list = Array.from({ length: 10 }, (_, index) => index + 1);
 	const answers: { finish: () => void; fail: (error: unknown) => void }[] = [];
@@ -250,7 +254,10 @@ export function renderWithSlowMoves(options: RenderOptions = {}) {
 	const entryIds = vi.fn<LibraryHost['entryIds']>(async (_folderId, _text, offset, count) =>
 		list.slice(offset, offset + count)
 	);
-	const view = renderLibrary({ total: 10, first: [], move, entryIds, ...options });
+	const moveByKeys = vi.fn<LibraryHost['moveByKeys']>((folderId, movedIds, line) =>
+		move(folderId, movedIds, line)
+	);
+	const view = renderLibrary({ total: 10, first: [], move, moveByKeys, entryIds, ...options });
 	const answerMove = async (turn: number, outcome: 'finish' | 'fail') => {
 		await vi.waitFor(() => expect(answers.length).toBeGreaterThanOrEqual(turn));
 		if (outcome === 'finish') answers[turn - 1].finish();
@@ -260,6 +267,7 @@ export function renderWithSlowMoves(options: RenderOptions = {}) {
 	return {
 		...view,
 		move,
+		moveByKeys,
 		entryIds,
 		list,
 		finishMove: (turn: number) => answerMove(turn, 'finish'),

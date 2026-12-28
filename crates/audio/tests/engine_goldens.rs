@@ -9,7 +9,6 @@
 //! diff in a PR, so the run prints the largest change per file:
 //! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens -- --nocapture`
 
-use std::cell::RefCell;
 use std::env;
 use std::f64::consts::TAU;
 use std::fs;
@@ -21,9 +20,11 @@ use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
-use streamline_audio::offline::{Rendered, Script, render};
+use streamline_audio::offline::{Rendered, Script, render, render_on_timeline};
+use streamline_audio::scheduler::timeline;
 use streamline_audio::tap::{TapHandle, tap_ring};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
+use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 /// The largest difference allowed between a rendered sample and its reference, about -80 dBFS.
@@ -432,13 +433,17 @@ fn crossfader_graph(crossfader: &CrossfaderHandle) -> Graph {
 
 /// From A to B along `curve` in 60 ms, scheduled for a frame in the middle of a block.
 fn render_scheduled_crossfade(curve: Curve) -> Rendered {
-    let mut crossfader = CrossfaderHandle::default();
+    let crossfader = CrossfaderHandle::default();
     crossfader.set_curve(curve);
     crossfader.set_position(-1.0);
-    crossfader.ramp_at(1_000, 1.0, Duration::from_millis(60));
+    let (mut scheduler, mut timeline) = timeline(&XrunCounters::default());
+    scheduler
+        .ramp_at(&crossfader, 1_000, 1.0, Duration::from_millis(60))
+        .unwrap();
 
-    render(
+    render_on_timeline(
         &mut crossfader_graph(&crossfader),
+        &mut timeline,
         Duration::from_millis(100),
         Script::new(),
     )
@@ -447,25 +452,22 @@ fn render_scheduled_crossfade(curve: Curve) -> Rendered {
 
 /// To B, back to A in the middle of that, another curve, and a ramp whose start has passed.
 fn render_crossfader_changes() -> Rendered {
-    let crossfader = RefCell::new(CrossfaderHandle::default());
-    let mut graph = crossfader_graph(&crossfader.borrow());
+    let crossfader = CrossfaderHandle::default();
+    let (mut scheduler, mut timeline) = timeline(&XrunCounters::default());
 
-    render(
-        &mut graph,
+    render_on_timeline(
+        &mut crossfader_graph(&crossfader),
+        &mut timeline,
         Duration::from_millis(100),
         Script::new()
-            .at(Duration::from_millis(10), || {
-                crossfader.borrow().set_position(1.0)
-            })
-            .at(Duration::from_millis(16), || {
-                crossfader.borrow().set_position(-0.5)
-            })
+            .at(Duration::from_millis(10), || crossfader.set_position(1.0))
+            .at(Duration::from_millis(16), || crossfader.set_position(-0.5))
             .at(Duration::from_millis(40), || {
-                crossfader.borrow().set_curve(Curve::Linear)
+                crossfader.set_curve(Curve::Linear)
             })
             .at(Duration::from_millis(60), || {
                 let length = Duration::from_millis(20);
-                crossfader.borrow_mut().ramp_at(0, 1.0, length);
+                scheduler.ramp_at(&crossfader, 0, 1.0, length).unwrap();
             }),
     )
     .unwrap()

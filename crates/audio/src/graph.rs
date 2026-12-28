@@ -8,6 +8,7 @@ use crossbeam_utils::atomic::AtomicCell;
 
 use crate::collector::RetireQueue;
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::scheduler::DueEvent;
 use crate::tap::{TapHandle, TapWriter};
 use crate::{Block, SILENCE};
 
@@ -26,6 +27,12 @@ pub trait Node: Send {
     /// `inputs` has a block for each input: the sum of every edge into it, or silence when there
     /// are none.
     fn process(&mut self, inputs: &[Block], output: &mut Block);
+
+    /// Like `process`, for a node that the scheduler has events for. `events` has the ones of every
+    /// node that are due in this block, in the order they run in.
+    fn process_events(&mut self, _events: &[DueEvent], inputs: &[Block], output: &mut Block) {
+        self.process(inputs, output);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +241,12 @@ struct TapPoint {
 }
 
 impl Graph {
+    /// Renders a block in which nothing is scheduled. `Timeline::render` renders one on a timeline.
     pub fn render(&mut self) {
+        self.render_with(&[]);
+    }
+
+    pub(crate) fn render_with(&mut self, events: &[DueEvent]) {
         for index in 0..self.nodes.len() {
             let inputs = &mut self.inputs[..self.nodes[index].input_count()];
             inputs.fill(SILENCE);
@@ -250,7 +262,7 @@ impl Graph {
                     }
                 }
             }
-            self.nodes[index].process(inputs, &mut self.outputs[index]);
+            self.nodes[index].process_events(events, inputs, &mut self.outputs[index]);
         }
         for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
             entry.level = BlockLevel::of(&self.outputs[source]);

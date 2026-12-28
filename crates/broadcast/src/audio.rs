@@ -744,6 +744,7 @@ impl AudioEngine {
         serde_json::json!({
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
+            "lateEvents": stats.late_events,
             "deviceUnderruns": stats.device_underruns,
             "deviceBackendErrors": stats.device_backend_errors,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,

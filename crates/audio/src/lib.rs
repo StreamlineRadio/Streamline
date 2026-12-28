@@ -29,6 +29,7 @@ pub mod playhead;
 mod realtime;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
+pub mod scheduler;
 pub mod sink;
 pub mod tap;
 #[cfg(test)]

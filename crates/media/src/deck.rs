@@ -129,6 +129,12 @@ struct Shared {
     ready: AtomicBool,
     /// A load runs, up to and including the switch to its song.
     loading: AtomicBool,
+    /// The id of the newest load that the control side asked for, and of the newest one that is
+    /// over: its song is on the deck, it failed, or something else took its place.
+    loads_started: AtomicU64,
+    loads_over: AtomicU64,
+    /// Set from the end of a load to the start of an unload, also once the song has ended.
+    has_song: AtomicBool,
     /// Nothing more is coming: the deck's thread has pushed the last audio of the song, or no
     /// song is loaded.
     at_end: AtomicBool,
@@ -148,6 +154,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn is_loading(&self) -> bool {
+        self.loads_started.load(Ordering::Acquire) != self.loads_over.load(Ordering::Acquire)
+    }
+
     fn is_rewinding(&self) -> bool {
         self.rewinds_asked.load(Ordering::Acquire) != self.rewinds_done.load(Ordering::Acquire)
     }
@@ -158,7 +168,6 @@ impl Shared {
 /// its own that opens, reads and decodes it, because a read can hang.
 pub struct Deck {
     commands: Sender<Command>,
-    loads_started: AtomicU64,
     events: Receiver<DeckEvent>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -233,7 +242,6 @@ impl Deck {
             .spawn(move || deck_thread.run())?;
         let deck = Deck {
             commands: command_sender,
-            loads_started: AtomicU64::new(0),
             events,
             shared: Arc::clone(&shared),
             thread: Some(thread),
@@ -280,7 +288,7 @@ impl Deck {
         seek_points: Option<Arc<SeekPoints>>,
         with_metadata: bool,
     ) -> u64 {
-        let load_id = self.loads_started.fetch_add(1, Ordering::Relaxed) + 1;
+        let load_id = self.shared.loads_started.fetch_add(1, Ordering::AcqRel) + 1;
         self.send(Command::Load(Load {
             load_id,
             path,
@@ -431,6 +439,22 @@ impl DeckOutput {
     /// instead of `read` until this is over.
     pub fn is_rewinding(&self) -> bool {
         self.shared.is_rewinding()
+    }
+
+    /// The audio that plays next isn't there yet: a load, a seek or a rewind is on its way. A load is
+    /// from the moment that [`Deck::load`] is called, also while [`Deck::hold_loads`] holds it.
+    pub fn is_on_its_way(&self) -> bool {
+        self.is_loading() || self.shared.switching.load(Ordering::Acquire) || self.is_rewinding()
+    }
+
+    /// A load is on its way. It is over before its event is sent.
+    pub fn is_loading(&self) -> bool {
+        self.shared.is_loading()
+    }
+
+    /// A song has been loaded, and not taken out since. It stays after it has ended.
+    pub fn has_song(&self) -> bool {
+        self.shared.has_song.load(Ordering::Acquire)
     }
 
     /// Goes up when the audio switches to a new load or position, or to none, and only then.
@@ -684,6 +708,8 @@ struct DeckThread {
 struct Queued {
     load: Option<Load>,
     seek: Option<Seek>,
+    /// The id of the newest load so far, also when it is no longer queued.
+    newest_load: u64,
     /// Goes before the load.
     unload: bool,
     /// All of them so far.
@@ -695,6 +721,7 @@ impl Queued {
     fn add(&mut self, command: Command) {
         match command {
             Command::Load(load) => {
+                self.newest_load = load.load_id;
                 self.load = Some(load);
                 // A seek for the newest load sent before this one was for the old song.
                 self.seek = self.seek.filter(|seek| seek.load_id.is_some());
@@ -742,6 +769,8 @@ impl DeckThread {
     }
 
     fn unload(&mut self) {
+        self.shared.has_song.store(false, Ordering::Release);
+        self.end_loads();
         if let Some(playing) = self.playing.take() {
             playing.leave(&self.shared);
         }
@@ -776,6 +805,18 @@ impl DeckThread {
         }
     }
 
+    /// Every load is over but the one that is still queued.
+    fn end_loads(&self) {
+        if self.queued.unload {
+            // The old song goes next. It mustn't look like the one that the load was to bring.
+            self.shared.has_song.store(false, Ordering::Release);
+        }
+        let queued = self.queued.load.as_ref();
+        let newest_over = queued.map_or(self.queued.newest_load, |load| load.load_id - 1);
+        self.shared.loads_over.store(newest_over, Ordering::Release);
+        self.shared.loading.store(false, Ordering::Release);
+    }
+
     fn take_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             self.queued.add(command);
@@ -791,11 +832,11 @@ impl DeckThread {
         let (next, first, metadata) = match self.start(load, gives_up_at) {
             Some(Ok(started)) => started,
             None => {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 return;
             }
             Some(Err(reason)) => {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 // A seek for the newest load sent after this one was for the song that failed.
                 self.queued.seek = self.queued.seek.filter(|seek| seek.load_id.is_some());
                 let _ = self.events.send(DeckEvent::LoadFailed {
@@ -811,7 +852,7 @@ impl DeckThread {
             // The hold can last for seconds, and the wait reads nothing but the song that plays.
             drop(deck_busy);
             if !self.wait_while_held() {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 return;
             }
             self.read_gate.deck_busy()
@@ -824,7 +865,8 @@ impl DeckThread {
             old.leave(&self.shared);
         }
         if self.switch_to(first, Duration::ZERO, Some(deck_busy)) {
-            self.shared.loading.store(false, Ordering::Release);
+            self.shared.has_song.store(true, Ordering::Release);
+            self.end_loads();
             let _ = self.events.send(DeckEvent::Loaded {
                 load_id,
                 path,
@@ -1796,9 +1838,11 @@ mod tests {
         let mut start = [0.0; 2 * 256];
         output.read(&mut start);
         assert!(!output.is_rewinding());
+        assert!(!output.is_on_its_way());
 
         stalled.store(true, Ordering::Relaxed);
         deck.rewind_song(1);
+        assert!(output.is_on_its_way());
         wait_until(|| !deck.is_ready(), "the rewind did not start");
         let rewinding = output.is_rewinding();
         stalled.store(false, Ordering::Relaxed);
@@ -1835,6 +1879,91 @@ mod tests {
             }
             assert!(!deck.is_rewinding());
         }
+    }
+
+    #[test]
+    fn a_load_is_on_its_way_from_the_call_until_right_before_its_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let missing = directory.path().join("missing.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        // Without a wait, to look at the deck right after it sends the event.
+        let event_of = |output: &mut DeckOutput| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Ok(event) = deck.events().try_recv() {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "the load was not answered");
+                output.sync();
+            }
+        };
+        assert!(!output.is_on_its_way());
+
+        for _ in 0..50 {
+            deck.load(&missing);
+            assert!(output.is_on_its_way());
+            assert!(matches!(
+                event_of(&mut output),
+                DeckEvent::LoadFailed { .. }
+            ));
+            assert!(!output.is_on_its_way());
+            assert!(!output.has_song());
+
+            deck.load(&song);
+            assert!(output.is_on_its_way());
+            assert!(matches!(event_of(&mut output), DeckEvent::Loaded { .. }));
+            assert!(!output.is_on_its_way());
+            assert!(output.has_song());
+
+            deck.unload();
+            let deadline = Instant::now() + WAIT;
+            while output.has_song() || output.is_on_its_way() {
+                assert!(Instant::now() < deadline, "the song stays in the deck");
+                output.sync();
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_that_something_took_the_place_of_is_over_and_a_newer_one_is_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+        let load_that_hangs = || {
+            stalled.store(true, Ordering::Relaxed);
+            deck.load(&song);
+        };
+
+        load_that_hangs();
+        // The deck has begun with the load by then, and still has the old song.
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        assert!(output.has_song());
+        deck.unload();
+        let deadline = Instant::now() + WAIT;
+        while output.is_on_its_way() {
+            assert!(Instant::now() < deadline, "the load is not over");
+            output.sync();
+        }
+        assert!(!output.has_song());
+
+        load_that_hangs();
+        deck.unload();
+        let load_id = deck.load(&song);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < deadline {
+            assert!(output.is_loading());
+            output.sync();
+        }
+        stalled.store(false, Ordering::Relaxed);
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { load_id: loaded, .. } if loaded == load_id),
+            "{event:?}"
+        );
+        assert!(!output.is_on_its_way());
+        assert!(output.has_song());
     }
 
     /// The audio of the seek must not play, so the rewind can't end with it.

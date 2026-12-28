@@ -15,6 +15,7 @@ use crate::collector::{Collector, retire_queue};
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::levels::LevelWriter;
 use crate::realtime::RealtimeThread;
+use crate::scheduler::{Scheduler, Timeline, timeline};
 use crate::sink::{OutputSink, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
@@ -48,6 +49,9 @@ pub struct StatsSnapshot {
     pub blocks: u64,
     /// Blocks that came due before the render thread got to them. Each went out as silence.
     pub late_blocks: u64,
+    /// Scheduled events that didn't run on their own frame: they came in too late, or their song
+    /// wasn't ready. It counts the ones that couldn't run at all too.
+    pub late_events: u64,
     /// Device callbacks that played silence because the output ring had no block for them, and
     /// xruns the device reported.
     pub device_underruns: u64,
@@ -81,6 +85,7 @@ impl From<StatsSnapshot> for EngineReading {
             audio_nanos: (u128::from(stats.blocks) * BLOCK_FRAMES as u128 * 1_000_000_000
                 / u128::from(SAMPLE_RATE)) as u64,
             late_blocks: stats.late_blocks,
+            late_events: stats.late_events,
             device_underruns: stats.device_underruns,
         }
     }
@@ -99,6 +104,7 @@ impl StatsHandle {
         StatsSnapshot {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
             late_blocks: self.xruns.late_blocks(),
+            late_events: self.xruns.late_events(),
             device_underruns: self.xruns.device_underruns(),
             device_backend_errors: self.xruns.device_backend_errors(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
@@ -116,6 +122,7 @@ impl StatsHandle {
 /// both threads, and frees the graph that played last on the thread that drops it.
 pub struct Engine {
     graphs: GraphSender,
+    scheduler: Option<Scheduler>,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
     sink: Option<SinkControl>,
@@ -162,10 +169,12 @@ impl Engine {
         let (graphs, receiver) = swap_channel(graph_queue);
         let (sink, sink_feed) = sink_link(sink_queue);
         let sink_counters = sink.counters();
+        let (scheduler, timeline) = timeline(&xruns);
         let render = Render {
             clock,
             graph: Box::new(graph),
             graphs: receiver,
+            timeline,
             output,
             sink: sink_feed,
             levels,
@@ -186,6 +195,7 @@ impl Engine {
         )?;
         Ok(Self {
             graphs,
+            scheduler: Some(scheduler),
             stats,
             xruns,
             sink: Some(sink),
@@ -202,6 +212,12 @@ impl Engine {
     pub fn output_sink(&mut self, backend: Backend, clock: Arc<ClockState>) -> Option<OutputSink> {
         let control = self.sink.take()?;
         Some(OutputSink::new(backend, clock, self.xruns(), control))
+    }
+
+    /// Starts and stops players and ramps crossfaders on an exact frame of this engine. There is one
+    /// scheduler, so this returns `None` the second time.
+    pub fn scheduler(&mut self) -> Option<Scheduler> {
+        self.scheduler.take()
     }
 
     /// Swaps in a new graph at the next block. It replaces a graph sent before that the render
@@ -235,6 +251,7 @@ struct Render<C> {
     clock: C,
     graph: Box<Graph>,
     graphs: GraphReceiver,
+    timeline: Timeline,
     output: Option<BlockWriter>,
     sink: SinkFeed,
     levels: LevelWriter,
@@ -257,7 +274,7 @@ impl<C: Clock> Render<C> {
         }
         self.graphs.swap_in(&mut self.graph);
         let started = Instant::now();
-        self.graph.render();
+        self.timeline.render(&mut self.graph);
         let render_nanos = started.elapsed().as_nanos() as u64;
         self.stats
             .render_nanos
@@ -289,6 +306,8 @@ impl<C: Clock> Render<C> {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
+    use crate::clock::{ClockSource, EngineClock};
+    use crate::crossfader::CrossfaderHandle;
     use crate::graph::GraphBuilder;
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
     use crate::tap::{TapHandle, tap_ring};
@@ -372,6 +391,76 @@ mod tests {
 
         assert_eq!(engine.stats().device_underruns, 2);
         assert_eq!(engine.stats().late_blocks, 0);
+    }
+
+    #[test]
+    fn the_engine_frame_counts_the_blocks_that_rendered_also_over_a_new_graph() {
+        let (mut engine, ticks, _output) = start(constant_graph(0.5), 8);
+        let scheduler = engine.scheduler().unwrap();
+        assert!(engine.scheduler().is_none(), "there is one");
+        assert_eq!(scheduler.next_frame(), 0);
+
+        // Two of these blocks come due too soon to render.
+        ticks.send(3).unwrap();
+        wait_for_blocks(&engine, 3);
+        assert_eq!(scheduler.next_frame(), BLOCK_FRAMES as u64);
+
+        engine.send_graph(constant_graph(0.25));
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 4);
+        assert_eq!(scheduler.next_frame(), 2 * BLOCK_FRAMES as u64);
+    }
+
+    #[test]
+    fn the_engine_frame_never_goes_back_when_a_device_comes_and_goes_as_the_clock() {
+        let clock = ClockState::new();
+        let (writer, _output) = block_ring(8);
+        let (level_writer, _levels) = level_ring(8);
+        let engine_clock = EngineClock::new(Arc::clone(&clock));
+        let mut engine =
+            Engine::start(constant_graph(0.5), engine_clock, writer, level_writer).unwrap();
+        let scheduler = engine.scheduler().unwrap();
+        let mut last_frame = 0;
+        let mut follow = |blocks: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let first_frame = last_frame;
+            while last_frame < first_frame + blocks * BLOCK_FRAMES as u64 {
+                assert!(Instant::now() < deadline, "the engine frame stands still");
+                if clock.source() == ClockSource::Device {
+                    clock.advance(BLOCK_FRAMES as u32);
+                }
+                let next_frame = scheduler.next_frame();
+                assert!(next_frame >= last_frame);
+                last_frame = next_frame;
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        for _ in 0..3 {
+            follow(5);
+            clock.attach();
+            clock.advance(BLOCK_FRAMES as u32);
+            follow(5);
+            clock.lose();
+        }
+    }
+
+    #[test]
+    fn a_late_event_shows_in_the_stats() {
+        let (mut engine, ticks, _output) = start(constant_graph(0.5), 8);
+        let crossfader = CrossfaderHandle::default();
+        // No graph has the crossfader.
+        engine
+            .scheduler()
+            .unwrap()
+            .ramp_at(&crossfader, 0, 1.0, Duration::ZERO)
+            .unwrap();
+
+        ticks.send(1).unwrap();
+        wait_for_blocks(&engine, 1);
+
+        assert_eq!(engine.stats().late_events, 1);
+        assert_eq!(engine.stats_handle().snapshot().late_events, 1);
     }
 
     #[test]
@@ -482,6 +571,7 @@ mod tests {
             blocks: 375,
             render_nanos: 7,
             late_blocks: 2,
+            late_events: 3,
             device_underruns: 1,
             ..StatsSnapshot::default()
         };
@@ -492,6 +582,7 @@ mod tests {
                 render_nanos: 7,
                 audio_nanos: 2_000_000_000,
                 late_blocks: 2,
+                late_events: 3,
                 device_underruns: 1,
             }
         );

@@ -646,6 +646,11 @@ export type HealthFrame = {
 	renderLoadPercent: number,
 	/**  Blocks the render thread was late for. Each went out as silence. */
 	lateBlocks: number,
+	/**
+	 *  Scheduled events, such as the start of a song or a crossfade, that didn't run on the audio
+	 *  frame they were planned for.
+	 */
+	lateEvents: number,
 	/**  Device callbacks that played silence because the output ring had no block for them. */
 	deviceUnderruns: number,
 	/**  Input frames the encoders dropped because they fell behind. */

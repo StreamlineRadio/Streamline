@@ -186,6 +186,33 @@ fn a_compressed_id3v2_frame_is_not_read_and_the_others_are() {
     }
 }
 
+#[test]
+fn a_compressed_id3v2_frame_is_found_wherever_it_is() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = tempfile::tempdir().unwrap();
+    for version in [3, 4] {
+        let title = id3v2_frame(version, "TIT2", b"\0A title", false);
+        let other = id3v2_frame(version, "PRIV", b"a\0", false);
+        let compressed = id3v2_frame(version, "TXXX", TXXX_START, true);
+        let few_frames = [title.clone(), compressed.clone()].concat();
+        let many_frames = [title, other.repeat(5_000), compressed].concat();
+        let places: [(&str, &[u8], &[u8]); 3] = [
+            ("after zeros", &[0; 100_000], &few_frames),
+            ("after other bytes", &[1; 1_000], &few_frames),
+            ("after many frames", &[], &many_frames),
+        ];
+        for (place, before, frames) in places {
+            let song = mp3_with_frames(directory.path(), version, false, &[frames.to_vec()]);
+            fs::write(&song, [before, &fs::read(&song).unwrap()].concat()).unwrap();
+
+            let metadata = read_metadata(&song);
+
+            assert_eq!(metadata.title, "A title", "{place} in 2.{version}");
+            assert!(metadata.duration_sec.is_some(), "{place} in 2.{version}");
+        }
+    }
+}
+
 /// The frames of such a tag are not looked at one by one, so it is lost as a whole.
 #[test]
 fn a_tag_with_an_extended_header_and_a_compressed_frame_is_not_read() {

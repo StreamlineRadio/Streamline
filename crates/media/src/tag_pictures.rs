@@ -1,6 +1,7 @@
 //! Symphonia reads every picture in the tags of a file into memory when it opens the file, and it
 //! refuses a FLAC file with a broken one. Nothing that plays or analyses a song needs them, so here
-//! they are made to look like filling, which Symphonia passes over without reading it.
+//! they are made to look like filling, which Symphonia passes over without reading it. Those in an
+//! ID3v2 tag need no change, because the tag as a whole is skipped, see `skipped_tag`.
 //!
 //! The pictures of an Ogg file are read all the same. They are text in the middle of its pages,
 //! which have checksums.
@@ -33,7 +34,7 @@ pub(crate) fn without_pictures(
 fn find_changes(media: &mut dyn MediaSource) -> io::Result<Vec<Change>> {
     let mut changes = Vec::new();
     hide_ape_tag(media, &mut changes)?;
-    let start = empty_id3v2_tags(media, &mut changes)?;
+    let start = id3v2_tags(media)?.last().map_or(0, Id3v2Tag::end);
     let first_bytes: [u8; 8] = read_at(media, start)?;
     if first_bytes.starts_with(b"fLaC") {
         hide_flac_pictures(media, start + 4, &mut changes)?;
@@ -57,18 +58,6 @@ fn hide_ape_tag(media: &mut dyn MediaSource, changes: &mut Vec<Change>) -> io::R
         }
     }
     Ok(())
-}
-
-/// Makes the ID3v2 tags at the start of the file end before their first frame, and returns where
-/// the last one ends. A frame without a name is where the filling of a tag starts.
-fn empty_id3v2_tags(media: &mut dyn MediaSource, changes: &mut Vec<Change>) -> io::Result<u64> {
-    const FLAGS_AT: u64 = 5;
-    let tags = id3v2_tags(media)?;
-    for tag in tags.iter().filter(|tag| !tag.is_empty()) {
-        changes.push((tag.at + FLAGS_AT, tag.flags_without_frames()));
-        changes.push((tag.content_at(), 0));
-    }
-    Ok(tags.last().map_or(0, Id3v2Tag::end))
 }
 
 /// Turns the picture blocks into padding.

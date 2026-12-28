@@ -20,12 +20,14 @@ mod metadata;
 mod peaks;
 mod read_gate;
 mod seek_points;
+mod skipped_tag;
 mod song_file;
 mod source;
 mod tag_pictures;
 #[cfg(test)]
 mod test_files;
 mod thumbnails;
+mod vorbis_header;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use analysis::analyze_broken_file;

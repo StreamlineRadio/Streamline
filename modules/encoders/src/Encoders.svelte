@@ -158,7 +158,7 @@
 		<IconButton icon={faPlus} title={m.encoders_add()} size="sm" onclick={() => (editing = null)} />
 	</div>
 
-	<ul class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2">
+	<ul class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2" data-encoder-list>
 		{#each encodersState.encoders as encoder (encoder.encoderId)}
 			{@const status = host.status(encoder.encoderId)}
 			{@const active = isActive(status)}

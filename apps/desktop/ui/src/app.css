@@ -18,6 +18,41 @@
 	}
 }
 
+/*
+ * WebKitGTK without compositing, as we run it (ADR 0004), paints its overlay scrollbars after all
+ * else, so over any menu, dialog or window that lies on top. A scrollbar with a style of its own is
+ * no overlay one: it takes room, and is painted with what it belongs to.
+ */
+:root[data-linux] ::-webkit-scrollbar {
+	width: 9px;
+	height: 9px;
+}
+
+:root[data-linux] ::-webkit-scrollbar-corner {
+	background: transparent;
+}
+
+:root[data-linux] ::-webkit-scrollbar-thumb {
+	border: 2px solid transparent;
+	border-radius: 9999px;
+	background-clip: content-box;
+	background-color: color-mix(in srgb, var(--color-primary-200) 35%, transparent);
+}
+
+:root[data-linux] ::-webkit-scrollbar-thumb:hover {
+	background-color: color-mix(in srgb, var(--color-primary-200) 60%, transparent);
+}
+
+/*
+ * Lists that start and stop scrolling keep the room, so their rows stay where they are. WebKitGTK
+ * ignores scrollbar-gutter here: its theme is one with overlay scrollbars. The room takes the
+ * place of the padding on that side.
+ */
+:root[data-linux] :is([data-library-list], [data-folder-tree], [data-encoder-list]) {
+	overflow-y: scroll;
+	padding-right: 0;
+}
+
 @utility form-section-label {
 	font-size: 0.55rem;
 	font-weight: 700;

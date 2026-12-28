@@ -27,6 +27,7 @@ describe('main', () => {
 		localStorage.clear();
 		document.body.innerHTML = '';
 		document.documentElement.lang = '';
+		document.documentElement.removeAttribute('data-linux');
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.resetModules();
@@ -70,6 +71,19 @@ describe('main', () => {
 
 		expect(screen.getByRole('menubar')).toBeInTheDocument();
 		expect(screen.queryByTitle('com.alice.jingles')).not.toBeInTheDocument();
+	});
+
+	// app.css styles the scrollbars where this is set.
+	it.each([
+		['Linux', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15', true],
+		['Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', false],
+		['macOS', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', false]
+	])('marks the page as one on Linux for %s only there', async (_system, userAgent, isMarked) => {
+		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
+
+		await launchWithSystemLanguages(['en-US']);
+
+		expect(document.documentElement.hasAttribute('data-linux')).toBe(isMarked);
 	});
 
 	it('keeps the product name untranslated', async () => {

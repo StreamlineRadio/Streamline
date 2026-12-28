@@ -31,6 +31,10 @@ use crate::{LoadError, SeekMode};
 /// packet that fails is skipped.
 const MAX_DECODE_ERRORS: usize = 100;
 
+/// Bytes that aren't audio can look like a packet of the song once in a while. After packets that the
+/// decoder refuses, it takes this many in a row to be the song again.
+const PACKETS_OF_AUDIO: usize = 4;
+
 /// An MP3 frame can take part of its audio data from the bit reservoir of up to this many frames
 /// before it.
 const RESERVOIR_FRAMES: u64 = 4;
@@ -292,27 +296,72 @@ impl Source {
         })
     }
 
-    /// The length of the audio and the bytes of its packets, from here to the end of the file.
-    /// Nothing is decoded. `None` once `cancelled`, and with fewer than two packets.
+    /// The length of what is played and the bytes of its packets, from here to the end of the file.
+    /// Nothing is decoded: a packet with another [`Source::packet_format`] than the first is one
+    /// that the decoder refuses. `None` once `cancelled`, and without any audio.
     pub fn count_packets(mut self, cancelled: impl Fn() -> bool) -> Option<(Duration, u64)> {
-        let mut last = self.audio_start;
-        let mut packet_length = 0;
+        let mut song_format = None;
+        let mut frames = 0;
         let mut bytes = 0;
+        let mut refused = 0;
+        // The packets since the last refused one, until they are enough to be audio.
+        let mut waiting = Vec::new();
         // An error ends the song when it plays, too.
-        while let Ok(Some(packet)) = self.format.next_packet() {
+        while refused <= MAX_DECODE_ERRORS
+            && let Ok(Some(packet)) = self.format.next_packet()
+        {
             if cancelled() {
                 return None;
             }
-            if packet.track_id == self.track_id {
-                packet_length = packet.pts.get() - last;
-                last = packet.pts.get();
-                bytes += packet.data.len() as u64;
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            let fits = self
+                .packet_format(&packet.data)
+                .is_none_or(|format| *song_format.get_or_insert(format) == format);
+            if !fits {
+                refused += 1 + waiting.len();
+                waiting.clear();
+                continue;
+            }
+            let start = packet.pts.get().max(self.audio_start);
+            let end = packet.pts.saturating_add(packet.dur).get();
+            waiting.push(((end - start).max(0), packet.data.len() as u64));
+            if refused == 0 || waiting.len() == PACKETS_OF_AUDIO {
+                refused = 0;
+                for (packet_frames, packet_bytes) in waiting.drain(..) {
+                    frames += packet_frames;
+                    bytes += packet_bytes;
+                }
             }
         }
-        // The last packet counts as long as the one before it: what a packet says about its own
-        // length goes by the guess of the reader.
-        let length = self.seconds_at(Timestamp::new(last + packet_length - self.audio_start));
+        let length = self.seconds_at(Timestamp::new(frames));
         (length > 0.0).then(|| (Duration::from_secs_f64(length), bytes))
+    }
+
+    /// What the packets of a song have in common, or else the decoder refuses them: the MPEG
+    /// version, layer, sample rate and number of channels of an MP3, and the number of channels in
+    /// a raw AAC file. `None` when the packet doesn't say it, and for the other formats, which have
+    /// it in one place for all packets.
+    fn packet_format(&self, packet: &[u8]) -> Option<[u8; 3]> {
+        const VERSION_AND_LAYER: u8 = 0x1E;
+        const SAMPLE_RATE: u8 = 0x0C;
+        const CHANNELS: u8 = 0xC0;
+        const MONO: u8 = 0xC0;
+        const AAC_MONO_OR_STEREO: [u8; 2] = [0, 1];
+        match *packet {
+            [_, b1, b2, b3, ..] if self.is_mp3 => {
+                let is_mono = b3 & CHANNELS == MONO;
+                Some([b1 & VERSION_AND_LAYER, b2 & SAMPLE_RATE, is_mono.into()])
+            }
+            [b0, ..] if self.format.format_info().format == FORMAT_ID_ADTS => {
+                let element = b0 >> 5;
+                AAC_MONO_OR_STEREO
+                    .contains(&element)
+                    .then_some([element, 0, 0])
+            }
+            _ => None,
+        }
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one
@@ -437,6 +486,7 @@ impl Source {
         let required = self
             .timestamp_at(position)
             .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
+        let media = without_end_tags(media, false)?;
         let starting_at_the_point = StartingAt::open(media, point)?;
         let stream = MediaSourceStream::new(Box::new(starting_at_the_point), Default::default());
         let mut format = probe(stream, Some("mp3"))
@@ -671,8 +721,8 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream, with a check that it has bytes. A FLAC file ends where a tag at its end
-/// starts.
+/// A file's media stream, with a check that it has bytes. A FLAC, MP3 or raw AAC file ends where the
+/// tags at its end start.
 fn start_reading(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
@@ -683,8 +733,16 @@ fn start_reading(
     let mut media = media;
     // Before the load notes the errors, so one that the check gets over is never the reason of
     // another failure. The analysis pass watches `media` further out, and does fail on it.
-    if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
-        media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
+    let is_one_of = |names: &[&str]| {
+        extension.is_some_and(|extension| {
+            names
+                .iter()
+                .any(|name| extension.eq_ignore_ascii_case(name))
+        })
+    };
+    let is_flac = is_one_of(&["flac"]);
+    if is_flac || is_one_of(&["mp3", "aac"]) {
+        media = without_end_tags(media, is_flac).map_err(|err| LoadError::Io(err.kind()))?;
     }
     let read_error = ReadError::default();
     let stream = MediaSourceStream::new(read_error.watch(media), Default::default());

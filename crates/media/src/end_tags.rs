@@ -1,6 +1,7 @@
-//! Some programs write an ID3v1 or an APEv2 tag at the end of a FLAC file. It is no part of the
-//! format: Symphonia takes it for a part of the last frame, whose checksum then doesn't match, and
-//! drops that frame. So such a file is read up to its tag.
+//! Many programs write an ID3v1 or an APEv2 tag at the end of a file, and Symphonia reads on into it.
+//! In a FLAC file it takes the tag for a part of the last frame, whose checksum then doesn't match,
+//! and drops that frame. In an MP3 or a raw AAC file it looks for more packets, and a cover has bytes
+//! that look like some. So such a file is read up to its tags.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -10,6 +11,9 @@ use symphonia::core::io::{MediaSource, Monitor};
 const ID3V1_BYTES: usize = 128;
 /// An APE tag ends with a footer, and can start with a header that is as long.
 const APE_FOOTER_BYTES: usize = 32;
+/// Lyrics can be before an ID3v1 tag. They end with their size, in digits, and this.
+const LYRICS3_END: &[u8] = b"LYRICS200";
+const LYRICS3_SIZE_DIGITS: usize = 6;
 /// How far before a tag the start of the frame before it is looked for. A common frame is found in
 /// the first, and the second holds the longest that FLAC has.
 const FRAME_WINDOWS: [u64; 2] = [32 * 1024, 2 * 1024 * 1024 + 1024];
@@ -17,16 +21,17 @@ const FRAME_WINDOWS: [u64; 2] = [32 * 1024, 2 * 1024 * 1024 + 1024];
 /// so a file full of them doesn't take long.
 const SYNC_CODES_TRIED: usize = 16;
 
-/// `media`, a FLAC file, ending where the tag at its end starts, when it has one. A file that fails
-/// to read while the tag is looked for is used as it is, so it plays as far as it can be read. Only
-/// a failure to go back to its start fails this.
+/// `media`, a FLAC, MP3 or raw AAC file, ending where the tags at its end start, when it has some. A
+/// file that fails to read while they are looked for is used as it is, so it plays as far as it can
+/// be read. Only a failure to go back to its start fails this.
 pub(crate) fn without_end_tags(
     mut media: Box<dyn MediaSource>,
+    is_flac: bool,
 ) -> io::Result<Box<dyn MediaSource>> {
     let Some(length) = media.byte_len().filter(|_| media.is_seekable()) else {
         return Ok(media);
     };
-    let audio_end = audio_end(media.as_mut(), length).unwrap_or(None);
+    let audio_end = audio_end(media.as_mut(), length, is_flac).unwrap_or(None);
     media.seek(SeekFrom::Start(0))?;
     Ok(match audio_end {
         Some(end) => Box::new(EndingAt {
@@ -38,14 +43,33 @@ pub(crate) fn without_end_tags(
     })
 }
 
-/// Where the audio ends, in a file with a tag after its last frame.
-fn audio_end(media: &mut dyn MediaSource, length: u64) -> io::Result<Option<u64>> {
-    let tail = read_before(media, length, (APE_FOOTER_BYTES + ID3V1_BYTES) as u64)?;
-    let tags = tags_length(&tail, length);
-    if tags == 0 {
+/// Where the audio ends, in a file with tags after it.
+fn audio_end(media: &mut dyn MediaSource, length: u64, is_flac: bool) -> io::Result<Option<u64>> {
+    let mut end = length;
+    let mut tail = read_before(media, end, (APE_FOOTER_BYTES + ID3V1_BYTES) as u64)?;
+    if has_id3v1(&tail) {
+        end -= ID3V1_BYTES as u64;
+        tail.truncate(tail.len() - ID3V1_BYTES);
+    }
+    if let Some(lyrics) = lyrics3_length(&tail).filter(|lyrics| *lyrics <= end) {
+        end -= lyrics;
+        tail = read_before(media, end, APE_FOOTER_BYTES as u64)?;
+    }
+    if let Some(footer) = ape_footer(&tail) {
+        end -= ape_length(footer, end);
+    }
+    if end == length {
         return Ok(None);
     }
-    let end = length - tags;
+    if !is_flac {
+        // A tag can have a wrong size, which would take a part of the song with it.
+        let start = read_before(
+            media,
+            end + APE_FOOTER_BYTES as u64,
+            APE_FOOTER_BYTES as u64,
+        )?;
+        return Ok(starts_a_tag(&start).then_some(end));
+    }
     // The audio can hold the bytes a tag starts with by chance, and a file can be cut short before
     // its tag. Only what follows a whole frame is left out.
     for window in FRAME_WINDOWS {
@@ -68,21 +92,30 @@ fn read_before(media: &mut dyn MediaSource, end: u64, count: u64) -> io::Result<
     Ok(bytes)
 }
 
-/// How many bytes the tags at the end of a file take: an APEv2 tag, an ID3v1 tag, or an APEv2 tag
-/// and an ID3v1 tag after it. `tail` is the end of the file, with room for the footer of an APE tag
-/// before an ID3v1 tag.
-fn tags_length(tail: &[u8], file_length: u64) -> u64 {
-    // The items of an APE tag can hold "TAG" where an ID3v1 tag would start.
-    let id3v1 = match tail.len().checked_sub(ID3V1_BYTES) {
-        Some(start) if ape_footer(tail).is_none() && tail[start..].starts_with(b"TAG") => {
-            ID3V1_BYTES
-        }
-        _ => 0,
-    };
-    let before_id3v1 = file_length - id3v1 as u64;
-    let ape = ape_footer(&tail[..tail.len() - id3v1])
-        .map_or(0, |footer| ape_length(footer, before_id3v1));
-    id3v1 as u64 + ape
+/// Whether a file with this `tail` ends with an ID3v1 tag. The items of an APE tag can hold "TAG"
+/// where that would start.
+fn has_id3v1(tail: &[u8]) -> bool {
+    let start = tail.len().checked_sub(ID3V1_BYTES);
+    start.is_some_and(|start| tail[start..].starts_with(b"TAG")) && ape_footer(tail).is_none()
+}
+
+/// The length of the lyrics that `bytes` end with.
+fn lyrics3_length(bytes: &[u8]) -> Option<u64> {
+    let before = bytes.strip_suffix(LYRICS3_END)?;
+    let digits = before.last_chunk::<LYRICS3_SIZE_DIGITS>()?;
+    let size: u64 = str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(size + (LYRICS3_SIZE_DIGITS + LYRICS3_END.len()) as u64)
+}
+
+/// Whether one of the tags at the end of a file can start with these bytes. An APE tag without a
+/// header starts with an item: a size, flags of which most are 0, and a name in ASCII.
+fn starts_a_tag(bytes: &[u8]) -> bool {
+    let starts: [&[u8]; 3] = [b"TAG", b"LYRICSBEGIN", b"APETAGEX"];
+    let is_ape_item = matches!(
+        bytes,
+        [_, _, _, _, _, 0, 0, 0, b' '..=b'~', b' '..=b'~', ..]
+    );
+    is_ape_item || starts.iter().any(|start| bytes.starts_with(start))
 }
 
 /// The footer of an APE tag that `bytes` end with.
@@ -193,6 +226,7 @@ mod tests {
     use crate::source::Source;
     use crate::{
         AnalysisError, Deck, DeckEvent, DeckOutput, LoadError, ReadGate, SeekMode, analyze,
+        read_metadata,
     };
 
     fn fixture() -> PathBuf {
@@ -398,6 +432,104 @@ mod tests {
         let decoded = decode([file, id3v1()].concat());
 
         assert_same_audio(decoded, &whole, "a long frame");
+    }
+
+    /// Lyrics as they are before an ID3v1 tag.
+    fn lyrics3() -> Vec<u8> {
+        let lyrics = b"LYRICSBEGININD0000200LYR00012la la la la ".to_vec();
+        let size = format!("{:06}", lyrics.len());
+        [&lyrics, size.as_bytes(), b"LYRICS200"].concat()
+    }
+
+    /// The songs that don't say how long they are, with every kind of tag at their end. The cover in
+    /// it looks like more of the song.
+    #[test]
+    fn a_tag_at_the_end_of_an_mp3_or_aac_file_is_no_part_of_the_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let read_gate = Arc::new(ReadGate::new());
+        let fixtures = fixture().parent().unwrap().to_owned();
+        for (name, extension) in [("mp3-vbr-notoc.mp3", "mp3"), ("silence/gap.aac", "AAC")] {
+            let song = fs::read(fixtures.join(name)).unwrap();
+            let cover = song[20..].repeat(3);
+            let length = read_metadata(&fixtures.join(name), &read_gate, || false).duration_sec;
+            assert!(length.is_some());
+            let whole = analyze(&fixtures.join(name), &read_gate, || false);
+            assert!(whole.is_ok(), "{name}: {whole:?}");
+            for (kind, tags) in [
+                ("ID3v1", id3v1()),
+                ("APEv2", ape(&cover, false)),
+                ("APEv2 with a header", ape(&cover, true)),
+                ("APEv2 and ID3v1", [ape(&cover, true), id3v1()].concat()),
+                (
+                    "APEv2, lyrics and ID3v1",
+                    [ape(&cover, true), lyrics3(), id3v1()].concat(),
+                ),
+            ] {
+                let path = directory.path().join("tagged").with_extension(extension);
+                fs::write(&path, [song.as_slice(), &tags].concat()).unwrap();
+
+                let found = read_metadata(&path, &read_gate, || false).duration_sec;
+                let analysis = analyze(&path, &read_gate, || false);
+
+                assert_eq!(found, length, "{name}, {kind}");
+                assert!(analysis == whole, "{name}, {kind}: {:?}", analysis.err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_with_a_wrong_size_takes_nothing_off_an_mp3_or_aac_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let read_gate = Arc::new(ReadGate::new());
+        let fixtures = fixture().parent().unwrap().to_owned();
+        let too_large = |mut ape: Vec<u8>| {
+            let size_at = ape.len() - APE_FOOTER_BYTES + 12;
+            ape[size_at..][..4].copy_from_slice(&5_000_u32.to_le_bytes());
+            ape
+        };
+        let mut lyrics = lyrics3();
+        let digits_at = lyrics.len() - LYRICS3_END.len() - LYRICS3_SIZE_DIGITS;
+        lyrics[digits_at..][..LYRICS3_SIZE_DIGITS].copy_from_slice(b"005000");
+        for name in ["mp3-vbr-notoc.mp3", "silence/gap.aac"] {
+            let whole = read_metadata(&fixtures.join(name), &read_gate, || false).duration_sec;
+            for (kind, tags) in [
+                ("APEv2", too_large(ape(b"A song", false))),
+                ("APEv2 with a header", too_large(ape(b"A song", true))),
+                ("lyrics", [lyrics.clone(), id3v1()].concat()),
+            ] {
+                let song = fs::read(fixtures.join(name)).unwrap();
+                let path = directory.path().join(name.rsplit('/').next().unwrap());
+                fs::write(&path, [song.as_slice(), &tags].concat()).unwrap();
+
+                let found = read_metadata(&path, &read_gate, || false).duration_sec;
+
+                assert_eq!(found, whole, "{name}, {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mp3_plays_up_to_its_tag_after_a_seek_from_a_seek_point() {
+        let path = fixture().with_file_name("mp3-vbr-notoc.mp3");
+        let song = fs::read(&path).unwrap();
+        let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false).unwrap();
+        let position = Duration::from_millis(2_500);
+        let samples_after_the_seek = |file: Vec<u8>| {
+            let media = || Box::new(Cursor::new(file.clone()));
+            let mut source = Source::open(media(), Some("mp3")).unwrap();
+            let point = source.seek_point_before(&analysis.seek_points, position);
+            source
+                .seek_from_point(position, point.unwrap(), media())
+                .unwrap();
+            let mut samples = 0;
+            while let Some(packet) = source.next_packet().unwrap() {
+                samples += packet.samples.len();
+            }
+            samples
+        };
+        let tagged = [song.as_slice(), &ape(&song[20..], true)].concat();
+
+        assert_eq!(samples_after_the_seek(tagged), samples_after_the_seek(song));
     }
 
     fn next_event(deck: &Deck, output: &mut DeckOutput) -> DeckEvent {

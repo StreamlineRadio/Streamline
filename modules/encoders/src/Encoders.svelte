@@ -316,7 +316,7 @@
 				type="button"
 				onclick={() => confirmDelete(encoder)}
 				disabled={active}
-				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors enabled:hover:bg-danger-600 disabled:cursor-not-allowed disabled:opacity-50"
+				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors enabled:hover:bg-danger-600 disabled:cursor-no-drop disabled:opacity-50"
 			>
 				{m.encoders_delete()}
 			</button>

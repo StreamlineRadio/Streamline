@@ -16,6 +16,11 @@
 	[contenteditable] {
 		@apply select-text;
 	}
+	/* A control that is off keeps the arrow, with a small sign beside it. */
+	:disabled,
+	label:has(:disabled) {
+		cursor: no-drop;
+	}
 }
 
 /*

@@ -41,7 +41,7 @@
 	{onpointerdown}
 	{ondblclick}
 	class={[
-		'flex items-center justify-center rounded border transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+		'flex items-center justify-center rounded border transition-colors disabled:cursor-no-drop disabled:opacity-40',
 		size === 'xs' ? 'h-6 w-6 text-xs' : size === 'sm' ? 'h-8 w-8 text-sm' : 'h-10 w-10 text-base',
 		active
 			? activeVariant === 'success'

@@ -53,6 +53,10 @@ const LOST: Silence = Silence {
     cpu: Duration::from_secs(7),
 };
 
+/// WebKit can have cut a script off when a page was silent for this long, in CPU time. The limit is
+/// 5 seconds (`SCRIPT_LIMIT` in graphics.rs), but the watch can miss the first and the last of them.
+const CUT_OFF: Duration = Duration::from_millis(2500);
+
 /// How many ticks in a row a page may lose every question. After WebKit cuts a script off it goes on
 /// to lose what the host has it run, until something of the page itself runs, such as a timer. A page
 /// that is slow, or held, doesn't lose a question but leaves it open.
@@ -72,8 +76,10 @@ const MEMORY_LIMIT_ENV: &str = "STREAMLINE_PAGE_MEMORY_MB";
 
 const QUESTION: &str = "window.modulePageStates?.() ?? {}";
 
-/// Goes before the question to a page that lost scripts of the host. The update of the store that
-/// was among them is never acknowledged, so the page has to subscribe again (store.svelte.ts).
+/// Goes before the question to a page that lost scripts of the host, or may have. An update of the
+/// store that was among them is never acknowledged, so the page has to subscribe again
+/// (store.svelte.ts). The turns to open a module can wait for an answer that got lost
+/// (module-pages.ts).
 const SUBSCRIBE_AGAIN: &str = "window.dispatchEvent(new Event('host-updates-lost'));";
 
 struct MemoryLimits {
@@ -178,6 +184,10 @@ struct Page {
     cpu: Duration,
     /// A plugin of it was stopped. Until the page has closed its frame, that can hang it (again).
     is_blamed: bool,
+    /// What the web processes computed since the last answer.
+    silent_cpu: Duration,
+    /// Or can have. The update of the store can be the only script that got lost: then every question
+    /// has its answer, and the page would never hear anything again.
     lost_scripts: bool,
     /// In a row, with every question lost.
     lost_ticks: u32,
@@ -195,6 +205,7 @@ impl Page {
             self.ticks_behind = 0;
             self.cpu = Duration::ZERO;
         }
+        self.lost_scripts |= std::mem::take(&mut self.silent_cpu) >= CUT_OFF;
         self.ticks_behind = self.ticks_behind.saturating_sub(1);
         self.cpu = self.cpu.saturating_sub(TICK);
         self.frames = frames;
@@ -205,6 +216,7 @@ impl Page {
     }
 
     fn is_silent(&mut self, cpu: Duration) {
+        self.silent_cpu += cpu;
         if cpu >= REAL_WORK {
             self.ticks_behind += 1;
             self.cpu += cpu;
@@ -1057,6 +1069,34 @@ mod tests {
 
         rig.second(&[MAIN_WINDOW], IDLE);
         assert!(rig.page_watch.is_idle());
+    }
+
+    #[test]
+    fn a_page_that_was_cut_off_is_told_to_subscribe_again_also_without_a_lost_question() {
+        let question = |rig: &Rig| rig.page_watch.pages[MAIN_WINDOW].question();
+        // Of the 5 seconds that a loop gets, the watch sees no more than these in full.
+        for (silent, asked) in [(1, QUESTION), (3, &format!("{SUBSCRIBE_AGAIN} {QUESTION}"))] {
+            let mut rig = Rig::new(&[("a", JINGLES)]);
+            for _ in 0..silent {
+                rig.second(&[], BUSY);
+            }
+            rig.second(&[MAIN_WINDOW], IDLE);
+            assert_eq!(question(&rig), asked, "after {silent} seconds");
+
+            rig.second(&[MAIN_WINDOW], IDLE);
+            assert_eq!(question(&rig), QUESTION);
+        }
+    }
+
+    #[test]
+    fn a_page_that_was_held_lost_nothing() {
+        let mut rig = Rig::new(&[("a", JINGLES)]);
+        for _ in 0..20 {
+            rig.second(&[], IDLE);
+        }
+        rig.second(&[MAIN_WINDOW], IDLE);
+
+        assert_eq!(rig.page_watch.pages[MAIN_WINDOW].question(), QUESTION);
     }
 
     #[test]

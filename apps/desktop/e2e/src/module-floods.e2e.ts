@@ -189,6 +189,21 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 	/** Null when the page lost the question. */
 	const isTheSamePage = () => run<boolean | null>(`return window.isTheSame === true;`);
 
+	/**
+	 * What happens to the update that is on its way when WebKit cuts a script off, once in a while:
+	 * the host never hears that it arrived, and sends no more.
+	 */
+	const loseAnUpdate = () =>
+		run(
+			`const send = window.fetch;
+			window.fetch = (...request) => {
+				if (!String(request[0]).endsWith('store_ack')) return send(...request);
+				window.fetch = send;
+				return new Promise(() => {});
+			};
+			return null;`
+		);
+
 	const install = async (moduleId: string, script: string) => {
 		const packageFile = path.join(app.dataDir, `${moduleId}.slplugin`);
 		await writeFile(packageFile, packModule(moduleId, { 'index.js': script }));
@@ -269,6 +284,7 @@ const openApp = async (environment: Record<string, string> = {}, { outlivesPage 
 		messageIn,
 		loadAgain,
 		flood,
+		loseAnUpdate,
 		markThePage,
 		isTheSamePage,
 		workIn,
@@ -397,6 +413,18 @@ describe(
 			await rig.loadAgain(FLOODING_WINDOW);
 		});
 
+		it('says so as well when the page lost an update meanwhile', async () => {
+			await rig.openedLongAgo();
+			await rig.loseAnUpdate();
+			await rig.flood(FLOODING_WINDOW, 'a loop');
+			await rig.stops('flooding-1', 'suspected');
+			await rig.loopEnds();
+
+			assert.match(await rig.messageIn(FLOODING_WINDOW), SUSPECTED);
+			await rig.loadAgain(FLOODING_WINDOW);
+			await rig.loadAgain(CALM_WINDOW);
+		});
+
 		it('stops the module that hangs also when it makes it look like another one', async () => {
 			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop after it asked for the page of another module');
@@ -448,10 +476,14 @@ describe(
 				await rig.isAlive(CALM_WINDOW);
 			};
 
+			const endBusyLoops = () => {
+				for (const child of busy.splice(0)) child.kill();
+			};
+
 			afterEach(() => {
 				for (const id of suspended) process.kill(id, 'SIGCONT');
 				suspended = [];
-				for (const child of busy.splice(0)) child.kill();
+				endBusyLoops();
 			});
 
 			it('is left alone when the system holds its process', async () => {
@@ -478,6 +510,9 @@ describe(
 				}
 
 				await sleep(HELD_UP_MS);
+				// A module that was stopped stays stopped. With the loops, the page of a slow computer
+				// has no time to say that it is alive.
+				endBusyLoops();
 
 				await isLeftAlone();
 			});

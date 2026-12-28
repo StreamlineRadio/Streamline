@@ -373,7 +373,7 @@ impl Library {
     /// old file still works is never changed. A file that is not the old one, because its size or
     /// modification time differ, is read for its tags. The items keep their places and play
     /// counts. If another item has the new path, the two become one with the places of both, and
-    /// the play counts added up.
+    /// the play counts added up. An item keeps its length when the new file doesn't say its own.
     ///
     /// A path on the network (`\\server\share`), a file that is not audio and one that can't
     /// be opened are refused with the reason. It reads the disk, so call it off the async
@@ -421,14 +421,21 @@ impl Library {
                     ..candidate.clone()
                 }
             } else {
-                read_song(
-                    &new_file,
-                    size,
-                    mtime,
-                    candidate.added_at,
-                    &self.shared.read_gate,
-                    || false,
-                )
+                let read_gate = &self.shared.read_gate;
+                let added_at = candidate.added_at;
+                // Not to its end, which a file that doesn't say its length would take: nothing can
+                // stop this. It is most likely the same song, so that has the length of the item.
+                let file = read_song(&new_file, size, mtime, added_at, read_gate, || true);
+                match file.duration_sec {
+                    Some(_) => file,
+                    None => Song {
+                        duration_sec: candidate.duration_sec,
+                        bitrate_kbps: candidate.bitrate_kbps,
+                        sample_rate: file.sample_rate.or(candidate.sample_rate),
+                        channels: file.channels.or(candidate.channels),
+                        ..file
+                    },
+                }
             };
             moves.push((candidate.id, file));
         }
@@ -1259,6 +1266,34 @@ mod tests {
         let song = test.song(&new).unwrap();
         assert_eq!(song.title.as_deref(), Some("Found"));
         assert_eq!(song.codec.as_deref(), Some("MP3"));
+    }
+
+    /// To count it takes a read of the whole file, and nothing can stop a locate.
+    #[test]
+    fn a_located_file_that_does_not_say_how_long_it_is_keeps_the_length_of_the_item() {
+        for (name, length_from_the_file) in [("silence/gap.aac", false), ("wav.wav", true)] {
+            let extension = name.rsplit('.').next().unwrap();
+            let (old, new) = (format!("old.{extension}"), format!("new.{extension}"));
+            let test = with_files(&[&old]);
+            let song_id = item(&test, &old);
+            test.write(|conn| {
+                conn.execute(
+                    "UPDATE songs SET duration_sec = 5, bitrate_kbps = 6, sample_rate = 44100",
+                    [],
+                )?;
+                Ok(())
+            });
+            fs::remove_file(test.path(&old)).unwrap();
+            let new = test.path(&new);
+            fs::write(&new, fixture(name)).unwrap();
+
+            test.library.locate(&song_id, &new).unwrap();
+
+            let song = test.song(&new).unwrap();
+            assert_eq!(song.sample_rate, Some(44_100), "{name}");
+            let kept = (song.duration_sec, song.bitrate_kbps) == (Some(5.0), Some(6));
+            assert_eq!(kept, !length_from_the_file, "{name}: {song:?}");
+        }
     }
 
     #[test]

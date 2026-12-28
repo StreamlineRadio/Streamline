@@ -4,7 +4,7 @@ use std::any::Any;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,13 +33,14 @@ pub trait Codec: Send {
     /// it before every call to [`Codec::encode`].
     fn pcm_format(&self) -> PcmFormat;
 
-    /// The configured bitrate. Sizes the byte ring and shows in the status.
+    /// The configured bitrate, or the highest one for a codec that has none to configure. Sizes the
+    /// byte ring and shows in the status.
     fn bitrate_kbps(&self) -> u32;
 
     /// Encodes `pcm` and appends the output to `out`. The output of a call is whole frames of the
-    /// codec's format, so a chunk starts where a decoder can start. For Ogg it is whole pages, and
-    /// a decoder needs the header pages at the start of the logical stream too. A codec that has
-    /// only part of a frame or page holds it back until the next call or [`Codec::finish`].
+    /// codec's format, so a chunk starts where a decoder can start. For Ogg it is whole pages. For
+    /// Ogg and FLAC a decoder needs [`Codec::stream_headers`] too. A codec that has only part of a
+    /// frame or page holds it back until the next call or [`Codec::finish`].
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError>;
 
     /// Ends the logical stream with the audio so far, and starts one with `tags` for the audio that
@@ -49,15 +50,22 @@ pub trait Codec: Send {
     /// The codecs that don't write Ogg do nothing: their titles go to the server on their own.
     fn start_stream(&mut self, _tags: StreamTags) {}
 
-    /// The header pages of the Ogg stream that the next output goes on with. A sink that starts
-    /// there can't play it without them. `None` when the next output starts with header pages of
-    /// its own, and for the codecs that don't write Ogg.
+    /// The header pages of the Ogg stream that the next output goes on with, or the header of the
+    /// FLAC file. A sink that starts there can't play it without them. `None` when the next output
+    /// starts with headers of its own, and for the codecs that don't write any.
     fn stream_headers(&self) -> Option<Arc<[u8]>> {
         None
     }
 
     /// Flushes what the codec still holds when the encoder stops.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError>;
+
+    /// The header with what is only known after [`Codec::finish`], like the length of the audio. It
+    /// goes over the first bytes of a file with all of the output, see
+    /// [`ByteReader::final_header`]. `None` for the codecs that have nothing to add.
+    fn final_header(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// A codec failure. It stops the encoder.
@@ -137,6 +145,7 @@ impl Encoder {
             bytes_per_second,
             listeners: AtomicU32::new(LISTENERS_UNKNOWN),
             buffering_events: AtomicU64::new(0),
+            finished: OnceLock::new(),
         });
         let next_tags = NextTags::default();
         let worker = Worker {
@@ -162,6 +171,7 @@ impl Encoder {
         let reader = ByteReader {
             output,
             sink_is_in: None,
+            sink_bytes: 0,
             renumbered: None,
             streams_renumbered: 0,
         };
@@ -192,8 +202,10 @@ impl Drop for Encoder {
 /// The output of an encoder, for the stream task or file writer.
 pub struct ByteReader {
     output: Arc<Output>,
-    /// The headers of the Ogg stream that the sink has the start of.
+    /// The headers of the Ogg stream or the FLAC file that the sink has the start of.
     sink_is_in: Option<Arc<[u8]>>,
+    /// How much of the encoder's output the sink has.
+    sink_bytes: u64,
     /// The serial number of an Ogg stream in the ring, and the one that the sink gets for it.
     renumbered: Option<(u32, u32)>,
     streams_renumbered: u32,
@@ -202,16 +214,17 @@ pub struct ByteReader {
 impl ByteReader {
     /// The oldest chunk of encoded bytes, if any.
     ///
-    /// It can be in the middle of an Ogg stream whose header pages the sink doesn't have, because
-    /// it starts over or because the ring was full and dropped them. Then the header pages come
-    /// first. What is left of the stream gets another serial number, which makes it a new logical
-    /// stream: a listener may have heard the old one.
+    /// It can be in the middle of an Ogg stream or a FLAC file whose headers the sink doesn't have,
+    /// because it starts over or because the ring was full and dropped them. Then the headers come
+    /// first. What is left of an Ogg stream gets another serial number, which makes it a new
+    /// logical stream: a listener may have heard the old one.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
         let Chunk {
             mut bytes,
             starts_in,
             ends_in,
         } = self.output.bytes.pop()?;
+        self.sink_bytes += bytes.len() as u64;
         if let Some(headers) = starts_in
             && !self
                 .sink_is_in
@@ -219,9 +232,11 @@ impl ByteReader {
                 .is_some_and(|sink_is_in| Arc::ptr_eq(sink_is_in, &headers))
         {
             bytes.splice(..0, headers.iter().copied());
-            let serial = ogg_pages::serial(&headers);
-            self.streams_renumbered += 1;
-            self.renumbered = Some((serial, serial.wrapping_add(self.streams_renumbered)));
+            if ogg_pages::are_pages(&headers) {
+                let serial = ogg_pages::serial(&headers);
+                self.streams_renumbered += 1;
+                self.renumbered = Some((serial, serial.wrapping_add(self.streams_renumbered)));
+            }
         }
         if let Some((serial, new_serial)) = self.renumbered {
             ogg_pages::renumber(&mut bytes, serial, new_serial);
@@ -236,7 +251,20 @@ impl ByteReader {
     /// the stream was down.
     pub fn start_over(&mut self, keep_bytes: usize) -> usize {
         self.sink_is_in = None;
+        self.sink_bytes = 0;
         self.output.bytes.trim_to(keep_bytes)
+    }
+
+    /// What a file writer puts over the first bytes of the file when it is complete: a header of
+    /// the same size, with what only the end could tell, see [`Codec::final_header`]. It is there
+    /// once the [`Encoder`] is dropped and [`ByteReader::pop`] has given the last chunk.
+    ///
+    /// It is an extra. A file plays without it, so a sink that can't go back leaves it out. It is
+    /// `None` when the codec has none, when the encoder failed, and when the sink doesn't have all
+    /// of the output, because the ring was full or it started over halfway: then it would be wrong.
+    pub fn final_header(&self) -> Option<&[u8]> {
+        let finished = self.output.finished.get()?;
+        (finished.bytes == self.sink_bytes).then_some(&finished.final_header)
     }
 
     /// How many bytes a second of audio takes at the codec's configured bitrate.
@@ -267,6 +295,14 @@ struct Output {
     bytes_per_second: usize,
     listeners: AtomicU32,
     buffering_events: AtomicU64,
+    finished: OnceLock<Finished>,
+}
+
+/// What a codec with a final header leaves behind.
+struct Finished {
+    final_header: Vec<u8>,
+    /// All of its output.
+    bytes: u64,
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -368,6 +404,13 @@ impl Worker {
         let starts_in = self.codec.stream_headers();
         self.codec.finish(&mut bytes)?;
         self.push(bytes, starts_in);
+        if let Some(final_header) = self.codec.final_header() {
+            // The only place that sets it, and it runs once.
+            let _ = self.output.finished.set(Finished {
+                final_header,
+                bytes: self.bytes,
+            });
+        }
         Ok(())
     }
 

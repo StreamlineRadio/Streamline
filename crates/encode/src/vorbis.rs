@@ -1,9 +1,8 @@
 //! Ogg Vorbis through libvorbis (the aoTuV and Lancer builds of it), built from source and linked
 //! in-process.
 
-use std::io::{self, Write};
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vorbis_rs::{
     VorbisBitrateManagementStrategy, VorbisEncoder, VorbisEncoderBuilder, VorbisError,
@@ -12,6 +11,7 @@ use vorbis_rs::{
 use crate::convert::PcmFormat;
 use crate::encoder::{Codec, CodecError};
 use crate::stream_tags::StreamTags;
+use crate::written::Written;
 
 /// ABR: libvorbis steers towards the configured bitrate. Its VBR is four times as fast, but strays
 /// up to 10% from the bitrate.
@@ -157,31 +157,6 @@ struct SendEncoder(VorbisEncoder<Written>);
 // its `IP` tables.
 #[allow(unsafe_code)]
 unsafe impl Send for SendEncoder {}
-
-/// What the encoder wrote. It keeps its sink to itself until it is finished, so this is a second
-/// handle to it. Only one thread has both.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<Vec<u8>>>);
-
-impl Written {
-    fn move_to(&self, out: &mut Vec<u8>) {
-        out.append(&mut self.lock());
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Write for Written {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.lock().write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 fn vorbis_error(err: VorbisError) -> CodecError {
     CodecError(format!("libvorbis: {err}"))

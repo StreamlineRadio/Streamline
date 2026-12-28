@@ -286,7 +286,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{BitrateMode, Mp3Codec, OpusCodec, PcmFormat, StreamTags, VorbisCodec};
+    use crate::{BitrateMode, FlacCodec, Mp3Codec, OpusCodec, PcmFormat, StreamTags, VorbisCodec};
 
     /// The Icecast config the Electron manager tests start encoders with.
     fn icecast() -> EncoderConfig {
@@ -615,6 +615,29 @@ mod tests {
                         "{bitrate_kbps} kbps at {sample_rate} Hz with {channels} channels"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn flac_takes_the_formats_the_codec_takes() {
+        for sample_rate in SAMPLE_RATES {
+            for channels in 0..=3 {
+                let encoder_config = EncoderConfig {
+                    format: "flac".to_string(),
+                    sample_rate,
+                    channels,
+                    ..file()
+                };
+                let format = PcmFormat {
+                    sample_rate,
+                    channels: usize::from(channels),
+                };
+                assert_eq!(
+                    validate_config(&encoder_config).is_ok(),
+                    FlacCodec::new(format).is_ok(),
+                    "{sample_rate} Hz with {channels} channels"
+                );
             }
         }
     }

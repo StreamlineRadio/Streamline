@@ -63,7 +63,7 @@ The estimate of #797 stays, as the first check. It now runs in the process too, 
 - A busy computer can be the cause too, so a kept refusal never has the last word. "Load again" in the window of the plugin compiles for real, and so does turning the plugin on. For a plugin without a window a kept refusal doesn't count at all. Nothing in the app shows that such a plugin isn't there, so nobody would ask for it again. One that is always too large is then compiled at every start, and the plugins after it that aren't in the cache wait for that.
 - The cache can be 512 MiB. When there is more, the code that was not used for the longest time goes.
 - When the app starts, the code of plugins that are no longer installed goes. An update of a plugin replaces the file of the old version.
-- The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time. A folder that is in the place of a file is deleted.
+- The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time. A folder in it is deleted when the app saves code there.
 
 ### What the hash protects against, and what not
 

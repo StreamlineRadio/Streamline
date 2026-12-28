@@ -155,9 +155,6 @@ impl CompileCache {
         temporary.write_all(&hash)?;
         temporary.write_all(key)?;
         temporary.write_all(content)?;
-        if file.is_dir() {
-            remove(&file)?;
-        }
         temporary.persist(file)?;
         Ok(())
     }
@@ -173,20 +170,28 @@ impl CompileCache {
             let entry = entry?;
             let name = entry.file_name();
             let module = name.to_str().and_then(|name| name.strip_suffix(SUFFIX));
-            if !module.is_some_and(&is_there) {
-                remove(&entry.path())?;
+            if module.is_some_and(&is_there) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
             }
         }
         Ok(())
     }
 
-    /// Deletes the code that was not used for the longest time, until this much fits in.
+    /// Deletes the code that was not used for the longest time, until this much fits in. A folder
+    /// doesn't belong here, and its size says nothing about what is in it, so that always goes.
     fn make_room(&self, bytes: u64, replaced: &Path) -> io::Result<()> {
         let mut others = Vec::new();
         for entry in fs::read_dir(&self.folder)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
-            if entry.path() != replaced {
+            if metadata.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else if entry.path() != replaced {
                 others.push((metadata.modified()?, metadata.len(), entry.path()));
             }
         }
@@ -196,7 +201,7 @@ impl CompileCache {
             if total <= self.max_bytes {
                 break;
             }
-            remove(&path)?;
+            fs::remove_file(path)?;
             total -= bytes;
         }
         Ok(())
@@ -207,18 +212,8 @@ impl CompileCache {
     }
 }
 
-/// Also a folder, which doesn't belong here.
-fn remove(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::thread;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -478,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_folder_in_the_cache_is_not_in_the_way() {
-        let test = Test::with_room_for(2 * (HEADER_BYTES + CODE.len()) as u64);
+        let test = Test::new();
         let make_folder = |name: &str| {
             let folder = test.cache.folder.join(name);
             fs::create_dir_all(&folder).unwrap();
@@ -495,14 +490,10 @@ mod tests {
         test.cache.keep_only(|_| true).unwrap();
         assert_eq!(test.files(), ["com.alice.jingles.code"]);
 
-        // The oldest there is, in a full cache.
-        test.save("com.bob.wall", "a");
-        fs::remove_file(test.cache.file_of(&id("com.alice.jingles"))).unwrap();
-        make_folder("com.alice.jingles.code");
-        thread::sleep(Duration::from_millis(20));
-        test.save("com.bob.wall", "b");
-        test.save("com.carol.clock", "a");
-        assert_eq!(test.files(), ["com.bob.wall.code", "com.carol.clock.code"]);
+        // Nothing says how much is in it, so it goes even when the cache isn't full.
+        make_folder("com.bob.wall.code");
+        test.save("com.alice.jingles", "b");
+        assert_eq!(test.files(), ["com.alice.jingles.code"]);
     }
 
     #[cfg(unix)]

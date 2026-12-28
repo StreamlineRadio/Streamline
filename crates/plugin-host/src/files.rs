@@ -87,15 +87,21 @@ impl Place {
 
 /// As the system knows the path. `None` when it isn't full.
 fn full_path(path: &str) -> Option<PathBuf> {
-    let short = path.strip_prefix(NOT_A_FULL_PATH);
     if cfg!(windows) {
-        // What is a full path for Windows isn't one for the standard library of a module.
-        let path = short.map_or(path, |path| path.trim_start_matches('/'));
-        let path = PathBuf::from(path.replace('/', r"\"));
+        let path = PathBuf::from(for_windows(path));
         path.is_absolute().then_some(path)
     } else {
-        short.is_none().then(|| Path::new("/").join(path))
+        let is_full = !path.starts_with(NOT_A_FULL_PATH);
+        is_full.then(|| Path::new("/").join(path))
     }
+}
+
+/// What is a full path for Windows isn't one for the standard library of a module, so it can have the
+/// current folder in front of it.
+fn for_windows(path: &str) -> String {
+    let short = path.strip_prefix(NOT_A_FULL_PATH);
+    let path = short.map_or(path, |path| path.trim_start_matches('/'));
+    path.replace('/', r"\")
 }
 
 /// Opens the folder that a path is in, and gives its name there.
@@ -544,5 +550,36 @@ impl HostDirectoryEntryStream for InstanceState {
 
     fn drop(&mut self, entries: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {
         HostDirectoryEntryStream::drop(&mut self.filesystem(), entries)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// `create_dir_all` asks for the folders above a path until one is there. The standard library of a
+    /// module finds them like the one of this system does.
+    #[test]
+    fn a_module_goes_up_a_path_of_windows_by_its_slashes() {
+        let folders_above = |path: &str| -> Vec<String> {
+            let folders = Path::new(path).ancestors().skip(1);
+            let folders = folders.map(|folder| folder.to_str().unwrap());
+            folders
+                .take_while(|folder| !folder.is_empty())
+                .map(|folder| for_windows(&format!("{NOT_A_FULL_PATH}/{folder}")))
+                .collect()
+        };
+
+        assert_eq!(
+            folders_above("C:/Users/alice/music"),
+            [r"C:\Users\alice", r"C:\Users", "C:"]
+        );
+        assert_eq!(
+            folders_above(r"\\server/music/2026/december"),
+            [r"\\server\music\2026", r"\\server\music", r"\\server"]
+        );
+        // This is why the docs say to write a path with slashes.
+        assert!(folders_above(r"C:\Users\alice\music").is_empty());
+        assert_eq!(folders_above(r"C:\Users\alice/music"), [r"C:\Users\alice"]);
     }
 }

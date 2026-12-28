@@ -258,9 +258,20 @@ let server = std::net::TcpStream::connect("192.168.1.20:1234")?;
 Always use the full path of a file. There is no current folder, so `list.txt` fails with `InvalidInput`, and the log says why.
 
 - On Linux and macOS a full path starts with `/`. A link opens what it points to, also when that is on another disk.
-- On Windows `C:\Users\alice\a.mp3` and `C:/Users/alice/a.mp3` both work, on every drive. Write a network folder with backslashes: `\\server\music`.
-- The `Path` of your logic only knows `/`, also on Windows. There `file_name()` of `C:\Users\alice\a.mp3` is the whole path, and `is_absolute()` is `false`. Add to a path with `/`, as `join` does.
+- On Windows `C:\Users\alice\a.mp3` and `C:/Users/alice/a.mp3` both open, on every drive. A network folder starts with two backslashes: `\\server\music` or `\\server/music`.
 - `read_dir` leaves out a name that isn't valid text.
+
+The `Path` of your logic only splits at `/`, also on Windows. `C:\Music\a.mp3` is one name to it: `file_name` gives all of it and `parent` gives an empty path. `create_dir_all` can't find the folders above a new one either, so it fails with `NotFound` when one of them isn't there. A path that the user typed can have a `\` in it, and so can the `path` of a song. Change it before you use one of these functions:
+
+```rust
+/// `C:\Music\a.mp3` becomes `C:/Music/a.mp3`, and `\\server\music` becomes `\\server/music`.
+fn with_slashes(path: &str) -> String {
+    let server = if path.starts_with(r"\\") { r"\\" } else { "" };
+    server.to_owned() + &path[server.len()..].replace('\\', "/")
+}
+```
+
+Leave a path that starts with `/` as it is. On Linux and macOS a name can have a `\` in it. `is_absolute` is `false` for every path of Windows.
 
 What goes wrong is a `std::io::Error`, and your plugin goes on. A file that isn't there is `NotFound`. One without the rights is `PermissionDenied`, and so is one that another program uses on Windows. When the disk is full, a write fails with "I/O error", and the error doesn't say that it was the disk.
 

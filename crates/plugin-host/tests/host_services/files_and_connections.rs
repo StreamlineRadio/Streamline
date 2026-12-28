@@ -19,6 +19,13 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+/// As the docs say to write a path of Windows, for what looks at its parts.
+fn with_slashes(path: &Path) -> String {
+    let path = text(path);
+    let server = if path.starts_with(r"\\") { r"\\" } else { "" };
+    server.to_owned() + &path[server.len()..].replace('\\', "/")
+}
+
 fn ok(answer: &str) -> Answer {
     Ok(answer.to_owned())
 }
@@ -100,7 +107,7 @@ fn a_module_makes_lists_and_deletes_folders() {
     let jingles = folder.path().join("jingles");
     let deeper = jingles.join("2026/december");
 
-    assert_eq!(rig.act("make a folder", text(&deeper)), ok(""));
+    assert_eq!(rig.act("make a folder", &with_slashes(&deeper)), ok(""));
     fs::write(jingles.join("a.mp3"), "").unwrap();
     fs::write(jingles.join("é.mp3"), "").unwrap();
     fs::write(deeper.join("c.mp3"), "").unwrap();
@@ -365,12 +372,17 @@ fn a_path_of_windows_can_have_slashes_too() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("a.txt");
     fs::write(&file, "a").unwrap();
-    let slashes = |path: &Path| text(path).replace('\\', "/");
 
     assert_eq!(rig.act("read a file", text(&file)), ok("a"));
-    assert_eq!(rig.act("read a file", &slashes(&file)), ok("a"));
-    let list = rig.act("list a folder", &slashes(folder.path()));
+    assert_eq!(rig.act("read a file", &with_slashes(&file)), ok("a"));
+    let list = rig.act("list a folder", &with_slashes(folder.path()));
     assert_eq!(list, ok("a.txt"));
+
+    // The standard library of a module only finds the folder above a slash.
+    let deeper = folder.path().join(r"2026\december");
+    assert_fails(rig.act("make a folder", text(&deeper)), "NotFound");
+    assert_eq!(rig.act("make a folder", &with_slashes(&deeper)), ok(""));
+    assert!(deeper.is_dir());
 }
 
 #[cfg(windows)]
@@ -405,6 +417,9 @@ fn a_module_reaches_every_drive_and_network_folder() {
     let (drive, rest) = text(folder.path()).split_once(':').unwrap();
     let network = format!(r"\\localhost\{drive}${rest}\a.txt");
     if Path::new(&network).exists() {
+        assert_eq!(rig.act("read a file", &network), ok("a"));
+        let network = with_slashes(Path::new(&network));
+        assert!(network.starts_with(r"\\localhost/"), "{network}");
         assert_eq!(rig.act("read a file", &network), ok("a"));
     } else {
         assert!(std::env::var_os("CI").is_none(), "no {network}");

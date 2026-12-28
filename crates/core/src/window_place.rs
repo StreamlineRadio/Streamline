@@ -936,16 +936,17 @@ mod tests {
             })
             .unwrap();
         stalled.recv().unwrap();
-        while db_writer.write(|_| Ok(())).is_ok() {}
+        let mut last_queued = None;
+        while let Ok(done) = db_writer.write(|_| Ok(())) {
+            last_queued = Some(done);
+        }
 
         let moved = reading(Point { x: 40, y: 50 }, size(900, 600));
         assert!(!keeper.record(moved.clone()));
 
         drop(release);
-        while db_writer.write(|_| Ok(())).is_err() {
-            std::thread::yield_now();
-        }
-        committed(&db_writer);
+        // Once the last of them is answered, the writer has taken them all off its queue.
+        last_queued.unwrap().blocking_recv().unwrap().unwrap();
         assert!(keeper.record(moved));
         committed(&db_writer);
         let stored = streamline_db::settings::get_from_file(&dir.path().join("streamline.db"), KEY);

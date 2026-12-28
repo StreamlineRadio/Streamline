@@ -177,6 +177,7 @@ impl MediaSource for EndingAt {
 mod tests {
     use std::fs;
     use std::io::Cursor;
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -565,21 +566,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_read_for_the_tag_that_fails_once_does_not_fail_a_load() {
-        let length = (flac().len() + id3v1().len()) as u64;
-        // Where the check reads the end of the file.
-        let end_of_the_file = length - 160..length;
-        let file = Cursor::new([flac(), id3v1()].concat());
-
-        let load = Source::open(
-            Box::new(BadSpot::new(file, end_of_the_file, 1)),
-            Some("flac"),
-        );
-
-        assert_eq!(load.err(), None);
-    }
-
     /// A drive that fails to go back to the start of the file.
     struct NoWayBack(Cursor<Vec<u8>>);
 
@@ -618,5 +604,64 @@ mod tests {
             load.err(),
             Some(LoadError::Io(io::ErrorKind::ConnectionReset))
         );
+    }
+
+    /// Where each read of the check looks: a tagged file, and bytes of it that only that read is
+    /// the first to reach.
+    fn reads_of_the_check() -> [(&'static str, Vec<u8>, Range<u64>); 3] {
+        let tagged = [flac(), id3v1()].concat();
+        let (length, tag_start) = (tagged.len() as u64, flac().len() as u64);
+        // A frame of 80,000 bytes, so the first window doesn't hold its start.
+        let long_frame = [flac_of(&ramp(40_000)), id3v1()].concat();
+        [
+            ("the end of the file", tagged.clone(), length - 160..length),
+            (
+                "the first window",
+                tagged,
+                tag_start - 10_000..tag_start - 9_000,
+            ),
+            ("the second window", long_frame, 1_000..2_000),
+        ]
+    }
+
+    #[test]
+    fn a_passing_read_error_in_the_check_fails_the_analysis_with_it() {
+        for (read, file, bad) in reads_of_the_check() {
+            let media = BadSpot::new(Cursor::new(file), bad, 1);
+
+            let analysis = analyze_media(Box::new(media), Some("flac"), || false);
+
+            assert_eq!(
+                analysis.err(),
+                Some(AnalysisError::Failed(LoadError::Io(io::ErrorKind::Other))),
+                "{read}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_load_gets_over_a_passing_read_error_in_the_check() {
+        for (read, file, bad) in reads_of_the_check() {
+            // The file as it is, with its tag.
+            let unchecked = samples_until_it_stops(Cursor::new(file.clone()), None);
+            let media = BadSpot::new(Cursor::new(file), bad, 1);
+
+            let loaded = samples_until_it_stops(media, Some("flac"));
+
+            // The check got the error: no later read stops at the spot, and the tag is still there.
+            assert_eq!(loaded, unchecked, "{read}");
+        }
+    }
+
+    #[test]
+    fn a_read_error_that_the_check_gets_over_is_not_the_reason_of_another_failure() {
+        let mut not_audio = vec![b'a'; 4_000];
+        not_audio.extend(id3v1());
+        let length = not_audio.len() as u64;
+        let media = BadSpot::new(Cursor::new(not_audio), length - 160..length, 1);
+
+        let load = Source::open(Box::new(media), Some("flac"));
+
+        assert_eq!(load.err(), Some(LoadError::Unsupported));
     }
 }

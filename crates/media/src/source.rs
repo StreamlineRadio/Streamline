@@ -627,7 +627,8 @@ fn start_reading(
         return Err(LoadError::Empty);
     }
     let mut media = media;
-    // Before the errors are noted: one that the check gets over says nothing about the file.
+    // Before the load notes the errors, so one that the check gets over is never the reason of
+    // another failure. The analysis pass watches `media` further out, and does fail on it.
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
         media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
     }

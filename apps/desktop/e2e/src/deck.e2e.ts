@@ -930,6 +930,32 @@ describe('the messages in the deck window', () => {
 		}
 	);
 
+	it('fades out a paused song from where it is paused, and moves no control', async () => {
+		const position = async () => Number((await deckState()).position);
+		await showDeck(480, 208);
+		await play();
+		await waitUntil('the song to be a second in', async () => (await position()) > 1);
+		await pause();
+		const pausedAt = await position();
+		const before = await deckPlaces();
+
+		await clickButton('Fade out');
+
+		await waitUntil('the song to play on', async () => (await position()) > pausedAt + 0.2);
+		assert.equal((await deckState()).isPlaying, true);
+		assert.ok((await position()) < pausedAt + FADE_OUT_SECONDS + 0.5);
+		const remaining = seconds(await textOf('[data-testid="deck-remaining"]'));
+		assert.ok(remaining > 0 && remaining < FADE_OUT_SECONDS, `the fade has ${remaining} s left`);
+		assert.deepEqual(await deckPlaces(), before, 'while it fades');
+
+		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
+		await waitUntil(
+			'the end of the countdown',
+			async () => (await textOf('[data-testid="deck-remaining"]')) === '-0:00.0'
+		);
+		assert.deepEqual(await deckPlaces(), before, 'after the fade');
+	});
+
 	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
 		await showDeck(240, 224);
 		await refuseADrop();

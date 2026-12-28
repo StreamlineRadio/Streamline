@@ -22,7 +22,7 @@ use wasmtime::component::{Component, Linker, Val};
 
 use crate::Description;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
-use crate::modules::{Contract, Modules};
+use crate::modules::{Contract, Modules, Running, Sender};
 use crate::payload::{self, PayloadError, Signature, TypeReader, camel_case};
 use crate::runtime::CallError;
 
@@ -139,14 +139,23 @@ pub(crate) struct Command {
 /// Those of a module, by the names of the interface and the command.
 pub(crate) type Commands = HashMap<(String, String), Arc<Command>>;
 
-/// Does the commands of an interface for the instances that the app has itself: those that aren't a
-/// module, so nothing is known here of which there are. It gets the id of the instance, the name of
-/// the command and an object with the arguments. For an instance that isn't there it answers
-/// [`CommandError::Unavailable`].
+/// A command for an instance that the app has itself, so one that isn't a module that runs. Nothing
+/// is known here of which there are.
+pub struct AppCommand<'a> {
+    pub sender: Sender,
+    pub instance: &'a str,
+    pub name: &'a str,
+    /// An object with the arguments by their names.
+    pub arguments: Value,
+}
+
+/// Does the commands of an interface for the instances that the app has itself. For one that isn't
+/// there it answers [`CommandError::Unavailable`].
 ///
-/// It must not wait. The command has started when this returns, so commands run in the order in
-/// which they were sent, also when nobody waits for the answer.
-pub type AppCommands = dyn Fn(&str, &str, Value) -> AppAnswer + Send + Sync;
+/// It must not wait. The command has started or has its place in a queue when this returns, also
+/// when nobody waits for the answer, so the app can do the commands in the order in which they were
+/// sent.
+pub type AppCommands = dyn Fn(AppCommand<'_>) -> AppAnswer + Send + Sync;
 
 pub type AppAnswer = Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send>>;
 
@@ -178,9 +187,9 @@ impl Modules {
         let sender = self
             .running()
             .get(sender_id)
-            .map(|sender| Arc::clone(&sender.contract))
+            .map(|running| (Arc::clone(&running.contract), running.sender()))
             .ok_or(CommandError::Unavailable);
-        let sent = sender.and_then(|contract| {
+        let sent = sender.and_then(|(contract, sender)| {
             match self.target(sender_id, &contract, target_id, interface, command)? {
                 Target::Module(target) => {
                     let arguments = target.command.signature.read(payload)?;
@@ -188,11 +197,17 @@ impl Modules {
                     Ok(Sent::Module(answer, target.command))
                 }
                 Target::App(commands) => {
+                    payload::check_size(payload)?;
                     let arguments = match payload {
                         Value::Null => Value::Object(Map::new()),
                         given => given.clone(),
                     };
-                    Ok(Sent::App(commands(target_id, command, arguments)))
+                    Ok(Sent::App(commands(AppCommand {
+                        sender,
+                        instance: target_id,
+                        name: command,
+                        arguments,
+                    })))
                 }
             }
         });
@@ -228,11 +243,20 @@ impl Modules {
             Target::Module(target) => target,
             Target::App(commands) => {
                 between_modules(signature.check_arguments(all_arguments))?;
-                let arguments = signature.arguments_for_the_target(all_arguments);
-                let answer = commands(target_id, command, arguments).await?;
-                return signature
-                    .read_result(&answer)
-                    .map_err(|_| CommandError::Unsupported);
+                let sender = self
+                    .running()
+                    .get(&sender.id)
+                    .filter(|running| running.instance.key == sender)
+                    .map(Running::sender)
+                    .ok_or(CommandError::Unavailable)?;
+                let command = AppCommand {
+                    sender,
+                    instance: target_id,
+                    name: command,
+                    arguments: signature.arguments_for_the_app(all_arguments),
+                };
+                let answer = commands(command).await?;
+                return between_modules(signature.read_result_of_the_app(&answer));
             }
         };
         // The sender knows the command by its own types. In those of the target the same value can
@@ -322,7 +346,7 @@ fn checked(answer: Option<Val>, signature: &Signature) -> Result<Val, CommandErr
 
 /// A value that a module gave has the type that the module knows. When it doesn't fit, the other
 /// one knows the command with another type.
-fn between_modules(check: Result<(), PayloadError>) -> Result<(), CommandError> {
+fn between_modules<T>(check: Result<T, PayloadError>) -> Result<T, CommandError> {
     check.map_err(|err| match err {
         PayloadError::TooLarge => CommandError::TooLarge,
         PayloadError::Wrong(_) => CommandError::Unsupported,

@@ -40,7 +40,7 @@ mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
-pub use commands::{AppAnswer, AppCommands, CommandError};
+pub use commands::{AppAnswer, AppCommand, AppCommands, CommandError};
 pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
@@ -52,7 +52,7 @@ pub use lifecycle::{
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_state::MAX_STATE_BYTES;
-pub use modules::{Module, Modules};
+pub use modules::{Module, Modules, Sender};
 pub use package::{Package, PackageError};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};

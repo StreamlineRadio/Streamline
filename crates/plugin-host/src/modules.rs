@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde_json::{Map, Value};
 use streamline_core::store::{QUEUE_CAPACITY, Store, Subscription, SubscriptionHandle};
 use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
+use tokio::sync::watch;
 use wasmtime::component::Linker;
 
 use crate::Description;
-use crate::commands::{self, AppAnswer, AppCommands, CommandError, Commands, Waits};
+use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
 use crate::payload::{PayloadError, TypeReader};
@@ -60,6 +61,7 @@ pub(crate) enum Interface<'a> {
 
 /// What a module may do with others: the names of the interfaces in its manifest.
 pub(crate) struct Contract {
+    pub(crate) module_id: String,
     implements: HashSet<String>,
     /// Of an interface that comes with a plugin, which may not be there now.
     reads: HashSet<String>,
@@ -80,6 +82,46 @@ pub(crate) struct Running {
     pub(crate) contract: Arc<Contract>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) instance: Instance,
+    /// Gone at once when the instance is stopped. The end of its task can come a bit later.
+    stopped: watch::Sender<()>,
+}
+
+impl Running {
+    pub(crate) fn sender(&self) -> Sender {
+        Sender {
+            contract: Arc::clone(&self.contract),
+            stopped: self.stopped.subscribe(),
+            ended: self.instance.ended(),
+        }
+    }
+}
+
+/// The instance that sends a command to the app.
+#[derive(Clone)]
+pub struct Sender {
+    contract: Arc<Contract>,
+    stopped: watch::Receiver<()>,
+    ended: Ended,
+}
+
+impl Sender {
+    pub fn module_id(&self) -> &str {
+        &self.contract.module_id
+    }
+
+    /// Whether it still runs: it wasn't stopped, it didn't crash and the modules aren't shut down.
+    /// One that comes back under the same id is another sender.
+    pub fn runs(&self) -> bool {
+        self.stopped.has_changed().is_ok() && self.ended.is_ahead()
+    }
+
+    /// Waits until it doesn't run any more.
+    pub async fn ended(mut self) {
+        tokio::select! {
+            _ = self.stopped.changed() => {}
+            _ = self.ended.wait() => {}
+        }
+    }
 }
 
 impl Modules {
@@ -108,7 +150,7 @@ impl Modules {
     pub fn do_commands_of(
         &self,
         interface: &str,
-        commands: impl Fn(&str, &str, Value) -> AppAnswer + Send + Sync + 'static,
+        commands: impl Fn(AppCommand<'_>) -> AppAnswer + Send + Sync + 'static,
     ) {
         lock(&self.app_commands).insert(interface.to_owned(), Arc::new(commands));
     }
@@ -202,6 +244,7 @@ impl Modules {
                 .map(|requirement| &requirement.interface)
         };
         Contract {
+            module_id: manifest.id.to_string(),
             implements: names(manifest.implements.iter().filter(known)),
             reads: names(required(Access::Read).filter(known)),
             controls: names(required(Access::Control)),
@@ -241,6 +284,7 @@ impl Modules {
             contract: starting.contract,
             commands: starting.commands,
             instance,
+            stopped: watch::channel(()).0,
         };
         running.insert(instance_id.clone(), started);
         self.update_uis(&running, &instance_id);

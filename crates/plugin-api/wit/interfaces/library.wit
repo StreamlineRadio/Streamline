@@ -1,0 +1,144 @@
+package streamline:library@1.0.0;
+
+/// Within a major version the records can get new optional fields. A module that was built before
+/// doesn't see them in what it gets, and doesn't have to give them.
+interface types {
+	record song {
+		/// The id that `load` of a deck takes. A song gets another one when its file changes, and is
+		/// then still found by its `path`. When the file moves, both are new.
+		id: string,
+		/// The name of the file when the song has no title. This and the next two are cut to 1,000
+		/// characters.
+		title: string,
+		artist: option<string>,
+		album: option<string>,
+		/// In seconds. Nothing when it isn't known.
+		duration: option<f64>,
+		/// Where the file is on the disk.
+		path: string,
+		/// The app couldn't open the file the last time that it looked.
+		missing: bool,
+	}
+
+	/// A song in a list. A folder can have the same song twice, so the place has an id too.
+	record entry {
+		id: u64,
+		song: song,
+	}
+
+	record list-query {
+		/// A folder, by its id in the field `folders` of the state, or `all-media` for the whole
+		/// library.
+		folder-id: string,
+		/// Only songs with all of these words in their title, artist, album or path. Case doesn't
+		/// count for the letters a to z. At most 20 words of 100 characters count.
+		text: option<string>,
+		/// How many entries to skip, from the top of the list.
+		offset: u32,
+		/// 200 when it is left out, which is also the most.
+		limit: option<u32>,
+	}
+
+	record page {
+		/// In the order of the list.
+		entries: list<entry>,
+		/// How many entries there are on all pages together.
+		total: u32,
+	}
+
+	/// How to say which song it is.
+	variant song-ref {
+		id(string),
+		/// The whole path, written as it is in `song`.
+		path(string),
+	}
+
+	record add-request {
+		/// Files, and folders of which every song is added, also those in their subfolders. At most
+		/// 200.
+		paths: list<string>,
+		/// The list that the songs go to the bottom of, as in `list-query`. Songs in a folder are in
+		/// `all-media` too.
+		folder-id: string,
+	}
+
+	record add-outcome {
+		/// The add in the field `imports` of the state. Nothing when no path could be added.
+		import-id: option<u64>,
+		/// The paths that are left out.
+		refused: list<refused-path>,
+	}
+
+	record refused-path {
+		path: string,
+		/// `relative` for one that isn't whole or has `..` in it, `networkPath` for a Windows network
+		/// share without a drive letter, `notFound` or `unreadable`. More can come.
+		reason: string,
+	}
+
+	record delete-outcome {
+		/// The songs whose files are deleted. They are no longer in the library.
+		deleted: list<string>,
+		/// The songs that keep their file, and their place in the library.
+		failed: list<failed-delete>,
+		/// The songs in `deleted` are still in the library, because the app couldn't save that they
+		/// are gone. `remove-songs` takes them out.
+		removal-failed: bool,
+	}
+
+	record failed-delete {
+		song: string,
+		/// `inDeck` for a song that is in a deck or loads into one, `gone` when there is no file any
+		/// more, `inUse` when another program has it open, `noTrash` on a drive without a trash,
+		/// `unknownSong` or `failed`. More can come.
+		reason: string,
+	}
+}
+
+/// The songs of the user, in lists. There is one library, and it always runs. The id of its instance
+/// is `library`. Its state and events are in `docs/plugins/interfaces.md`.
+///
+/// A module can have 16 reads and 16 changes waiting. Any more are `busy`, and so is a change while
+/// the database has no room. The changes of a module are done in the order in which it sends them.
+/// The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
+/// the module stops or the app quits.
+///
+/// More songs or paths than a command takes fail with `tooMany`, and then nothing is done. More
+/// reasons can come.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+
+	/// Reads a page of a list, or searches it. Fails with `folderGone` when the list isn't there. A
+	/// page with very long texts can be `too-large`: ask for it with a smaller `limit`.
+	read-list: func(query: list-query) -> result<page, call-error>;
+	/// Looks up at most 200 songs. The answer has them in the same order, with nothing for one that
+	/// isn't in the library.
+	find-songs: func(songs: list<song-ref>) -> result<list<option<song>>, call-error>;
+
+	/// Adds files and folders. The app reads them after it answered, one add after another, and
+	/// `imports` in the state shows how far it is. A module can have 8 adds there, and any more are
+	/// `busy`. Fails with `folderGone` when the list isn't there.
+	add-files: func(request: add-request) -> result<add-outcome, call-error>;
+	/// Stops an add, also one that waits. What it added stays.
+	stop-adding: func(import-id: u64) -> result<_, call-error>;
+	/// Takes at most 1,000 songs out of the library, so out of every list. Their files stay. One that
+	/// isn't in the library is skipped.
+	remove-songs: func(songs: list<string>) -> result<_, call-error>;
+	/// Deletes the files of at most 200 songs from the disk, and takes the songs out of the library.
+	/// The files go to the trash of the system, or for good with `permanently`. The user isn't asked.
+	delete-files: func(songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+}
+
+/// The same functions, with the instance to call as their first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+	use types.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+
+	read-list: func(instance: string, query: list-query) -> result<page, call-error>;
+	find-songs: func(instance: string, songs: list<song-ref>) -> result<list<option<song>>, call-error>;
+	add-files: func(instance: string, request: add-request) -> result<add-outcome, call-error>;
+	stop-adding: func(instance: string, import-id: u64) -> result<_, call-error>;
+	remove-songs: func(instance: string, songs: list<string>) -> result<_, call-error>;
+	delete-files: func(instance: string, songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+}

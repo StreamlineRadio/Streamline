@@ -1,4 +1,4 @@
-//! The logic of five modules, for tests that need a real one. Their sources are in the folders next to
+//! The logic of six modules, for tests that need a real one. Their sources are in the folders next to
 //! this one, and the build script compiles those, so no binary is committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
@@ -21,6 +21,10 @@ pub const PEER_GATE: &str = "test:peer/gate@1.0.0";
 /// A WASM component that reads and controls decks. It implements `test:remote@1`, calls
 /// `streamline:deck@1`, and imports only the host API. `remote/wit` says what its commands do.
 pub const REMOTE_WASM: &[u8] = include_bytes!(env!("TEST_REMOTE_WASM"));
+
+/// A WASM component that reads and changes the library. It implements `test:librarian@1`, calls
+/// `streamline:library@1`, and imports only the host API. `librarian/wit` says what its commands do.
+pub const LIBRARIAN_WASM: &[u8] = include_bytes!(env!("TEST_LIBRARIAN_WASM"));
 
 /// A WASM component that brings an interface of its own, `com.alice:playlist@1`, which
 /// [`PLAYLIST_WIT`] describes. It also has [`RAW_WIT`], and imports only the host API.

@@ -18,6 +18,9 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(target_os = "linux")]
 use tauri::{Url, WebviewWindow};
 
+#[cfg(debug_assertions)]
+use crate::module_commands::pop_out_label;
+
 /// The script of the page of a module, which `vite.module-page.config.ts` builds.
 const PAGE_SCRIPT: &str = "module-page.js";
 
@@ -62,6 +65,21 @@ pub fn keep_modules_in_frames<R: Runtime>(window: &WebviewWindow<R>) -> tauri::R
                 is_refused
             });
     })
+}
+
+/// Takes the handler of wry away, which every frame can send messages to. They would wait in the
+/// memory of the app, at 170 MB per second. Tauri has its own protocol for the commands of the app,
+/// and only falls back to these messages where a webview has no such protocols.
+#[cfg(target_os = "linux")]
+pub fn take_no_messages<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    use webkit2gtk::{UserContentManagerExt, WebViewExt};
+
+    window.with_webview(
+        |platform_webview| match platform_webview.inner().user_content_manager() {
+            Some(manager) => manager.unregister_script_message_handler("ipc"),
+            None => tracing::error!("the webview has no manager, so modules can send messages"),
+        },
+    )
 }
 
 /// `preconnect` and `dns-prefetch` links make the network look a name up that a module has made up
@@ -126,12 +144,11 @@ pub fn open_pop_out<R: Runtime>(
     instance_id: &str,
     module_id: &str,
 ) -> tauri::Result<()> {
-    let builder =
-        WebviewWindowBuilder::new(app, format!("module-{instance_id}"), WebviewUrl::default())
-            .initialization_script(pop_out_script(instance_id, module_id))
-            .title(module_id)
-            .inner_size(480.0, 360.0)
-            .data_directory(app.state::<AppPaths>().webview());
+    let builder = WebviewWindowBuilder::new(app, pop_out_label(instance_id), WebviewUrl::default())
+        .initialization_script(pop_out_script(instance_id, module_id))
+        .title(module_id)
+        .inner_size(480.0, 360.0)
+        .data_directory(app.state::<AppPaths>().webview());
     crate::lifecycle::open(builder, crate::lifecycle::starts_in_background()).map(drop)
 }
 

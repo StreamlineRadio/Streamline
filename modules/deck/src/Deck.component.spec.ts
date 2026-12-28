@@ -71,6 +71,61 @@ describe('Deck', () => {
 		expect(remaining()).toHaveTextContent('-1:54.6');
 	});
 
+	describe('a song without a known length', () => {
+		const withoutLength: DeckState = { ...loaded, duration: 0, isPlaying: true };
+		const times = () =>
+			['deck-position', 'deck-duration', 'deck-remaining'].map((testId) =>
+				screen.getByTestId(testId).textContent.trim()
+			);
+
+		it('says so where its length and the time left come, and goes on with the elapsed time', async () => {
+			const { rerender } = renderDeck(withoutLength);
+			expect(times()).toEqual(['1:05.4', '--:--', '--:--']);
+
+			await rerender({ deck: { ...withoutLength, position: 66 } });
+			expect(times()).toEqual(['1:06.0', '--:--', '--:--']);
+
+			await rerender({ deck: { ...withoutLength, position: 66, duration: 180 } });
+			expect(times()).toEqual(['1:06.0', '3:00.0', '-1:54.0']);
+		});
+
+		it.each([126, 154, 400])(
+			'moves nothing when its length comes in, in a deck of %i px: only the texts change',
+			async (width) => {
+				vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
+				const { container, rerender } = renderDeck({ ...withoutLength, position: 0 });
+				const elements = () => [...container.querySelectorAll('*')];
+				const classes = () => elements().map((element) => element.getAttribute('class'));
+				const elementsBefore = elements();
+				const classesBefore = classes();
+
+				await rerender({ deck: { ...withoutLength, position: 0, duration: 5_999.9 } });
+
+				expect(times()).toEqual(['0:00.0', '99:59.9', '-99:59.9']);
+				expect(elements()).toEqual(elementsBefore);
+				expect(classes()).toEqual(classesBefore);
+				// As wide as the longest time below 100 minutes.
+				expect(screen.getByTestId('deck-duration')).toHaveClass('min-w-[7ch]');
+				expect(remaining()).toHaveClass('min-w-[8ch]');
+			}
+		);
+
+		it('shows the time left of its fade-out', async () => {
+			renderDeck(withoutLength);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+
+			expect(times()).toEqual(['1:05.4', '--:--', '-0:03.0']);
+		});
+	});
+
+	it('has times of zero while it is empty', () => {
+		renderDeck(empty);
+
+		expect(screen.getByTestId('deck-duration')).toHaveTextContent('0:00.0');
+		expect(remaining()).toHaveTextContent('-0:00.0');
+	});
+
 	it('lets the title and artist of the song be selected', () => {
 		renderDeck(loaded);
 

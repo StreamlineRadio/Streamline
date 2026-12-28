@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { ClassValue } from 'svelte/elements';
 	import {
 		faArrowTrendDown,
 		faEject,
@@ -110,6 +111,8 @@
 	const isNarrow = $derived(controlsWidth > 0 && controlsWidth < CONTROLS_WIDTH);
 	const position = $derived(dragPosition ?? askedPosition ?? deck?.position ?? 0);
 	const duration = $derived(deck?.duration ?? 0);
+	/** The file of the song doesn't say it, and the deck has not found out yet. */
+	const isLengthUnknown = $derived(song !== null && duration === 0);
 	const isReady = $derived(deck?.isReady === true);
 	const isPlaying = $derived(deck?.isPlaying === true);
 	const isFading = $derived(fadeEndsAt !== null);
@@ -328,16 +331,23 @@
 				{/if}
 			</div>
 
+			<!-- The length and the time left are as wide as their longest text, up to 100 minutes and with
+			room also from there on, so nothing moves when they come in. -->
 			<div
-				class="flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"
+				class="@container flex flex-wrap justify-between gap-x-0.5 rounded border border-primary-800 bg-primary-900 px-0.5 py-0.5"
 			>
 				{@render time(m.deck_position(), formatTime(position), 'deck-position', 'text-primary-200')}
-				{@render time(m.deck_duration(), formatTime(duration), 'deck-duration', 'text-primary-200')}
+				{@render time(
+					m.deck_duration(),
+					isLengthUnknown ? m.deck_time_unknown() : formatTime(duration),
+					'deck-duration',
+					'min-w-[7ch] text-primary-200 @min-[11.25rem]:min-w-[8ch]'
+				)}
 				{@render time(
 					m.deck_remaining(),
-					`-${formatTime(remaining)}`,
+					isLengthUnknown && !isFading ? m.deck_time_unknown() : `-${formatTime(remaining)}`,
 					'deck-remaining',
-					remainingClass
+					['min-w-[8ch] @min-[11.25rem]:min-w-[9ch]', remainingClass]
 				)}
 			</div>
 
@@ -473,7 +483,7 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 	{@render spinner()}{m.deck_loading_next({ file })}
 {/snippet}
 
-{#snippet time(label: string, value: string, testId: string, valueClass: string)}
+{#snippet time(label: string, value: string, testId: string, valueClass: ClassValue)}
 	<div class="flex flex-col items-center">
 		<span class="text-[0.55rem] leading-none tracking-widest text-primary-300 uppercase">
 			{label}
@@ -481,7 +491,7 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 		<span
 			data-testid={testId}
 			class={[
-				'font-mono leading-tight tabular-nums',
+				'text-center font-mono leading-tight tabular-nums',
 				isNarrow ? 'text-[0.55rem]' : 'text-[0.7rem]',
 				valueClass
 			]}

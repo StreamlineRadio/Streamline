@@ -25,6 +25,11 @@ enum TextInManifest {
 }
 
 impl Text {
+    /// Every language it is in, with the text in it.
+    pub fn by_language(&self) -> &BTreeMap<String, String> {
+        &self.by_language
+    }
+
     /// The text for a language such as `nl`, or the English one when the module has none for it.
     pub fn in_language(&self, language: &str) -> &str {
         self.by_language

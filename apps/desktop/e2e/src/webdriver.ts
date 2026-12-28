@@ -20,6 +20,13 @@ export const KEYS = {
 	down: '\uE015',
 	f10: '\uE03A'
 };
+export interface WindowRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
 
@@ -71,6 +78,16 @@ export class Session {
 	/** Sets the size of the window, in pixels. */
 	async resizeWindow(width: number, height: number): Promise<void> {
 		await send('POST', `${this.#url}/window/rect`, { width, height });
+	}
+
+	/** Where the window is and its size. */
+	windowRect(): Promise<WindowRect> {
+		return send('GET', `${this.#url}/window/rect`);
+	}
+
+	/** Moves the window as well as sizing it. */
+	async setWindowRect(rect: WindowRect): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, rect);
 	}
 
 	/** The windows of the app that the driver can work in. */

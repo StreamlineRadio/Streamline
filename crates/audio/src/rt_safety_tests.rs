@@ -31,7 +31,9 @@ use crate::scheduler::{QUEUE_CAPACITY, timeline};
 use crate::sink::OutputSink;
 use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
-use crate::test_device::{DEVICE_THREAD, silent_device, silent_device_on};
+#[cfg(target_os = "linux")]
+use crate::test_device::silent_device_on;
+use crate::test_device::{DEVICE_THREAD, silent_device};
 use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
 use crate::utility::{Bus, GainHandle, add_meter};
 use crate::xruns::XrunCounters;

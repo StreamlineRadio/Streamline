@@ -46,14 +46,15 @@ pub use streamline_media::ReadGate;
 /// `move`; `undoSongs`, the last change to what is in a list when that is what can be undone:
 /// `order`, `move` (to another list), `add` or `remove` (at most one of these three is set: there is
 /// one Undo, for the last change of any kind); and `imports`, the adds that run or wait, in the order
-/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `state` is `waiting`,
-/// `adding`, `diskMissing` (tried again at the next start) or `failed` (also tried again at the next
-/// start). `total` is null until the files are counted, `alreadyThere` counts the files that were in
-/// their list already, and `unreadable` lists the folders under the picked paths that couldn't be
-/// read, once the files are counted. The items of the lists are never in the store: read them per
-/// page with [`Library::page`]. The event `listsChanged` says which lists changed, as
-/// `{ revision, folderIds }`. It comes after the revision that it is about. `folderIds` is null when
-/// more than [`MAX_NAMED_LISTS`] changed at once.
+/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. Those of the user come
+/// before those of modules. `state` is `waiting` (also when it made way for the user, and then it
+/// keeps its counts), `adding`, `diskMissing` (tried again at the next start) or `failed` (also
+/// tried again at the next start). `total` is null until the files are counted, `alreadyThere` counts
+/// the files that were in their list already, and `unreadable` lists the folders under the picked
+/// paths that couldn't be read, once the files are counted. The items of the lists are never in
+/// the store: read them per page with [`Library::page`]. The event `listsChanged` says which
+/// lists changed, as `{ revision, folderIds }`. It comes after the revision that it is about.
+/// `folderIds` is null when more than [`MAX_NAMED_LISTS`] changed at once.
 pub use streamline_plugin_api::interfaces::LIBRARY as LIBRARY_INTERFACE;
 
 pub use streamline_plugin_api::interfaces::LIBRARY_INSTANCE;
@@ -485,7 +486,8 @@ mod testing {
         ImportRequest, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, PickedPath, ReadGate,
     };
 
-    const WAIT: Duration = Duration::from_secs(10);
+    /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
+    const WAIT: Duration = Duration::from_secs(60);
 
     /// The state of `interface` for `instance` as the subscription sees it: its snapshot, then
     /// every patch that came after.
@@ -638,6 +640,7 @@ mod testing {
         /// the checkbox and without choices.
         pub fn request(&self, target_folder_id: &str, relative_paths: &[&str]) -> ImportRequest {
             ImportRequest {
+                by_module: false,
                 target_folder_id: target_folder_id.to_owned(),
                 before_entry_id: None,
                 keep_subfolders: false,

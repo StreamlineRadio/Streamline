@@ -1,24 +1,32 @@
 //! The commands of `streamline:deck@1`, for the modules that control a deck. The Deck is a part of
 //! the app and not a module that runs (#338), so the app does them itself. An instance is a Deck
 //! window of the active layout, by its id, and `DeckControl` shows its state.
+//!
+//! A module can load as many songs as it likes without holding up the user or another module. Each
+//! has places of its own for the loads that are on their way, and only that module hears `busy` when
+//! those are taken. Its songs are looked up in turns with those of the others. The loads of the user
+//! need no place, and don't come here.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use streamline_plugin_api::interfaces;
-use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules};
-use tokio::sync::Semaphore;
+use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::deck::{
-    DeckControl, DeckError, LoadRequest, MAX_SONG_ID_LENGTH, blocking, checked_volume, fade_length,
+    DeckControl, DeckError, MAX_SONG_ID_LENGTH, blocking, checked_volume, fade_length,
     seek_position,
 };
 use crate::decks::Decks;
 
-/// The most songs that are looked up for modules at once. A command that comes on top of that is
-/// refused, so a module can't fill the threads of the app while the disk is slow.
-const MAX_LOOKUPS: usize = 16;
+/// The most loads of a module that are on their way to a deck.
+const MAX_LOADS: usize = 16;
+
+/// The same for all modules together, so that what they take in memory has an end.
+const MAX_LOADS_OF_ALL: usize = 64;
 
 /// The commands with their arguments. `crates/plugin-api/wit/interfaces/deck.wit` says what they do.
 #[derive(Debug, PartialEq, Deserialize)]
@@ -39,26 +47,99 @@ enum DeckCommand {
     FadeOut { duration_ms: u32 },
 }
 
+/// The loads of modules, from the command until the deck is done with them.
+struct Loads {
+    /// By the id of the module.
+    by_module: Mutex<HashMap<String, LoadsOfModule>>,
+    of_all: LoadsOfModule,
+}
+
+/// Those of one module, or of all together.
+#[derive(Clone)]
+struct LoadsOfModule {
+    places: Arc<Semaphore>,
+    /// Held while a song is looked up. Who waits for it the longest gets it first.
+    lookup: Arc<AsyncMutex<()>>,
+}
+
+/// A place among the loads of the module, and one among those of all.
+struct Places {
+    own: OwnedSemaphorePermit,
+    of_all: OwnedSemaphorePermit,
+}
+
+impl Loads {
+    fn new() -> Self {
+        Self {
+            by_module: Mutex::default(),
+            of_all: LoadsOfModule::new(MAX_LOADS_OF_ALL),
+        }
+    }
+
+    fn of(&self, module_id: &str) -> LoadsOfModule {
+        let mut by_module = self
+            .by_module
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let of_module = by_module.entry(module_id.to_owned());
+        of_module
+            .or_insert_with(|| LoadsOfModule::new(MAX_LOADS))
+            .clone()
+    }
+}
+
+impl LoadsOfModule {
+    fn new(places: usize) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(places)),
+            lookup: Arc::default(),
+        }
+    }
+
+    fn place(&self) -> Result<OwnedSemaphorePermit, CommandError> {
+        let place = Arc::clone(&self.places).try_acquire_owned();
+        place.map_err(|_| CommandError::Busy)
+    }
+}
+
+impl Places {
+    /// Keeps them until the deck is done with the load. When the module ends, its own place is free at
+    /// once, so it has all of them when it comes back.
+    async fn keep(self, mut done: oneshot::Receiver<()>, sender: Sender) {
+        tokio::select! {
+            _ = &mut done => return,
+            () = sender.ended() => drop(self.own),
+        }
+        let _ = done.await;
+        drop(self.of_all);
+    }
+}
+
+/// Waits until it is the turn of a load, and gives what it has to hold while it looks its song up. The
+/// modules take turns, so they take one thread together, and one with many loads doesn't hold up the
+/// others.
+async fn turn(own: LoadsOfModule, of_all: LoadsOfModule) -> impl Send {
+    let own_turn = own.lookup.lock_owned().await;
+    (own_turn, of_all.lookup.lock_owned().await)
+}
+
 /// Lets modules control the decks. While the Deck is off there are none, and every command answers
 /// `unavailable`.
 pub fn provide(modules: &Modules, decks: Arc<Decks>) {
-    let lookups = Arc::new(Semaphore::new(MAX_LOOKUPS));
+    let loads = Loads::new();
     modules.do_commands_of(interfaces::DECK, move |command| {
-        start(&decks, &lookups, command).unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+        start(&decks, &loads, command).unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
     });
 }
 
-fn start(
-    decks: &Decks,
-    lookups: &Arc<Semaphore>,
-    command: AppCommand<'_>,
-) -> Result<AppAnswer, CommandError> {
+fn start(decks: &Decks, loads: &Loads, command: AppCommand<'_>) -> Result<AppAnswer, CommandError> {
     let deck_id = command.instance;
+    let sender = command.sender;
     let command = read(command.name, command.arguments)?;
     let deck = decks.deck(deck_id).map_err(refusal)?;
     match command {
-        DeckCommand::Load { song } => return load(&deck, lookups, song, false),
-        DeckCommand::LoadIfIdle { song } => return load(&deck, lookups, song, true),
+        DeckCommand::Load { song } => return load(&deck, loads, sender, song, false),
+        DeckCommand::LoadIfIdle { song } => return load(&deck, loads, sender, song, true),
         DeckCommand::Play {} => deck.play(),
         DeckCommand::Pause {} => deck.pause(),
         DeckCommand::Stop {} => deck.stop_song(),
@@ -80,34 +161,43 @@ fn read(command: &str, arguments: Value) -> Result<DeckCommand, CommandError> {
     })
 }
 
-/// Takes the place in the deck now, and looks the song up on another thread.
+/// Takes the place in the deck now, and looks the song up on another thread. What a module waits for
+/// doesn't outlive it: when it ends, its loads that are not looked up yet are dropped.
 fn load(
     deck: &Arc<DeckControl>,
-    lookups: &Arc<Semaphore>,
+    loads: &Loads,
+    sender: Sender,
     song: String,
     only_if_idle: bool,
 ) -> Result<AppAnswer, CommandError> {
     if song.len() > MAX_SONG_ID_LENGTH {
         return Err(refusal(DeckError::UnknownSong));
     }
-    let lookup = Arc::clone(lookups)
-        .try_acquire_owned()
-        .map_err(|_| CommandError::Busy)?;
-    let request: Option<LoadRequest> = if only_if_idle {
-        deck.ask_if_empty().map_err(refusal)?
-    } else {
-        Some(deck.ask(false).map_err(refusal)?)
+    let own = loads.of(sender.module_id());
+    let places = Places {
+        own: own.place()?,
+        of_all: loads.of_all.place()?,
     };
-    let Some(request) = request else {
+    let Some(request) = deck.ask_for_module(only_if_idle).map_err(refusal)? else {
         return Ok(answer(Value::Null));
     };
     let load_id = request.id();
-    let looked_up = blocking(move || {
-        let _lookup = lookup;
-        request.load_song(&song)
+    tauri::async_runtime::spawn(places.keep(request.watch_deck(), sender.clone()));
+    let turn = turn(own, loads.of_all.clone());
+    let looked_up = tauri::async_runtime::spawn(async move {
+        let turn = tokio::select! {
+            biased;
+            () = sender.ended() => return Err(CommandError::Unavailable),
+            turn = turn => turn,
+        };
+        let looked_up = blocking(move || {
+            let _turn = turn;
+            request.load_song(&song)
+        });
+        looked_up.await.map_err(refusal)
     });
     Ok(Box::pin(async move {
-        looked_up.await.map_err(refusal)?;
+        looked_up.await.unwrap_or(Err(CommandError::Unavailable))?;
         Ok(json!(load_id))
     }))
 }
@@ -151,6 +241,7 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     /// The instance of the test plugin.
     const PLUGIN: &str = "remote-1";
+    const PLUGIN_ID: &str = "com.example.remote";
 
     /// Two decks, A and B, and a plugin that requires them.
     struct Studio {
@@ -176,6 +267,7 @@ mod tests {
                 "follow",
                 "shown",
                 "events",
+                "crash",
             ];
             let remote = own_commands
                 .into_iter()
@@ -190,14 +282,14 @@ mod tests {
                 modules,
                 runtime: ModuleRuntime::start(Limits::default()),
             };
-            studio.start_plugin();
+            studio.start_plugin(PLUGIN_ID, PLUGIN);
             studio
         }
 
-        fn start_plugin(&self) {
+        fn start_plugin(&self, module_id: &str, instance_id: &str) {
             let manifest = Manifest::parse(&format!(
                 r#"
-                id = "com.example.remote"
+                id = "{module_id}"
                 name = "Remote"
                 version = "1.0.0"
                 author = "Example"
@@ -220,7 +312,7 @@ mod tests {
                     .modules
                     .load(&self.runtime, &manifest, &[], REMOTE_WASM, |_| Ok(()));
                 let module = module.await.unwrap();
-                let started = self.modules.start(&self.runtime, PLUGIN, &module);
+                let started = self.modules.start(&self.runtime, instance_id, &module);
                 started.await.unwrap();
             });
         }
@@ -251,6 +343,43 @@ mod tests {
                 .modules
                 .send(PLUGIN, target, interface, command, &payload);
             self.rig.runtime.block_on(answer)
+        }
+
+        /// Has the window of a plugin load a song into deck A, while no song is looked up. `None` when
+        /// the plugin hears that it is busy.
+        fn load(&self, plugin: &str, song: &str) -> Option<AppAnswer> {
+            let payload = json!({"song": song});
+            let sent = self
+                .modules
+                .send(plugin, "deck-a", DECK_INTERFACE, "load", &payload);
+            let mut answer: AppAnswer = Box::pin(sent);
+            // A refusal is there at once.
+            let refusal = self
+                .rig
+                .runtime
+                .block_on(async { tokio::time::timeout(Duration::ZERO, &mut answer).await });
+            match refusal {
+                Ok(refusal) => {
+                    assert_eq!(refusal, Err(CommandError::Busy));
+                    None
+                }
+                Err(_) => Some(answer),
+            }
+        }
+
+        /// The answers of the loads that a plugin can have, after which it is busy.
+        fn load_until_busy(&self, plugin: &str, song: &str) -> Vec<AppAnswer> {
+            (0..=MAX_LOADS_OF_ALL)
+                .map_while(|_| self.load(plugin, song))
+                .collect()
+        }
+
+        fn wait_for(&self, answers: Vec<AppAnswer>) -> Vec<Result<Value, CommandError>> {
+            let within_time = |answer| async { tokio::time::timeout(WAIT, answer).await };
+            answers
+                .into_iter()
+                .map(|answer| self.rig.runtime.block_on(within_time(answer)).unwrap())
+                .collect()
         }
 
         /// What the logic of the plugin sees of an instance.
@@ -457,7 +586,9 @@ mod tests {
 
         assert_eq!(
             studio.events_until("deck-a"),
-            [r#"deck-a loadFailed {"file":"gone.wav","loadId":1,"reason":"missing"}"#]
+            [
+                r#"deck-a loadFailed {"byModule":true,"file":"gone.wav","loadId":1,"reason":"missing"}"#
+            ]
         );
     }
 
@@ -510,28 +641,135 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_floods_a_deck_with_loads_is_told_that_it_is_busy() {
+    fn a_plugin_that_floods_a_deck_with_loads_is_busy_and_the_others_and_the_user_are_not() {
+        let studio = Studio::new();
+        studio.start_plugin("org.other.remote", "other-1");
+        let song = studio.rig.long_library_song("Long");
+        let library = studio.rig.hold_the_library();
+
+        let flood = studio.load_until_busy(PLUGIN, &song);
+        assert_eq!(flood.len(), MAX_LOADS);
+        let of_the_other = studio.load("other-1", &song).unwrap();
+        // The load of the user is the newest, so its song is the one that stays.
+        let deck = studio.rig.decks.deck("deck-a").unwrap();
+        let of_the_user = deck.ask(false).unwrap();
+        let load_id = of_the_user.id();
+        drop(library);
+        of_the_user.load_song(&song).unwrap();
+
+        for (load_id, answer) in (1..).zip(studio.wait_for(flood)) {
+            assert_eq!(answer, Ok(json!(load_id)));
+        }
+        assert_eq!(
+            studio.wait_for(vec![of_the_other]),
+            [Ok(json!(MAX_LOADS + 1))]
+        );
+        studio
+            .rig
+            .wait_for("deck-a", "the song", |deck| deck["loadId"] == load_id);
+        // The deck is done with every load now, so the places are free.
+        let payload = json!({"song": song});
+        let deadline = Instant::now() + WAIT;
+        while studio.window("deck-a", "load", payload.clone()) == Err(CommandError::Busy) {
+            assert!(Instant::now() < deadline, "it stays busy");
+        }
+    }
+
+    #[test]
+    fn all_plugins_together_have_64_loads_on_their_way_and_the_user_as_many_as_before() {
         let studio = Studio::new();
         let song = studio.rig.long_library_song("Long");
-        let payload = json!({"song": song});
-        let library = studio.rig.hold_the_library();
-        let send = || {
-            studio
-                .modules
-                .send(PLUGIN, "deck-a", DECK_INTERFACE, "load", &payload)
-        };
-
-        let waiting: Vec<_> = (0..MAX_LOOKUPS).map(|_| send()).collect();
-        assert_eq!(studio.rig.runtime.block_on(send()), Err(CommandError::Busy));
-        drop(library);
-        for (load_id, load) in (1..).zip(waiting) {
-            assert_eq!(studio.rig.runtime.block_on(load), Ok(json!(load_id)));
+        let plugins = ["a", "b", "c", "d", "e"];
+        for plugin in plugins {
+            studio.start_plugin(&format!("com.example.{plugin}"), plugin);
         }
+        let library = studio.rig.hold_the_library();
 
-        assert_eq!(
-            studio.rig.runtime.block_on(send()),
-            Ok(json!(MAX_LOOKUPS + 1))
-        );
+        let accepted = plugins.map(|plugin| studio.load_until_busy(plugin, &song));
+        let counts = accepted.each_ref().map(Vec::len);
+        assert_eq!(counts, [16, 16, 16, 16, 0]);
+        let deck = studio.rig.decks.deck("deck-a").unwrap();
+        let of_the_user: Vec<_> = (0..20).map(|_| deck.ask(false).unwrap()).collect();
+        drop(library);
+
+        for request in of_the_user {
+            request.load_song(&song).unwrap();
+        }
+        for answer in studio.wait_for(accepted.into_iter().flatten().collect()) {
+            assert!(answer.is_ok(), "{answer:?}");
+        }
+    }
+
+    /// The song that is looked up can't be stopped, so that one is finished.
+    #[test]
+    fn a_plugin_that_stops_or_crashes_frees_its_places_and_its_loads_that_wait_are_dropped() {
+        let ends: [fn(&Studio); 2] = [
+            |studio| studio.modules.stop(PLUGIN),
+            |studio| {
+                let crash = studio.logic("crash", Value::Null);
+                assert_eq!(crash, Err(CommandError::Unavailable));
+            },
+        ];
+        for end in ends {
+            let studio = Studio::new();
+            let song = studio.rig.long_library_song("Long");
+            let library = studio.rig.hold_the_library();
+            let mut loads = studio.load_until_busy(PLUGIN, &song);
+            assert_eq!(loads.len(), MAX_LOADS);
+
+            end(&studio);
+
+            let waiting = loads.split_off(1);
+            for answer in studio.wait_for(waiting) {
+                assert_eq!(answer, Err(CommandError::Unavailable));
+            }
+            studio.start_plugin(PLUGIN_ID, PLUGIN);
+            let deadline = Instant::now() + WAIT;
+            let mut again = Vec::new();
+            while again.len() < MAX_LOADS {
+                again.extend(studio.load(PLUGIN, &song));
+                assert!(Instant::now() < deadline, "{} are free", again.len());
+            }
+            assert!(studio.load(PLUGIN, &song).is_none());
+
+            drop(library);
+            for (load_id, answer) in (MAX_LOADS + 1..).zip(studio.wait_for(again)) {
+                assert_eq!(answer, Ok(json!(load_id)));
+            }
+            studio.rig.wait_for("deck-a", "the song", |deck| {
+                deck["loadId"] == json!(2 * MAX_LOADS)
+            });
+        }
+    }
+
+    #[test]
+    fn modules_take_turns_to_look_up_their_songs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let loads = Loads::new();
+        let order: Arc<Mutex<Vec<&str>>> = Arc::default();
+
+        runtime.block_on(async {
+            let first = turn(loads.of("a"), loads.of_all.clone()).await;
+            let waiting = ["a", "a", "a", "b", "b", "c"].map(|module_id| {
+                let turn = turn(loads.of(module_id), loads.of_all.clone());
+                let order = Arc::clone(&order);
+                tokio::spawn(async move {
+                    let _turn = turn.await;
+                    order.lock().unwrap().push(module_id);
+                    tokio::task::yield_now().await;
+                })
+            });
+            tokio::task::yield_now().await;
+            assert!(order.lock().unwrap().is_empty());
+            drop(first);
+            for lookup in waiting {
+                lookup.await.unwrap();
+            }
+        });
+
+        assert_eq!(*order.lock().unwrap(), ["b", "c", "a", "b", "a", "a"]);
     }
 
     #[test]

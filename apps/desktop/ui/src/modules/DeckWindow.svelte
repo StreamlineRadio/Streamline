@@ -69,7 +69,9 @@
 
 	onMount(() =>
 		store.onEvent(deckId, DECK_INTERFACE, 'loadFailed', (payload) => {
-			const { reason, file } = readLoadFailed(payload);
+			const { reason, file, byModule } = readLoadFailed(payload);
+			// The deck refuses modules sooner than the user, who can still load.
+			if (reason === 'busy' && byModule) return;
 			// The deck didn't try the file: nothing is wrong with it.
 			const kind = reason === 'busy' ? 'warning' : 'error';
 			showMessage({ kind, text: translate(`deck_load_failed_${reason}`, { file }) });

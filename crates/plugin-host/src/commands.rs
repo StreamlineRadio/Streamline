@@ -20,6 +20,7 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Linker, Val};
 
+use crate::Description;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::modules::{Contract, Modules};
 use crate::payload::{self, PayloadError, Signature, TypeReader, camel_case};
@@ -253,8 +254,15 @@ impl Modules {
         interface: &str,
         command: &str,
     ) -> Result<Target, CommandError> {
-        let (_, schema) = self.interface(interface)?;
-        if !schema.has_command(command) {
+        let known = self.interface(interface).map_err(|error| {
+            // One that comes with a plugin, and there is none now.
+            if sender.reads(interface) {
+                CommandError::Unavailable
+            } else {
+                error
+            }
+        })?;
+        if !known.has_command(command) {
             return Err(CommandError::UnknownCommand);
         }
         if sender_id != target_id && !sender.controls(interface) {
@@ -371,6 +379,30 @@ pub(crate) fn implemented(
     Ok(commands)
 }
 
+/// Finds the commands of an interface that the package of a module brings. It has to have all of
+/// them, just like it describes them.
+pub(crate) fn described(
+    logic: &Logic,
+    description: &Description,
+    types: &mut TypeReader,
+) -> Result<Commands, LoadError> {
+    let interface = description.interface();
+    let commands = implemented(logic, interface, &description.schema(), types)?;
+    for command in description.commands().iter() {
+        let name = (interface.to_string(), command.json_name.clone());
+        let problem = match commands.get(&name) {
+            Some(found) if found.signature == command.inside => continue,
+            Some(_) => "it has other types than the description",
+            None => "it doesn't export it",
+        };
+        return Err(LoadError::NotImplemented(format!(
+            "{} of {interface}: {problem}",
+            command.name
+        )));
+    }
+    Ok(commands)
+}
+
 /// Gives a module the `client` of each interface that it controls. It gets the functions that it
 /// imports, and those that the app or the target doesn't know answer `unsupported`.
 pub(crate) fn link(
@@ -387,12 +419,11 @@ pub(crate) fn link(
         else {
             continue;
         };
-        let interface = interface.to_string();
-        if !contract.controls(&interface) {
+        let Some(interface) = contract.controlled_in_wit(&interface) else {
             return Err(wasmtime::Error::msg(format!(
                 "it imports {import}, and its manifest doesn't require control over {interface}"
             )));
-        }
+        };
         let mut client = linker.instance(import)?;
         for (function, item) in functions.exports(engine) {
             let ComponentItem::ComponentFunc(function_type) = item.ty else {
@@ -410,7 +441,7 @@ pub(crate) fn link(
             }
             let signature = Arc::new(signature);
             let (modules, contract) = (Arc::clone(modules), Arc::clone(contract));
-            let (interface, command) = (interface.clone(), camel_case(function));
+            let (interface, command) = (interface.to_owned(), camel_case(function));
             client.func_new_async(
                 function,
                 move |caller: StoreContextMut<'_, InstanceState>, _, arguments, results| {
@@ -435,7 +466,7 @@ pub(crate) fn link(
 }
 
 /// Whether the function can answer with every error that the host has.
-fn gives_call_error(signature: &Signature) -> bool {
+pub(crate) fn gives_call_error(signature: &Signature) -> bool {
     let reason = String::new();
     [
         CommandError::Unavailable,

@@ -5593,6 +5593,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmtime",
  "wat",
+ "wit-parser",
  "zip",
 ]
 
@@ -5644,6 +5645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "streamline-test-playlist"
+version = "0.0.1"
+dependencies = [
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
 name = "streamline-test-remote"
 version = "0.0.1"
 dependencies = [
@@ -5653,6 +5661,13 @@ dependencies = [
 [[package]]
 name = "streamline-test-servers"
 version = "0.0.1"
+
+[[package]]
+name = "streamline-test-wall"
+version = "0.0.1"
+dependencies = [
+ "wit-bindgen 0.64.1",
+]
 
 [[package]]
 name = "strength_reduce"

@@ -6,7 +6,9 @@ members = [
 	"dev/test-module",
 	"dev/test-module/guest",
 	"dev/test-module/peer",
+	"dev/test-module/playlist",
 	"dev/test-module/remote",
+	"dev/test-module/wall",
 	"dev/test-servers",
 ]
 exclude = ["spikes"]

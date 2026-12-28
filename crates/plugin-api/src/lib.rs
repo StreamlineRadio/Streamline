@@ -29,6 +29,9 @@ pub use text::Text;
 /// with. Within a major version the host API only grows.
 pub const HOST_API_VERSION: Version = Version::new(1, 0, 0);
 
+/// The WIT package that every interface between modules uses.
+pub const HOST_WIT: &str = include_str!("../wit/host.wit");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +40,6 @@ mod tests {
     fn the_wit_package_has_the_version_of_the_host_api() {
         let package = format!("package streamline:host@{HOST_API_VERSION};");
 
-        assert!(include_str!("../wit/host.wit").contains(&package));
+        assert!(HOST_WIT.contains(&package));
     }
 }

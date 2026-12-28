@@ -17,6 +17,7 @@ const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
 const JINGLES = 'com.example.jingles';
 const DECK_INTERFACE = 'streamline:deck@1';
+const PLAYLIST_INTERFACE = 'com.example:playlist@1';
 const CRASHED = 'This module crashed and has stopped.';
 
 type Place = { x: number; y: number; width: number; height: number; zIndex: string };
@@ -34,7 +35,7 @@ const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex
 	settingsJson: '{}'
 });
 
-/** Modules that the user turns off, hides, loads again after a crash, and misses. */
+/** Modules that the user turns off, hides, loads again after a crash, and misses, also for each other. */
 describe('the modules in the app', () => {
 	let dataDir: string;
 	let packageFile: string;
@@ -390,6 +391,63 @@ describe('the modules in the app', () => {
 
 			await jinglesRun(inApp);
 			assert.equal(await placeholder(), null);
+			assert.deepEqual(await places(), before);
+		}
+	);
+
+	it(
+		'waits for a module that brings the interface it needs, and says which one that is',
+		{ timeout: 90_000 },
+		async () => {
+			const before = await places();
+			const load = async (name: string, module: Buffer) => {
+				const file = path.join(dataDir, name);
+				await writeFile(file, module);
+				await app.inspect.call('load_module', { path: file });
+			};
+			const playlist = (songs: string) => ({
+				[PLAYLIST_INTERFACE]: `package com-example:playlist@1.0.0;
+					interface state { record fields { songs: ${songs} } }`
+			});
+			const script = `document.querySelector('#module').textContent = 'jingles';`;
+
+			await load(
+				'needs-a-playlist.slplugin',
+				packModule(JINGLES, { 'index.js': script }, [PLAYLIST_INTERFACE])
+			);
+
+			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
+				`This module needs a module that offers ${PLAYLIST_INTERFACE}. There is none now that can run. This module starts by itself once there is one.`
+			]);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'playlist.slplugin',
+				packModule('com.example.playlist', { 'index.js': '' }, [], playlist('list<string>'))
+			);
+
+			await jinglesRun(inApp);
+			assert.equal(await placeholder(), null);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'another-playlist.slplugin',
+				packModule(JINGLES, { 'index.js': script }, [], playlist('u32'))
+			);
+
+			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
+				`This module can't run next to com.example.playlist: they have different versions of ${PLAYLIST_INTERFACE}.`
+			]);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'needs-a-newer-app.slplugin',
+				packModule(JINGLES, { 'index.js': script }, ['streamline:deck@2'])
+			);
+
+			const newerApp =
+				"This module needs streamline:deck@2. This version of Streamline doesn't have it, a newer one may.";
+			await waitUntil('the other text', async () => (await placeholder())?.[0] === newerApp);
 			assert.deepEqual(await places(), before);
 		}
 	);

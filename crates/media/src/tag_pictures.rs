@@ -304,6 +304,52 @@ mod tests {
         }
     }
 
+    /// Some programs say in the header of a tag that a footer follows it, and write none.
+    #[test]
+    fn a_song_plays_the_same_after_a_tag_with_and_without_a_footer() {
+        const HAS_FOOTER: u8 = 0x10;
+        const M4A: &str = "aac-moov-end.m4a";
+        let picture = picture(PictureType::CoverFront, MimeType::Jpeg, large_picture());
+        let xing = fixture("mp3-vbr-xing.mp3");
+        let xing_start = xing
+            .windows(2)
+            .position(|bytes| bytes == [0xFF, 0xFB])
+            .unwrap();
+        let songs = [
+            ("mp3-vbr-xing.mp3", xing[xing_start..].to_vec()),
+            ("flac.flac", song_with_pictures("flac.flac", vec![picture])),
+            (M4A, fixture(M4A)),
+            ("vorbis.ogg", fixture("vorbis.ogg")),
+            ("opus.opus", fixture("opus.opus")),
+            ("wav.wav", fixture("wav.wav")),
+        ];
+        let duration = |name: &str, file: Vec<u8>| {
+            let extension = name.rsplit('.').next();
+            let source = Source::open(Box::new(Cursor::new(file)), extension);
+            source.ok().and_then(|source| source.stated_duration())
+        };
+        for (name, song) in songs {
+            let expected = duration(name, fixture(name));
+            assert!(expected.is_some(), "{name}");
+            for version in 2..=4 {
+                let tag = id3v2(version, HAS_FOOTER, &[], &[1; 100]);
+                let footer = [b"3DI", &tag[3..10]].concat();
+                for footer in [&[], footer.as_slice()] {
+                    let file = [&tag, footer, &song].concat();
+
+                    let found = duration(name, file.clone());
+
+                    let footer = footer.len();
+                    assert_eq!(found, expected, "{name}, 2.{version}, {footer} bytes");
+                    // An M4A file has the places of its audio in it, which the tag moves.
+                    if name != M4A {
+                        assert_plays_without_its_pictures(name, file);
+                    }
+                }
+            }
+        }
+    }
+
     /// An APE tag with these bytes as its front cover, the way it is at the end of a file.
     fn ape_tag(cover: &[u8]) -> Vec<u8> {
         const HAS_HEADER: u32 = 1 << 31;

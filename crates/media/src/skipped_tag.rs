@@ -6,13 +6,13 @@ use symphonia::core::errors::{Result, unsupported_error};
 use symphonia::core::formats::probe::{
     Anchors, ProbeDataMatchSpec, ProbeMetadataData, ProbeableMetadata, Score, Scoreable,
 };
-use symphonia::core::io::{MediaSourceStream, ReadBytes, ScopedStream};
+use symphonia::core::io::{MediaSourceStream, ReadBytes, ScopedStream, SeekBuffered};
 use symphonia::core::meta::well_known::METADATA_ID_ID3V2;
 use symphonia::core::meta::{
     MetadataBuffer, MetadataBuilder, MetadataInfo, MetadataOptions, MetadataReader,
 };
 
-use crate::id3v2::{HEADER_BYTES, Id3v2Tag};
+use crate::id3v2::{FOOTER_START, HEADER_BYTES, Id3v2Tag};
 
 const ID3V2: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_ID3V2,
@@ -63,6 +63,15 @@ impl MetadataReader for SkippedTag<'_> {
             return unsupported_error("an unknown ID3v2 version");
         };
         self.stream.ignore_bytes(tag.end() - HEADER_BYTES)?;
+        if tag.may_have_footer() {
+            if self.stream.read_triple_bytes()? == FOOTER_START {
+                self.stream
+                    .ignore_bytes(HEADER_BYTES - FOOTER_START.len() as u64)?;
+            } else {
+                self.stream
+                    .seek_buffered_rel(-(FOOTER_START.len() as isize));
+            }
+        }
         Ok(MetadataBuffer {
             revision: MetadataBuilder::new(ID3V2).build(),
             side_data: Vec::new(),

@@ -235,6 +235,29 @@ mod tests {
         }
     }
 
+    /// The bytes after the picture are `CHAPCTOC` 100 times in base64, which is how an Ogg file has
+    /// its pictures. It takes them at each of the 3 places where such a text can start.
+    #[test]
+    fn a_cover_may_have_the_names_of_chapters_in_its_text() {
+        let names = [0x08, 0x70, 0x0F, 0x09, 0x33, 0x82].repeat(100);
+        let bytes = [
+            cover(RED),
+            names.clone(),
+            vec![0],
+            names.clone(),
+            vec![0],
+            names,
+        ]
+        .concat();
+        for name in ["vorbis.ogg", "opus.opus"] {
+            let front = picture(PictureType::CoverFront, MimeType::Png, bytes.clone());
+            let song = song_with_pictures(name, vec![front]);
+            assert!(song.windows(8).any(|text| text == b"CHAPCTOC"), "{name}");
+
+            assert_cover(cover_art(name, song), RED);
+        }
+    }
+
     #[test]
     fn a_song_without_a_picture_has_no_cover() {
         for name in ["mp3-cbr.mp3", "aac-faststart.m4a", "flac.flac", "wav.wav"] {

@@ -9,7 +9,7 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag};
 
 use crate::changed_file::ChangedFile;
-use crate::id3v2::{FewChapters, without_compressed_frames};
+use crate::id3v2::{WithoutChapters, without_compressed_frames};
 
 /// Tags and audio properties of one file, shaped like the `songs` columns.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -66,13 +66,13 @@ pub(crate) fn metadata_of(path: &Path, file: io::Result<impl Read + Seek>) -> Me
 }
 
 /// Finds out what kind of file it is, by its bytes and else by its name, to read its tags with
-/// `options`. Compressed ID3v2 frames are left out.
+/// `options`. Compressed ID3v2 frames and chapters are left out.
 pub(crate) fn probe<File: Read + Seek>(
     path: &Path,
     file: File,
     options: ParseOptions,
-) -> io::Result<Probe<BufReader<FewChapters<ChangedFile<File>>>>> {
-    let file = BufReader::new(FewChapters::new(without_compressed_frames(file)?));
+) -> io::Result<Probe<BufReader<WithoutChapters<ChangedFile<File>>>>> {
+    let file = BufReader::new(WithoutChapters::new(without_compressed_frames(file)?));
     let probe = match FileType::from_path(path) {
         Some(file_type) => Probe::with_file_type(file, file_type),
         None => Probe::new(file),

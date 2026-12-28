@@ -109,27 +109,30 @@ fn a_damaged_vorbis_header_is_refused_before_it_takes_memory() {
     }
 }
 
-/// A frame of an ID3v2.3 tag, or an unsynchronised one of an ID3v2.4 tag.
+/// A frame of an ID3v2.3 or ID3v2.4 tag.
 fn id3v2_frame(version: u8, id: &str, content: &[u8]) -> Vec<u8> {
-    let (size, flags) = match version {
-        3 => ((content.len() as u32).to_be_bytes(), [0, 0]),
-        _ => (synchsafe(content.len()), [0, 2]),
+    let size = match version {
+        3 => (content.len() as u32).to_be_bytes(),
+        _ => synchsafe(content.len()),
     };
-    [id.as_bytes(), &size, &flags, content].concat()
+    [id.as_bytes(), &size, &[0; 2], content].concat()
 }
 
 fn synchsafe(size: usize) -> [u8; 4] {
     [21, 14, 7, 0].map(|shift| (size >> shift) as u8 & 0x7F)
 }
 
-/// `depth` chapters or tables of contents, one in the other, with `innermost` in the last one.
+/// `depth` chapters or tables of contents, one in the other, with `innermost` in the last one. In
+/// an ID3v2.4 tag they are unsynchronised, which takes the most to read.
 fn nested_frames(version: u8, id: &str, depth: usize, innermost: Vec<u8>) -> Vec<u8> {
     let before_frames: &[u8] = match id {
         "CHAP" => &[b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         _ => &[b'a', 0, 0, 0],
     };
     (0..depth).fold(innermost, |frames, _| {
-        id3v2_frame(version, id, &[before_frames, &frames].concat())
+        let mut frame = id3v2_frame(version, id, &[before_frames, &frames].concat());
+        frame[9] = if version == 3 { 0 } else { 2 };
+        frame
     })
 }
 
@@ -155,10 +158,17 @@ fn iff_file(
     [kind[0], &size, &content].concat()
 }
 
-fn wav(tag: &[u8]) -> Vec<u8> {
+/// A WAV file with this tag, and with `comment` in its own tags before that.
+fn wav(comment: &[u8], tag: &[u8]) -> Vec<u8> {
     let format = [1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x40, 0x1F, 0, 0, 1, 0, 8, 0];
-    let chunks: [(&[u8], &[u8]); 3] =
-        [(b"fmt ", &format), (b"data", &[128; 8_000]), (b"id3 ", tag)];
+    let comment_size = (comment.len() as u32).to_le_bytes();
+    let own_tags = [b"INFOICMT", comment_size.as_slice(), comment].concat();
+    let chunks: [(&[u8], &[u8]); 4] = [
+        (b"fmt ", &format),
+        (b"data", &[128; 8_000]),
+        (b"LIST", &own_tags),
+        (b"id3 ", tag),
+    ];
     iff_file([b"RIFF", b"WAVE"], &chunks, u32::to_le_bytes)
 }
 
@@ -186,7 +196,8 @@ fn songs_with_frames(directory: &Path, version: u8, frames: &[u8]) -> Vec<PathBu
     let unsynchronised: Vec<u8> = frames
         .iter()
         .flat_map(|byte| {
-            if *byte == 0xFF {
+            // From version 2.4 on, the frames count these zeros in their size.
+            if *byte == 0xFF && version == 3 {
                 vec![0xFF, 0]
             } else {
                 vec![*byte]
@@ -210,7 +221,7 @@ fn songs_with_frames(directory: &Path, version: u8, frames: &[u8]) -> Vec<PathBu
         ("unsynchronised.mp3", [&unsynchronised, mp3].concat()),
         ("extended.mp3", [&extended, mp3].concat()),
         ("song.flac", [tag.as_slice(), &flac].concat()),
-        ("song.wav", wav(&tag)),
+        ("song.wav", wav(b"A comment.", &tag)),
         ("song.aiff", aiff(&tag)),
     ];
     songs
@@ -229,9 +240,29 @@ fn a_damaged_tag_stays_within_the_stack() {
     let directory = tempfile::tempdir().unwrap();
     for version in [3, 4] {
         for id in ["CHAP", "CTOC"] {
-            let mut frames = nested_frames(version, id, 1_000, Vec::new());
-            frames.extend(id3v2_frame(version, "TIT2", b"\0A title"));
-            for song in songs_with_frames(directory.path(), version, &frames) {
+            let nested = nested_frames(version, id, 1_000, Vec::new());
+            // Links and comments that go on after their text.
+            let link = [b"a\0", nested.as_slice()].concat();
+            let comment = [b"\x01eng\xFF\xFE\0\0\0\0", nested.as_slice()].concat();
+            // The start of a tag, which is not read as one.
+            let long_frame = id3v2_frame(version, "TXXX", &[0; 1_000_000]);
+            let other_tag = &id3v2_tag(version, 0, &long_frame)[..20];
+            let frames = [
+                id3v2_frame(version, "WOAR", &link),
+                id3v2_frame(version, "COMM", &comment),
+                id3v2_frame(version, "USLT", &comment),
+                nested.clone(),
+                id3v2_frame(version, "PRIV", &[b"a\0", other_tag].concat()),
+                nested,
+                id3v2_frame(version, "TIT2", b"\0A title"),
+            ]
+            .concat();
+            let mut songs = songs_with_frames(directory.path(), version, &frames);
+            let two_tags = directory.path().join("two tags.wav");
+            let tag = id3v2_tag(version, 0, &frames);
+            fs::write(&two_tags, wav(other_tag, &tag)).unwrap();
+            songs.push(two_tags);
+            for song in songs {
                 let output = Command::new(env::current_exe().unwrap())
                     .args(["--exact", "read_the_file_of_another_test", "--ignored"])
                     .env(FILE, &song)
@@ -301,19 +332,35 @@ fn a_song_with_many_chapters_keeps_its_tags() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let directory = tempfile::tempdir().unwrap();
     for version in [3, 4] {
+        let chapters: Vec<u8> = (1..=500)
+            .flat_map(|chapter| {
+                let title = format!("\0CHAPTER {chapter}");
+                let title = id3v2_frame(version, "TIT2", title.as_bytes());
+                nested_frames(version, "CHAP", 1, title)
+            })
+            .collect();
         let frames = [
-            id3v2_frame(version, "TIT2", b"\0CHAPTER 1 TO 500"),
-            nested_frames(version, "CHAP", 1, Vec::new()).repeat(500),
-            id3v2_frame(version, "TPE1", b"\0An artist"),
+            id3v2_frame(version, "TPE1", b"\0CHAPTER 1 TO 500"),
+            chapters,
+            id3v2_frame(version, "TIT2", b"\0THE CHAPTER 1 TITLE"),
+            id3v2_frame(version, "TALB", b"\0CTOC 0123456789"),
         ];
         for song in songs_with_frames(directory.path(), version, &frames.concat()) {
             let metadata = read_metadata(&song);
 
             let name = song.file_name().unwrap().display();
-            assert_eq!(metadata.title, "CHAPTER 1 TO 500", "{name} in 2.{version}");
+            assert_eq!(
+                metadata.title, "THE CHAPTER 1 TITLE",
+                "{name} in 2.{version}"
+            );
             assert_eq!(
                 metadata.artist.as_deref(),
-                Some("An artist"),
+                Some("CHAPTER 1 TO 500"),
+                "{name} in 2.{version}"
+            );
+            assert_eq!(
+                metadata.album.as_deref(),
+                Some("CTOC 0123456789"),
                 "{name} in 2.{version}"
             );
         }

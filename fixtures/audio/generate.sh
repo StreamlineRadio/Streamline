@@ -96,4 +96,9 @@ encode vorbis.ogg -c:a libvorbis -q:a 5
 encode opus.opus -c:a libopus -b:a 128k
 encode opus-mono.opus -ac 1 -c:a libopus -b:a 64k
 encode opus.m4a -c:a libopus -b:a 128k -f mp4
+# The same signal in the front pair of a 5.1 file, and a tone in each of the other channels.
+ffmpeg_quiet -i "$source_wav" \
+	-f lavfi -i "aevalsrc=exprs='0.3*sin(2*PI*1000*t)|0.3*sin(2*PI*60*t)|0.3*sin(2*PI*2000*t)|0.3*sin(2*PI*3000*t)':channel_layout=quad:s=44100:d=${duration}" \
+	-filter_complex "[0:a][1:a]join=inputs=2:channel_layout=5.1:map=0.0-FL|0.1-FR|1.0-FC|1.1-LFE|1.2-BL|1.3-BR" \
+	-map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus -b:a 192k "$out_dir/opus-5.1.opus"
 encode wav.wav -c:a pcm_s16le

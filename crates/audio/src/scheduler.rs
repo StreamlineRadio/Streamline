@@ -1269,31 +1269,145 @@ mod tests {
         assert_eq!(show.late_events(), 1);
     }
 
+    /// Renders silent blocks up to the one that a song starts in, and returns that one.
+    fn render_until_heard(show: &mut Show) -> Vec<f32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let [left, _] = show.render(1);
+            if left.iter().any(|sample| *sample != 0.0) {
+                return left;
+            }
+            assert!(Instant::now() < deadline, "the song did not start");
+        }
+    }
+
     #[test]
     fn a_start_right_after_a_stop_and_a_rewind_plays_from_the_start_of_the_song() {
         let directory = tempfile::tempdir().unwrap();
-        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        let song = ramp_song(directory.path(), 4_000);
+        for (is_planned, waits_for_the_rewind) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut show = Show::new(&[&song], None);
+            show.players[0].play();
+            show.render(4);
+
+            show.players[0].stop();
+            show.decks[0].rewind_song(1);
+            if waits_for_the_rewind {
+                // Long enough for the deck to have the start of the song at hand, and to wait for
+                // the next block to switch to it.
+                thread::sleep(Duration::from_millis(20));
+            }
+            if is_planned {
+                show.play_at(0, 4 * BLOCK + 100);
+            }
+            let [ramp_down, _] = show.render(1);
+            assert_close(&ramp_down, |frame| {
+                ramp_sample(4 * BLOCK + frame as u64) * (239_usize.saturating_sub(frame)) as f32
+                    / 240.0
+            });
+            if !is_planned {
+                show.players[0].play();
+            }
+            let heard = render_until_heard(&mut show);
+
+            assert_samples(&heard, silence_then_ramp(0));
+            assert!(show.players[0].is_playing());
+            assert_eq!(show.players[0].underruns(), 0);
+            assert_eq!(show.late_events(), u64::from(is_planned));
+        }
+    }
+
+    /// Renders the song that plays until the deck switches to other audio: the old one fades out in
+    /// the last of these blocks, and the deck queues the new one a moment later.
+    fn render_until_switched(show: &mut Show) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let before = position_of(&show.players[0]);
+            show.render(1);
+            if !(before..=before + BLOCK).contains(&position_of(&show.players[0])) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the deck did not switch");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_start_after_a_song_was_cut_off_during_a_switch_does_not_fade_in() {
+        let directory = tempfile::tempdir().unwrap();
+        // Longer than the read-ahead, so the seek has to read the file.
+        let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
+        let next_song = ramp_song(directory.path(), 4_000);
+        let switches: [fn(&Show, &Path); 2] = [
+            |show, _| show.decks[0].seek(Duration::from_secs(20), SeekMode::Exact),
+            |show, next_song| {
+                show.decks[0].load(next_song);
+            },
+        ];
+        let cuts: [fn(&mut Show); 2] = [
+            |show| {
+                let next_frame = show.scheduler.next_frame();
+                show.stop_at(0, next_frame, 0);
+            },
+            |show| show.players[0].stop(),
+        ];
+        for switch in switches {
+            for cut in cuts {
+                for is_planned in [true, false] {
+                    let mut show = Show::new(&[&song], None);
+                    show.players[0].play();
+                    show.render(4);
+                    switch(&show, &next_song);
+                    render_until_switched(&mut show);
+
+                    cut(&mut show);
+                    show.render(1);
+                    // The new audio is all there by now.
+                    let event = show.decks[0]
+                        .events()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    let position = position_of(&show.players[0]);
+                    let underruns = show.players[0].underruns();
+                    if is_planned {
+                        let next_frame = show.scheduler.next_frame();
+                        show.play_at(0, next_frame);
+                    } else {
+                        show.players[0].play();
+                    }
+
+                    let [left, _] = show.render(1);
+                    assert_samples(&left, |frame| ramp_sample(position + frame as u64));
+                    assert_eq!(show.players[0].underruns(), underruns, "{event:?}");
+                    assert_eq!(show.late_events(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_loads_after_an_eject_starts_with_its_first_sample() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let mut show = Show::new(&[&song], None);
         show.players[0].play();
-        show.render(4);
+        show.render(1);
 
         show.players[0].stop();
-        show.decks[0].rewind_song(1);
-        show.play_at(0, 4 * BLOCK + 100);
+        show.decks[0].unload();
+        // Long enough for the deck to take the unload up, and to wait for the next block.
+        thread::sleep(Duration::from_millis(20));
         show.render(1);
-        assert_eq!(show.late_events(), 1);
+        show.decks[0].load(ramp_song(directory.path(), 4_500));
+        let event = show.render_until_event();
+        assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+        let next_frame = show.scheduler.next_frame();
+        show.play_at(0, next_frame + 30);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let heard = loop {
-            let [left, _] = show.render(1);
-            if left[0] != 0.0 {
-                break left;
-            }
-            assert_samples(&left, |_| 0.0);
-            assert!(Instant::now() < deadline, "the song did not start again");
-        };
-        assert_samples(&heard, silence_then_ramp(0));
-        assert!(show.players[0].is_playing());
-        assert_eq!(show.players[0].underruns(), 0);
+        assert_samples(&show.render(2)[0], silence_then_ramp(30));
+        assert_eq!((show.players[0].underruns(), show.late_events()), (0, 0));
     }
 
     #[test]

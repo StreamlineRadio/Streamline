@@ -5,16 +5,16 @@
 //! The pictures of an Ogg file are read all the same. They are text in the middle of its pages,
 //! which have checksums.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 
 use symphonia::core::io::MediaSource;
+
+use crate::changed_file::{Change, ChangedFile, read_at};
+use crate::id3v2::{Id3v2Tag, id3v2_tags};
 
 /// How many headers of a file are looked at. A normal file has far fewer, and one that has more
 /// keeps the pictures after them.
 const MAX_HEADERS: usize = 100;
-
-/// A byte of a file, by its position, and what it is read as.
-type Change = (u64, u8);
 
 /// `media`, a file of any format, whose reader finds no pictures in it. A file that fails to read
 /// while they are looked for is used as it is, so it plays as far as it can be read. Only a failure
@@ -26,18 +26,10 @@ pub(crate) fn without_pictures(
         return Ok(media);
     }
     let changes = find_changes(media.as_mut()).unwrap_or_default();
-    media.seek(SeekFrom::Start(0))?;
-    if changes.is_empty() {
-        return Ok(media);
-    }
-    Ok(Box::new(ChangedFile {
-        media,
-        changes,
-        position: 0,
-    }))
+    Ok(Box::new(ChangedFile::new(media, changes)?))
 }
 
-/// What to change of the file, in the order of the positions.
+/// What to change of the file.
 fn find_changes(media: &mut dyn MediaSource) -> io::Result<Vec<Change>> {
     let mut changes = Vec::new();
     hide_ape_tag(media, &mut changes)?;
@@ -48,15 +40,7 @@ fn find_changes(media: &mut dyn MediaSource) -> io::Result<Vec<Change>> {
     } else if first_bytes.ends_with(b"ftyp") {
         hide_mp4_tags(media, start, &mut changes)?;
     }
-    changes.sort_unstable();
     Ok(changes)
-}
-
-fn read_at<const LENGTH: usize>(media: &mut dyn MediaSource, at: u64) -> io::Result<[u8; LENGTH]> {
-    let mut bytes = [0; LENGTH];
-    media.seek(SeekFrom::Start(at))?;
-    media.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Makes the footer of an APE tag at the end of the file unknown. An ID3v1 tag can follow it.
@@ -78,31 +62,13 @@ fn hide_ape_tag(media: &mut dyn MediaSource, changes: &mut Vec<Change>) -> io::R
 /// Makes the ID3v2 tags at the start of the file end before their first frame, and returns where
 /// the last one ends. A frame without a name is where the filling of a tag starts.
 fn empty_id3v2_tags(media: &mut dyn MediaSource, changes: &mut Vec<Change>) -> io::Result<u64> {
-    const HEADER_BYTES: u64 = 10;
-    const HAS_FOOTER: u8 = 0x10;
-    let mut at = 0;
-    for _ in 0..MAX_HEADERS {
-        let header: [u8; HEADER_BYTES as usize] = read_at(media, at)?;
-        if !header.starts_with(b"ID3") {
-            break;
-        }
-        let flags = header[5];
-        let size = header[6..]
-            .iter()
-            .fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F));
-        if size > 0 {
-            // The other flags put something before the first frame, or say how to read them all.
-            changes.push((at + 5, flags & HAS_FOOTER));
-            changes.push((at + HEADER_BYTES, 0));
-        }
-        let footer = if flags & HAS_FOOTER != 0 {
-            HEADER_BYTES
-        } else {
-            0
-        };
-        at += HEADER_BYTES + size + footer;
+    const FLAGS_AT: u64 = 5;
+    let tags = id3v2_tags(media)?;
+    for tag in tags.iter().filter(|tag| !tag.is_empty()) {
+        changes.push((tag.at + FLAGS_AT, tag.flags_without_frames()));
+        changes.push((tag.content_at(), 0));
     }
-    Ok(at)
+    Ok(tags.last().map_or(0, Id3v2Tag::end))
 }
 
 /// Turns the picture blocks into padding.
@@ -168,47 +134,10 @@ fn hide_mp4_tags(
     Ok(())
 }
 
-/// A file with some of its bytes changed.
-struct ChangedFile {
-    media: Box<dyn MediaSource>,
-    changes: Vec<Change>,
-    position: u64,
-}
-
-impl Read for ChangedFile {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.media.read(buffer)?;
-        let end = self.position + read as u64;
-        let first = self.changes.partition_point(|(at, _)| *at < self.position);
-        for (at, byte) in self.changes[first..].iter().take_while(|(at, _)| *at < end) {
-            buffer[(at - self.position) as usize] = *byte;
-        }
-        self.position = end;
-        Ok(read)
-    }
-}
-
-impl Seek for ChangedFile {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.position = self.media.seek(to)?;
-        Ok(self.position)
-    }
-}
-
-impl MediaSource for ChangedFile {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.media.byte_len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};

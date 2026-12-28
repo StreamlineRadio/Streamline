@@ -287,6 +287,7 @@ mod tests {
         assert_is_halves(&png(DynamicImage::ImageRgb16(deep)));
         assert_is_halves(&fixture("progressive.jpg"));
         assert_is_halves(&fixture("cmyk.jpg"));
+        assert_is_halves(&fixture("interlaced.png"));
 
         let gray = GrayImage::from_pixel(300, 300, [100].into());
         let gray_alpha = GrayAlphaImage::from_pixel(300, 300, [100, 255].into());

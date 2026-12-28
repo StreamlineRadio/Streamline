@@ -41,35 +41,38 @@ pub enum CoverArtError {
     Broken,
 }
 
+/// The picture in the tags of a song that becomes its cover, as it is in the file.
+pub struct CoverPicture(Picture);
+
 /// A cover as one JPEG for each of [`ART_SIZES`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoverArt {
     thumbnails: Thumbnails,
 }
 
-/// The cover in the tags of the file at `path`: its front cover, or else the first picture. `None`
-/// when it has no picture. This reads the tags only, through the [`ReadGate`].
-pub fn read_cover_art(
+/// Finds the cover in the tags of the file at `path`: its front cover, or else the first picture.
+/// `None` when it has no picture. This reads the tags only, through the [`ReadGate`].
+pub fn read_cover_picture(
     path: &Path,
     read_gate: &Arc<ReadGate>,
-) -> Result<Option<CoverArt>, CoverArtError> {
+) -> Result<Option<CoverPicture>, CoverArtError> {
     let file = GatedFile::open(path, read_gate).map_err(|err| CoverArtError::Io(err.kind()))?;
-    cover_art_of(Box::new(file), path)
+    Ok(find_picture(Box::new(file), path)?.map(CoverPicture))
 }
 
-/// Like [`read_cover_art`]. A panic, such as a bug that a damaged picture meets, is an error too.
-fn cover_art_of(
-    media: Box<dyn MediaSource>,
-    path: &Path,
-) -> Result<Option<CoverArt>, CoverArtError> {
-    let cover_art = AssertUnwindSafe(|| {
-        let Some(picture) = find_picture(media, path)? else {
-            return Ok(None);
-        };
-        let thumbnails = make_thumbnails(picture.data())?;
-        Ok(Some(CoverArt { thumbnails }))
-    });
-    panic::catch_unwind(cover_art).unwrap_or(Err(CoverArtError::Broken))
+/// A panic, such as a bug that a damaged picture meets, is an error too.
+fn or_broken<T>(work: impl FnOnce() -> Result<T, CoverArtError>) -> Result<T, CoverArtError> {
+    panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(CoverArtError::Broken))
+}
+
+impl CoverPicture {
+    /// Scales the picture down. This takes up to 300 MB of memory, see `thumbnails`.
+    pub fn to_cover_art(&self) -> Result<CoverArt, CoverArtError> {
+        or_broken(|| {
+            let thumbnails = make_thumbnails(self.0.data())?;
+            Ok(CoverArt { thumbnails })
+        })
+    }
 }
 
 fn find_picture(
@@ -84,16 +87,18 @@ fn find_picture(
         media,
         left: MAX_TAG_BYTES,
     }));
-    let file = probe(path, media, options)
-        .map_err(Into::into)
-        .and_then(|probe| probe.read());
-    // The tag reader can carry on without what it couldn't read.
-    match (read_error.first(), file) {
-        (Some(io::ErrorKind::FileTooLarge), _) => Err(CoverArtError::TooLarge),
-        (Some(kind), _) => Err(CoverArtError::Io(kind)),
-        (None, Err(_)) => Err(CoverArtError::BrokenTags),
-        (None, Ok(file)) => Ok(choose(&file)),
-    }
+    or_broken(|| {
+        let file = probe(path, media, options)
+            .map_err(Into::into)
+            .and_then(|probe| probe.read());
+        // The tag reader can carry on without what it couldn't read.
+        match (read_error.first(), file) {
+            (Some(io::ErrorKind::FileTooLarge), _) => Err(CoverArtError::TooLarge),
+            (Some(kind), _) => Err(CoverArtError::Io(kind)),
+            (None, Err(_)) => Err(CoverArtError::BrokenTags),
+            (None, Ok(file)) => Ok(choose(&file)),
+        }
+    })
 }
 
 fn choose(file: &TaggedFile) -> Option<Picture> {
@@ -191,7 +196,9 @@ mod tests {
     }
 
     fn cover_art(name: &str, song: Vec<u8>) -> Result<Option<CoverArt>, CoverArtError> {
-        cover_art_of(Box::new(Cursor::new(song)), Path::new(name))
+        find_picture(Box::new(Cursor::new(song)), Path::new(name))?
+            .map(|picture| CoverPicture(picture).to_cover_art())
+            .transpose()
     }
 
     /// The colour in the middle of a thumbnail, rounded to 0 or 255 for each channel.
@@ -344,17 +351,14 @@ mod tests {
             ] {
                 let song = Cursor::new(song_with_pictures(name, vec![front()]));
                 let media = BrokenFile::new(song, 50, panics);
-                assert_eq!(
-                    cover_art_of(Box::new(media), Path::new(name)),
-                    Err(reason),
-                    "{name}"
-                );
+                let found = find_picture(Box::new(media), Path::new(name));
+                assert_eq!(found, Err(reason), "{name}");
             }
         }
         let missing = PathBuf::from("/nowhere/song.mp3");
         assert_eq!(
-            read_cover_art(&missing, &Arc::new(ReadGate::new())),
-            Err(CoverArtError::Io(io::ErrorKind::NotFound))
+            read_cover_picture(&missing, &Arc::new(ReadGate::new())).err(),
+            Some(CoverArtError::Io(io::ErrorKind::NotFound))
         );
     }
 
@@ -363,9 +367,8 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/mp3-cbr-art.mp3");
-        let cover_art = read_cover_art(&path, &Arc::new(ReadGate::new()))
-            .unwrap()
-            .unwrap();
+        let picture = read_cover_picture(&path, &Arc::new(ReadGate::new())).unwrap();
+        let cover_art = picture.unwrap().to_cover_art().unwrap();
 
         cover_art.store(cache.path(), SONG_ID).unwrap();
 

@@ -13,8 +13,11 @@ use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueF
 use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song, SongAnalysis};
 use streamline_db::{Connection, Error, Writer, song_id};
-use streamline_media::{Analysis, AnalysisError, LoadError, ReadGate, read_cover_art};
+use streamline_media::{
+    Analysis, AnalysisError, CoverArt, CoverArtError, LoadError, ReadGate, read_cover_picture,
+};
 
+use crate::cover_turns::CoverTurns;
 use crate::{millis, now_millis};
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
@@ -62,6 +65,8 @@ pub struct Analyzer {
     pool: BackgroundPool,
     cache_dir: PathBuf,
     pending: Arc<Mutex<Pending>>,
+    /// Every clone of the analyzer shares them.
+    cover_turns: Arc<CoverTurns>,
     analyze_file: AnalyzeFile,
 }
 
@@ -137,6 +142,7 @@ impl Analyzer {
             pool,
             cache_dir,
             pending: Arc::default(),
+            cover_turns: Arc::default(),
             analyze_file: Arc::new(|path, read_gate, cancelled| {
                 streamline_media::analyze(path, read_gate, cancelled)
             }),
@@ -167,7 +173,7 @@ impl Analyzer {
         let song = song.clone();
         let key = song.id.clone();
         Ok(place.submit(&key, move |cancel| {
-            let outcome = analyzer.run(&song, cancel);
+            let outcome = analyzer.run(&song, lane, cancel);
             if !matches!(outcome, Err(AnalyzeError::Cancelled)) {
                 requeue.ended_without_a_cancel();
             }
@@ -219,7 +225,7 @@ impl Analyzer {
             // cancels it.
             drop(place.submit(&key, move |cancel| {
                 let _done = done;
-                match analyzer.run(&song, cancel) {
+                match analyzer.run(&song, Lane::Bulk, cancel) {
                     Ok(()) | Err(AnalyzeError::Cancelled) => {}
                     // Logged where the song was marked.
                     Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {}
@@ -301,7 +307,7 @@ impl Analyzer {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
+    fn run(&self, song: &Song, lane: Lane, cancel: &CancelToken) -> Result<(), AnalyzeError> {
         if !song.needs_analysis() {
             return Ok(());
         }
@@ -319,30 +325,56 @@ impl Analyzer {
                 return Err(AnalyzeError::Decode(reason));
             }
         };
+        let cover_art = self.make_cover_art(song, lane, cancel)?;
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
-        let has_cover_art = self.store_cover_art(song);
+        let has_cover_art =
+            cover_art.is_some_and(|cover_art| self.store_cover_art(song, &cover_art));
         self.record(song, &analysis, has_cover_art, cancel)
     }
 
-    /// Puts the cover of the song in the cache. False when it has none, or none that can be used:
-    /// that is logged, and the rest of the analysis stands.
-    fn store_cover_art(&self, song: &Song) -> bool {
-        let reason = match read_cover_art(Path::new(&song.path), &self.read_gate) {
-            Ok(None) => return false,
-            Ok(Some(cover_art)) => match cover_art.store(&self.cache_dir, &song.id) {
-                Ok(()) => return true,
-                Err(err) => format!("cannot write to the cache: {err}"),
-            },
-            Err(err) => format!("{err:?}"),
+    /// The cover of the song. `None` when it has none, or none that can be used: that is logged,
+    /// and the rest of the analysis stands. A read that fails ends the pass, as it does for the
+    /// audio, so the next pass tries again.
+    fn make_cover_art(
+        &self,
+        song: &Song,
+        lane: Lane,
+        cancel: &CancelToken,
+    ) -> Result<Option<CoverArt>, AnalyzeError> {
+        let cover_art = match read_cover_picture(Path::new(&song.path), &self.read_gate) {
+            Ok(None) => return Ok(None),
+            Ok(Some(picture)) => {
+                let _turn = self
+                    .cover_turns
+                    .take(lane, || cancel.is_cancelled())
+                    .ok_or(AnalyzeError::Cancelled)?;
+                picture.to_cover_art()
+            }
+            Err(CoverArtError::Io(kind)) => return Err(AnalyzeError::Decode(LoadError::Io(kind))),
+            Err(err) => Err(err),
         };
-        tracing::warn!(
-            path = song.path,
-            reason,
-            "a song has a cover that cannot be used"
-        );
-        false
+        Ok(cover_art
+            .inspect_err(|reason| {
+                tracing::warn!(
+                    ?reason,
+                    path = song.path,
+                    "a song has a cover that cannot be used"
+                );
+            })
+            .ok())
+    }
+
+    /// Puts the cover of the song in the cache. When that fails it is logged, and the song has no
+    /// cover until its file changes.
+    fn store_cover_art(&self, song: &Song, cover_art: &CoverArt) -> bool {
+        cover_art
+            .store(&self.cache_dir, &song.id)
+            .inspect_err(|err| {
+                tracing::warn!(%err, path = song.path, "cannot write the cover of a song to the cache");
+            })
+            .is_ok()
     }
 
     /// Writes what the pass found out about the song, and returns once that is committed. A song
@@ -816,6 +848,65 @@ mod tests {
 
         assert!(setup.analyzed(&song));
         assert_eq!(setup.song(&song.path).artwork_key, None);
+    }
+
+    #[test]
+    fn a_share_that_drops_before_the_cover_is_read_ends_the_pass_and_the_next_tries_again() {
+        let mut setup = Setup::new();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        let elsewhere = setup.music.join("elsewhere");
+        let dropped_to = elsewhere.clone();
+        setup.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+            let analysis = streamline_media::analyze(path, read_gate, cancelled);
+            fs::rename(path, &dropped_to).unwrap();
+            analysis
+        });
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Decode(LoadError::Io(io::ErrorKind::NotFound)))
+            ),
+            "{outcome:?}"
+        );
+        assert!(!setup.marked(&song));
+        assert!(setup.song(&song.path).needs_analysis());
+        assert!(!setup.cache.exists(), "something is stored");
+
+        fs::rename(&elsewhere, &song.path).unwrap();
+        setup.mend_reads();
+        setup.run_pending(vec![setup.song(&song.path)]);
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.stored_art(&song), [true; _]);
+    }
+
+    #[test]
+    fn a_cover_waits_for_its_turn_until_the_job_is_cancelled() {
+        let setup = Setup::new();
+        let first = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        let second = setup.add_song_with_cover("flac.flac", "b.flac", &cover());
+        let without_cover = setup.add_song("flac.flac", "c.flac");
+        let turn = setup.analyzer.cover_turns.take(Lane::Bulk, || false);
+
+        setup.run(&without_cover, Lane::Bulk).unwrap();
+        let cancelled = setup.analyzer.analyze(&first, Lane::Bulk).unwrap();
+        let waiting = setup.analyzer.analyze(&second, Lane::Interactive).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(!setup.analyzed(&first) && !setup.analyzed(&second));
+        cancelled.cancel();
+        assert!(matches!(
+            block_on(cancelled.join()),
+            Err(JobError::Cancelled)
+        ));
+        assert!(!peaks_path(&setup.cache, &first.id, 0).exists());
+
+        drop(turn);
+
+        block_on(waiting.join()).unwrap().unwrap();
+        assert_eq!(setup.stored_art(&second), [true; _]);
     }
 
     #[test]

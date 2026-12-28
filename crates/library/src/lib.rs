@@ -16,6 +16,7 @@ use streamline_plugin_api::interfaces;
 use tokio::sync::oneshot;
 
 mod analyzer;
+mod cover_turns;
 mod entries;
 mod files;
 mod folder_undo;

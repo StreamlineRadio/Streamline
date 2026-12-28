@@ -12,6 +12,8 @@ halves=(-size 32x32 xc:red xc:blue +append -strip -quality 90)
 magick "${halves[@]}" -colorspace CMYK cmyk.jpg
 magick "${halves[@]}" -interlace JPEG progressive.jpg
 magick "${halves[@]}" -scale '1000x1000!' -colorspace CMYK -interlace JPEG large.jpg
+magick "${halves[@]}" -scale '1000x1000!' -interlace PNG \
+	-define png:color-type=6 -define png:bit-depth=16 -define png:exclude-chunks=date,time interlaced.png
 
 # A red frame and then a blue one.
 ffmpeg -hide_banner -loglevel error -y \

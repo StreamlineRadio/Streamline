@@ -626,12 +626,13 @@ fn start_reading(
     if media.byte_len() == Some(0) {
         return Err(LoadError::Empty);
     }
-    let read_error = ReadError::default();
-    let mut media = read_error.watch(media);
+    let mut media = media;
+    // Before the errors are noted: one that the check gets over says nothing about the file.
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
         media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
     }
-    let stream = MediaSourceStream::new(media, Default::default());
+    let read_error = ReadError::default();
+    let stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     Ok((stream, read_error))
 }
 

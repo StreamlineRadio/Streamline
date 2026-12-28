@@ -1198,7 +1198,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::broken_file::BrokenFile;
+    use crate::broken_file::{BadSpot, BrokenFile};
     #[cfg(any(target_os = "linux", windows))]
     use crate::test_files::WriteLease;
     use crate::test_files::{SilentPipe, wait_until};
@@ -1457,6 +1457,45 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "no deck event within 10 s");
         }
+    }
+
+    #[test]
+    fn a_flac_with_a_bad_spot_before_its_tag_loads_and_plays_up_to_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "flac.flac", "tagged.flac");
+        let mut tag = b"TAG".to_vec();
+        tag.resize(128, 0);
+        let length = std::fs::metadata(&song).unwrap().len();
+        let mut file = File::options().append(true).open(&song).unwrap();
+        file.write_all(&tag).unwrap();
+        drop(file);
+        let (deck, mut output) = deck_with_opener(move |path| {
+            let start = length - 10_000;
+            let file = File::open(path)?;
+            Ok(Box::new(BadSpot::new(
+                file,
+                start..start + 1_000,
+                usize::MAX,
+            )))
+        });
+
+        deck.load(&song);
+        let event = next_event(&deck, &mut output);
+
+        assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+        let deadline = Instant::now() + WAIT;
+        let mut block = vec![0.0; 2 * 4_096];
+        let mut frames_played = 0;
+        while !output.is_finished() {
+            frames_played += output.read(&mut block);
+            assert!(Instant::now() < deadline, "the song did not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The 3 s song has 144,000 frames, and the spot is about 0.3 s before its end.
+        assert!(
+            (100_000..140_000).contains(&frames_played),
+            "{frames_played}"
+        );
     }
 
     /// A file that counts the bytes read from it.

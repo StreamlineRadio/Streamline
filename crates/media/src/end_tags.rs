@@ -17,14 +17,16 @@ const FRAME_WINDOWS: [u64; 2] = [32 * 1024, 2 * 1024 * 1024 + 1024];
 /// so a file full of them doesn't take long.
 const SYNC_CODES_TRIED: usize = 16;
 
-/// `media`, a FLAC file, ending where the tag at its end starts, when it has one.
+/// `media`, a FLAC file, ending where the tag at its end starts, when it has one. A file that fails
+/// to read while the tag is looked for is used as it is, so it plays as far as it can be read. Only
+/// a failure to go back to its start fails this.
 pub(crate) fn without_end_tags(
     mut media: Box<dyn MediaSource>,
 ) -> io::Result<Box<dyn MediaSource>> {
     let Some(length) = media.byte_len().filter(|_| media.is_seekable()) else {
         return Ok(media);
     };
-    let audio_end = audio_end(media.as_mut(), length)?;
+    let audio_end = audio_end(media.as_mut(), length).unwrap_or(None);
     media.seek(SeekFrom::Start(0))?;
     Ok(match audio_end {
         Some(end) => Box::new(EndingAt {
@@ -185,6 +187,8 @@ mod tests {
     use symphonia::core::io::Monitor;
 
     use super::*;
+    use crate::analysis::analyze_media;
+    use crate::broken_file::BadSpot;
     use crate::source::Source;
     use crate::{
         AnalysisError, Deck, DeckEvent, DeckOutput, LoadError, ReadGate, SeekMode, analyze,
@@ -516,5 +520,103 @@ mod tests {
         // There and back, and for a tag also to the frames before it.
         assert_eq!(untagged, (reads + 1, seeks + 2));
         assert_eq!(tagged, (reads + 2, seeks + 3));
+    }
+
+    /// The fixture with a tag, on a drive that can't read 1,000 bytes starting `before_the_tag`
+    /// bytes before it.
+    fn with_a_bad_spot(before_the_tag: usize) -> BadSpot<Cursor<Vec<u8>>> {
+        let start = (flac().len() - before_the_tag) as u64;
+        let file = Cursor::new([flac(), id3v1()].concat());
+        BadSpot::new(file, start..start + 1_000, usize::MAX)
+    }
+
+    /// The samples that the file gives until it ends or can't be read on.
+    fn samples_until_it_stops(media: impl MediaSource + 'static, extension: Option<&str>) -> usize {
+        let mut source = Source::open(Box::new(media), extension).unwrap();
+        let mut samples = 0;
+        while let Ok(Some(packet)) = source.next_packet() {
+            samples += packet.samples.len();
+        }
+        samples
+    }
+
+    #[test]
+    fn a_bad_spot_before_a_tag_does_not_fail_a_load() {
+        for before_the_tag in [4_000, 30_000] {
+            // Only a file that says it is a FLAC is checked for a tag.
+            let unchecked = samples_until_it_stops(with_a_bad_spot(before_the_tag), None);
+
+            let checked = samples_until_it_stops(with_a_bad_spot(before_the_tag), Some("flac"));
+
+            assert!(checked > 0, "{before_the_tag}");
+            assert_eq!(checked, unchecked, "{before_the_tag}");
+        }
+    }
+
+    #[test]
+    fn a_bad_spot_before_a_tag_fails_the_analysis_with_the_read_error() {
+        let media = with_a_bad_spot(10_000);
+
+        let analysis = analyze_media(Box::new(media), Some("flac"), || false);
+
+        assert_eq!(
+            analysis,
+            Err(AnalysisError::Failed(LoadError::Io(io::ErrorKind::Other)))
+        );
+    }
+
+    #[test]
+    fn a_read_for_the_tag_that_fails_once_does_not_fail_a_load() {
+        let length = (flac().len() + id3v1().len()) as u64;
+        // Where the check reads the end of the file.
+        let end_of_the_file = length - 160..length;
+        let file = Cursor::new([flac(), id3v1()].concat());
+
+        let load = Source::open(
+            Box::new(BadSpot::new(file, end_of_the_file, 1)),
+            Some("flac"),
+        );
+
+        assert_eq!(load.err(), None);
+    }
+
+    /// A drive that fails to go back to the start of the file.
+    struct NoWayBack(Cursor<Vec<u8>>);
+
+    impl Read for NoWayBack {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Seek for NoWayBack {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            if to == SeekFrom::Start(0) {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            self.0.seek(to)
+        }
+    }
+
+    impl MediaSource for NoWayBack {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.0.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_drive_that_fails_to_go_back_after_the_check_fails_the_load() {
+        let file = NoWayBack(Cursor::new([flac(), id3v1()].concat()));
+
+        let load = Source::open(Box::new(file), Some("flac"));
+
+        assert_eq!(
+            load.err(),
+            Some(LoadError::Io(io::ErrorKind::ConnectionReset))
+        );
     }
 }

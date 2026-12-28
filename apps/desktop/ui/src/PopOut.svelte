@@ -1,9 +1,15 @@
 <script lang="ts">
-	import ModuleFrame from './modules/ModuleFrame.svelte';
+	import { onMount } from 'svelte';
+	import { HostStore } from './lib/store.svelte';
+	import ModuleWindow from './modules/ModuleWindow.svelte';
 
-	let { moduleId }: { moduleId: string } = $props();
+	let { windowId, moduleId }: { windowId: string; moduleId: string } = $props();
+
+	const store = new HostStore();
+
+	onMount(() => store.stayConnected());
 </script>
 
 <main class="relative h-screen w-screen overflow-clip bg-primary-900 text-primary-100">
-	<ModuleFrame {moduleId} />
+	<ModuleWindow {windowId} {moduleId} {store} />
 </main>

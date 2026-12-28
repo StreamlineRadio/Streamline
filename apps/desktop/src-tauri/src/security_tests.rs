@@ -169,11 +169,13 @@ fn popout_window_cannot_reach_the_layouts() {
     }
 }
 
-const DECK_COMMANDS: [&str; 7] = [
+const DECK_COMMANDS: [&str; 9] = [
     "deck_load",
     "deck_load_file",
     "deck_play",
     "deck_pause",
+    "deck_stop",
+    "deck_eject",
     "deck_seek",
     "deck_set_volume",
     "deck_fade_out",
@@ -229,9 +231,11 @@ fn only_the_main_window_reaches_the_library() {
         "library_stop_import",
         "library_entry_ids",
         "library_move",
+        "library_move_by_keys",
         "library_sort",
         "library_shuffle",
         "library_undo_sort",
+        "library_undo_songs",
         "library_remove",
         "library_check_add",
         "library_add_to",

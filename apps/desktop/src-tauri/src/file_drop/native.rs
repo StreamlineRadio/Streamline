@@ -1,14 +1,35 @@
-//! File drops on Linux and macOS, from Tauri's own drag-drop events. On Windows the page passes
-//! them on, see `webview2`.
+//! What the system says about file drags on Linux and macOS. On macOS it comes from Tauri's own
+//! drag-drop events, on Linux from GTK, see `webkitgtk`. On Windows the page passes them on, see
+//! `webview2`.
 
 use std::sync::Arc;
 
-use tauri::{DragDropEvent, Manager, Runtime, Window, WindowEvent};
+use tauri::DragDropEvent;
+#[cfg(any(target_os = "macos", test))]
+use tauri::{Manager, Runtime, Window, WindowEvent};
 
 use super::{DroppedFiles, files_and_folders};
+#[cfg(any(target_os = "macos", test))]
 use crate::lifecycle::MAIN_WINDOW;
 
 impl DroppedFiles {
+    /// What the system says about a drag over the main window. It calls the position physical, but
+    /// GTK and AppKit have already taken the scale of the screen out, so it is in CSS pixels.
+    pub(super) fn heard(self: &Arc<Self>, event: &DragDropEvent) {
+        match event {
+            DragDropEvent::Enter { paths, position } => {
+                self.enter(files_and_folders(paths), position.x, position.y);
+            }
+            DragDropEvent::Over { position } => self.over(position.x, position.y),
+            DragDropEvent::Leave => self.left(),
+            DragDropEvent::Drop { paths, position } => {
+                let paths = files_and_folders(paths);
+                self.dropped(paths, position.x, position.y, shift_held());
+            }
+            _ => {}
+        }
+    }
+
     /// The files are dragged over the window, at `x`, `y` in CSS pixels of it. What is dragged
     /// without a file or a folder in it never started a drag, so it doesn't move one either.
     fn over(&self, x: f64, y: f64) {
@@ -20,28 +41,14 @@ impl DroppedFiles {
     }
 }
 
-/// Tauri runs this on the main thread, before the webview can call back with one of the paths. It
-/// calls the position physical, but GTK and AppKit have already taken the scale of the screen out,
-/// so it is in CSS pixels.
+/// Tauri runs this on the main thread, before the webview can call back with one of the paths.
+#[cfg(any(target_os = "macos", test))]
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
         return;
     }
-    let WindowEvent::DragDrop(event) = event else {
-        return;
-    };
-    let dropped_files = window.state::<Arc<DroppedFiles>>();
-    match event {
-        DragDropEvent::Enter { paths, position } => {
-            dropped_files.enter(files_and_folders(paths), position.x, position.y);
-        }
-        DragDropEvent::Over { position } => dropped_files.over(position.x, position.y),
-        DragDropEvent::Leave => dropped_files.left(),
-        DragDropEvent::Drop { paths, position } => {
-            let paths = files_and_folders(paths);
-            dropped_files.dropped(paths, position.x, position.y, shift_held());
-        }
-        _ => {}
+    if let WindowEvent::DragDrop(event) = event {
+        window.state::<Arc<DroppedFiles>>().heard(event);
     }
 }
 

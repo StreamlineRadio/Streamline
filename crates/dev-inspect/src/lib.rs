@@ -14,7 +14,7 @@
 //! | `rpc` | `{command, args}` | what the app command answers, run on the main thread like the main webview's calls. An error after `RPC_TIMEOUT` |
 //! | `wait_for` | `{instance, interface, field, equals, timeoutMs}` | `{waitedMs}` |
 //! | `load_fixtures` | `{names}` | `{folder, files}`: copies in `FIXTURES_FOLDER` |
-//! | `eval` | `{script}` | null: runs in the main webview, no result |
+//! | `eval` | `{script, label?}` | what the script gives in the webview with this label (the main one when left out), as JSON, or null when it gives nothing or throws. An error after `EVAL_TIMEOUT` |
 //! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
@@ -22,7 +22,8 @@
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
 //! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |
 //! | `launch_requests` | | the files and links that second launches handed over and nothing has acted on yet, oldest first: needs `Hooks::launch_requests` |
-//! | `load_module_ui` | `{path}` | `{moduleId}`: needs `Hooks::load_module_ui`. The windows may load the web UI of the package at `path` from now on |
+//! | `load_module` | `{path}` | `{moduleId}`: needs `Hooks::load_module`. The package at `path` counts as installed until the app quits, so its module runs in its windows |
+//! | `crash_module` | `{windowId}` | null: needs `Hooks::crash_module`. The module in the window crashes. `windowId` can also be the id of a module without a window |
 //! | `pop_out_module` | `{instanceId, moduleId}` | null: needs `Hooks::pop_out_module`. Opens the module in a window of its own |
 //! | `set_on_air` | `{encoderId, onAir}` | null: reports the encoder as streaming or not, as a real encoder would |
 //! | `close_main_window` | | null: asks the main window to close, as its close button does |
@@ -72,6 +73,9 @@ const MAIN_WEBVIEW: &str = "main";
 /// would hang the quit, which waits for the DB writer, or freeze the UI for good.
 pub const MAX_STALL_MS: u64 = 60_000;
 
+/// How long a script of `eval` may take. The page can hang.
+const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Longer than the stalls the main thread may have queued, so a stall holds an `rpc` up without
 /// failing it. A command that also waits for the DB writer can still time out when both budgets
 /// are full, since it may then wait for both.
@@ -92,7 +96,8 @@ type SlowSinkHook = Box<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>
 type DragFilesHook = Box<dyn Fn(Vec<PathBuf>, WindowPosition) + Send + Sync>;
 type DropFilesHook = Box<dyn Fn(Vec<PathBuf>, Option<DropAt>) + Send + Sync>;
 type LaunchRequestsHook = Box<dyn Fn() -> Value + Send + Sync>;
-type LoadModuleUiHook = Box<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
+type LoadModuleHook = Box<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
+type CrashModuleHook = Box<dyn Fn(&str) + Send + Sync>;
 type PopOutModuleHook = Box<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// A place in the main window, in CSS pixels.
@@ -132,8 +137,10 @@ pub struct Hooks {
     pub drop_files: Option<DropFilesHook>,
     /// What second launches handed over, for `launch_requests`.
     pub launch_requests: Option<LaunchRequestsHook>,
-    /// Lets the webviews load the web UI of a package, and gives the id of its module.
-    pub load_module_ui: Option<LoadModuleUiHook>,
+    /// Takes a package as installed, and gives the id of its module.
+    pub load_module: Option<LoadModuleHook>,
+    /// Has the module in a window crash.
+    pub crash_module: Option<CrashModuleHook>,
     /// Opens a module, the second value, in a window of its own, for the instance in the first.
     pub pop_out_module: Option<PopOutModuleHook>,
 }
@@ -292,6 +299,7 @@ struct WaitFor {
 #[derive(Deserialize)]
 struct Eval {
     script: String,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -306,8 +314,14 @@ struct LoadFixtures {
 }
 
 #[derive(Deserialize)]
-struct LoadModuleUi {
+struct LoadModule {
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CrashModule {
+    window_id: String,
 }
 
 #[derive(Deserialize)]
@@ -499,13 +513,22 @@ impl<R: Runtime> Bridge<R> {
             "wait_for" => wait_for(&self.app.state::<Arc<Store>>(), parse(params)?),
             "load_fixtures" => self.load_fixtures(&parse::<LoadFixtures>(params)?.names),
             "eval" => {
-                let Eval { script } = parse(params)?;
+                let Eval { script, label } = parse(params)?;
+                let label = label.as_deref().unwrap_or(MAIN_WEBVIEW);
                 let window = self
                     .app
-                    .get_webview_window(MAIN_WEBVIEW)
-                    .ok_or("no main window")?;
-                window.eval(&script).map_err(|err| err.to_string())?;
-                Ok(Value::Null)
+                    .get_webview_window(label)
+                    .ok_or_else(|| format!("no {label} window"))?;
+                let (answer, answered) = mpsc::channel();
+                window
+                    .eval_with_callback(&script, move |value| {
+                        let _ = answer.send(value);
+                    })
+                    .map_err(|err| err.to_string())?;
+                let value = answered
+                    .recv_timeout(EVAL_TIMEOUT)
+                    .map_err(|_| "the page does not answer")?;
+                Ok(serde_json::from_str(&value).unwrap_or_default())
             }
             "stall_main_thread" => {
                 let stall = QueuedStall::queue(&self.main_thread_stalls, parse(params)?)?;
@@ -572,14 +595,24 @@ impl<R: Runtime> Bridge<R> {
                     .ok_or_else(|| missing_hook(method))?;
                 Ok(launch_requests())
             }
-            "load_module_ui" => {
-                let LoadModuleUi { path } = parse(params)?;
-                let load_module_ui = self
+            "load_module" => {
+                let LoadModule { path } = parse(params)?;
+                let load_module = self
                     .hooks
-                    .load_module_ui
+                    .load_module
                     .as_ref()
                     .ok_or_else(|| missing_hook(method))?;
-                Ok(json!({ "moduleId": load_module_ui(&path)? }))
+                Ok(json!({ "moduleId": load_module(&path)? }))
+            }
+            "crash_module" => {
+                let CrashModule { window_id } = parse(params)?;
+                let crash_module = self
+                    .hooks
+                    .crash_module
+                    .as_ref()
+                    .ok_or_else(|| missing_hook(method))?;
+                crash_module(&window_id);
+                Ok(Value::Null)
             }
             "pop_out_module" => {
                 let PopOutModule {
@@ -1178,13 +1211,15 @@ mod tests {
     }
 
     #[test]
-    fn eval_needs_the_main_window() {
+    fn eval_needs_the_main_window_or_the_one_it_names() {
         let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
 
         let response = client.call("eval", json!({"script": "1 + 1"}));
-
         assert_eq!(response["error"], "no main window");
+
+        let response = client.call("eval", json!({"script": "1 + 1", "label": "module-a"}));
+        assert_eq!(response["error"], "no module-a window");
     }
 
     #[test]
@@ -1731,10 +1766,10 @@ mod tests {
     }
 
     #[test]
-    fn module_uis_are_loaded_and_popped_out_by_their_hooks() {
+    fn modules_are_loaded_crashed_and_popped_out_by_their_hooks() {
         let popped_out = Arc::new(Mutex::new(Vec::new()));
         let hook_popped_out = Arc::clone(&popped_out);
-        let load_module_ui: LoadModuleUiHook = Box::new(|path| match path.to_str() {
+        let load_module: LoadModuleHook = Box::new(|path| match path.to_str() {
             Some("/a.slplugin") => Ok("com.alice.jingles".to_owned()),
             _ => Err("no such package".to_owned()),
         });
@@ -1743,21 +1778,30 @@ mod tests {
             hook_popped_out.lock().unwrap().push(window);
             Ok(())
         });
+        let crashed = Arc::new(Mutex::new(Vec::new()));
+        let hook_crashed = Arc::clone(&crashed);
+        let crash_module: CrashModuleHook = Box::new(move |window_id| {
+            hook_crashed.lock().unwrap().push(window_id.to_owned());
+        });
         let running = start_bridge_with(
             deck_store(),
             with_hooks(Hooks {
-                load_module_ui: Some(load_module_ui),
+                load_module: Some(load_module),
+                crash_module: Some(crash_module),
                 pop_out_module: Some(pop_out_module),
                 ..Hooks::default()
             }),
         );
         let mut client = Client::connect(running.data_dir.path());
 
-        let loaded = client.call("load_module_ui", json!({"path": "/a.slplugin"}));
-        let refused = client.call("load_module_ui", json!({"path": "/b.slplugin"}));
+        let loaded = client.call("load_module", json!({"path": "/a.slplugin"}));
+        let refused = client.call("load_module", json!({"path": "/b.slplugin"}));
         let window = json!({"instanceId": "jingles-1", "moduleId": "com.alice.jingles"});
         let opened = client.call("pop_out_module", window);
+        let ended = client.call("crash_module", json!({"windowId": "jingles-1"}));
 
+        assert_eq!(ended["result"], Value::Null);
+        assert_eq!(*crashed.lock().unwrap(), ["jingles-1"]);
         assert_eq!(loaded["result"], json!({"moduleId": "com.alice.jingles"}));
         assert_eq!(refused["error"], "no such package");
         assert_eq!(opened["result"], Value::Null);
@@ -1768,15 +1812,20 @@ mod tests {
     }
 
     #[test]
-    fn module_uis_are_an_error_where_the_app_has_no_hooks() {
+    fn modules_are_an_error_where_the_app_has_no_hooks() {
         let running = start_bridge(deck_store());
         let mut client = Client::connect(running.data_dir.path());
 
-        let loaded = client.call("load_module_ui", json!({"path": "/a.slplugin"}));
+        let loaded = client.call("load_module", json!({"path": "/a.slplugin"}));
         let window = json!({"instanceId": "a", "moduleId": "b"});
         let opened = client.call("pop_out_module", window);
+        let ended = client.call("crash_module", json!({"windowId": "a"}));
 
-        for (answer, method) in [(loaded, "load_module_ui"), (opened, "pop_out_module")] {
+        for (answer, method) in [
+            (loaded, "load_module"),
+            (opened, "pop_out_module"),
+            (ended, "crash_module"),
+        ] {
             assert_eq!(answer["error"], missing_hook(method));
         }
     }

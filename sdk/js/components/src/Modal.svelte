@@ -176,7 +176,7 @@
 					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 				</div>
 
-				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm">
+				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm" data-dialog-body>
 					{@render children()}
 				</div>
 

@@ -829,7 +829,6 @@ describe('the library in the app', () => {
 	it('sorts the whole list from the menu, and Undo puts the old order back, with nothing moving', async () => {
 		const order = await firstTitles(8);
 		const before = await places();
-		assert.deepEqual(await texts(`${STATUS} button`), []);
 
 		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
 		await clickText('[role="menuitem"]', 'Sort all');
@@ -875,6 +874,21 @@ describe('the library in the app', () => {
 			return titles.every((title, index) => title === order[index]);
 		});
 		await waitUntil('Undo to go', async () => (await texts(`${STATUS} button`)).length === 0);
+		assert.deepEqual(await places(), before);
+	});
+
+	it('keeps the size of its window when the pointer moves during a press on a menu that sticks out of it', async () => {
+		const before = await places();
+		await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+		const item = await waitUntil('the menu', () => middleOfText('[role="menuitem"]', 'Sort all'));
+		assert.ok(item.x > before.list.x + before.list.width, 'the item is over the window');
+
+		await app.ui.drag(item, { x: item.x + 40, y: item.y });
+
+		await waitUntil('the submenu', () => middleOfText('[role="menuitem"]', 'Shuffle'));
+		await app.ui.press(ESCAPE);
+		await app.ui.press(ESCAPE);
+		await waitUntil('the menu to close', async () => (await texts(MENU_ITEMS)).length === 0);
 		assert.deepEqual(await places(), before);
 	});
 
@@ -2555,17 +2569,17 @@ describe('the library in the app', () => {
 						assert.deepEqual(await columnPlaces(), treeBefore);
 					});
 
-					it('splits a merge without a song that was removed since, and says so with nothing moving', async () => {
+					it('splits a merge without a song that left the library since, and says so with nothing moving', async () => {
+						const extra = path.join(music, 'Extra.wav');
+						await writeFile(extra, silentWav(SHORT_SONG_SECONDS));
+						await add([extra]);
+						await waitUntil('Extra', async () => (await page('Extra', 0)).total === 1);
+						await addTo(await folderId('Week', 'tuesday'), 'Extra');
 						const placesBefore = await places();
 						await mergeAboveWeek();
-						const merged = await folderId('Tuesday');
-						const { items } = await app.inspect.call<Page>('rpc', {
-							command: 'library_page',
-							args: { folderId: merged, text: 'Angel', offset: 0 }
-						});
 						await app.inspect.call('rpc', {
-							command: 'library_remove',
-							args: { folderId: merged, entryIds: items.map(({ entryId }) => entryId) }
+							command: 'library_remove_from_library',
+							args: { folderId: ALL_MEDIA, entryIds: [await entryIdOf('Extra')] }
 						});
 						await waitForUndo(true);
 
@@ -2579,7 +2593,7 @@ describe('the library in the app', () => {
 								)
 							)
 						);
-						assert.deepEqual(await songsOf(await folderId('Week', 'tuesday')), ['Bravo']);
+						assert.deepEqual(await songsOf(await folderId('Week', 'tuesday')), ['Angel', 'Bravo']);
 						assert.deepEqual(await songsOf(await folderId('Tuesday')), ['Dub']);
 						assert.deepEqual(await places(), placesBefore);
 						await toastsAreInPlace(app.ui);

@@ -34,6 +34,8 @@ pub struct Decks {
 struct Following {
     /// True once the app quits.
     stopped: bool,
+    /// The user turned the Deck off, so its windows are away.
+    turned_off: bool,
     /// The ids of the Deck windows whose deck couldn't start. The store says so.
     not_started: Vec<String>,
 }
@@ -118,7 +120,8 @@ impl Decks {
         if following.stopped {
             return;
         }
-        let windows = deck_windows(self.layouts.active());
+        let layout = self.layouts.active().filter(|_| !following.turned_off);
+        let windows = deck_windows(layout);
         following.not_started.retain(|window_id| {
             let stays = windows.iter().any(|window| window.id == *window_id);
             if !stays {
@@ -180,6 +183,20 @@ impl Decks {
         for deck in leaving {
             deck.control.remove();
         }
+    }
+
+    /// While the Deck is off there are no decks: those there are stop as when their windows leave,
+    /// and the windows get new ones when it is on again. It blocks like `follow`.
+    pub fn set_enabled(&self, enabled: bool) {
+        lock(&self.following).turned_off = !enabled;
+        self.follow();
+    }
+
+    /// Whether a song plays on any deck.
+    pub fn is_playing(&self) -> bool {
+        lock(&self.open)
+            .iter()
+            .any(|deck| deck.control.is_playing())
     }
 
     /// Stops every deck, at quit. No deck starts after it.
@@ -268,8 +285,8 @@ pub(crate) mod tests {
     pub(crate) struct Rig {
         directory: tempfile::TempDir,
         database: PathBuf,
-        runtime: tokio::runtime::Runtime,
-        store: Arc<Store>,
+        pub(crate) runtime: tokio::runtime::Runtime,
+        pub(crate) store: Arc<Store>,
         pub(crate) layouts: Layouts,
         engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
@@ -427,17 +444,22 @@ pub(crate) mod tests {
             self.decks.ask_for_library()?.load_song(song_id)
         }
 
-        fn add_song(&self, path: &Path, title: &str) -> String {
+        pub(crate) fn add_song(&self, path: &Path, title: &str) -> String {
             add_song(&self.database, path, title)
         }
 
+        /// No song is looked up while this is held.
+        pub(crate) fn hold_the_library(&self) -> MutexGuard<'_, streamline_db::Connection> {
+            lock(&self.decks.shared.library)
+        }
+
         /// A song of 30 s named `name`, in the library.
-        fn long_library_song(&self, name: &str) -> String {
+        pub(crate) fn long_library_song(&self, name: &str) -> String {
             self.add_song(&long_song(self.directory.path(), name), name)
         }
 
         /// Loads a song of 30 s named `name` into the deck and plays it.
-        fn play_long_song(&self, instance: &str, name: &str) {
+        pub(crate) fn play_long_song(&self, instance: &str, name: &str) {
             self.drop_file(instance, &long_song(self.directory.path(), name), false)
                 .unwrap();
             self.wait_until_loaded(instance, name);
@@ -725,6 +747,32 @@ pub(crate) mod tests {
         assert!(!b.is_playing());
         std::thread::sleep(Duration::from_millis(100));
         assert!(rig.state("deck-b").is_empty(), "{:?}", rig.state("deck-b"));
+    }
+
+    #[test]
+    fn while_the_deck_is_off_no_window_has_one_and_after_that_they_are_empty() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A")]).unwrap();
+        assert!(!rig.decks.is_playing());
+        rig.play_long_song("deck-a", "stops");
+        assert!(rig.decks.is_playing());
+        let playing = rig.decks.deck("deck-a").unwrap();
+
+        rig.decks.set_enabled(false);
+
+        assert!(!rig.decks.is_playing());
+        assert!(!playing.is_playing());
+        assert!(rig.state("deck-a").is_empty());
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        assert_eq!(rig.decks.deck("deck-b").err(), Some(DeckError::NoDeck));
+        assert_eq!(rig.load_from_library("song").err(), Some(DeckError::NoDeck));
+
+        rig.decks.set_enabled(true);
+
+        for instance in ["deck-a", "deck-b"] {
+            let state = rig.wait_for(instance, "the deck", |state| !state.is_empty());
+            assert_eq!(state["currentSong"], Value::Null);
+        }
     }
 
     #[test]

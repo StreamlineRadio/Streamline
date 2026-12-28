@@ -11,9 +11,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use streamline_core::secrets::{SecretError, StreamServer};
-use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
+use tauri::{AppHandle, Runtime};
 use tokio::sync::oneshot;
 
+use crate::lifecycle::MAIN_WINDOW;
+use crate::system_message::{self, Strings};
 use crate::ui_messages;
 
 /// The longest name of a host in DNS. A longer text would push the buttons off the question.
@@ -102,107 +104,8 @@ pub struct NativeQuestion<R: Runtime>(pub AppHandle<R>);
 impl<R: Runtime> ServerQuestion for NativeQuestion<R> {
     fn show(&self, change: &PasswordMove) -> oneshot::Receiver<bool> {
         let strings = strings_for(&sys_locale::get_locales().collect::<Vec<_>>(), change);
-        let (sender, receiver) = oneshot::channel();
-        let app = self.0.clone();
-        let _ = self.0.run_on_main_thread(move || {
-            native::show(app.get_webview_window("main").as_ref(), strings, sender);
-        });
-        receiver
+        system_message::show(&self.0, Some(MAIN_WINDOW), strings)
     }
-}
-
-/// The message itself. No is the first button and the default, and every answer but a press of the
-/// other button is a no: a key the user meant for another window doesn't give the password away.
-///
-/// GTK is used directly, as `rfd`, and the dialog plugin with it, gives the same answer there for
-/// the second button as for a message that is closed.
-#[cfg(target_os = "linux")]
-mod native {
-    use std::cell::Cell;
-
-    use gtk::prelude::*;
-    use gtk::{ButtonsType, DialogFlags, MessageDialog, MessageType, ResponseType};
-
-    use super::{Runtime, Strings, WebviewWindow, oneshot};
-
-    const NO: ResponseType = ResponseType::Cancel;
-    const YES: ResponseType = ResponseType::Accept;
-
-    pub fn show<R: Runtime>(
-        window: Option<&WebviewWindow<R>>,
-        strings: Strings,
-        sender: oneshot::Sender<bool>,
-    ) {
-        let parent = window.and_then(|window| window.gtk_window().ok());
-        let message_box = MessageDialog::new(
-            parent.as_ref(),
-            DialogFlags::MODAL,
-            MessageType::Warning,
-            ButtonsType::None,
-            &strings.title,
-        );
-        message_box.set_title(&strings.title);
-        message_box.set_secondary_text(Some(&strings.message));
-        message_box.add_button(&strings.no, NO);
-        message_box.add_button(&strings.yes, YES);
-        message_box.set_default_response(NO);
-        let sender = Cell::new(Some(sender));
-        message_box.connect_response(move |message_box, response| {
-            if let Some(sender) = sender.take() {
-                let _ = sender.send(is_yes(response));
-                message_box.close();
-            }
-        });
-        message_box.show_all();
-    }
-
-    pub fn is_yes(response: ResponseType) -> bool {
-        response == YES
-    }
-}
-
-/// The message itself. No is the first button and so the default, and every answer but a press of
-/// the other button is a no: a key the user meant for another window doesn't give the password away.
-#[cfg(not(target_os = "linux"))]
-mod native {
-    use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
-
-    use super::{Runtime, Strings, WebviewWindow, oneshot};
-
-    pub fn show<R: Runtime>(
-        window: Option<&WebviewWindow<R>>,
-        strings: Strings,
-        sender: oneshot::Sender<bool>,
-    ) {
-        let mut message_box = AsyncMessageDialog::new()
-            .set_level(MessageLevel::Warning)
-            .set_title(&strings.title)
-            .set_description(&strings.message)
-            .set_buttons(buttons(&strings));
-        if let Some(window) = window {
-            message_box = message_box.set_parent(window);
-        }
-        let answer = message_box.show();
-        tauri::async_runtime::spawn(async move {
-            let _ = sender.send(is_yes(&strings, &answer.await));
-        });
-    }
-
-    pub fn buttons(strings: &Strings) -> MessageButtons {
-        MessageButtons::OkCancelCustom(strings.no.clone(), strings.yes.clone())
-    }
-
-    pub fn is_yes(strings: &Strings, answer: &MessageDialogResult) -> bool {
-        *answer == MessageDialogResult::Custom(strings.yes.clone())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Strings {
-    title: String,
-    message: String,
-    yes: String,
-    no: String,
 }
 
 /// `preferred` is the user's languages, best first.
@@ -599,45 +502,11 @@ mod tests {
         assert!(dutch.message.contains("onbeschermd"), "{}", dutch.message);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn only_a_press_of_the_yes_button_is_a_yes() {
-        use gtk::ResponseType;
-
-        assert!(native::is_yes(ResponseType::Accept));
-        for answer in [
-            ResponseType::Cancel,
-            ResponseType::DeleteEvent,
-            ResponseType::Close,
-            ResponseType::None,
-        ] {
-            assert!(!native::is_yes(answer), "{answer:?}");
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn only_a_press_of_the_yes_button_is_a_yes() {
-        use rfd::{MessageButtons, MessageDialogResult};
-
+    fn only_the_button_that_uses_the_password_is_the_yes_of_the_message() {
         let strings = english(&two_servers());
 
-        let MessageButtons::OkCancelCustom(first, second) = native::buttons(&strings) else {
-            panic!("the message has other buttons");
-        };
-
-        assert_eq!([&first, &second], ["Cancel", "Use the password"]);
-        assert!(native::is_yes(
-            &strings,
-            &MessageDialogResult::Custom(second)
-        ));
-        for answer in [
-            MessageDialogResult::Custom(first),
-            MessageDialogResult::Cancel,
-            MessageDialogResult::Ok,
-        ] {
-            assert!(!native::is_yes(&strings, &answer), "{answer:?}");
-        }
+        assert_eq!([strings.no, strings.yes], ["Cancel", "Use the password"]);
     }
 
     #[test]

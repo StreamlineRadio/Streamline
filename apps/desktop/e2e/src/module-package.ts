@@ -9,30 +9,52 @@ const VERSION = 20;
 /** The first day a zip can have, 1 January 1980. */
 const DATE = 0x21;
 
-/** A `.slplugin` of a module with a window: a zip that stores the files as they are. */
-export const packModule = (moduleId: string, ui: Record<string, string>): Buffer => {
+/** The smallest logic there is: a WebAssembly component with nothing in it, which starts and runs. */
+const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+
+/**
+ * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
+ * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
+ * and with their description, which can't have commands because the logic has none.
+ */
+export const packModule = (
+	moduleId: string,
+	ui: Record<string, string>,
+	controls: string[] = [],
+	brings: Record<string, string> = {}
+): Buffer => {
+	const requires = controls.map(
+		(name) => `
+[[requires]]
+interface = "${name}"
+access = "control"
+`
+	);
 	const manifest = `id = "${moduleId}"
 name = "E2E"
 version = "1.0.0"
 author = "E2E"
 hostApi = "^1.0.0"
 kind = "window"
+implements = ${JSON.stringify(Object.keys(brings))}
 
 [ui]
 defaultSize = { width = 480, height = 320 }
-`;
-	const files = Object.entries({
+${requires.join('')}`;
+	const files = Object.entries<string | Buffer>({
 		'manifest.toml': manifest,
-		// Nothing starts the logic of a module in the app yet.
-		'logic.wasm': 'none',
-		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]))
+		'logic.wasm': EMPTY_COMPONENT,
+		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
+		...Object.fromEntries(
+			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
+		)
 	});
 	const contents: Buffer[] = [];
 	const directory: Buffer[] = [];
 	let offset = 0;
 	for (const [name, content] of files) {
 		const nameBytes = Buffer.from(name);
-		const bytes = Buffer.from(content);
+		const bytes = typeof content === 'string' ? Buffer.from(content) : content;
 		// What the header of a file and its entry in the directory have in common.
 		const facts = Buffer.alloc(26);
 		facts.writeUInt16LE(VERSION, 0);

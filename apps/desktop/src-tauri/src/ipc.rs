@@ -3,6 +3,7 @@ use std::sync::Arc;
 use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
+use streamline_plugin_host::{ModuleState, ModuleSwitch};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
@@ -51,6 +52,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::deck::deck_load_file,
             crate::deck::deck_play,
             crate::deck::deck_pause,
+            crate::deck::deck_stop,
+            crate::deck::deck_eject,
             crate::deck::deck_seek,
             crate::deck::deck_set_volume,
             crate::deck::deck_fade_out,
@@ -59,7 +62,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::layout_list,
             crate::layouts::layout_load,
             crate::layouts::layout_active::<R>,
-            crate::layouts::layout_save,
+            crate::layouts::layout_save::<R>,
             crate::layouts::layout_update_instance::<R>,
             crate::layouts::layout_export,
             crate::layouts::layout_import,
@@ -73,10 +76,12 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_stop_import,
             crate::library::library_entry_ids,
             crate::library::library_move,
+            crate::library::library_move_by_keys,
             crate::library::library_sort,
             crate::library::library_shuffle,
             crate::library::library_copy,
             crate::library::library_undo_sort,
+            crate::library::library_undo_songs,
             crate::library::library_remove,
             crate::library::library_check_add,
             crate::library::library_add_to,
@@ -91,6 +96,10 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_locate,
             crate::library::library_delete_from_device,
             crate::module_commands::module_rpc::<R>,
+            crate::module_commands::module_set_enabled::<R>,
+            crate::module_commands::module_set_hidden::<R>,
+            crate::module_commands::module_load_again::<R>,
+            crate::module_commands::module_opening::<R>,
             crate::secrets::secret_store,
             crate::secrets::secret_server,
             crate::secrets::secret_use_for_server,
@@ -116,6 +125,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<HealthFrame>()
         .typ::<OpenDialog>()
         .typ::<OpenToast>()
+        .typ::<ModuleState>()
+        .typ::<ModuleSwitch>()
 }
 
 /// The origin the real webview reports. On Windows the webview serves the app over http.

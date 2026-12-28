@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod deck;
+mod deck_interface;
 mod decks;
 mod encoder_commands;
 mod encoder_configs;
@@ -14,12 +15,15 @@ mod layouts;
 mod library;
 mod lifecycle;
 mod module_commands;
+mod module_switches;
 mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+mod page_watch;
 mod plugin_discovery;
 mod plugins;
+mod process_usage;
 mod second_launch;
 mod secrets;
 #[cfg(test)]
@@ -30,6 +34,7 @@ mod server_question;
 mod settings;
 mod state;
 mod system;
+mod system_message;
 mod ui_messages;
 mod window_place;
 
@@ -67,15 +72,17 @@ use streamline_core::window_place::PlaceKeeper;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
-#[cfg(debug_assertions)]
-use streamline_plugin_host::UnpackCache;
-use streamline_plugin_host::{ModuleUis, Modules, ui_protocol};
+use streamline_plugin_api::interfaces;
+use streamline_plugin_host::{
+    InstalledPackage, LifecycleParts, ModuleLifecycle, ModuleUis, Modules, UnpackCache, ui_protocol,
+};
 use tauri::Manager;
 
 use crate::deck::DeckShared;
 use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
 use crate::file_drop::DroppedFiles;
+use crate::module_switches::ModuleSwitches;
 use crate::plugin_discovery::PluginDiscovery;
 use crate::window_place::MainWindowPlace;
 
@@ -98,7 +105,7 @@ fn main() {
     // process is gone.
     let instance = second_launch::claim_data_folder(&paths);
     #[cfg(target_os = "linux")]
-    graphics::keep_dmabuf_off(&paths.db());
+    graphics::set_webkit_variables(&paths.db());
     let log_guard = logging::init(&paths.logs())
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();
@@ -175,6 +182,25 @@ fn main() {
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
+    let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces::all()));
+    // Whoever starts and stops modules lets the webviews load their UI here.
+    let module_uis = Arc::new(ModuleUis::default());
+    let module_lifecycle = start_modules(
+        &lifecycle,
+        LifecycleParts {
+            store: Arc::clone(&store),
+            modules: Arc::clone(&modules),
+            uis: Arc::clone(&module_uis),
+            built_ins: plugin_discovery::bundled(),
+            cache: Arc::new(UnpackCache::new(paths.plugin_unpack_cache())),
+            tasks: runtime.handle().clone(),
+            db_writer: Arc::clone(&db_writer),
+            host_functions: Arc::new(|_| Ok(())),
+        },
+        &streamline_db::open(&paths.db()).expect("the database opens"),
+        &layouts,
+        &paths.plugins(),
+    );
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
     let health = Arc::new(Health::new(Arc::clone(&store)));
     health.set_pool(&background_pool);
@@ -234,6 +260,9 @@ fn main() {
             ),
         )
     });
+    if let Some(decks) = &decks {
+        deck_interface::provide(&modules, Arc::clone(decks));
+    }
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -246,8 +275,15 @@ fn main() {
             runtime.handle().clone(),
         ),
     );
+    let module_switches = Arc::new(ModuleSwitches::new(
+        Arc::clone(&module_lifecycle),
+        decks.clone(),
+        Arc::clone(&encoders),
+        audio_engine.clone(),
+        Arc::clone(&on_air),
+        Arc::clone(&dialogs),
+    ));
 
-    let modules = Arc::new(Modules::new(Arc::clone(&store), []));
     let plugin_discovery = PluginDiscovery::new(
         paths.clone(),
         plugin_discovery::bundled(),
@@ -259,8 +295,6 @@ fn main() {
     let launch_requests = Arc::new(LaunchRequests::default());
     let cache_dir = paths.cache();
     let media_origins = app_origins(context.config().build.dev_url.as_ref());
-    // Whoever starts and stops modules lets the webviews load their UI here.
-    let module_uis = Arc::new(ModuleUis::default());
     let builder = tauri::Builder::default()
         .plugin(plugins::opener())
         .plugin(plugins::dialog())
@@ -333,11 +367,14 @@ fn main() {
         .manage(main_window_place)
         .manage(library)
         .manage(modules)
+        .manage(module_lifecycle)
+        .manage(module_switches)
+        .manage(page_watch::OpeningWindows::default())
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             file_drop::on_window_event(window, event);
         })
         .setup(move |app| {
@@ -349,6 +386,7 @@ fn main() {
                 server_question::NativeQuestion(app.handle().clone()),
             ))));
             lifecycle::start(app, in_background)?;
+            page_watch::start(app.handle(), module_uis);
             second_launch::listen(&instance_at_start, app.handle(), move |handover| {
                 launch_requests_at_start.receive(&handover);
             })?;
@@ -361,11 +399,13 @@ fn main() {
             });
             #[cfg(debug_assertions)]
             {
-                let cache = UnpackCache::new(app.state::<AppPaths>().plugin_unpack_cache());
-                dev_inspect_hooks.load_module_ui = Some(Box::new(move |path| {
-                    module_ui::load_package(&module_uis, &cache, path)
-                        .map_err(|err| err.to_string())
+                let modules = Arc::clone(&app.state::<Arc<ModuleLifecycle>>());
+                let crashing_modules = Arc::clone(&modules);
+                dev_inspect_hooks.load_module = Some(Box::new(move |path| {
+                    module_ui::load_package(&modules, path).map_err(|err| err.to_string())
                 }));
+                dev_inspect_hooks.crash_module =
+                    Some(Box::new(move |window_id| crashing_modules.crash(window_id)));
                 let app_handle = app.handle().clone();
                 dev_inspect_hooks.pop_out_module = Some(Box::new(move |instance_id, module_id| {
                     module_ui::open_pop_out(&app_handle, instance_id, module_id)
@@ -400,11 +440,30 @@ fn stop_audio_at_quit(lifecycle: &Lifecycle, running_engine: Option<RunningEngin
     });
 }
 
-/// Starts the decks of the active layout, and stops them at quit with the modules, after the
-/// engine.
+/// Starts the installed plugins in the windows of the active layout, and ends whatever runs at quit.
+/// When the database can't tell which are installed there are none, so their windows don't wait.
+fn start_modules(
+    lifecycle: &Lifecycle,
+    parts: LifecycleParts,
+    db_reader: &streamline_db::Connection,
+    layouts: &Layouts,
+    plugins_folder: &Path,
+) -> Arc<ModuleLifecycle> {
+    let modules = ModuleLifecycle::new(parts, db_reader).expect("the module switches load");
+    module_switches::follow_layout(&modules, layouts);
+    let installed = InstalledPackage::list(db_reader, plugins_folder)
+        .inspect_err(|err| tracing::warn!(%err, "can't read the installed plugins"));
+    modules.installed(installed.unwrap_or_default());
+    lifecycle.on_shutdown(ShutdownStage::Modules, "modules", {
+        let modules = Arc::clone(&modules);
+        move || modules.shutdown()
+    });
+    modules
+}
+
+/// Stops the decks at quit with the modules, after the engine. `ModuleSwitches` starts them.
 fn start_decks(lifecycle: &Lifecycle, decks: Decks) -> Arc<Decks> {
     let decks = Arc::new(decks);
-    decks.follow();
     lifecycle.on_shutdown(ShutdownStage::Modules, "decks", {
         let decks = Arc::clone(&decks);
         move || decks.stop()

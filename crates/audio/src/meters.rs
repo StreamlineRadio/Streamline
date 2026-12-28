@@ -1,6 +1,7 @@
 //! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
 //! and of every metered node, and publishes the per-channel peak and true RMS of that window as
-//! live fields of the store, which reach the webview at most 30 times a second.
+//! live fields of the store, which reach the webview at most 30 times a second. A deck shows those
+//! of its player as its `level` too.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::playhead::DECK_INTERFACE;
 use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 
 pub const METERS_INTERFACE: &str = "streamline:meters@1";
@@ -34,7 +36,7 @@ struct Window {
 }
 
 /// What a meter shows: linear values per channel, `[left, right]`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Frame {
     peak: [f32; CHANNELS],
     rms_level: [f32; CHANNELS],
@@ -92,6 +94,29 @@ impl Meter {
             published: None,
         }
     }
+
+    fn push(&mut self, level: BlockLevel) {
+        self.window.push(level);
+        self.idle_frames = 0;
+    }
+
+    fn is_idle(&self) -> bool {
+        self.idle_frames == IDLE_FRAMES_BEFORE_SILENCE
+    }
+
+    /// What the meter shows from now on, when that changed.
+    fn changed(&mut self) -> Option<Frame> {
+        if self.is_idle() {
+            self.window.clear();
+        }
+        let frame = self.window.frame();
+        (self.published.replace(frame) != Some(frame)).then_some(frame)
+    }
+
+    /// Counts a frame of the fan-out, before the entries in it.
+    fn next_frame(&mut self) {
+        self.idle_frames = (self.idle_frames + 1).min(IDLE_FRAMES_BEFORE_SILENCE);
+    }
 }
 
 /// The instance of `METERS_INTERFACE` that holds the meter of `node`: its stable id, or
@@ -117,35 +142,58 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
     let mut meters = HashMap::from([(MASTER_NODE, Meter::new())]);
     move |entries| {
         for meter in meters.values_mut() {
-            meter.idle_frames = (meter.idle_frames + 1).min(IDLE_FRAMES_BEFORE_SILENCE);
+            meter.next_frame();
         }
         for entry in entries {
             let meter = meters.entry(entry.node).or_insert_with(Meter::new);
-            meter.window.push(entry.level);
-            meter.idle_frames = 0;
+            meter.push(entry.level);
         }
         meters.retain(|&node, meter| {
-            let gone = node != MASTER_NODE && meter.idle_frames == IDLE_FRAMES_BEFORE_SILENCE;
+            let gone = node != MASTER_NODE && meter.is_idle();
             if gone {
                 store.remove(&meter_instance(node), METERS_INTERFACE);
             }
             !gone
         });
         for (&node, meter) in &mut meters {
-            if meter.idle_frames == IDLE_FRAMES_BEFORE_SILENCE {
-                meter.window.clear();
-            }
-            let frame = meter.window.frame();
-            if meter.published == Some(frame) {
+            let Some(frame) = meter.changed() else {
                 continue;
-            }
-            meter.published = Some(frame);
+            };
             let mut changes = Map::new();
             changes.insert("peak".into(), json!(frame.peak));
             changes.insert("rms".into(), json!(frame.rms_level));
             if let Err(err) = store.publish(&meter_instance(node), METERS_INTERFACE, changes) {
                 tracing::error!(?err, node, "a meter was not published");
             }
+        }
+    }
+}
+
+/// A consumer for `FanOut::start`, for the player `node` of the deck `instance`. Publishes what its
+/// meter shows as the live field `level`, on `DECK_INTERFACE`, from the first sound on. Modules can
+/// read a deck, and not the meters of the app.
+pub fn level_publisher(
+    store: Arc<Store>,
+    instance: impl Into<String>,
+    node: u32,
+) -> impl FnMut(&[LevelEntry]) + Send + 'static {
+    let instance = instance.into();
+    let mut meter = Meter {
+        published: Some(Frame::default()),
+        ..Meter::new()
+    };
+    move |entries| {
+        meter.next_frame();
+        for entry in entries.iter().filter(|entry| entry.node == node) {
+            meter.push(entry.level);
+        }
+        let Some(frame) = meter.changed() else {
+            return;
+        };
+        let level = json!({"peak": frame.peak, "rms": frame.rms_level});
+        let changes = Map::from_iter([("level".to_owned(), level)]);
+        if let Err(err) = store.publish(&instance, DECK_INTERFACE, changes) {
+            tracing::error!(?err, instance, "the level of a deck was not published");
         }
     }
 }
@@ -364,6 +412,44 @@ mod tests {
         assert_reading(&values, &meter_instance(3), "peak", [0.25, 0.125]);
         assert_reading(&values, &meter_instance(3), "rms", [0.25, 0.125]);
         assert_reading(&values, &meter_instance(MASTER_NODE), "peak", [0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_deck_shows_the_level_of_its_own_player_until_that_falls_silent() {
+        let store = Arc::new(Store::new(1));
+        store.register_interface(DECK_INTERFACE, streamline_plugin_api::interfaces::deck());
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut publish = level_publisher(store, "deck-a", 3);
+        let levels = |subscription: &Subscription| -> Vec<serde_json::Value> {
+            live_values(subscription)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|live| {
+                    assert_eq!((&*live.instance, &*live.field), ("deck-a", "level"));
+                    live.value
+                })
+                .collect()
+        };
+
+        publish(&full_window_of(3, 0.0, 0.0));
+        assert!(levels(&subscription).is_empty());
+
+        let mut entries = full_window_of(3, 0.5, 0.25);
+        entries.extend(full_window_of(4, 1.0, 1.0));
+        entries.extend(full_window_of(MASTER_NODE, 1.0, 1.0));
+        publish(&entries);
+        assert_eq!(
+            levels(&subscription),
+            [json!({"peak": [0.5, 0.25], "rms": [0.5, 0.25]})]
+        );
+
+        for _ in 0..IDLE_FRAMES_BEFORE_SILENCE {
+            publish(&[entry(4, 1.0, 1.0)]);
+        }
+        assert_eq!(
+            levels(&subscription),
+            [json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]})]
+        );
     }
 
     #[test]

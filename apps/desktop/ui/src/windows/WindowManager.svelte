@@ -12,13 +12,19 @@
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
 	import WindowDialogs from './WindowDialogs.svelte';
-	import { shownSettings, type WindowSaves, type WindowSetting } from './window-settings';
+	import {
+		shownSettings,
+		type SettingValue,
+		type WindowSaves,
+		type WindowSetting
+	} from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
 
 	let {
 		content,
 		windowSettings,
+		isShown = () => true,
 		snapWindows = true
 	}: {
 		/**
@@ -29,18 +35,24 @@
 		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
 		/** The settings of the module of a window. A window without any gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
+		/** Whether a window is on screen. One that comes back has its place and size again. */
+		isShown?: (moduleWindow: ModuleInstance) => boolean;
 		snapWindows?: boolean;
 	} = $props();
 
-	const model = new WindowModel();
+	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
 	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
 
-	/** The toasts of a window go with it. */
-	const forgetToastsWhenGone = (windowId: string) => () => () => windowToasts.forget(windowId);
-
 	/** The windows whose settings are open. */
 	const settingsOpenIn = new SvelteSet<string>();
+
+	/** The toasts and the settings of a window go with it, and so does the focus. */
+	const forgetWhenGone = (windowId: string) => () => () => {
+		windowToasts.forget(windowId);
+		settingsOpenIn.delete(windowId);
+		if (focusedId === windowId) focusedId = undefined;
+	};
 
 	function declaredSettings(moduleWindow: ModuleInstance) {
 		const declared = windowSettings?.(moduleWindow);
@@ -66,10 +78,10 @@
 		moduleWindow: ModuleInstance,
 		declared: WindowSetting[],
 		key: string,
-		value: boolean
+		value: SettingValue
 	) {
 		return declared.find((setting) => setting.key === key)?.shared
-			? model.saveSingletonSetting(key as SettingKey, value)
+			? model.saveSingletonSetting(key as SettingKey, value as boolean)
 			: model.saveSettings([moduleWindow.id], { [key]: value });
 	}
 
@@ -88,8 +100,7 @@
 		};
 	}
 
-	const windowKeys = (declared: WindowSetting[]) =>
-		declared.filter((setting) => !setting.shared).map(({ key }) => key);
+	const ofWindow = (declared: WindowSetting[]) => declared.filter((setting) => !setting.shared);
 
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
@@ -132,7 +143,7 @@
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >
-	{#each model.windows as moduleWindow (moduleWindow.id)}
+	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = windowTitle(moduleWindow)}
@@ -156,7 +167,7 @@
 					model.resizeBy(moduleWindow.id, delta, snapWindows && !bypassSnap ? edges : undefined),
 				onEnd: () => model.endGesture(moduleWindow.id)
 			})}
-			{@attach forgetToastsWhenGone(moduleWindow.id)}
+			{@attach forgetWhenGone(moduleWindow.id)}
 		>
 			<WindowDialogs
 				layer={dialogLayer}
@@ -214,8 +225,8 @@
 						settings={shownIn(moduleWindow, declared)}
 						onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
 						onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
-						onmakedefault={() => model.makeDefault(moduleWindow.id, windowKeys(declared), false)}
-						onuseforall={() => model.makeDefault(moduleWindow.id, windowKeys(declared), true)}
+						onmakedefault={() => model.makeDefault(moduleWindow.id, ofWindow(declared), false)}
+						onuseforall={() => model.makeDefault(moduleWindow.id, ofWindow(declared), true)}
 						onclose={() => settingsOpenIn.delete(moduleWindow.id)}
 					/>
 				{/if}

@@ -31,7 +31,10 @@ const LIBRARY = '[data-window-id="library"]';
 const SEARCH = `${LIBRARY} input[type="search"]`;
 const ENCODERS = '[data-window-id="streamline.encoders"]';
 const DIALOG = '[role="dialog"]';
-const PLACES = [DECK, LIBRARY, SEARCH, ENCODERS, '[role="menubar"]', 'main > div'];
+/** Places that take no text. */
+const PLACES = [DECK, LIBRARY, ENCODERS, '[role="menubar"]', 'main > div'];
+/** Text fields, in a window of the app and in one of its dialogs. */
+const DIALOG_FIELD = `${DIALOG} input`;
 
 describe('what would take the real app away from its own page', () => {
 	let app: RunningApp;
@@ -135,32 +138,39 @@ describe('what would take the real app away from its own page', () => {
 		server.close();
 	});
 
-	const assertRefusesDropsOn = async (place: string) => {
-		const drags = {
-			link: {
-				'text/plain': elsewhere,
-				'text/html': `<a href="${elsewhere}">a link</a>`,
-				'text/uri-list': elsewhere
-			},
-			image: { 'text/plain': elsewhere, 'text/html': `<img src="${elsewhere}">` },
-			text: { 'text/plain': 'some text' }
-		};
-		for (const [what, data] of Object.entries(drags)) {
-			assert.deepEqual(
-				await refusedSteps(place, data),
-				['dragenter', 'dragover', 'drop'],
-				`${what} on ${place}`
-			);
+	/** What another program drags, by what it is. */
+	const dragsOfOtherPrograms = () => ({
+		link: {
+			'text/plain': elsewhere,
+			'text/html': `<a href="${elsewhere}">a link</a>`,
+			'text/uri-list': elsewhere
+		},
+		image: { 'text/plain': elsewhere, 'text/html': `<img src="${elsewhere}">` },
+		text: { 'text/plain': 'some text' }
+	});
+
+	const assertDropsOn = async (place: string, refused: string[]) => {
+		for (const [what, data] of Object.entries(dragsOfOtherPrograms())) {
+			assert.deepEqual(await refusedSteps(place, data), refused, `${what} on ${place}`);
 		}
 	};
+	const assertRefusesDropsOn = (place: string) =>
+		assertDropsOn(place, ['dragenter', 'dragover', 'drop']);
+	const assertLeavesDropsTo = (place: string) => assertDropsOn(place, []);
 
-	it('refuses a link, an image and text of another program everywhere in the window', async () => {
+	it('refuses a link, an image and text of another program outside text fields', async () => {
 		for (const place of PLACES) await assertRefusesDropsOn(place);
 
 		await assertStillHere();
 	});
 
-	it('refuses them on an open dialog', async () => {
+	it('leaves them to a text field, which takes them as text', async () => {
+		await assertLeavesDropsTo(SEARCH);
+
+		await assertStillHere();
+	});
+
+	it('refuses them on an open dialog, but not in its text fields', async () => {
 		await run(
 			`[...document.querySelectorAll(arguments[0] + ' button')]
 				.find((button) => /add/i.test(button.title || button.textContent)).click();`,
@@ -171,15 +181,20 @@ describe('what would take the real app away from its own page', () => {
 		);
 
 		await assertRefusesDropsOn(DIALOG);
+		await assertLeavesDropsTo(DIALOG_FIELD);
 
 		await assertStillHere();
 	});
 
-	it('leaves the files of a file manager to the host', LINUX_ONLY, async () => {
-		const files = { 'text/uri-list': 'file:///music/song.mp3', 'text/html': '' };
+	it(
+		'leaves the files of a file manager to the host, also in a text field',
+		LINUX_ONLY,
+		async () => {
+			const files = { 'text/uri-list': 'file:///music/song.mp3', 'text/html': '' };
 
-		assert.deepEqual(await refusedSteps(DECK, files), []);
-	});
+			for (const place of [DECK, SEARCH]) assert.deepEqual(await refusedSteps(place, files), []);
+		}
+	);
 
 	for (const [what, script, refusal] of [
 		['a script that sets the address', 'location.href = address;', REFUSED_PAGE],

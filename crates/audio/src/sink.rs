@@ -4,8 +4,8 @@
 //! sink, and its device is the clock. `Engine::output_sink` hands out the control side.
 
 use std::mem;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
@@ -96,21 +96,64 @@ pub(crate) struct SinkControl {
     volume: OutputVolume,
 }
 
-/// The volume of what the device plays, as linear gain from 0.0 to 1.0. Setting it never locks,
-/// so it never waits for a device that opens, and the device gets it within 10 ms. A clone sets
-/// the same volume. The encoders don't get it.
+/// The volume of what the device plays, as linear gain from 0.0 to 1.0. Setting it never waits for
+/// a device that opens, and the device gets it within 10 ms. A clone sets the same volume. The
+/// encoders don't get it.
 #[derive(Clone)]
-pub struct OutputVolume(ParameterHandle);
+pub struct OutputVolume {
+    played: ParameterHandle,
+    /// Held for no longer than it takes to set `played`. The render thread never locks it.
+    chosen: Arc<Mutex<ChosenVolume>>,
+}
+
+struct ChosenVolume {
+    volume: f32,
+    is_silenced: bool,
+}
 
 impl OutputVolume {
-    /// Anything outside 0.0 to 1.0 is clamped.
-    pub fn set(&self, volume: f32) {
-        self.0.set(volume.clamp(0.0, 1.0));
+    fn new(played: ParameterHandle) -> Self {
+        let chosen = ChosenVolume {
+            volume: played.target(),
+            is_silenced: false,
+        };
+        OutputVolume {
+            played,
+            chosen: Arc::new(Mutex::new(chosen)),
+        }
     }
 
-    /// The volume set last.
+    /// Anything outside 0.0 to 1.0 is clamped.
+    pub fn set(&self, volume: f32) {
+        if !volume.is_nan() {
+            let mut chosen = self.lock();
+            chosen.volume = volume.clamp(0.0, 1.0);
+            self.play(&chosen);
+        }
+    }
+
+    /// The volume set last, also while it is silenced.
     pub fn get(&self) -> f32 {
-        self.0.target()
+        self.lock().volume
+    }
+
+    /// Silences the device and nothing else. After that it plays at the volume set last.
+    pub fn silence(&self, is_silenced: bool) {
+        let mut chosen = self.lock();
+        chosen.is_silenced = is_silenced;
+        self.play(&chosen);
+    }
+
+    fn play(&self, chosen: &ChosenVolume) {
+        self.played.set(if chosen.is_silenced {
+            0.0
+        } else {
+            chosen.volume
+        });
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ChosenVolume> {
+        self.chosen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -124,7 +167,7 @@ pub(crate) fn sink_link() -> (SinkControl, SinkFeed) {
             writers: writers_producer,
             retired: retired_consumer,
             counters: Arc::clone(&counters),
-            volume: OutputVolume(volume_handle),
+            volume: OutputVolume::new(volume_handle),
         },
         SinkFeed {
             writers: writers_consumer,
@@ -484,6 +527,28 @@ mod tests {
         let heard = take_all(&mut ring);
         assert!(heard.iter().all(|sample| *sample <= 0.5));
         assert_eq!(heard[heard.len() - 1], 0.0);
+    }
+
+    #[test]
+    fn a_silenced_device_plays_nothing_and_keeps_the_volume_for_later() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link();
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        let mut last_sample = || {
+            for _ in 0..3 {
+                feed.push(&filled(1.0));
+            }
+            *take_all(&mut ring).last().unwrap()
+        };
+
+        control.volume.silence(true);
+        assert_eq!(last_sample(), 0.0);
+        control.volume.set(0.5);
+        assert_eq!(last_sample(), 0.0);
+        assert_eq!(control.volume.get(), 0.5);
+        control.volume.silence(false);
+        assert_eq!(last_sample(), 0.5);
     }
 
     #[test]

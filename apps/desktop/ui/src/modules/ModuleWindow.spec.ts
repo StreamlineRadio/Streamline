@@ -1,0 +1,280 @@
+import { clearMocks, mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ModuleState, StopReason, StoreUpdate } from '../lib/bindings';
+import { HostStore } from '../lib/store.svelte';
+import type { PageMessage } from '../module-page/page-message';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
+import ModuleWindow from './ModuleWindow.svelte';
+
+const { moduleLoadAgain, moduleOpening, storeAck, storeSubscribe } = vi.hoisted(() => ({
+	moduleLoadAgain: vi.fn(),
+	moduleOpening: vi.fn(),
+	storeAck: vi.fn(),
+	storeSubscribe: vi.fn()
+}));
+
+vi.mock('../lib/bindings', () => ({
+	commands: { moduleLoadAgain, moduleOpening, storeAck, storeSubscribe }
+}));
+
+const MODULE_ID = 'com.alice.jingles';
+
+async function renderWindow(first: Partial<ModuleState> = {}) {
+	const store = new HostStore();
+	await store.connect();
+	const { onmessage } = storeSubscribe.mock.calls[0][0] as {
+		onmessage: (update: StoreUpdate) => void;
+	};
+	const becomes = async (state: Partial<ModuleState>) => {
+		const entry = { instance: 'jingles-1', interface: 'streamline:module@1' };
+		const run = state.status === 'running' ? 1 : null;
+		const full = {
+			moduleId: MODULE_ID,
+			available: false,
+			stopReason: null,
+			interface: null,
+			otherModule: null,
+			run,
+			name: null,
+			...state
+		};
+		onmessage({
+			messages: [{ kind: 'snapshot', epoch: 1, seq: 0, entries: [{ ...entry, state: full }] }],
+			live: []
+		} as unknown as StoreUpdate);
+		// The frame opens once the host knows of it.
+		for (let i = 0; i < 10; i++) await tick();
+	};
+	await becomes(first);
+	const { container } = render(ModuleWindow, {
+		windowId: 'jingles-1',
+		moduleId: MODULE_ID,
+		store,
+		resizable: true
+	});
+	for (let i = 0; i < 10; i++) await tick();
+	return { container, becomes };
+}
+
+const frame = () => screen.queryByTitle(MODULE_ID);
+const loadAgain = () => screen.queryByRole('button', { name: 'Load again' });
+const crashed: Partial<ModuleState> = { status: 'stopped', stopReason: 'crashed' };
+
+describe('ModuleWindow', () => {
+	beforeEach(() => {
+		mockIPC(() => undefined);
+		mockConvertFileSrc('linux');
+		moduleLoadAgain.mockReset().mockResolvedValue(null);
+		moduleOpening.mockReset().mockResolvedValue(null);
+		storeAck.mockReset().mockResolvedValue(null);
+		storeSubscribe.mockReset().mockResolvedValue(null);
+	});
+
+	afterEach(() => {
+		clearMocks();
+		overwriteGetLocale(() => 'en');
+	});
+
+	it('opens the page of the module once it runs, and says until then that it is loading', async () => {
+		const { container, becomes } = await renderWindow({ status: 'starting' });
+		expect(frame()).not.toBeInTheDocument();
+		const loading = screen.getByText('Loading the module…');
+		expect(container.querySelector('[data-resize-edge]')).toBeInTheDocument();
+
+		await becomes({ status: 'running', available: true });
+
+		expect(frame()).toBeInTheDocument();
+		expect(screen.getByText('Loading the module…')).toBe(loading);
+	});
+
+	it('closes the page of a module that crashed, and loads it again when the user says so', async () => {
+		const { becomes } = await renderWindow({ status: 'running', available: true });
+		expect(loadAgain()).not.toBeInTheDocument();
+
+		await becomes(crashed);
+		expect(frame()).not.toBeInTheDocument();
+		expect(screen.getByRole('status')).toHaveTextContent('This module crashed and has stopped.');
+		await fireEvent.click(loadAgain() as HTMLElement);
+		expect(moduleLoadAgain).toHaveBeenCalledExactlyOnceWith('jingles-1');
+
+		await becomes({ status: 'starting' });
+		expect(loadAgain()).not.toBeInTheDocument();
+		await becomes({ status: 'running', available: true });
+		expect(frame()).toBeInTheDocument();
+	});
+
+	/** What the page of the module in the frame says to the window around it. */
+	const says = async (event: PageMessage['event'], moduleId = MODULE_ID) => {
+		const source = (frame() as HTMLIFrameElement).contentWindow;
+		window.dispatchEvent(new MessageEvent('message', { source, data: { moduleId, event } }));
+		await tick();
+	};
+
+	/** With and without the state in between, which the app skips when both come in one update. */
+	describe.each([true, false])('that runs again, after a start it saw: %s', (sawTheStart) => {
+		const runsAgain = async (becomes: Awaited<ReturnType<typeof renderWindow>>['becomes']) => {
+			if (sawTheStart) await becomes({ status: 'starting' });
+			await becomes({ status: 'running', available: true, run: 2 });
+		};
+
+		it('opens the page again, and says that it is loading', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			const first = frame();
+			await says('opened');
+			await says('loaded');
+			expect(first).not.toHaveClass('invisible');
+
+			await runsAgain(becomes);
+
+			expect(frame()).toBeInTheDocument();
+			expect(frame()).not.toBe(first);
+			expect(frame()).toHaveClass('invisible');
+			expect(screen.getByText('Loading the module…')).toBeInTheDocument();
+		});
+
+		it('says so when the new page does not open', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			await says('opened');
+			await says('loaded');
+
+			await runsAgain(becomes);
+			await fireEvent.load(frame() as HTMLElement);
+
+			expect(screen.getByRole('status')).toHaveTextContent("This module can't be loaded.");
+		});
+
+		it('gets a frame again after it had taken the page of another module', async () => {
+			const { becomes } = await renderWindow({ status: 'running', available: true });
+			await says('opened', 'com.bob.other');
+			expect(frame()).not.toBeInTheDocument();
+
+			await runsAgain(becomes);
+
+			expect(frame()).toBeInTheDocument();
+			expect(screen.getByText('Loading the module…')).toBeInTheDocument();
+		});
+	});
+
+	it.each<[StopReason, string]>([
+		['hung', 'This module stopped responding, so it was stopped.'],
+		['flooded', 'This module asked for more than Streamline can handle, so it was stopped.'],
+		[
+			'suspected',
+			"One of your modules made Streamline hang or used too much memory. It isn't clear which one, so this one was stopped too."
+		],
+		[
+			'changed',
+			"The file of this module isn't the one that was installed, so the module wasn't started."
+		],
+		['failed', "This module can't be loaded."],
+		[
+			'untested',
+			"This module was never tested with this version of Streamline, and it can't be loaded."
+		]
+	])('says why a module stopped: %s', async (stopReason, message) => {
+		await renderWindow({ status: 'stopped', stopReason });
+
+		expect(screen.getByRole('status')).toHaveTextContent(message);
+		expect(loadAgain()).toBeInTheDocument();
+	});
+
+	const missing: Partial<ModuleState> = {
+		status: 'stopped',
+		stopReason: 'notInstalled',
+		name: { en: 'Jingles', nl: 'Deuntjes' }
+	};
+
+	it('keeps a placeholder for a module that is not installed, with its name and id', async () => {
+		await renderWindow(missing);
+
+		const placeholder = screen.getByRole('status');
+		expect(placeholder).toHaveTextContent("This module isn't installed.");
+		expect(screen.getByText('Jingles')).toBeInTheDocument();
+		expect(screen.getByText(MODULE_ID)).toBeInTheDocument();
+		expect(placeholder).toContainElement(screen.getByText(MODULE_ID));
+		expect(screen.queryByRole('button')).not.toBeInTheDocument();
+		expect(frame()).not.toBeInTheDocument();
+	});
+
+	it('shows the name of such a module in the language of the app', async () => {
+		overwriteGetLocale(() => 'nl');
+		await renderWindow(missing);
+
+		expect(screen.getByRole('status')).toHaveTextContent('Deze module is niet geïnstalleerd.');
+		expect(screen.getByText('Deuntjes')).toBeInTheDocument();
+	});
+
+	it('shows the English name when the module has none in the language of the app', async () => {
+		overwriteGetLocale(() => 'nl');
+		await renderWindow({ ...missing, name: { en: 'Jingles' } });
+
+		expect(screen.getByText('Jingles')).toBeInTheDocument();
+	});
+
+	it('shows the id alone for a module whose name was never read', async () => {
+		await renderWindow({ ...missing, name: null });
+
+		expect(screen.getByRole('status')).toHaveTextContent(
+			`This module isn't installed. ${MODULE_ID}`
+		);
+	});
+
+	it('can be reached with the keyboard, to scroll it in a small window', async () => {
+		await renderWindow(missing);
+
+		const placeholder = screen.getByRole('group', { name: "This module isn't installed." });
+		placeholder.focus();
+
+		expect(placeholder).toHaveFocus();
+	});
+
+	it('runs the module in the same window once it is installed again', async () => {
+		const { becomes } = await renderWindow(missing);
+
+		await becomes({ status: 'running', available: true });
+
+		expect(frame()).toBeInTheDocument();
+		expect(screen.queryByText(MODULE_ID)).not.toBeInTheDocument();
+		expect(screen.queryByRole('group')).not.toBeInTheDocument();
+	});
+
+	it.each<[Partial<ModuleState>, string]>([
+		[
+			{ stopReason: 'interfaceMissing', interface: 'com.alice:playlist@1' },
+			'This module needs a module that offers com.alice:playlist@1. There is none now that can run. This module starts by itself once there is one.'
+		],
+		[
+			{
+				stopReason: 'interfaceClash',
+				interface: 'com.alice:playlist@1',
+				otherModule: 'com.alice.setlist'
+			},
+			"This module can't run next to com.alice.setlist: they have different versions of com.alice:playlist@1."
+		],
+		[
+			{ stopReason: 'appTooOld', interface: 'streamline:deck@2' },
+			"This module needs streamline:deck@2. This version of Streamline doesn't have it, a newer one may."
+		]
+	])('keeps a placeholder without "Load again" when that is no use: %o', async (state, message) => {
+		const { becomes } = await renderWindow({ status: 'stopped', ...state });
+
+		const placeholder = screen.getByRole('group', { name: message });
+		expect(within(placeholder).getByRole('status')).toHaveTextContent(message);
+		expect(screen.queryByRole('button')).not.toBeInTheDocument();
+		expect(frame()).not.toBeInTheDocument();
+
+		await becomes({ status: 'running', available: true });
+		expect(frame()).toBeInTheDocument();
+		expect(screen.queryByRole('group')).not.toBeInTheDocument();
+	});
+
+	it('speaks the language of the app', async () => {
+		overwriteGetLocale(() => 'nl');
+		await renderWindow(crashed);
+
+		expect(screen.getByRole('status')).toHaveTextContent('Deze module is gecrasht en gestopt.');
+		expect(screen.getByRole('button', { name: 'Opnieuw laden' })).toBeInTheDocument();
+	});
+});

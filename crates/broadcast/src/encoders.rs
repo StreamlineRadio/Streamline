@@ -350,6 +350,8 @@ struct Running {
     /// Tells a stream that ended apart from a newer one with the same encoder id.
     next_run: u64,
     quitting: bool,
+    /// The user turned the Encoders off.
+    turned_off: bool,
 }
 
 impl Running {
@@ -512,6 +514,10 @@ impl Encoders {
         if running.quitting {
             return Err(EncoderError::Quitting);
         }
+        if running.turned_off {
+            // To the caller it is an encoder that was stopped before it had its password.
+            return Ok(());
+        }
         let entered_password = login.as_ref().and_then(|(server, entered)| match entered {
             Some(entered) => Some(entered.password.clone()),
             None => self.entered_password(encoder_id, server),
@@ -612,9 +618,23 @@ impl Encoders {
     /// At quit: stops every encoder, and refuses to start another. It waits for the files of the
     /// recordings together, once everything is stopped, so a disk that hangs holds up no stream.
     pub fn stop_all(&self) {
+        self.stop_every(|running| running.quitting = true);
+    }
+
+    /// While the Encoders are off none runs, and one that is asked to start is stopped at once.
+    pub fn set_enabled(&self, enabled: bool) {
+        if enabled {
+            self.lock().turned_off = false;
+        } else {
+            self.stop_every(|running| running.turned_off = true);
+        }
+    }
+
+    /// `refuse_starts` runs under the lock of the stops, so no start slips in between.
+    fn stop_every(&self, refuse_starts: impl FnOnce(&mut Running)) {
         let stopped: Vec<_> = {
             let mut running = self.lock();
-            running.quitting = true;
+            refuse_starts(&mut running);
             let encoder_ids: Vec<_> = running.encoders.keys().cloned().collect();
             encoder_ids
                 .into_iter()
@@ -2023,6 +2043,34 @@ mod tests {
         assert_eq!(
             host.start(config(port, "/live")),
             Err(EncoderError::Quitting)
+        );
+    }
+
+    #[test]
+    fn while_the_encoders_are_off_none_runs_and_after_that_they_start_again() {
+        let host = host();
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
+        host.start(config(port, "/live")).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        source.read(4);
+
+        host.encoders.set_enabled(false);
+
+        assert!(source.hung_up());
+        assert_eq!(status(&host.store, "main")["state"], "stopped");
+        assert!(!host.on_air.is_on_air());
+        assert_eq!(
+            host.start_and_wait(config(port, "/live"), None),
+            Ok(json!(false))
+        );
+        assert!(!host.encoders.is_running("main"));
+
+        host.encoders.set_enabled(true);
+
+        assert_eq!(
+            host.start_and_wait(config(port, "/live"), None),
+            Ok(json!(true))
         );
     }
 

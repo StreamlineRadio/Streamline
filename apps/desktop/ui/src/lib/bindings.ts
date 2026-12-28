@@ -55,11 +55,18 @@ export const commands = {
 	/** Plays the song. While a song loads, it plays once it is ready. */
 	deckPlay: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", { deckId }, options),
 	deckPause: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", { deckId }, options),
+	/** Stops the song and goes back to its start. */
+	deckStop: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_stop", { deckId }, options),
+	/** Empties the deck at once, also while it plays. */
+	deckEject: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_eject", { deckId }, options),
 	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
 	deckSeek: (deckId: string, seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { deckId, seconds }, options),
 	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
 	deckSetVolume: (deckId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { deckId, volume }, options),
-	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	/**
+	 * Fades the song out over `duration_ms`, then empties the deck. A paused song plays while it
+	 * fades.
+	 */
 	deckFadeOut: (deckId: string, durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { deckId, durationMs }, options),
 	/**
 	 * Starts the stream of the encoder that is saved under this id, in place of a running one. A
@@ -91,8 +98,8 @@ export const commands = {
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
 	/**
 	 * Saves the layout and replaces its module windows. An active layout becomes the active one.
-	 * The decks follow the layout that is active then, also after a failed save, which can leave
-	 * either layout active.
+	 * The modules and the decks follow the layout that is active then, also after a failed save, which
+	 * can leave either layout active.
 	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
@@ -153,9 +160,16 @@ export const commands = {
 	 * is above the first item and the number of items is below the last, as the list was when the
 	 * webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
 	 * media the items are added, since they stay in the library. The entries keep their order among
-	 * themselves. An id that is not an entry of that list any more is skipped.
+	 * themselves. An id that is not an entry of that list any more is skipped. [`library_undo_songs`]
+	 * undoes it.
 	 */
 	libraryMove: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { fromFolderId, entryIds, toFolderId, line }, options),
+	/**
+	 * Moves the entries within their list to a line, as [`library_move`] does, for a press of the keys
+	 * that move songs. The moves of one `key_row` that come right after each other are one change for
+	 * [`library_undo_songs`].
+	 */
+	libraryMoveByKeys: (folderId: string, entryIds: LibraryId[], line: number, keyRow: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move_by_keys", { folderId, entryIds, line, keyRow }, options),
 	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
 	librarySort: (folderId: string, field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { folderId, field, direction }, options),
 	/**
@@ -175,9 +189,15 @@ export const commands = {
 	 */
 	libraryUndoSort: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", { folderId }, options),
 	/**
+	 * "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
+	 * removed from a folder go back to their places, and songs that were added to a folder leave it
+	 * again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+	 */
+	libraryUndoSongs: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryUndoneSongs_Serialize>("library_undo_songs", undefined, options),
+	/**
 	 * "Remove from this folder": takes the entries out of the list. The items stay in the library,
 	 * except when the list is All media: there this is "Remove from the library". An id that is not
-	 * an entry any more is skipped.
+	 * an entry any more is skipped. [`library_undo_songs`] undoes a removal from a folder.
 	 */
 	libraryRemove: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { folderId, entryIds }, options),
 	/**
@@ -189,7 +209,7 @@ export const commands = {
 	/**
 	 * Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
 	 * line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
-	 * may then hold an item more than once.
+	 * may then hold an item more than once. [`library_undo_songs`] undoes it.
 	 */
 	libraryAddTo: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_to", { fromFolderId, entryIds, toFolderId, line }, options),
 	/**
@@ -261,6 +281,24 @@ export const commands = {
 	 * a webview, two that are sent without waiting for the first answer can arrive in either order.
 	 */
 	moduleRpc: (senderId: string, instanceId: string, _interface: string, method: string, payload: Json, options?: InvokeOptions) => __TAURI_INVOKE<Json>("module_rpc", { senderId, instanceId, interface: _interface, method, payload }, options),
+	/**
+	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
+	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
+	 * are on air asks first.
+	 */
+	moduleSetEnabled: (moduleId: string, enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("module_set_enabled", { moduleId, enabled }, options),
+	/** Hides the windows of a module, which runs on, or shows them in their place again. */
+	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
+	/**
+	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a
+	 * headless module. A pop-out can only do this for its own window.
+	 */
+	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
+	/**
+	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
+	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
+	 */
+	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -814,7 +852,7 @@ export type LibraryError =
  *  changed.
  */
 { kind: "listChanged" } | 
-/**  The list was not the last one sorted, or it changed since. */
+/**  There is no change that can be undone, or not any more. */
 { kind: "nothingToUndo" } | 
 /**  A folder there has this name already, ignoring capitals. Nothing changed. */
 { kind: "folderNameTaken"; 
@@ -954,6 +992,25 @@ export type LibrarySortDirection = "ascending" | "descending";
 /**  What "Sort all" sorts by. */
 export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
 
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs = LibraryUndoneSongs_Serialize | LibraryUndoneSongs_Deserialize;
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Deserialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId?: string | null,
+};
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Serialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId: string | null,
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
@@ -983,6 +1040,71 @@ export type ModuleInstance = {
 	settingsJson: string,
 };
 
+/**  How a module does in its window. */
+export type ModuleState = ModuleState_Serialize | ModuleState_Deserialize;
+
+/**  How a module does in its window. */
+export type ModuleState_Deserialize = {
+	moduleId: string,
+	/**  Whether it runs. Whoever works with the instance goes by this. */
+	available: boolean,
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stopReason?: StopReason | null,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface?: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule?: string | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run?: number | null,
+	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	name?: { [key in string]: string } | null,
+};
+
+/**  How a module does in its window. */
+export type ModuleState_Serialize = {
+	moduleId: string,
+	/**  Whether it runs. Whoever works with the instance goes by this. */
+	available: boolean,
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stopReason: StopReason | null,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule: string | null,
+	/**
+	 *  Only of a plugin that runs, and another number each time that it starts. A web UI that was
+	 *  opened for an earlier run is not for this one.
+	 */
+	run: number | null,
+	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	name: { [key in string]: string } | null,
+};
+
+export type ModuleStatus = 
+/**  It is being loaded, or its start runs. */
+"starting" | "running" | 
+/**
+ *  It stays that way until the user loads it again. Only one that other modules keep from
+ *  running starts by itself, once they don't.
+ */
+"stopped" | 
+/**  The user turned the module off. */
+"off";
+
+/**  What the user can switch of a module. */
+export type ModuleSwitch = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+};
+
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
 export type OpenDialog = {
 	id: number,
@@ -990,6 +1112,8 @@ export type OpenDialog = {
 	messageKey: string,
 	buttons: DialogButton[],
 	cancelChoice: string,
+	/**  The message is in red. */
+	isWarning: boolean,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */
@@ -1161,6 +1285,29 @@ export type SettingsError =
 /**  The value has the wrong type or is out of range. */
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
+export type StopReason = "crashed" | 
+/**  It took too long or computed too much, its start never ended, or its page did not answer. */
+"hung" | 
+/**  Its page asked for more than the app can take. */
+"flooded" | 
+/**  One of the pages in a window did one of the above, and nothing tells which. */
+"suspected" | 
+/**  The package is not the one that was installed. */
+"changed" | 
+/**  The package is gone or damaged, or this version of the app can't run it. */
+"failed" | 
+/**
+ *  This version of the app can't run it, and its `hostApi` goes on to this host API without
+ *  its maker having been able to try it.
+ */
+"untested" | "notInstalled" | 
+/**  A module that runs has another idea of an interface that both have. */
+"interfaceClash" | 
+/**  No module that can run has an interface that it requires. */
+"interfaceMissing" | 
+/**  It requires an interface of the app that this version doesn't have. */
+"appTooOld";
+
 export type StoreEntry = {
 	instance: string,
 	interface: string,
@@ -1241,6 +1388,9 @@ export type StreamServer = {
 	port: number,
 	tls: boolean,
 };
+
+/**  Why a module couldn't be turned on or off, hidden or shown. Nothing changed then. */
+export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
 
 export type ToastKind = "success" | "info" | "warning" | "error";
 

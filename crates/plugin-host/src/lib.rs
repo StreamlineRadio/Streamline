@@ -5,23 +5,32 @@
 //! the plugins that are installed and the built-in modules. The [`ModuleRuntime`] runs the logic
 //! of modules, [`Modules`] is how they read each other's state and send each other commands, and
 //! the [`ModuleStorage`] is what they keep their data in. The [`ui_protocol`] gives the webview the
-//! [`UiFiles`] of the modules in [`ModuleUis`].
+//! [`UiFiles`] of the modules in [`ModuleUis`]. The [`ModuleLifecycle`] brings these together: it
+//! decides which modules run, and says in the store how they do.
 
 mod arguments;
+#[cfg(test)]
+mod brought_interfaces_tests;
 mod bundled;
 mod commands;
 mod compile_cost;
 mod compiler;
+mod description;
 mod discovery;
 mod host_api;
+mod lifecycle;
 mod logic;
 mod module_state;
 mod modules;
+mod names;
+mod offers;
 mod one_line;
 mod package;
+mod package_reader;
 mod payload;
 mod runtime;
 mod storage;
+mod switches;
 #[cfg(test)]
 mod test_package;
 mod thread_time;
@@ -31,9 +40,15 @@ mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
-pub use commands::CommandError;
+pub use commands::{AppAnswer, AppCommands, CommandError};
+pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
+};
+pub use lifecycle::{
+    InstalledPackage, LifecycleParts, MODULE_INTERFACE, MODULES_INSTANCE, MODULES_INTERFACE,
+    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, StopReason,
+    SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_state::MAX_STATE_BYTES;
@@ -44,7 +59,7 @@ pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPAC
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
 pub use ui_files::UiFiles;
-pub use ui_protocol::ModuleUis;
+pub use ui_protocol::{Flooding, ModuleUis};
 pub use unpack_cache::UnpackCache;
 /// What goes in and out of a call, and what host functions are put in.
 pub use wasmtime::component::{Linker, Val};

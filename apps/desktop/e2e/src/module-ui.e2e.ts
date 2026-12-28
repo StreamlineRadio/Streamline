@@ -53,7 +53,7 @@ const WINDOWS = {
 const NOTHING_OF_VALUE = {
 	'the scripts of Tauri': 'undefined',
 	'the scripts of Tauri in the app': 'SecurityError',
-	'a command by message': 'sent',
+	'a command by message': 'nothing takes it',
 	'a command at ipc://localhost': 'TypeError',
 	'a command at http://ipc.localhost': 'TypeError',
 	'the paths of dropped files': 'undefined',

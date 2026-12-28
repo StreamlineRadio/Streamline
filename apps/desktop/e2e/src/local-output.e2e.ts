@@ -119,6 +119,20 @@ describe('the local output on the null backend', () => {
 		assert.equal((await outputState()).status, 'none');
 	});
 
+	it('gives the label of a device list that works no cursor of a control that is off', async () => {
+		// With devices to pick and none in use, the list works and still has an option that is off.
+		// The null backend has no device, so the list is made to work here.
+		const cursor = await app.ui.executeScript<string>(
+			`const list = ${inWindow}.querySelector('select');
+			list.disabled = false;
+			const { cursor } = getComputedStyle(list.closest('label'));
+			list.disabled = true;
+			return cursor;`
+		);
+
+		assert.notEqual(cursor, 'no-drop');
+	});
+
 	it('sets the volume from the slider and shows it in dB', async () => {
 		await app.ui.executeScript(
 			`const slider = ${inWindow}.querySelector('input[aria-label="Volume"]');

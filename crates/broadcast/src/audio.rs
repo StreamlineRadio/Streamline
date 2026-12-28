@@ -584,6 +584,16 @@ impl AudioEngine {
         self.output_volume.silence(!enabled);
     }
 
+    /// Whether an output device is open, so this computer plays what the app plays. While a device
+    /// opens that can't be told without waiting for it, and this says yes.
+    pub fn may_have_open_output(&self) -> bool {
+        self.try_lock().is_none_or(|parts| {
+            parts
+                .as_ref()
+                .is_some_and(|parts| parts.local_output.is_open())
+        })
+    }
+
     pub fn is_output_enabled(&self) -> bool {
         !self.output_volume.is_silenced()
     }
@@ -765,6 +775,19 @@ impl AudioEngine {
             "outputDevice": output_device,
             "outputEnabled": self.is_output_enabled(),
         })
+    }
+
+    /// Shows `device_id` as the open output on the null backend, which has no devices, for
+    /// dev-inspect's `open_fake_device` and the tests. Nothing plays on it.
+    #[cfg(debug_assertions)]
+    pub fn open_fake_device(&self, device_id: &str) -> Result<(), String> {
+        if self.backend != Backend::Null {
+            return Err("only the null backend takes a fake device".to_owned());
+        }
+        let mut parts = self.lock();
+        let parts = parts.as_mut().ok_or(STOPPED)?;
+        parts.local_output.opened(device_id, device_id);
+        Ok(())
     }
 
     /// Makes the output device fail like an unplugged one, for dev-inspect's `drop_device`. An id
@@ -1114,6 +1137,23 @@ mod tests {
         audio_engine.check_output(Instant::now());
 
         assert_eq!(output_state(&host.store)["volume"], 0.25);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_output_may_be_open_while_it_shows_a_device_and_while_one_opens() {
+        let host = host();
+        let audio_engine = engine_with_a_gone_device(&host, Instant::now());
+        assert!(!audio_engine.may_have_open_output(), "its device is gone");
+
+        let opening = audio_engine.lock();
+        assert!(audio_engine.may_have_open_output(), "a device opens");
+        drop(opening);
+        audio_engine.open_fake_device("speakers").unwrap();
+
+        assert!(audio_engine.may_have_open_output());
+        audio_engine.stop();
+        assert!(!audio_engine.may_have_open_output());
     }
 
     /// A pick holds the parts for as long as the device takes to open.

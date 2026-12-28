@@ -22,7 +22,7 @@ pub const MAX_FOLDERS_FOR_MODULES: usize = 10_000;
 const MAX_FOLDER_LEVELS_FOR_MODULES: usize = 32;
 
 /// The most bytes that a module makes the JSON of the tree, which every module that follows the library
-/// gets whole. The logic of a module has 16 MiB for all of its memory.
+/// gets whole.
 const MAX_TREE_BYTES_FOR_MODULES: usize = 1 << 20;
 
 impl Library {

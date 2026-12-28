@@ -2,8 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use streamline_core::store::Subscription;
 use streamline_plugin_api::ModuleId;
@@ -17,6 +16,7 @@ use crate::module_settings::SettingValues;
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 use crate::timers::Timers;
+use crate::wasi::Wasi;
 use crate::{module_log, module_settings, timers, wasi};
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
@@ -62,8 +62,9 @@ pub struct InstanceState {
     pub(crate) subscription: Option<Subscription>,
     /// The bytes of each field that it published, by the interface and the field.
     pub(crate) published: HashMap<(String, String), usize>,
-    pub(crate) created: Instant,
-    pub(crate) log: ModuleLog,
+    /// What it prints goes there too, and that doesn't come through here.
+    pub(crate) log: Arc<Mutex<ModuleLog>>,
+    pub(crate) wasi: Wasi,
     /// As they are now.
     pub(crate) settings: watch::Receiver<SettingValues>,
     pub(crate) timers: Timers,
@@ -89,6 +90,10 @@ impl InstanceState {
     pub fn instance_id(&self) -> &str {
         &self.key.id
     }
+
+    pub(crate) fn log(&self) -> MutexGuard<'_, ModuleLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Logic {
@@ -102,7 +107,7 @@ impl Logic {
             .and_then(|()| module_log::link(&mut linker))
             .and_then(|()| module_settings::link(&mut linker))
             .and_then(|()| timers::link(&mut linker))
-            .and_then(|()| wasi::link(&mut linker, &component))
+            .and_then(|()| wasi::link(&mut linker))
             .and_then(|()| linker.instantiate_pre(&component))
             .map_err(|err| LoadError::Unsatisfied(one_line(format_args!("{err:#}"))))?;
         Ok(Logic { module, component })

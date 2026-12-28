@@ -674,11 +674,10 @@ fn load_from(
 fn a_module_is_compiled_once_for_as_long_as_nothing_changes() {
     let folder = tempfile::tempdir().unwrap();
     let cache = folder.path().join("compiled");
-    let compiles = test_hooks::compile_program;
     let compiles_nothing = || CompileProgram::app_at("/no/such/program");
     assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
 
-    let (first, code) = load_from(&cache, compiles(), WASM);
+    let (first, _) = load_from(&cache, test_hooks::compile_program(), WASM);
     first.unwrap();
 
     // Only the cache can have it now.
@@ -691,19 +690,44 @@ fn a_module_is_compiled_once_for_as_long_as_nothing_changes() {
     let instance = within_time(runtime.instantiate(&logic, "a")).unwrap();
     assert_eq!(count(&instance), Ok(1));
 
-    // Another version of the module, code that somebody changed, and no code at all.
+    // Another version of the module.
     let other = b"\0asm\x0d\0\x01\0";
     assert!(load_from(&cache, compiles_nothing(), other).0.is_err());
+}
+
+/// A disk that fails can do this, and so can a mistake of a module.
+#[test]
+fn code_that_is_damaged_or_gone_is_made_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let cache = folder.path().join("compiled");
+    let file = cache.join("com.alice.jingles.code");
+    let compiles = test_hooks::compile_program;
+    let (first, code) = load_from(&cache, compiles(), WASM);
+    first.unwrap();
     let mut changed = code.clone();
     *changed.last_mut().unwrap() ^= 1;
-    fs::write(cache.join("com.alice.jingles.code"), &changed).unwrap();
-    assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
-    let (again, code_again) = load_from(&cache, compiles(), WASM);
-    again.unwrap();
-    assert!(code_again == code);
-    fs::remove_dir_all(&cache).unwrap();
-    assert!(load_from(&cache, compiles_nothing(), WASM).0.is_err());
-    load_from(&cache, compiles(), WASM).0.unwrap();
+
+    let damages: [&dyn Fn(); 6] = [
+        &|| fs::write(&file, &changed).unwrap(),
+        &|| fs::write(&file, &code[..code.len() / 2]).unwrap(),
+        &|| fs::write(&file, "").unwrap(),
+        &|| fs::remove_file(&file).unwrap(),
+        &|| {
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+        },
+        &|| fs::remove_dir_all(&cache).unwrap(),
+    ];
+    for (number, damage) in damages.iter().enumerate() {
+        damage();
+        let no_program = CompileProgram::app_at("/no/such/program");
+        let from_the_cache = load_from(&cache, no_program, WASM).0;
+        assert!(from_the_cache.is_err(), "damage {number}");
+
+        let (again, code_again) = load_from(&cache, compiles(), WASM);
+        again.unwrap();
+        assert!(code_again == code, "damage {number}");
+    }
 }
 
 /// A file in the place of the folder, as when the disk is full or nobody may write there.
@@ -1011,15 +1035,20 @@ fn code_that_takes_too_much_memory_to_compile_is_refused() {
 fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
     let runtime = start(NO_LIMITS);
 
-    let unknown = load_text(
-        &runtime,
-        r#"(component
-            (import "wasi:cli/exit@0.2.0" (instance (export "exit" (func))))
-            (import "streamline:later/news@1.0.0" (instance (export "read" (func)))))"#,
-    );
+    let imports = |interface: &str| {
+        let import = format!("(import \"{interface}\" (instance (export \"read\" (func))))");
+        load_text(&runtime, &format!("(component {import})"))
+    };
+    let news = "streamline:later/news@1.0.0";
+    // The app has HTTPS for a module, and not in the way of WASI.
+    let http = "wasi:http/types@0.2.0";
     let without_gate = load(&runtime, WASM, |_| Ok(()));
 
-    for (refused, missing) in [(unknown, "streamline:later/news"), (without_gate, GATE)] {
+    for (refused, missing) in [
+        (imports(news), news),
+        (imports(http), http),
+        (without_gate, GATE),
+    ] {
         let Err(LoadError::Unsatisfied(problem)) = refused else {
             panic!("it loads without {missing}");
         };
@@ -1069,10 +1098,11 @@ fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
     }
 }
 
-/// A small list can point at the same megabyte many times.
+/// A small list can point at the same megabyte many times. What the module has for itself doesn't count:
+/// one call hands over 16 MiB at most.
 #[test]
 fn an_answer_that_is_far_bigger_than_the_module_is_refused() {
-    let runtime = start(NO_LIMITS);
+    let runtime = start(Limits::default());
     let logic = load_text(
         &runtime,
         r#"(component

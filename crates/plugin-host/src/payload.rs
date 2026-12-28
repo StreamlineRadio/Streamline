@@ -20,7 +20,7 @@ use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Type, Val};
 
 /// The most that the arguments of a command may take in the memory of the module that gets them,
-/// and the most that its result may take. A module has 16 MiB, and one that can't hold what it
+/// and the most that its result may take. A module has 128 MiB, and one that can't hold what it
 /// gets is stopped, so without this a module could stop another one.
 pub const MAX_PAYLOAD_BYTES: usize = 1 << 20;
 

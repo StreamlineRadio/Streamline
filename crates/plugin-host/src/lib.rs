@@ -21,6 +21,7 @@ mod compile_process;
 mod compiler;
 mod description;
 mod discovery;
+mod files;
 #[cfg(test)]
 mod greedy_logic;
 mod host_api;

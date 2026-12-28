@@ -1,6 +1,7 @@
-//! What the host gives a module for itself: the log, its settings, the time, timers and messages, and
-//! nothing else of the computer. With the real module in `dev/test-module/background`, from its
-//! package on.
+//! What the host gives a module for itself: the log, its settings, the time, timers, messages, files
+//! and connections. With the real module in `dev/test-module/background`, from its package on.
+
+mod files_and_connections;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -159,7 +160,7 @@ impl Rig {
             ModuleLifecycle::new(parts, &streamline_db::open(&database).unwrap()).unwrap();
         let manifest = format!(
             "id = \"{module_id}\"\nname = {{ en = \"Background\", nl = \"Achtergrond\" }}\n\
-             version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.1.0\"\n\
+             version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.2.0\"\n\
              implements = [\"{implements}\"]\n{more}"
         );
         lifecycle.installed([package(&folder, &manifest, logic, files)]);
@@ -784,33 +785,23 @@ fn a_module_with_a_window_shows_no_messages_outside_it() {
     assert_eq!(rig.entry("window-1", MODULE_MESSAGES_INTERFACE), None);
 }
 
-/// Of the rest of WASI there is nothing. What a module can go on without is empty, and the others
-/// end it.
+/// Nobody types anything for a module, and it doesn't see what the variables of the user say.
 #[test]
-fn a_module_gets_no_files_no_network_and_no_environment() {
+fn a_module_has_no_environment_and_no_input() {
     let rig = Rig::headless("com.alice.snoops");
-    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
     assert_eq!(rig.act("environment", ""), Ok("[] []".to_owned()));
+    assert_eq!(rig.act("read the input", ""), Ok(String::new()));
+}
 
-    for (what, text, function) in [
-        ("read a file", manifest, "wasi:filesystem/preopens@"),
-        ("connect", "127.0.0.1:9", "wasi:sockets/tcp-create-socket@"),
-        ("sleep", "", "wasi:clocks/monotonic-clock@"),
-        ("read the input", "", "wasi:cli/stdin@"),
-        ("exit", "", "wasi:cli/exit@"),
-    ] {
-        assert_eq!(rig.act(what, text), CRASHED, "{what}");
-        let log = rig.log();
-        let report = log.last().expect("the crash is in the log");
-        assert!(
-            report.contains(&format!("crash=the module calls {function}")),
-            "{report}"
-        );
-        wait_until("it stopped", || rig.status(&rig.module_id) != "running");
-        rig.lifecycle.load_again(&rig.module_id);
-        rig.wait_until_it_runs(&rig.module_id);
-    }
+#[test]
+fn a_module_that_exits_ends_its_instance() {
+    let rig = Rig::headless("com.alice.exits");
+
+    assert_eq!(rig.act("exit", ""), CRASHED);
+
+    let log = rig.log();
+    assert!(log[0].contains("Exited with i32 exit status 0"), "{log:?}");
 }
 
 const ENGLISH: (&str, &str) = (

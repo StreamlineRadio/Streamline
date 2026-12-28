@@ -14,6 +14,7 @@ publish.workspace = true
 test-hooks = []
 
 [dependencies]
+bytes = "1"
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -46,12 +47,14 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
 	"runtime",
 	"std",
 ] }
+# Only WASI 0.2, which `std` in a module is built on.
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p2"] }
 # Only the parser of WIT files. The rest of it reads and writes components.
 wit-parser = { version = "0.264.0", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["process", "thread"] }
+rustix = { version = "1", features = ["fs", "process", "thread"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -60,6 +63,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_Security",
+	"Win32_Storage_FileSystem",
 	"Win32_System_JobObjects",
 	"Win32_System_Threading",
 ] }

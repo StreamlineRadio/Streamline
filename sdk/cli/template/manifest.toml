@@ -2,7 +2,7 @@ id = "com.example.my-plugin"
 name = "My plugin"
 version = "0.1.0"
 author = "Example"
-hostApi = "^1.1.0"
+hostApi = "^1.2.0"
 kind = "window"
 implements = ["com.example:my-plugin-counter@1"]
 

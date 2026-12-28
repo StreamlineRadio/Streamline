@@ -2,7 +2,7 @@ id = "com.example.hello"
 name = "Hello"
 version = "1.0.0"
 author = "Example"
-hostApi = "^1.1.0"
+hostApi = "^1.2.0"
 kind = "headless"
 implements = ["com.example:hello@1"]
 

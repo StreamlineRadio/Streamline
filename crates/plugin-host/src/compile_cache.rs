@@ -4,7 +4,7 @@
 //! this app made, and it only comes out for the same component, the same wasmtime and the same
 //! settings, while every byte is still what it was. That is against damage, and against a file
 //! that ends up in the wrong place. Someone who can write here as the user could make a file that
-//! passes, but can change the app itself just as well (ADR 0006). A module can't write any files.
+//! passes, but can change the app itself just as well (ADR 0006).
 //!
 //! When a module went over a limit, that is kept in the place of its code. Otherwise it would take
 //! the same time and memory at every start of the app.
@@ -155,6 +155,9 @@ impl CompileCache {
         temporary.write_all(&hash)?;
         temporary.write_all(key)?;
         temporary.write_all(content)?;
+        if file.is_dir() {
+            remove(&file)?;
+        }
         temporary.persist(file)?;
         Ok(())
     }
@@ -171,7 +174,7 @@ impl CompileCache {
             let name = entry.file_name();
             let module = name.to_str().and_then(|name| name.strip_suffix(SUFFIX));
             if !module.is_some_and(&is_there) {
-                fs::remove_file(entry.path())?;
+                remove(&entry.path())?;
             }
         }
         Ok(())
@@ -193,7 +196,7 @@ impl CompileCache {
             if total <= self.max_bytes {
                 break;
             }
-            fs::remove_file(path)?;
+            remove(&path)?;
             total -= bytes;
         }
         Ok(())
@@ -204,8 +207,18 @@ impl CompileCache {
     }
 }
 
+/// Also a folder, which doesn't belong here.
+fn remove(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -461,6 +474,35 @@ mod tests {
         assert!(!test.has("com.alice.jingles", "a"));
         test.save("com.alice.jingles", "a");
         assert!(test.has("com.alice.jingles", "a"));
+    }
+
+    #[test]
+    fn a_folder_in_the_cache_is_not_in_the_way() {
+        let test = Test::with_room_for(2 * (HEADER_BYTES + CODE.len()) as u64);
+        let make_folder = |name: &str| {
+            let folder = test.cache.folder.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.txt"), [0; 100]).unwrap();
+        };
+
+        make_folder("com.alice.jingles.code");
+        assert!(!test.has("com.alice.jingles", "a"));
+        test.save("com.alice.jingles", "a");
+        assert!(test.has("com.alice.jingles", "a"));
+
+        make_folder("music");
+        test.age("com.alice.jingles", 1);
+        test.cache.keep_only(|_| true).unwrap();
+        assert_eq!(test.files(), ["com.alice.jingles.code"]);
+
+        // The oldest there is, in a full cache.
+        test.save("com.bob.wall", "a");
+        fs::remove_file(test.cache.file_of(&id("com.alice.jingles"))).unwrap();
+        make_folder("com.alice.jingles.code");
+        thread::sleep(Duration::from_millis(20));
+        test.save("com.bob.wall", "b");
+        test.save("com.carol.clock", "a");
+        assert_eq!(test.files(), ["com.bob.wall.code", "com.carol.clock.code"]);
     }
 
     #[cfg(unix)]

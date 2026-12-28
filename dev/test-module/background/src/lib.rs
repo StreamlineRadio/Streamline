@@ -2,6 +2,10 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use exports::test::background::commands;
@@ -89,17 +93,51 @@ impl Background {
             }
             "show" => messages::show(Kind::Info, text).map_err(failed)?,
             "warn the user" => messages::show(Kind::Warning, text).map_err(failed)?,
-            "read a file" => return std::fs::read_to_string(text).map_err(failed),
-            "connect" => drop(std::net::TcpStream::connect(text).map_err(failed)?),
+            "read a file" => return fs::read_to_string(text).map_err(failed),
+            "write a file" => {
+                let (path, content) = text.split_once('\n').unwrap();
+                fs::write(path, content).map_err(failed)?;
+            }
+            "add to a file" => {
+                let (path, content) = text.split_once('\n').unwrap();
+                let file = File::options().append(true).open(path);
+                let mut file = file.map_err(failed)?;
+                file.write_all(content.as_bytes()).map_err(failed)?;
+            }
+            "fill a file" => return fill_a_file(text).map_err(failed),
+            "rename a file" => {
+                let (from, to) = text.split_once('\n').unwrap();
+                fs::rename(from, to).map_err(failed)?;
+            }
+            "delete a file" => fs::remove_file(text).map_err(failed)?,
+            "make a folder" => fs::create_dir_all(text).map_err(failed)?,
+            "delete a folder" => fs::remove_dir_all(text).map_err(failed)?,
+            "list a folder" => return list_a_folder(text).map_err(failed),
+            "describe" => {
+                let metadata = fs::metadata(text).map_err(failed)?;
+                let kind = if metadata.is_dir() { "folder" } else { "file" };
+                let age = metadata.modified().map_err(failed)?.elapsed();
+                let is_new = age.is_ok_and(|age| age < Duration::from_secs(60));
+                return Ok(format!("{kind} {} {is_new}", metadata.len()));
+            }
+            "real path" => {
+                let path = fs::canonicalize(text).map_err(failed)?;
+                return Ok(path.to_str().unwrap().to_owned());
+            }
+            "connect" => return talk(text).map_err(failed),
+            "take memory" => {
+                let megabytes: usize = text.parse().unwrap();
+                return Ok(vec![1_u8; megabytes << 20].len().to_string());
+            }
             "environment" => {
                 let variables: Vec<_> = std::env::vars().collect();
                 let arguments: Vec<_> = std::env::args().collect();
                 return Ok(format!("{variables:?} {arguments:?}"));
             }
-            "sleep" => std::thread::sleep(Duration::from_millis(1)),
+            "sleep" => thread::sleep(Duration::from_millis(number(text).into())),
             "read the input" => {
                 let mut line = String::new();
-                std::io::stdin().read_line(&mut line).map_err(failed)?;
+                io::stdin().read_line(&mut line).map_err(failed)?;
                 return Ok(line);
             }
             "exit" => std::process::exit(0),
@@ -119,6 +157,46 @@ impl Background {
         set(number(id), time).map_err(failed)?;
         Ok(String::new())
     }
+}
+
+/// `text` is the path and the megabytes. It writes them one by one, and says how many bytes it then
+/// reads from the file, also one by one.
+fn fill_a_file(text: &str) -> io::Result<String> {
+    let (path, megabytes) = text.split_once('\n').unwrap();
+    let mut megabyte = vec![1; 1 << 20];
+    let mut file = File::create(path)?;
+    for _ in 0..number(megabytes) {
+        file.write_all(&megabyte)?;
+    }
+    drop(file);
+    let mut file = File::open(path)?;
+    let mut length = 0;
+    loop {
+        match file.read(&mut megabyte)? {
+            0 => return Ok(length.to_string()),
+            read => length += read,
+        }
+    }
+}
+
+fn list_a_folder(path: &str) -> io::Result<String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let slash = if entry.file_type()?.is_dir() { "/" } else { "" };
+        names.push(format!("{}{slash}", entry.file_name().to_str().unwrap()));
+    }
+    names.sort();
+    Ok(names.join(", "))
+}
+
+/// Says hello to a server and gives the line that it answers.
+fn talk(address: &str) -> io::Result<String> {
+    let mut server = TcpStream::connect(address)?;
+    server.write_all(b"hello\n")?;
+    let mut answer = String::new();
+    BufReader::new(server).read_line(&mut answer)?;
+    Ok(answer)
 }
 
 /// Such as `a 2, b 1`.

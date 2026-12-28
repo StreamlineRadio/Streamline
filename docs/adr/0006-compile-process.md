@@ -63,13 +63,13 @@ The estimate of #797 stays, as the first check. It now runs in the process too, 
 - A busy computer can be the cause too, so a kept refusal never has the last word. "Load again" in the window of the plugin compiles for real, and so does turning the plugin on. For a plugin without a window a kept refusal doesn't count at all. Nothing in the app shows that such a plugin isn't there, so nobody would ask for it again. One that is always too large is then compiled at every start, and the plugins after it that aren't in the cache wait for that.
 - The cache can be 512 MiB. When there is more, the code that was not used for the longest time goes.
 - When the app starts, the code of plugins that are no longer installed goes. An update of a plugin replaces the file of the old version.
-- The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time.
+- The folder can be deleted at any time. When the app can't write there, plugins still load, and are compiled every time. A folder that is in the place of a file is deleted.
 
 ### What the hash protects against, and what not
 
 The hash is there for damage, an old file and a file in the wrong place. Someone who can write in the data folder can also make a file with a right hash, and the app would run that code. I looked at who that is:
 
-- A plugin can't. Its logic has no file functions, and its UI is in a sandboxed frame. The only name that it chooses is its id, which can't have a slash.
+- The logic of a plugin has the same rights as a program that runs as the user, since #943 (ADR 0002). What it damages by mistake is made again. The UI of a plugin can't write here, because it is in a sandboxed frame. The only name that a plugin chooses is its id, which can't have a slash.
 - Another user of the computer can't. The folder belongs to the user, and the files can only be read and written by the user.
 - A program that runs as the user can. That program can also change the settings of the app, put a plugin in the database, start the app with a library of its own (`LD_PRELOAD`), or replace the app when the user has it as an AppImage. It gets nothing from the cache that it doesn't have.
 

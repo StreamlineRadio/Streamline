@@ -1,155 +1,164 @@
-//! There is no WASI for modules (ADR 0002), but the standard library of most languages is written for
-//! it. So a module gets the few functions without which ordinary code ends it: printing, which a panic
-//! does too, the seed of a hash map, and the time. It reads an environment without variables.
+//! What a module gets of the computer: files, connections, the time, and a log for what it prints. These
+//! are the functions of WASI 0.2, which the standard library of most languages is written for.
 //!
-//! A module that has any other function of WASI loads, and crashes when it calls one.
+//! They come from `wasmtime-wasi`, and `files.rs` has how a module finds a file. A module sees none of
+//! the environment variables, and nobody types anything for it.
 
-use std::hash::{BuildHasher, RandomState};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
-use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{
-    Component, ComponentType, Linker, LinkerInstance, Lower, Resource, ResourceType,
-};
+use bytes::Bytes;
+use tokio::io::AsyncWrite;
+use wasmtime::component::{Linker, ResourceTable};
+use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
+use wasmtime_wasi::filesystem::Dir;
+use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError, StreamResult};
+use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, async_trait};
 
+use crate::files;
 use crate::logic::InstanceState;
+use crate::module_log::ModuleLog;
 
 /// How many bytes a module may print in one call, because nothing interrupts the host while it takes
 /// them. In WASI a call with more than the host allows ends the module, and this is the number that the
 /// functions which wait always have.
 const MAX_WRITE: usize = 4_096;
 
-/// Where a module prints. It is the only resource of WASI that a module can get, and there is nothing
-/// behind it, so it doesn't matter how many it holds.
-enum Output {}
-
-#[derive(ComponentType, Lower)]
-#[component(variant)]
-enum StreamError {
-    #[component(name = "last-operation-failed")]
-    #[expect(dead_code, reason = "printing doesn't fail")]
-    LastOperationFailed(Resource<Output>),
-    #[component(name = "closed")]
-    #[expect(dead_code, reason = "printing doesn't fail")]
-    Closed,
+pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
+    wasmtime_wasi::p2::add_to_linker_async(linker)?;
+    files::link(linker)
 }
 
-#[derive(ComponentType, Lower)]
-#[component(record)]
-struct DateTime {
-    seconds: u64,
-    nanoseconds: u32,
+/// What an instance has open.
+pub(crate) struct Wasi {
+    wasi_ctx: WasiCtx,
+    pub(crate) table: ResourceTable,
+    /// The folder that the instance starts in, see `files.rs`.
+    pub(crate) root: Dir,
+    /// Files that it is done with.
+    pub(crate) closing: Vec<AbortOnDropJoinHandle<()>>,
 }
 
-pub(crate) fn link(
-    linker: &mut Linker<InstanceState>,
-    component: &Component,
-) -> wasmtime::Result<()> {
-    let engine = linker.engine().clone();
-    for (import, item) in component.component_type().imports(&engine) {
-        let ComponentItem::ComponentInstance(instance) = item.ty else {
-            continue;
-        };
-        let Some(interface) = import.strip_prefix("wasi:") else {
-            continue;
-        };
-        let interface = interface.split('@').next().unwrap_or(interface);
-        let mut host = linker.instance(import)?;
-        for (name, export) in instance.exports(&engine) {
-            match export.ty {
-                ComponentItem::ComponentFunc(_) => {
-                    if !give(&mut host, interface, name)? {
-                        refuse(&mut host, import, name)?;
-                    }
-                }
-                ComponentItem::Resource(_) => {
-                    host.resource(name, ResourceType::host::<Output>(), |_, _| Ok(()))?;
-                }
-                _ => {}
-            }
+impl Wasi {
+    pub(crate) fn new(root: Dir, log: Arc<Mutex<ModuleLog>>) -> Self {
+        let wasi_ctx = WasiCtx::builder()
+            .stdout(Printer(Arc::clone(&log)))
+            .stderr(Printer(log))
+            .inherit_network()
+            .allow_tcp(true)
+            .allow_udp(true)
+            .allow_ip_name_lookup(true)
+            .build();
+        Wasi {
+            wasi_ctx,
+            table: ResourceTable::new(),
+            root,
+            closing: Vec::new(),
         }
     }
-    Ok(())
 }
 
-/// False when a module doesn't get the function.
-fn give(
-    host: &mut LinkerInstance<'_, InstanceState>,
-    interface: &str,
-    function: &str,
-) -> wasmtime::Result<bool> {
-    match (interface, function) {
-        ("cli/environment", "get-environment") => {
-            host.func_wrap(function, |_, ()| Ok((Vec::<(String, String)>::new(),)))?;
+impl Drop for Wasi {
+    /// An instance ends on the thread of all modules, and closing a file can wait for its disk.
+    fn drop(&mut self) {
+        let table = mem::take(&mut self.table);
+        if !table.is_empty() {
+            let _ = thread::Builder::new()
+                .name("module-closes".to_owned())
+                .spawn(move || drop(table));
         }
-        ("cli/environment", "get-arguments") => {
-            host.func_wrap(function, |_, ()| Ok((Vec::<String>::new(),)))?;
-        }
-        ("cli/stdout", "get-stdout") | ("cli/stderr", "get-stderr") => {
-            host.func_wrap(function, |_, ()| Ok((Resource::<Output>::new_own(0),)))?;
-        }
-        // Whoever prints asks whether it is a terminal, to choose when to write the lines.
-        ("cli/terminal-stdout", "get-terminal-stdout")
-        | ("cli/terminal-stderr", "get-terminal-stderr") => {
-            host.func_wrap(function, |_, ()| Ok((None::<Resource<Output>>,)))?;
-        }
-        ("io/streams", "[method]output-stream.check-write") => {
-            host.func_wrap(function, |_, (_,): (Resource<Output>,)| {
-                Ok((Ok::<_, StreamError>(MAX_WRITE as u64),))
-            })?;
-        }
-        (
-            "io/streams",
-            "[method]output-stream.write" | "[method]output-stream.blocking-write-and-flush",
-        ) => host.func_wrap(
-            function,
-            |mut store, (_, bytes): (Resource<Output>, Vec<u8>)| {
-                if bytes.len() > MAX_WRITE {
-                    let problem = format!("the module prints over {MAX_WRITE} bytes in one call");
-                    return Err(wasmtime::Error::msg(problem));
-                }
-                store.data_mut().log.print(&bytes);
-                Ok((Ok::<_, StreamError>(()),))
-            },
-        )?,
-        ("io/streams", "[method]output-stream.flush" | "[method]output-stream.blocking-flush") => {
-            host.func_wrap(function, |_, (_,): (Resource<Output>,)| {
-                Ok((Ok::<_, StreamError>(()),))
-            })?
-        }
-        ("random/insecure-seed", "insecure-seed") => {
-            host.func_wrap(function, |_, ()| Ok(((random(), random()),)))?;
-        }
-        ("clocks/wall-clock", "now") => host.func_wrap(function, |_, ()| {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.unwrap_or_default();
-            Ok((DateTime {
-                seconds: now.as_secs(),
-                nanoseconds: now.subsec_nanos(),
-            },))
-        })?,
-        // From the start of the instance, because from anywhere else it would tell something more.
-        ("clocks/monotonic-clock", "now") => host.func_wrap(function, |store, ()| {
-            let elapsed = store.data().created.elapsed().as_nanos();
-            Ok((u64::try_from(elapsed).unwrap_or(u64::MAX),))
-        })?,
-        _ => return Ok(false),
     }
-    Ok(true)
 }
 
-fn refuse(
-    host: &mut LinkerInstance<'_, InstanceState>,
-    import: &str,
-    function: &str,
-) -> wasmtime::Result<()> {
-    let refused = format!("the module calls {import}#{function}, which a module doesn't get");
-    host.func_new(function, move |_, _, _, _| {
-        Err(wasmtime::Error::msg(refused.clone()))
-    })
+impl WasiView for InstanceState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi.wasi_ctx,
+            table: &mut self.wasi.table,
+        }
+    }
 }
 
-/// The keys of a new `RandomState` come from the system.
-fn random() -> u64 {
-    RandomState::new().hash_one(())
+/// Where a module prints.
+#[derive(Clone)]
+struct Printer(Arc<Mutex<ModuleLog>>);
+
+impl IsTerminal for Printer {
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl StdoutStream for Printer {
+    fn p2_stream(&self) -> Box<dyn OutputStream> {
+        Box::new(self.clone())
+    }
+
+    /// Only for later versions of WASI.
+    fn async_stream(&self) -> Box<dyn AsyncWrite + Send + Sync> {
+        Box::new(tokio::io::sink())
+    }
+}
+
+#[async_trait]
+impl Pollable for Printer {
+    async fn ready(&mut self) {}
+}
+
+impl OutputStream for Printer {
+    fn check_write(&mut self) -> StreamResult<usize> {
+        Ok(MAX_WRITE)
+    }
+
+    fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if bytes.len() > MAX_WRITE {
+            let problem = format!("the module prints over {MAX_WRITE} bytes in one call");
+            return Err(StreamError::trap(&problem));
+        }
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.print(&bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> StreamResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A file on a disk that doesn't answer.
+    struct HungFile(mpsc::Receiver<()>);
+
+    impl Drop for HungFile {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_instance_doesnt_wait_for_a_file_that_doesnt_close() {
+        let module = "com.alice.jingles".parse().unwrap();
+        let log = ModuleLog::new(module, "a".to_owned(), Arc::default());
+        let mut wasi = Wasi::new(files::root().unwrap(), Arc::new(Mutex::new(log)));
+        let (disk, answers) = mpsc::channel();
+        wasi.table.push(HungFile(answers)).unwrap();
+        // The test fails after this, and doesn't hang.
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(10));
+            drop(disk);
+        });
+
+        let started = Instant::now();
+        drop(wasi);
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

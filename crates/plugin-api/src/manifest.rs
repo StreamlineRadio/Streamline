@@ -1479,7 +1479,7 @@ default = ""
 
     #[test]
     fn a_module_for_another_host_api_is_told_so_before_anything_else() {
-        for range in ["^2.0.0", "^1.2", "<1.1.0", "=1.0.0", "^0.9"] {
+        for range in ["^2.0.0", "^1.3", "<1.2.0", "=1.1.0", "^0.9"] {
             let manifest = WINDOW.replace("^1.0.0", range);
             let expected = Err(ManifestError::HostApi {
                 needed: VersionReq::parse(range).unwrap(),
@@ -1493,7 +1493,7 @@ default = ""
         }
         assert_refused(
             &WINDOW.replace("^1.0.0", "^2.0.0"),
-            &["host API ^2.0.0", "1.1.0"],
+            &["host API ^2.0.0", "1.2.0"],
         );
     }
 
@@ -1509,8 +1509,8 @@ default = ""
             ">=1.0.0, <3.0.0",
             "1",
             "1.*",
-            "~1.1",
-            "=1.1.0",
+            "~1.2",
+            "=1.2.0",
             "<=1",
             "<2",
             ">=0.9.0, <2.0.0",

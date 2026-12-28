@@ -222,7 +222,7 @@ log::warn(format_args!("{deck_id} doesn't answer: {error}"));
 
 ## The time and timers
 
-`std::time` works. `SystemTime::now()` is the time in UTC, and `Instant::now()` counts from the start of the instance. `std::thread::sleep` crashes the instance, because nothing else could happen in the meantime. Set a timer instead:
+`std::time` works. `SystemTime::now()` is the time in UTC, and `Instant::now()` counts from the start of the instance. `std::thread::sleep` works too, but the instance does nothing else in the meantime. Set a timer instead:
 
 ```rust
 const REFRESH: u32 = 1;
@@ -245,6 +245,53 @@ You choose the id. `timers::once` rings once and `timers::cancel` stops one. Set
 - The shortest time is 10 milliseconds, and the longest is 49 days.
 - A timer never interrupts your code. When it should have rung several times while the instance was busy, it rings once.
 - Timers stop with the instance.
+
+## Files and connections
+
+`std::fs` and `std::net` work as in every other program. Your logic can open, change and delete what the user can:
+
+```rust
+let text = std::fs::read_to_string("/home/alice/requests.txt")?;
+let server = std::net::TcpStream::connect("192.168.1.20:1234")?;
+```
+
+Always use the full path of a file. There is no current folder, so `list.txt` fails with `InvalidInput`, and the log says why.
+
+- On Linux and macOS a full path starts with `/`. A link opens what it points to, also when that is on another disk.
+- On Windows `C:\Users\alice\a.mp3` and `C:/Users/alice/a.mp3` both work, on every drive. Write a network folder with backslashes: `\\server\music`.
+- The `Path` of your logic only knows `/`, also on Windows. There `file_name()` of `C:\Users\alice\a.mp3` is the whole path, and `is_absolute()` is `false`. Add to a path with `/`, as `join` does.
+- `read_dir` leaves out a name that isn't valid text.
+
+What goes wrong is a `std::io::Error`, and your plugin goes on. A file that isn't there is `NotFound`. One without the rights is `PermissionDenied`, and so is one that another program uses on Windows. When the disk is full, a write fails with "I/O error", and the error doesn't say that it was the disk.
+
+An instance has 128 MiB of memory. Reading a larger file whole ends the instance, so read one that can be large in parts:
+
+```rust
+let mut file = std::fs::File::open(path)?;
+let mut part = vec![0; 64 * 1024];
+loop {
+    let length = file.read(&mut part)?;
+    if length == 0 {
+        break;
+    }
+    self.add(&part[..length]);
+}
+```
+
+To replace a file, write a new one next to it and rename that. When the app stops halfway, the old one is still whole:
+
+```rust
+std::fs::write("/home/alice/requests.new", text)?;
+std::fs::rename("/home/alice/requests.new", "/home/alice/requests.txt")?;
+```
+
+A network disk or a server can take long to answer. Only your instance waits for it, but its other commands, messages and timers wait too. So keep it short:
+
+- `TcpStream::connect_timeout` and `set_read_timeout` say how long you wait for a server. Without them that can be forever.
+- A command, a message or a timer may compute for 10 seconds. Waiting doesn't count. After that the app stops the instance, and the log says that it took too long.
+- All plugins together can have 64 file calls at the same time. More of them wait for their turn.
+
+`std::net` has no encryption, and the host has no call for HTTPS yet.
 
 ## Messages to the user
 
@@ -309,15 +356,20 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. A plugin that uses them needs `hostApi = "^1.1.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files and connections are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
-Your logic runs without WASI, apart from printing, the time and what a `HashMap` needs. These compile, but the instance crashes when it uses one, and the log says which function it was:
+Your logic runs on WASI 0.2. These work differently there:
 
-- files (`std::fs`) and connections (`std::net`)
-- `std::thread::sleep`, `std::process::exit` and reading from `std::io::stdin`
+- `std::env::vars` is empty, so there is no `HOME` either.
+- `std::env::temp_dir` panics.
+- `std::thread::spawn` panics, and `thread::Builder` gives an error.
+- `std::process::exit` ends the instance like a crash.
+- `std::io::stdin` is empty.
+- `std::fs::canonicalize` doesn't work with a path of Windows.
+- A named pipe can be opened, but not read.
 
-There are no environment variables: `std::env::vars` is empty.
+A plugin that asks for another part of WASI, such as `wasi:http`, doesn't load. The log says which part it was.
 
 The host has no call yet for the time zone of the user.

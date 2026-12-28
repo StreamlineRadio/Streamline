@@ -17,6 +17,7 @@ export const KEYS = {
 	pageDown: '\uE00F',
 	end: '\uE010',
 	home: '\uE011',
+	left: '\uE012',
 	up: '\uE013',
 	right: '\uE014',
 	down: '\uE015',

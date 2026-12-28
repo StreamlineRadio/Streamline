@@ -351,18 +351,36 @@ describe('WindowManager', () => {
 			await fireEvent.contextMenu(workspace, { clientX: 700, clientY: 400 });
 			return workspace;
 		}
-		const items = () =>
-			within(screen.getByRole('menu', { name: 'Modules' }))
+		const textsIn = (name: string) =>
+			within(screen.getByRole('menu', { name }))
 				.getAllByRole('menuitem')
 				.map((item) => item.textContent?.trim());
+		const openAddWindow = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Add new window' }));
+			return screen.findByRole('menu', { name: 'Add new window' });
+		};
 
-		it('lists the modules on a right click on the empty background', async () => {
+		it('has one item with a submenu on a right click on the empty background', async () => {
 			activeLayout(instance('a'));
 			render(WindowManager, { modules });
 
 			await rightClickOnBackground();
 
-			expect(items()).toEqual(['Deck', 'Jingles']);
+			expect(textsIn('Modules')).toEqual(['Add new window']);
+			expect(screen.getByRole('menuitem')).toHaveAttribute('aria-haspopup', 'menu');
+		});
+
+		it('lists the modules in the submenu, each with a plus', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { modules });
+			await rightClickOnBackground();
+
+			const submenu = await openAddWindow();
+
+			expect(textsIn('Add new window')).toEqual(['Deck', 'Jingles']);
+			for (const item of within(submenu).getAllByRole('menuitem')) {
+				expect(item.querySelector('svg[data-icon="plus"]')).toHaveAttribute('aria-hidden', 'true');
+			}
 		});
 
 		it('leaves a right click in a window to the window', async () => {
@@ -374,14 +392,15 @@ describe('WindowManager', () => {
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
 		});
 
-		it('says so when there is no module to add', async () => {
+		it('says so in the submenu when there is no module to add', async () => {
 			activeLayout();
 			render(WindowManager);
-
 			await rightClickOnBackground();
 
-			expect(items()).toEqual(['There are no modules to add']);
-			expect(screen.getByRole('menuitem')).toBeDisabled();
+			await openAddWindow();
+
+			expect(textsIn('Add new window')).toEqual(['There are no modules to add']);
+			expect(screen.getByRole('menuitem', { name: 'There are no modules to add' })).toBeDisabled();
 		});
 
 		it('puts the new window in the first free spot, with the focus in it, and moves no other', async () => {
@@ -389,6 +408,7 @@ describe('WindowManager', () => {
 			render(WindowManager, { modules });
 			const before = (await windowTitled('Window a')).getAttribute('style');
 			await rightClickOnBackground();
+			await openAddWindow();
 
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Jingles' }));
 

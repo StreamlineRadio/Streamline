@@ -396,7 +396,8 @@ describe('App', () => {
 		it('adds a window of an installed module from the Modules menu, with the name of the module', async () => {
 			await open([]);
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Modules' }));
-			const menu = screen.getByRole('menu', { name: 'Modules' });
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Add new window' }));
+			const menu = screen.getByRole('menu', { name: 'Add new window' });
 			expect(
 				within(menu)
 					.getAllByRole('menuitem')

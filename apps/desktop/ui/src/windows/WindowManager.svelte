@@ -5,7 +5,8 @@
 		faChevronUp,
 		faCircleExclamation,
 		faGear,
-		faXmark
+		faXmark,
+		faPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { onMount, tick, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -140,11 +141,19 @@
 	/** Where the user asked for the menu with the modules. */
 	let menuAt = $state<{ x: number; y: number }>();
 
-	const menuItems = $derived(
-		modules.length > 0
-			? modules.map((module) => ({ label: module.name, onselect: () => addWindow(module) }))
-			: [{ label: m.no_modules_to_add(), disabled: true }]
-	);
+	const menuItems = $derived([
+		{
+			label: m.menu_add_window(),
+			items:
+				modules.length > 0
+					? modules.map((module) => ({
+							label: module.name,
+							icon: faPlus,
+							onselect: () => addWindow(module)
+						}))
+					: [{ label: m.no_modules_to_add(), disabled: true }]
+		}
+	]);
 
 	function openMenu(event: MouseEvent) {
 		if (event.target !== workspace) return;

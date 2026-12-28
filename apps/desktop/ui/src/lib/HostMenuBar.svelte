@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { m } from '../paraglide/messages.js';
 	import type { AddableModule } from '../modules/addable-modules';
 	import { commands, type AudioHost } from './bindings';
@@ -163,14 +164,21 @@
 		{
 			id: 'modules',
 			label: m.menu_modules(),
-			entries:
-				modules.length > 0
-					? modules.map((module) => ({
-							id: module.id,
-							label: module.name,
-							onchoose: () => onaddmodule(module)
-						}))
-					: [{ id: 'none', label: m.no_modules_to_add(), kind: 'info' }]
+			entries: [
+				{
+					id: 'add-window',
+					label: m.menu_add_window(),
+					entries:
+						modules.length > 0
+							? modules.map((module) => ({
+									id: module.id,
+									label: module.name,
+									icon: faPlus,
+									onchoose: () => onaddmodule(module)
+								}))
+							: [{ id: 'none', label: m.no_modules_to_add(), kind: 'info' }]
+				}
+			]
 		},
 		{
 			id: 'help',

@@ -50,6 +50,7 @@
 	"menu_settings": "Settings",
 	"menu_view": "View",
 	"menu_modules": "Modules",
+	"menu_add_window": "Add new window",
 	"help_menu": "Help",
 	"help_version": "Version {version}",
 	"help_documentation": "Documentation",

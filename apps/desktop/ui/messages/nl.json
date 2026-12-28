@@ -50,6 +50,7 @@
 	"menu_settings": "Instellingen",
 	"menu_view": "Beeld",
 	"menu_modules": "Modules",
+	"menu_add_window": "Nieuw venster toevoegen",
 	"help_menu": "Help",
 	"help_version": "Versie {version}",
 	"help_documentation": "Documentatie",

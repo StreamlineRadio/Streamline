@@ -26,6 +26,14 @@ const WORKSPACE = 'main > div';
 const MODULES_TITLE = '[data-testid="menu-modules"]';
 const VIEW_TITLE = '[data-testid="menu-view"]';
 const ASK_ITEM = '[data-testid="menu-view-ask-before-closing-window"]';
+const ADD_ITEMS = ['Add new window'];
+const BAR_ADD_ITEM = '[data-testid="menu-modules-add-window"]';
+const BACKGROUND_ADD_ITEM = '[role="menu"][aria-label="Modules"] > li > button';
+const SUBMENU = '[role="menu"][aria-label="Add new window"]';
+const APP_SIZES = [
+	{ width: 1280, height: 800 },
+	{ width: 800, height: 600 }
+];
 
 /** Where a window is, from the top left corner of the workspace. */
 type Place = { x: number; y: number; width: number; height: number };
@@ -95,11 +103,117 @@ describe('adding and closing module windows in the app', () => {
 			`[data-window-id="${id}"]`
 		);
 
-	const menuItems = () =>
+	const itemsOf = (menu: string) =>
 		run<string[]>(
-			`return [...document.querySelectorAll('[role="menu"] [role="menuitem"]')]
-				.map((item) => item.textContent.trim());`
+			`return [...document.querySelectorAll(arguments[0] + ' [role="menuitem"]')]
+				.map((item) => item.textContent.trim());`,
+			menu
 		);
+	/** Of every menu that is open. */
+	const menuItems = () => itemsOf('[role="menu"]');
+
+	const focusedText = () => run<string>(`return document.activeElement.textContent.trim();`);
+	const centreOf = (selector: string) =>
+		run<{ x: number; y: number }>(
+			`const { x, y, width, height } =
+				document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			selector
+		);
+	const centreOfItem = (menu: string, name: string) =>
+		run<{ x: number; y: number }>(
+			`const item = [...document.querySelectorAll(arguments[0] + ' [role="menuitem"]')]
+				.find((item) => item.textContent.trim() === arguments[1]);
+			const { x, y, width, height } = item.getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`,
+			menu,
+			name
+		);
+	/** Where the titles of the menu bar are, which no menu may move. */
+	const titlePlaces = () =>
+		run<number[][]>(
+			`return [...document.querySelectorAll('[role="menubar"] [data-title]')].map((title) => {
+				const { x, y, width, height } = title.getBoundingClientRect();
+				return [x, y, width, height];
+			});`
+		);
+
+	// The driver of WebKitGTK never lets go of the right button, so the page gets the event itself.
+	const rightClick = (selector: string, at = { x: 1100, y: 600 }) =>
+		run(
+			`document.querySelector(arguments[0]).dispatchEvent(new MouseEvent('contextmenu', {
+				bubbles: true, cancelable: true, clientX: arguments[1], clientY: arguments[2]
+			}));
+			return null;`,
+			selector,
+			at.x,
+			at.y
+		);
+
+	/** The two menus with the item that adds a window, and how each opens. */
+	const MENUS_THAT_ADD = [
+		{
+			name: 'the menu bar',
+			addItem: BAR_ADD_ITEM,
+			open: async () => {
+				await run(`document.querySelector(arguments[0]).focus(); return null;`, MODULES_TITLE);
+				await app.ui.press(KEYS.enter);
+			}
+		},
+		{
+			name: 'the background menu',
+			addItem: BACKGROUND_ADD_ITEM,
+			// Near the bottom right corner, where neither menu has room on its own side.
+			open: async () => {
+				const corner = await run<{ x: number; y: number }>(
+					`return { x: window.innerWidth - 30, y: window.innerHeight - 60 };`
+				);
+				await rightClick(WORKSPACE, corner);
+			}
+		}
+	];
+
+	const resizeApp = async ({ width, height }: { width: number; height: number }) => {
+		await app.ui.resizeWindow(width, height);
+		await waitUntil(`an app of ${width}x${height}`, async () =>
+			run<boolean>(`return window.innerWidth === arguments[0];`, width)
+		);
+	};
+
+	/** The submenu lists the modules, all of it in the app, and each entry is there to press. */
+	const submenuShows = async () => {
+		await waitUntil('the submenu', async () => (await itemsOf(SUBMENU)).length > 0);
+		assert.deepEqual(await itemsOf(SUBMENU), MODULES);
+		assert.deepEqual(
+			await run<string[]>(
+				`const submenu = document.querySelector(arguments[0]);
+				const { left, top, right, bottom } = submenu.getBoundingClientRect();
+				const problems = [];
+				if (left < 0 || top < 0 || right > window.innerWidth || bottom > window.innerHeight) {
+					problems.push('sticks out: ' + [left, top, right, bottom].join(' '));
+				}
+				for (const item of submenu.querySelectorAll('button')) {
+					const { x, y, width, height } = item.getBoundingClientRect();
+					if (!item.contains(document.elementFromPoint(x + width / 2, y + height / 2))) {
+						problems.push('covered: ' + item.textContent.trim());
+					}
+					if (item.querySelector('svg')?.getAttribute('aria-hidden') !== 'true') {
+						problems.push('no plus that is left unread: ' + item.textContent.trim());
+					}
+				}
+				return problems;`,
+				SUBMENU
+			),
+			[]
+		);
+	};
+
+	const closeAdded = async (added: string, before: Record<string, Place>) => {
+		await clickClose(added);
+		await question(added);
+		await answer(added, 'Close window');
+		await windowsAre('the new window to go', ...Object.keys(before));
+	};
 
 	const deckState = async (id: string): Promise<Record<string, unknown> | undefined> => {
 		const entries = await app.inspect.call<unknown[]>('store_dump');
@@ -188,7 +302,9 @@ describe('adding and closing module windows in the app', () => {
 		const before = await places();
 		await app.ui.click(MODULES_TITLE);
 		await waitUntil('the menu', () => hasFocus('[role="menu"] button'));
-		assert.deepEqual(await menuItems(), MODULES);
+		assert.deepEqual(await menuItems(), ADD_ITEMS);
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the submenu', () => hasFocus(`${SUBMENU} button`));
 
 		await app.ui.press(KEYS.enter);
 
@@ -213,26 +329,73 @@ describe('adding and closing module windows in the app', () => {
 		assert.equal(await hasFocus('[data-window-id]'), false);
 	});
 
-	// The driver of WebKitGTK never lets go of the right button, so the page gets the event itself.
-	it('has the same list on a right click on the empty background, and not in a window', async () => {
-		const rightClick = (selector: string) =>
-			run(
-				`document.querySelector(arguments[0]).dispatchEvent(new MouseEvent('contextmenu', {
-					bubbles: true, cancelable: true, clientX: 1100, clientY: 600
-				}));
-				return null;`,
-				selector
-			);
+	it('has the same item on a right click on the empty background, and not in a window', async () => {
 		await rightClick('[data-window-id="deck"]');
 		assert.deepEqual(await menuItems(), []);
 
 		await rightClick(WORKSPACE);
 		await waitUntil('the menu', () => hasFocus('[role="menu"] button'));
 
-		assert.deepEqual(await menuItems(), MODULES);
+		assert.deepEqual(await menuItems(), ADD_ITEMS);
 		await app.ui.press(KEYS.escape);
 		await waitUntil('no menu', async () => (await menuItems()).length === 0);
 	});
+
+	for (const size of APP_SIZES) {
+		const inApp = `in an app of ${size.width}x${size.height}`;
+
+		it(`opens and closes the submenu of both menus with the keys ${inApp}`, async () => {
+			await resizeApp(size);
+			const before = { windows: await places(), titles: await titlePlaces() };
+
+			for (const { name, addItem, open } of MENUS_THAT_ADD) {
+				await open();
+				await waitUntil(`the item of ${name}`, () => hasFocus(addItem));
+				assert.deepEqual(await menuItems(), ADD_ITEMS);
+
+				await app.ui.press(KEYS.right);
+				await waitUntil(`the submenu of ${name}`, () => hasFocus(`${SUBMENU} button`));
+				await submenuShows();
+				assert.equal(await focusedText(), MODULES[0]);
+				assert.deepEqual({ windows: await places(), titles: await titlePlaces() }, before);
+
+				await app.ui.press(KEYS.left);
+				await waitUntil('the submenu to go', async () => (await itemsOf(SUBMENU)).length === 0);
+				assert.equal(await focusedText(), ADD_ITEMS[0]);
+
+				await app.ui.press(KEYS.enter);
+				await waitUntil(`the submenu of ${name}`, () => hasFocus(`${SUBMENU} button`));
+				await app.ui.press(KEYS.escape);
+				await waitUntil('the submenu to go', async () => (await itemsOf(SUBMENU)).length === 0);
+				assert.equal(await focusedText(), ADD_ITEMS[0]);
+
+				await app.ui.press(KEYS.escape);
+				await waitUntil('the menu to go', async () => (await menuItems()).length === 0);
+			}
+			await resizeApp(APP_SIZES[0]);
+		});
+
+		it(`adds a window with the mouse from both menus ${inApp}`, async () => {
+			await resizeApp(size);
+			const before = await places();
+
+			for (const { name, addItem, open } of MENUS_THAT_ADD) {
+				await open();
+				await waitUntil(`the item of ${name}`, () => hasFocus(addItem));
+				await app.ui.movePointer(await centreOf(addItem));
+				await submenuShows();
+				assert.deepEqual(await places(), before);
+
+				await app.ui.clickAt(await centreOfItem(SUBMENU, 'Deck'));
+
+				const added = await windowThatComes(before);
+				assert.equal(await windowTitle(added), 'Deck: B');
+				assert.deepEqual(await menuItems(), []);
+				await closeAdded(added, before);
+			}
+			await resizeApp(APP_SIZES[0]);
+		});
+	}
 
 	it('resizes no window when a press on the menu or on the question is dragged over its edge', async () => {
 		const before = await places();
@@ -333,6 +496,8 @@ describe('adding and closing module windows in the app', () => {
 		const before = await places();
 		await app.ui.click(MODULES_TITLE);
 		await waitUntil('the menu', () => hasFocus('[role="menu"] button'));
+		await app.ui.press(KEYS.enter);
+		await waitUntil('the submenu', () => hasFocus(`${SUBMENU} button`));
 		await app.ui.press(KEYS.end);
 		await app.ui.press(KEYS.enter);
 

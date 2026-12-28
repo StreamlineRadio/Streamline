@@ -198,33 +198,61 @@ describe('HostMenuBar', () => {
 			{ id: 'streamline.deck', name: 'Deck', size },
 			{ id: 'com.alice.jingles', name: 'Jingles', size }
 		];
+		const textsIn = (menu: HTMLElement) =>
+			within(menu)
+				.getAllByRole('menuitem')
+				.map((entry) => entry.textContent?.trim());
+		const openAddWindow = async () => {
+			await openMenu('Modules');
+			await fireEvent.click(item('Add new window'));
+			return screen.findByRole('menu', { name: 'Add new window' });
+		};
+		const moduleItem = (submenu: HTMLElement, name: string) =>
+			within(submenu).getByRole('menuitem', { name });
 
-		it('lists the modules in the order it gets them', async () => {
+		it('has one item, which has a submenu', async () => {
 			render(HostMenuBar, props({ modules }));
 
-			await openMenu('Modules');
+			const menu = await openMenu('Modules');
 
-			expect(itemTexts()).toEqual(['Deck', 'Jingles']);
-			await waitFor(() => expect(item('Deck')).toHaveFocus());
+			expect(textsIn(menu)).toEqual(['Add new window']);
+			expect(item('Add new window')).toHaveAttribute('aria-haspopup', 'menu');
+			await waitFor(() => expect(item('Add new window')).toHaveFocus());
+		});
+
+		it('lists the modules in the submenu in the order it gets them, each with a plus', async () => {
+			render(HostMenuBar, props({ modules }));
+
+			const submenu = await openAddWindow();
+
+			expect(textsIn(submenu)).toEqual(['Deck', 'Jingles']);
+			for (const entry of within(submenu).getAllByRole('menuitem')) {
+				expect(entry.querySelector('svg[data-icon="plus"]')).toHaveAttribute('aria-hidden', 'true');
+			}
+			await waitFor(() => expect(moduleItem(submenu, 'Deck')).toHaveFocus());
 		});
 
 		it('adds the module the user chooses, and closes', async () => {
 			const onaddmodule = vi.fn();
 			render(HostMenuBar, props({ modules, onaddmodule }));
-			await openMenu('Modules');
+			const submenu = await openAddWindow();
 
-			await fireEvent.click(item('Jingles'));
+			await fireEvent.click(moduleItem(submenu, 'Jingles'));
 
 			expect(onaddmodule).toHaveBeenCalledExactlyOnceWith(modules[1]);
 			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
 		});
 
-		it('says so when there is no module to add', async () => {
+		it('says so in the submenu when there is no module to add', async () => {
 			render(HostMenuBar, props());
 
-			await openMenu('Modules');
+			const submenu = await openAddWindow();
 
-			expect(item('There are no modules to add')).toHaveAttribute('aria-disabled', 'true');
+			expect(textsIn(submenu)).toEqual(['There are no modules to add']);
+			expect(moduleItem(submenu, 'There are no modules to add')).toHaveAttribute(
+				'aria-disabled',
+				'true'
+			);
 		});
 	});
 

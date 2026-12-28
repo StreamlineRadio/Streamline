@@ -25,6 +25,11 @@ type RequestOf<Kind extends PageRequest['kind']> = Extract<PageRequest, { kind: 
 /** Sends to the page that asked, which can be gone by then. */
 type Tell = (message: HostMessage) => void;
 
+const ANSWER_LOST: CommandError = {
+	kind: 'failed',
+	reason: 'the answer got lost, so nobody knows whether it was done'
+};
+
 /**
  * The host's end of `hostApi`, for one run of a module in one window. A module can open its page
  * again and send whatever it wants, so what it has here is limited, whichever page asked for it.
@@ -35,8 +40,8 @@ export class ModuleConnection {
 	#port: MessagePort | undefined;
 	/** By the id of the request. */
 	readonly #subscriptions = new Map<number, StateSubscription>();
-	/** Also those that the host still has to hear the end of. */
-	#subscriptionCount = 0;
+	/** The host still has to hear that these end. They count as well. */
+	readonly #ending = new Set<StateSubscription>();
 	/** By the id of the request, oldest first. Also those that closed by themselves. */
 	readonly #toasts = new Map<number, { lasting: boolean; close: () => void }>();
 	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
@@ -48,9 +53,18 @@ export class ModuleConnection {
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
-		this.#stopFollowing = host.store.onConnect(() => {
-			for (const subscription of this.#subscriptions.values()) subscription.start();
-		});
+		this.#stopFollowing = host.store.onConnect(() => this.#startOver());
+	}
+
+	/**
+	 * The page of the app missed something, and its host ended all subscriptions in it. Answers can
+	 * have got lost as well (page_watch.rs), so nothing here waits for one from before.
+	 */
+	#startOver() {
+		this.#commands.refuseSent();
+		this.#covers.refuseSent();
+		this.#ending.clear();
+		for (const subscription of this.#subscriptions.values()) subscription.startOver();
 	}
 
 	/** Answers the page that just opened. What the one before it had here ends. */
@@ -104,10 +118,9 @@ export class ModuleConnection {
 
 	#subscribe({ id, interfaces }: RequestOf<'subscribe'>, tell: Tell) {
 		if (this.#subscriptions.has(id)) return;
-		if (this.#subscriptionCount >= MOST_SUBSCRIPTIONS) {
+		if (this.#subscriptions.size + this.#ending.size >= MOST_SUBSCRIPTIONS) {
 			return tell({ kind: 'refused', id, error: { kind: 'busy' } });
 		}
-		this.#subscriptionCount++;
 		const subscription = new StateSubscription(
 			this.#host.windowId,
 			interfaces,
@@ -125,8 +138,9 @@ export class ModuleConnection {
 		const subscription = this.#subscriptions.get(id);
 		if (!subscription) return;
 		this.#subscriptions.delete(id);
+		this.#ending.add(subscription);
 		await subscription.stop();
-		this.#subscriptionCount--;
+		this.#ending.delete(subscription);
 	}
 
 	#showToast({ id, toast }: RequestOf<'showToast'>) {
@@ -180,16 +194,33 @@ class RequestQueue<Request extends PageRequest> {
 		this.#waiting = this.#waiting.filter(({ isSent }) => isSent);
 	}
 
+	/**
+	 * For when their answers can have got lost. They are not sent again, as that could do a command
+	 * twice, and an answer that still comes is ignored.
+	 */
+	refuseSent() {
+		const sent = this.#waiting.filter(({ isSent }) => isSent);
+		this.#waiting = this.#waiting.filter(({ isSent }) => !isSent);
+		for (const { request, tell } of sent) {
+			tell({ kind: 'refused', id: request.id, error: ANSWER_LOST });
+			void this.#sendNext(this.#targetOf(request));
+		}
+	}
+
 	async #sendNext(target: string) {
 		const next = this.#waiting.find(({ request }) => this.#targetOf(request) === target);
 		if (!next || next.isSent) return;
 		next.isSent = true;
 		const { request, tell } = next;
+		const { id } = request;
+		let answer: HostMessage;
 		try {
-			tell({ kind: 'answered', id: request.id, value: await this.#answerTo(request) });
+			answer = { kind: 'answered', id, value: await this.#answerTo(request) };
 		} catch (err) {
-			tell({ kind: 'refused', id: request.id, error: asCommandError(err) });
+			answer = { kind: 'refused', id, error: asCommandError(err) };
 		}
+		if (!this.#waiting.includes(next)) return;
+		tell(answer);
 		this.#waiting = this.#waiting.filter((waiting) => waiting !== next);
 		void this.#sendNext(target);
 	}
@@ -200,7 +231,7 @@ let lastSubscription = 0;
 
 /** State that a module follows, over a channel from the host. Each start begins with a snapshot. */
 class StateSubscription {
-	readonly #number = ++lastSubscription;
+	#number = ++lastSubscription;
 	readonly #windowId: string;
 	readonly #interfaces: string[];
 	readonly #onUpdate: (update: StoreUpdate) => void;
@@ -224,7 +255,17 @@ class StateSubscription {
 		this.#onRefused = onRefused;
 	}
 
-	/** Also starts over, after a gap or when the host ended it. */
+	/**
+	 * For when the host ended it, and the answer to the last call can have got lost. With a new number,
+	 * a call that only now arrives there doesn't end or replace it.
+	 */
+	startOver() {
+		this.#number = ++lastSubscription;
+		this.#lastCall = Promise.resolve();
+		this.start();
+	}
+
+	/** Also starts again after a gap. */
 	start() {
 		const channel = new Channel<StoreUpdate>();
 		channel.onmessage = (update) => {

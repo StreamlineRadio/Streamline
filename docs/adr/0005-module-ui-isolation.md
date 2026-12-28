@@ -125,6 +125,7 @@ So what holds against a hostile module is on the other side:
 - What comes over the port is text with a limit on its length, and it is checked before anything uses it.
 - Everything has a limit: the commands, covers and subscriptions that are not answered yet, and the messages that are open. The limits belong to the run of the module in that window. A module that opens its page again, or sends a new port, doesn't get new ones.
 - Commands to one instance go out one at a time. Two commands that a webview sends at once can arrive in either order.
+- When another module in the page hung, the answer to a command or a subscription can be lost (see [A module that floods or hangs the app is stopped](#a-module-that-floods-or-hangs-the-app-is-stopped)). What a module next to it asks after that would wait for that answer forever. So when the page subscribes to the store again, every subscription starts again. A command without an answer fails, because it may have been done and must not be done twice.
 - When the module stops, the window closes the port. Commands that still wait there are never sent.
 
 The state doesn't go through the store of the page of the app. Every subscription has a channel of its own from the host, with only what the module may read. Each update waits for the module to have taken the one before it. A module that is slow gets a snapshot instead of a backlog, and holds up nobody else.

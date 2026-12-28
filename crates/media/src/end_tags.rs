@@ -11,6 +11,14 @@ use symphonia::core::io::{MediaSource, Monitor};
 const ID3V1_BYTES: usize = 128;
 /// An APE tag ends with a footer, and can start with a header that is as long.
 const APE_FOOTER_BYTES: usize = 32;
+/// How much of the end of a file is read at once, to see which tag it ends with. That takes the length
+/// of an ID3v1 tag, and the rest saves a read when there is a small tag.
+const TAIL_BYTES: u64 = 512;
+/// No tag is shorter than lyrics without any text.
+const TAG_START_BYTES: u64 = 15;
+/// Some programs add a tag without looking for the one that is there. More than this in a row are
+/// not looked at.
+const MAX_TAGS: usize = 20;
 /// Lyrics can be before an ID3v1 tag. They end with their size, in digits, and this.
 const LYRICS3_END: &[u8] = b"LYRICS200";
 const LYRICS3_SIZE_DIGITS: usize = 6;
@@ -46,29 +54,22 @@ pub(crate) fn without_end_tags(
 /// Where the audio ends, in a file with tags after it.
 fn audio_end(media: &mut dyn MediaSource, length: u64, is_flac: bool) -> io::Result<Option<u64>> {
     let mut end = length;
-    let mut tail = read_before(media, end, (APE_FOOTER_BYTES + ID3V1_BYTES) as u64)?;
-    if has_id3v1(&tail) {
-        end -= ID3V1_BYTES as u64;
-        tail.truncate(tail.len() - ID3V1_BYTES);
-    }
-    if let Some(lyrics) = lyrics3_length(&tail).filter(|lyrics| *lyrics <= end) {
-        end -= lyrics;
-        tail = read_before(media, end, APE_FOOTER_BYTES as u64)?;
-    }
-    if let Some(footer) = ape_footer(&tail) {
-        end -= ape_length(footer, end);
+    let mut tail = read_before(media, end, TAIL_BYTES)?;
+    for _ in 0..MAX_TAGS {
+        let Some(tag) = last_tag_length(media, &tail, end)? else {
+            break;
+        };
+        end -= tag;
+        match tail.len().checked_sub(tag as usize) {
+            Some(left) if left >= ID3V1_BYTES => tail.truncate(left),
+            _ => tail = read_before(media, end, TAIL_BYTES)?,
+        }
     }
     if end == length {
         return Ok(None);
     }
     if !is_flac {
-        // A tag can have a wrong size, which would take a part of the song with it.
-        let start = read_before(
-            media,
-            end + APE_FOOTER_BYTES as u64,
-            APE_FOOTER_BYTES as u64,
-        )?;
-        return Ok(starts_a_tag(&start).then_some(end));
+        return Ok(Some(end));
     }
     // The audio can hold the bytes a tag starts with by chance, and a file can be cut short before
     // its tag. Only what follows a whole frame is left out.
@@ -92,11 +93,21 @@ fn read_before(media: &mut dyn MediaSource, end: u64, count: u64) -> io::Result<
     Ok(bytes)
 }
 
-/// Whether a file with this `tail` ends with an ID3v1 tag. The items of an APE tag can hold "TAG"
-/// where that would start.
-fn has_id3v1(tail: &[u8]) -> bool {
-    let start = tail.len().checked_sub(ID3V1_BYTES);
-    start.is_some_and(|start| tail[start..].starts_with(b"TAG")) && ape_footer(tail).is_none()
+/// The length of the tag that ends at `end`, after `tail`. A tag can have a wrong size, which would
+/// take a part of the song with it, so it only counts when a tag starts there.
+fn last_tag_length(media: &mut dyn MediaSource, tail: &[u8], end: u64) -> io::Result<Option<u64>> {
+    let length = if let Some(footer) = ape_footer(tail) {
+        ape_length(footer, end)
+    } else if let Some(lyrics) = lyrics3_length(tail).filter(|lyrics| *lyrics <= end) {
+        lyrics
+    } else {
+        // The items of an APE tag can hold "TAG" where this would start, so that goes first.
+        let id3v1 = tail.len().checked_sub(ID3V1_BYTES);
+        let has_id3v1 = id3v1.is_some_and(|start| tail[start..].starts_with(b"TAG"));
+        return Ok(has_id3v1.then_some(ID3V1_BYTES as u64));
+    };
+    let start = read_before(media, end - length + TAG_START_BYTES, TAG_START_BYTES)?;
+    Ok(starts_a_tag(&start).then_some(length))
 }
 
 /// The length of the lyrics that `bytes` end with.
@@ -107,10 +118,10 @@ fn lyrics3_length(bytes: &[u8]) -> Option<u64> {
     Some(size + (LYRICS3_SIZE_DIGITS + LYRICS3_END.len()) as u64)
 }
 
-/// Whether one of the tags at the end of a file can start with these bytes. An APE tag without a
-/// header starts with an item: a size, flags of which most are 0, and a name in ASCII.
+/// Whether lyrics or an APE tag can start with these bytes. An APE tag without a header starts with
+/// an item: a size, flags of which most are 0, and a name in ASCII.
 fn starts_a_tag(bytes: &[u8]) -> bool {
-    let starts: [&[u8]; 3] = [b"TAG", b"LYRICSBEGIN", b"APETAGEX"];
+    let starts: [&[u8]; 2] = [b"LYRICSBEGIN", b"APETAGEX"];
     let is_ape_item = matches!(
         bytes,
         [_, _, _, _, _, 0, 0, 0, b' '..=b'~', b' '..=b'~', ..]
@@ -269,7 +280,7 @@ mod tests {
         tag
     }
 
-    fn tagged_endings() -> [(&'static str, Vec<u8>); 6] {
+    fn tagged_endings() -> [(&'static str, Vec<u8>); 9] {
         // The bytes of an ID3v1 tag, 128 bytes before the end of an APE tag.
         let mut looks_like_id3v1 = [b'a'; 200];
         looks_like_id3v1[200 - 96..][..3].copy_from_slice(b"TAG");
@@ -289,6 +300,9 @@ mod tests {
                 "APEv2 that holds TAG where an ID3v1 tag starts",
                 ape(&looks_like_id3v1, false),
             ),
+            ("ID3v1 twice", id3v1().repeat(2)),
+            ("ID3v1 and APEv2", [id3v1(), ape(b"A", false)].concat()),
+            ("APEv2 three times", ape(b"A title", true).repeat(3)),
         ]
     }
 
@@ -460,6 +474,20 @@ mod tests {
                 ("APEv2", ape(&cover, false)),
                 ("APEv2 with a header", ape(&cover, true)),
                 ("APEv2 and ID3v1", [ape(&cover, true), id3v1()].concat()),
+                (
+                    "three APEv2 in a row and ID3v1",
+                    [
+                        ape(&cover, true),
+                        ape(&cover, false),
+                        ape(&cover, true),
+                        id3v1(),
+                    ]
+                    .concat(),
+                ),
+                (
+                    "APEv2, ID3v1, APEv2 and ID3v1",
+                    [ape(&cover, true), id3v1(), ape(&cover, true), id3v1()].concat(),
+                ),
                 (
                     "APEv2, lyrics and ID3v1",
                     [ape(&cover, true), lyrics3(), id3v1()].concat(),

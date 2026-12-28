@@ -322,6 +322,9 @@ impl Node for Player {
             frame = event.offset;
         }
         run.render(frame..BLOCK_FRAMES);
+        if ramps_down {
+            run.deck.sync();
+        }
         let Run {
             playing,
             has_played,
@@ -417,7 +420,12 @@ impl Run<'_> {
             return;
         }
         let before = self.deck.position();
-        let read = self.deck.read(&mut self.scratch[..CHANNELS * frames.len()]);
+        let samples = &mut self.scratch[..CHANNELS * frames.len()];
+        let read = if self.ramps_down {
+            self.deck.read_out(samples)
+        } else {
+            self.deck.read(samples)
+        };
         if self.deck.is_starved() {
             self.state.underruns.fetch_add(1, Ordering::Relaxed);
         }

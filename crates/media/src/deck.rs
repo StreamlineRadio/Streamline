@@ -393,11 +393,12 @@ impl Drop for Deck {
 impl DeckOutput {
     /// Drops the audio of a previous load or position. Call it every engine block while the deck
     /// is paused: a load or seek only becomes ready once the old audio is gone. `read` does it
-    /// while the deck plays, with a fade.
+    /// while the deck plays, with a fade. What plays after this doesn't fade in.
     pub fn sync(&mut self) {
         if let Some(flush) = self.flush_requested() {
             self.flush(flush);
         }
+        self.fade_in_left = 0;
     }
 
     /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; the caller fills
@@ -406,24 +407,30 @@ impl DeckOutput {
     /// most `FADE_FRAMES` frames, and the blocks after it can be empty until the new audio is
     /// ready.
     pub fn read(&mut self, out: &mut [f32]) -> usize {
-        let wanted = out.len() / 2;
         let mut faded = 0;
         if let Some(flush) = self.flush_requested() {
-            faded = self.fade_out(&mut out[..2 * wanted]);
+            faded = self.fade_out(out);
             self.flush(flush);
             self.fade_in_left = FADE_FRAMES;
         }
-        let (read, _) = self.ring.pop_partial_slice(&mut out[2 * faded..2 * wanted]);
+        faded + self.read_out(&mut out[2 * faded..])
+    }
+
+    /// Like `read`, for a song that stops in this block: it plays on without a switch to new audio.
+    /// Call `sync` after it, so that a start after that has all of the new audio, without a fade.
+    pub fn read_out(&mut self, out: &mut [f32]) -> usize {
+        let wanted = out.len() / 2;
+        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * wanted]);
         let frames = read.len() / 2;
-        self.fade_in(&mut out[2 * faded..2 * (faded + frames)]);
+        self.fade_in(&mut out[..2 * frames]);
         self.position += frames as u64;
         // While the ring switches to new audio, a short read isn't buffering. `at_end` is read
         // first: the deck's thread sets `switching` before it clears `at_end`.
-        let starved = faded + frames < wanted
+        let starved = frames < wanted
             && !self.shared.at_end.load(Ordering::Acquire)
             && !self.shared.switching.load(Ordering::Acquire);
         self.shared.starved.store(starved, Ordering::Relaxed);
-        faded + frames
+        frames
     }
 
     /// The last `read` came up short because the deck had not read far enough ahead. A
@@ -1838,6 +1845,62 @@ mod tests {
             next_event(&deck, &mut output),
             DeckEvent::Seeked { position }
         );
+    }
+
+    #[test]
+    fn the_last_block_of_a_song_leaves_the_audio_it_switches_to_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut start = [0.0; 4 * 256];
+        output.read(&mut start);
+
+        deck.rewind_song(1);
+        output.sync();
+        next_event(&deck, &mut output);
+        let mut block = [0.0; 2 * 256];
+        output.read(&mut block);
+        deck.rewind_song(1);
+        wait_until(
+            || output.flush_requested().is_some(),
+            "the audio of the rewind did not get ready",
+        );
+        let switches = output.switches();
+        assert_eq!(output.read_out(&mut block), 256);
+        assert_eq!(block, start[2 * 256..]);
+        assert_eq!(output.switches(), switches);
+
+        output.sync();
+        next_event(&deck, &mut output);
+        output.read(&mut block);
+        assert_eq!(block, start[..2 * 256]);
+    }
+
+    #[test]
+    fn a_song_that_rested_goes_on_without_the_fade_in_of_a_switch_before_that() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut start = [0.0; 2 * 256];
+        output.read(&mut start);
+
+        deck.seek(Duration::ZERO, SeekMode::Exact);
+        wait_until(
+            || output.flush_requested().is_some(),
+            "the audio of the seek did not get ready",
+        );
+        let mut block = [0.0; 2 * 256];
+        output.read(&mut block);
+        // This syncs, like a player that rests.
+        next_event(&deck, &mut output);
+
+        let position = output.position() as usize;
+        let read = output.read(&mut block[..2 * (256 - position)]);
+        assert_eq!(block[..2 * read], start[2 * position..]);
     }
 
     #[test]

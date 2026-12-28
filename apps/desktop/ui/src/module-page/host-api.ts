@@ -2,12 +2,14 @@ import type {
 	HostApi,
 	HostError,
 	HostErrorKind,
+	SongDrag,
 	StateMessage,
 	StateSource
 } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
+import { dragSongsOut } from './song-drags';
 import type { Texts } from './texts';
 
 type Connected = Extract<HostMessage, { kind: 'connected' }>;
@@ -28,6 +30,7 @@ export function connectHostApi(
 	let lastId = 0;
 	const asked = new Map<number, Asked>();
 	const listeners = new Map<number, (message: StateMessage) => void>();
+	const songTakers = new Set<(drag: SongDrag) => void>();
 
 	function send(id: number, question: PageQuestion) {
 		const request = writeRequest({ id, ...question });
@@ -61,6 +64,16 @@ export function connectHostApi(
 		if (listeners.has(id)) send(id, { kind: 'acknowledge' });
 	}
 
+	function tellOfSongs(drag: SongDrag) {
+		for (const listener of songTakers) {
+			try {
+				listener(drag);
+			} catch (err) {
+				console.error('a listener of hostApi.takeSongs threw', err);
+			}
+		}
+	}
+
 	const hostApi = (own: Pick<HostApi, 'instanceId' | 'language' | 'text'>): HostApi => ({
 		...own,
 		rpc: (target, interfaceName, command, payload = {}) =>
@@ -79,6 +92,21 @@ export function connectHostApi(
 			const id = ++lastId;
 			send(id, { kind: 'showToast', toast });
 			return () => send(id, { kind: 'closeToast' });
+		},
+		dragSongs: (element, songsAt) =>
+			dragSongsOut(element, songsAt, { ask, tell: (question) => send(++lastId, question) }),
+		takeSongs(listener) {
+			songTakers.add(listener);
+			if (songTakers.size === 1) {
+				ask({ kind: 'takeSongs' }).catch((err) =>
+					console.error('hostApi.takeSongs was refused', err)
+				);
+			}
+			return () => {
+				if (songTakers.delete(listener) && songTakers.size === 0) {
+					send(++lastId, { kind: 'stopTakingSongs' });
+				}
+			};
 		},
 		async coverArt(songId, size) {
 			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
@@ -114,6 +142,9 @@ export function connectHostApi(
 					break;
 				case 'updated':
 					update(data.id, data.update);
+					break;
+				case 'songsDragged':
+					tellOfSongs(data.drag);
 			}
 		};
 	});

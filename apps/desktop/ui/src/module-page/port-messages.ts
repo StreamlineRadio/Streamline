@@ -1,11 +1,11 @@
-import type { CoverSize, ModuleToast } from '@streamline/components';
+import type { CoverSize, ModuleToast, SongDrag, SongDragPoint } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
 
 /**
  * What the page of a module asks the window around it, over the port that only they have. The page
- * chooses the id, and the answer has the same one. What it says later about a subscription or a
- * toast has the id that this started with.
+ * chooses the id, and the answer has the same one. What it says later about a subscription, a toast
+ * or a drag has the id that this started with.
  */
 export type PageRequest = { id: number } & PageQuestion;
 
@@ -17,7 +17,16 @@ export type PageQuestion =
 	| { kind: 'acknowledge' }
 	| { kind: 'unsubscribe' }
 	| { kind: 'showToast'; toast: ModuleToast }
-	| { kind: 'closeToast' };
+	| { kind: 'closeToast' }
+	/** The user pressed on something that has songs to drag. The other messages of a drag come after it. */
+	| { kind: 'pressSongs' }
+	| { kind: 'dragSongs'; songIds: string[]; at: SongDragPoint }
+	/** The page gets the pointer until it is let go, also outside of the frame. The window doesn't. */
+	| { kind: 'moveSongs'; at: SongDragPoint }
+	| { kind: 'dropSongs'; at: SongDragPoint }
+	| { kind: 'cancelSongs' }
+	| { kind: 'takeSongs' }
+	| { kind: 'stopTakingSongs' };
 
 export type HostMessage =
 	/** The first one. Whatever else a page has to know from its start goes in here. */
@@ -25,7 +34,9 @@ export type HostMessage =
 	| { kind: 'themed'; theme: Theme }
 	| { kind: 'answered'; id: number; value: unknown }
 	| { kind: 'refused'; id: number; error: CommandError }
-	| { kind: 'updated'; id: number; update: StoreUpdate };
+	| { kind: 'updated'; id: number; update: StoreUpdate }
+	/** For a page that takes songs. */
+	| { kind: 'songsDragged'; drag: SongDrag };
 
 /** 1 MiB for a payload, as in the host (`MAX_PAYLOAD_BYTES`), and room for the rest. */
 const LONGEST_REQUEST = (1 << 20) + 4096;
@@ -56,6 +67,19 @@ export function readRequest(data: unknown): PageRequest | undefined {
 
 const isText = (value: unknown) => typeof value === 'string';
 
+/** As the library has them. So a drag takes nothing else to another module. */
+const isSongId = (value: unknown) => isText(value) && /^[0-9a-f]{32}$/.test(value as string);
+
+function isSongDragPoint(data: unknown): data is SongDragPoint {
+	const { x, y, shift, copy } = (data ?? {}) as Record<string, unknown>;
+	return (
+		Number.isFinite(x) &&
+		Number.isFinite(y) &&
+		typeof shift === 'boolean' &&
+		typeof copy === 'boolean'
+	);
+}
+
 function isPageRequest(data: unknown): data is PageRequest {
 	const request = (data ?? {}) as Record<string, unknown>;
 	if (!Number.isSafeInteger(request.id)) return false;
@@ -68,9 +92,23 @@ function isPageRequest(data: unknown): data is PageRequest {
 			return Array.isArray(request.interfaces) && request.interfaces.every(isText);
 		case 'showToast':
 			return isToast(request.toast);
+		case 'dragSongs':
+			return (
+				Array.isArray(request.songIds) &&
+				request.songIds.length > 0 &&
+				request.songIds.every(isSongId) &&
+				isSongDragPoint(request.at)
+			);
+		case 'moveSongs':
+		case 'dropSongs':
+			return isSongDragPoint(request.at);
 		case 'acknowledge':
 		case 'unsubscribe':
 		case 'closeToast':
+		case 'pressSongs':
+		case 'cancelSongs':
+		case 'takeSongs':
+		case 'stopTakingSongs':
 			return true;
 		default:
 			return false;

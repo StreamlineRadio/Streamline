@@ -394,7 +394,8 @@
 		folderActions,
 		keyMoves,
 		transfer,
-		moveSelected
+		moveSelected,
+		say
 	});
 
 	const menuItems = $derived.by<MenuItem[]>(() => {

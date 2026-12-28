@@ -13,6 +13,7 @@ import {
 } from './folder-tree';
 import { PAGE_SIZE, type ItemPages } from './item-pages.svelte';
 import type { KeyMoves } from './key-moves';
+import { m } from './paraglide/messages.js';
 import type { Questions } from './questions.svelte';
 import type { RowDragHandlers } from './reorder-drag';
 import type { Selection } from './selection.svelte';
@@ -22,7 +23,15 @@ import {
 	type Landing,
 	type SongDropTarget
 } from './song-drop-targets';
-import { ALL_MEDIA, type DragOver, type Dropped, type LibraryHost, type Position } from './types';
+import {
+	ALL_MEDIA,
+	type DragOver,
+	type Dropped,
+	type LibraryHost,
+	type OutgoingSongs,
+	type Position
+} from './types';
+import { failure, type Said } from './words';
 
 /**
  * Where what is dragged now would land: at a line of a list, at the bottom of a list (the list
@@ -41,6 +50,14 @@ type Target =
 
 /** Where the folder dragged in the tree would go: into a folder, or to a line between two. */
 type FolderDrop = { kind: 'into'; parentId: string | null } | { kind: 'line'; line: FolderLine };
+
+interface SongsDragged {
+	at: Position;
+	entryIds: number[];
+	fromFolderId: string;
+	/** The songs a search found can only go to other modules: no Library window takes them. */
+	isFromSearch: boolean;
+}
 
 /** What the drags use of the Library. */
 interface DragsContext {
@@ -74,15 +91,27 @@ interface DragsContext {
 		add: boolean
 	): Promise<void>;
 	moveSelected(folderId: string, entryIds: number[], line: number): Promise<void>;
+	say(toasts: Said[]): void;
 }
 
 /** What is dragged in or over the Library, where it would land, and what a drop does. */
 export function createDrags(library: DragsContext) {
-	const { expanded, pages, selection, questions, folderActions, keyMoves, transfer, moveSelected } =
-		library;
+	const {
+		expanded,
+		pages,
+		selection,
+		questions,
+		folderActions,
+		keyMoves,
+		transfer,
+		moveSelected,
+		say
+	} = library;
 
 	/** The songs that are dragged from this window, as selected when the drag started, from which list, and where the pointer is. */
-	let dragging = $state.raw<{ at: Position; entryIds: number[]; fromFolderId: string }>();
+	let dragging = $state.raw<SongsDragged>();
+	/** The same songs, for the windows that are not of the Library. */
+	let outgoing: OutgoingSongs | undefined;
 	/** Songs dragged from another Library window over this one. */
 	let draggedIn = $state<{ at: Position; fromFolderId: string }>();
 	/** The other Library window the songs dragged from this one are over. */
@@ -93,7 +122,9 @@ export function createDrags(library: DragsContext) {
 	let ignoreClick = false;
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
-	const pointer = $derived(dragging?.at ?? draggedIn?.at ?? library.dragOver);
+	const pointer = $derived(
+		dragging?.isFromSearch ? null : (dragging?.at ?? draggedIn?.at ?? library.dragOver)
+	);
 	/** The list the dragged songs are from. `undefined` for files from the file manager. */
 	const songsFrom = $derived(dragging?.fromFolderId ?? draggedIn?.fromFolderId);
 	const target = $derived.by<Target | null>(() => {
@@ -268,6 +299,8 @@ export function createDrags(library: DragsContext) {
 
 	/** The click that follows the end of a drag is not meant for a row. */
 	function endDrag() {
+		outgoing?.cancel();
+		outgoing = undefined;
 		dragging = undefined;
 		folderDragging = undefined;
 		hoveredWindow?.hover(null, '');
@@ -304,7 +337,7 @@ export function createDrags(library: DragsContext) {
 
 	const rowDrag: RowDragHandlers = {
 		begin(origin) {
-			if (library.hasSearchText || !library.listElement) return false;
+			if (!library.listElement) return false;
 			const index = Math.floor(
 				(origin.y -
 					library.listElement.getBoundingClientRect().top +
@@ -315,26 +348,34 @@ export function createDrags(library: DragsContext) {
 			if (!item) return false;
 			library.lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			dragging = { at: origin, entryIds: selection.ids, fromFolderId: library.shownFolderId };
+			const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
+			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
+			outgoing = library.host.dragSongs(fromFolderId, entryIds);
 			return true;
 		},
-		move(at) {
+		move(at, { shift, add }) {
 			if (!dragging) return;
-			const { fromFolderId } = dragging;
+			outgoing?.move({ ...at, shift, copy: add });
+			const { fromFolderId, isFromSearch } = dragging;
 			dragging = { ...dragging, at };
+			if (isFromSearch) return;
 			const other = songDropTargetAt(at, asDropTarget);
 			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
 			hoveredWindow = other;
 			other?.hover(at, fromFolderId);
 		},
-		drop(at, { add }) {
+		drop(at, { shift, add }) {
 			if (!dragging) return;
-			const { fromFolderId, entryIds } = dragging;
+			const { fromFolderId, entryIds, isFromSearch } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
 				: landingOf(targetAt(at, fromFolderId));
+			outgoing?.drop({ ...at, shift, copy: add }).catch((err) => {
+				console.warn('cannot drop the songs', err);
+				say([failure(m.library_drag_failed())]);
+			});
 			endDrag();
-			if (landing) dropSongs(fromFolderId, entryIds, landing, add);
+			if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
 		},
 		cancel: endDrag
 	};

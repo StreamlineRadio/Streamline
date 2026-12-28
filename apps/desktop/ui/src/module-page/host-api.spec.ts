@@ -45,6 +45,39 @@ describe('hostApi in the page of a module', () => {
 		vi.restoreAllMocks();
 	});
 
+	it('follows the songs that are dragged over the window, for as long as somebody listens', async () => {
+		const [first, second] = [vi.fn(), vi.fn()];
+		const stopFirst = hostApi.takeSongs(first);
+		const stopSecond = hostApi.takeSongs(second);
+		const over = { kind: 'over', x: 3, y: 4, shift: true, copy: false, fromHere: false } as const;
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		first.mockImplementationOnce(() => {
+			throw new Error('oops');
+		});
+
+		tell({ kind: 'songsDragged', drag: over });
+		await vi.waitFor(() => expect(second).toHaveBeenCalledExactlyOnceWith(over));
+		expect(first).toHaveBeenCalledExactlyOnceWith(over);
+		stopFirst();
+		tell({ kind: 'songsDragged', drag: { kind: 'left' } });
+		await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith({ kind: 'left' }));
+		stopSecond();
+
+		expect(first).toHaveBeenCalledOnce();
+		expect((await asked(2)).map(({ kind }) => kind)).toEqual(['takeSongs', 'stopTakingSongs']);
+	});
+
+	it('says in the console why it gets no songs', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		hostApi.takeSongs(() => {});
+		const [{ id }] = await asked(1);
+
+		tell({ kind: 'refused', id, error: { kind: 'denied' } });
+
+		await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+		expect(log.mock.calls[0][1]).toMatchObject({ kind: 'denied' });
+	});
+
 	it('knows its instance', () => {
 		expect(hostApi.instanceId).toBe('jingles-1');
 	});

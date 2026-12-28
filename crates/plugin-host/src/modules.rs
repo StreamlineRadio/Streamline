@@ -310,6 +310,15 @@ impl Modules {
         Ok((subscription, instance))
     }
 
+    /// Whether the module of an instance may read this interface of others.
+    pub fn check_read(&self, instance_id: &str, interface: &str) -> Result<(), CommandError> {
+        if self.sender(instance_id)?.contract.reads(interface) {
+            Ok(())
+        } else {
+            Err(CommandError::Denied)
+        }
+    }
+
     pub(crate) fn sender(&self, instance_id: &str) -> Result<Sender, CommandError> {
         self.running()
             .get(instance_id)

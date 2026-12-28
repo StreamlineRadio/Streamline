@@ -305,6 +305,13 @@ fn a_subscription_to_what_the_manifest_doesnt_have_is_refused() {
         unknown,
         failed(r#"StateError::UnknownInterface("test:notes@2")"#)
     );
+    let may_read = |interface| host.modules.check_read("reader", interface);
+    assert_eq!(may_read(NOTES), Ok(()));
+    assert_eq!(may_read(BOARD), Err(CommandError::Denied));
+    assert_eq!(
+        host.modules.check_read("nobody", NOTES),
+        Err(CommandError::Unavailable)
+    );
     // The app may keep something of its own for an instance.
     host.store.publish("reader", SETTINGS, Map::new()).unwrap();
     let sources = host.tell("reader", "list", Value::Null).unwrap();

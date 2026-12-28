@@ -3,6 +3,9 @@ import { readRequest, writeRequest, type PageRequest } from './port-messages';
 
 const MEBIBYTE = 1 << 20;
 
+const SONG = 'd2cb26a4358f79c069d3542f5dfec22b';
+const AT = { x: 3, y: 4, shift: false, copy: true };
+
 const rpc = (payload: unknown): PageRequest => ({
 	id: 1,
 	kind: 'rpc',
@@ -20,7 +23,14 @@ describe('the requests of a page', () => {
 		{ id: 3, kind: 'acknowledge' },
 		{ id: 3, kind: 'unsubscribe' },
 		{ id: 4, kind: 'showToast', toast: { kind: 'error', text: 'No.', lasting: true } },
-		{ id: 4, kind: 'closeToast' }
+		{ id: 4, kind: 'closeToast' },
+		{ id: 5, kind: 'pressSongs' },
+		{ id: 5, kind: 'dragSongs', songIds: [SONG, SONG], at: AT },
+		{ id: 5, kind: 'moveSongs', at: { ...AT, x: -20.5 } },
+		{ id: 5, kind: 'dropSongs', at: AT },
+		{ id: 5, kind: 'cancelSongs' },
+		{ id: 6, kind: 'takeSongs' },
+		{ id: 6, kind: 'stopTakingSongs' }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});
@@ -43,6 +53,11 @@ describe('the requests of a page', () => {
 		{ id: 1, kind: 'showToast', toast: { kind: 'fatal', text: 'No.' } },
 		{ id: 1, kind: 'showToast', toast: { kind: 'info', text: { html: '' } } },
 		{ id: 1, kind: 'showToast' },
+		{ id: 1, kind: 'dragSongs', songIds: [], at: AT },
+		{ id: 1, kind: 'dragSongs', songIds: [SONG, '/music/song.mp3'], at: AT },
+		{ id: 1, kind: 'dragSongs', songIds: [SONG] },
+		{ id: 1, kind: 'dropSongs', at: { ...AT, x: null } },
+		{ id: 1, kind: 'moveSongs', at: { ...AT, shift: 1 } },
 		{ id: 1, kind: 'reboot' },
 		{ id: 'one', kind: 'acknowledge' },
 		null

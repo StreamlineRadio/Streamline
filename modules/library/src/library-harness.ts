@@ -114,6 +114,11 @@ export function renderLibrary({
 		add: vi.fn<LibraryHost['add']>(async () => []),
 		stopImport: vi.fn<LibraryHost['stopImport']>(async () => null),
 		loadSong: vi.fn<LibraryHost['loadSong']>(async () => null),
+		dragSongs: vi.fn<LibraryHost['dragSongs']>(() => ({
+			move: () => {},
+			drop: async () => {},
+			cancel: () => {}
+		})),
 		checkFiles: vi.fn<LibraryHost['checkFiles']>(async () => null),
 		pickFile: vi.fn<LibraryHost['pickFile']>(async () => []),
 		locate: vi.fn<LibraryHost['locate']>(async () => 1),

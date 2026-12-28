@@ -32,6 +32,8 @@ export interface WindowRect {
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
+/** The app hears of the pointer again about 0.2 seconds after the button went up. */
+const KEYS_HELD_AFTER_DRAG_MS = 500;
 
 interface ErrorValue {
 	error: string;
@@ -176,7 +178,7 @@ export class Session {
 	 * with no button down. In the middle of a press that turns a click into a drag, and a drag
 	 * follows it. The driver's own moves have the button set while it is down, so while the left
 	 * button is down the page drops the moves that have none. Nothing is pressed again: a click the
-	 * app loses stays lost.
+	 * app loses stays lost. The page hears nothing of a press in a frame, so `drag` says it itself.
 	 */
 	async #ignoreMovesOfTheSystemInAPress(): Promise<void> {
 		await this.executeScript(
@@ -187,7 +189,7 @@ export class Session {
 				if (event.isTrusted) isDown = event.type === 'pointerdown' && event.button === 0;
 			};
 			const drop = (event) => {
-				if (!isDown || !event.isTrusted || event.buttons !== 0) return;
+				if (!(isDown || window.isInADrag) || !event.isTrusted || event.buttons !== 0) return;
 				event.preventDefault();
 				event.stopImmediatePropagation();
 			};
@@ -202,29 +204,66 @@ export class Session {
 	/**
 	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
 	 * `hold` the button stays down until `release`.
+	 *
+	 * `beforeLettingGo` runs at `to`, with the button still down. The keys go up a while after the
+	 * button, as nobody lets go of both at once.
 	 */
 	async drag(
 		from: { x: number; y: number },
 		to: { x: number; y: number },
-		{ hold = false }: { hold?: boolean } = {}
+		{
+			hold = false,
+			modifiers = [],
+			beforeLettingGo
+		}: {
+			hold?: boolean;
+			modifiers?: (keyof typeof MODIFIER_KEYS)[];
+			beforeLettingGo?: () => Promise<unknown>;
+		} = {}
 	): Promise<void> {
+		const mouse = (...actions: object[]) => ({
+			type: 'pointer',
+			id: 'mouse',
+			parameters: { pointerType: 'mouse' },
+			actions
+		});
+		const keys = (...actions: { type: string; duration?: number }[]) =>
+			modifiers.map((modifier) => ({
+				type: 'key',
+				id: `key-${modifier}`,
+				actions: actions.map((action) =>
+					action.type === 'pause' ? action : { ...action, value: MODIFIER_KEYS[modifier] }
+				)
+			}));
 		await this.#ignoreMovesOfTheSystemInAPress();
-		await send('POST', `${this.#url}/actions`, {
-			actions: [
-				{
-					type: 'pointer',
-					id: 'mouse',
-					parameters: { pointerType: 'mouse' },
-					actions: [
+		await this.executeScript('window.isInADrag = true; return null;');
+		try {
+			await send('POST', `${this.#url}/actions`, {
+				actions: [
+					...keys({ type: 'keyDown' }),
+					mouse(
 						{ type: 'pointerMove', duration: 0, x: Math.round(from.x), y: Math.round(from.y) },
 						{ type: 'pointerDown', button: 0 },
 						{ type: 'pause', duration: 100 },
-						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
-						...(hold ? [] : [{ type: 'pointerUp', button: 0 }])
-					]
-				}
-			]
-		});
+						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+					)
+				]
+			});
+			if (hold) return;
+			await beforeLettingGo?.();
+			await send('POST', `${this.#url}/actions`, {
+				actions: [
+					mouse({ type: 'pointerUp', button: 0 }),
+					...keys(
+						{ type: 'keyDown' },
+						{ type: 'pause', duration: KEYS_HELD_AFTER_DRAG_MS },
+						{ type: 'keyUp' }
+					)
+				]
+			});
+		} finally {
+			await this.executeScript('window.isInADrag = false; return null;');
+		}
 	}
 
 	async release(): Promise<void> {

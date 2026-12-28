@@ -52,6 +52,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::deck::deck_load_file,
             crate::deck::deck_play,
             crate::deck::deck_pause,
+            crate::deck::deck_stop,
+            crate::deck::deck_eject,
             crate::deck::deck_seek,
             crate::deck::deck_set_volume,
             crate::deck::deck_fade_out,

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Type, Val};
 
@@ -132,6 +132,25 @@ impl Signature {
         let mut memory = Memory::new();
         memory.take(shape.slot())?;
         memory.check(shape, result)
+    }
+
+    /// The arguments of a function of a `client` as an object, like `read` takes them, without the
+    /// instance that comes first.
+    pub(crate) fn arguments_for_the_target(&self, arguments: &[Val]) -> Value {
+        let named = self.parameters.all.iter().zip(arguments).skip(1);
+        named
+            .map(|(parameter, argument)| (parameter.json_name.clone(), to_json(argument)))
+            .collect()
+    }
+
+    /// The result of a command that went well with this value.
+    pub(crate) fn read_result(&self, value: &Value) -> Result<Val, PayloadError> {
+        let Some(shape) = &self.result else {
+            return Err(wrong("should be nothing"));
+        };
+        let mut memory = Memory::new();
+        memory.take(shape.slot())?;
+        memory.read(shape, &json!({"ok": value}))
     }
 
     /// Whether an instance is the first parameter, as it is in a `client`.
@@ -678,7 +697,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cpu_time::ThreadTime;
-    use serde_json::json;
     use wasmtime::Engine;
     use wasmtime::component::Component;
     use wasmtime::component::types::ComponentItem;

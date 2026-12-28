@@ -16,6 +16,7 @@ const DECK = 'streamline.deck';
 const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
 const JINGLES = 'com.example.jingles';
+const DECK_INTERFACE = 'streamline:deck@1';
 const CRASHED = 'This module crashed and has stopped.';
 
 type Place = { x: number; y: number; width: number; height: number; zIndex: string };
@@ -80,15 +81,28 @@ describe('the modules in the app', () => {
 		assert.deepEqual(await places(), before);
 	};
 
-	const deckIsPlaying = async () => {
+	const deckState = async (): Promise<Record<string, unknown>> => {
 		const entries = await app.inspect.call<unknown[]>('store_dump');
-		return entries.some(
+		const deck = entries.find(
 			(entry) =>
-				isRecord(entry) &&
-				entry.interface === 'streamline:deck@1' &&
-				isRecord(entry.state) &&
-				entry.state.isPlaying === true
+				isRecord(entry) && entry.interface === DECK_INTERFACE && entry.instance === 'deck-1'
 		);
+		return isRecord(deck) && isRecord(deck.state) ? deck.state : {};
+	};
+	const deckIsPlaying = async () => (await deckState()).isPlaying === true;
+
+	const dropSongOnDeck = async () => {
+		const [x, y] = await run<[number, number]>(
+			`const { x, y, width, height } = document
+				.querySelector('[data-window-id="deck-1"] [data-testid="deck-duration"]')
+				.getBoundingClientRect();
+			return [x + width / 2, y + height / 2];`
+		);
+		await app.inspect.call('drop_files', {
+			paths: [path.join(dataDir, 'song.wav')],
+			at: { x, y, shift: false }
+		});
+		await waitUntil('the song', async () => (await deckState()).isReady === true);
 	};
 
 	/** Asks to turn the module off, and presses `label` in the question that must come. */
@@ -177,7 +191,7 @@ describe('the modules in the app', () => {
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
 			packageFile = path.join(dataDir, 'jingles.slplugin');
 			const script = `document.querySelector('#module').textContent = 'jingles';`;
-			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }));
+			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }, [DECK_INTERFACE]));
 			await start();
 			await installJingles();
 			await rpc('layout_save', {
@@ -243,18 +257,41 @@ describe('the modules in the app', () => {
 		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
 	});
 
+	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {
+		const send = (senderId: string, method: string, payload: object = {}) =>
+			rpc('module_rpc', {
+				senderId,
+				instanceId: 'deck-1',
+				interface: DECK_INTERFACE,
+				method,
+				payload
+			});
+		await dropSongOnDeck();
+
+		assert.equal(await send('jingles-1', 'play'), null);
+		await waitUntil('the deck to play', deckIsPlaying);
+		await assert.rejects(send('jingles-1', 'load', { song: 'none' }), /playing/);
+		await assert.rejects(send('nobody', 'stop'), /unavailable/);
+		await send('jingles-1', 'stop');
+		await waitUntil('the deck to stop at its start', async () => {
+			const { isPlaying, position, currentSong } = await deckState();
+			return isPlaying === false && position === 0 && currentSong !== null;
+		});
+		await assert.rejects(send('jingles-1', 'load', { song: 'none' }), /unknownSong/);
+		await send('jingles-1', 'eject');
+		await waitUntil('the empty deck', async () => (await deckState()).currentSong === null);
+
+		await setEnabled(DECK, false);
+		await assert.rejects(send('jingles-1', 'play'), /unavailable/);
+		await setEnabled(DECK, true);
+		await waitUntil('the deck again', async () => (await deckState()).currentSong === null);
+		assert.equal(await send('jingles-1', 'play'), null);
+		await windowsAre('every window', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+	});
+
 	it('asks in red before it turns off a Deck that plays, and hides it without a question', async () => {
 		const message = 'A deck is playing. If you turn the Deck off, it stops at once.';
-		const [x, y] = await run<[number, number]>(
-			`const { x, y, width, height } = document
-				.querySelector('[data-window-id="deck-1"] [data-testid="deck-duration"]')
-				.getBoundingClientRect();
-			return [x + width / 2, y + height / 2];`
-		);
-		await app.inspect.call('drop_files', {
-			paths: [path.join(dataDir, 'song.wav')],
-			at: { x, y, shift: false }
-		});
+		await dropSongOnDeck();
 		const play = '[data-window-id="deck-1"] button[title="Play"]:enabled';
 		await waitUntil('the Play button', () =>
 			run<boolean>('return document.querySelector(arguments[0]) !== null', play)

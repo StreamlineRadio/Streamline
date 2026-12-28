@@ -36,7 +36,7 @@ mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
-pub use commands::CommandError;
+pub use commands::{AppAnswer, AppCommands, CommandError};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
 };

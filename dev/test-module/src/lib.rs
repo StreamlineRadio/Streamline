@@ -1,5 +1,5 @@
-//! The logic of two modules, for tests that need a real one. Their sources are in `guest/` and
-//! `peer/`, and the build script compiles those, so no binary is committed.
+//! The logic of three modules, for tests that need a real one. Their sources are in `guest/`,
+//! `peer/` and `remote/`, and the build script compiles those, so no binary is committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
 pub const WASM: &[u8] = include_bytes!(env!("TEST_MODULE_WASM"));
@@ -17,3 +17,7 @@ pub const PEER_WASM: &[u8] = include_bytes!(env!("TEST_PEER_WASM"));
 
 /// The interface that the tests have to give to the peer.
 pub const PEER_GATE: &str = "test:peer/gate@1.0.0";
+
+/// A WASM component that reads and controls decks. It implements `test:remote@1`, calls
+/// `streamline:deck@1`, and imports only the host API. `remote/wit` says what its commands do.
+pub const REMOTE_WASM: &[u8] = include_bytes!(env!("TEST_REMOTE_WASM"));

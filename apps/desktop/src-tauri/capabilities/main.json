@@ -17,6 +17,8 @@
 		"allow-deck-load-file",
 		"allow-deck-play",
 		"allow-deck-pause",
+		"allow-deck-stop",
+		"allow-deck-eject",
 		"allow-deck-seek",
 		"allow-deck-set-volume",
 		"allow-deck-fade-out",

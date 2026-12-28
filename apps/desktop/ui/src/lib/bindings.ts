@@ -55,6 +55,10 @@ export const commands = {
 	/** Plays the song. While a song loads, it plays once it is ready. */
 	deckPlay: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_play", { deckId }, options),
 	deckPause: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_pause", { deckId }, options),
+	/** Stops the song and goes back to its start. */
+	deckStop: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_stop", { deckId }, options),
+	/** Empties the deck at once, also while it plays. */
+	deckEject: (deckId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_eject", { deckId }, options),
 	/** Moves to `seconds` into the song, exactly. Past the end, the song ends. */
 	deckSeek: (deckId: string, seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { deckId, seconds }, options),
 	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */

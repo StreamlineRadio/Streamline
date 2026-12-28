@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod deck;
+mod deck_interface;
 mod decks;
 mod encoder_commands;
 mod encoder_configs;
@@ -67,6 +68,7 @@ use streamline_core::window_defaults::WindowDefaults;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
+use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
     InstalledPackage, LifecycleParts, ModuleLifecycle, ModuleUis, Modules, UnpackCache, ui_protocol,
 };
@@ -171,7 +173,7 @@ fn main() {
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
-    let modules = Arc::new(Modules::new(Arc::clone(&store), []));
+    let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces::all()));
     // Whoever starts and stops modules lets the webviews load their UI here.
     let module_uis = Arc::new(ModuleUis::default());
     let module_lifecycle = start_modules(
@@ -249,6 +251,9 @@ fn main() {
             ),
         )
     });
+    if let Some(decks) = &decks {
+        deck_interface::provide(&modules, Arc::clone(decks));
+    }
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(

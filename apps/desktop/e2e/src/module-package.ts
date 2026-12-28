@@ -12,8 +12,22 @@ const DATE = 0x21;
 /** The smallest logic there is: a WebAssembly component with nothing in it, which starts and runs. */
 const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
 
-/** A `.slplugin` of a module with a window: a zip that stores the files as they are. */
-export const packModule = (moduleId: string, ui: Record<string, string>): Buffer => {
+/**
+ * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
+ * control the instances of the interfaces in `controls`.
+ */
+export const packModule = (
+	moduleId: string,
+	ui: Record<string, string>,
+	controls: string[] = []
+): Buffer => {
+	const requires = controls.map(
+		(name) => `
+[[requires]]
+interface = "${name}"
+access = "control"
+`
+	);
 	const manifest = `id = "${moduleId}"
 name = "E2E"
 version = "1.0.0"
@@ -23,7 +37,7 @@ kind = "window"
 
 [ui]
 defaultSize = { width = 480, height = 320 }
-`;
+${requires.join('')}`;
 	const files = Object.entries<string | Buffer>({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,

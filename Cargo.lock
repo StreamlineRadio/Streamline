@@ -5465,6 +5465,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -5538,6 +5539,7 @@ dependencies = [
  "streamline-core",
  "streamline-db",
  "streamline-media",
+ "streamline-plugin-api",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5639,6 +5641,13 @@ dependencies = [
 
 [[package]]
 name = "streamline-test-guest"
+version = "0.0.1"
+dependencies = [
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
+name = "streamline-test-librarian"
 version = "0.0.1"
 dependencies = [
  "wit-bindgen 0.64.1",

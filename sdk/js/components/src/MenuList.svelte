@@ -166,7 +166,12 @@
 				onclick={(event) => choose(item, event.currentTarget, index)}
 				onpointerenter={(event) => hover(item, event.currentTarget, index)}
 			>
-				<span class="truncate">{item.label}</span>
+				<span class="flex min-w-0 items-center gap-2">
+					{#if item.icon}
+						<FontAwesomeIcon icon={item.icon} class="shrink-0 text-xs" />
+					{/if}
+					<span class="truncate">{item.label}</span>
+				</span>
 				{#if item.items}
 					<span class="shrink-0 text-xs text-primary-300">
 						<FontAwesomeIcon icon={faChevronRight} />

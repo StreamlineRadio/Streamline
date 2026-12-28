@@ -67,8 +67,8 @@ fn warnings_have_no_path_of_the_user() {
         Arc::clone(&store),
         BackgroundPool::new(),
         Arc::new(ReadGate::new()),
-    )
-    .unwrap();
+    );
+    library.publish().unwrap();
     let music = dir.path().join("music");
     fs::create_dir(&music).unwrap();
     fs::write(music.join("a.mp3"), b"audio").unwrap();

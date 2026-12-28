@@ -148,6 +148,17 @@ pub fn get_many(conn: &Connection, ids: &[String]) -> Result<Vec<Song>, Error> {
     Ok(found)
 }
 
+/// The song of the library with exactly this path, if any.
+pub fn library_at(conn: &Connection, path: &str) -> Result<Option<Song>, Error> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT * FROM songs WHERE path = ?1 AND {IN_LIBRARY}"),
+            [path],
+            from_row,
+        )
+        .optional()?)
+}
+
 /// The next `limit` songs of the library after this path, in path order: those with an entry in
 /// `all-media`. `None` starts at the first.
 pub fn library_after(
@@ -483,6 +494,23 @@ mod tests {
 
         assert_eq!(paths(&found), ["/music/c.mp3", "/music/a.mp3"]);
         assert_eq!(get_many(&conn, &[]).unwrap(), []);
+    }
+
+    #[test]
+    fn library_at_finds_only_the_song_of_the_library_with_exactly_that_path() {
+        let (_dir, conn) = test_db();
+        for path in ["/m/pop/a.mp3", "/m/pop/removed.mp3"] {
+            upsert(&conn, &song(path, 1, 1)).unwrap();
+        }
+        let in_library = song_id("/m/pop/a.mp3", 1, 1);
+        folder_entries::insert(&conn, ALL_MEDIA, 0, &[&in_library]).unwrap();
+
+        let id_at = |path| library_at(&conn, path).unwrap().map(|song| song.id);
+
+        assert_eq!(id_at("/m/pop/a.mp3"), Some(in_library));
+        for path in ["/m/pop/removed.mp3", "/m/pop", "/m/pop/a", ""] {
+            assert_eq!(id_at(path), None, "{path}");
+        }
     }
 
     #[test]

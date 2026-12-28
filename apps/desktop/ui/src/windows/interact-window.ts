@@ -4,6 +4,8 @@ import { MINIMUM_WINDOW_SIZE, RESIZE_MARGIN, type Rect } from './geometry';
 import type { ResizeEdges } from './snap';
 
 export interface WindowGestures {
+	/** A minimized window only moves. */
+	resizable: boolean;
 	onMove: (dx: number, dy: number, bypassSnap: boolean) => void;
 	onResize: (delta: Rect, edges: ResizeEdges, bypassSnap: boolean) => void;
 	onEnd: () => void;
@@ -37,11 +39,17 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 				allowFrom: '[data-drag-handle]',
 				modifiers: [interact.modifiers.restrictRect({ restriction: reach })],
 				listeners: {
+					// For what has a cursor of its own, which shows that of the drag meanwhile.
+					start: () => element.setAttribute('data-dragging', ''),
 					move: (event) => gestures.onMove(event.dx, event.dy, holdsBypassKey(event)),
-					end
+					end: () => {
+						element.removeAttribute('data-dragging');
+						end();
+					}
 				}
 			})
 			.resizable({
+				enabled: gestures.resizable,
 				edges: { left: true, right: true, bottom: true, top: false },
 				margin: RESIZE_MARGIN,
 				// To interact.js any place past an edge is on that edge, also in a menu next to the window.

@@ -136,10 +136,16 @@ describe('the list of plugins', () => {
 			`the window ${windowId} to ${isExpected ? 'show' : 'go'}`,
 			async () => (await isThere(`[data-window-id="${windowId}"]`)) === isExpected
 		);
+	const restart = async (environment: Record<string, string>) => {
+		await app.stop();
+		app = await startApp({ environment, dataDir });
+		await windowIsThere('deck', true);
+	};
 	/** The button to install does nothing until the user can have seen the question. */
 	const installFromFolder = async (file: string, done?: string) => {
 		await app.ui.click(`${LIST} button[data-control="file ${file}"]`);
-		await says(DIALOG, 'Installing a plugin is at your own risk.');
+		// Only the question about one file says this, so the list has made way for it.
+		await says(DIALOG, "Streamline doesn't check plugins");
 		assert.equal(await isThere(LIST), false);
 		await sleep(700);
 		await pressButton('Install');
@@ -197,6 +203,10 @@ describe('the list of plugins', () => {
 	it('installs what is in the plugin folder, one after the other, and is back each time', async () => {
 		await openList();
 		await says(LIST, 'You have no plugins installed.');
+		assert.match(
+			await textOf(LIST),
+			/Installed plugins[\s\S]*Only install plugins you fully trust\s+Installing a plugin is at your own risk\. A plugin can do almost everything[\s\S]*You have no plugins installed\./
+		);
 		await says(LIST, 'worker.slplugin');
 		assert.equal(await inFocus(), 'Close');
 		assert.match(await textOf(row(DECK)), /Deck\s+streamline\.deck\s+Version \d/);
@@ -416,6 +426,29 @@ describe('the list of plugins', () => {
 			await closeList();
 		} finally {
 			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
+		}
+	});
+
+	it('says it in Dutch in the smallest app, where nothing moves for a status line', async () => {
+		await restart({ ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' });
+		await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);
+		try {
+			await openList();
+			await says(LIST, 'Installeer alleen plugins die je volledig vertrouwt');
+			await says(LIST, 'Een plugin installeren doe je op eigen risico.');
+			await says(row(WORKER), 'Dit werkt op de achtergrond, zonder venster.');
+			await scrollTo(row(WORKER));
+			const inList = await listPlaces();
+
+			await crash(WORKER);
+			await says(row(WORKER), 'Deze module is gecrasht en gestopt.');
+			assert.deepEqual(await listPlaces(), inList);
+			// Loading it again gives the switch the focus, and the list scrolls to that.
+			await press(loadAgain(WORKER));
+			await says(row(WORKER), 'Dit werkt op de achtergrond, zonder venster.');
+			await closeList();
+		} finally {
+			await restart(ENVIRONMENT);
 		}
 	});
 

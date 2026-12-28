@@ -220,7 +220,7 @@ describe(`the AppImage with ${process.env.SOUND_SERVER}`, { timeout: 600_000 }, 
 					),
 				COMPILE_TIMEOUT_MS
 			);
-		await dialogSays('Installing a plugin is at your own risk.');
+		await dialogSays('Only install plugins you fully trust');
 		await sleep(1_000);
 		await app.executeScript(
 			`[...document.querySelectorAll('[role="dialog"] button')]

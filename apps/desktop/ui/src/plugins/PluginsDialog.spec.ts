@@ -125,6 +125,38 @@ describe('PluginsDialog', () => {
 		expect(section('Installed plugins')).toHaveTextContent('You have no plugins installed.');
 	});
 
+	it.each([
+		[
+			'en',
+			'Installed plugins',
+			'Only install plugins you fully trust',
+			"Installing a plugin is at your own risk. A plugin can do almost everything that you can do on this computer, and it doesn't ask you first. It can read, change and delete all your files, and use the internet, also to send your files to someone else. It can change your Library and control the decks, even when you are on air."
+		],
+		[
+			'nl',
+			'Geïnstalleerde plugins',
+			'Installeer alleen plugins die je volledig vertrouwt',
+			'Een plugin installeren doe je op eigen risico. Een plugin kan bijna alles wat jij op deze computer kunt, en vraagt jou dat niet eerst. De plugin kan al je bestanden lezen, wijzigen en verwijderen, en het internet gebruiken, ook om je bestanden naar iemand anders te sturen. Ook kan de plugin je Bibliotheek wijzigen en de decks bedienen, zelfs als er wordt uitgezonden.'
+		]
+	] as const)(
+		'says what a plugin can do above the installed plugins, in %s',
+		(language, name, title, explanation) => {
+			overwriteGetLocale(() => language);
+
+			renderList({ [DECK]: deck, [JINGLES]: listed() });
+
+			const installed = section(name);
+			expect(installed).toHaveTextContent(`${title} ${explanation}`);
+			const [row] = within(installed).getAllByRole('listitem');
+			expect(
+				within(installed).getByText(title).compareDocumentPosition(row) &
+					Node.DOCUMENT_POSITION_FOLLOWING
+			).toBeTruthy();
+			// That is only for the question about one file.
+			expect(screen.queryByText(/check plugins|controleert plugins/)).not.toBeInTheDocument();
+		}
+	);
+
 	it('has the id for the name of a plugin that could not be read, and no version', () => {
 		renderList({ [JINGLES]: { ...stopped('failed'), name: null, version: null } });
 

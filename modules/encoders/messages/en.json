@@ -93,7 +93,7 @@
 	"encoders_no_keychain_dont_save": "Don't save",
 	"encoders_no_keychain_dont_save_hint": "Streamline keeps it until it quits. After that, enter it again.",
 	"encoders_no_keychain_local_file": "Store in a local file",
-	"encoders_no_keychain_local_file_hint": "Anyone with access to this account can read the file.",
+	"encoders_no_keychain_local_file_hint": "Anyone with access to this account can read the file. Plugins can read the password too.",
 	"encoders_password_title": "Password for {name}",
 	"encoders_password_message": "Streamline needs the source password to start this encoder. What you enter isn't stored.",
 	"encoders_password_remember": "Remember until Streamline quits",

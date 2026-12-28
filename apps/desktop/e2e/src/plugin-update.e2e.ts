@@ -28,6 +28,7 @@ const DIALOG = '[data-modal] [role="dialog"]';
 const MENU_ITEM = '[role="menuitem"]';
 const WINDOW = '[data-window-id="jingles-1"]';
 const PLACEHOLDER = "This module isn't installed.";
+const TRUST_TITLE = 'Only install plugins you fully trust';
 
 type Place = { x: number; y: number; width: number; height: number };
 
@@ -149,7 +150,7 @@ describe('updating and removing a plugin', () => {
 	};
 	const install = async (name: string, done: string) => {
 		await drop(name);
-		await dialogSays('Installing a plugin is at your own risk.');
+		await dialogSays(TRUST_TITLE);
 		await confirm('Install');
 		await dialogSays(done, COMPILE_TIMEOUT_MS);
 		await press('Close');
@@ -226,7 +227,8 @@ describe('updating and removing a plugin', () => {
 		const asked = await dialogSays('Do you want to update it to version 2.0.0?');
 		assert.match(asked, /You have version 1\.0\.0 of this plugin\./);
 		assert.match(asked, /You are on air\. The stream and the decks go on/);
-		assert.match(asked, /at your own risk/);
+		assert.ok(asked.includes(TRUST_TITLE));
+		assert.match(asked, /at your own risk\. A plugin can do almost everything/);
 		assert.equal(await run('return document.activeElement.innerText.trim();'), 'Cancel');
 		const whileAsked = await dialogPlaces();
 
@@ -387,7 +389,7 @@ describe('updating and removing a plugin', () => {
 		const dutch = { ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' };
 		app = await startApp({ environment: dutch, dataDir });
 		await drop('jingles-of-alice.slplugin');
-		await dialogSays('op eigen risico');
+		await dialogSays('Installeer alleen plugins die je volledig vertrouwt');
 		await confirm('Installeren');
 		await dialogSays('De plugin is geïnstalleerd.', COMPILE_TIMEOUT_MS);
 		await press('Sluiten');
@@ -413,6 +415,8 @@ describe('updating and removing a plugin', () => {
 		const asked = await dialogSays('Wil je terug naar versie 1.0.0?');
 		assert.match(asked, /Er wordt uitgezonden\./);
 		assert.match(asked, /van een andere maker/);
+		assert.match(asked, /Installeer alleen plugins die je volledig vertrouwt/);
+		assert.match(asked, /op eigen risico\. Een plugin kan bijna alles/);
 		const overflow = await run<number[]>(
 			`const box = document.querySelector(arguments[0] + ' [role="group"]');
 			const body = box.parentElement;

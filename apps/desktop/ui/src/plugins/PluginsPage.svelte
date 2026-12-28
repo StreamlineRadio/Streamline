@@ -5,6 +5,7 @@
 	import { m } from '../paraglide/messages.js';
 	import type { PluginList } from './plugin-list.svelte';
 	import PluginRow from './PluginRow.svelte';
+	import PluginTrust from './PluginTrust.svelte';
 
 	/**
 	 * Every module there is, with how it does and what the user can do with it, and the files in the
@@ -131,6 +132,7 @@
 			{@render button(m.plugins_open_folder(), 'folder', openFolder)}
 			{@render button(m.plugin_install_menu(), 'install', pickPlugin)}
 		</div>
+		<PluginTrust />
 		{#if plugins.length > 0}
 			{@render moduleRows(plugins)}
 		{:else}

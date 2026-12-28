@@ -50,6 +50,11 @@ const refusedFor = (reason: InstallRefusal): OpenInstall['step'] => ({
 	installedVersion: null
 });
 
+const TRUST_TITLE = 'Only install plugins you fully trust';
+const TRUST_TEXT =
+	"Installing a plugin is at your own risk. A plugin can do almost everything that you can do on this computer, and it doesn't ask you first. It can read, change and delete all your files, and use the internet, also to send your files to someone else. It can change your Library and control the decks, even when you are on air.";
+const NOT_CHECKED = "Streamline doesn't check plugins";
+
 /** The X in the corner has the name of the last button, which it does the same as. */
 const button = (name: string) => screen.queryAllByRole('button', { name }).at(-1);
 const status = () => screen.getByRole('status');
@@ -99,10 +104,12 @@ describe('InstallPlugin', () => {
 	it('says what the risk is before it asks, with the focus on Cancel', async () => {
 		renderWindow(asking);
 
-		expect(status()).toHaveTextContent('Installing a plugin is at your own risk.');
-		expect(status()).toHaveTextContent(
-			'It can read and change your Library, see where the files are on this computer, and delete those files. It can also control the decks, even when you are on air.'
-		);
+		expect(status()).toHaveTextContent(`${TRUST_TITLE} ${TRUST_TEXT} ${NOT_CHECKED}`);
+		// Each thing is said once.
+		expect(status().textContent!.match(/at your own risk|you fully trust|you trust/g)).toEqual([
+			'you fully trust',
+			'at your own risk'
+		]);
 		expect(button('Cancel')).toHaveFocus();
 		expect(pluginInstallConfirm).not.toHaveBeenCalled();
 
@@ -111,6 +118,15 @@ describe('InstallPlugin', () => {
 
 		expect(pluginInstallConfirm).toHaveBeenCalledExactlyOnceWith(5);
 		expect(pluginInstallClose).not.toHaveBeenCalled();
+	});
+
+	it('says in Dutch what a plugin can do', () => {
+		overwriteGetLocale(() => 'nl');
+		renderWindow(asking);
+
+		expect(status()).toHaveTextContent(
+			'Installeer alleen plugins die je volledig vertrouwt Een plugin installeren doe je op eigen risico. Een plugin kan bijna alles wat jij op deze computer kunt, en vraagt jou dat niet eerst. De plugin kan al je bestanden lezen, wijzigen en verwijderen, en het internet gebruiken, ook om je bestanden naar iemand anders te sturen. Ook kan de plugin je Bibliotheek wijzigen en de decks bedienen, zelfs als er wordt uitgezonden.'
+		);
 	});
 
 	it('installs nothing on a press that comes before the user can have seen the question', async () => {
@@ -325,7 +341,9 @@ describe('InstallPlugin', () => {
 		expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument();
 		expect(status()).toHaveTextContent('You have version 1.0.0 of this plugin');
 		expect(status()).toHaveTextContent(question);
-		expect(status()).toHaveTextContent('Installing a plugin is at your own risk.');
+		expect(status()).toHaveTextContent(`${TRUST_TITLE} ${TRUST_TEXT}`);
+		expect(status()).not.toHaveTextContent(NOT_CHECKED);
+		expect(status()).not.toHaveTextContent('from a maker you trust');
 		expect(status()).not.toHaveTextContent('You are on air.');
 		expect(button('Cancel')).toHaveFocus();
 		expect(screen.getAllByRole('button', { name: label }).at(-1)).toBeInTheDocument();

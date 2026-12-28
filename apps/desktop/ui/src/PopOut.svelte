@@ -14,9 +14,7 @@
 	const windowToasts = new WindowToasts();
 	const foldedToasts = $derived(windowToasts.foldedIn(windowId));
 
-	onMount(() => {
-		store.connect().catch((err) => console.warn('cannot reach the host store', err));
-	});
+	onMount(() => store.stayConnected());
 </script>
 
 <main

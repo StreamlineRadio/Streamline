@@ -87,6 +87,9 @@
 	"library_undo_title": "Zet de lijst terug in de volgorde van voor het sorteren of willekeurig ordenen",
 	"library_undo_folders_title": "Zet de mappen terug in de volgorde van voor het sorteren",
 	"library_undo_folder_move_title": "Zet de map terug waar hij stond",
+	"library_undo_songs_move_title": "Zet de nummers terug waar ze stonden",
+	"library_undo_songs_add_title": "Haal de toegevoegde nummers weer uit de map",
+	"library_undo_songs_remove_title": "Zet de nummers terug in de map",
 	"library_sort_folders": "Mappen op naam sorteren",
 	"library_sort_subfolders": "Submappen op naam sorteren",
 	"library_sort_folders_failed": "Kan de mappen niet sorteren.",
@@ -186,6 +189,18 @@
 		}
 	],
 	"library_undo_folder_move_failed": "Kan de map niet terugzetten.",
+	"library_songs_back_without": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "1 nummer kon niet terug, want het zit niet meer in de bibliotheek.",
+				"countPlural=*": "{total} nummers konden niet terug, want ze zitten niet meer in de bibliotheek."
+			}
+		}
+	],
+	"library_undo_songs_folder_gone": "De nummers kunnen niet terug, want de map waar ze in zaten is er niet meer.",
+	"library_undo_songs_failed": "Kan de laatste wijziging aan de nummers niet ongedaan maken.",
 	"library_delete_folder_failed": "Kan de map niet verwijderen.",
 	"library_add_folders_title": [
 		{

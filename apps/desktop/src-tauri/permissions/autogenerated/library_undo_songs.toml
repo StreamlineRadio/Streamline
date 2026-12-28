@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-undo-songs"
+description = "Enables the library_undo_songs command without any pre-configured scope."
+commands.allow = ["library_undo_songs"]
+
+[[permission]]
+identifier = "deny-library-undo-songs"
+description = "Denies the library_undo_songs command without any pre-configured scope."
+commands.deny = ["library_undo_songs"]

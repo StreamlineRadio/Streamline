@@ -5,7 +5,11 @@ mod certificates;
 mod fake_server;
 mod local_icecast;
 mod metadata;
+mod ogg;
+mod ogg_reconnect;
+mod ogg_titles;
 #[path = "../ports/mod.rs"]
 mod ports;
+mod relay;
 mod support;
 mod tls;

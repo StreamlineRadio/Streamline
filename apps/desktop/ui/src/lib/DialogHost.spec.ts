@@ -15,8 +15,8 @@ const quitDialog = (overrides: Partial<OpenDialog> = {}): OpenDialog => ({
 	titleKey: 'quit_on_air_title',
 	messageKey: 'quit_on_air_message',
 	buttons: [
-		{ choice: 'quit', labelKey: 'quit_on_air_quit' },
-		{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+		{ choice: 'quit', labelKey: 'quit_on_air_quit', isDanger: false },
+		{ choice: 'cancel', labelKey: 'quit_on_air_cancel', isDanger: false }
 	],
 	cancelChoice: 'cancel',
 	isWarning: false,
@@ -58,6 +58,17 @@ describe('DialogHost', () => {
 		const message = screen.getByText('You are on air. Quit anyway?');
 		expect(message).toHaveClass('text-danger-300');
 		expect(message).not.toHaveClass('text-primary-100');
+	});
+
+	it('has a button that takes something away in red, and no other', () => {
+		const buttons = [
+			{ choice: 'quit', labelKey: 'quit_on_air_quit', isDanger: true },
+			{ choice: 'cancel', labelKey: 'quit_on_air_cancel', isDanger: false }
+		];
+		render(DialogHost, { dialogs: [quitDialog({ buttons })] });
+
+		expect(screen.getByRole('button', { name: 'Quit' })).toHaveClass('bg-danger-500');
+		expect(screen.getByRole('button', { name: 'Cancel' })).not.toHaveClass('bg-danger-500');
 	});
 
 	it('tells the host it shows the dialog, once, and again for the next one', async () => {

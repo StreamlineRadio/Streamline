@@ -92,8 +92,11 @@
 	let controlsWidth = $state(0);
 	/** When the fade-out that was asked for ends, as `Date.now()`. `null` while none runs. */
 	let fadeEndsAt = $state<number | null>(null);
-	/** The `startedAt` of the song that fades out. */
-	let fadingStartedAt: number | null = null;
+	/**
+	 * The `startedAt` of the song that fades out. `undefined` for a paused one until it plays: the
+	 * fade starts it, which gives it a new `startedAt`.
+	 */
+	let fadingStartedAt: number | null | undefined;
 	let now = $state(Date.now());
 	/** The file of a load that has run for `LOADING_SHOWN_AFTER_MS`, which the deck shows. */
 	let shownLoadingFile = $state<string | null>(null);
@@ -194,8 +197,10 @@
 
 	$effect(() => {
 		if (fadeEndsAt === null) return;
-		const isReplaced = deck?.startedAt !== fadingStartedAt;
-		if (song === null || !isPlaying || isReplaced) fadeEndsAt = null;
+		if (fadingStartedAt === undefined && isPlaying) fadingStartedAt = deck?.startedAt ?? null;
+		const isDropped =
+			fadingStartedAt !== undefined && (!isPlaying || deck?.startedAt !== fadingStartedAt);
+		if (song === null || isDropped) fadeEndsAt = null;
 	});
 
 	$effect(() => {
@@ -224,7 +229,7 @@
 	function fadeOut() {
 		now = Date.now();
 		fadeEndsAt = now + fadeOutMs;
-		fadingStartedAt = deck?.startedAt ?? null;
+		fadingStartedAt = isPlaying ? (deck?.startedAt ?? null) : undefined;
 		onfadeout();
 	}
 
@@ -370,7 +375,7 @@
 					icon={faArrowTrendDown}
 					title={m.deck_fade_out()}
 					size="xs"
-					disabled={song === null || !isPlaying || isFading}
+					disabled={song === null || isFading}
 					onclick={fadeOut}
 				/>
 				<input

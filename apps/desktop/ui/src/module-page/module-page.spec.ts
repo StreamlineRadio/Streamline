@@ -1,6 +1,7 @@
 import type { HostApi, Mount } from '@streamline/components';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openModulePage, type ModulePage } from './module-page';
+import { ARE_YOU_THERE } from './page-message';
 
 const MODULE_ID = 'com.alice.jingles';
 const NO_MOUNT = "abc123/index.js doesn't export mount(element, hostApi)";
@@ -22,14 +23,18 @@ function openPage(importModule: ModulePage['importModule'] = moduleThat(() => {}
 	const postMessage = vi.fn((_message: { event: string }, _target: string, ports: MessagePort[]) =>
 		ports[0]?.postMessage({ kind: 'connected', instanceId: 'jingles-1' })
 	);
+	const host = { postMessage } as unknown as Window;
 	const opened = openModulePage({
 		moduleId: MODULE_ID,
 		entry: 'abc123/index.js',
-		host: { postMessage } as unknown as Window,
+		host,
 		importModule
 	});
 	const told = () => postMessage.mock.calls.map(([message]) => message.event);
-	return { postMessage, opened, told };
+	/** jsdom takes no plain object for the source of a message. */
+	const hears = (source: unknown, data: unknown) =>
+		window.dispatchEvent(Object.assign(new Event('message'), { source, data }));
+	return { postMessage, opened, told, host, hears };
 }
 
 function dragFiles(type: string, types = ['Files']) {
@@ -164,6 +169,34 @@ describe('openModulePage', () => {
 
 		window.dispatchEvent(new FocusEvent('focus'));
 		expect(told()).toEqual(['opened', 'loaded', 'used', 'used']);
+	});
+
+	it('says that it is there when the window around it asks, also while the module loads', () => {
+		const { told, host, hears } = openPage(() => new Promise(() => {}));
+
+		hears(host, ARE_YOU_THERE);
+		expect(told()).toEqual(['opened', 'here']);
+
+		hears(host, 'something else');
+		hears(window, ARE_YOU_THERE);
+		expect(told()).toEqual(['opened', 'here']);
+	});
+
+	it('keeps the question of the window from the module, and no other message', () => {
+		const heard: unknown[] = [];
+		const { host, hears } = openPage(
+			moduleThat(() => {
+				const listen = (event: MessageEvent) => heard.push(event.data);
+				window.addEventListener('message', listen, true);
+				window.addEventListener('message', listen);
+			})
+		);
+
+		hears(host, ARE_YOU_THERE);
+		expect(heard).toEqual([]);
+
+		hears(host, 'something else');
+		expect(heard).toEqual(['something else', 'something else']);
 	});
 
 	it('keeps Space and the F-keys from the module before its code runs', () => {

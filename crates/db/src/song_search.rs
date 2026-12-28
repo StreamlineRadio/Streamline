@@ -42,9 +42,9 @@ pub struct SearchPage {
 /// a transaction.
 pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Error> {
     let limit = query.limit.min(PAGE_SIZE);
-    let patterns: Vec<String> = query.text.split_whitespace().map(like_pattern).collect();
+    let terms: Vec<&str> = query.text.split_whitespace().collect();
     let _snapshot = conn.unchecked_transaction()?;
-    if patterns.is_empty() {
+    if terms.is_empty() {
         let total = conn.query_row(
             "SELECT COUNT(*) FROM folder_entries WHERE folder_id = ?1",
             [&query.folder_id],
@@ -60,29 +60,18 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
         return Ok(SearchPage { items, total });
     }
 
-    let matches = matching_entries(patterns.len());
-    let mut parameters: Vec<&dyn ToSql> = vec![&query.folder_id];
-    parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
-    let total = conn.query_row(
-        &format!("SELECT COUNT(*) {matches}"),
-        parameters.as_slice(),
-        |row| row.get(0),
-    )?;
-
-    let limit_number = patterns.len() + 2;
-    let offset_number = patterns.len() + 3;
-    parameters.extend([&limit as &dyn ToSql, &query.offset]);
-    let items = conn
-        .prepare(&format!(
-            "SELECT folder_entries.id AS entry_id, folder_entries.position AS entry_position,
-                 songs.*
-             {matches}
-             ORDER BY folder_entries.position
-             LIMIT ?{limit_number} OFFSET ?{offset_number}"
-        ))?
-        .query_map(parameters.as_slice(), item_from_row)?
+    let matches = matching_entries(conn, &query.folder_id, &terms, 0, u32::MAX)?;
+    let mut item = conn.prepare(ITEM)?;
+    let items = matches
+        .iter()
+        .skip(query.offset as usize)
+        .take(limit as usize)
+        .map(|entry_id| item.query_row([entry_id], item_from_row))
         .collect::<Result<_, _>>()?;
-    Ok(SearchPage { items, total })
+    Ok(SearchPage {
+        items,
+        total: matches.len() as u32,
+    })
 }
 
 /// The entry ids of the list's items that match the text, from the `offset`th on and at most
@@ -95,51 +84,101 @@ pub fn entry_ids(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<i64>, Error> {
-    let patterns: Vec<String> = text.split_whitespace().map(like_pattern).collect();
-    if patterns.is_empty() {
-        let end = i64::from(offset) + i64::from(limit);
-        return Ok(conn
-            .prepare(
-                "SELECT id FROM folder_entries
-                 WHERE folder_id = ?1 AND position >= ?2 AND position < ?3
-                 ORDER BY position",
-            )?
-            .query_map(rusqlite::params![folder_id, offset, end], |row| row.get(0))?
-            .collect::<Result<_, _>>()?);
+    let terms: Vec<&str> = text.split_whitespace().collect();
+    if !terms.is_empty() {
+        return matching_entries(conn, folder_id, &terms, offset, limit);
     }
+    let end = i64::from(offset) + i64::from(limit);
+    Ok(conn
+        .prepare(
+            "SELECT id FROM folder_entries
+             WHERE folder_id = ?1 AND position >= ?2 AND position < ?3
+             ORDER BY position",
+        )?
+        .query_map(rusqlite::params![folder_id, offset, end], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
 
-    let limit_number = patterns.len() + 2;
-    let offset_number = patterns.len() + 3;
-    let mut parameters: Vec<&dyn ToSql> = vec![&folder_id];
+/// The ids of the folder's entries that have each of the terms in their title, artist, album or
+/// path, from the `offset`th on and at most `limit`, in the order of the folder.
+fn matching_entries(
+    conn: &Connection,
+    folder_id: &str,
+    terms: &[&str],
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<i64>, Error> {
+    let index_query = index_query(terms);
+    let from = if finds_few(conn, folder_id, &index_query)? {
+        INDEXED_ENTRIES
+    } else {
+        EVERY_ENTRY
+    };
+    let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
+    let filter: String = (5..patterns.len() + 5)
+        .map(|number| {
+            let in_any_field = ["title", "artist", "album", "path"]
+                .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
+                .join(" OR ");
+            format!(" AND ({in_any_field})")
+        })
+        .collect();
+    let mut parameters: Vec<&dyn ToSql> = vec![&folder_id, &index_query, &limit, &offset];
     parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
-    parameters.extend([&limit as &dyn ToSql, &offset]);
     Ok(conn
         .prepare(&format!(
-            "SELECT folder_entries.id {}
-             ORDER BY folder_entries.position
-             LIMIT ?{limit_number} OFFSET ?{offset_number}",
-            matching_entries(patterns.len())
+            "SELECT folder_entries.id {from}{filter}
+             ORDER BY folder_entries.position LIMIT ?3 OFFSET ?4"
         ))?
         .query_map(parameters.as_slice(), |row| row.get(0))?
         .collect::<Result<_, _>>()?)
 }
 
-/// The `FROM` and `WHERE` of the entries of folder `?1` that have each of `term_count` patterns,
-/// which are `?2` and on, in their title, artist, album or path.
-fn matching_entries(term_count: usize) -> String {
-    let filter = (2..term_count + 2)
-        .map(|number| {
-            let in_any_field = ["title", "artist", "album", "path"]
-                .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
-                .join(" OR ");
-            format!("({in_any_field})")
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    format!(
-        "FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
-         WHERE folder_entries.folder_id = ?1 AND {filter}"
-    )
+/// The entries of folder `?1`, in its order.
+const EVERY_ENTRY: &str = "FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+     WHERE folder_entries.folder_id = ?1";
+
+/// The entries of folder `?1` whose songs the index finds for `?2`. The index is read first: the
+/// cross joins keep SQLite to this order.
+const INDEXED_ENTRIES: &str = "FROM song_search
+     CROSS JOIN songs ON songs.rowid = song_search.rowid
+     CROSS JOIN folder_entries ON folder_entries.song_id = songs.id
+     WHERE song_search MATCH ?2 AND folder_entries.folder_id = ?1";
+
+/// Whether the index finds so few songs that looking up their entries is less work than reading
+/// every entry of the folder. The two take about as long per song.
+fn finds_few(conn: &Connection, folder_id: &str, index_query: &str) -> Result<bool, Error> {
+    if index_query.is_empty() {
+        return Ok(false);
+    }
+    // Positions run from 0 without gaps, so the last one tells how long the list is.
+    let few: i64 = conn.query_row(
+        "SELECT ifnull(MAX(position), 0) / 2 FROM folder_entries WHERE folder_id = ?1",
+        [folder_id],
+        |row| row.get(0),
+    )?;
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM song_search WHERE song_search MATCH ?1 LIMIT ?2)",
+        rusqlite::params![index_query, few],
+        |row| row.get(0),
+    )?;
+    Ok(found < few)
+}
+
+/// Asks the index for the songs with every three characters in a row of the terms. That is each
+/// song that matches, and some that don't. Empty when no term has three characters.
+///
+/// `LIKE` stops at a NUL, and so does this.
+fn index_query(terms: &[&str]) -> String {
+    let mut quoted = Vec::new();
+    for term in terms {
+        let characters: Vec<char> = term.chars().take_while(|&c| c != '\0').collect();
+        quoted.extend(characters.windows(3).map(|three| {
+            let text: String = three.iter().collect();
+            format!("\"{}\"", text.replace('"', "\"\""))
+        }));
+    }
+    quoted.join(" AND ")
 }
 
 /// Matches `term` anywhere, with the characters `LIKE` treats as wildcards taken literally.
@@ -162,6 +201,12 @@ fn item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         song: songs::from_row(row)?,
     })
 }
+
+/// The entry with id `?1`, with its song.
+const ITEM: &str =
+    "SELECT folder_entries.id AS entry_id, folder_entries.position AS entry_position, songs.*
+     FROM folder_entries JOIN songs ON songs.id = folder_entries.song_id
+     WHERE folder_entries.id = ?1";
 
 /// The entries of folder `?1` at positions `?2` up to `?2 + ?3`, with their songs.
 const LIST_PAGE: &str =
@@ -363,6 +408,47 @@ mod tests {
             search_paths(&conn, ALL_MEDIA, "BEATLES"),
             ["/music/rock/yesterday.mp3", "/music/rock/help.mp3"]
         );
+    }
+
+    #[test]
+    fn an_accent_and_the_case_of_a_letter_with_one_count() {
+        let (_dir, conn) = test_db();
+        let song_ids = [
+            add_song(&conn, "/m/lower.mp3", Some("c\u{e9}line"), None),
+            add_song(&conn, "/m/upper.mp3", Some("C\u{c9}LINE"), None),
+            add_song(&conn, "/m/none.mp3", Some("Celine"), None),
+        ];
+        enter(&conn, ALL_MEDIA, &song_ids);
+
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "C\u{e9}LINE"),
+            ["/m/lower.mp3"]
+        );
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "c\u{c9}line"),
+            ["/m/upper.mp3"]
+        );
+        assert_eq!(search_paths(&conn, ALL_MEDIA, "celine"), ["/m/none.mp3"]);
+    }
+
+    #[test]
+    fn one_and_two_characters_match_alone_and_beside_a_longer_term() {
+        let (_dir, conn) = test_db();
+        seed_beatles_and_miles(&conn);
+
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "z"),
+            ["/music/jazz/so-what.flac"]
+        );
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "ye"),
+            ["/music/rock/yesterday.mp3"]
+        );
+        assert_eq!(
+            search_paths(&conn, ALL_MEDIA, "beatles ye"),
+            ["/music/rock/yesterday.mp3"]
+        );
+        assert!(search_paths(&conn, ALL_MEDIA, "davis ye").is_empty());
     }
 
     #[test]

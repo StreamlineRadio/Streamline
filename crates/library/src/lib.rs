@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -15,17 +15,20 @@ use streamline_db::{Connection, Error, Writer};
 use streamline_plugin_api::interfaces;
 use tokio::sync::oneshot;
 
+mod analysis_pass;
 mod analyzer;
+mod cache_sweep;
 mod cover_turns;
 mod entries;
 mod files;
 mod folder_undo;
 mod folders;
 mod import;
+mod song_reads;
 
 use folder_undo::FolderUndo;
 
-pub use analyzer::{AnalyzeError, Analyzer};
+pub use analysis_pass::AnalysisPass;
 pub use entries::{Spot, Transfer, read_page};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folder_undo::MissingSongs;
@@ -84,9 +87,22 @@ struct Shared {
     imports: Mutex<import::Imports>,
     /// The checks of files that wait. Never held while taking another lock.
     checks: Mutex<files::Checks>,
+    /// See [`Shared::on_change`].
+    on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
+    /// Calls `on_change` after every change of a list, or of what the lists show of a song. It runs
+    /// with the changes held, so it must not wait for anything. Only the first call counts.
+    fn on_change(&self, on_change: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(on_change));
+    }
+
+    /// Whether files are being added now, or will be as soon as the pool has a thread for it.
+    fn is_adding(&self) -> bool {
+        self.imports().is_running()
+    }
+
     fn imports(&self) -> MutexGuard<'_, import::Imports> {
         self.imports.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -159,6 +175,9 @@ impl Shared {
         self.store
             .emit(LIBRARY_INSTANCE, LIBRARY_INTERFACE, "listsChanged", payload)
             .expect("the library interface has the event");
+        if let Some(on_change) = self.on_change.get() {
+            on_change();
+        }
     }
 }
 
@@ -376,6 +395,7 @@ impl Library {
                 imports: Mutex::new(import::Imports::default()),
                 checks: Mutex::new(files::Checks::default()),
                 commits: Arc::default(),
+                on_change: OnceLock::new(),
             }),
             pool,
         }
@@ -582,6 +602,24 @@ mod testing {
             fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
             fs::write(&path, contents).unwrap();
             path
+        }
+
+        /// Another connection to the database.
+        pub fn open_database(&self) -> Connection {
+            streamline_db::open(&self.dir.path().join("streamline.db")).unwrap()
+        }
+
+        /// The cache folder. It is there once something is written to it.
+        pub fn cache(&self) -> PathBuf {
+            self.dir.path().join("cache")
+        }
+
+        /// Copies an audio fixture into the music folder.
+        pub fn copy_fixture(&self, fixture_name: &str, relative_path: &str) -> String {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/audio")
+                .join(fixture_name);
+            self.create(relative_path, &fs::read(fixture).unwrap())
         }
 
         /// Waits until no check of files runs or waits.

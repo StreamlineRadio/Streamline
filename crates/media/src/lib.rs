@@ -36,6 +36,7 @@ mod vorbis_header;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use analysis::analyze_broken_file;
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
+pub use cache_file::{CacheFile, cache_files, is_unfinished_cache_file};
 pub use cover_art::{CoverArt, CoverArtError, CoverPicture, read_cover_picture};
 pub use cue_points::CuePoints;
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};

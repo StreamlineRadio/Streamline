@@ -1,48 +1,51 @@
-//! Runs the analysis pass over songs on the background pool and records the result.
+//! Runs the analysis pass over one song and records the result.
 
-use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
-use streamline_core::priority::lower_to_lowest;
+use streamline_core::pool::{CancelToken, Lane};
 use streamline_db::songs::{self, Song, SongAnalysis};
 use streamline_db::{Connection, Error, Writer, song_id};
 use streamline_media::{
     Analysis, AnalysisError, CoverArt, CoverArtError, LoadError, ReadGate, read_cover_picture,
 };
 
+use tokio::sync::oneshot;
+
 use crate::cover_turns::CoverTurns;
+use crate::song_reads::{NoAnswer, ReadLeftBehind, read_apart};
 use crate::{millis, now_millis};
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(1);
 
-/// How long the thread that waits for room in the pool's bulk queue sleeps between its checks.
-const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(250);
-
-const RETRY_THREAD: &str = "streamline-analyzer-retry";
+/// A song whose reads don't get on for this long hangs. A deck holds them up for 10 seconds at most,
+/// and a drive that sleeps takes about as long to start.
+pub(crate) const HANG_LIMIT: Duration = Duration::from_secs(30);
 
 /// [`streamline_media::analyze`], in whose place the tests put a pass over a file that breaks.
-type AnalyzeFile = Arc<
+pub(crate) type AnalyzeFile = Arc<
     dyn Fn(&Path, &Arc<ReadGate>, &dyn Fn() -> bool) -> Result<Analysis, AnalysisError>
         + Send
         + Sync,
 >;
 
 #[derive(Debug, thiserror::Error)]
-pub enum AnalyzeError {
+pub(crate) enum AnalyzeError {
     #[error("the analysis was cancelled")]
     Cancelled,
     #[error("cannot read the file: {0}")]
     Unreadable(io::ErrorKind),
     #[error("the file changed after it was scanned")]
     Changed,
+    #[error("the file does not answer")]
+    Hangs(ReadLeftBehind),
+    #[error("the analysis panicked")]
+    Panicked,
     #[error("cannot decode the file: {0:?}")]
     Decode(LoadError),
     #[error("cannot write to the cache: {0}")]
@@ -57,281 +60,110 @@ pub enum AnalyzeError {
 /// instead, and no pass reads it again. A file that can't be read is tried again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
-/// and the cache entries of its old id stay behind.
+/// and the cache entries of its old id stay behind for the sweep of the cache.
 #[derive(Clone)]
-pub struct Analyzer {
+pub(crate) struct Analyzer {
     writer: Arc<Writer>,
     read_gate: Arc<ReadGate>,
-    pool: BackgroundPool,
     cache_dir: PathBuf,
-    pending: Arc<Mutex<Pending>>,
+    /// Read while the files of a song go into the cache, until its row says so. Whoever deletes
+    /// files from the cache writes it.
+    cache_lock: Arc<RwLock<()>>,
     /// Every clone of the analyzer shares them.
     cover_turns: Arc<CoverTurns>,
-    analyze_file: AnalyzeFile,
+    pub(crate) analyze_file: AnalyzeFile,
+    pub(crate) hang_limit: Duration,
 }
 
-/// What [`Analyzer::analyze_pending`] has still to do. Every clone of the analyzer shares it.
-#[derive(Default)]
-struct Pending {
-    waiting: VecDeque<Song>,
-    /// The ids of the songs that are waiting or have a job.
-    claimed: HashSet<String>,
-    /// The jobs that are queued or running.
-    jobs: usize,
-    /// A thread is waiting for room in the pool's queue to start the songs again.
-    retrying: bool,
-}
-
-/// Held by the job of a pending song. Whatever ends the job (it ran, it was cancelled before it
-/// started, or it panicked) drops this, and the job's slot goes to the next song.
-struct JobDone {
-    analyzer: Analyzer,
-    song_id: String,
-}
-
-impl Drop for JobDone {
-    fn drop(&mut self) {
-        {
-            let mut pending = self.analyzer.pending();
-            pending.claimed.remove(&self.song_id);
-            pending.jobs -= 1;
-        }
-        self.analyzer.start_jobs();
-    }
-}
-
-/// Held by the job of [`Analyzer::analyze`] for a song that was waiting in
-/// [`Analyzer::analyze_pending`]. When the job is cancelled, whether it had started or not, the
-/// song goes back to waiting.
-struct Requeue {
-    analyzer: Analyzer,
-    song: Option<Song>,
-}
-
-impl Requeue {
-    fn ended_without_a_cancel(&mut self) {
-        self.song = None;
-    }
-}
-
-impl Drop for Requeue {
-    fn drop(&mut self) {
-        let Some(song) = self.song.take() else {
-            return;
-        };
-        {
-            let mut pending = self.analyzer.pending();
-            if pending.claimed.insert(song.id.clone()) {
-                pending.waiting.push_back(song);
-            }
-        }
-        self.analyzer.start_jobs();
-    }
+/// What the reads of a song found out.
+struct SongRead {
+    analysis: Analysis,
+    cover_art: Option<CoverArt>,
 }
 
 impl Analyzer {
-    pub fn new(
+    pub(crate) fn new(
         writer: Arc<Writer>,
         read_gate: Arc<ReadGate>,
-        pool: BackgroundPool,
         cache_dir: PathBuf,
+        cache_lock: Arc<RwLock<()>>,
     ) -> Self {
         Self {
             writer,
             read_gate,
-            pool,
             cache_dir,
-            pending: Arc::default(),
+            cache_lock,
             cover_turns: Arc::default(),
             analyze_file: Arc::new(|path, read_gate, cancelled| {
                 streamline_media::analyze(path, read_gate, cancelled)
             }),
+            hang_limit: HANG_LIMIT,
         }
     }
 
-    /// Analyses one song on `lane`: [`Lane::Interactive`] for the song that plays next, which
-    /// never waits for bulk work. Does nothing for a song that has been analysed, or that failed
-    /// to decode, as its file is now. The job's key is the song id, so
-    /// `BackgroundPool::cancel_key` stops it. A song that still waits in
-    /// [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and goes back to
-    /// waiting when this job is cancelled.
-    ///
-    /// A full queue on the lane refuses the job with [`QueueFull`]. Nothing changes then, so the
-    /// caller can ask again later.
-    pub fn analyze(
+    /// Analyses one song on a thread of the pool, and returns how long the song is. `None` for a song
+    /// that has been analysed, or that failed to decode, as its file is now: nothing is done then.
+    pub(crate) fn run(
         &self,
         song: &Song,
         lane: Lane,
-    ) -> Result<JobHandle<Result<(), AnalyzeError>>, QueueFull> {
-        let place = self.pool.reserve(lane)?;
-        let was_waiting = self.take_from_waiting(&song.id);
-        let analyzer = self.clone();
-        let mut requeue = Requeue {
-            analyzer: self.clone(),
-            song: was_waiting.then(|| song.clone()),
-        };
-        let song = song.clone();
-        let key = song.id.clone();
-        Ok(place.submit(&key, move |cancel| {
-            let outcome = analyzer.run(&song, lane, cancel);
-            if !matches!(outcome, Err(AnalyzeError::Cancelled)) {
-                requeue.ended_without_a_cancel();
-            }
-            outcome
-        }))
-    }
-
-    /// Analyses the songs that need it on the bulk lane, one job per song with the song id as its
-    /// key. Only as many jobs are queued or running as the lane has threads, however many calls
-    /// there are: each job starts the next song when it ends, so a whole library never sits in
-    /// the pool's queue. A song that is already waiting or running from an earlier call is left
-    /// out. While the pool's bulk queue is full of other jobs, the songs wait, and start once the
-    /// queue has room.
-    pub fn analyze_pending(&self, songs: Vec<Song>) {
-        {
-            let mut pending = self.pending();
-            for song in songs.into_iter().filter(Song::needs_analysis) {
-                if pending.claimed.insert(song.id.clone()) {
-                    pending.waiting.push_back(song);
-                }
-            }
-        }
-        self.start_jobs();
-    }
-
-    fn start_jobs(&self) {
-        // A pool that is shutting down runs no jobs, so the waiting songs are let go instead of
-        // being passed through one no-op job each.
-        if self.pool.is_shutting_down() {
-            let mut pending = self.pending();
-            pending.waiting.clear();
-            pending.claimed.clear();
-            return;
-        }
-        let limit = self.pool.thread_count(Lane::Bulk);
-        while let Some(song) = self.take_waiting(limit) {
-            let Ok(place) = self.pool.reserve(Lane::Bulk) else {
-                self.put_back(song);
-                self.start_again_later();
-                return;
-            };
-            let analyzer = self.clone();
-            let done = JobDone {
-                analyzer: self.clone(),
-                song_id: song.id.clone(),
-            };
-            let key = song.id.clone();
-            // Dropping the handle only drops the result: the job runs, and the pool still
-            // cancels it.
-            drop(place.submit(&key, move |cancel| {
-                let _done = done;
-                match analyzer.run(&song, Lane::Bulk, cancel) {
-                    Ok(()) | Err(AnalyzeError::Cancelled) => {}
-                    // Logged where the song was marked.
-                    Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {}
-                    Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
-                }
-            }));
-        }
-    }
-
-    /// Puts a song the pool had no place for back at the front of the waiting ones.
-    fn put_back(&self, song: Song) {
-        let mut pending = self.pending();
-        pending.jobs -= 1;
-        pending.waiting.push_front(song);
-    }
-
-    /// The waiting songs start again once the pool's bulk queue has room. Jobs of other callers
-    /// fill it, so no job of ours may end to start them. One thread at the lowest priority checks
-    /// after every pause without asking for a place, so the wait adds nothing to the pool's
-    /// refused jobs.
-    fn start_again_later(&self) {
-        {
-            let mut pending = self.pending();
-            if pending.retrying {
-                return;
-            }
-            pending.retrying = true;
-        }
-        let analyzer = self.clone();
-        thread::Builder::new()
-            .name(RETRY_THREAD.to_owned())
-            .spawn(move || {
-                lower_to_lowest(RETRY_THREAD);
-                analyzer.wait_for_room();
-                analyzer.pending().retrying = false;
-                analyzer.start_jobs();
-            })
-            .expect("the retry thread starts");
-    }
-
-    /// Returns when the bulk queue has a place, or the pool is shutting down and `start_jobs`
-    /// lets the waiting songs go.
-    fn wait_for_room(&self) {
-        loop {
-            thread::sleep(QUEUE_FULL_PAUSE);
-            if self.pool.is_shutting_down() || self.pool.has_room(Lane::Bulk) {
-                return;
-            }
-        }
-    }
-
-    /// Takes the song out of the waiting ones. False when it wasn't waiting.
-    fn take_from_waiting(&self, song_id: &str) -> bool {
-        let mut pending = self.pending();
-        let Some(index) = pending
-            .waiting
-            .iter()
-            .position(|waiting| waiting.id == song_id)
-        else {
-            return false;
-        };
-        pending.waiting.remove(index);
-        pending.claimed.remove(song_id);
-        true
-    }
-
-    /// The next waiting song, counted as having a job. `None` when the lane has its jobs.
-    fn take_waiting(&self, limit: usize) -> Option<Song> {
-        let mut pending = self.pending();
-        if pending.jobs >= limit {
-            return None;
-        }
-        let song = pending.waiting.pop_front()?;
-        pending.jobs += 1;
-        Some(song)
-    }
-
-    fn pending(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn run(&self, song: &Song, lane: Lane, cancel: &CancelToken) -> Result<(), AnalyzeError> {
+        cancel: &CancelToken,
+    ) -> Result<Option<Duration>, AnalyzeError> {
         if !song.needs_analysis() {
-            return Ok(());
+            return Ok(None);
         }
-        check_unchanged(song)?;
-        let analyzed = (self.analyze_file)(Path::new(&song.path), &self.read_gate, &|| {
-            cancel.is_cancelled()
-        });
-        let analysis = match analyzed {
-            Ok(analysis) => analysis,
-            Err(AnalysisError::Cancelled) => return Err(AnalyzeError::Cancelled),
-            Err(AnalysisError::Failed(reason)) => {
-                if fails_until_the_file_changes(&reason) {
-                    self.mark_failed(song, &reason, cancel)?;
-                }
+        let read = read_apart(lane, cancel, self.hang_limit, {
+            let analyzer = self.clone();
+            let song = song.clone();
+            move |cancelled| analyzer.read(&song, lane, cancelled)
+        })
+        .map_err(|no_answer| match no_answer {
+            NoAnswer::Cancelled => AnalyzeError::Cancelled,
+            NoAnswer::Hangs(read) => AnalyzeError::Hangs(read),
+            NoAnswer::Panicked => AnalyzeError::Panicked,
+            NoAnswer::NotStarted(kind) => AnalyzeError::Unreadable(kind),
+        })?;
+        let SongRead {
+            analysis,
+            cover_art,
+        } = match read {
+            Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {
+                self.mark_failed(song, &reason, cancel)?;
                 return Err(AnalyzeError::Decode(reason));
             }
+            read => read?,
         };
-        let cover_art = self.make_cover_art(song, lane, cancel)?;
+        let _cache_lock = self
+            .cache_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
         let has_cover_art =
             cover_art.is_some_and(|cover_art| self.store_cover_art(song, &cover_art));
-        self.record(song, &analysis, has_cover_art, cancel)
+        self.record(song, &analysis, has_cover_art, cancel)?;
+        Ok(Some(analysis.duration))
+    }
+
+    /// Everything that reads the file of the song.
+    fn read(
+        &self,
+        song: &Song,
+        lane: Lane,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SongRead, AnalyzeError> {
+        self.read_gate.read(|| check_unchanged(song))?;
+        let analysis = (self.analyze_file)(Path::new(&song.path), &self.read_gate, cancelled)
+            .map_err(|err| match err {
+                AnalysisError::Cancelled => AnalyzeError::Cancelled,
+                AnalysisError::Failed(reason) => AnalyzeError::Decode(reason),
+            })?;
+        let cover_art = self.make_cover_art(song, lane, cancelled)?;
+        Ok(SongRead {
+            analysis,
+            cover_art,
+        })
     }
 
     /// The cover of the song. `None` when it has none, or none that can be used: that is logged,
@@ -341,14 +173,14 @@ impl Analyzer {
         &self,
         song: &Song,
         lane: Lane,
-        cancel: &CancelToken,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<CoverArt>, AnalyzeError> {
         let cover_art = match read_cover_picture(Path::new(&song.path), &self.read_gate) {
             Ok(None) => return Ok(None),
             Ok(Some(picture)) => {
                 let _turn = self
                     .cover_turns
-                    .take(lane, || cancel.is_cancelled())
+                    .take(lane, cancelled)
                     .ok_or(AnalyzeError::Cancelled)?;
                 picture.to_cover_art()
             }
@@ -397,8 +229,9 @@ impl Analyzer {
         let analyzed_at = now_millis();
         let id = song.id.clone();
         self.write(cancel, move |conn| {
-            songs::set_analysis(conn, &id, &measured, analyzed_at).map(drop)
-        })
+            songs::set_analysis(conn, &id, &measured, analyzed_at)
+        })?;
+        Ok(())
     }
 
     /// Writes that the song's file can't be decoded, and logs why once that is committed. Like
@@ -410,14 +243,8 @@ impl Analyzer {
         cancel: &CancelToken,
     ) -> Result<(), AnalyzeError> {
         let id = song.id.clone();
-        let marked = Arc::new(AtomicBool::new(false));
-        let marked_by_writer = Arc::clone(&marked);
-        self.write(cancel, move |conn| {
-            let updated = songs::set_analysis_failed(conn, &id)?;
-            marked_by_writer.store(updated, Ordering::Relaxed);
-            Ok(())
-        })?;
-        if marked.load(Ordering::Relaxed) {
+        let marked = self.write(cancel, move |conn| songs::set_analysis_failed(conn, &id))?;
+        if marked {
             tracing::warn!(
                 ?reason,
                 path = song.path,
@@ -427,37 +254,54 @@ impl Analyzer {
         Ok(())
     }
 
-    /// Makes `change` on the writer, again after a pause while its queue is full, and returns
-    /// once it is committed. A cancelled pass writes nothing.
-    fn write(
+    fn write<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
-        change: impl Fn(&Connection) -> Result<(), Error> + Clone + Send + 'static,
-    ) -> Result<(), AnalyzeError> {
-        let mut pause = FIRST_RETRY;
-        let committed = loop {
-            if cancel.is_cancelled() {
-                return Err(AnalyzeError::Cancelled);
-            }
-            match self.writer.write(change.clone()) {
-                Ok(committed) => break committed,
-                Err(Error::WriterFull) => {
-                    thread::sleep(pause);
-                    pause = (pause * 2).min(LAST_RETRY);
-                }
-                Err(err) => return Err(err.into()),
-            }
-        };
-        committed
-            .blocking_recv()
-            .map_err(|_| Error::WriterStopped)??;
-        Ok(())
+        change: impl Fn(&Connection) -> Result<T, Error> + Clone + Send + 'static,
+    ) -> Result<T, AnalyzeError> {
+        write_committed(&self.writer, cancel, change)?.ok_or(AnalyzeError::Cancelled)
     }
+}
+
+/// Makes `change` on the writer, again after a pause while its queue is full, and returns what it
+/// returned once that is committed. `None` when it is cancelled before the writer has it, and then
+/// nothing is written.
+pub(crate) fn write_committed<T: Send + 'static>(
+    writer: &Writer,
+    cancel: &CancelToken,
+    change: impl Fn(&Connection) -> Result<T, Error> + Clone + Send + 'static,
+) -> Result<Option<T>, Error> {
+    let mut pause = FIRST_RETRY;
+    while !cancel.is_cancelled() {
+        let change = change.clone();
+        let (sender, written) = oneshot::channel();
+        let queued = writer.write(move |conn| {
+            let _ = sender.send(change(conn)?);
+            Ok(())
+        });
+        match queued {
+            Ok(committed) => {
+                committed
+                    .blocking_recv()
+                    .map_err(|_| Error::WriterStopped)??;
+                return written
+                    .blocking_recv()
+                    .map(Some)
+                    .map_err(|_| Error::WriterStopped);
+            }
+            Err(Error::WriterFull) => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(LAST_RETRY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
 }
 
 /// Whether another pass over the same file would fail in the same way. A read that failed can
 /// work later: a share comes back, or a permission is restored.
-fn fails_until_the_file_changes(reason: &LoadError) -> bool {
+pub(crate) fn fails_until_the_file_changes(reason: &LoadError) -> bool {
     match reason {
         LoadError::Empty
         | LoadError::Truncated
@@ -490,7 +334,7 @@ mod tests {
     use std::fs::Permissions;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::SystemTime;
 
     use lofty::config::WriteOptions;
@@ -498,7 +342,7 @@ mod tests {
     use lofty::picture::Picture;
     use lofty::tag::{Tag, TagExt};
     use streamline_core::media_protocol::{ART_SIZES, art_path, peaks_path};
-    use streamline_core::pool::{JobError, QueuePlace};
+    use streamline_core::pool::{BackgroundPool, JobError, JobHandle};
     use streamline_db::Connection;
     use streamline_media::{PEAK_LEVELS, analyze_broken_file, read_seek_points};
     use tempfile::TempDir;
@@ -532,6 +376,22 @@ mod tests {
         fs::read(fixture("../pictures/progressive.jpg")).unwrap()
     }
 
+    type Analyzed = Result<Option<Duration>, AnalyzeError>;
+
+    fn submit(
+        pool: &BackgroundPool,
+        analyzer: &Analyzer,
+        song: &Song,
+        lane: Lane,
+    ) -> JobHandle<Analyzed> {
+        let analyzer = analyzer.clone();
+        let song = song.clone();
+        pool.submit(lane, &song.id.clone(), move |cancel| {
+            analyzer.run(&song, lane, cancel)
+        })
+        .unwrap()
+    }
+
     struct Setup {
         analyzer: Analyzer,
         pool: BackgroundPool,
@@ -557,8 +417,8 @@ mod tests {
                 analyzer: Analyzer::new(
                     Arc::clone(&writer),
                     Arc::clone(&read_gate),
-                    pool.clone(),
                     cache.clone(),
+                    Arc::default(),
                 ),
                 pool,
                 writer,
@@ -576,18 +436,6 @@ mod tests {
             let path = self.music.join(name);
             fs::copy(fixture(fixture_name), &path).unwrap();
             self.scan(&path)
-        }
-
-        fn add_songs(&self, count: usize) -> Vec<Song> {
-            (0..count)
-                .map(|index| self.add_song("flac.flac", &format!("{index}.flac")))
-                .collect()
-        }
-
-        /// The jobs of the pending songs, and the songs that wait for one.
-        fn pending_counts(&self) -> (usize, usize) {
-            let pending = self.analyzer.pending();
-            (pending.jobs, pending.waiting.len())
         }
 
         /// Upserts the song for the file as it is now.
@@ -658,17 +506,12 @@ mod tests {
             row.analysis_failed_key.as_deref() == Some(row.id.as_str())
         }
 
-        fn run(&self, song: &Song, lane: Lane) -> Result<(), AnalyzeError> {
-            block_on(self.analyzer.analyze(song, lane).unwrap().join()).unwrap()
+        fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Analyzed> {
+            submit(&self.pool, &self.analyzer, song, lane)
         }
 
-        /// Analyses the pending songs, and returns once none waits or has a job.
-        fn run_pending(&self, songs: Vec<Song>) {
-            self.analyzer.analyze_pending(songs);
-            self.wait_until(
-                || self.pending_counts() == (0, 0),
-                "the pending songs were not let go",
-            );
+        fn run(&self, song: &Song, lane: Lane) -> Analyzed {
+            block_on(self.analyze(song, lane).join()).unwrap()
         }
 
         /// Every read of the pass fails or panics once `broken_after` bytes are read.
@@ -722,21 +565,6 @@ mod tests {
             }
             release
         }
-
-        /// Takes every place in the lane's queue, so the pool refuses the next job.
-        fn fill_queue(&self, lane: Lane) -> Vec<QueuePlace<'_>> {
-            (0..lane.queue_limit())
-                .map(|_| self.pool.reserve(lane).unwrap())
-                .collect()
-        }
-
-        fn wait_until(&self, condition: impl Fn() -> bool, failure: &str) {
-            let deadline = std::time::Instant::now() + WAIT;
-            while !condition() {
-                assert!(std::time::Instant::now() < deadline, "{failure}");
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
     }
 
     #[test]
@@ -745,9 +573,9 @@ mod tests {
         let song = setup.add_song("mp3-cbr.mp3", "a.mp3");
         assert!(song.needs_analysis());
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
+        let outcome = block_on(setup.analyze(&song, Lane::Bulk).join());
 
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert!(matches!(outcome, Ok(Ok(_))), "{outcome:?}");
         let analyzed = setup.song(&song.path);
         assert!(!analyzed.needs_analysis());
         assert_eq!(analyzed.peaks_key.as_deref(), Some(song.id.as_str()));
@@ -896,7 +724,7 @@ mod tests {
 
         fs::rename(&elsewhere, &song.path).unwrap();
         setup.mend_reads();
-        setup.run_pending(vec![setup.song(&song.path)]);
+        setup.run(&setup.song(&song.path), Lane::Bulk).unwrap();
 
         assert!(setup.analyzed(&song));
         assert_eq!(setup.stored_art(&song), [true; _]);
@@ -911,8 +739,8 @@ mod tests {
         let turn = setup.analyzer.cover_turns.take(Lane::Bulk, || false);
 
         setup.run(&without_cover, Lane::Bulk).unwrap();
-        let cancelled = setup.analyzer.analyze(&first, Lane::Bulk).unwrap();
-        let waiting = setup.analyzer.analyze(&second, Lane::Interactive).unwrap();
+        let cancelled = setup.analyze(&first, Lane::Bulk);
+        let waiting = setup.analyze(&second, Lane::Interactive);
         thread::sleep(Duration::from_millis(500));
         assert!(!setup.analyzed(&first) && !setup.analyzed(&second));
         cancelled.cancel();
@@ -947,29 +775,23 @@ mod tests {
     fn a_song_that_is_analysed_is_not_decoded_again() {
         let setup = Setup::new();
         let song = setup.add_song("flac.flac", "a.flac");
-        block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join())
+        block_on(setup.analyze(&song, Lane::Bulk).join())
             .unwrap()
             .unwrap();
         let analyzed = setup.song(&song.path);
         // A second pass would fail on the missing file.
         fs::remove_file(&song.path).unwrap();
 
-        let outcome = block_on(
-            setup
-                .analyzer
-                .analyze(&analyzed, Lane::Bulk)
-                .unwrap()
-                .join(),
-        );
+        let outcome = block_on(setup.analyze(&analyzed, Lane::Bulk).join());
 
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert!(matches!(outcome, Ok(Ok(_))), "{outcome:?}");
     }
 
     #[test]
     fn a_changed_modification_time_invalidates_the_analysis() {
         let setup = Setup::new();
         let song = setup.add_song("flac.flac", "a.flac");
-        block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join())
+        block_on(setup.analyze(&song, Lane::Bulk).join())
             .unwrap()
             .unwrap();
         assert!(setup.analyzed(&song));
@@ -982,15 +804,9 @@ mod tests {
 
         assert_ne!(rescanned.id, song.id);
         assert!(rescanned.needs_analysis());
-        block_on(
-            setup
-                .analyzer
-                .analyze(&rescanned, Lane::Bulk)
-                .unwrap()
-                .join(),
-        )
-        .unwrap()
-        .unwrap();
+        block_on(setup.analyze(&rescanned, Lane::Bulk).join())
+            .unwrap()
+            .unwrap();
         let analyzed = setup.song(&song.path);
         assert!(!analyzed.needs_analysis());
         assert_eq!(analyzed.peaks_key.as_deref(), Some(rescanned.id.as_str()));
@@ -1006,7 +822,7 @@ mod tests {
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
+        let outcome = block_on(setup.analyze(&song, Lane::Bulk).join());
 
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Changed))),
@@ -1017,18 +833,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_fails_to_decode_is_marked_and_gets_no_job_again() {
+    fn a_file_that_fails_to_decode_is_marked() {
         let setup = Setup::new();
         let song = setup.add_song("bad/zero-channels.wav", "a.wav");
 
-        setup.run_pending(vec![song.clone()]);
+        setup.run(&song, Lane::Bulk).unwrap_err();
 
         assert!(setup.marked(&song));
         assert!(!setup.analyzed(&song));
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(vec![setup.song(&song.path)]);
-        assert_eq!(setup.pending_counts(), (0, 0));
-        drop(release);
+        assert!(!setup.song(&song.path).needs_analysis());
     }
 
     /// The header of a WAV file, and no samples.
@@ -1100,12 +913,12 @@ mod tests {
     fn a_marked_song_that_becomes_next_is_not_read_again() {
         let mut setup = Setup::new();
         let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
-        setup.run_pending(vec![song.clone()]);
+        setup.run(&song, Lane::Bulk).unwrap_err();
         setup.analyzer.analyze_file = Arc::new(|path, _, _| panic!("{path:?} was read again"));
 
         let outcome = setup.run(&setup.song(&song.path), Lane::Interactive);
 
-        assert!(matches!(outcome, Ok(())), "{outcome:?}");
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
     }
 
     /// An analyzer over the library of the test, which caches in `cache`.
@@ -1113,8 +926,8 @@ mod tests {
         Analyzer::new(
             Arc::clone(&test.writer),
             Arc::clone(&test.read_gate),
-            test.pool.clone(),
             cache.path().to_owned(),
+            Arc::default(),
         )
     }
 
@@ -1127,7 +940,7 @@ mod tests {
         let path = test.create("a.flac", broken);
         test.import_music();
         let failed = test.song(&path).unwrap();
-        let outcome = block_on(analyzer.analyze(&failed, Lane::Bulk).unwrap().join());
+        let outcome = block_on(submit(&test.pool, &analyzer, &failed, Lane::Bulk).join());
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
             "{outcome:?}"
@@ -1150,8 +963,8 @@ mod tests {
         let changed = test.song(&path).unwrap();
         assert_ne!(changed.id, failed.id);
         assert!(changed.needs_analysis());
-        let outcome = block_on(analyzer.analyze(&changed, Lane::Bulk).unwrap().join());
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        let outcome = block_on(submit(&test.pool, &analyzer, &changed, Lane::Bulk).join());
+        assert!(matches!(outcome, Ok(Ok(_))), "{outcome:?}");
         assert_eq!(
             test.song(&path).unwrap().peaks_key.as_deref(),
             Some(changed.id.as_str())
@@ -1175,7 +988,7 @@ mod tests {
         let mut setup = Setup::new();
         let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
         let (arrived, release) = setup.pause_the_pass();
-        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
+        let handle = setup.analyze(&song, Lane::Bulk);
         arrived.recv_timeout(WAIT).expect("the pass started");
 
         let touched = File::options().write(true).open(&song.path).unwrap();
@@ -1200,15 +1013,13 @@ mod tests {
         let mut setup = Setup::new();
         let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
         let (arrived, release) = setup.pause_the_pass();
-        setup.analyzer.analyze_pending(vec![song.clone()]);
+        let handle = setup.analyze(&song, Lane::Bulk);
         arrived.recv_timeout(WAIT).expect("the pass started");
 
-        setup.pool.cancel_key(&song.id);
+        handle.cancel();
+        assert!(matches!(block_on(handle.join()), Err(JobError::Cancelled)));
         release.send(()).unwrap();
-        setup.wait_until(
-            || setup.pending_counts() == (0, 0),
-            "the cancelled job did not end",
-        );
+        setup.pool.shutdown();
 
         assert_eq!(setup.song(&song.path).analysis_failed_key, None);
         assert!(!setup.analyzed(&song));
@@ -1239,7 +1050,7 @@ mod tests {
             assert!(row.needs_analysis());
 
             setup.mend_reads();
-            setup.run_pending(vec![row]);
+            setup.run(&row, Lane::Bulk).unwrap();
 
             assert!(setup.analyzed(&song));
             assert_eq!(setup.song(&song.path).analysis_failed_key, None);
@@ -1264,7 +1075,7 @@ mod tests {
         );
         assert_eq!(setup.song(&song.path).analysis_failed_key, None);
         fs::rename(&elsewhere, &song.path).unwrap();
-        setup.run_pending(vec![setup.song(&song.path)]);
+        setup.run(&setup.song(&song.path), Lane::Bulk).unwrap();
         assert!(setup.analyzed(&song));
     }
 
@@ -1288,7 +1099,7 @@ mod tests {
         );
         assert_eq!(setup.song(&song.path).analysis_failed_key, None);
         fs::set_permissions(&song.path, Permissions::from_mode(0o644)).unwrap();
-        setup.run_pending(vec![setup.song(&song.path)]);
+        setup.run(&setup.song(&song.path), Lane::Bulk).unwrap();
         assert!(setup.analyzed(&song));
     }
 
@@ -1322,8 +1133,8 @@ mod tests {
         let setup = Setup::new();
         let song = setup.add_song("bad/not-audio.mp3", "logged-once.mp3");
 
-        setup.run_pending(vec![song.clone()]);
-        setup.run_pending(vec![setup.song(&song.path)]);
+        setup.run(&song, Lane::Bulk).unwrap_err();
+        setup.run(&setup.song(&song.path), Lane::Bulk).unwrap();
 
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         // By the file name: the log writes the path quoted, which doubles each `\` of Windows.
@@ -1344,15 +1155,9 @@ mod tests {
         let song = setup.add_song("vorbis.ogg", "next.ogg");
         let release = setup.occupy_bulk_lane();
 
-        let outcome = block_on(
-            setup
-                .analyzer
-                .analyze(&song, Lane::Interactive)
-                .unwrap()
-                .join(),
-        );
+        let outcome = block_on(setup.analyze(&song, Lane::Interactive).join());
 
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert!(matches!(outcome, Ok(Ok(_))), "{outcome:?}");
         assert!(setup.analyzed(&song));
         drop(release);
     }
@@ -1363,12 +1168,12 @@ mod tests {
         let song = setup.add_song("flac.flac", "a.flac");
         let deck_busy = setup.read_gate.deck_busy();
 
-        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
+        let handle = setup.analyze(&song, Lane::Bulk);
         thread::sleep(Duration::from_millis(300));
         assert!(!setup.analyzed(&song));
         drop(deck_busy);
 
-        assert!(matches!(block_on(handle.join()), Ok(Ok(()))));
+        assert!(matches!(block_on(handle.join()), Ok(Ok(_))));
         assert!(setup.analyzed(&song));
     }
 
@@ -1378,7 +1183,7 @@ mod tests {
         let song = setup.add_song("flac.flac", "a.flac");
         let deck_busy = setup.read_gate.deck_busy();
 
-        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
+        let handle = setup.analyze(&song, Lane::Bulk);
         thread::sleep(Duration::from_millis(100));
         setup.pool.cancel_key(&song.id);
         drop(deck_busy);
@@ -1388,260 +1193,5 @@ mod tests {
             "the cancelled job delivered a result"
         );
         assert!(setup.song(&song.path).needs_analysis());
-    }
-
-    #[test]
-    fn pending_songs_are_analysed_a_few_jobs_at_a_time() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 5);
-        let release = setup.occupy_bulk_lane();
-
-        setup.analyzer.analyze_pending(songs.clone());
-
-        assert_eq!(setup.pending_counts(), (threads, 5));
-        drop(release);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "not every song was analysed",
-        );
-        setup.wait_until(
-            || setup.pending_counts() == (0, 0),
-            "the pending songs were not let go",
-        );
-    }
-
-    #[test]
-    fn calls_that_overlap_share_one_set_of_jobs_and_analyse_a_song_once() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 3);
-        let release = setup.occupy_bulk_lane();
-
-        setup.analyzer.analyze_pending(songs.clone());
-        setup.analyzer.analyze_pending(songs.clone());
-
-        assert_eq!(setup.pending_counts(), (threads, 3));
-        drop(release);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "not every song was analysed",
-        );
-    }
-
-    #[test]
-    fn a_song_that_becomes_next_leaves_the_pending_ones() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 3);
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-        let next = songs.last().unwrap();
-
-        let outcome = block_on(
-            setup
-                .analyzer
-                .analyze(next, Lane::Interactive)
-                .unwrap()
-                .join(),
-        );
-
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
-        assert!(setup.analyzed(next));
-        assert_eq!(setup.pending_counts(), (threads, 2));
-        drop(release);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "not every song was analysed",
-        );
-    }
-
-    #[test]
-    fn a_full_queue_refuses_an_analysis_and_changes_nothing() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 3);
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-        let next = songs.last().unwrap();
-        let places = setup.fill_queue(Lane::Interactive);
-
-        let refused = setup.analyzer.analyze(next, Lane::Interactive);
-
-        assert_eq!(refused.err(), Some(QueueFull));
-        assert_eq!(setup.pending_counts(), (threads, 3));
-        drop(places);
-        let outcome = block_on(
-            setup
-                .analyzer
-                .analyze(next, Lane::Interactive)
-                .unwrap()
-                .join(),
-        );
-        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
-        drop(release);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "not every song was analysed",
-        );
-    }
-
-    #[test]
-    fn pending_songs_wait_while_the_bulk_queue_is_full_and_start_once_it_has_room() {
-        let setup = Setup::new();
-        let songs = setup.add_songs(3);
-        let places = setup.fill_queue(Lane::Bulk);
-
-        setup.analyzer.analyze_pending(songs.clone());
-        setup.analyzer.analyze_pending(songs.clone());
-
-        assert_eq!(setup.pending_counts(), (0, 3));
-        assert!(setup.pool.refused_jobs() > 0);
-        drop(places);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "the waiting songs were not analysed once the queue had room",
-        );
-    }
-
-    #[test]
-    fn a_bulk_queue_that_stays_full_counts_one_refusal_however_long_it_lasts() {
-        let setup = Setup::new();
-        let songs = setup.add_songs(3);
-        let places = setup.fill_queue(Lane::Bulk);
-
-        setup.analyzer.analyze_pending(songs.clone());
-        thread::sleep(QUEUE_FULL_PAUSE * 3 + Duration::from_millis(100));
-
-        assert_eq!(setup.pool.refused_jobs(), 1);
-        drop(places);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "the waiting songs were not analysed once the queue had room",
-        );
-    }
-
-    #[test]
-    fn cancelling_the_queued_jobs_leaves_the_other_songs_to_analyse() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 4);
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-
-        for song in &songs[..threads] {
-            setup.pool.cancel_key(&song.id);
-        }
-        drop(release);
-
-        setup.wait_until(
-            || songs[threads..].iter().all(|song| setup.analyzed(song)),
-            "the other songs were not analysed",
-        );
-        assert!(songs[..threads].iter().all(|song| !setup.analyzed(song)));
-    }
-
-    #[test]
-    fn a_cancelled_analysis_of_a_waiting_song_puts_it_back_to_wait() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 3);
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-        let next = songs.last().unwrap();
-        let deck_busy = setup.read_gate.deck_busy();
-
-        let handle = setup.analyzer.analyze(next, Lane::Interactive).unwrap();
-        assert_eq!(setup.pending_counts(), (threads, 2));
-        handle.cancel();
-        drop(deck_busy);
-
-        setup.wait_until(
-            || setup.pending_counts() == (threads, 3),
-            "the song did not go back to waiting",
-        );
-        drop(release);
-        setup.wait_until(
-            || songs.iter().all(|song| setup.analyzed(song)),
-            "not every song was analysed",
-        );
-    }
-
-    #[test]
-    fn a_failed_analysis_of_a_waiting_song_does_not_put_it_back() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let mut songs = setup.add_songs(threads + 2);
-        let path = setup.music.join("notes.mp3");
-        fs::write(&path, b"this is not audio").unwrap();
-        songs.push(setup.scan(&path));
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-
-        let outcome = block_on(
-            setup
-                .analyzer
-                .analyze(songs.last().unwrap(), Lane::Interactive)
-                .unwrap()
-                .join(),
-        );
-
-        assert!(
-            matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
-            "{outcome:?}"
-        );
-        assert_eq!(setup.pending_counts(), (threads, 2));
-        drop(release);
-    }
-
-    #[test]
-    fn a_pool_that_is_shut_down_starts_no_jobs_and_keeps_no_songs() {
-        let setup = Setup::new();
-        let songs = setup.add_songs(4);
-        setup.pool.shutdown();
-
-        setup.analyzer.analyze_pending(songs.clone());
-
-        assert_eq!(setup.pending_counts(), (0, 0));
-        assert!(songs.iter().all(|song| !setup.analyzed(song)));
-    }
-
-    #[test]
-    fn a_shutdown_lets_go_of_the_waiting_songs_without_a_job_for_each() {
-        let setup = Setup::new();
-        let threads = setup.pool.thread_count(Lane::Bulk);
-        let songs = setup.add_songs(threads + 3);
-        let release = setup.occupy_bulk_lane();
-        setup.analyzer.analyze_pending(songs.clone());
-        assert_eq!(setup.pending_counts(), (threads, 3));
-        let pool = setup.pool.clone();
-        let shutdown = thread::spawn(move || pool.shutdown());
-        setup.wait_until(
-            || setup.pool.is_shutting_down(),
-            "the shutdown did not start",
-        );
-
-        drop(release);
-        shutdown.join().unwrap();
-
-        assert_eq!(setup.pending_counts(), (0, 0));
-        assert!(songs.iter().all(|song| !setup.analyzed(song)));
-    }
-
-    #[test]
-    fn songs_that_are_analysed_are_left_out_of_the_pending_ones() {
-        let setup = Setup::new();
-        let done = setup.add_song("flac.flac", "done.flac");
-        block_on(setup.analyzer.analyze(&done, Lane::Bulk).unwrap().join())
-            .unwrap()
-            .unwrap();
-        let done = setup.song(&done.path);
-        let todo = setup.add_song("flac.flac", "todo.flac");
-        // A second pass over the finished song would fail on the missing file and warn.
-        fs::remove_file(&done.path).unwrap();
-
-        setup.analyzer.analyze_pending(vec![done, todo.clone()]);
-
-        setup.wait_until(|| setup.analyzed(&todo), "the song was not analysed");
     }
 }

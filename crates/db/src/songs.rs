@@ -252,6 +252,69 @@ pub fn library_after(
         .collect::<Result<_, _>>()?)
 }
 
+/// The next `limit` songs of the library after this path that need an analysis, in path order, as
+/// [`Song::needs_analysis`] says. Songs whose file is missing are left out.
+pub fn library_to_analyze(
+    conn: &Connection,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Song>, Error> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT songs.* FROM songs
+             WHERE path > ?1 AND NOT missing
+                 AND (analyzed_at IS NULL OR peaks_key IS NOT id)
+                 AND analysis_failed_key IS NOT id
+                 AND {IN_LIBRARY}
+             ORDER BY path LIMIT ?2"
+        ))?
+        .query_map(rusqlite::params![after.unwrap_or(""), limit], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// What the cache has of a song of the library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedParts {
+    pub peaks: bool,
+    pub cover_art: bool,
+}
+
+/// Calls `each` with the id of every song of the library, and what the cache has of it.
+pub fn for_each_cached(
+    conn: &Connection,
+    mut each: impl FnMut(String, CachedParts),
+) -> Result<(), Error> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT id, peaks_key IS id, artwork_key IS id FROM songs WHERE {IN_LIBRARY}"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let parts = CachedParts {
+            peaks: row.get(1)?,
+            cover_art: row.get(2)?,
+        };
+        each(row.get(0)?, parts);
+    }
+    Ok(())
+}
+
+pub fn is_in_library(conn: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM songs WHERE id = ?1 AND {IN_LIBRARY})"
+        ))?
+        .query_row([id], |row| row.get(0))?)
+}
+
+/// Forgets that the cache has the peaks and the cover of this song, so it needs an analysis again.
+pub fn forget_cached(conn: &Connection, id: &str) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE songs SET peaks_key = NULL, artwork_key = NULL WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// The songs of the library whose file is directly in this folder on disk, in path order.
 pub fn library_in_directory(conn: &Connection, directory: &str) -> Result<Vec<Song>, Error> {
     let mut found = library_with_prefix(conn, directory)?;
@@ -609,6 +672,90 @@ mod tests {
         assert_eq!(paths(&first), ["/m/a.mp3", "/m/b.mp3"]);
         assert_eq!(paths(&second), ["/m/c.mp3"]);
         assert_eq!(last, []);
+    }
+
+    #[test]
+    fn the_songs_to_analyse_are_those_of_the_library_that_say_they_need_it() {
+        let (_dir, conn) = test_db();
+        let id = |name: &str| song_id(&format!("/m/{name}.mp3"), 1, 1);
+        library(
+            &conn,
+            &[
+                "/m/changed.mp3",
+                "/m/done.mp3",
+                "/m/failed.mp3",
+                "/m/forgotten.mp3",
+                "/m/missing.mp3",
+                "/m/new.mp3",
+                "/m/removed.mp3",
+            ],
+        );
+        upsert(&conn, &song("/m/never-added.mp3", 1, 1)).unwrap();
+        for name in ["changed", "done", "forgotten"] {
+            set_analysis(&conn, &id(name), &ANALYSIS, 5_000).unwrap();
+        }
+        set_file(&conn, &id("changed"), &song("/m/changed.mp3", 1, 2)).unwrap();
+        forget_cached(&conn, &id("forgotten")).unwrap();
+        set_analysis_failed(&conn, &id("failed")).unwrap();
+        set_missing(&conn, &id("missing"), true).unwrap();
+        folder_entries::remove_songs(&conn, &[id("removed")]).unwrap();
+
+        let first = library_to_analyze(&conn, None, 2).unwrap();
+        let second = library_to_analyze(&conn, Some("/m/forgotten.mp3"), 2).unwrap();
+
+        assert_eq!(paths(&first), ["/m/changed.mp3", "/m/forgotten.mp3"]);
+        assert_eq!(paths(&second), ["/m/new.mp3"]);
+        let needing: Vec<Song> = library_after(&conn, None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|song| song.needs_analysis() && !song.missing)
+            .collect();
+        assert_eq!(library_to_analyze(&conn, None, 100).unwrap(), needing);
+    }
+
+    #[test]
+    fn what_the_cache_has_is_known_until_it_is_forgotten() {
+        let (_dir, conn) = test_db();
+        library(
+            &conn,
+            &["/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/removed.mp3"],
+        );
+        let id = |name: &str| song_id(&format!("/m/{name}.mp3"), 1, 1);
+        let without_cover = SongAnalysis {
+            has_cover_art: false,
+            ..ANALYSIS
+        };
+        set_analysis(&conn, &id("a"), &ANALYSIS, 5_000).unwrap();
+        set_analysis(&conn, &id("b"), &without_cover, 5_000).unwrap();
+        folder_entries::remove_songs(&conn, &[id("removed")]).unwrap();
+        let cached = || {
+            let mut songs = Vec::new();
+            for_each_cached(&conn, |id, parts| {
+                songs.push((id, parts.peaks, parts.cover_art));
+            })
+            .unwrap();
+            songs.sort();
+            songs
+        };
+        let expected = |a: (bool, bool)| {
+            let mut songs = vec![
+                (id("a"), a.0, a.1),
+                (id("b"), true, false),
+                (id("c"), false, false),
+            ];
+            songs.sort();
+            songs
+        };
+        assert_eq!(cached(), expected((true, true)));
+
+        forget_cached(&conn, &id("a")).unwrap();
+
+        assert_eq!(cached(), expected((false, false)));
+        assert!(get(&conn, &id("a")).unwrap().unwrap().needs_analysis());
+        assert_eq!(get_analysis(&conn, &id("a")).unwrap(), None);
+        assert!(is_in_library(&conn, &id("a")).unwrap());
+        assert!(!is_in_library(&conn, &id("removed")).unwrap());
+        assert!(!is_in_library(&conn, "unknown").unwrap());
     }
 
     #[test]

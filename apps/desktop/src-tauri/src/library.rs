@@ -2047,6 +2047,7 @@ mod tests {
             missing: false,
             peaks_key: None,
             analyzed_at: None,
+            analysis_failed_key: None,
         }
     }
 
@@ -2947,6 +2948,7 @@ mod tests {
             missing: true,
             peaks_key: None,
             analyzed_at: None,
+            analysis_failed_key: None,
         };
 
         let item = LibraryItem::from(Item {

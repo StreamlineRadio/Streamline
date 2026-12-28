@@ -624,20 +624,28 @@ fn start_reading(
         return Err(LoadError::Empty);
     }
     let read_error = ReadError::default();
-    let noting_media = ErrorNotingMedia {
-        media,
-        read_error: read_error.clone(),
-    };
-    let stream = MediaSourceStream::new(Box::new(noting_media), Default::default());
+    let stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     Ok((stream, read_error))
 }
 
 /// The first error that reading a file gave. The probe takes a file it can't read for a file it
 /// doesn't know, so this says which it was.
 #[derive(Clone, Default)]
-struct ReadError(Arc<OnceLock<io::ErrorKind>>);
+pub(crate) struct ReadError(Arc<OnceLock<io::ErrorKind>>);
 
 impl ReadError {
+    /// `media`, with the errors of reading it noted here.
+    pub(crate) fn watch(&self, media: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
+        Box::new(ErrorNotingMedia {
+            media,
+            read_error: self.clone(),
+        })
+    }
+
+    pub(crate) fn first(&self) -> Option<io::ErrorKind> {
+        self.0.get().copied()
+    }
+
     fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(err) = &result {
             let _ = self.0.set(err.kind());
@@ -647,8 +655,8 @@ impl ReadError {
 
     /// `err`, a probe's, with the read error that was behind it, if any.
     fn explain(&self, err: LoadError) -> LoadError {
-        match (err, self.0.get()) {
-            (LoadError::Unsupported, Some(kind)) => LoadError::Io(*kind),
+        match (err, self.first()) {
+            (LoadError::Unsupported, Some(kind)) => LoadError::Io(kind),
             (err, _) => err,
         }
     }

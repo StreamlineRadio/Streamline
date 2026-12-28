@@ -1,6 +1,8 @@
 //! Decoding and media analysis.
 
 mod analysis;
+#[cfg(any(test, feature = "test-hooks"))]
+mod broken_file;
 #[cfg(windows)]
 mod cancel_calls;
 mod deck;
@@ -15,6 +17,8 @@ mod source;
 #[cfg(test)]
 mod test_files;
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub use analysis::analyze_broken_file;
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
 pub use load_error::LoadError;

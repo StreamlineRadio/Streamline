@@ -1166,6 +1166,7 @@ pub(crate) mod tests {
             missing: false,
             peaks_key: None,
             analyzed_at: None,
+            analysis_failed_key: None,
         };
         songs::upsert(&streamline_db::open(database).unwrap(), &song).unwrap();
         song.id

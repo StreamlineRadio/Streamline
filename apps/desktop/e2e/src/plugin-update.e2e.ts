@@ -145,7 +145,7 @@ describe('updating and removing a plugin', () => {
 	};
 	const chooseToRemove = async (moduleId: string) => {
 		await openList();
-		await app.ui.click(`[data-control="remove ${moduleId}"] button`);
+		await app.ui.scrollAndClick(`[data-control="remove ${moduleId}"] button`);
 		return dialogSays('Do you want to remove this plugin?');
 	};
 	const install = async (name: string, done: string) => {

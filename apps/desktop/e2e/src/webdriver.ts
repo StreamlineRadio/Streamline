@@ -117,6 +117,18 @@ export class Session {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/click`);
 	}
 
+	/**
+	 * For what is in a list that scrolls. The click of WebKit's driver leaves a control that is partly
+	 * in view where it is, and then calls it not interactable.
+	 */
+	async scrollAndClick(selector: string): Promise<void> {
+		await this.executeScript(
+			`document.querySelector(arguments[0]).scrollIntoView({ block: 'nearest' }); return null;`,
+			selector
+		);
+		await this.click(selector);
+	}
+
 	async type(selector: string, text: string): Promise<void> {
 		await send('POST', `${this.#url}/element/${await this.#find(selector)}/value`, { text });
 	}

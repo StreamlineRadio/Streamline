@@ -143,7 +143,7 @@ describe('the list of plugins', () => {
 	};
 	/** The button to install does nothing until the user can have seen the question. */
 	const installFromFolder = async (file: string, done?: string) => {
-		await app.ui.click(`${LIST} button[data-control="file ${file}"]`);
+		await app.ui.scrollAndClick(`${LIST} button[data-control="file ${file}"]`);
 		// Only the question about one file says this, so the list has made way for it.
 		await says(DIALOG, "Streamline doesn't check plugins");
 		assert.equal(await isThere(LIST), false);

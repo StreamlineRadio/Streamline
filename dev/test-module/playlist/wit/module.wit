@@ -1,0 +1,7 @@
+package test:playlist@1.0.0;
+
+world playlist {
+	import streamline:host/state@1.0.0;
+	export com-alice:playlist/commands@1.0.0;
+	export com-alice:raw/commands@1.0.0;
+}

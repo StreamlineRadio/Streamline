@@ -285,8 +285,8 @@ pub(crate) mod tests {
     pub(crate) struct Rig {
         directory: tempfile::TempDir,
         database: PathBuf,
-        runtime: tokio::runtime::Runtime,
-        store: Arc<Store>,
+        pub(crate) runtime: tokio::runtime::Runtime,
+        pub(crate) store: Arc<Store>,
         pub(crate) layouts: Layouts,
         engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
@@ -444,12 +444,17 @@ pub(crate) mod tests {
             self.decks.ask_for_library()?.load_song(song_id)
         }
 
-        fn add_song(&self, path: &Path, title: &str) -> String {
+        pub(crate) fn add_song(&self, path: &Path, title: &str) -> String {
             add_song(&self.database, path, title)
         }
 
+        /// No song is looked up while this is held.
+        pub(crate) fn hold_the_library(&self) -> MutexGuard<'_, streamline_db::Connection> {
+            lock(&self.decks.shared.library)
+        }
+
         /// A song of 30 s named `name`, in the library.
-        fn long_library_song(&self, name: &str) -> String {
+        pub(crate) fn long_library_song(&self, name: &str) -> String {
             self.add_song(&long_song(self.directory.path(), name), name)
         }
 

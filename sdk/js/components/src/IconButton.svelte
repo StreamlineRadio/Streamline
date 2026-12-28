@@ -45,13 +45,13 @@
 		size === 'xs' ? 'h-6 w-6 text-xs' : size === 'sm' ? 'h-8 w-8 text-sm' : 'h-10 w-10 text-base',
 		active
 			? activeVariant === 'success'
-				? 'border-success-700 bg-success-900 text-success-400 hover:border-success-600 hover:bg-success-800 hover:text-success-300'
+				? 'border-success-700 bg-success-900 text-success-400 enabled:hover:border-success-600 enabled:hover:bg-success-800 enabled:hover:text-success-300'
 				: activeVariant === 'danger'
-					? 'border-danger-500 bg-danger-700 text-primary-50 hover:bg-danger-600'
+					? 'border-danger-500 bg-danger-700 text-primary-50 enabled:hover:bg-danger-600'
 					: 'border-secondary-600 bg-primary-800 text-secondary-400'
 			: destructive
-				? 'border-primary-700 bg-primary-800 text-primary-200 hover:border-danger-700 hover:bg-danger-950 hover:text-danger-400'
-				: 'border-primary-700 bg-primary-800 text-primary-200 hover:border-primary-600 hover:bg-primary-700 hover:text-primary-50'
+				? 'border-primary-700 bg-primary-800 text-primary-200 enabled:hover:border-danger-700 enabled:hover:bg-danger-950 enabled:hover:text-danger-400'
+				: 'border-primary-700 bg-primary-800 text-primary-200 enabled:hover:border-primary-600 enabled:hover:bg-primary-700 enabled:hover:text-primary-50'
 	]}
 >
 	<!-- svelte-fontawesome reads `icon` once, so a new icon needs a new component. -->

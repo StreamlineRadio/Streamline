@@ -13,6 +13,8 @@ const { commands, channels } = vi.hoisted(() => ({
 		deckLoadFile: vi.fn(),
 		deckPlay: vi.fn(),
 		deckPause: vi.fn(),
+		deckStop: vi.fn(),
+		deckEject: vi.fn(),
 		deckSeek: vi.fn(),
 		deckSetVolume: vi.fn(),
 		deckFadeOut: vi.fn()
@@ -169,6 +171,18 @@ describe('DeckWindow', () => {
 		expect(commands.deckPlay).toHaveBeenCalledExactlyOnceWith('deck-a');
 		expect(commands.deckSeek).toHaveBeenCalledExactlyOnceWith('deck-a', 1.5);
 		expect(commands.deckSetVolume).toHaveBeenCalledExactlyOnceWith('deck-a', 10 ** (3 / 20));
+	});
+
+	it('stops and ejects the song of its own deck', async () => {
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+		expect(commands.deckStop).toHaveBeenCalledExactlyOnceWith('deck-a');
+		expect(commands.deckEject).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Eject' }));
+		expect(commands.deckEject).toHaveBeenCalledExactlyOnceWith('deck-a');
+		expect(commands.deckStop).toHaveBeenCalledOnce();
 	});
 
 	it('seeks with the arrow keys only while its window is in focus', async () => {

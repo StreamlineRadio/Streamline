@@ -29,7 +29,7 @@ export class StoreMirror {
 					entry.state as StoreState
 				])
 			);
-			for (const entryKey of [...this.#present]) {
+			for (const entryKey of Array.from(this.#present)) {
 				if (!received.has(entryKey)) this.#drop(entryKey);
 			}
 			for (const [entryKey, state] of received) this.#put(entryKey, state);
@@ -68,7 +68,9 @@ export class StoreMirror {
 
 	/** The state of every instance of `storeInterface`. */
 	instances(storeInterface: string): StoreState[] {
-		return [...this.#present]
+		// Not `[...this.#present]`: after about a thousand times WebKitGTK 2.52 takes the entries out of
+		// the set without its iterator, and then the reader no longer follows the set.
+		return Array.from(this.#present)
 			.filter((entryKey) => entryKey.endsWith(`${SEPARATOR}${storeInterface}`))
 			.map((entryKey) => this.#entries.get(entryKey) as StoreState);
 	}

@@ -13,13 +13,13 @@ use crate::block_ring::block_ring;
 use crate::clock::{ClockState, EngineClock, TimerClock};
 use crate::engine::{Clock, Engine};
 use crate::fan_out::FanOut;
-use crate::graph::{GraphBuilder, swap_channel};
+use crate::graph::{Graph, GraphBuilder, swap_channel};
 use crate::levels::level_ring;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::player::PlayerHandle;
 use crate::tap::tap_ring;
-use crate::test_decks::{new_deck, ramp_song, render_until_loaded};
+use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
 use crate::test_nodes::{Constant, Gain, RampedGain, Sine, constant_graph};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
@@ -275,6 +275,37 @@ fn closing_a_player_and_swapping_it_out_does_not_allocate_or_free_while_another_
 
     assert_eq!((while_closing, while_swapping), (0, 0));
     assert!(staying.is_playing());
+}
+
+#[test]
+fn stopping_rewinding_and_unloading_a_song_does_not_allocate() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, output) = new_deck();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut graph = builder.compile(node).unwrap();
+    deck.load(ramp_song(directory.path(), 6_000));
+    render_until_loaded(&deck, &mut graph);
+    let allocations_until_the_start = |ask: &dyn Fn(), graph: &mut Graph| {
+        player.play();
+        graph.render();
+        player.stop();
+        ask();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut allocations = 0;
+        while player.position() != Duration::ZERO {
+            assert!(Instant::now() < deadline, "the song keeps its position");
+            allocations += allocations_in(|| graph.render());
+        }
+        allocations
+    };
+
+    let while_rewinding = allocations_until_the_start(&|| deck.rewind_song(1), &mut graph);
+    render_until_event(&deck, &mut graph);
+    let while_unloading = allocations_until_the_start(&|| deck.unload(), &mut graph);
+
+    assert_eq!((while_rewinding, while_unloading), (0, 0));
 }
 
 #[test]

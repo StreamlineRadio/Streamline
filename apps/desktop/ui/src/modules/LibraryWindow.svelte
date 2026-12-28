@@ -53,6 +53,8 @@
 		entryIds: (folderId, text, offset, count) =>
 			commands.libraryEntryIds(folderId, text, offset, count),
 		move: (folderId, entryIds, line) => commands.libraryMove(folderId, entryIds, folderId, line),
+		moveByKeys: (folderId, entryIds, line, keyRow) =>
+			commands.libraryMoveByKeys(folderId, entryIds, line, keyRow),
 		moveTo: (fromFolderId, entryIds, toFolderId, line) =>
 			commands.libraryMove(fromFolderId, entryIds, toFolderId, line),
 		addTo: (fromFolderId, entryIds, toFolderId, line) =>
@@ -61,6 +63,7 @@
 		shuffle: (folderId) => commands.libraryShuffle(folderId),
 		copy: (folderId, entryIds, what) => commands.libraryCopy(folderId, entryIds, what),
 		undoSort: (folderId) => commands.libraryUndoSort(folderId),
+		undoSongs: () => commands.libraryUndoSongs(),
 		remove: (folderId, entryIds) => commands.libraryRemove(folderId, entryIds),
 		removeFromLibrary: (folderId, entryIds) =>
 			commands.libraryRemoveFromLibrary(folderId, entryIds),
@@ -112,6 +115,7 @@
 	imports={library.imports}
 	undoSortFolderId={library.undoSortFolderId}
 	undoFolders={library.undoFolders}
+	undoSongs={library.undoSongs}
 	folders={library.folders}
 	{askBeforeRemoving}
 	{startFolderId}

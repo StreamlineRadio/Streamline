@@ -10,6 +10,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flac_codec::decode::FlacSampleReader;
+use flac_codec::stream::FrameIterator;
 use streamline_encode::{ByteReader, Codec, CodecError, Dropouts, Encoder, FlacCodec, PcmFormat};
 use streamline_media::{Deck, DeckEvent};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -202,23 +204,108 @@ fn every_sample_comes_back_in_every_format() {
     }
 }
 
+/// Decodes with the decoder of the crate that encodes, for a second opinion.
+fn decode_with_flac_codec(file: &[u8]) -> Result<Vec<f32>, flac_codec::Error> {
+    let mut samples = Vec::new();
+    FlacSampleReader::new(file)?.read_to_end(&mut samples)?;
+    Ok(samples
+        .iter()
+        .map(|&sample| sample as f32 / STEPS)
+        .collect())
+}
+
+/// One channel each. In a short frame they make the encoder choose between all of its predictors.
+fn signals(frames: usize) -> Vec<(String, Vec<f32>)> {
+    let samples = |sample: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        (0..frames).map(|frame| in_24_bits(sample(frame))).collect()
+    };
+    let mut signals = Vec::new();
+    for level in [1.0, 0.01, 0.000_1] {
+        let noise = noise(frames);
+        let quieter = samples(&|frame| level * noise[frame]);
+        signals.push((format!("noise at {level}"), quieter));
+    }
+    for half_period in [1, 2, 3, 7] {
+        let square = |frame| {
+            if frame / half_period % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        };
+        signals.push((format!("square of {half_period}"), samples(&square)));
+    }
+    for quarter in 1..4 {
+        let step = |frame| {
+            if 4 * frame < quarter * frames {
+                0.3
+            } else {
+                -0.2
+            }
+        };
+        signals.push((format!("step at {quarter}/4"), samples(&step)));
+    }
+    // A predictor of the order 2 has nothing left of the line, and one of the order 4 nothing of
+    // the curve, until the last sample.
+    for (name, power) in [("line", 1), ("curve", 3)] {
+        for kink in [1.0, 100.0, 10_000.0] {
+            let bent = |frame: usize| {
+                let last = if frame + 1 == frames { kink } else { 0.0 };
+                (2.0 * (frame as f32).powi(power) + last) / STEPS
+            };
+            signals.push((format!("{name} with a kink of {kink}"), samples(&bent)));
+        }
+    }
+    signals
+}
+
 #[test]
 fn the_last_frame_can_have_any_length() {
-    for channels in [1, 2] {
-        let format = PcmFormat {
-            channels,
-            ..STEREO_48_KHZ
-        };
-        for last in (1..=40).chain([255, 256, 257, 4_095, 4_096]) {
-            for frames in [last, BLOCK_FRAMES + last] {
-                for pcm in [tone(format, frames), noise(frames * channels)] {
-                    let decoded = decode(&encode_complete(format, &pcm));
+    let around_powers_of_2 = (7..=12).flat_map(|power| {
+        let length = 1 << power;
+        [length - 1, length, length + 1]
+    });
+    for frames in (1..=66).chain(around_powers_of_2) {
+        let signals = signals(frames);
+        for (index, (name, left)) in signals.iter().enumerate() {
+            let (other_name, right) = &signals[(index + 5) % signals.len()];
+            let stereo: Vec<f32> = left.iter().zip(right).flat_map(|(&l, &r)| [l, r]).collect();
+            for (channels, pcm) in [(1, left), (2, &stereo)] {
+                let format = PcmFormat {
+                    channels,
+                    ..STEREO_48_KHZ
+                };
+                let file = encode_complete(format, pcm);
 
-                    assert!(decoded.samples == pcm, "{frames} frames, {channels} ch");
-                    assert_eq!(decoded.md5_is_right, Some(true), "{frames} frames");
-                }
+                let decoded = decode(&file);
+
+                let case = format!("{frames} frames, {channels} ch, {name}, {other_name}");
+                assert!(decoded.samples == *pcm, "{case}");
+                assert_eq!(decoded.md5_is_right, Some(true), "{case}");
+                assert!(decode_with_flac_codec(&file).unwrap() == *pcm, "{case}");
             }
         }
+    }
+}
+
+#[test]
+fn a_short_last_frame_comes_after_the_others() {
+    // More than 127, so its number takes two bytes.
+    const WHOLE: usize = 130;
+    for last in [1, 4, 8, 64, 65] {
+        let mut pcm = vec![0.0; 2 * WHOLE * BLOCK_FRAMES];
+        pcm.extend(tone(STEREO_48_KHZ, last));
+        let file = encode_complete(STEREO_48_KHZ, &pcm);
+
+        let numbers: Vec<u64> = FrameIterator::new(&*file)
+            .unwrap()
+            .map(|frame| frame.unwrap().0.header.frame_number.0)
+            .collect();
+
+        assert!(numbers.into_iter().eq(0..=WHOLE as u64), "{last} frames");
+        let decoded = decode(&file);
+        assert!(decoded.samples == pcm, "{last} frames");
+        assert_eq!(decoded.md5_is_right, Some(true), "{last} frames");
     }
 }
 

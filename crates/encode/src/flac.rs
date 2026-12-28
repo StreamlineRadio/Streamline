@@ -6,6 +6,10 @@ use std::mem;
 use std::sync::Arc;
 
 use flac_codec::encode::{FlacStreamWriter, Options};
+use flac_codec::stream::{
+    BitsPerSample, ChannelAssignment, Frame, FrameHeader, FrameNumber, Independent, Subframe,
+    SubframeWidth,
+};
 
 use crate::convert::PcmFormat;
 use crate::encoder::{Codec, CodecError};
@@ -19,6 +23,11 @@ const STEPS: f32 = 8_388_608.0;
 /// The samples a channel in a FLAC frame. A file that is cut off misses at most this much of what
 /// was encoded: 85 ms at 48 kHz.
 const BLOCK_FRAMES: usize = 4_096;
+/// The most samples a channel in a last frame that is written as it is, without prediction. When
+/// the order of the predictor is half of the frame or more, `flac-codec` 1.3.3 can cut what is left
+/// of it in other pieces than it says, and the frame can't be decoded. That happens with 4 and 8
+/// samples. No order is above 32, so a longer frame is safe.
+const SHORT_FRAMES: usize = 64;
 /// The header has 36 bits for the length.
 const MAX_FRAMES: u64 = (1 << 36) - 1;
 
@@ -65,8 +74,15 @@ impl FlacCodec {
     }
 
     fn encode_frame(&mut self, samples: &[i32]) -> Result<(), CodecError> {
-        write_frame(&mut self.encoder, self.format, samples)?;
-        self.frames += (samples.len() / self.format.channels) as u64;
+        let frames = samples.len() / self.format.channels;
+        if frames <= SHORT_FRAMES {
+            // Every frame before the last one is full.
+            let number = self.frames / BLOCK_FRAMES as u64;
+            write_short_frame(&mut self.written, self.format, number, samples)?;
+        } else {
+            write_frame(&mut self.encoder, self.format, samples)?;
+        }
+        self.frames += frames as u64;
         let bytes: Vec<u8> = samples
             .iter()
             .flat_map(|sample| sample.to_le_bytes().into_iter().take(BYTES_PER_SAMPLE))
@@ -137,7 +153,46 @@ fn write_frame(
             BITS_PER_SAMPLE,
             samples,
         )
-        .map_err(|err| CodecError(format!("FLAC: {err}")))
+        .map_err(flac_error)
+}
+
+/// A frame with the samples as they are, see [`SHORT_FRAMES`].
+fn write_short_frame(
+    writer: &mut impl io::Write,
+    format: PcmFormat,
+    number: u64,
+    samples: &[i32],
+) -> Result<(), CodecError> {
+    let channels = if format.channels == 1 {
+        Independent::Mono
+    } else {
+        Independent::Stereo
+    };
+    let frames = (samples.len() / format.channels) as u16;
+    let frame = Frame {
+        header: FrameHeader {
+            blocking_strategy: false,
+            block_size: frames.try_into().map_err(flac_error)?,
+            sample_rate: format.sample_rate.try_into().map_err(flac_error)?,
+            channel_assignment: ChannelAssignment::Independent(channels),
+            bits_per_sample: BitsPerSample::Bps24,
+            frame_number: FrameNumber(number),
+        },
+        subframes: (0..format.channels)
+            .map(|channel| {
+                let samples = samples.iter().skip(channel).step_by(format.channels);
+                SubframeWidth::Common(Subframe::Verbatim {
+                    samples: samples.copied().collect(),
+                    wasted_bps: 0,
+                })
+            })
+            .collect(),
+    };
+    frame.write_subset(writer).map_err(flac_error)
+}
+
+fn flac_error(err: flac_codec::Error) -> CodecError {
+    CodecError(format!("FLAC: {err}"))
 }
 
 /// The nearest of the 2^24 steps. Audio above full scale is clipped, and NaN is silence.

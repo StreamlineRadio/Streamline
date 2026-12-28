@@ -105,6 +105,8 @@ With this, 20 requests for a file of 16 MB get 12 answers, and the app goes from
 
 It keeps Space and the F-keys from the module like the app does (`captureAppKeys`), and refuses files and links that are dragged over it. It tells the window around it whether the module loaded, and when the user presses in it. It answers when that window asks whether it is still there. Then it imports the module and calls its `mount(element, hostApi)`.
 
+A module can hang while it is imported, and WebKit then cuts it off (see [A module that floods or hangs the app is stopped](#a-module-that-floods-or-hangs-the-app-is-stopped)). When a message is on its way at that moment, the web process can crash, with the page of the app in it. So nothing of the module runs before the window has answered on the port of hostApi. With the answer still on its way, 8 of 54 modules that hung from the start took the page along.
+
 `document.open()`, `write()` and `writeln()` throw an error in a module, because a new document takes the listeners of the host off the window.
 
 This keeps the page in order for a module that means well, and it is not a wall. The script of the host runs in the same page as the module, so a hostile one can still get around it, for example with a `preventDefault` of its own on `Event.prototype`. It then has this:

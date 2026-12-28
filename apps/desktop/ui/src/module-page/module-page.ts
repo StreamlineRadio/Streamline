@@ -55,9 +55,12 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	);
 	tell('opened', [portOfHost]);
 	try {
+		// First, so that no message is on its way when the module hangs from the start. WebKit can
+		// crash on one, and then the page of the app is gone too (ADR 0005).
+		const api = await hostApi;
 		const { mount } = await importModule(entryUrl);
 		if (!mount) throw new Error(`${entry} doesn't export mount(element, hostApi)`);
-		await mount(document.querySelector<HTMLElement>('#module')!, await hostApi);
+		await mount(document.querySelector<HTMLElement>('#module')!, api);
 		tell('loaded');
 	} catch (err) {
 		console.error('the module does not load', err);

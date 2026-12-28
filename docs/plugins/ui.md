@@ -21,6 +21,85 @@ The types are in `sdk/js/components/src/host-api.ts`.
 
 `hostApi.instanceId` is the instance behind the window. It is the target of a command for your own logic, and the source of your own state. For most modules it is the id of the window. All windows of a singleton have the same instance.
 
+## Colors
+
+Your page has the colors of Streamline as CSS variables, from before `mount` is called. The page itself has no background, so you see that of the window.
+
+```css
+.song {
+	color: var(--color-primary-100);
+	border-bottom: 1px solid var(--color-primary-700);
+}
+.song:hover {
+	background: var(--color-primary-800);
+}
+```
+
+There are six colors: `primary`, `secondary`, `success`, `danger`, `warning` and `info`. Each has the shades 50, 100, 200 and so on up to 900, and 950. So `--color-danger-500` is one of them.
+
+Streamline itself uses them like this:
+
+| Variable                | For                                         |
+| ----------------------- | ------------------------------------------- |
+| `--color-primary-900`   | The background of a window                  |
+| `--color-primary-800`   | A title bar or a button, on that background |
+| `--color-primary-700`   | Borders                                     |
+| `--color-primary-100`   | Text. Your page starts with it              |
+| `--color-primary-300`   | Text that matters less                      |
+| `--color-secondary-500` | What is selected or has the focus           |
+
+`success`, `warning` and `danger` are for what goes well, needs attention or went wrong. Text in these colors has the shade 300.
+
+Only the dark theme is there now. When Streamline gets another one, the variables get other values while your page is open. So use the variables themselves and no copies of their values. A script can read one with `getComputedStyle(document.documentElement).getPropertyValue('--color-primary-100')`.
+
+If you build your CSS with Tailwind 4, copy `sdk/js/components/src/theme.css` to your project. With `theme(reference)` you get classes such as `bg-primary-900`, and they use the variables of your page.
+
+```css
+@import 'tailwindcss';
+@import './theme.css' theme(reference);
+```
+
+## Languages
+
+Your texts go in one JSON file per language, in `ui/messages/`. That is all it takes. This is `ui/messages/en.json`:
+
+```json
+{
+	"play": "Play",
+	"added": "{count} jingles added to {folder}"
+}
+```
+
+And `ui/messages/nl.json`:
+
+```json
+{
+	"play": "Afspelen",
+	"added": "{count} jingles toegevoegd aan {folder}"
+}
+```
+
+```js
+button.textContent = hostApi.text('play');
+line.textContent = hostApi.text('added', { count: 3, folder: 'Intro' });
+```
+
+`text(key, values)` gives the text in the language of Streamline. A `{name}` in it becomes the value with that name. A `{name}` without a value stays as it is.
+
+You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key. An empty text (`"play": ""`) counts as missing.
+
+A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped.
+
+Show a text with `textContent`, as above. It is not HTML, and a value can be the title of a song with a `<` in it.
+
+`hostApi.language` is the language of Streamline, such as `nl`, also when you have no file for it. Use it for numbers and dates:
+
+```js
+new Intl.NumberFormat(hostApi.language).format(1234.5);
+```
+
+If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out. The language stays the same for as long as your page is open.
+
 ## Commands
 
 ```js
@@ -87,7 +166,7 @@ The next messages wait until your listener returns. A listener that takes long o
 const close = hostApi.showToast({ kind: 'warning', text: 'There are no more jingles.' });
 ```
 
-The message shows in the top third of the window that you call it from. `kind` is `info`, `success`, `warning` or `error`. The text shows as it is, never as HTML, so give it in the language of the user. `showToast` returns the function that closes the message again.
+The message shows in the top third of the window that you call it from. `kind` is `info`, `success`, `warning` or `error`. The text shows as it is, never as HTML, so give it in [the language of the user](#languages). `showToast` returns the function that closes the message again.
 
 - `info` and `success` close after 8 seconds, `warning` and `error` after 15.
 - With `lasting: true` a message stays until you close it. Use that for a problem, and close it once the problem is over. The user can hide it. It is then an icon in the title bar of the window, or at the bottom right of a window that popped out.
@@ -117,4 +196,5 @@ These count per window.
 | Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
 | Text of a message                    | 1000 characters      | The rest is cut off                                               |
 | Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
+| A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
 | State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |

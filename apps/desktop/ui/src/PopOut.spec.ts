@@ -43,13 +43,21 @@ describe('PopOut', () => {
 		mockConvertFileSrc('linux');
 	});
 
-	afterEach(clearMocks);
+	afterEach(() => {
+		clearMocks();
+		document.documentElement.removeAttribute('style');
+	});
 
-	it('tells the module which instance is behind its window', async () => {
+	it('tells the module which instance is behind its window, and the theme and language of the app', async () => {
+		document.documentElement.style.setProperty('--color-primary-900', '#243741');
+
 		const { received } = await openPage();
 
+		const theme = { '--color-primary-900': '#243741' };
 		await vi.waitFor(() =>
-			expect(received).toEqual([{ kind: 'connected', instanceId: MODULE_ID }])
+			expect(received).toEqual([
+				{ kind: 'connected', instanceId: MODULE_ID, language: 'en', theme }
+			])
 		);
 	});
 

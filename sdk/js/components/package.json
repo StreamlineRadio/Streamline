@@ -11,7 +11,8 @@
 			"types": "./src/index.ts",
 			"svelte": "./src/index.ts",
 			"default": "./src/index.ts"
-		}
+		},
+		"./theme.css": "./src/theme.css"
 	},
 	"scripts": {
 		"compile": "paraglide-js compile --project ./project.inlang --outdir ./src/paraglide --strategy preferredLanguage baseLocale",

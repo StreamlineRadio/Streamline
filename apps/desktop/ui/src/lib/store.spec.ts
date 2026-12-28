@@ -133,6 +133,21 @@ describe('HostStore', () => {
 		expect(storeSubscribe).toHaveBeenCalledTimes(2);
 	});
 
+	it('says so each time it is subscribed again, until nobody asks any more', async () => {
+		const store = new HostStore();
+		await store.connect();
+		const onConnect = vi.fn(() => expect(storeSubscribe).toHaveBeenCalledTimes(2));
+		const stop = store.onConnect(onConnect);
+
+		hostSends([patch(5, [{ id: 0 }])]);
+		expect(onConnect).not.toHaveBeenCalled();
+		await vi.waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+
+		stop();
+		await store.connect();
+		expect(onConnect).toHaveBeenCalledOnce();
+	});
+
 	it('holds the live values on top of the state and acknowledges each batch', async () => {
 		const store = new HostStore();
 		await store.connect();

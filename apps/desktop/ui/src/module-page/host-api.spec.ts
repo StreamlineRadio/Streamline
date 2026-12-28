@@ -1,0 +1,208 @@
+import type { HostApi, StateMessage } from '@streamline/components';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { StoreUpdate } from '../lib/bindings';
+import { connectHostApi } from './host-api';
+import type { HostMessage, PageRequest } from './port-messages';
+
+const DECK = 'streamline:deck@1';
+
+/** The end of the port that the window around the page has. */
+let host: MessagePort;
+let requests: PageRequest[];
+let hostApi: HostApi;
+
+const tell = (message: HostMessage) => host.postMessage(message);
+
+/** The requests so far, once there are this many. */
+async function asked(count: number): Promise<PageRequest[]> {
+	await vi.waitFor(() => expect(requests).toHaveLength(count));
+	return requests;
+}
+
+/** Long enough for everything that was sent over the port to arrive. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+describe('hostApi in the page of a module', () => {
+	beforeEach(async () => {
+		const { port1, port2 } = new MessageChannel();
+		host = port1;
+		requests = [];
+		host.onmessage = ({ data }) => requests.push(JSON.parse(data));
+		const connected = connectHostApi(port2);
+		tell({ kind: 'connected', instanceId: 'jingles-1' });
+		hostApi = await connected;
+	});
+
+	afterEach(() => {
+		host.close();
+		vi.restoreAllMocks();
+	});
+
+	it('knows its instance', () => {
+		expect(hostApi.instanceId).toBe('jingles-1');
+	});
+
+	it('sends commands, and gives each its own answer', async () => {
+		const play = hostApi.rpc('deck-a', DECK, 'play');
+		const seek = hostApi.rpc('deck-a', DECK, 'seek', { seconds: 3 });
+		const [first, second] = await asked(2);
+
+		expect(first).toEqual({
+			id: expect.any(Number),
+			kind: 'rpc',
+			instanceId: 'deck-a',
+			interface: DECK,
+			command: 'play',
+			payload: {}
+		});
+		expect(second).toMatchObject({ command: 'seek', payload: { seconds: 3 } });
+		tell({ kind: 'answered', id: second.id, value: { at: 3 } });
+		tell({ kind: 'answered', id: first.id, value: null });
+
+		await expect(play).resolves.toBeNull();
+		await expect(seek).resolves.toEqual({ at: 3 });
+	});
+
+	it('rejects with why a command was refused', async () => {
+		const refused = [
+			hostApi.rpc('deck-a', DECK, 'play'),
+			hostApi.rpc('deck-a', DECK, 'load'),
+			hostApi.rpc('deck-a', DECK, 'seek')
+		];
+		const [play, load, seek] = await asked(3);
+		tell({ kind: 'refused', id: play.id, error: { kind: 'denied' } });
+		tell({ kind: 'refused', id: load.id, error: { kind: 'failed', reason: 'playing' } });
+		const problem = 'the field seconds is missing';
+		tell({ kind: 'refused', id: seek.id, error: { kind: 'wrongPayload', problem } });
+
+		const errors = (await Promise.allSettled(refused)).map(
+			(outcome) => (outcome as PromiseRejectedResult).reason
+		);
+
+		expect(errors.map(String)).toEqual([
+			'HostError: denied',
+			'HostError: playing',
+			`HostError: ${problem}`
+		]);
+		expect(errors.map(({ kind, reason }) => ({ kind, reason }))).toEqual([
+			{ kind: 'denied' },
+			{ kind: 'failed', reason: 'playing' },
+			{ kind: 'wrongPayload' }
+		]);
+	});
+
+	it('sends nothing that is too large or can not be a command', async () => {
+		const tooLarge = hostApi.rpc('deck-a', DECK, 'load', { path: 'x'.repeat(2 << 20) });
+		await expect(tooLarge).rejects.toMatchObject({ name: 'HostError', kind: 'tooLarge' });
+		const wrong = hostApi.rpc(undefined as unknown as string, DECK, 'play');
+		await expect(wrong).rejects.toThrow(TypeError);
+
+		await settled();
+		expect(requests).toEqual([]);
+	});
+
+	const position = { epoch: 1, seq: 5 };
+	const deckA = { instance: 'deck-a', interface: DECK };
+	const everything: StoreUpdate = {
+		messages: [
+			{ kind: 'snapshot', ...position, entries: [{ ...deckA, state: { isPlaying: false } }] },
+			{ kind: 'patch', ...position, ...deckA, changes: { isPlaying: true } },
+			{ kind: 'event', ...position, ...deckA, event: 'ended', payload: { loadId: 1 } },
+			{ kind: 'removed', ...position, ...deckA }
+		],
+		live: [
+			{ ...deckA, field: 'position', value: 1.5 },
+			{ instance: 'deck-b', interface: DECK, field: 'position', value: 7 },
+			{ ...deckA, field: 'level', value: [0.1, 0.2] }
+		]
+	};
+
+	it('gives the state as messages, and asks for more once the module has them', async () => {
+		const received: StateMessage[] = [];
+		hostApi.state.subscribe([DECK], (message) => received.push(message));
+		const [subscribe] = await asked(1);
+		expect(subscribe).toEqual({ id: subscribe.id, kind: 'subscribe', interfaces: [DECK] });
+
+		tell({ kind: 'updated', id: subscribe.id, update: everything });
+
+		expect((await asked(2))[1]).toEqual({ id: subscribe.id, kind: 'acknowledge' });
+		expect(received).toEqual([
+			{ kind: 'snapshot', entries: [{ ...deckA, state: { isPlaying: false } }] },
+			{ kind: 'patch', ...deckA, changes: { isPlaying: true } },
+			{ kind: 'event', ...deckA, event: 'ended', payload: { loadId: 1 } },
+			{ kind: 'removed', ...deckA },
+			{ kind: 'live', ...deckA, changes: { position: 1.5, level: [0.1, 0.2] } },
+			{ kind: 'live', instance: 'deck-b', interface: DECK, changes: { position: 7 } }
+		]);
+	});
+
+	it('goes on after an error in a listener, and says what it was', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockReturnValue();
+		const failure = new Error('no such button');
+		const listener = vi.fn(() => {
+			throw failure;
+		});
+		hostApi.state.subscribe([DECK], listener);
+		const [{ id }] = await asked(1);
+
+		tell({ kind: 'updated', id, update: everything });
+
+		expect((await asked(2))[1].kind).toBe('acknowledge');
+		expect(listener).toHaveBeenCalledTimes(6);
+		expect(consoleError).toHaveBeenCalledTimes(6);
+		expect(consoleError).toHaveBeenCalledWith(expect.any(String), failure);
+	});
+
+	it('hears nothing more once it stops, also halfway an update', async () => {
+		const received: string[] = [];
+		const stop = hostApi.state.subscribe([DECK], ({ kind }) => {
+			received.push(kind);
+			stop();
+		});
+		const [{ id }] = await asked(1);
+
+		tell({ kind: 'updated', id, update: everything });
+		tell({ kind: 'updated', id, update: everything });
+		await settled();
+		stop();
+		await settled();
+
+		expect(received).toEqual(['snapshot']);
+		expect(requests.slice(1)).toEqual([{ id, kind: 'unsubscribe' }]);
+	});
+
+	it('says so when the module may not follow an interface', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockReturnValue();
+		hostApi.state.subscribe([DECK], vi.fn());
+		const [{ id }] = await asked(1);
+
+		tell({ kind: 'refused', id, error: { kind: 'denied' } });
+
+		await vi.waitFor(() => expect(consoleError).toHaveBeenCalledOnce());
+		const error = expect.objectContaining({ name: 'HostError', kind: 'denied' });
+		expect(consoleError).toHaveBeenCalledWith(expect.any(String), error);
+	});
+
+	it('shows a message and closes it', async () => {
+		const toast = { kind: 'warning', text: 'No more jingles.' } as const;
+		const close = hostApi.showToast(toast);
+		close();
+
+		const [show, end] = await asked(2);
+		expect(show).toEqual({ id: show.id, kind: 'showToast', toast });
+		expect(end).toEqual({ id: show.id, kind: 'closeToast' });
+	});
+
+	it('gets the cover of a song as a JPEG, and null without one', async () => {
+		const covers = [hostApi.coverArt('song-1', 64), hostApi.coverArt('song-2', 256)];
+		const [first, second] = await asked(2);
+		expect(first).toEqual({ id: first.id, kind: 'coverArt', songId: 'song-1', size: 64 });
+		tell({ kind: 'answered', id: first.id, value: new Uint8Array([1, 2, 3]).buffer });
+		tell({ kind: 'answered', id: second.id, value: null });
+
+		const [cover, none] = await Promise.all(covers);
+
+		expect(cover).toMatchObject({ type: 'image/jpeg', size: 3 });
+		expect(none).toBeNull();
+	});
+});

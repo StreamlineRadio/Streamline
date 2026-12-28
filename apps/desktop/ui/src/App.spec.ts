@@ -296,7 +296,7 @@ describe('App', () => {
 				seq: 1,
 				instance: 'deck-a',
 				interface: 'streamline:module@1',
-				changes: { status: 'running', available: true, run: 1 }
+				changes: { status: 'running', available: true, run: 1, instanceId: 'deck-a' }
 			}
 		]);
 

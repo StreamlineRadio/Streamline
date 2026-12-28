@@ -3,15 +3,24 @@ import type { LiveValue, StoreMessage } from './bindings';
 
 export type StoreState = Record<string, unknown>;
 
+export type StorePosition = Pick<StoreMessage, 'epoch' | 'seq'>;
+
 /**
- * The webview's copy of the host store. A snapshot replaces everything. Any other message has to
+ * Whether this message comes right after `position`. A snapshot always does. Any other one has to
  * carry the same epoch and the next seq, as the Rust `StoreMirror` in the tests pins down.
+ */
+export const follows = (message: StoreMessage, position: StorePosition | undefined): boolean =>
+	message.kind === 'snapshot' ||
+	(position?.epoch === message.epoch && position.seq === (message.seq - 1) >>> 0);
+
+/**
+ * The webview's copy of the host store. A snapshot replaces everything.
  *
  * Every entry has a signal of its own, so a reader only runs again when an entry it read changed.
  * A reader of an entry that is not there only runs again when an entry comes or goes.
  */
 export class StoreMirror {
-	#position: { epoch: number; seq: number } | undefined;
+	#position: StorePosition | undefined;
 	#entries = new SvelteMap<string, StoreState>();
 	/**
 	 * The keys of `#entries`. Reading a key the map doesn't have follows the version of the whole map,
@@ -21,8 +30,9 @@ export class StoreMirror {
 
 	/** False when the message does not follow the last one: subscribe again. */
 	apply(message: StoreMessage): boolean {
+		if (!follows(message, this.#position)) return false;
+		this.#position = { epoch: message.epoch, seq: message.seq };
 		if (message.kind === 'snapshot') {
-			this.#position = { epoch: message.epoch, seq: message.seq };
 			const received = new Map(
 				message.entries.map((entry) => [
 					key(entry.instance, entry.interface),
@@ -35,10 +45,6 @@ export class StoreMirror {
 			for (const [entryKey, state] of received) this.#put(entryKey, state);
 			return true;
 		}
-		const follows =
-			this.#position?.epoch === message.epoch && this.#position.seq === (message.seq - 1) >>> 0;
-		if (!follows) return false;
-		this.#position = { epoch: message.epoch, seq: message.seq };
 		const entryKey = key(message.instance, message.interface);
 		if (message.kind === 'patch') {
 			this.#put(entryKey, { ...this.#entries.get(entryKey), ...message.changes });

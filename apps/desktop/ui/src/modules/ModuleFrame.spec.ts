@@ -2,7 +2,9 @@ import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HostStore } from '../lib/store.svelte';
 import { ARE_YOU_THERE, type PageMessage } from '../module-page/page-message';
+import type { HostMessage } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import { modulePageStates, MOST_UNANSWERED } from './module-pages';
 import ModuleFrame from './ModuleFrame.svelte';
@@ -19,16 +21,42 @@ async function hostKnows() {
 	for (let i = 0; i < 10; i++) await tick();
 }
 
+const propsOf = (windowId: string, moduleId = MODULE_ID) => ({
+	windowId,
+	moduleId,
+	run: 1,
+	instanceId: windowId,
+	store: new HostStore(),
+	showToast: () => () => {}
+});
+
 async function renderFrame({ resizable = false } = {}) {
+	const showToast = vi.fn(() => closeToast);
+	const closeToast = vi.fn();
 	const { container, rerender, unmount } = render(ModuleFrame, {
-		windowId: 'jingles-1',
-		moduleId: MODULE_ID,
-		run: 1,
+		...propsOf('jingles-1'),
+		showToast,
 		resizable
 	});
 	await hostKnows();
-	return { container, rerender, unmount, frame: screen.getByTitle<HTMLIFrameElement>(MODULE_ID) };
+	const frame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
+	return { container, rerender, unmount, frame, showToast, closeToast };
 }
+
+/** The page of the module opens with a port of its own, and gives its end of that. */
+async function opensWithPort(frame: HTMLIFrameElement) {
+	const { port1, port2 } = new MessageChannel();
+	const received: HostMessage[] = [];
+	port1.onmessage = ({ data }) => received.push(data);
+	const data = { moduleId: MODULE_ID, event: 'opened' };
+	const source = frame.contentWindow;
+	window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+	await tick();
+	return { port: port1, received };
+}
+
+const showsToast = (port: MessagePort, text: string) =>
+	port.postMessage(JSON.stringify({ id: 1, kind: 'showToast', toast: { kind: 'info', text } }));
 
 async function receive(source: Window | null, data: unknown) {
 	window.dispatchEvent(new MessageEvent('message', { source, data }));
@@ -191,9 +219,41 @@ describe('ModuleFrame', () => {
 		expect(container.querySelector('[data-resize-edge]')).toBeNull();
 	});
 
+	it('connects the page of the module, for as long as its run lasts', async () => {
+		const { frame, rerender, showToast, closeToast } = await renderFrame();
+
+		const { port, received } = await opensWithPort(frame);
+		showsToast(port, 'Hello');
+
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+		expect(received).toEqual([{ kind: 'connected', instanceId: 'jingles-1' }]);
+		expect(closeToast).not.toHaveBeenCalled();
+
+		await rerender({ run: 2 });
+		expect(closeToast).toHaveBeenCalledOnce();
+		await hostKnows();
+		const next = await opensWithPort(screen.getByTitle<HTMLIFrameElement>(MODULE_ID));
+		await vi.waitFor(() => expect(next.received).toHaveLength(1));
+
+		await rerender({ run: null, instanceId: null });
+		showsToast(next.port, 'Too late');
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(showToast).toHaveBeenCalledOnce();
+	});
+
+	it('disconnects a module that takes its frame to the page of another one', async () => {
+		const { frame, closeToast, showToast } = await renderFrame();
+		const { port } = await opensWithPort(frame);
+		showsToast(port, 'Hello');
+		await vi.waitFor(() => expect(showToast).toHaveBeenCalledOnce());
+
+		await says(frame, 'opened', 'com.alice.other');
+
+		expect(closeToast).toHaveBeenCalledOnce();
+	});
+
 	describe('next to another one that opens', () => {
-		const openFrame = (windowId: string) =>
-			render(ModuleFrame, { windowId, moduleId: windowId, run: 1 });
+		const openFrame = (windowId: string) => render(ModuleFrame, propsOf(windowId, windowId));
 		const shown = () => screen.queryAllByTitle<HTMLIFrameElement>(/^module-/);
 		const titles = () => shown().map((frame) => frame.title);
 
@@ -253,8 +313,7 @@ describe('ModuleFrame', () => {
 	});
 
 	describe('when the host has to know whose turn it is', () => {
-		const open = (windowId: string) =>
-			render(ModuleFrame, { windowId, moduleId: MODULE_ID, run: 1 });
+		const open = (windowId: string) => render(ModuleFrame, propsOf(windowId));
 		const told = () => moduleOpening.mock.calls.map(([windowId]) => windowId as string | null);
 		const frames = () => screen.queryAllByTitle<HTMLIFrameElement>(MODULE_ID);
 

@@ -124,7 +124,8 @@ describe('the window of a module that was stopped', () => {
 				SHELL_TIMEOUT_MS
 			);
 			const packageFile = path.join(app.dataDir, 'jingles.slplugin');
-			await writeFile(packageFile, packModule(JINGLES, { 'index.js': '' }));
+			const script = 'export const mount = () => {};';
+			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }));
 			await app.inspect.call('load_module', { path: packageFile });
 			await app.inspect.call('rpc', {
 				command: 'layout_save',

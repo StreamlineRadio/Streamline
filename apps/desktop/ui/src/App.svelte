@@ -192,6 +192,7 @@
 						windowId={moduleWindow.id}
 						moduleId={moduleWindow.moduleId}
 						{store}
+						{showToast}
 						resizable
 					/>
 				{/if}

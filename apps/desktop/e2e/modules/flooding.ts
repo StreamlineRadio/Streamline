@@ -62,3 +62,5 @@ const floods: Record<string, () => void> = {
 window.addEventListener('message', ({ data }) => floods[data as string]?.());
 document.querySelector('#module')!.textContent = 'ready to flood';
 const beats = setInterval(() => parent.postMessage({ beat: performance.now() }, '*'), 50);
+
+export function mount(): void {}

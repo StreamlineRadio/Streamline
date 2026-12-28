@@ -1,8 +1,12 @@
 <script lang="ts">
+	import type { ShowToast } from '@streamline/components';
 	import { convertFileSrc } from '@tauri-apps/api/core';
+	import { untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
+	import type { HostStore } from '../lib/store.svelte';
 	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import { ModuleConnection } from './module-connection';
 	import { openInTurn, PageQuestion, watchModulePage } from './module-pages';
 
 	/**
@@ -14,8 +18,20 @@
 		windowId,
 		moduleId,
 		run,
+		instanceId,
+		store,
+		showToast,
 		resizable = false
-	}: { windowId: string; moduleId: string; run: number | null; resizable?: boolean } = $props();
+	}: {
+		windowId: string;
+		moduleId: string;
+		run: number | null;
+		/** Only there with a run. */
+		instanceId: string | null;
+		store: HostStore;
+		showToast: ShowToast;
+		resizable?: boolean;
+	} = $props();
 
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
@@ -24,6 +40,7 @@
 	let mayOpen = $state(false);
 	let endTurn = () => {};
 	let pageOpened = false;
+	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
 	const question = new PageQuestion(() => frame?.contentWindow?.postMessage(ARE_YOU_THERE, '*'));
 
@@ -33,11 +50,16 @@
 		hasOwnPage = true;
 		pageOpened = false;
 		question.answered();
-		if (run === null) return;
+		const ownId = instanceId;
+		if (run === null || ownId === null) return;
+		connection = untrack(
+			() => new ModuleConnection({ windowId, instanceId: ownId, store, showToast })
+		);
 		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
 			mayOpen = false;
 			endTurn();
+			connection?.close();
 		};
 	});
 
@@ -53,16 +75,18 @@
 		);
 	});
 
-	function onMessage({ source, data }: MessageEvent<unknown>) {
+	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
 		question.answered();
 		if (data.moduleId !== moduleId) {
 			// The module took its frame to the page of another one, which would pass for it here.
 			hasOwnPage = false;
 			progress = 'failed';
+			connection?.close();
 		} else if (data.event === 'opened') {
 			pageOpened = true;
 			progress = 'loading';
+			if (ports[0]) connection?.open(ports[0]);
 		} else if (data.event === 'used') {
 			// The page of the app hears nothing of a press or the focus in a frame.
 			if (document.activeElement === frame) {

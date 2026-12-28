@@ -30,6 +30,7 @@ addEventListener('message', ({ data: [what, value] }) => {
 	else if (what === 'overflow') document.documentElement.style.overflowY = value;
 	else scrollBy(0, value);
 });
+export const mount = () => {};
 `;
 
 /** What the test does with what lies under a cover. */

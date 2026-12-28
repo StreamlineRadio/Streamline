@@ -907,16 +907,17 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     let mut last_entry_id = None;
     if !at_spot.is_empty() {
         let position = pending_imports::spot_position(conn, &import)?;
-        last_entry_id = folder_entries::insert(conn, target, position, &at_spot)?
-            .last()
-            .copied();
+        let entry_ids = folder_entries::insert(conn, target, position, &at_spot)?;
+        merged_adds::note_entries(conn, target, &entry_ids)?;
+        last_entry_id = entry_ids.last().copied();
         lists.push(target.to_owned());
     }
     for (folder_id, song_ids) in iter::once((ALL_MEDIA.to_owned(), to_all_media)).chain(to_folders)
     {
         if !song_ids.is_empty() {
             let bottom = folder_entries::count(conn, &folder_id)?;
-            folder_entries::insert(conn, &folder_id, bottom, &song_ids)?;
+            let entry_ids = folder_entries::insert(conn, &folder_id, bottom, &song_ids)?;
+            merged_adds::note_entries(conn, &folder_id, &entry_ids)?;
             lists.push(folder_id);
         }
     }
@@ -2429,6 +2430,18 @@ mod tests {
 
     /// Writes the files as the next batch of the add.
     fn write_batch(test: &TestLibrary, import_id: i64, paths: &[&String], last: bool) {
+        write_batch_and_change(test, import_id, paths, last, || {});
+    }
+
+    /// Writes the files as the next batch of the add. `change` runs once that batch is in the
+    /// writer queue, so it commits after the batch, but is counted before it.
+    fn write_batch_and_change(
+        test: &TestLibrary,
+        import_id: i64,
+        paths: &[&String],
+        last: bool,
+        change: impl FnOnce(),
+    ) {
         let import = pending_imports::get(&test.reader, import_id)
             .unwrap()
             .unwrap();
@@ -2455,6 +2468,7 @@ mod tests {
             import.done_through.clone(),
         );
         batches.add(files, last).unwrap();
+        change();
         batches.wait_for_commits();
         assert!(batches.all_written && !batches.gone);
     }
@@ -2539,6 +2553,26 @@ mod tests {
         assert_eq!(test.paths_of(&jingles), [a.clone(), a, b]);
     }
 
+    #[test]
+    fn an_add_goes_on_where_it_would_after_undo_gave_its_last_song_the_old_place_back() {
+        let test = TestLibrary::new();
+        let paths = ["a.mp3", "b.mp3", "c.mp3"].map(|name| test.create(name, b"audio"));
+        let [a, b, c] = &paths;
+        let pop = test.library.create_folder(None, "Pop").unwrap();
+        add_files(&test, &pop, &[a, b]);
+        let before = test.entry_ids_of(&pop);
+        test.library.remove_entries(&pop, &before[..1]).unwrap();
+        let picks = vec![picked(a.clone(), None), picked(c.clone(), None)];
+        let import_id = save_pending(&test, pending_import(&pop, picks));
+        write_batch(&test, import_id, &[a], false);
+
+        test.library.undo_songs().unwrap();
+        assert_eq!(test.entry_ids_of(&pop), before);
+        write_batch(&test, import_id, &[c], true);
+
+        assert_eq!(test.paths_of(&pop), paths);
+    }
+
     /// An add of the folders Show and Later on disk to Old, that made Old/Show of the first and
     /// has added show/a.mp3. Returns Show, Old/Show and the add.
     fn add_that_made_a_twin(test: &TestLibrary) -> ([String; 2], i64) {
@@ -2613,7 +2647,14 @@ mod tests {
                 let b = test.create("Show/New/b.mp3", b"audio");
                 write_batch(test, import_id, &[&b], false);
             },
-        ] as [&dyn Fn(&TestLibrary, i64, &str); 5]
+            // A change of no songs since doesn't make the undo forget it.
+            &|test: &TestLibrary, import_id, show: &str| {
+                new_song(test, import_id, false);
+                test.library
+                    .move_entries(ALL_MEDIA, &[-1], show, 0)
+                    .unwrap();
+            },
+        ] as [&dyn Fn(&TestLibrary, i64, &str); 6]
         {
             let test = TestLibrary::new();
             let ([show, old_show], import_id) = add_that_made_a_twin(&test);
@@ -2750,36 +2791,17 @@ mod tests {
         assert_eq!(pending(&test), []);
     }
 
-    /// Adds as `request` says while the writer is stalled, so the batch of the add waits behind
-    /// it, and `change` queues right behind that batch. Both commit together, and `change` is
-    /// counted before the add counts its batch. Returns once the add is done.
-    fn change_right_after_a_batch(
-        test: &TestLibrary,
-        request: ImportRequest,
-        change: impl FnOnce() + Send,
-    ) {
-        let subscription = test.subscribe();
-        let busy = test.read_gate.deck_busy();
-        test.library.import(request).unwrap();
-        let release = test.stall_writer();
-        drop(busy);
-        thread::sleep(Duration::from_millis(100));
-        thread::scope(|scope| {
-            let change = scope.spawn(change);
-            thread::sleep(Duration::from_millis(100));
-            drop(release);
-            change.join().unwrap();
-        });
-        test.wait_until_imports_done(&subscription);
-    }
-
     #[test]
     fn a_sort_that_commits_after_a_batch_keeps_its_undo_when_the_batch_is_counted_later() {
         let test = TestLibrary::new();
         test.add_to_library(&["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
-        test.create("d.mp3", b"audio");
+        let d = test.create("d.mp3", b"audio");
+        let import_id = save_pending(
+            &test,
+            pending_import(ALL_MEDIA, vec![picked(d.clone(), None)]),
+        );
 
-        change_right_after_a_batch(&test, test.request(ALL_MEDIA, &[""]), || {
+        write_batch_and_change(&test, import_id, &[&d], true, || {
             test.library.shuffle(ALL_MEDIA).unwrap();
         });
 
@@ -2793,13 +2815,16 @@ mod tests {
         let test = TestLibrary::new();
         test.library.create_folder(None, "Beta").unwrap();
         test.library.create_folder(None, "Alpha").unwrap();
-        test.create("Rock/a.mp3", b"audio");
-        let request = ImportRequest {
-            keep_subfolders: true,
-            ..test.request(ALL_MEDIA, &["Rock"])
-        };
+        let a = test.create("Rock/a.mp3", b"audio");
+        let import_id = save_pending(
+            &test,
+            PendingImport {
+                keep_subfolders: true,
+                ..pending_import(ALL_MEDIA, vec![picked(test.path("Rock"), None)])
+            },
+        );
 
-        change_right_after_a_batch(&test, request, || {
+        write_batch_and_change(&test, import_id, &[&a], true, || {
             test.library.sort_folders(None).unwrap();
         });
 

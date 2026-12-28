@@ -10,7 +10,9 @@
 //! The types come from modules, and nothing interrupts the host while it checks a value. So it
 //! prepares the types once, when the module loads, and refuses those that are too large.
 
-use std::collections::HashMap;
+mod wit;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde_json::{Map, Value, json};
@@ -28,6 +30,9 @@ const MAX_TYPE_PARTS: usize = 10_000;
 
 /// The most bytes in the name of a field or a case. Every value that has it comes with a copy.
 const MAX_NAME_BYTES: usize = 100;
+
+/// ADR 0002: what belongs to one module can't go to another.
+const NOT_PLAIN: &str = "it has a type that is not plain data";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PayloadError {
@@ -84,8 +89,9 @@ pub(crate) fn camel_case(name: &str) -> String {
     camel
 }
 
-/// The types of a command.
-#[derive(Debug)]
+/// The types of a command. Two are equal when they have the same types and the same names in them,
+/// in the same order. What the types themselves are called doesn't count.
+#[derive(Debug, PartialEq)]
 pub(crate) struct Signature {
     parameters: Names<Shape>,
     result: Option<Shape>,
@@ -165,14 +171,14 @@ impl Signature {
 }
 
 /// A type, prepared for all the values that it will be asked about.
-#[derive(Debug)]
-struct Shape {
+#[derive(Debug, PartialEq)]
+pub(crate) struct Shape {
     kind: Kind,
     /// The bytes of a value itself in the memory of a module, without the texts and lists in it.
     size: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Kind {
     Bool,
     S8,
@@ -217,6 +223,25 @@ impl Shape {
         Shape { kind, size }
     }
 
+    /// Whether the value is one of this type, within [`MAX_PAYLOAD_BYTES`].
+    pub(crate) fn check_json(&self, value: &Value) -> Result<(), PayloadError> {
+        let mut memory = Memory::new();
+        memory.take(self.slot())?;
+        memory.read(self, value).map(drop)
+    }
+
+    /// The same for the value of a case, which is null for one without a type.
+    pub(crate) fn check_case_in_json(
+        shape: &Option<Shape>,
+        value: &Value,
+    ) -> Result<(), PayloadError> {
+        match shape {
+            Some(shape) => shape.check_json(value),
+            None if value.is_null() => Ok(()),
+            None => Err(wrong("has no value")),
+        }
+    }
+
     /// The bytes of a value next to others. No type needs more than 8 bytes to start at.
     fn slot(&self) -> usize {
         self.size.next_multiple_of(8)
@@ -228,27 +253,41 @@ fn largest<'a>(cases: impl Iterator<Item = &'a Option<Shape>>) -> usize {
 }
 
 /// Fields, cases or flags, which a value has by their name.
-#[derive(Debug)]
-struct Names<T> {
+#[derive(Debug, PartialEq)]
+pub(crate) struct Names<T> {
     all: Vec<Named<T>>,
     /// The places in `all`, by the name in WIT and by that in JSON.
     by_name: HashMap<String, usize>,
     by_json_name: HashMap<String, usize>,
 }
 
-#[derive(Debug)]
-struct Named<T> {
-    name: String,
-    json_name: String,
-    inside: T,
+#[derive(Debug, PartialEq)]
+pub(crate) struct Named<T> {
+    pub(crate) name: String,
+    pub(crate) json_name: String,
+    pub(crate) inside: T,
+}
+
+impl<T> Default for Names<T> {
+    fn default() -> Self {
+        Names {
+            all: Vec::new(),
+            by_name: HashMap::new(),
+            by_json_name: HashMap::new(),
+        }
+    }
 }
 
 impl<T> Names<T> {
-    fn named(&self, name: &str) -> Option<&Named<T>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Named<T>> {
+        self.all.iter()
+    }
+
+    pub(crate) fn named(&self, name: &str) -> Option<&Named<T>> {
         self.by_name.get(name).map(|place| &self.all[*place])
     }
 
-    fn json_named(&self, json_name: &str) -> Option<&Named<T>> {
+    pub(crate) fn json_named(&self, json_name: &str) -> Option<&Named<T>> {
         self.by_json_name
             .get(json_name)
             .map(|place| &self.all[*place])
@@ -320,8 +359,7 @@ impl TypeReader {
             Type::Flags(flags) => {
                 Kind::Flags(self.names(flags.names().map(|name| (name, ())), |_, ()| Ok(()))?)
             }
-            // ADR 0002: what belongs to one module can't go to another.
-            _ => return Err("it has a type that is not plain data".to_owned()),
+            _ => return Err(NOT_PLAIN.to_owned()),
         }))
     }
 
@@ -329,21 +367,26 @@ impl TypeReader {
         ty.map(|ty| self.shape(ty)).transpose()
     }
 
-    fn names<'a, T, U>(
+    /// Names that are all different, with what is inside each of them.
+    pub(crate) fn names<'a, T, U>(
         &mut self,
         items: impl Iterator<Item = (&'a str, T)>,
         read: impl Fn(&mut Self, T) -> Result<U, String>,
     ) -> Result<Names<U>, String> {
-        let mut names = Names {
-            all: Vec::new(),
-            by_name: HashMap::new(),
-            by_json_name: HashMap::new(),
-        };
+        let mut names = Names::default();
+        let mut taken = HashSet::new();
         for (name, inside) in items {
             self.take_part()?;
             if name.len() > MAX_NAME_BYTES {
                 return Err(format!(
                     "a name in its types is longer than {MAX_NAME_BYTES} bytes"
+                ));
+            }
+            // A component can't have both `is-on` and `ison`, and in JSON `a1` and `a-1` are the same.
+            if !taken.insert(name.replace('-', "").to_ascii_lowercase()) {
+                return Err(format!(
+                    "`{name}` is there twice, or only differs in hyphens and capitals from another \
+                     name"
                 ));
             }
             let item = Named {
@@ -361,9 +404,10 @@ impl TypeReader {
     }
 
     fn take_part(&mut self) -> Result<(), String> {
-        self.parts_left = self.parts_left.checked_sub(1).ok_or_else(|| {
-            format!("the types of its commands have more than {MAX_TYPE_PARTS} parts")
-        })?;
+        self.parts_left = self
+            .parts_left
+            .checked_sub(1)
+            .ok_or_else(|| format!("its types have more than {MAX_TYPE_PARTS} parts"))?;
         Ok(())
     }
 }

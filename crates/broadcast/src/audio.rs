@@ -739,15 +739,21 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
-    /// The engine's counters, for dev-inspect's `stats`.
+    /// The engine's clock and counters, for dev-inspect's `stats`.
     #[cfg(debug_assertions)]
     pub fn stats(&self) -> serde_json::Value {
+        use streamline_audio::clock::ClockSource;
+
         let stats = self.stats.snapshot();
         let output_device = self
             .lock()
             .as_ref()
             .and_then(|parts| parts.sink.device_id().map(str::to_owned));
         serde_json::json!({
+            "clock": match self.clock.source() {
+                ClockSource::Device => "device",
+                ClockSource::Timer => "timer",
+            },
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "deviceUnderruns": stats.device_underruns,

@@ -220,7 +220,7 @@ mod tests {
             self.rig.runtime.block_on(async {
                 let module = self
                     .modules
-                    .load(&self.runtime, &manifest, REMOTE_WASM, |_| Ok(()));
+                    .load(&self.runtime, &manifest, &[], REMOTE_WASM, |_| Ok(()));
                 let module = module.await.unwrap();
                 let started = self.modules.start(&self.runtime, PLUGIN, &module);
                 started.await.unwrap();

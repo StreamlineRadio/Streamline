@@ -31,6 +31,8 @@ const SONG_THREAD: &str = "deck-song";
 /// do that (`song_file`). The deck leaves the others to end when their file answers, and starts no
 /// load while this many of them still hang.
 const MAX_ABANDONED_READS: usize = 64;
+/// While this many hang there is no room for a load of a module. The rest is for those of the user.
+const MAX_ABANDONED_READS_FOR_MODULES: usize = MAX_ABANDONED_READS / 2;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// A seek holds the read gate for this long at most: its file hangs, such as one on a share that
@@ -352,6 +354,12 @@ impl Deck {
 
     pub fn events(&self) -> &Receiver<DeckEvent> {
         &self.events
+    }
+
+    /// Whether a module can load a song. While many files hang only the user can. Ask it before the
+    /// load, which would cancel one that is on its way. That one counts too, as its file can hang.
+    pub fn has_room_for_modules(&self) -> bool {
+        self.shared.load_threads.load(Ordering::Relaxed) < MAX_ABANDONED_READS_FOR_MODULES
     }
 
     /// The song can play from the asked position: false while a load or seek runs.
@@ -2375,6 +2383,22 @@ mod tests {
 
         drop(hang);
         wait_until(|| load_threads() == 0, "the load threads did not end");
+    }
+
+    #[test]
+    fn modules_have_room_until_half_of_the_reads_that_can_hang_do() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, _output, hang) = deck_with_hung_files(Duration::ZERO);
+
+        for running in 1..=MAX_ABANDONED_READS {
+            assert_eq!(deck.has_room_for_modules(), running <= 32, "{running}");
+            deck.load(&hung);
+            hang.wait_for_hung_reads(running);
+        }
+
+        drop(hang);
+        wait_until(|| deck.has_room_for_modules(), "there is no room again");
     }
 
     /// The failure of a load of `path` that hung for longer than the limit.

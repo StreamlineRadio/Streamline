@@ -17,6 +17,71 @@
 	[contenteditable] {
 		@apply select-text;
 	}
+	/*
+	 * A control that is off keeps the arrow, with a small sign beside it. So does its label, but not
+	 * that of a list that works and has an option that is off.
+	 */
+	:disabled,
+	label:has(:disabled:not(option)) {
+		cursor: no-drop;
+	}
+}
+
+/*
+ * WebKitGTK without compositing, as we run it (ADR 0004), paints its overlay scrollbars after all
+ * else, so over any menu, dialog or window that lies on top. A scrollbar with a style of its own is
+ * no overlay one: it takes room, and is painted with what it belongs to.
+ *
+ * Not on a frame: its style goes to the scrollbar of the page in it, and that one is then white
+ * around its thumb. As an overlay one it is painted with its frame, under what lies on top.
+ */
+:root[data-linux] :not(iframe)::-webkit-scrollbar {
+	width: 9px;
+	height: 9px;
+}
+
+:root[data-linux] ::-webkit-scrollbar-corner {
+	background: transparent;
+}
+
+:root[data-linux] ::-webkit-scrollbar-thumb {
+	border: 2px solid transparent;
+	border-radius: 9999px;
+	background-clip: content-box;
+	background-color: color-mix(in srgb, var(--color-primary-200) 35%, transparent);
+}
+
+:root[data-linux] ::-webkit-scrollbar-thumb:hover {
+	background-color: color-mix(in srgb, var(--color-primary-200) 60%, transparent);
+}
+
+/*
+ * What starts and stops scrolling while the user looks at it keeps the room, so what is in it stays
+ * where it is. WebKitGTK ignores scrollbar-gutter here: its theme is one with overlay scrollbars.
+ */
+:root[data-linux]
+	:is(
+		[data-library-list],
+		[data-folder-tree],
+		[data-encoder-list],
+		[data-dialog-body],
+		[data-local-output],
+		[data-module-toasts] [role='presentation']
+	) {
+	overflow-y: scroll;
+}
+
+/* The room takes the place of the padding on that side, or of as much as it can. */
+:root[data-linux] :is([data-library-list], [data-folder-tree], [data-encoder-list]) {
+	padding-right: 0;
+}
+
+:root[data-linux] [data-local-output] {
+	padding-right: calc(0.75rem - 9px);
+}
+
+:root[data-linux] [data-dialog-body] {
+	padding-right: calc(1rem - 9px);
 }
 
 @utility form-section-label {

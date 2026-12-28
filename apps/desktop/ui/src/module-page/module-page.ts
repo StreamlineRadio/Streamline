@@ -2,7 +2,7 @@ import type { Mount } from '@streamline/components';
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
 import { connectHostApi } from './host-api';
-import type { PageMessage } from './page-message';
+import { ARE_YOU_THERE, type PageMessage } from './page-message';
 import { loadTexts } from './texts';
 
 export interface ModulePage {
@@ -37,6 +37,15 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	captureAppKeys();
 	refuseFileDrags();
 	refuseOtherDrags();
+	window.addEventListener(
+		'message',
+		(event) => {
+			if (event.source !== host || event.data !== ARE_YOU_THERE) return;
+			event.stopImmediatePropagation();
+			tell('here');
+		},
+		{ capture: true }
+	);
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	const { port1: port, port2: portOfHost } = new MessageChannel();

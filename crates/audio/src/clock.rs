@@ -515,9 +515,11 @@ mod tests {
         (state, engine, output)
     }
 
-    /// An engine clock that has moved onto the device, without a render thread behind it.
+    /// An engine clock that ran on the timer and has moved onto the device, without a render thread
+    /// behind it.
     fn clock_on_device(state: &Arc<ClockState>) -> EngineClock {
         let mut clock = EngineClock::new(state.clone());
+        clock.wait();
         state.attach();
         state.advance(BLOCK_FRAMES as u32);
         clock.wait();
@@ -695,6 +697,32 @@ mod tests {
 
         assert!(state.is_lost());
         drop(engine);
+    }
+
+    // Every block due past the first goes out as silence. The time the device was silent may not come
+    // due on the timer, so these run on real time, like the timer does.
+
+    #[test]
+    fn after_an_error_the_timer_starts_with_one_block() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+        thread::sleep(WATCHDOG / 2);
+
+        state.lose();
+
+        assert_eq!(clock.wait(), 1);
+        assert_eq!(state.source(), ClockSource::Timer);
+    }
+
+    #[test]
+    fn after_a_stall_the_timer_starts_with_one_block() {
+        let state = ClockState::new();
+        let mut clock = clock_on_device(&state);
+
+        thread::sleep(WATCHDOG + BLOCK);
+
+        assert_eq!(clock.wait(), 1);
+        assert_eq!(state.source(), ClockSource::Timer);
     }
 
     #[test]

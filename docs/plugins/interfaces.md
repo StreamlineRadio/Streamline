@@ -163,6 +163,7 @@ More reasons can come, so ignore one that you don't know: the command failed, an
 | `imports`          | array            | The adds that run or wait, each `{id, state, total, done, alreadyThere, unreadable}`, in the order in which they are done. Those of the user are here too. |
 | `undoSortFolderId` | string or `null` | For the app itself.                                                                                                                                        |
 | `undoFolders`      | string or `null` | For the app itself.                                                                                                                                        |
+| `undoSongs`        | string or `null` | For the app itself.                                                                                                                                        |
 
 The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only one is `adding` at a time. The app tries the last two again at its next start. `total` is `null` until the files are counted. `alreadyThere` counts the files that were in the list before, and `unreadable` has the folders that couldn't be read. An add that is done is no longer in `imports`.
 

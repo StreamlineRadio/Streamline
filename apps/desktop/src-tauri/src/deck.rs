@@ -185,7 +185,8 @@ pub async fn deck_set_volume(
     Ok(())
 }
 
-/// Fades the playing song out over `duration_ms`, then empties the deck.
+/// Fades the song out over `duration_ms`, then empties the deck. A paused song plays while it
+/// fades.
 #[tauri::command]
 pub async fn deck_fade_out(
     decks: State<'_, Option<Arc<Decks>>>,
@@ -756,17 +757,27 @@ impl DeckControl {
         self.publish_changes(&mut inner);
     }
 
-    /// Fades the song out. A song on its way waits at its start, once the fade is over: the deck has
-    /// the audio of one song, so the new one would cut the fade off.
+    /// Fades the song out, and starts a paused one to do so. A song on its way waits at its start,
+    /// once the fade is over: the deck has the audio of one song, so the new one would cut the fade
+    /// off.
     pub fn fade_out(&self, length: Duration) {
         let mut inner = self.lock();
-        if inner.song.is_some() && self.player.is_playing() {
-            cancel_starts(&mut inner);
-            if let Some(deck) = &inner.deck {
-                deck.hold_loads(true);
-            }
-            self.player.fade_out(length);
+        let plays = self.player.is_playing();
+        // A song that ended or faded out leaves with the next tick, and doesn't play again.
+        let is_over = !plays && self.player.ended() + self.player.faded() != inner.endings_seen;
+        if inner.song.is_none() || is_over {
+            return;
         }
+        cancel_starts(&mut inner);
+        let Some(deck) = &inner.deck else { return };
+        deck.hold_loads(true);
+        if plays {
+            self.player.fade_out(length);
+        } else {
+            self.player.play_fading_out(length);
+            inner.last_started_at = Some(now_ms());
+        }
+        self.publish_changes(&mut inner);
     }
 
     fn start_playing(&self, inner: &mut Inner) {
@@ -2148,6 +2159,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stop_while_a_paused_song_fades_out_keeps_it_to_play_from_its_start() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.pause();
+        let resting = rig.wait_for_the_position_to_rest();
+        rig.deck.fade_out(Duration::from_secs(2));
+        rig.wait_for("the song to play on", |state| {
+            state["position"].as_f64() > Some(resting + 0.1)
+        });
+
+        rig.deck.stop_song();
+
+        assert!(rig.events_within(Duration::from_millis(200)).is_empty());
+        rig.assert_waits_at_its_start("long");
+        rig.deck.play();
+        rig.assert_plays_from_its_start("long");
+        assert_eq!(rig.deck.player().faded(), 0);
+    }
+
+    #[test]
+    fn an_eject_while_a_paused_song_fades_out_empties_the_deck_at_once() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.pause();
+        rig.deck.fade_out(Duration::from_secs(2));
+
+        rig.deck.eject();
+
+        assert_eq!(rig.state()["currentSong"], Value::Null);
+        assert_eq!(rig.state()["isPlaying"], false);
+        assert!(rig.events_within(Duration::from_millis(300)).is_empty());
+        assert_eq!(rig.deck.player().faded(), 0);
+    }
+
+    #[test]
+    fn a_fade_out_right_after_a_stop_plays_the_song_from_its_start() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.stop_song();
+
+        rig.deck.fade_out(Duration::from_secs(1));
+
+        rig.wait_for("the song to play from its start", |state| {
+            state["isPlaying"] == true
+                && state["position"]
+                    .as_f64()
+                    .is_some_and(|position| (0.1..1.5).contains(&position))
+        });
+        assert_eq!(rig.wait_for_event("ended")["loadId"], 1);
+    }
+
+    #[test]
     fn a_stop_while_paused_goes_back_to_the_start() {
         let rig = Rig::new();
         rig.drop_file(&fixture("wav.wav"), false).unwrap();
@@ -2491,15 +2554,110 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fade_out_while_paused_does_nothing() {
+    fn a_fade_out_of_a_paused_song_starts_it_where_it_is_and_empties_the_deck() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.pause();
+        let resting = rig.wait_for_the_position_to_rest();
+        let started_at = rig.state()["lastStartedAt"].as_u64().unwrap();
+
+        rig.deck.fade_out(Duration::from_secs(1));
+
+        let fading = rig.state();
+        assert_eq!(fading["isPlaying"], true);
+        assert!(fading["lastStartedAt"].as_u64().unwrap() > started_at);
+        rig.wait_for("the song to play on", |state| {
+            state["position"]
+                .as_f64()
+                .is_some_and(|position| (resting + 0.1..resting + 1.5).contains(&position))
+        });
+        assert_eq!(rig.wait_for_event("ended")["loadId"], 1);
+        rig.wait_for("an empty deck", |state| {
+            state["currentSong"].is_null() && state["isPlaying"] == false
+        });
+    }
+
+    #[test]
+    fn a_fade_out_of_a_song_that_has_not_played_plays_it_from_its_beginning() {
+        let rig = Rig::new();
+        rig.drop_file(&long_song(rig.directory.path(), "long"), false)
+            .unwrap();
+        rig.wait_until_loaded("long");
+
+        rig.deck.fade_out(Duration::from_secs(1));
+
+        rig.wait_for("the song to play", |state| {
+            state["isPlaying"] == true
+                && state["position"]
+                    .as_f64()
+                    .is_some_and(|position| (0.1..1.5).contains(&position))
+        });
+        assert_eq!(rig.wait_for_event("ended")["loadId"], 1);
+    }
+
+    #[test]
+    fn a_fade_out_right_after_a_seek_of_a_paused_song_fades_from_there() {
+        let rig = Rig::new();
+        rig.drop_file(&long_song(rig.directory.path(), "long"), false)
+            .unwrap();
+        rig.wait_until_loaded("long");
+
+        rig.deck.seek(Duration::from_secs(20));
+        rig.deck.fade_out(Duration::from_secs(1));
+
+        rig.wait_for("the song to play from the seek", |state| {
+            state["isPlaying"] == true && state["position"].as_f64() > Some(20.1)
+        });
+        assert_eq!(rig.wait_for_event("ended")["loadId"], 1);
+    }
+
+    #[test]
+    fn a_fade_out_of_a_paused_deck_makes_the_song_on_its_way_wait_until_it_has_faded() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.pause();
+
+        let request = rig.deck.ask(true).unwrap();
+        rig.deck.fade_out(Duration::from_secs(2));
+        request.load_file(&fixture("opus.opus")).unwrap();
+
+        std::thread::sleep(Duration::from_millis(300));
+        let fading = rig.state();
+        assert_eq!(fading["currentSong"]["title"], "long");
+        assert_eq!(fading["isPlaying"], true);
+        rig.assert_waits_at_its_start("opus");
+        assert_eq!(rig.deck.player().faded(), 1);
+    }
+
+    #[test]
+    fn a_fade_out_before_the_deck_let_go_of_a_faded_song_does_not_play_it_again() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.stop_the_pump();
+        rig.deck.fade_out(Duration::from_millis(1));
+        let deadline = Instant::now() + WAIT;
+        while rig.deck.player().faded() == 0 {
+            assert!(Instant::now() < deadline, "the song never faded out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        rig.deck.fade_out(Duration::from_secs(2));
+
+        assert!(!rig.deck.is_playing());
+        rig.tick_until("an empty deck", || rig.state()["currentSong"].is_null());
+        assert_eq!(rig.state()["isPlaying"], false);
+    }
+
+    #[test]
+    fn a_fade_out_of_a_deck_that_stopped_starts_nothing() {
         let rig = Rig::new();
         rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
+        rig.deck.stop();
 
-        rig.deck.fade_out(Duration::from_millis(1));
+        rig.deck.fade_out(Duration::from_secs(1));
 
-        assert!(rig.events_within(Duration::from_millis(200)).is_empty());
-        assert_eq!(rig.state()["currentSong"]["title"], "wav");
+        assert!(!rig.deck.is_playing());
     }
 
     #[test]

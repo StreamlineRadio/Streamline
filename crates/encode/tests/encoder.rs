@@ -112,12 +112,12 @@ fn a_slow_sink_drops_the_oldest_bytes_and_counts_dropouts_net() {
 }
 
 #[test]
-fn trimming_the_reader_drops_the_oldest_bytes_without_counting_dropouts_net() {
+fn starting_over_drops_the_oldest_bytes_without_counting_dropouts_net() {
     let (encoder, mut writer, mut reader, statuses) = start(FakeCodec::new(128));
     push_seconds(&mut writer, 1.5);
     drop(encoder);
 
-    let trimmed = reader.trim_to(30_000);
+    let trimmed = reader.start_over(30_000);
 
     let status = last_status(&statuses);
     let mut kept = 0;

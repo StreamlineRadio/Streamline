@@ -20,8 +20,10 @@ mod files;
 mod folder_undo;
 mod folders;
 mod import;
+mod song_undo;
 
 use folder_undo::FolderUndo;
+use song_undo::SongUndo;
 
 pub use analyzer::{AnalyzeError, Analyzer};
 pub use entries::{Spot, Transfer};
@@ -29,6 +31,7 @@ pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folder_undo::MissingSongs;
 pub use folders::{FolderLine, NameClash, OnNameClash};
 pub use import::{FolderClash, ImportError, ImportRequest};
+pub use song_undo::UndoneSongs;
 pub use streamline_db::GoBackProblem;
 pub use streamline_db::folder_entries::{SortDirection, SortField};
 pub use streamline_db::pending_imports::{FolderChoice, PickedPath};
@@ -39,14 +42,15 @@ pub use streamline_media::ReadGate;
 /// `{ id, name, children }`, each level in the order the user gave it; `revision`, which goes up
 /// on every change of a folder or a list; `undoSortFolderId`, the list whose sort can be undone,
 /// if any; `undoFolders`, the last change of folders when that is what can be undone, `sort` or
-/// `move` (this and `undoSortFolderId` are never both set: there is one Undo, for the last sort of
-/// a list, sort of folders or move of a folder); and `imports`, the adds that run or wait, in the
-/// order they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `state` is
-/// `waiting`, `adding`, `diskMissing` (tried again at the next start) or `failed` (also tried
-/// again at the next start). `total` is null until the files are counted, `alreadyThere` counts
-/// the files that were in their list already, and `unreadable` lists the folders under the picked
-/// paths that couldn't be read, once the files are counted. The items of the lists are never in
-/// the store: read them per page with [`Library::page`].
+/// `move`; `undoSongs`, the last change to what is in a list when that is what can be undone:
+/// `order`, `move` (to another list), `add` or `remove` (at most one of these three is set: there is
+/// one Undo, for the last change of any kind); and `imports`, the adds that run or wait, in the order
+/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `state` is `waiting`,
+/// `adding`, `diskMissing` (tried again at the next start) or `failed` (also tried again at the next
+/// start). `total` is null until the files are counted, `alreadyThere` counts the files that were in
+/// their list already, and `unreadable` lists the folders under the picked paths that couldn't be
+/// read, once the files are counted. The items of the lists are never in the store: read them per
+/// page with [`Library::page`].
 pub const LIBRARY_INTERFACE: &str = "streamline:library@1";
 
 /// The one instance of [`LIBRARY_INTERFACE`].
@@ -152,6 +156,8 @@ struct Changes {
     sort_undo_commit: u64,
     /// Set only while `sort_undo` is not: there is one Undo.
     folder_undo: Option<Arc<FolderUndo>>,
+    /// Set only while the other two are not.
+    song_undo: Option<Arc<SongUndo>>,
     /// The commit of the newest tree that was counted.
     tree_commit: u64,
 }
@@ -180,10 +186,15 @@ enum UndoChange {
     Set(SortUndo),
     /// Forgets this sort, unless another sort came after it.
     Clear(Arc<Sorted>),
-    /// A change of folders, which replaces the sort of a list that could be undone.
+    /// A change of folders, which replaces the change that could be undone.
     SetFolders(Arc<FolderUndo>),
     /// Forgets the last change of folders.
     ClearFolders,
+    /// A change to what is in a list, which replaces the change that could be undone, or goes on with
+    /// it when both are of one row of key presses.
+    SetSongs(SongUndo),
+    /// Forgets the last change to what is in a list.
+    ClearSongs,
 }
 
 impl<T> Changed<T> {
@@ -229,7 +240,11 @@ impl Changes {
         if tree.is_some() {
             self.tree_commit = commit;
         }
-        let undo_before = (self.undo_folder_id(), self.undo_folders());
+        let undo_before = (
+            self.undo_folder_id(),
+            self.undo_folders(),
+            self.undo_songs(),
+        );
         if let Some(FolderUndo::Sort { parent_id, sorted }) = self.folder_undo.as_deref()
             && tree.is_some_and(|tree| !level_is(tree, parent_id.as_deref(), &sorted.after))
         {
@@ -253,12 +268,21 @@ impl Changes {
                 self.sort_undo = Some(undo);
                 self.sort_undo_commit = commit;
                 self.folder_undo = None;
+                self.song_undo = None;
             }
             UndoChange::SetFolders(undo) => {
                 self.folder_undo = Some(undo);
                 self.sort_undo = None;
+                self.song_undo = None;
             }
             UndoChange::ClearFolders => self.folder_undo = None,
+            UndoChange::SetSongs(undo) => {
+                let undo = undo.going_on_from(self.song_undo.as_deref());
+                self.song_undo = Some(Arc::new(undo));
+                self.sort_undo = None;
+                self.folder_undo = None;
+            }
+            UndoChange::ClearSongs => self.song_undo = None,
             UndoChange::Clear(sorted) => {
                 if self
                     .sort_undo
@@ -277,12 +301,19 @@ impl Changes {
         if let Some(tree) = tree {
             fields.insert("folders".to_owned(), tree_json(tree));
         }
-        let undo_after = (self.undo_folder_id(), self.undo_folders());
+        let undo_after = (
+            self.undo_folder_id(),
+            self.undo_folders(),
+            self.undo_songs(),
+        );
         if undo_after.0 != undo_before.0 {
             fields.insert("undoSortFolderId".to_owned(), undo_after.0.into());
         }
         if undo_after.1 != undo_before.1 {
             fields.insert("undoFolders".to_owned(), undo_after.1.into());
+        }
+        if undo_after.2 != undo_before.2 {
+            fields.insert("undoSongs".to_owned(), undo_after.2.into());
         }
         fields
     }
@@ -293,6 +324,10 @@ impl Changes {
 
     fn undo_folders(&self) -> Option<&'static str> {
         self.folder_undo.as_ref().map(|undo| undo.name())
+    }
+
+    fn undo_songs(&self) -> Option<&'static str> {
+        self.song_undo.as_ref().map(|undo| undo.name())
     }
 }
 
@@ -337,6 +372,7 @@ fn schema() -> InterfaceSchema {
         .field("revision", FieldType::Number)
         .field("undoSortFolderId", FieldType::String)
         .field("undoFolders", FieldType::String)
+        .field("undoSongs", FieldType::String)
         .field("imports", FieldType::Json)
 }
 
@@ -357,6 +393,7 @@ impl Library {
         fields.insert("revision".to_owned(), 0.into());
         fields.insert("undoSortFolderId".to_owned(), Value::Null);
         fields.insert("undoFolders".to_owned(), Value::Null);
+        fields.insert("undoSongs".to_owned(), Value::Null);
         fields.insert("imports".to_owned(), json!([]));
         store
             .publish(LIBRARY_INSTANCE, LIBRARY_INTERFACE, fields)
@@ -833,6 +870,7 @@ mod tests {
         assert_eq!(state["revision"], json!(0));
         assert_eq!(state["undoSortFolderId"], Value::Null);
         assert_eq!(state["undoFolders"], Value::Null);
+        assert_eq!(state["undoSongs"], Value::Null);
         assert_eq!(state["imports"], json!([]));
     }
 

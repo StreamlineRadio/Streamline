@@ -105,6 +105,14 @@ export interface MissingSongs {
 	count: number;
 }
 
+/** What the undo of a change to the songs of a list did. */
+export interface UndoneSongs {
+	/** How many songs can't go back, as they are not in the library any more. */
+	missing: number;
+	/** The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId: string | null;
+}
+
 /** A line between the folders of a level that a folder is dropped at. */
 export interface DropLine {
 	/** The folder below the line, or `null` for the line below the last one. */
@@ -181,6 +189,11 @@ export interface LibraryHost {
 	 */
 	move(folderId: string, entryIds: number[], line: number): Promise<unknown>;
 	/**
+	 * Moves the entries as `move` does, for a press of the keys that move songs. The moves of one
+	 * `keyRow` that come right after each other are one change for `undoSongs`.
+	 */
+	moveByKeys(folderId: string, entryIds: number[], line: number, keyRow: string): Promise<unknown>;
+	/**
 	 * Moves the entries to the line of another list, or to its bottom for `null`. Out of All media
 	 * the songs are added, since they stay in it.
 	 */
@@ -208,6 +221,11 @@ export interface LibraryHost {
 	copy(folderId: string, entryIds: number[], what: CopyWhat): Promise<unknown>;
 	/** Puts the list back in the order it had before the last sort or shuffle. */
 	undoSort(folderId: string): Promise<unknown>;
+	/**
+	 * Undoes the last `move`, `moveTo`, `addTo` or `remove` from a folder: the songs go back to their
+	 * places, or leave the folder they were added to. Rejects when the folder they were in is gone.
+	 */
+	undoSongs(): Promise<UndoneSongs>;
 	/** Takes the entries out of the list. In All media that takes the songs out of the library. */
 	remove(folderId: string, entryIds: number[]): Promise<unknown>;
 	/** Takes the songs of the entries out of the library. Their files stay on disk. */

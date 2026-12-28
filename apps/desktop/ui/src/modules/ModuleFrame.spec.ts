@@ -363,6 +363,49 @@ describe('ModuleFrame', () => {
 			expect(frames()).toHaveLength(1);
 			expect(consoleError).toHaveBeenCalledOnce();
 		});
+
+		describe('and its answer got lost', () => {
+			const hostSaysSo = async () => {
+				window.dispatchEvent(new Event('host-updates-lost'));
+				await hostKnows();
+			};
+
+			beforeEach(() => {
+				moduleOpening.mockReturnValueOnce(new Promise(() => {}));
+			});
+
+			it('still opens the frame that waits for it', async () => {
+				open('jingles-1');
+				open('jingles-2');
+				await hostKnows();
+				expect(frames()).toEqual([]);
+
+				await hostSaysSo();
+				expect(told()).toEqual(['jingles-1', 'jingles-1']);
+				expect(frames()).toHaveLength(1);
+
+				await says(frames()[0], 'loaded');
+				await hostKnows();
+				expect(frames()).toHaveLength(2);
+			});
+
+			it('opens the next one that comes', async () => {
+				moduleOpening.mockReset().mockResolvedValueOnce(null);
+				moduleOpening.mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(null);
+				open('jingles-1');
+				await hostKnows();
+				await says(frames()[0], 'loaded');
+				await hostKnows();
+				expect(told()).toEqual(['jingles-1', null]);
+
+				await hostSaysSo();
+				open('jingles-2');
+				await hostKnows();
+
+				expect(told()).toEqual(['jingles-1', null, null, 'jingles-2']);
+				expect(frames()).toHaveLength(2);
+			});
+		});
 	});
 
 	describe('when the host asks how it does', () => {

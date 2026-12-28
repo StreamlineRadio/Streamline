@@ -57,6 +57,7 @@ function tellTheHost(windowId: string | null): Promise<void> {
 async function startTurn(turn: Turn): Promise<void> {
 	await tellTheHost(turn.windowId);
 	if (turns[0] !== turn) return;
+	clearTimeout(turn.timer);
 	turn.timer = setTimeout(() => endTurn(turn), LONGEST_TURN_MS);
 	turn.open();
 }
@@ -66,10 +67,22 @@ function endTurn(turn: Turn): void {
 	const place = turns.indexOf(turn);
 	if (place === -1) return;
 	turns.splice(place, 1);
-	if (place !== 0) return;
+	if (place === 0) startFirstTurn();
+}
+
+function startFirstTurn(): void {
 	if (turns.length > 0) void startTurn(turns[0]);
 	else void tellTheHost(null);
 }
+
+/**
+ * When WebKit cuts a script off, the answer of the host that came in meanwhile can get lost, and so
+ * can the timer of a turn (page_watch.rs). Every module after it would wait for that forever.
+ */
+window.addEventListener('host-updates-lost', () => {
+	lastTold = Promise.resolve();
+	startFirstTurn();
+});
 
 /**
  * Calls `open` when the frame of this window may open its page: when no other one is busy with that,

@@ -404,18 +404,19 @@ mod tests {
         assert_eq!(result, Err(AnalysisError::Failed(LoadError::Corrupt)));
     }
 
-    /// A file with one read that fails and then works again, like a share that drops for a
-    /// moment.
+    /// A file with one read that fails with `kind` and then works again, like a share that drops
+    /// for a moment.
     struct OneBadRead {
         inner: Cursor<Vec<u8>>,
         reads: Arc<AtomicUsize>,
         fails_at: usize,
+        kind: io::ErrorKind,
     }
 
     impl Read for OneBadRead {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             if self.reads.fetch_add(1, Ordering::SeqCst) == self.fails_at {
-                return Err(io::ErrorKind::ConnectionReset.into());
+                return Err(self.kind.into());
             }
             self.inner.read(buffer)
         }
@@ -467,31 +468,134 @@ mod tests {
         }
     }
 
+    /// Analyses the fixture with one read at a time failing with `kind`, and gives each result to
+    /// `check` with the analysis of a run without a failure.
+    fn with_one_bad_read(
+        name: &str,
+        kind: io::ErrorKind,
+        check: impl Fn(Result<Analysis, AnalysisError>, &Analysis, usize),
+    ) {
+        let path = fixture(name);
+        let bytes = fs::read(&path).unwrap();
+        let run = |fails_at| {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let media = OneBadRead {
+                inner: Cursor::new(bytes.clone()),
+                reads: Arc::clone(&reads),
+                fails_at,
+                kind,
+            };
+            let result = analyze_media(Box::new(media), extension_of(&path), || false);
+            (result, reads.load(Ordering::SeqCst))
+        };
+        let (whole, reads) = run(usize::MAX);
+        let whole = whole.unwrap();
+
+        for fails_at in 0..reads {
+            check(run(fails_at).0, &whole, fails_at);
+        }
+    }
+
     #[test]
     fn a_read_that_fails_fails_the_pass_even_when_the_decoder_goes_on() {
         for name in FORMATS {
-            let path = fixture(name);
-            let bytes = fs::read(&path).unwrap();
-            let run = |fails_at| {
-                let reads = Arc::new(AtomicUsize::new(0));
-                let media = OneBadRead {
-                    inner: Cursor::new(bytes.clone()),
-                    reads: Arc::clone(&reads),
-                    fails_at,
-                };
-                let result = analyze_media(Box::new(media), extension_of(&path), || false);
-                (result, reads.load(Ordering::SeqCst))
-            };
-            let (whole, reads) = run(usize::MAX);
-            assert!(whole.is_ok(), "{name}: {whole:?}");
+            with_one_bad_read(
+                name,
+                io::ErrorKind::ConnectionReset,
+                |result, _, fails_at| {
+                    assert_eq!(result, DROPPED, "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
 
-            for fails_at in 0..reads {
-                assert_eq!(
-                    run(fails_at).0,
-                    DROPPED,
-                    "{name}: read {fails_at} of {reads}"
-                );
-            }
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        for name in FORMATS {
+            with_one_bad_read(
+                name,
+                io::ErrorKind::Interrupted,
+                |result, whole, fails_at| {
+                    assert_eq!(result.as_ref(), Ok(whole), "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
+
+    /// The fixture with the footer of an APEv2 tag that says the tag is longer than the file, so
+    /// a reader of the tag seeks to before the first byte.
+    fn with_an_ape_footer_too_long(name: &str) -> Vec<u8> {
+        let mut bytes = fs::read(fixture(name)).unwrap();
+        let tag_length = u32::try_from(bytes.len()).unwrap() + 1_000;
+        bytes.extend_from_slice(b"APETAGEX");
+        // Version 2, the length, one item, no flags and 8 reserved bytes.
+        for field in [2_000, tag_length, 1, 0, 0, 0] {
+            bytes.extend_from_slice(&u32::to_le_bytes(field));
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_seek_that_the_bytes_of_the_file_ask_for_in_vain_is_not_a_read_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let analyze_with_footer = |name: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, with_an_ape_footer_too_long(name)).unwrap();
+            analyze(&path, &Arc::new(ReadGate::new()), || false)
+        };
+
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav"] {
+            let result = analyze_with_footer(name);
+
+            assert_eq!(result, Ok(analyze_fixture(name)), "{name}");
+        }
+        // Symphonia takes the footer for a part of the last FLAC frame, and drops that frame.
+        assert_eq!(
+            analyze_with_footer("flac.flac"),
+            Err(AnalysisError::Failed(LoadError::Truncated))
+        );
+    }
+
+    /// A file on a drive that fails the seeks a file in memory refuses with `kind`.
+    struct FailingSeek {
+        inner: Cursor<Vec<u8>>,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for FailingSeek {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for FailingSeek {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to).map_err(|_| self.kind.into())
+        }
+    }
+
+    impl MediaSource for FailingSeek {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_seek_that_the_drive_fails_fails_the_pass_even_when_the_decoder_goes_on() {
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
+            let media = FailingSeek {
+                inner: Cursor::new(with_an_ape_footer_too_long(name)),
+                kind: io::ErrorKind::ConnectionReset,
+            };
+            let extension = name.rsplit('.').next();
+
+            let result = analyze_media(Box::new(media), extension, || false);
+
+            assert_eq!(result, DROPPED, "{name}");
         }
     }
 

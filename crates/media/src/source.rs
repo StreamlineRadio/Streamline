@@ -662,7 +662,9 @@ impl ReadError {
     }
 }
 
-/// A file that notes the first error of reading it.
+/// A file that notes the first error of reading it. It tries an interrupted read again, which
+/// Symphonia doesn't, and a seek that is refused as invalid isn't noted: the bytes of the file
+/// asked for it, such as a tag that says it is longer than the file.
 struct ErrorNotingMedia {
     media: Box<dyn MediaSource>,
     read_error: ReadError,
@@ -670,13 +672,21 @@ struct ErrorNotingMedia {
 
 impl Read for ErrorNotingMedia {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_error.note(self.media.read(buffer))
+        loop {
+            match self.media.read(buffer) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                read => return self.read_error.note(read),
+            }
+        }
     }
 }
 
 impl Seek for ErrorNotingMedia {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.read_error.note(self.media.seek(to))
+        match self.media.seek(to) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(err),
+            seeked => self.read_error.note(seeked),
+        }
     }
 }
 

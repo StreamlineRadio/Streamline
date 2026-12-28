@@ -12,6 +12,13 @@
 			"svelte": "./src/index.ts",
 			"default": "./src/index.ts"
 		},
+		"./host-api": "./src/host-api.ts",
+		"./internal": {
+			"types": "./src/internal.ts",
+			"svelte": "./src/internal.ts",
+			"default": "./src/internal.ts"
+		},
+		"./styles.css": "./src/styles.css",
 		"./theme.css": "./src/theme.css"
 	},
 	"scripts": {
@@ -29,12 +36,14 @@
 		"*.{json,css,html,md,yaml,yml}": "prettier --write"
 	},
 	"peerDependencies": {
-		"svelte": "^5.60.2"
+		"svelte": "^5.60.2",
+		"tailwindcss": "^4.3.5"
 	},
 	"dependencies": {
 		"@fortawesome/fontawesome-svg-core": "^7.3.1",
 		"@fortawesome/free-solid-svg-icons": "^7.3.1",
-		"@fortawesome/svelte-fontawesome": "^0.2.4"
+		"@fortawesome/svelte-fontawesome": "^0.2.4",
+		"@tailwindcss/forms": "^0.5.11"
 	},
 	"devDependencies": {
 		"@inlang/paraglide-js": "3.5.0",

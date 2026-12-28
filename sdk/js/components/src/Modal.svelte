@@ -145,7 +145,7 @@
 		style:width
 		class={[
 			'flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
-			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-w-[92vw]'
+			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-h-full max-w-[92vw]'
 		]}
 		{@attach open}
 	>

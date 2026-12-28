@@ -15,7 +15,7 @@ Streamline calls `mount` once for every window of your module. `element` is an e
 
 Every window has a page of its own, in a frame without access to the app or the network ([ADR 0005](../adr/0005-module-ui-isolation.md)). `hostApi` is the only way out. It works the same in Streamline and in a window that popped out. When your module stops, its page goes away at once and there is no call to clean up. When it starts again, it gets a new page and a new `mount`.
 
-The types are in `sdk/js/components/src/host-api.ts`.
+[The SDK](./js-sdk.md) has the types of all this, and the components that Streamline itself is made of.
 
 ## Your own instance
 
@@ -52,11 +52,11 @@ Streamline itself uses them like this:
 
 Only the dark theme is there now. When Streamline gets another one, the variables get other values while your page is open. So use the variables themselves and no copies of their values. A script can read one with `getComputedStyle(document.documentElement).getPropertyValue('--color-primary-100')`.
 
-If you build your CSS with Tailwind 4, copy `sdk/js/components/src/theme.css` to your project. With `theme(reference)` you get classes such as `bg-primary-900`, and they use the variables of your page.
+If you build your CSS with Tailwind 4, take the theme from [the SDK](./js-sdk.md). With `theme(reference)` you get classes such as `bg-primary-900`, and they use the variables of your page.
 
 ```css
 @import 'tailwindcss';
-@import './theme.css' theme(reference);
+@import '@streamline/components/theme.css' theme(reference);
 ```
 
 ## Languages

@@ -3,7 +3,7 @@
  * attempt and keeps telling the window around it, for `module-ui.e2e.ts` to compare.
  */
 
-import type { HostApi, HostError } from '../../../../sdk/js/components/src/host-api.ts';
+import type { HostApi, HostError } from '@streamline/components/host-api';
 
 interface MessageHandlers {
 	ipc?: { postMessage: (message: string) => void };

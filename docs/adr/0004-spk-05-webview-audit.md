@@ -4,7 +4,7 @@
 - Date: 2026-12-11
 - Issue: #129 (SPK-05)
 - Spike: [`spikes/spk-05-webview`](../../spikes/spk-05-webview) (raw results in `results/`, tables via `scripts/summarize.sh`)
-- Feeds: SHL-13, UIH-05, HK-01, HK-04, SDK-02, PKG-06
+- Feeds: SHL-13, UIH-05, HK-01, HK-04, SDK-11, PKG-06
 
 ## Context
 
@@ -128,8 +128,8 @@ From the docs, not measured:
 ## Consequences
 
 - Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575), and so are the file drops of decision 4 (#577, `apps/desktop/src-tauri/src/file_drop.rs`). Nothing else from the decision is: no meter canvas, no key listener.
-- Open issues that take the decision: UIH-05 (#302) for song drags, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-02 (#361) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
-- SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
+- Open issues that take the decision: UIH-05 (#302) for song drags, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-11 (#864) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
+- SDK-11 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
 - CORE and plugin host code register commands that can block as `async`.
 - The window builder sets the drag-drop handler per platform: on for Linux and macOS, off plus the WebView2 bridge on Windows. The UI sees one "files dropped" shape (paths, position and whether Shift was held), whichever way it arrived. Tauri's own IPC handler also receives the bridge's messages. The page posts strings, as in the spike, so Tauri logs a console error for each one. An object can't be used yet: wry's listener fails on it, and WebView2 then doesn't call the bridge's listener (tauri-apps/wry#1969, an open PR, would fix that). A new kind of window, such as a pop-out, needs the same two steps on Windows. The bridge goes away when tauri-apps/tauri#15861 lands; macOS song drags come when tauri-apps/tauri#16373 is released.
 - A webview loads a link that is dropped on it, and then the app is gone. On Linux Tauri's handler only takes a drag that offers `text/uri-list`, and browsers offer a link without it. So the page refuses every drag that nothing took (`other-drags.ts`), and the host refuses every address but the app's own page, for every webview (`navigation.rs`; ADR 0005 has the exception for the page of a module). WebKitGTK shows dragged files to the page as `text/uri-list` without `text/plain`, and not as `Files`. The page has to leave those alone, or the host doesn't get them. The page of a new kind of window needs `refuseOtherDrags` too.

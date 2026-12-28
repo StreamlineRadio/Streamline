@@ -1,5 +1,8 @@
 import type { ShowToast } from './module-toast.js';
 
+export { followState } from './follow-state.js';
+export type { ModuleToast, ShowToast } from './module-toast.js';
+
 /**
  * What the `index.js` of a module exports. Streamline calls it once for every window of the module,
  * with an empty element that fills the window. The window says that it is loading until this is

@@ -10,7 +10,8 @@
 		faTrashCan,
 		faTriangleExclamation
 	} from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, MasterLevel, Modal, type ShowToast } from '@streamline/components';
+	import { IconButton, Modal, type ShowToast } from '@streamline/components';
+	import { MasterLevel } from '@streamline/components/internal';
 	import EncoderModal from './EncoderModal.svelte';
 	import type { EncodersState } from './encoders-state.svelte';
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';

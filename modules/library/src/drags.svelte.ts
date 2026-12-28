@@ -1,4 +1,4 @@
-import { elementUnderToasts } from '@streamline/components';
+import { elementUnderToasts } from '@streamline/components/internal';
 import { edgeSpeed, isNoMove, lineAt } from './drop-spot';
 import type { FolderActions } from './folder-actions.svelte';
 import {

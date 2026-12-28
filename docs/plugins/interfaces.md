@@ -61,7 +61,7 @@ When your plugin stops, is turned off or crashes, its loads that the app didn't 
 | Field              | Type             | What it is                                                                                                                 |
 | ------------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `currentSong`      | object or `null` | `{id, title, artist, album}`. Each can be `null`, except for `title`. `id` is `null` for a file that isn't in the library. |
-| `duration`         | number or `null` | The length of the song in seconds. `null` when the deck is empty or the length isn't known.                                |
+| `duration`         | number or `null` | The length of the song in seconds. `null` when the deck is empty or the length isn't known, or not yet.                    |
 | `isReady`          | boolean          | The deck has a song, and no load or seek is on its way.                                                                    |
 | `isPlaying`        | boolean          | Also true during a fade-out.                                                                                               |
 | `isBuffering`      | boolean          | The file is read too slowly, so the song waits.                                                                            |
@@ -81,6 +81,8 @@ Two fields are live. They come at most 30 times a second, and only the latest va
 | `level`    | object | `{peak: [left, right], rms: [left, right]}`, linear, after the volume of the deck. 1 is 0 dBFS. |
 
 Subtract `position` from `duration` for the time that is left.
+
+Some files don't say how long they are, such as a raw AAC file. Their `duration` can be `null` for a moment after the song loaded, or change once.
 
 ### Events
 

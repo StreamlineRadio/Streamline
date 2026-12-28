@@ -886,6 +886,13 @@ impl DeckControl {
                 }
                 self.load_failed(inner, &pending, &path, reason);
             }
+            DeckEvent::LengthFound { load_id, duration } => {
+                if let Some(song) = &mut inner.song
+                    && song.load_id == load_id
+                {
+                    song.duration_sec = Some(duration.as_secs_f64());
+                }
+            }
             // A seek that lands as the song ends, or after it, is for a song the deck no longer has.
             // One from before a stop is over too: the song is on its way to its start.
             DeckEvent::Seeked { position } => {
@@ -2294,6 +2301,58 @@ pub(crate) mod tests {
         assert_eq!(state["currentSong"], Value::Null);
         assert_eq!(state["loadingFile"], Value::Null);
         assert_eq!(state["isPlaying"], false);
+    }
+
+    /// The file doesn't say that it is 24.03 s, and the first guess would be 9 s.
+    #[test]
+    fn a_song_that_does_not_say_how_long_it_is_ends_and_seeks_by_its_real_length() {
+        let song = fixture("silence/gap.aac");
+        for in_library in [false, true] {
+            let rig = Rig::new();
+            let title = if in_library {
+                // The library has 99 s for it.
+                rig.load_song(&rig.add_song(&song, "Gap")).unwrap();
+                "Gap"
+            } else {
+                rig.drop_file(&song, false).unwrap();
+                "gap"
+            };
+            rig.wait_until_loaded(title);
+            rig.wait_for("the length", |state| {
+                state["duration"]
+                    .as_f64()
+                    .is_some_and(|duration| (duration - 24.03).abs() < 0.05)
+            });
+
+            rig.deck.seek(Duration::from_secs(13));
+            rig.wait_for("the seek", |state| state["position"] == 13.0);
+            rig.deck.play();
+            let events = rig.events_within(Duration::from_millis(200));
+            assert!(events.is_empty(), "{events:?}");
+
+            rig.deck.seek(Duration::from_secs(20));
+            let remaining = rig.wait_for_event("nearEnd")["remaining"].as_f64().unwrap();
+            assert!((3.0..4.1).contains(&remaining), "{remaining}");
+        }
+    }
+
+    #[test]
+    fn a_length_of_a_song_that_left_the_deck_is_not_that_of_the_next_one() {
+        let rig = Rig::new();
+        rig.drop_file(&fixture("wav.wav"), false).unwrap();
+        let state = rig.wait_until_loaded("wav");
+        let load_id = rig.deck.lock().song.as_ref().unwrap().load_id;
+
+        let duration = Duration::from_secs(24);
+        for load_id in [load_id - 1, load_id + 1] {
+            let found = DeckEvent::LengthFound { load_id, duration };
+            rig.deck.take_in(&mut rig.deck.lock(), found);
+        }
+
+        assert_eq!(
+            rig.deck.lock().song.as_ref().unwrap().duration_sec,
+            state["duration"].as_f64()
+        );
     }
 
     /// The song is 30 s, so its end is near at 20 s.

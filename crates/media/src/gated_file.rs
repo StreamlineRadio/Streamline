@@ -9,16 +9,21 @@ use crate::ReadGate;
 
 /// A file whose every read waits for the [`ReadGate`], so what reads it yields to decks.
 pub(crate) struct GatedFile {
-    file: File,
+    file: Box<dyn MediaSource>,
     read_gate: Arc<ReadGate>,
 }
 
 impl GatedFile {
     pub(crate) fn open(path: &Path, read_gate: &Arc<ReadGate>) -> io::Result<Self> {
-        Ok(Self {
-            file: File::open(path)?,
+        let file = read_gate.read(|| File::open(path))?;
+        Ok(Self::new(Box::new(file), read_gate))
+    }
+
+    pub(crate) fn new(file: Box<dyn MediaSource>, read_gate: &Arc<ReadGate>) -> Self {
+        Self {
+            file,
             read_gate: Arc::clone(read_gate),
-        })
+        }
     }
 }
 
@@ -36,10 +41,10 @@ impl Seek for GatedFile {
 
 impl MediaSource for GatedFile {
     fn is_seekable(&self) -> bool {
-        true
+        self.file.is_seekable()
     }
 
     fn byte_len(&self) -> Option<u64> {
-        self.file.metadata().ok().map(|metadata| metadata.len())
+        self.file.byte_len()
     }
 }

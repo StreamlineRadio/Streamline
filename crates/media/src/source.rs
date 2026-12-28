@@ -2,6 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
+use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -65,6 +66,8 @@ pub(crate) struct Source {
     output_gain: f32,
     time_base: TimeBase,
     pub sample_rate: u32,
+    pub channels: Option<usize>,
+    /// `None` when the file doesn't say it.
     pub duration: Option<Duration>,
     /// Where the audio ends, in frames, when the file says so. A reader that starts at a seek
     /// point doesn't know it, so the end is trimmed here.
@@ -207,6 +210,7 @@ impl Source {
             .sample_rate
             .filter(|rate| *rate > 0)
             .ok_or(LoadError::NoAudio)?;
+        let channels = codec_params.channels.as_ref().map(Channels::count);
         let is_opus = codec_params.codec == CODEC_ID_OPUS;
         let opus_header = codec_params
             .extra_data
@@ -244,14 +248,16 @@ impl Source {
                 err => load_error(err),
             })?;
         let is_mp3 = codec_params.codec == CODEC_ID_MP3;
-        let guessed_length = is_mp3 && track.padding.is_none();
+        let guessed_mp3_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
             .num_frames
-            .filter(|_| guessed_length)
+            .filter(|_| guessed_mp3_length)
             .and_then(|frames| Timestamp::try_from(frames).ok());
+        // Symphonia guesses the length of a raw AAC file from the size of some of its packets.
+        let is_raw_aac = format.format_info().format == FORMAT_ID_ADTS;
         let exact_frames = track
             .num_frames
-            .filter(|_| !guessed_length)
+            .filter(|_| !guessed_mp3_length && !is_raw_aac)
             .map(|frames| frames.saturating_add_signed(-audio_start));
         let duration = exact_frames
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
@@ -272,6 +278,7 @@ impl Source {
             output_gain,
             time_base,
             sample_rate,
+            channels,
             duration,
             exact_end,
             guessed_end,
@@ -284,11 +291,27 @@ impl Source {
         })
     }
 
-    /// The duration, if the file says what it is. For a raw AAC file `duration` is a guess from the
-    /// size of some of its packets, and can be far too short.
-    pub fn stated_duration(&self) -> Option<Duration> {
-        self.duration
-            .filter(|_| self.format.format_info().format != FORMAT_ID_ADTS)
+    /// The length of the audio and the bytes of its packets, from here to the end of the file.
+    /// Nothing is decoded. `None` once `cancelled`, and with fewer than two packets.
+    pub fn count_packets(mut self, cancelled: impl Fn() -> bool) -> Option<(Duration, u64)> {
+        let mut last = self.audio_start;
+        let mut packet_length = 0;
+        let mut bytes = 0;
+        // An error ends the song when it plays, too.
+        while let Ok(Some(packet)) = self.format.next_packet() {
+            if cancelled() {
+                return None;
+            }
+            if packet.track_id == self.track_id {
+                packet_length = packet.pts.get() - last;
+                last = packet.pts.get();
+                bytes += packet.data.len() as u64;
+            }
+        }
+        // The last packet counts as long as the one before it: what a packet says about its own
+        // length goes by the guess of the reader.
+        let length = self.seconds_at(Timestamp::new(last + packet_length - self.audio_start));
+        (length > 0.0).then(|| (Duration::from_secs_f64(length), bytes))
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one

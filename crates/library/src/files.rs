@@ -234,7 +234,14 @@ fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Upda
             Err(_) => (!song.missing).then_some(FileChange::Gone),
             Ok(file) if file != (song.file_size, song.file_mtime) => {
                 let (size, mtime) = file;
-                let tags = read_song(&song.path, size, mtime, now_millis(), &shared.read_gate);
+                let read_gate = &shared.read_gate;
+                let tags = read_song(&song.path, size, mtime, now_millis(), read_gate, || {
+                    cancel.is_cancelled()
+                });
+                // The read for its length can have been cut off.
+                if tags.duration_sec.is_none() && cancel.is_cancelled() {
+                    break;
+                }
                 Some(FileChange::Changed(Box::new(tags)))
             }
             Ok(_) => song.missing.then_some(FileChange::Back),
@@ -420,6 +427,7 @@ impl Library {
                     mtime,
                     candidate.added_at,
                     &self.shared.read_gate,
+                    || false,
                 )
             };
             moves.push((candidate.id, file));

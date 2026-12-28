@@ -326,7 +326,7 @@ mod tests {
         let duration = |name: &str, file: Vec<u8>| {
             let extension = name.rsplit('.').next();
             let source = Source::open(Box::new(Cursor::new(file)), extension);
-            source.ok().and_then(|source| source.stated_duration())
+            source.ok().and_then(|source| source.duration)
         };
         for (name, song) in songs {
             let expected = duration(name, fixture(name));

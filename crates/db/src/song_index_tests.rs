@@ -436,6 +436,7 @@ const CHANGES: [(&str, Change); 11] = [
             return false;
         };
         let analysis = SongAnalysis {
+            duration_sec: Some(1.0),
             loudness_lufs: Some(-14.0),
             true_peak_dbtp: Some(-1.0),
             cue_in_ms: 0,

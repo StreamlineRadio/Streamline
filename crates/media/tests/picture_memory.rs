@@ -14,9 +14,7 @@ use lofty::file::TaggedFileExt;
 use lofty::picture::{Picture, PictureType};
 use lofty::tag::{Tag, TagExt};
 use peak_alloc::PeakAlloc;
-use streamline_media::{
-    CoverArt, CoverArtError, ReadGate, analyze, read_cover_picture, read_metadata,
-};
+use streamline_media::{CoverArt, CoverArtError, Metadata, ReadGate, analyze, read_cover_picture};
 
 #[global_allocator]
 static ALLOCATOR: PeakAlloc = PeakAlloc;
@@ -46,6 +44,11 @@ fn read_cover_art(song: &Path) -> Result<Option<CoverArt>, CoverArtError> {
     read_cover_picture(song, &Arc::new(ReadGate::new()))?
         .map(|picture| picture.to_cover_art())
         .transpose()
+}
+
+/// The tags and properties of a file that no deck waits for.
+fn read_metadata(song: &Path) -> Metadata {
+    streamline_media::read_metadata(song, &Arc::new(ReadGate::new()), || false)
 }
 
 /// The most memory that `work` has at any moment.

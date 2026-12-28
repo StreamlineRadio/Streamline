@@ -22,6 +22,7 @@ mod read_gate;
 mod seek_points;
 mod skipped_tag;
 mod song_file;
+mod song_length;
 mod source;
 mod tag_pictures;
 #[cfg(test)]

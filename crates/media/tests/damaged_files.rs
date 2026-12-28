@@ -10,9 +10,7 @@ use std::{env, fs, thread};
 
 use ogg::{read_pages, write_pages};
 use peak_alloc::PeakAlloc;
-use streamline_media::{
-    AnalysisError, LoadError, ReadGate, analyze, read_cover_picture, read_metadata,
-};
+use streamline_media::{AnalysisError, LoadError, Metadata, ReadGate, analyze, read_cover_picture};
 
 #[global_allocator]
 static ALLOCATOR: PeakAlloc = PeakAlloc;
@@ -32,6 +30,11 @@ fn fixture(name: &str) -> Vec<u8> {
         .join("../../fixtures/audio")
         .join(name);
     fs::read(path).unwrap()
+}
+
+/// The tags and properties of a file that no deck waits for.
+fn read_metadata(song: &Path) -> Metadata {
+    streamline_media::read_metadata(song, &Arc::new(ReadGate::new()), || false)
 }
 
 /// The most memory that `work` has at any moment.

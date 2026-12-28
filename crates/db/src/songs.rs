@@ -54,6 +54,8 @@ impl Song {
 /// What the analysis pass found out about a song's file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SongAnalysis {
+    /// How long the song is. It takes the place of what was read when the song was added.
+    pub duration_sec: Option<f64>,
     /// `None` for a song that is silent or too short to measure.
     pub loudness_lufs: Option<f64>,
     /// `None` for a song of digital silence.
@@ -148,12 +150,14 @@ pub fn set_analysis(
 ) -> Result<bool, Error> {
     let updated = conn.execute(
         "UPDATE songs SET
+             duration_sec = :duration_sec,
              peaks_key = id, loudness_lufs = :loudness_lufs, true_peak_dbtp = :true_peak_dbtp,
              cue_in_ms = :cue_in_ms, cue_out_ms = :cue_out_ms,
              artwork_key = CASE WHEN :has_cover_art THEN id END, analyzed_at = :analyzed_at
          WHERE id = :id",
         named_params! {
             ":id": id,
+            ":duration_sec": analysis.duration_sec,
             ":loudness_lufs": analysis.loudness_lufs,
             ":true_peak_dbtp": analysis.true_peak_dbtp,
             ":cue_in_ms": analysis.cue_in_ms,
@@ -170,12 +174,13 @@ pub fn set_analysis(
 pub fn get_analysis(conn: &Connection, id: &str) -> Result<Option<SongAnalysis>, Error> {
     Ok(conn
         .query_row(
-            "SELECT loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms,
+            "SELECT duration_sec, loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms,
                  artwork_key IS id AS has_cover_art
              FROM songs WHERE id = ?1 AND peaks_key = id",
             [id],
             |row| {
                 Ok(SongAnalysis {
+                    duration_sec: row.get("duration_sec")?,
                     loudness_lufs: row.get("loudness_lufs")?,
                     true_peak_dbtp: row.get("true_peak_dbtp")?,
                     cue_in_ms: row.get("cue_in_ms")?,
@@ -819,6 +824,7 @@ mod tests {
     }
 
     const ANALYSIS: SongAnalysis = SongAnalysis {
+        duration_sec: Some(182.25),
         loudness_lufs: Some(-13.25),
         true_peak_dbtp: Some(0.5),
         cue_in_ms: 480,
@@ -860,6 +866,7 @@ mod tests {
     fn what_the_analysis_measured_is_kept_with_the_song() {
         let (_dir, conn) = test_db();
         let silent = SongAnalysis {
+            duration_sec: Some(3.0),
             loudness_lufs: None,
             true_peak_dbtp: None,
             cue_in_ms: 0,
@@ -874,6 +881,23 @@ mod tests {
             set_analysis(&conn, &song.id, &analysis, 5_000).unwrap();
 
             assert_eq!(get_analysis(&conn, &song.id).unwrap(), Some(analysis));
+        }
+    }
+
+    #[test]
+    fn the_duration_that_the_analysis_measured_is_that_of_the_song() {
+        let (_dir, conn) = test_db();
+        for (path, read) in [("/music/a.aac", None), ("/music/b.mp3", Some(80.5))] {
+            let song = Song {
+                duration_sec: read,
+                ..song(path, 1024, 1)
+            };
+            upsert(&conn, &song).unwrap();
+
+            set_analysis(&conn, &song.id, &ANALYSIS, 5_000).unwrap();
+
+            let duration = get(&conn, &song.id).unwrap().unwrap().duration_sec;
+            assert_eq!(duration, ANALYSIS.duration_sec, "{path}");
         }
     }
 

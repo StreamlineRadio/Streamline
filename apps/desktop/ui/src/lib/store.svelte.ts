@@ -48,6 +48,19 @@ export class HostStore {
 	}
 
 	/**
+	 * Connects, and again when the host says that the page may have lost updates (page_watch.rs).
+	 * The host sends no more until the last one is acknowledged. Returns the function that stops this.
+	 */
+	stayConnected(): () => void {
+		const connect = () => {
+			this.connect().catch((err) => console.warn('cannot reach the host store', err));
+		};
+		connect();
+		window.addEventListener('host-updates-lost', connect);
+		return () => window.removeEventListener('host-updates-lost', connect);
+	}
+
+	/**
 	 * Calls `listener` each time the store is subscribed again. The host then ended what the modules
 	 * in this page followed. Returns the function that stops listening.
 	 */

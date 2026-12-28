@@ -63,6 +63,14 @@ describe('DialogLayer', () => {
 			expect(layer.rectOf(dialog)).toMatchObject({ x: 150, y: 150 });
 		});
 
+		it('is centred over the title bar of a minimized window', () => {
+			model.windows[0].minimized = true;
+
+			const { dialog } = open('a');
+
+			expect(layer.rectOf(dialog)).toMatchObject({ x: 150, y: 67 });
+		});
+
 		it('is centred over the dialog of its window below it, also after that was dragged', () => {
 			const below = open('a', { width: 400, height: 300 });
 			layer.moveBy(below.dialog, 200, 100);

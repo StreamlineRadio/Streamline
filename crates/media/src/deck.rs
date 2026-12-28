@@ -151,6 +151,9 @@ struct Shared {
     /// start is queued, or something else took the place of the rewind.
     rewinds_asked: AtomicU64,
     rewinds_done: AtomicU64,
+    /// The same for the unloads. One is over once `has_song` says so.
+    unloads_asked: AtomicU64,
+    unloads_done: AtomicU64,
 }
 
 impl Shared {
@@ -160,6 +163,10 @@ impl Shared {
 
     fn is_rewinding(&self) -> bool {
         self.rewinds_asked.load(Ordering::Acquire) != self.rewinds_done.load(Ordering::Acquire)
+    }
+
+    fn is_unloading(&self) -> bool {
+        self.unloads_asked.load(Ordering::Acquire) != self.unloads_done.load(Ordering::Acquire)
     }
 }
 
@@ -347,6 +354,7 @@ impl Deck {
     /// Takes the song out of the deck, and drops the audio of it that the engine didn't play yet. A
     /// load that is on its way is cancelled, and has no event.
     pub fn unload(&self) {
+        self.shared.unloads_asked.fetch_add(1, Ordering::AcqRel);
         self.send(Command::Unload);
     }
 
@@ -452,9 +460,11 @@ impl DeckOutput {
         self.shared.is_loading()
     }
 
-    /// A song has been loaded, and not taken out since. It stays after it has ended.
+    /// A song has been loaded, and not taken out since. It stays after it has ended, and it is gone
+    /// from the moment that [`Deck::unload`] is called.
     pub fn has_song(&self) -> bool {
-        self.shared.has_song.load(Ordering::Acquire)
+        // In this order: an unload that is over has cleared `has_song`.
+        !self.shared.is_unloading() && self.shared.has_song.load(Ordering::Acquire)
     }
 
     /// Goes up when the audio switches to a new load or position, or to none, and only then.
@@ -714,6 +724,7 @@ struct Queued {
     unload: bool,
     /// All of them so far.
     rewinds: u64,
+    unloads: u64,
     stop: bool,
 }
 
@@ -739,6 +750,7 @@ impl Queued {
                 self.load = None;
                 self.seek = None;
                 self.unload = true;
+                self.unloads += 1;
             }
             Command::Stop => self.stop = true,
         }
@@ -770,6 +782,9 @@ impl DeckThread {
 
     fn unload(&mut self) {
         self.shared.has_song.store(false, Ordering::Release);
+        self.shared
+            .unloads_done
+            .store(self.queued.unloads, Ordering::Release);
         self.end_loads();
         if let Some(playing) = self.playing.take() {
             playing.leave(&self.shared);
@@ -807,10 +822,6 @@ impl DeckThread {
 
     /// Every load is over but the one that is still queued.
     fn end_loads(&self) {
-        if self.queued.unload {
-            // The old song goes next. It mustn't look like the one that the load was to bring.
-            self.shared.has_song.store(false, Ordering::Release);
-        }
         let queued = self.queued.load.as_ref();
         let newest_over = queued.map_or(self.queued.newest_load, |load| load.load_id - 1);
         self.shared.loads_over.store(newest_over, Ordering::Release);
@@ -1902,7 +1913,6 @@ mod tests {
 
         for _ in 0..50 {
             deck.load(&missing);
-            assert!(output.is_on_its_way());
             assert!(matches!(
                 event_of(&mut output),
                 DeckEvent::LoadFailed { .. }
@@ -1911,16 +1921,33 @@ mod tests {
             assert!(!output.has_song());
 
             deck.load(&song);
+            // It can't be over before the engine syncs.
             assert!(output.is_on_its_way());
             assert!(matches!(event_of(&mut output), DeckEvent::Loaded { .. }));
             assert!(!output.is_on_its_way());
             assert!(output.has_song());
 
             deck.unload();
-            let deadline = Instant::now() + WAIT;
-            while output.has_song() || output.is_on_its_way() {
-                assert!(Instant::now() < deadline, "the song stays in the deck");
+        }
+    }
+
+    #[test]
+    fn a_deck_has_no_song_from_the_call_of_an_unload_until_the_next_load_is_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+
+        for _ in 0..50 {
+            deck.load(&song);
+            let event = next_event(&deck, &mut output);
+            assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+            assert!(output.has_song());
+
+            deck.unload();
+            for _ in 0..20 {
+                assert!(!output.has_song());
                 output.sync();
+                thread::sleep(Duration::from_micros(100));
             }
         }
     }

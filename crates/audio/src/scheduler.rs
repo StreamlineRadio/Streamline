@@ -49,7 +49,8 @@ impl EventId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ScheduleError {
-    /// Nothing was scheduled, and the events that wait are as they were.
+    /// Nothing was scheduled, and the events that wait are as they were. Counted in
+    /// `XrunCounters::refused_events`.
     #[error("{QUEUE_CAPACITY} events wait already")]
     QueueFull,
     #[error("the position is not a number")]
@@ -129,6 +130,7 @@ pub fn timeline(xruns: &XrunCounters) -> (Scheduler, Timeline) {
             shared: Arc::clone(&shared),
             queue: sender,
             events_scheduled: 0,
+            xruns: xruns.clone(),
         },
         Timeline {
             shared,
@@ -149,6 +151,7 @@ pub struct Scheduler {
     shared: Arc<Shared>,
     queue: Producer<Event>,
     events_scheduled: u64,
+    xruns: XrunCounters,
 }
 
 impl Scheduler {
@@ -163,10 +166,11 @@ impl Scheduler {
     /// then comes back.
     ///
     /// When a load, a seek or a rewind is on its way by then, the song starts at the first block in
-    /// which it is ready. A `pause`, a `stop` or a `stop_at` before that takes the start back, and
-    /// `cancel` no longer does. Without a song nothing plays. Both count as late. A seek that is
-    /// asked for right before `frame`, and that the deck has not taken up yet, is not on its way:
-    /// the song then plays from where it was until the seek is over, like after `PlayerHandle::play`.
+    /// which it is ready, and when the load fails, the one that was there does. A `pause`, a `stop`
+    /// or a `stop_at` before that takes the start back, and `cancel` no longer does. Without a song
+    /// nothing plays, also right after an unload. All of these count as late. A seek that is asked
+    /// for right before `frame`, and that the deck has not taken up yet, is not on its way: the song
+    /// then plays from where it was until the seek is over, like after `PlayerHandle::play`.
     pub fn play_at(&mut self, player: &PlayerHandle, frame: u64) -> Result<EventId, ScheduleError> {
         self.schedule(frame, player.target(), Action::Play)
     }
@@ -222,10 +226,13 @@ impl Scheduler {
         action: Action,
     ) -> Result<EventId, ScheduleError> {
         let places = &self.shared.places;
-        let place = places
+        let free_place = places
             .iter()
-            .position(|place| place.load(Ordering::Acquire) == FREE)
-            .ok_or(ScheduleError::QueueFull)?;
+            .position(|place| place.load(Ordering::Acquire) == FREE);
+        let Some(place) = free_place else {
+            self.xruns.record_refused_event();
+            return Err(ScheduleError::QueueFull);
+        };
         self.events_scheduled += 1;
         let id = EventId::new(self.events_scheduled, place);
         places[place].store(id.0, Ordering::Release);
@@ -554,8 +561,10 @@ mod tests {
             recording.schedule(far_away, 1_000),
             Err(ScheduleError::QueueFull)
         );
+        assert_eq!(recording.xruns.refused_events(), 3);
         recording.render(1);
         recording.schedule(far_away, 1_000).unwrap();
+        assert_eq!(recording.xruns.refused_events(), 3);
         recording.render(10);
 
         let names: Vec<u32> = recording.ran().iter().map(|(_, name)| *name).collect();
@@ -580,7 +589,10 @@ mod tests {
                 timeline.render(&mut recording.graph);
                 assert!(Instant::now() < deadline, "events keep waiting");
             }
-            timeline.render(&mut recording.graph);
+            // The queue can still have events, up to 600 frames ahead.
+            for _ in 0..4 {
+                timeline.render(&mut recording.graph);
+            }
             recording.ran.lock().unwrap().clone()
         });
 
@@ -1089,6 +1101,62 @@ mod tests {
         assert_eq!((player.ended(), show.late_events()), (0, 1));
     }
 
+    #[test]
+    fn a_start_right_after_an_unload_plays_and_ends_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        // The deck takes a moment to take the unload up, so the start comes before that.
+        for _ in 0..20 {
+            let mut show = Show::new(&[&song], None);
+
+            show.decks[0].unload();
+            show.play_at(0, 10);
+            for _ in 0..10 {
+                assert_samples(&show.render(1)[0], |_| 0.0);
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            let player = &show.players[0];
+            assert!(!player.is_playing());
+            assert_eq!((player.ended(), show.late_events()), (0, 1));
+        }
+    }
+
+    #[test]
+    fn a_start_right_after_a_load_over_another_song_plays_only_the_new_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_song = directory.path().join("level.wav");
+        write_song(&old_song, 0..4_000, |_| [-16_384, -16_384]);
+        let new_song = ramp_song(directory.path(), 4_000);
+        for _ in 0..20 {
+            let mut show = Show::new(&[&old_song], None);
+
+            show.decks[0].load(&new_song);
+            show.play_at(0, 10);
+            let samples = render_once_it_is_loaded(&mut show);
+
+            let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_samples(&samples, silence_then_ramp(first_heard));
+            assert_eq!(show.late_events(), 1);
+        }
+    }
+
+    #[test]
+    fn a_start_while_a_load_fails_plays_the_song_that_was_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        for _ in 0..20 {
+            let mut show = Show::new(&[&song], None);
+
+            show.decks[0].load(directory.path().join("missing.wav"));
+            show.play_at(0, 0);
+            let samples = render_once_it_is_loaded(&mut show);
+
+            let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_samples(&samples, silence_then_ramp(first_heard));
+        }
+    }
+
     /// A show whose song is on its way until `Deck::hold_loads` lets it go, and whose start has
     /// come.
     fn show_that_waits_for_its_song(song: &Path) -> Show {
@@ -1102,7 +1170,7 @@ mod tests {
         show
     }
 
-    /// The blocks up to the one in which the deck of a show has its song, and four after it.
+    /// The blocks up to the one in which the deck of a show has answered the load, and four after it.
     fn render_once_it_is_loaded(show: &mut Show) -> Vec<f32> {
         show.decks[0].hold_loads(false);
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -745,6 +745,7 @@ impl AudioEngine {
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "lateEvents": stats.late_events,
+            "refusedEvents": stats.refused_events,
             "deviceUnderruns": stats.device_underruns,
             "deviceBackendErrors": stats.device_backend_errors,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,

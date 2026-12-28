@@ -52,6 +52,8 @@ pub struct StatsSnapshot {
     /// Scheduled events that didn't run on their own frame: they came in too late, or their song
     /// wasn't ready. It counts the ones that couldn't run at all too.
     pub late_events: u64,
+    /// Events that the scheduler refused because its queue was full. They never run.
+    pub refused_events: u64,
     /// Device callbacks that played silence because the output ring had no block for them, and
     /// xruns the device reported.
     pub device_underruns: u64,
@@ -105,6 +107,7 @@ impl StatsHandle {
             blocks: self.stats.blocks.load(Ordering::Relaxed),
             late_blocks: self.xruns.late_blocks(),
             late_events: self.xruns.late_events(),
+            refused_events: self.xruns.refused_events(),
             device_underruns: self.xruns.device_underruns(),
             device_backend_errors: self.xruns.device_backend_errors(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
@@ -310,6 +313,7 @@ mod tests {
     use crate::crossfader::CrossfaderHandle;
     use crate::graph::GraphBuilder;
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
+    use crate::scheduler::QUEUE_CAPACITY;
     use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, constant_graph, drop_flag_graph, filled, freed_on_graph};
     use assert_no_alloc::permit_alloc;
@@ -446,21 +450,25 @@ mod tests {
     }
 
     #[test]
-    fn a_late_event_shows_in_the_stats() {
+    fn late_and_refused_events_show_in_the_stats() {
         let (mut engine, ticks, _output) = start(constant_graph(0.5), 8);
-        let crossfader = CrossfaderHandle::default();
+        let mut scheduler = engine.scheduler().unwrap();
         // No graph has the crossfader.
-        engine
-            .scheduler()
-            .unwrap()
-            .ramp_at(&crossfader, 0, 1.0, Duration::ZERO)
-            .unwrap();
+        let crossfader = CrossfaderHandle::default();
+        let mut ramp_at = |frame| scheduler.ramp_at(&crossfader, frame, 1.0, Duration::ZERO);
+        ramp_at(0).unwrap();
+        for _ in 1..QUEUE_CAPACITY {
+            ramp_at(u64::MAX).unwrap();
+        }
+        assert!(ramp_at(0).is_err());
+        assert!(ramp_at(0).is_err());
 
         ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
 
-        assert_eq!(engine.stats().late_events, 1);
-        assert_eq!(engine.stats_handle().snapshot().late_events, 1);
+        for stats in [engine.stats(), engine.stats_handle().snapshot()] {
+            assert_eq!((stats.late_events, stats.refused_events), (1, 2));
+        }
     }
 
     #[test]

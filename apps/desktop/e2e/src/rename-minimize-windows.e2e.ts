@@ -340,18 +340,41 @@ describe('renaming and minimizing module windows in the app', () => {
 			title
 		);
 		const onText = { x: text.x + text.width / 2, y: text.y + text.height / 2 };
+		const besideText = { x: bar.x + bar.width - 8, y: onText.y };
 		const cursorAt = ({ x, y }: { x: number; y: number }) =>
 			run<string>(
 				'return getComputedStyle(document.elementFromPoint(arguments[0], arguments[1])).cursor;',
 				x,
 				y
 			);
+		await run(
+			`window.addEventListener(
+				'pointermove',
+				(event) => (window.pointerAt = { x: event.clientX, y: event.clientY }),
+				true
+			);
+			return null;`
+		);
+		/**
+		 * The page also gets moves to where the mouse of the display is: when the hint of the title
+		 * opens there, and when an app of another test file opens or closes its window. The pointer is
+		 * then put back, by way of another place: the driver sends no move to where it last put it.
+		 */
+		const cursorWithPointerAt = ({ x, y }: { x: number; y: number }) =>
+			waitUntil(`the pointer at ${x}, ${y}`, async () => {
+				await app.ui.movePointer({ x: 0, y: 0 }, 0);
+				await app.ui.movePointer({ x, y }, 0);
+				return run<string | null>(
+					`const [x, y] = arguments;
+					if (window.pointerAt.x !== x || window.pointerAt.y !== y) return null;
+					return getComputedStyle(document.elementFromPoint(x, y)).cursor;`,
+					Math.round(x),
+					Math.round(y)
+				);
+			});
 
-		await app.ui.movePointer(onText);
-		assert.equal(await cursorAt(onText), 'text');
-		const besideText = { x: bar.x + bar.width - 8, y: onText.y };
-		await app.ui.movePointer(besideText);
-		assert.equal(await cursorAt(besideText), 'move');
+		assert.equal(await cursorWithPointerAt(onText), 'text');
+		assert.equal(await cursorWithPointerAt(besideText), 'move');
 
 		const [before] = await windowPlaces('library');
 		// A whole step of the grid, so the title text ends up under the pointer again.
@@ -373,8 +396,7 @@ describe('renaming and minimizing module windows in the app', () => {
 		await app.ui.click(inWindow('library', 'button[title="Close window"]'));
 		await waitUntil('the question', () => isThere(`${dialogsOf('library')} button`));
 		await dialogsArePlaced(app.ui);
-		await app.ui.movePointer(to);
-		assert.equal(await cursorAt(to), 'auto');
+		assert.equal(await cursorWithPointerAt(to), 'auto');
 		await app.ui.press(KEYS.escape);
 	});
 });

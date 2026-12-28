@@ -258,6 +258,16 @@ describe('adding and closing module windows in the app', () => {
 			label
 		);
 
+	/** What the page has for the setting of the question, in the View menu, which is open. */
+	const askSettingIs = (state: 'on' | 'off') =>
+		waitUntil(`the setting to be ${state}`, async () => {
+			const checked = await run<string | undefined>(
+				`return document.querySelector(arguments[0])?.getAttribute('aria-checked');`,
+				ASK_ITEM
+			);
+			return checked === String(state === 'on');
+		});
+
 	const start = async () => {
 		app = await startApp({
 			dataDir,
@@ -523,6 +533,10 @@ describe('adding and closing module windows in the app', () => {
 		assert.ok((await app.ui.text('body')).includes('ON AIR'));
 		await app.inspect.call('set_on_air', { encoderId: 'main', onAir: false });
 
+		// The setting comes back once it is saved, which can take longer than the window to go.
+		await app.ui.click(VIEW_TITLE);
+		await askSettingIs('off');
+		await app.ui.press(KEYS.escape);
 		await clickClose('library');
 		await windowsAre('the Library to go without a question', output);
 
@@ -532,16 +546,11 @@ describe('adding and closing module windows in the app', () => {
 	});
 
 	it('asks again once the setting is back on, and has the same windows after a restart', async () => {
-		const isOn = () =>
-			run<string | undefined>(
-				`return document.querySelector(arguments[0])?.getAttribute('aria-checked');`,
-				ASK_ITEM
-			);
 		await app.ui.click(VIEW_TITLE);
-		await waitUntil('the setting to be off', async () => (await isOn()) === 'false');
+		await askSettingIs('off');
 		await app.ui.click(ASK_ITEM);
 		await app.ui.click(VIEW_TITLE);
-		await waitUntil('the setting to be on', async () => (await isOn()) === 'true');
+		await askSettingIs('on');
 		await app.ui.press(KEYS.escape);
 		const before = await places();
 

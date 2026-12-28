@@ -48,6 +48,19 @@ impl Song {
     }
 }
 
+/// What the analysis pass measured of a song's file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongAnalysis {
+    /// `None` for a song that is silent or too short to measure.
+    pub loudness_lufs: Option<f64>,
+    /// `None` for a song of digital silence.
+    pub true_peak_dbtp: Option<f64>,
+    /// Where the audio starts, after the silence before it. In milliseconds, like `cue_out_ms`.
+    pub cue_in_ms: i64,
+    /// Where the audio ends, before the silence after it.
+    pub cue_out_ms: i64,
+}
+
 /// The `songs` key: the first 32 hex digits of SHA-256 over `path|size|mtime`, so a file
 /// that changes on disk gets a new id. `file_mtime` is in milliseconds.
 pub fn song_id(path: &str, file_size: i64, file_mtime: i64) -> String {
@@ -119,15 +132,50 @@ pub fn get_by_path(conn: &Connection, path: &str) -> Result<Option<Song>, Error>
         .optional()?)
 }
 
-/// Records that the analysis pass has run on the song with this id. The peaks are keyed by that
+/// Records what the analysis pass measured of the song with this id. The peaks are keyed by that
 /// id. Returns false when no song has the id any more, because its file changed after the pass
 /// started: the result is for a file that no longer exists.
-pub fn set_analysis(conn: &Connection, id: &str, analyzed_at: i64) -> Result<bool, Error> {
+pub fn set_analysis(
+    conn: &Connection,
+    id: &str,
+    analysis: &SongAnalysis,
+    analyzed_at: i64,
+) -> Result<bool, Error> {
     let updated = conn.execute(
-        "UPDATE songs SET peaks_key = id, analyzed_at = ?2 WHERE id = ?1",
-        rusqlite::params![id, analyzed_at],
+        "UPDATE songs SET
+             peaks_key = id, loudness_lufs = :loudness_lufs, true_peak_dbtp = :true_peak_dbtp,
+             cue_in_ms = :cue_in_ms, cue_out_ms = :cue_out_ms, analyzed_at = :analyzed_at
+         WHERE id = :id",
+        named_params! {
+            ":id": id,
+            ":loudness_lufs": analysis.loudness_lufs,
+            ":true_peak_dbtp": analysis.true_peak_dbtp,
+            ":cue_in_ms": analysis.cue_in_ms,
+            ":cue_out_ms": analysis.cue_out_ms,
+            ":analyzed_at": analyzed_at,
+        },
     )?;
     Ok(updated > 0)
+}
+
+/// What the analysis pass measured of the song with this id. `None` when it has not analysed the
+/// file as it is now. Until it has, the song's cue points are 0 and its duration.
+pub fn get_analysis(conn: &Connection, id: &str) -> Result<Option<SongAnalysis>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT loudness_lufs, true_peak_dbtp, cue_in_ms, cue_out_ms FROM songs
+             WHERE id = ?1 AND peaks_key = id",
+            [id],
+            |row| {
+                Ok(SongAnalysis {
+                    loudness_lufs: row.get("loudness_lufs")?,
+                    true_peak_dbtp: row.get("true_peak_dbtp")?,
+                    cue_in_ms: row.get("cue_in_ms")?,
+                    cue_out_ms: row.get("cue_out_ms")?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// Records that the file of the song with this id can't be decoded. Returns false when no song
@@ -759,6 +807,13 @@ mod tests {
         assert_eq!(get_by_path(&conn, "/old/a.mp3").unwrap(), None);
     }
 
+    const ANALYSIS: SongAnalysis = SongAnalysis {
+        loudness_lufs: Some(-13.25),
+        true_peak_dbtp: Some(0.5),
+        cue_in_ms: 480,
+        cue_out_ms: 181_020,
+    };
+
     #[test]
     fn a_new_song_needs_analysis() {
         let (_dir, conn) = test_db();
@@ -774,7 +829,7 @@ mod tests {
         let original = song("/music/a.mp3", 1024, 1);
         upsert(&conn, &original).unwrap();
 
-        assert!(set_analysis(&conn, &original.id, 5_000).unwrap());
+        assert!(set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap());
 
         let analyzed = get(&conn, &original.id).unwrap().unwrap();
         assert_eq!(analyzed.peaks_key.as_deref(), Some(original.id.as_str()));
@@ -790,6 +845,40 @@ mod tests {
     }
 
     #[test]
+    fn what_the_analysis_measured_is_kept_with_the_song() {
+        let (_dir, conn) = test_db();
+        let silent = SongAnalysis {
+            loudness_lufs: None,
+            true_peak_dbtp: None,
+            cue_in_ms: 0,
+            cue_out_ms: 3_000,
+        };
+        for (path, analysis) in [("/music/a.mp3", ANALYSIS), ("/music/silent.mp3", silent)] {
+            let song = song(path, 1024, 1);
+            upsert(&conn, &song).unwrap();
+            assert_eq!(get_analysis(&conn, &song.id).unwrap(), None);
+
+            set_analysis(&conn, &song.id, &analysis, 5_000).unwrap();
+
+            assert_eq!(get_analysis(&conn, &song.id).unwrap(), Some(analysis));
+        }
+    }
+
+    #[test]
+    fn the_analysis_of_a_file_is_not_that_of_the_file_after_a_change() {
+        let (_dir, conn) = test_db();
+        let original = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &original).unwrap();
+        set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+
+        let changed = song("/music/a.mp3", 1024, 2);
+        upsert(&conn, &changed).unwrap();
+
+        assert_eq!(get_analysis(&conn, &original.id).unwrap(), None);
+        assert_eq!(get_analysis(&conn, &changed.id).unwrap(), None);
+    }
+
+    #[test]
     fn an_analysis_of_a_song_that_has_changed_since_is_dropped() {
         let (_dir, conn) = test_db();
         let original = song("/music/a.mp3", 1024, 1);
@@ -797,7 +886,7 @@ mod tests {
         let changed = song("/music/a.mp3", 1024, 2);
         upsert(&conn, &changed).unwrap();
 
-        assert!(!set_analysis(&conn, &original.id, 5_000).unwrap());
+        assert!(!set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap());
 
         assert!(get(&conn, &changed.id).unwrap().unwrap().needs_analysis());
     }

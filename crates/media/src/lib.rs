@@ -5,10 +5,12 @@ mod analysis;
 mod broken_file;
 #[cfg(windows)]
 mod cancel_calls;
+mod cue_points;
 mod deck;
 mod end_tags;
 mod engine_format;
 mod load_error;
+mod loudness;
 mod metadata;
 mod peaks;
 mod read_gate;
@@ -21,8 +23,10 @@ mod test_files;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use analysis::analyze_broken_file;
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
+pub use cue_points::CuePoints;
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
 pub use load_error::LoadError;
+pub use loudness::Loudness;
 pub use metadata::{Metadata, read_metadata};
 pub use peaks::{PEAK_LEVELS, Peaks};
 pub use read_gate::{DeckBusy, ReadGate};

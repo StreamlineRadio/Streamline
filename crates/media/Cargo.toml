@@ -19,6 +19,7 @@ workspace = true
 
 [dependencies]
 audioadapter-buffers = "5.2.0"
+ebur128 = "0.1.11"
 lofty = "0.26"
 rtrb = "0.4.1"
 rubato = "5.1"

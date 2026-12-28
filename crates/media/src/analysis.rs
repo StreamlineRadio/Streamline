@@ -1,9 +1,10 @@
 //! The analysis pass: one decode of a song that makes everything the UI and the deck want to know
-//! about the file. For now that is its peaks and, for an MP3, its seek points. Loudness (MED-08)
-//! and silence-trim cues (MED-09) join the same pass.
+//! about the file: its peaks, its loudness, its cue points and, for an MP3, its seek points.
 //!
 //! The pass reads the file through the [`ReadGate`], so it waits while a deck loads or seeks, and
-//! it takes no resampling or engine formatting: it works on the audio as decoded.
+//! it doesn't resample: it works at the sample rate of the file. The loudness and the cue points
+//! are those of the two channels that a deck plays: a mono song is in both of them, and of a
+//! surround song only the front left and right are.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -17,15 +18,20 @@ use tempfile::NamedTempFile;
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::broken_file::BrokenFile;
+use crate::cue_points::CueFinder;
+use crate::engine_format::append_stereo;
+use crate::loudness::LoudnessMeter;
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
 use crate::source::{ReadError, Source, packet_error};
-use crate::{LoadError, Peaks, ReadGate, SeekPoints};
+use crate::{CuePoints, LoadError, Loudness, Peaks, ReadGate, SeekPoints};
 
 /// What one pass learned about a song.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
     pub peaks: Peaks,
+    pub loudness: Loudness,
+    pub cue_points: CuePoints,
     /// Empty unless the file is an MP3.
     pub seek_points: SeekPoints,
 }
@@ -101,8 +107,11 @@ fn decode(
 ) -> Result<Analysis, AnalysisError> {
     let mut source = Source::open_with_offsets(media, extension).map_err(AnalysisError::Failed)?;
     let mut peaks = PeaksBuilder::new(source.sample_rate);
+    let mut loudness = LoudnessMeter::new(source.sample_rate);
+    let mut cue_points = CueFinder::new(source.sample_rate);
     let mut seek_points = SeekPointsBuilder::new(source.sample_rate);
     let mut heard_audio = false;
+    let mut stereo = Vec::new();
     loop {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
@@ -113,6 +122,10 @@ fn decode(
         let Some(packet) = packet else { break };
         heard_audio = true;
         peaks.push(packet.samples, packet.channels);
+        stereo.clear();
+        append_stereo(packet.samples, packet.channels, &mut stereo);
+        loudness.push(&stereo);
+        cue_points.push(&stereo);
         if let Some((offset, header)) = packet.location {
             seek_points.observe(packet.timestamp, offset, header);
         }
@@ -122,6 +135,8 @@ fn decode(
     }
     Ok(Analysis {
         peaks: peaks.finish(),
+        loudness: loudness.finish(),
+        cue_points: cue_points.finish(),
         seek_points: seek_points.finish(),
     })
 }
@@ -195,6 +210,7 @@ impl MediaSource for GatedFile {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
     use std::io::Cursor;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -274,6 +290,42 @@ mod tests {
         }
     }
 
+    /// A 48 kHz WAV file of 32-bit float samples.
+    fn wav(channels: u16, samples: &[f32]) -> Vec<u8> {
+        const SAMPLE_RATE: u32 = 48_000;
+        let data_bytes = 4 * samples.len() as u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data_bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(3_u16.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(SAMPLE_RATE.to_le_bytes());
+        wav.extend((SAMPLE_RATE * u32::from(channels) * 4).to_le_bytes());
+        wav.extend((channels * 4).to_le_bytes());
+        wav.extend(32_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_bytes.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        wav
+    }
+
+    /// The analysis of 20 s of 1 kHz with a level in dBFS for each channel, after 1 s of silence.
+    fn analyze_tone(levels: &[f32]) -> Analysis {
+        let samples: Vec<f32> = (0..21 * 48_000)
+            .flat_map(|frame| {
+                let tone = (2.0 * PI * (frame % 48) as f32 / 48.0).sin();
+                let audible = if frame < 48_000 { 0.0 } else { tone };
+                levels
+                    .iter()
+                    .map(move |level| audible * 10_f32.powf(level / 20.0))
+            })
+            .collect();
+        let file = wav(levels.len() as u16, &samples);
+        analyze_media(Box::new(Cursor::new(file)), Some("wav"), || false).unwrap()
+    }
+
     fn counting(bytes: Vec<u8>) -> (Box<dyn MediaSource>, Arc<AtomicU64>) {
         let bytes_read = Arc::new(AtomicU64::new(0));
         let stream = CountingStream {
@@ -301,6 +353,80 @@ mod tests {
             let loudest = peaks.level(0).iter().max().copied().unwrap();
             assert!(loudest > 1_000, "{name}: peaks up to {loudest}");
         }
+    }
+
+    /// The levels are those that FFmpeg's `ebur128` filter measures, which rounds to 0.1.
+    #[test]
+    fn every_format_gets_a_loudness_and_a_true_peak() {
+        for name in FORMATS {
+            let loudness = analyze_fixture(name).loudness;
+
+            let (expected_lufs, expected_dbtp) = match name {
+                "opus-mono.opus" => (-14.3, -7.7),
+                "mp3-cbr.mp3" | "mp3-cbr-art.mp3" => (-13.6, -6.9),
+                _ => (-13.3, -6.6),
+            };
+            let lufs = loudness.integrated_lufs.unwrap();
+            let dbtp = loudness.true_peak_dbtp.unwrap();
+            assert!((lufs - expected_lufs).abs() < 0.1, "{name}: {lufs} LUFS");
+            assert!((dbtp - expected_dbtp).abs() < 0.2, "{name}: {dbtp} dBTP");
+        }
+    }
+
+    /// The files of `fixtures/audio/silence`, with the cues of its README.
+    #[test]
+    fn the_cue_points_are_within_10_ms_of_the_silence_in_the_silence_fixtures() {
+        for (name, in_ms, out_ms) in [
+            ("silence/edges.flac", 500, 2_500),
+            ("silence/edges.mp3", 500, 2_500),
+            ("silence/silent.flac", 0, 3_000),
+        ] {
+            let cue_points = analyze_fixture(name).cue_points;
+
+            assert!(
+                cue_points.in_ms.abs_diff(in_ms) <= 10 && cue_points.out_ms.abs_diff(out_ms) <= 10,
+                "{name}: {cue_points:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_silent_song_has_no_loudness_and_plays_whole() {
+        let analysis = analyze_fixture("silence/silent.flac");
+
+        assert_eq!(
+            analysis.loudness,
+            Loudness {
+                integrated_lufs: None,
+                true_peak_dbtp: None
+            }
+        );
+        assert_eq!(
+            analysis.cue_points,
+            CuePoints {
+                in_ms: 0,
+                out_ms: 3_000
+            }
+        );
+    }
+
+    #[test]
+    fn a_mono_song_is_as_loud_as_the_same_song_in_both_channels() {
+        let mono = analyze_tone(&[-23.0]);
+
+        assert_eq!(mono.loudness, analyze_tone(&[-23.0, -23.0]).loudness);
+        assert!((mono.loudness.integrated_lufs.unwrap() + 23.0).abs() < 0.1);
+        assert_eq!(mono.cue_points.in_ms, 1_000);
+    }
+
+    /// The levels are those of signal 6 of EBU Tech 3341, in the order of a WAV file: the front
+    /// left and right, the centre and the surrounds. All five are -23 LUFS, and a deck plays two.
+    #[test]
+    fn a_surround_song_is_as_loud_as_the_front_pair_that_a_deck_plays() {
+        let surround = analyze_tone(&[-28.0, -28.0, -24.0, -30.0, -30.0]);
+
+        assert_eq!(surround.loudness, analyze_tone(&[-28.0, -28.0]).loudness);
+        assert!((surround.loudness.integrated_lufs.unwrap() + 28.0).abs() < 0.1);
     }
 
     #[test]

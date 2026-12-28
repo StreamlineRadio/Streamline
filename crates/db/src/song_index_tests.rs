@@ -12,7 +12,7 @@ use rusqlite::{Connection, ToSql};
 use crate::folder_entries::{self, MovedEntry, SortDirection, SortField};
 use crate::folders::{self, ALL_MEDIA, Folder};
 use crate::song_search::{PAGE_SIZE, SearchQuery, entry_ids, search};
-use crate::songs::{self, FileSet, Song};
+use crate::songs::{self, FileSet, Song, SongAnalysis};
 use crate::{migrate, open_with, song_id, test_db};
 
 const POP: &str = "pop";
@@ -434,8 +434,14 @@ const CHANGES: [(&str, Change); 11] = [
         let Some(song) = stored_song(conn, rng) else {
             return false;
         };
+        let analysis = SongAnalysis {
+            loudness_lufs: Some(-14.0),
+            true_peak_dbtp: Some(-1.0),
+            cue_in_ms: 0,
+            cue_out_ms: 1_000,
+        };
         songs::set_missing(conn, &song.id, !song.missing).unwrap()
-            && songs::set_analysis(conn, &song.id, 5).unwrap()
+            && songs::set_analysis(conn, &song.id, &analysis, 5).unwrap()
             && songs::set_analysis_failed(conn, &song.id).unwrap()
     }),
     ("remove songs from the library", |conn, rng| {

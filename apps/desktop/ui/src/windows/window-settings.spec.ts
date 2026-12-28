@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeSettings, shownSettings, type WindowSetting } from './window-settings';
+import { mergeSettings, shownSettings, takes, type WindowSetting } from './window-settings';
 
 const askBeforeRemoving: WindowSetting = {
 	key: 'askBeforeRemoving',
@@ -139,5 +139,115 @@ describe('shownSettings', () => {
 		const shown = shownSettings([snapWindows, askBeforeRemoving], saved());
 
 		expect(shown.map(({ key }) => key)).toEqual(['ui.snapWindows', 'askBeforeRemoving']);
+	});
+});
+
+const volume: WindowSetting = {
+	kind: 'number',
+	key: 'volume',
+	label: 'Volume',
+	value: 0,
+	minimum: -12,
+	maximum: 12,
+	step: 0.5
+};
+const wait: WindowSetting = {
+	kind: 'number',
+	key: 'wait',
+	label: 'Wait',
+	value: 0,
+	minimum: 0,
+	maximum: 1,
+	step: 0.1
+};
+const order: WindowSetting = {
+	kind: 'choice',
+	key: 'order',
+	label: 'Order',
+	value: 'title',
+	choices: [
+		{ value: 'title', label: 'Title' },
+		{ value: 'artist', label: 'Artist' }
+	]
+};
+const greeting: WindowSetting = {
+	kind: 'text',
+	key: 'greeting',
+	label: 'Greeting',
+	value: 'Hi',
+	maxLength: 5
+};
+
+describe('the stored value of a number, a choice or a text', () => {
+	const stored = (setting: WindowSetting, value: unknown) =>
+		JSON.stringify({ [setting.key]: value });
+
+	it.each<[string, WindowSetting, unknown]>([
+		['a number on a step', volume, -11.5],
+		['a number at an end of the range', volume, 12],
+		['a number on a step that binary fractions round', wait, 0.7],
+		['another choice', order, 'artist'],
+		['an empty text', greeting, ''],
+		['a text of as many characters as may be, however long they are', greeting, '🎵🎵🎵🎵🎵']
+	])('shows: %s', (_what, setting, value) => {
+		const [shown] = shownSettings([setting], saved({ window: stored(setting, value) }));
+
+		expect(shown).toMatchObject({ value, own: true });
+	});
+
+	it.each<[string, WindowSetting, unknown]>([
+		['a number above the range', volume, 12.5],
+		['a number below the range', volume, -13],
+		['a number between two steps', volume, 0.25],
+		['a number written as text', volume, '3'],
+		['nothing where a number is', volume, null],
+		['a choice that is gone', order, 'album'],
+		['a switch value where a choice is', order, true],
+		['a text that is too long', greeting, 'Hello!'],
+		['a text of more than one line', greeting, 'a\nb'],
+		['a number where a text is', greeting, 5]
+	])('falls back to the default when it no longer fits: %s', (_what, setting, value) => {
+		const [ofModule] = shownSettings([setting], saved({ window: stored(setting, value) }));
+		const [standard] = shownSettings(
+			[setting],
+			saved({ window: stored(setting, value), defaults: stored(setting, value) })
+		);
+
+		expect(ofModule).toMatchObject({ value: setting.value, own: false });
+		expect(standard).toMatchObject({ value: setting.value, own: false });
+	});
+
+	// A float holds about 15 digits, so a value seems further from its step the larger it is.
+	it('takes every value on a step, whatever the size of the numbers', () => {
+		const hundredths: WindowSetting = { ...volume, minimum: 0, maximum: 1e9, step: 0.01 };
+		const millionths: WindowSetting = { ...volume, minimum: 0, maximum: 1e5, step: 0.000001 };
+		const typed = (count: number, decimals: number) =>
+			Number(
+				`${Math.floor(count / 10 ** decimals)}.${String(count % 10 ** decimals).padStart(decimals, '0')}`
+			);
+		const counts = Array.from({ length: 100 }, (_, index) => (index + 1) * 997_654_321);
+
+		expect(counts.filter((count) => !takes(hundredths, typed(count, 2)))).toEqual([]);
+		expect(counts.filter((count) => !takes(millionths, typed(count, 6)))).toEqual([]);
+		expect(takes(hundredths, 635339284.79)).toBe(true);
+		expect(takes(millionths, 91034.074636)).toBe(true);
+		expect(takes({ ...hundredths, minimum: -1e9 }, 0.05)).toBe(true);
+	});
+
+	it('takes nothing between two steps, however large they are', () => {
+		const millions: WindowSetting = { ...volume, minimum: 0, maximum: 1e6, step: 1e6 };
+
+		expect(takes(millions, 1)).toBe(false);
+		expect(takes(millions, 999_999)).toBe(false);
+		expect(takes(millions, 1e6)).toBe(true);
+	});
+
+	it('takes the default of the module, when that fits and the value of the window does not', () => {
+		const [shown] = shownSettings(
+			[volume],
+			saved({ window: stored(volume, 99), defaults: stored(volume, 3) })
+		);
+
+		expect(shown).toMatchObject({ value: 3, own: false });
 	});
 });

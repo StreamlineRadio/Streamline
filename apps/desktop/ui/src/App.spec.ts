@@ -658,6 +658,59 @@ describe('App', () => {
 		});
 	});
 
+	describe('the window that tries the settings dialog', () => {
+		beforeEach(() => {
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					{ ...deckLayout.instances[0], moduleId: 'com.example.settings', title: 'A' },
+					{
+						...deckLayout.instances[0],
+						id: 'settings-b',
+						moduleId: 'com.example.settings',
+						title: 'B',
+						x: 400
+					}
+				]
+			});
+		});
+
+		afterEach(() => vi.unstubAllEnvs());
+
+		const windowOf = (title: string) =>
+			screen.findByRole('region', { name: `com.example.settings: ${title}` });
+
+		it('has a setting of every kind in a debug build, and shows what each window has', async () => {
+			vi.stubEnv('TAURI_ENV_DEBUG', 'true');
+			render(App);
+			const first = await windowOf('A');
+			const second = await windowOf('B');
+			expect(first).toHaveTextContent('A number: 10');
+
+			await fireEvent.click(within(first).getByRole('button', { name: 'Settings' }));
+			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+
+			expect(within(dialog).getByRole('switch', { name: 'A switch' })).toBeInTheDocument();
+			expect(within(dialog).getByRole('combobox', { name: 'A choice' })).toHaveValue('first');
+			expect(within(dialog).getByRole('textbox', { name: 'A text' })).toBeInTheDocument();
+			const number = within(dialog).getByRole('textbox', { name: 'A number' });
+			await fireEvent.input(number, { target: { value: '25' } });
+			await fireEvent.change(number);
+
+			await vi.waitFor(() => expect(first).toHaveTextContent('A number: 25'));
+			expect(second).toHaveTextContent('A number: 10');
+		});
+
+		it('is a module that is not installed, without settings, in a release build', async () => {
+			vi.stubEnv('TAURI_ENV_DEBUG', 'false');
+			render(App);
+			const first = await windowOf('A');
+
+			expect(first).not.toHaveTextContent('A number');
+			expect(within(first).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+		});
+	});
+
 	describe('the logo in the background', () => {
 		const logo = () =>
 			screen.getByRole('main').querySelector('img[data-testid="background-logo"]')!;

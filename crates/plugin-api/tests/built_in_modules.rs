@@ -1,7 +1,7 @@
 //! The format has to fit the modules there are. These manifests are written for this test: the
 //! packages of the built-in modules bring their own once they load as plugins.
 
-use streamline_plugin_api::{Access, Manifest};
+use streamline_plugin_api::{Access, Manifest, SettingKind};
 
 const DECK: &str = include_str!("built_in_modules/streamline.deck.toml");
 const LIBRARY: &str = include_str!("built_in_modules/streamline.library.toml");
@@ -40,7 +40,7 @@ fn the_library_shares_all_its_settings_but_the_compact_view() {
             (
                 setting.key.as_str(),
                 setting.label.in_language("nl"),
-                setting.default,
+                setting.kind.clone(),
                 library.shares(setting),
             )
         })
@@ -52,16 +52,21 @@ fn the_library_shares_all_its_settings_but_the_compact_view() {
             (
                 "askBeforeRemovingFromFolder",
                 "Vragen voor het uit een map halen",
-                true,
+                SettingKind::Switch { default: true },
                 true
             ),
             (
                 "checkAllMediaAtStart",
                 "Alle media controleren als Streamline start",
-                false,
+                SettingKind::Switch { default: false },
                 true
             ),
-            ("compactView", "Compacte weergave", false, false),
+            (
+                "compactView",
+                "Compacte weergave",
+                SettingKind::Switch { default: false },
+                false
+            ),
         ]
     );
 }

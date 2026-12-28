@@ -22,9 +22,17 @@
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
+	import TestSettingsWindow, {
+		TEST_SETTINGS_MODULE_ID,
+		testSettings
+	} from './modules/TestSettingsWindow.svelte';
 	import { m } from './paraglide/messages.js';
 	import WindowManager from './windows/WindowManager.svelte';
 	import type { WindowSetting } from './windows/window-settings';
+
+	// Tauri sets it for `tauri dev` and `tauri build --debug`. A release build has none of the test
+	// module: the condition is then false while it builds.
+	const isDebugBuild = import.meta.env.TAURI_ENV_DEBUG === 'true';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
@@ -71,6 +79,7 @@
 	 * The compact view has a default for the Library and may have a value of its own in each window.
 	 */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
+		if (isDebugBuild && moduleId === TEST_SETTINGS_MODULE_ID) return testSettings();
 		if (moduleId !== LIBRARY_MODULE_ID) return undefined;
 		return [
 			{
@@ -130,6 +139,8 @@
 					<LocalOutputWindow windows={localOutputWindows} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
+				{:else if isDebugBuild && moduleWindow.moduleId === TEST_SETTINGS_MODULE_ID}
+					<TestSettingsWindow {saves} />
 				{:else}
 					<ModuleWindow
 						windowId={moduleWindow.id}

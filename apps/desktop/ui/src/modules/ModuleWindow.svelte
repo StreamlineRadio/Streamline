@@ -21,6 +21,7 @@
 		hung: m.module_hung,
 		changed: m.module_changed,
 		failed: m.module_load_failed,
+		untested: m.module_untested,
 		notInstalled: m.module_not_installed
 	};
 

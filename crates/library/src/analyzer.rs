@@ -1051,9 +1051,10 @@ mod tests {
         setup.run_pending(vec![setup.song(&song.path)]);
 
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // By the file name: the log writes the path quoted, which doubles each `\` of Windows.
         let about_the_song: Vec<&str> = logged
             .lines()
-            .filter(|line| line.contains(&song.path))
+            .filter(|line| line.contains("logged-once.mp3"))
             .collect();
         assert_eq!(about_the_song.len(), 1, "{about_the_song:?}");
         assert!(

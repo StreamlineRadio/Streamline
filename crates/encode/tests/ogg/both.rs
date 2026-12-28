@@ -1,19 +1,21 @@
 //! What holds for the Opus and the Vorbis encoder alike.
 
+use std::collections::HashSet;
 use std::fs;
+use std::iter;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_encode::{
-    Codec, CodecError, Encoder, OpusCodec, PcmFormat, StreamTags, VorbisCodec,
+    ByteReader, Codec, CodecError, Dropouts, Encoder, OpusCodec, PcmFormat, StreamTags, VorbisCodec,
 };
 use streamline_media::{Deck, DeckEvent};
 
 use crate::support::{
-    BLOCK_FRAMES, Decoded, Page, decode_opus, decode_vorbis, encode, encode_chunks, error_db,
-    format, level_db, logical_streams, pages, title, tone,
+    BLOCK_FRAMES, Decoded, Page, comments, decode_opus, decode_vorbis, encode, encode_chunks,
+    error_db, format, level_db, logical_streams, packets, pages, title, tone,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -241,7 +243,7 @@ fn tags_are_cleaned_and_cut_to_256_characters() {
     }
 }
 
-/// A chunk that doesn't fit in the ring is dropped, and the header pages would go with it.
+/// A chunk that doesn't fit in the ring is dropped, with the audio in it.
 #[test]
 fn the_longest_tags_fit_in_the_ring_at_the_lowest_bitrate() {
     let longest = Some("\u{1F3B5}".repeat(100_000));
@@ -351,10 +353,10 @@ fn the_longest_vorbis_page_is_a_quarter_of_a_second() {
 }
 
 /// Runs the codec in an encoder, as it runs in the app. The encoder gets 48 kHz stereo and stops
-/// when all of it is in.
-fn encode_in_an_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> Vec<u8> {
+/// when all of it is in. Each part starts a stream.
+fn run_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> (ByteReader, Dropouts) {
     let (sender, statuses) = mpsc::channel();
-    let (encoder, mut writer, mut reader) = Encoder::start(codec, move |status| {
+    let (encoder, mut writer, reader) = Encoder::start(codec, move |status| {
         let _ = sender.send(status);
     })
     .unwrap();
@@ -378,12 +380,17 @@ fn encode_in_an_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> Vec<u8> {
 
     let status = statuses.try_iter().last().unwrap();
     assert_eq!(status.last_error, None);
-    assert_eq!((status.dropouts.pcm, status.dropouts.net), (0, 0));
-    let mut bytes = Vec::new();
-    while let Some(chunk) = reader.pop() {
-        bytes.extend(chunk);
-    }
-    bytes
+    (reader, status.dropouts)
+}
+
+fn read_all(reader: &mut ByteReader) -> Vec<u8> {
+    iter::from_fn(|| reader.pop()).flatten().collect()
+}
+
+fn encode_in_an_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> Vec<u8> {
+    let (mut reader, dropouts) = run_encoder(codec, parts);
+    assert_eq!((dropouts.pcm, dropouts.net), (0, 0));
+    read_all(&mut reader)
 }
 
 #[test]
@@ -475,5 +482,132 @@ fn a_deck_plays_the_file_to_the_last_sample() {
         assert_eq!(played.len(), pcm.len(), "{kind:?}");
         let error = error_db(&played, &pcm);
         assert!(error < -20.0, "{kind:?}: {error} dB off");
+    }
+}
+
+/// The serial number of each logical stream and its comments. Every stream starts with its header
+/// pages and has a serial number of its own, and every checksum is right.
+fn streams_of_a_sink(kind: Kind, bytes: &[u8]) -> Vec<(u32, Vec<String>)> {
+    let mut streams: Vec<Vec<Page>> = Vec::new();
+    for page in pages(bytes) {
+        if page.starts_stream {
+            streams.push(Vec::new());
+        }
+        let stream = streams.last_mut().expect("the header pages come first");
+        assert!(stream.is_empty() || stream[0].serial == page.serial);
+        stream.push(page);
+    }
+    let magic = match kind {
+        Kind::Opus => &b"OpusTags"[..],
+        Kind::Vorbis => b"\x03vorbis",
+    };
+    streams
+        .iter()
+        .map(|stream| {
+            let packets = packets(stream);
+            assert_eq!(&packets[1][..magic.len()], magic);
+            // The audio is there too.
+            assert!(packets.len() > 10, "{} packets", packets.len());
+            (stream[0].serial, comments(&packets[1][magic.len()..]))
+        })
+        .collect()
+}
+
+#[test]
+fn a_sink_that_starts_over_in_the_middle_of_a_stream_gets_a_new_one() {
+    let format = format(48_000, 2);
+    let pcm = tone(format, 90_000);
+    for kind in KINDS {
+        let codec = kind.codec(128, format, title("0"));
+        let (mut reader, _) = run_encoder(codec, &[&pcm[..120_000], &pcm[120_000..]]);
+        let sink = |reader: &mut ByteReader, chunks: usize| {
+            let bytes: Vec<u8> = iter::from_fn(|| reader.pop())
+                .take(chunks)
+                .flatten()
+                .collect();
+            streams_of_a_sink(kind, &bytes)
+        };
+
+        let first = sink(&mut reader, 5);
+        reader.start_over(usize::MAX);
+        let second = sink(&mut reader, 5);
+        reader.start_over(usize::MAX);
+        let third = sink(&mut reader, usize::MAX);
+
+        let titles: Vec<&str> = [&first, &second, &third]
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, comments)| comments)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(titles, ["TITLE=0", "TITLE=0", "TITLE=0", "TITLE=1"]);
+        let serials: HashSet<u32> = [first, second, third]
+            .iter()
+            .flatten()
+            .map(|(serial, _)| *serial)
+            .collect();
+        assert_eq!(serials.len(), 4, "{kind:?}: {serials:?}");
+    }
+}
+
+#[test]
+fn a_sink_that_starts_over_at_the_start_of_a_stream_gets_the_bytes_as_they_are() {
+    let format = format(48_000, 2);
+    let pcm = tone(format, 20_000);
+    for kind in KINDS {
+        let (mut reader, _) = run_encoder(kind.codec(128, format, title("0")), &[&pcm]);
+
+        reader.start_over(usize::MAX);
+
+        // It checks that no page is missing, and there are no other headers.
+        assert_eq!(logical_streams(&read_all(&mut reader)).len(), 1);
+    }
+}
+
+/// A codec that says it has a low bitrate, which makes the ring to the sink small.
+struct InASmallRing(Box<dyn Codec>);
+
+impl Codec for InASmallRing {
+    fn pcm_format(&self) -> PcmFormat {
+        self.0.pcm_format()
+    }
+
+    /// The ring is 30 seconds, so 15 kB.
+    fn bitrate_kbps(&self) -> u32 {
+        4
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.0.encode(pcm, out)
+    }
+
+    fn start_stream(&mut self, tags: StreamTags) {
+        self.0.start_stream(tags);
+    }
+
+    fn stream_headers(&self) -> Option<Arc<[u8]>> {
+        self.0.stream_headers()
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.0.finish(out)
+    }
+}
+
+/// Without them a listener hears nothing until the next title.
+#[test]
+fn a_full_ring_that_drops_the_headers_of_a_stream_does_not_keep_them_from_the_sink() {
+    let format = format(48_000, 2);
+    let pcm = tone(format, 90_000);
+    for kind in KINDS {
+        let codec = InASmallRing(kind.codec(128, format, title("0")));
+
+        let (mut reader, dropouts) =
+            run_encoder(Box::new(codec), &[&pcm[..40_000], &pcm[40_000..]]);
+        let streams = streams_of_a_sink(kind, &read_all(&mut reader));
+
+        assert!(dropouts.net > 0);
+        assert_eq!(streams.len(), 1, "{kind:?}");
+        assert_eq!(streams[0].1, ["TITLE=1"], "{kind:?}");
     }
 }

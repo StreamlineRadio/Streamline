@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::byte_ring::ByteRing;
+use crate::byte_ring::{ByteRing, Chunk};
 use crate::convert::{Converter, PcmFormat};
+use crate::ogg_pages;
 use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
 use crate::stream_tags::StreamTags;
 
@@ -47,6 +48,13 @@ pub trait Codec: Send {
     ///
     /// The codecs that don't write Ogg do nothing: their titles go to the server on their own.
     fn start_stream(&mut self, _tags: StreamTags) {}
+
+    /// The header pages of the Ogg stream that the next output goes on with. A sink that starts
+    /// there can't play it without them. `None` when the next output starts with header pages of
+    /// its own, and for the codecs that don't write Ogg.
+    fn stream_headers(&self) -> Option<Arc<[u8]>> {
+        None
+    }
 
     /// Flushes what the codec still holds when the encoder stops.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError>;
@@ -151,7 +159,13 @@ impl Encoder {
             next_tags,
             thread: Some(thread),
         };
-        Ok((encoder, writer, ByteReader { output }))
+        let reader = ByteReader {
+            output,
+            sink_is_in: None,
+            renumbered: None,
+            streams_renumbered: 0,
+        };
+        Ok((encoder, writer, reader))
     }
 
     /// Starts a new logical stream with `tags`, see [`Codec::start_stream`]. It starts with the
@@ -178,18 +192,50 @@ impl Drop for Encoder {
 /// The output of an encoder, for the stream task or file writer.
 pub struct ByteReader {
     output: Arc<Output>,
+    /// The headers of the Ogg stream that the sink has the start of.
+    sink_is_in: Option<Arc<[u8]>>,
+    /// The serial number of an Ogg stream in the ring, and the one that the sink gets for it.
+    renumbered: Option<(u32, u32)>,
+    streams_renumbered: u32,
 }
 
 impl ByteReader {
     /// The oldest chunk of encoded bytes, if any.
+    ///
+    /// It can be in the middle of an Ogg stream whose header pages the sink doesn't have, because
+    /// it starts over or because the ring was full and dropped them. Then the header pages come
+    /// first. What is left of the stream gets another serial number, which makes it a new logical
+    /// stream: a listener may have heard the old one.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        self.output.bytes.pop()
+        let Chunk {
+            mut bytes,
+            starts_in,
+            ends_in,
+        } = self.output.bytes.pop()?;
+        if let Some(headers) = starts_in
+            && !self
+                .sink_is_in
+                .as_ref()
+                .is_some_and(|sink_is_in| Arc::ptr_eq(sink_is_in, &headers))
+        {
+            bytes.splice(..0, headers.iter().copied());
+            let serial = ogg_pages::serial(&headers);
+            self.streams_renumbered += 1;
+            self.renumbered = Some((serial, serial.wrapping_add(self.streams_renumbered)));
+        }
+        if let Some((serial, new_serial)) = self.renumbered {
+            ogg_pages::renumber(&mut bytes, serial, new_serial);
+        }
+        self.sink_is_in = ends_in;
+        Some(bytes)
     }
 
-    /// Drops the oldest chunks until at most `keep_bytes` are left, and returns how many bytes
-    /// that was. Unlike an overflow of the ring, this isn't counted in [`Dropouts::net`]: the
-    /// caller owns the reason, like a gap while the stream was down.
-    pub fn trim_to(&mut self, keep_bytes: usize) -> usize {
+    /// For a sink that starts from nothing, like a new connection. Drops the oldest chunks until at
+    /// most `keep_bytes` are left, and returns how many bytes that was. Unlike an overflow of the
+    /// ring, this isn't counted in [`Dropouts::net`]: the caller owns the reason, like a gap while
+    /// the stream was down.
+    pub fn start_over(&mut self, keep_bytes: usize) -> usize {
+        self.sink_is_in = None;
         self.output.bytes.trim_to(keep_bytes)
     }
 
@@ -199,7 +245,7 @@ impl ByteReader {
     }
 
     /// Bytes the ring has dropped because it was full, since the encoder started. Bytes that
-    /// [`ByteReader::trim_to`] dropped are not in it.
+    /// [`ByteReader::start_over`] dropped are not in it.
     pub fn dropped_bytes(&self) -> u64 {
         self.output.bytes.dropped()
     }
@@ -298,9 +344,10 @@ impl Worker {
 
     fn encode_converted(&mut self) -> Result<(), CodecError> {
         if !self.converted.is_empty() {
-            let mut chunk = Vec::new();
-            self.codec.encode(&self.converted, &mut chunk)?;
-            self.push(chunk);
+            let mut bytes = Vec::new();
+            let starts_in = self.codec.stream_headers();
+            self.codec.encode(&self.converted, &mut bytes)?;
+            self.push(bytes, starts_in);
         }
         Ok(())
     }
@@ -317,16 +364,21 @@ impl Worker {
         self.converted.clear();
         self.converter.finish(&mut self.converted);
         self.encode_converted()?;
-        let mut chunk = Vec::new();
-        self.codec.finish(&mut chunk)?;
-        self.push(chunk);
+        let mut bytes = Vec::new();
+        let starts_in = self.codec.stream_headers();
+        self.codec.finish(&mut bytes)?;
+        self.push(bytes, starts_in);
         Ok(())
     }
 
-    fn push(&mut self, chunk: Vec<u8>) {
-        if !chunk.is_empty() {
-            self.bytes += chunk.len() as u64;
-            self.output.bytes.push(chunk);
+    fn push(&mut self, bytes: Vec<u8>, starts_in: Option<Arc<[u8]>>) {
+        if !bytes.is_empty() {
+            self.bytes += bytes.len() as u64;
+            self.output.bytes.push(Chunk {
+                bytes,
+                starts_in,
+                ends_in: self.codec.stream_headers(),
+            });
         }
     }
 

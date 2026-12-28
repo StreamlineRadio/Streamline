@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vorbis_rs::{
     VorbisBitrateManagementStrategy, VorbisEncoder, VorbisEncoderBuilder, VorbisError,
@@ -55,6 +55,12 @@ impl Codec for VorbisCodec {
         self.next_tags = Some(tags);
     }
 
+    fn stream_headers(&self) -> Option<Arc<[u8]>> {
+        self.stream
+            .as_ref()
+            .map(|stream| Arc::clone(&stream.headers))
+    }
+
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
         if let Some(tags) = self.next_tags.take() {
             let next = LogicalStream::start(self.bitrate_kbps, self.format, &tags)?;
@@ -89,6 +95,7 @@ impl Codec for VorbisCodec {
 static BUILDING: Mutex<()> = Mutex::new(());
 
 struct LogicalStream {
+    headers: Arc<[u8]>,
     encoder: SendEncoder,
     written: Written,
 }
@@ -125,7 +132,9 @@ impl LogicalStream {
         let building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
         let encoder = builder.build().map_err(|_| refused())?;
         drop(building);
+        let headers = written.lock().as_slice().into();
         Ok(Self {
+            headers,
             encoder: SendEncoder(encoder),
             written,
         })
@@ -156,16 +165,17 @@ struct Written(Arc<Mutex<Vec<u8>>>);
 
 impl Written {
     fn move_to(&self, out: &mut Vec<u8>) {
-        out.append(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        out.append(&mut self.lock());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Write for Written {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .write(bytes)
+        self.lock().write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {

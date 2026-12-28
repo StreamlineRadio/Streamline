@@ -8,6 +8,7 @@ mod convert;
 mod encoder;
 mod mp3;
 mod mp3_frame;
+mod ogg_pages;
 mod opus;
 mod pcm_ring;
 mod stream_tags;

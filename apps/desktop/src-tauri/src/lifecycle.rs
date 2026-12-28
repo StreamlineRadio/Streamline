@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use crate::module_ui;
-use crate::{native_quit, navigation};
+use crate::{native_quit, navigation, window_place};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
 use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
+use streamline_core::window_place::WindowPlace;
 use tauri::webview::PageLoadEvent;
 use tauri::{
     App, AppHandle, Manager, RunEvent, Runtime, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -36,8 +37,9 @@ fn switch_is_on(allow_override: bool, switch_value: Option<OsString>) -> bool {
     allow_override && switch_value.is_some_and(|text| text == "1")
 }
 
-/// Opens the main window with its webview storage under the app paths, so a dev data dir
-/// override isolates WebKit too. A page that starts loading has lost its dialogs, so they close.
+/// Opens the main window where it was last, with its webview storage under the app paths, so a dev
+/// data dir override isolates WebKit too. A page that starts loading has lost its dialogs, so they
+/// close.
 pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Box<dyn Error>> {
     let window_config = app
         .config()
@@ -49,7 +51,11 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     let builder = WebviewWindowBuilder::from_config(app, window_config)?
         .data_directory(app.state::<AppPaths>().webview())
         .on_page_load(|window, payload| on_main_page_load(window.app_handle(), payload.event()));
-    open(builder, in_background)?;
+    open(
+        builder,
+        in_background,
+        window_place::opening(app.handle()).as_ref(),
+    )?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     close_dialogs_when_the_web_process_ends(app)?;
     #[cfg(target_os = "windows")]
@@ -67,10 +73,12 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
     Ok(())
 }
 
-/// Opens a window that shows the page of the app, and modules in it.
+/// Opens a window that shows the page of the app, and modules in it. With a `place` it shows
+/// there from the start.
 pub(crate) fn open<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
     in_background: bool,
+    place: Option<&WindowPlace>,
 ) -> tauri::Result<WebviewWindow<R>> {
     // F5, Ctrl+P, Ctrl+F, the zoom and the like, on Windows. The page of a module could let them
     // through again if only our own page refused them. The keys that edit text stay. Those of the
@@ -81,8 +89,8 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     // Tauri's handler keeps a dragged link from the page, see `file_drop`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let builder = builder.disable_drag_drop_handler();
-    let window = if in_background {
-        open_in_background(builder)?
+    let window = if in_background || place.is_some() {
+        build_then_show(builder, in_background, place)?
     } else {
         builder.build()?
     };
@@ -96,29 +104,56 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     Ok(window)
 }
 
-/// KWin, and other X11 window managers, activate a new window that has no user time, whatever its
-/// input hint says. Focus-on-map off maps it with user time 0, which they open behind the active
-/// window. It has to be set before the window maps.
+/// The window is built hidden, so that it doesn't show at its default size and jump. In the
+/// background, KWin and other X11 window managers activate a new window that has no user time,
+/// whatever its input hint says. Focus-on-map off maps it with user time 0, which they open behind
+/// the active window. It has to be set before the window maps.
 #[cfg(target_os = "linux")]
-fn open_in_background<R: Runtime, M: Manager<R>>(
+fn build_then_show<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
+    in_background: bool,
+    place: Option<&WindowPlace>,
 ) -> tauri::Result<WebviewWindow<R>> {
     use gtk::prelude::GtkWindowExt;
 
-    let window = builder.focused(false).visible(false).build()?;
-    window.gtk_window()?.set_focus_on_map(false);
+    let builder = if in_background {
+        builder.focused(false)
+    } else {
+        builder
+    };
+    let window = builder.visible(false).build()?;
+    if let Some(place) = place {
+        window_place::apply(&window, place)?;
+    }
+    if in_background {
+        window.gtk_window()?.set_focus_on_map(false);
+    }
     window.show()?;
     Ok(window)
 }
 
-/// Showing a hidden window takes focus on macOS, so the window opens shown, just not focused. On
-/// macOS `main` also passes `activate_ignoring_other_apps(false)`, so at launch the app activates
-/// only if no other app is active. A later focus request still activates it.
+/// Showing a hidden window takes focus on macOS, so in the background the window opens shown, just
+/// not focused. On macOS `main` also passes `activate_ignoring_other_apps(false)`, so at launch the
+/// app activates only if no other app is active. A later focus request still activates it.
 #[cfg(not(target_os = "linux"))]
-fn open_in_background<R: Runtime, M: Manager<R>>(
+fn build_then_show<R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
+    in_background: bool,
+    place: Option<&WindowPlace>,
 ) -> tauri::Result<WebviewWindow<R>> {
-    builder.focused(false).build()
+    let builder = if in_background {
+        builder.focused(false)
+    } else {
+        builder.visible(false)
+    };
+    let window = builder.build()?;
+    if let Some(place) = place {
+        window_place::apply(&window, place)?;
+    }
+    if !in_background {
+        window.show()?;
+    }
+    Ok(window)
 }
 
 /// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
@@ -233,9 +268,9 @@ fn on_main_page_load<R: Runtime>(app: &AppHandle<R>, event: PageLoadEvent) {
     }
 }
 
-/// Runs on the main thread, so it only flips the phase, or opens the quit dialog and moves on.
-/// Shutdown waits for the event loop to end: by then no window is left to freeze, and every
-/// stage has a timeout, so it returns.
+/// Runs on the main thread, so it waits for nothing: it flips the phase, queues the write of where
+/// the main window is, or opens the quit dialog and moves on. Shutdown waits for the event loop to
+/// end: by then no window is left to freeze, and every stage has a timeout, so it returns.
 ///
 /// Closing the main window, or quitting the app, while on air asks first. Closing any other
 /// window never does.
@@ -245,19 +280,26 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         RunEvent::WindowEvent { label, event, .. } if label == MAIN_WINDOW => {
             on_main_window_event(app, event);
         }
-        RunEvent::ExitRequested {
-            code: None, api, ..
-        } if app.get_webview_window(MAIN_WINDOW).is_some() && hold_back(app) => {
-            api.prevent_exit();
+        RunEvent::ExitRequested { code, api, .. } => {
+            window_place::read(app);
+            if code.is_none() && app.get_webview_window(MAIN_WINDOW).is_some() && hold_back(app) {
+                api.prevent_exit();
+            }
         }
-        RunEvent::Exit => app.state::<Lifecycle>().shutdown(),
+        // A quit of macOS's own menu asks for no exit first.
+        RunEvent::Exit => {
+            window_place::read(app);
+            app.state::<Lifecycle>().shutdown();
+        }
         _ => {}
     }
 }
 
 fn on_main_window_event<R: Runtime>(app: &AppHandle<R>, event: WindowEvent) {
     match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => window_place::changed(app),
         WindowEvent::CloseRequested { api, .. } => {
+            window_place::read(app);
             if hold_back(app) {
                 api.prevent_close();
             }

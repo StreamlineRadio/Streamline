@@ -37,6 +37,7 @@ mod state;
 mod system;
 mod system_message;
 mod ui_messages;
+mod window_place;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -68,6 +69,7 @@ use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_core::window_defaults::WindowDefaults;
+use streamline_core::window_place::PlaceKeeper;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
@@ -83,6 +85,7 @@ use crate::encoder_configs::EncoderConfigs;
 use crate::file_drop::DroppedFiles;
 use crate::module_switches::ModuleSwitches;
 use crate::plugin_discovery::PluginDiscovery;
+use crate::window_place::MainWindowPlace;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -147,6 +150,10 @@ fn main() {
         Arc::clone(&db_writer),
         streamline_db::open(&paths.db()).expect("the database opens"),
     );
+    let main_window_place = MainWindowPlace::new(PlaceKeeper::open(
+        Arc::clone(&db_writer),
+        &streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
     let secrets = Arc::new(
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
@@ -369,6 +376,7 @@ fn main() {
         .manage(settings)
         .manage(layouts)
         .manage(window_defaults)
+        .manage(main_window_place)
         .manage(library)
         .manage(modules)
         .manage(module_lifecycle)

@@ -149,7 +149,7 @@ pub fn open_pop_out<R: Runtime>(
         .title(module_id)
         .inner_size(480.0, 360.0)
         .data_directory(app.state::<AppPaths>().webview());
-    crate::lifecycle::open(builder, crate::lifecycle::starts_in_background()).map(drop)
+    crate::lifecycle::open(builder, crate::lifecycle::starts_in_background(), None).map(drop)
 }
 
 /// Tells the page which window and module it is for. It is not in the URL, or a link could make the

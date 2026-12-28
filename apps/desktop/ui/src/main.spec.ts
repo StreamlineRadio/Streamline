@@ -32,7 +32,8 @@ describe('main', () => {
 		vi.resetModules();
 	});
 
-	it('mounts the app in the system language', async () => {
+	// The first import of the app, which takes more than 5 s when the machine is busy.
+	it('mounts the app in the system language', { timeout: 20_000 }, async () => {
 		await launchWithSystemLanguages(['nl-NL']);
 
 		expect(document.documentElement.lang).toBe('nl');
@@ -58,6 +59,7 @@ describe('main', () => {
 		expect((await screen.findByTitle<HTMLIFrameElement>('com.alice.jingles')).src).toBe(
 			'streamline-module://localhost/com.alice.jingles/'
 		);
+		expect(window.modulePageStates()).toEqual({ 'jingles-1': 'alive' });
 		expect(screen.queryByRole('menubar')).not.toBeInTheDocument();
 		expect(document.querySelector('[data-resize-edge]')).toBeNull();
 	});

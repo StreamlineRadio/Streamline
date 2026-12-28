@@ -19,6 +19,7 @@ streamline-broadcast = { path = "../../../crates/broadcast" }
 streamline-core = { path = "../../../crates/core" }
 streamline-library = { path = "../../../crates/library" }
 streamline-media = { path = "../../../crates/media" }
+streamline-plugin-api = { path = "../../../crates/plugin-api" }
 streamline-plugin-host = { path = "../../../crates/plugin-host" }
 os_info = "3"
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
@@ -57,6 +58,7 @@ windows-core = "0.62"
 [dev-dependencies]
 streamline-broadcast = { path = "../../../crates/broadcast", features = ["test-hooks"] }
 streamline-media = { path = "../../../crates/media", features = ["test-hooks"] }
+streamline-test-module = { path = "../../../dev/test-module" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

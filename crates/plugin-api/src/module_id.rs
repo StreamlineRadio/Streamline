@@ -28,6 +28,13 @@ impl ModuleId {
         self.0.starts_with("streamline.")
     }
 
+    /// The publisher: the id without the name at its end. The interfaces that the module brings have
+    /// it in their name.
+    pub fn maker(&self) -> &str {
+        let (maker, _) = self.0.rsplit_once('.').expect("it was checked");
+        maker
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -167,6 +174,17 @@ mod tests {
             "aux-in.alice",
         ] {
             assert!(text.parse::<ModuleId>().is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_maker_is_the_id_without_its_last_part() {
+        for (id, maker) in [
+            ("com.alice.jingles", "com.alice"),
+            ("acme.deck", "acme"),
+            ("streamline.local-output", "streamline"),
+        ] {
+            assert_eq!(id.parse::<ModuleId>().unwrap().maker(), maker);
         }
     }
 

@@ -169,11 +169,13 @@ fn popout_window_cannot_reach_the_layouts() {
     }
 }
 
-const DECK_COMMANDS: [&str; 7] = [
+const DECK_COMMANDS: [&str; 9] = [
     "deck_load",
     "deck_load_file",
     "deck_play",
     "deck_pause",
+    "deck_stop",
+    "deck_eject",
     "deck_seek",
     "deck_set_volume",
     "deck_fade_out",

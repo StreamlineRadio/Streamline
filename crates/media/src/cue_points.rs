@@ -1,6 +1,8 @@
 //! The cue points of a song: where its audio starts and ends, without the silence before and after
 //! it. Found while the analysis pass decodes the song.
 
+use std::time::Duration;
+
 /// -50 dBFS. A frame with both samples below this is silent.
 const SILENCE_BELOW: f32 = 0.003_162_277_7;
 
@@ -49,20 +51,35 @@ impl CueFinder {
         self.heard = Some((start, end));
     }
 
-    pub fn finish(self) -> CuePoints {
+    /// `duration` is what the file says it is, if it does. Without one, the song is as long as what
+    /// was decoded.
+    pub fn finish(self, duration: Option<Duration>) -> CuePoints {
         let rate = u64::from(self.sample_rate);
-        let is_short = |silent_frames: u64| silent_frames * 1_000 < SHORTEST_SILENCE_MS * rate;
-        let (mut start, mut end) = self.heard.unwrap_or((0, self.frames));
-        if is_short(start) {
-            start = 0;
+        let song_ms = match duration {
+            Some(duration) => duration.as_millis() as u64,
+            None => self.frames * 1_000 / rate,
+        };
+        let (mut in_ms, mut out_ms) = (0, song_ms);
+        if let Some((start, end)) = self.heard {
+            // Rounded away from the audio, so none of it is cut off.
+            let start_ms = start * 1_000 / rate;
+            let end_ms = (end * 1_000).div_ceil(rate);
+            if start_ms >= SHORTEST_SILENCE_MS {
+                in_ms = start_ms;
+            }
+            // Sound right after the duration is what the last packet was filled up with. Sound
+            // long after it means that the duration is wrong.
+            if end_ms.abs_diff(song_ms) >= SHORTEST_SILENCE_MS {
+                out_ms = end_ms;
+            }
         }
-        if is_short(self.frames - end) {
-            end = self.frames;
+        // All that was heard came after the end of the song.
+        if in_ms >= out_ms {
+            in_ms = 0;
         }
-        // Rounded away from the audio, so none of it is cut off.
         CuePoints {
-            in_ms: (start * 1_000 / rate) as i64,
-            out_ms: (end * 1_000).div_ceil(rate) as i64,
+            in_ms: in_ms as i64,
+            out_ms: out_ms as i64,
         }
     }
 }
@@ -88,7 +105,7 @@ mod tests {
         for packet in song.chunks(2 * 1_152) {
             finder.push(packet);
         }
-        let CuePoints { in_ms, out_ms } = finder.finish();
+        let CuePoints { in_ms, out_ms } = finder.finish(None);
         (in_ms, out_ms)
     }
 
@@ -172,6 +189,50 @@ mod tests {
         assert_eq!(cue_points_of(44_100, &song), (500, 2_001));
     }
 
+    /// The cue points of 3 s of a song that decodes to 42 ms more, with audio from `heard_ms.0` to
+    /// `heard_ms.1`.
+    fn cue_points_past_the_duration(heard_ms: (usize, usize), duration_ms: f64) -> (i64, i64) {
+        let mut song = vec![0.0; 2 * 48 * 3_042];
+        song[2 * 48 * heard_ms.0..2 * 48 * heard_ms.1].fill(0.5);
+        let mut finder = CueFinder::new(48_000);
+        finder.push(&song);
+        let CuePoints { in_ms, out_ms } =
+            finder.finish(Some(Duration::from_secs_f64(duration_ms / 1_000.0)));
+        (in_ms, out_ms)
+    }
+
+    #[test]
+    fn a_whole_song_ends_at_its_duration_rounded_down() {
+        for heard_ms in [(0, 0), (0, 2_950), (0, 3_000), (0, 3_042)] {
+            for duration_ms in [3_000.0, 3_000.02, 3_000.9] {
+                assert_eq!(
+                    cue_points_past_the_duration(heard_ms, duration_ms),
+                    (0, 3_000),
+                    "heard {heard_ms:?} of {duration_ms} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_duration_that_is_wrong_cuts_no_audio_off_and_adds_no_silence() {
+        for duration_ms in [500.0, 2_900.0, 10_000.0] {
+            assert_eq!(
+                cue_points_past_the_duration((200, 3_042), duration_ms),
+                (200, 3_042),
+                "{duration_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_song_with_sound_only_after_its_end_is_whole() {
+        assert_eq!(
+            cue_points_past_the_duration((3_010, 3_042), 3_000.0),
+            (0, 3_000)
+        );
+    }
+
     #[test]
     fn where_packets_end_does_not_matter() {
         let song: Vec<f32> = [(400, 0.0), (300, 0.5), (300, 0.0), (300, 0.5), (400, 0.0)]
@@ -185,7 +246,7 @@ mod tests {
             }
 
             assert_eq!(
-                finder.finish(),
+                finder.finish(None),
                 CuePoints {
                     in_ms: 400,
                     out_ms: 1_300

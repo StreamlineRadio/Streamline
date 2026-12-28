@@ -22,13 +22,18 @@ fn largest_gain(sample_rate: u32) -> f64 {
 /// tones. No real song has one that low.
 const LOWEST_SAMPLE_RATE: u32 = 4_000;
 
+/// A peak above this comes from a damaged sample, and then neither value says anything about the
+/// song. Float files can really be above full scale, but +60 dBTP takes a thousand full-scale
+/// tracks added up.
+const HIGHEST_TRUE_PEAK_DBTP: f64 = 60.0;
+
 /// How loud a song is. A value that can't be measured is absent, never infinite or NaN.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loudness {
     /// Integrated loudness. `None` for a song that is shorter than 400 ms, the length of one
-    /// measurement, or that never gets louder than -70 LUFS.
+    /// measurement, or that never gets louder than -70 LUFS, or that has a damaged sample.
     pub integrated_lufs: Option<f64>,
-    /// `None` for a song of digital silence.
+    /// `None` for a song of digital silence, or one that has a damaged sample.
     pub true_peak_dbtp: Option<f64>,
 }
 
@@ -59,17 +64,21 @@ impl LoudnessMeter {
     }
 
     pub fn finish(self) -> Loudness {
-        let Some((integrated, true_peak)) = self.meters else {
-            return Loudness {
-                integrated_lufs: None,
-                true_peak_dbtp: None,
-            };
+        let nothing = Loudness {
+            integrated_lufs: None,
+            true_peak_dbtp: None,
         };
-        let integrated = integrated.loudness_global().expect("it measures loudness");
+        let Some((integrated, true_peak)) = self.meters else {
+            return nothing;
+        };
         let true_peak = 20.0 * true_peak.finish().log10();
+        if !true_peak.is_finite() || true_peak > HIGHEST_TRUE_PEAK_DBTP {
+            return nothing;
+        }
+        let integrated = integrated.loudness_global().expect("it measures loudness");
         Loudness {
             integrated_lufs: Some(integrated).filter(|lufs| lufs.is_finite()),
-            true_peak_dbtp: Some(true_peak).filter(|dbtp| dbtp.is_finite()),
+            true_peak_dbtp: Some(true_peak),
         }
     }
 }
@@ -460,6 +469,31 @@ mod tests {
             assert!(loudness.integrated_lufs.is_none_or(f64::is_finite));
             assert!(loudness.true_peak_dbtp.is_none_or(f64::is_finite));
         }
+    }
+
+    #[test]
+    fn a_song_with_a_damaged_sample_has_no_loudness_and_no_true_peak() {
+        for damaged in [1e30, -1e30, f32::MAX, 2_000.0, f32::INFINITY] {
+            let mut song = steps(48_000, &[(2.0, -20.0)]);
+            song[48_000] = damaged;
+
+            assert_eq!(
+                measure(48_000, &song),
+                Loudness {
+                    integrated_lufs: None,
+                    true_peak_dbtp: None
+                },
+                "{damaged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_float_song_far_above_full_scale_has_its_values() {
+        let loudness = measure(48_000, &steps(48_000, &[(2.0, 50.0)]));
+
+        assert!((loudness.integrated_lufs.unwrap() - 50.0).abs() < 0.1);
+        assert!((loudness.true_peak_dbtp.unwrap() - 50.0).abs() < 0.1);
     }
 
     #[test]

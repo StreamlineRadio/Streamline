@@ -7,7 +7,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
+use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
@@ -274,6 +274,13 @@ impl Source {
             next_offset: None,
             decoded: Vec::new(),
         })
+    }
+
+    /// The duration, if the file says what it is. For a raw AAC file `duration` is a guess from the
+    /// size of some of its packets, and can be far too short.
+    pub fn stated_duration(&self) -> Option<Duration> {
+        self.duration
+            .filter(|_| self.format.format_info().format != FORMAT_ID_ADTS)
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one

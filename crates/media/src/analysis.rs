@@ -136,7 +136,7 @@ fn decode(
     Ok(Analysis {
         peaks: peaks.finish(),
         loudness: loudness.finish(),
-        cue_points: cue_points.finish(),
+        cue_points: cue_points.finish(source.stated_duration()),
         seek_points: seek_points.finish(),
     })
 }
@@ -388,6 +388,57 @@ mod tests {
                 "{name}: {cue_points:?}"
             );
         }
+    }
+
+    fn open_fixture(name: &str) -> Source {
+        let path = fixture(name);
+        let file = File::open(&path).unwrap();
+        Source::open(Box::new(file), extension_of(&path)).unwrap()
+    }
+
+    /// The AAC files decode to 19 ms more than their duration, because the last packet is filled up.
+    #[test]
+    fn a_song_without_silence_at_its_end_has_its_duration_as_the_cue_out() {
+        for (name, out_ms) in [
+            ("aac-faststart.m4a", 3_023),
+            ("aac-moov-end.m4a", 3_023),
+            ("mp3-cbr.mp3", 3_000),
+            ("vorbis.ogg", 3_000),
+            ("wav.wav", 3_000),
+        ] {
+            let cue_points = analyze_fixture(name).cue_points;
+
+            assert_eq!(cue_points, CuePoints { in_ms: 0, out_ms }, "{name}");
+            let duration = open_fixture(name).stated_duration().unwrap();
+            assert!(Duration::from_millis(out_ms as u64) <= duration, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_millisecond_at_the_end_is_not_in_the_cue_out() {
+        for level in [0.0, 0.5] {
+            // 3000.02 ms.
+            let file = wav(1, &vec![level; 144_001]);
+
+            let analysis = analyze_media(Box::new(Cursor::new(file)), Some("wav"), || false);
+
+            let cue_points = analysis.unwrap().cue_points;
+            assert_eq!((cue_points.in_ms, cue_points.out_ms), (0, 3_000));
+        }
+    }
+
+    #[test]
+    fn a_guess_of_the_length_cuts_no_audio_off() {
+        assert_eq!(open_fixture("mp3-vbr-notoc.mp3").stated_duration(), None);
+        let vbr = analyze_fixture("mp3-vbr-notoc.mp3").cue_points;
+        assert!((3_000..=3_031).contains(&vbr.out_ms), "{vbr:?}");
+
+        // 24 s, of which the last two can be heard.
+        let gap = open_fixture("silence/gap.aac");
+        assert!(gap.duration.unwrap() < Duration::from_secs(20));
+        assert_eq!(gap.stated_duration(), None);
+        let raw_aac = analyze_fixture("silence/gap.aac").cue_points;
+        assert!((24_000..=24_050).contains(&raw_aac.out_ms), "{raw_aac:?}");
     }
 
     #[test]

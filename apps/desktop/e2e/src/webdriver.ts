@@ -6,6 +6,7 @@ const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 /** The values WebDriver gives keys that have no character. */
 export const KEYS = {
 	alt: '\uE00A',
+	backspace: '\uE003',
 	ctrl: '\uE009',
 	enter: '\uE007',
 	escape: '\uE00C',
@@ -16,7 +17,9 @@ export const KEYS = {
 	pageDown: '\uE00F',
 	end: '\uE010',
 	home: '\uE011',
+	left: '\uE012',
 	up: '\uE013',
+	right: '\uE014',
 	down: '\uE015',
 	f10: '\uE03A'
 };
@@ -161,8 +164,15 @@ export class Session {
 		);
 	}
 
-	/** Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. */
-	async drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
+	/**
+	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
+	 * `hold` the button stays down until `release`.
+	 */
+	async drag(
+		from: { x: number; y: number },
+		to: { x: number; y: number },
+		{ hold = false }: { hold?: boolean } = {}
+	): Promise<void> {
 		await this.#ignoreMovesOfTheSystemInAPress();
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
@@ -175,8 +185,21 @@ export class Session {
 						{ type: 'pointerDown', button: 0 },
 						{ type: 'pause', duration: 100 },
 						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) },
-						{ type: 'pointerUp', button: 0 }
+						...(hold ? [] : [{ type: 'pointerUp', button: 0 }])
 					]
+				}
+			]
+		});
+	}
+
+	async release(): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [{ type: 'pointerUp', button: 0 }]
 				}
 			]
 		});

@@ -165,7 +165,10 @@
 					{/if}
 					<div class="flex min-w-0 flex-1 flex-col leading-tight">
 						{#if eyebrow}
-							<span class="text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase">
+							<span
+								class="truncate text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase"
+								title={eyebrow}
+							>
 								{eyebrow}
 							</span>
 						{/if}

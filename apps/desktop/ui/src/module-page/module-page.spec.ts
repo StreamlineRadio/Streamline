@@ -21,16 +21,20 @@ const moduleThat =
 
 function openPage(
 	importModule: ModulePage['importModule'] = moduleThat(() => {}),
-	languages?: string
+	{ isAnswered = true, languages }: { isAnswered?: boolean; languages?: string } = {}
 ) {
 	document.body.innerHTML = '<div id="module"></div>';
-	const postMessage = vi.fn((_message: { event: string }, _target: string, ports: MessagePort[]) =>
-		ports[0]?.postMessage({
+	const connect = ([port]: MessagePort[]) =>
+		port?.postMessage({
 			kind: 'connected',
 			instanceId: 'jingles-1',
 			language: 'nl',
 			theme: { '--color-primary-900': '#243741' }
-		} satisfies HostMessage)
+		} satisfies HostMessage);
+	const postMessage = vi.fn(
+		(_message: { event: string }, _target: string, ports: MessagePort[]) => {
+			if (isAnswered) connect(ports);
+		}
 	);
 	const host = { postMessage } as unknown as Window;
 	const opened = openModulePage({
@@ -44,7 +48,8 @@ function openPage(
 	/** jsdom takes no plain object for the source of a message. */
 	const hears = (source: unknown, data: unknown) =>
 		window.dispatchEvent(Object.assign(new Event('message'), { source, data }));
-	return { postMessage, opened, told, host, hears };
+	const answer = () => connect(postMessage.mock.calls[0][2]);
+	return { postMessage, opened, told, host, hears, answer };
 }
 
 function dragFiles(type: string, types = ['Files']) {
@@ -82,12 +87,12 @@ describe('openModulePage', () => {
 
 		const { opened, postMessage, told } = openPage(importModule);
 
-		expect(importModule).toHaveBeenCalledExactlyOnceWith(
-			new URL('abc123/index.js', document.baseURI).href
-		);
 		const event = { moduleId: MODULE_ID, event: 'opened' };
 		expect(postMessage.mock.calls).toEqual([[event, '*', [expect.any(MessagePort)]]]);
 		await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce());
+		expect(importModule).toHaveBeenCalledExactlyOnceWith(
+			new URL('abc123/index.js', document.baseURI).href
+		);
 		const element = document.querySelector('#module');
 		const hostApi: Partial<HostApi> = { instanceId: 'jingles-1' };
 		expect(mount).toHaveBeenCalledWith(element, expect.objectContaining(hostApi));
@@ -107,7 +112,7 @@ describe('openModulePage', () => {
 			seen.push(style.getPropertyValue('--color-primary-900'), lang, hostApi.text('play'));
 		};
 
-		await openPage(async () => ({ mount }), 'en nl').opened;
+		await openPage(async () => ({ mount }), { languages: 'en nl' }).opened;
 
 		expect(seen).toEqual(['#243741', 'nl', 'Afspelen']);
 		const folder = new URL('abc123/messages/', document.baseURI).href;
@@ -118,9 +123,21 @@ describe('openModulePage', () => {
 		const files = vi.fn();
 		vi.stubGlobal('fetch', files);
 
-		await openPage(undefined, '').opened;
+		await openPage(undefined, { languages: '' }).opened;
 
 		expect(files).not.toHaveBeenCalled();
+	});
+
+	it('runs nothing of the module before the host has answered', async () => {
+		const importModule = vi.fn(moduleThat(() => {}));
+		const { opened, answer } = openPage(importModule, { isAnswered: false });
+
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(importModule).not.toHaveBeenCalled();
+
+		answer();
+		await opened;
+		expect(importModule).toHaveBeenCalledOnce();
 	});
 
 	const failure = new Error('no such file');
@@ -220,15 +237,16 @@ describe('openModulePage', () => {
 		expect(told()).toEqual(['opened', 'here']);
 	});
 
-	it('keeps the question of the window from the module, and no other message', () => {
+	it('keeps the question of the window from the module, and no other message', async () => {
 		const heard: unknown[] = [];
-		const { host, hears } = openPage(
+		const { host, hears, opened } = openPage(
 			moduleThat(() => {
 				const listen = (event: MessageEvent) => heard.push(event.data);
 				window.addEventListener('message', listen, true);
 				window.addEventListener('message', listen);
 			})
 		);
+		await opened;
 
 		hears(host, ARE_YOU_THERE);
 		expect(heard).toEqual([]);
@@ -237,13 +255,13 @@ describe('openModulePage', () => {
 		expect(heard).toEqual(['something else', 'something else']);
 	});
 
-	it('keeps Space and the F-keys from the module before its code runs', () => {
+	it('keeps Space and the F-keys from the module before its code runs', async () => {
 		const seen: boolean[] = [];
-		openPage(
+		await openPage(
 			moduleThat(() =>
 				window.addEventListener('keydown', (event) => seen.push(event.defaultPrevented), true)
 			)
-		);
+		).opened;
 
 		for (const code of ['Space', 'F5', 'KeyZ']) {
 			const event = new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true });
@@ -253,15 +271,15 @@ describe('openModulePage', () => {
 		expect(seen).toEqual([true, true, false]);
 	});
 
-	it('refuses files that are dragged over it, and the module does not hear of them', () => {
+	it('refuses files that are dragged over it, and the module does not hear of them', async () => {
 		const heard = vi.fn();
-		openPage(
+		await openPage(
 			moduleThat(() => {
 				for (const type of ['dragenter', 'dragover', 'drop']) {
 					window.addEventListener(type, heard, true);
 				}
 			})
-		);
+		).opened;
 
 		for (const type of ['dragenter', 'dragover', 'drop']) {
 			const { prevented, dataTransfer } = dragFiles(type);
@@ -271,14 +289,14 @@ describe('openModulePage', () => {
 		expect(heard).not.toHaveBeenCalled();
 	});
 
-	it('leaves what the module itself lets the user drag to the module', () => {
-		openPage(
+	it('leaves what the module itself lets the user drag to the module', async () => {
+		await openPage(
 			moduleThat(() =>
 				document.body.addEventListener('dragover', (event) => event.preventDefault(), {
 					once: true
 				})
 			)
-		);
+		).opened;
 
 		expect(dragFiles('dragover', ['text/plain']).dataTransfer.dropEffect).toBe('copy');
 	});

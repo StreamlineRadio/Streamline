@@ -9,6 +9,8 @@
 
 #[cfg(not(target_os = "windows"))]
 mod native;
+#[cfg(target_os = "linux")]
+mod webkitgtk;
 #[cfg(any(target_os = "windows", test))]
 mod webview2;
 
@@ -20,8 +22,10 @@ use serde::Deserialize;
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub use native::on_window_event;
+#[cfg(target_os = "linux")]
+pub use webkitgtk::take_file_drags;
 #[cfg(target_os = "windows")]
 pub use webview2::listen;
 

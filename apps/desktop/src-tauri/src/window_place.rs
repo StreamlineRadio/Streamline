@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use streamline_core::window_place::{
-    DesktopPixels, KnownScreen, PlaceKeeper, Point, Reading, Rect, Screen, Size, WindowPlace,
+    DesktopPixels, KnownScreen, PlaceKeeper, Reading, Rect, Screen, Size, WindowPlace,
 };
 use tauri::{AppHandle, Manager, Monitor, Runtime, WebviewWindow};
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -73,7 +73,8 @@ pub(crate) fn apply<R: Runtime>(
     };
     // GTK counts in logical pixels, as the kept place does on Linux.
     if let Some(normal) = place.normal {
-        if let Some(Point { x, y }) = normal.position {
+        if let Some(position) = normal.position {
+            let (x, y) = (position.x, position.y);
             gtk_window.move_(x, y);
             if opens_minimized {
                 gtk_window.iconify();

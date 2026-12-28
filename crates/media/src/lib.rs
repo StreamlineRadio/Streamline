@@ -1,5 +1,6 @@
 //! Decoding and media analysis.
 
+mod adts;
 mod analysis;
 #[cfg(any(test, feature = "test-hooks"))]
 mod broken_file;

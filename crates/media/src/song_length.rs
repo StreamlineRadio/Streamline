@@ -86,6 +86,31 @@ mod tests {
         [header.as_slice(), &silence].concat().repeat(count)
     }
 
+    /// `count` packets in mono with the header of a raw AAC file at 22.05 kHz. The decoder refuses
+    /// what is in them.
+    fn refused_aac(count: usize) -> Vec<u8> {
+        let header = [0xFF, 0xF1, 0x5C, 0x40, 0x02, 0x1F, 0xFC];
+        [
+            header.as_slice(),
+            &[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        ]
+        .concat()
+        .repeat(count)
+    }
+
+    /// `aac`, a raw AAC file at 44.1 kHz, whose headers say 48 kHz.
+    fn at_48_khz(mut aac: Vec<u8>) -> Vec<u8> {
+        let mut at = 0;
+        while at < aac.len() {
+            assert_eq!(aac[at..][..2], [0xFF, 0xF1]);
+            aac[at + 2] = aac[at + 2] & !0x3C | 3 << 2;
+            at += usize::from(aac[at + 3] & 3) << 11
+                | usize::from(aac[at + 4]) << 3
+                | usize::from(aac[at + 5] >> 5);
+        }
+        aac
+    }
+
     /// How many seconds of the file a deck plays.
     fn played(file: &[u8], extension: &str) -> f64 {
         let media = Box::new(Cursor::new(file.to_vec()));
@@ -151,8 +176,27 @@ mod tests {
             (
                 "mono and stereo",
                 "aac",
-                [aac, stereo_aac(500)].concat(),
+                [aac.clone(), stereo_aac(500)].concat(),
                 aac_seconds,
+            ),
+            (
+                "22 kHz",
+                "aac",
+                [aac.clone(), refused_aac(500)].concat(),
+                aac_seconds,
+            ),
+            (
+                "a little of 22 kHz in between",
+                "aac",
+                [aac.clone(), refused_aac(50), aac.clone()].concat(),
+                2.0 * aac_seconds,
+            ),
+            // The decoder takes some packets with another rate than the first.
+            (
+                "48 kHz",
+                "aac",
+                [aac.clone(), at_48_khz(aac)].concat(),
+                2.0 * aac_seconds,
             ),
         ] {
             let played = played(&file, extension);

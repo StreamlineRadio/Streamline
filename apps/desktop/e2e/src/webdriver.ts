@@ -90,6 +90,15 @@ export class Session {
 		await send('POST', `${this.#url}/window/rect`, rect);
 	}
 
+	async maximizeWindow(): Promise<void> {
+		await send('POST', `${this.#url}/window/maximize`, {});
+	}
+
+	/** Un-maximizes the window, without saying where it goes. */
+	async restoreWindow(): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, {});
+	}
+
 	/** The windows of the app that the driver can work in. */
 	windows(): Promise<string[]> {
 		return send('GET', `${this.#url}/window/handles`);

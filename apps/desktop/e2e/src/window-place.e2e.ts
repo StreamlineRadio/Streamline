@@ -22,6 +22,7 @@ interface KeptPlace {
 		position: { x: number; y: number };
 		size: { width: number; height: number };
 	};
+	maximized: boolean;
 	screens: { bounds: WindowRect; scale: number }[];
 }
 
@@ -162,4 +163,46 @@ describe('the size and place of the main window, in the real app', () => {
 		await close();
 		assert.deepEqual(keptPlace()?.normal.size, defaultSize);
 	});
+
+	// A window manager puts a new window on one screen, also one that opens maximized, and would
+	// take that for the place to go back to. Without one, or with one screen, it is skipped.
+	it(
+		'goes back to a place over two screens after maximized restarts',
+		{ timeout: RESTARTS_TIMEOUT_MS },
+		async (context) => {
+			await start();
+			const [, second] = keptPlace()!
+				.screens.map(({ bounds }) => bounds)
+				.sort((left, right) => left.x - right.x);
+			if (!second) {
+				await close();
+				context.skip('needs a window manager and two screens side by side');
+				return;
+			}
+			const overBoth = { x: second.x - 300, y: second.y + 100, width: 900, height: 600 };
+			await app!.ui.setWindowRect(overBoth);
+			await sleep(READ_SETTLED_MS);
+			await app!.ui.maximizeWindow();
+			await sleep(READ_SETTLED_MS);
+			await close();
+
+			for (let restart = 1; restart <= 2; restart++) {
+				await start();
+				const { maximized, normal } = keptPlace()!;
+				assert.deepEqual(
+					{ maximized, position: normal.position },
+					{ maximized: true, position: { x: overBoth.x, y: overBoth.y } },
+					`after restart ${restart}`
+				);
+				await close();
+			}
+
+			await start();
+			await app!.ui.restoreWindow();
+			await sleep(READ_SETTLED_MS);
+
+			assert.deepEqual(await windowRect(), overBoth);
+			await close();
+		}
+	);
 });

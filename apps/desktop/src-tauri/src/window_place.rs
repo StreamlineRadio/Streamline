@@ -60,23 +60,64 @@ pub(crate) fn apply<R: Runtime>(
 
     // Straight to GTK: Tauri queues these, and maximizes only after the window shows.
     let gtk_window = window.gtk_window()?;
+    let screens: Vec<Screen> = window.available_monitors()?.iter().map(screen_of).collect();
+    let opens_minimized = place.must_open_minimized(&screens);
+    let (maximized, fullscreen) = (place.maximized, place.fullscreen);
+    let set_state = move |gtk_window: &gtk::ApplicationWindow| {
+        if maximized {
+            gtk_window.maximize();
+        }
+        if fullscreen {
+            gtk_window.fullscreen();
+        }
+    };
     // GTK counts in logical pixels, as the kept place does on Linux.
     if let Some(normal) = place.normal {
         if let Some(Point { x, y }) = normal.position {
             gtk_window.move_(x, y);
-            if !place.maximized && !place.fullscreen {
+            if opens_minimized {
+                gtk_window.iconify();
+                move_then_restore(&gtk_window, x, y, set_state);
+            } else if !maximized && !fullscreen {
                 move_again_once_shown(&gtk_window, x, y);
             }
         }
         gtk_window.resize(normal.size.width as i32, normal.size.height as i32);
     }
-    if place.maximized {
-        gtk_window.maximize();
-    }
-    if place.fullscreen {
-        gtk_window.fullscreen();
+    if !opens_minimized {
+        set_state(&gtk_window);
     }
     Ok(())
+}
+
+/// Moves the minimized window as soon as the window manager has it, gives it its state, and
+/// restores it. All in one go, so that the window manager never shows it elsewhere.
+#[cfg(target_os = "linux")]
+fn move_then_restore(
+    gtk_window: &gtk::ApplicationWindow,
+    x: i32,
+    y: i32,
+    set_state: impl Fn(&gtk::ApplicationWindow) + 'static,
+) {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+
+    let is_done = std::cell::Cell::new(false);
+    gtk_window.connect_map(move |gtk_window| {
+        if is_done.replace(true) {
+            return;
+        }
+        // GDK's move is sent at once, and GTK's own would follow the state, which refuses it.
+        if let Some(gdk_window) = gtk_window.window() {
+            gdk_window.move_(x, y);
+        }
+        set_state(gtk_window);
+        gtk_window.deiconify();
+        // A window that was minimized is restored without focus. Not so one that opens behind the
+        // active window.
+        if gtk_window.gets_focus_on_map() {
+            gtk_window.present();
+        }
+    });
 }
 
 /// A window manager puts a new window fully on one screen, also one that was over two of them or

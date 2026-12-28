@@ -227,6 +227,23 @@ impl WindowPlace {
         self.normal = Some(normal);
         self
     }
+
+    /// Whether it opens maximized or full screen with a normal place that no one of `screens`
+    /// holds. A window manager puts a new window on one screen before it reads that, and takes
+    /// that for the place to go back to. So the window opens minimized, where it isn't seen, and
+    /// is moved and maximized before it is restored.
+    pub fn must_open_minimized(&self, screens: &[Screen]) -> bool {
+        let Some(normal) = self.normal else {
+            return false;
+        };
+        (self.maximized || self.fullscreen)
+            && normal.position.is_some_and(|position| {
+                let outer = normal.outer(position);
+                !screens
+                    .iter()
+                    .any(|screen| screen.work_area.contains(outer))
+            })
+    }
 }
 
 impl NormalPlace {
@@ -951,5 +968,53 @@ mod tests {
         committed(&db_writer);
         let stored = streamline_db::settings::get_from_file(&dir.path().join("streamline.db"), KEY);
         assert!(stored.unwrap().is_some());
+    }
+
+    #[test]
+    fn a_maximized_window_with_a_place_that_no_screen_holds_must_open_minimized() {
+        let screens = three_screens();
+        for (name, was) in [
+            ("over two screens", normal(4600, 100, 1200, 800)),
+            ("under the panel", normal(100, 1000, 900, 600)),
+        ] {
+            for (maximized, fullscreen) in [(true, false), (false, true), (true, true)] {
+                let place = WindowPlace {
+                    maximized,
+                    fullscreen,
+                    ..place(was, &screens[2], &screens)
+                };
+
+                assert!(place.must_open_minimized(&screens), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_window_opens_as_it_is() {
+        let screens = three_screens();
+        let over_two = place(normal(4600, 100, 1200, 800), &screens[2], &screens);
+        let maximized = |normal: Option<NormalPlace>| WindowPlace {
+            normal,
+            maximized: true,
+            ..over_two.clone()
+        };
+
+        for (name, place) in [
+            ("not maximized", over_two.clone()),
+            (
+                "maximized from one screen",
+                maximized(Some(normal(2700, 100, 900, 600))),
+            ),
+            (
+                "maximized without a position",
+                maximized(Some(NormalPlace {
+                    position: None,
+                    ..normal(0, 0, 900, 600)
+                })),
+            ),
+            ("never seen but maximized", maximized(None)),
+        ] {
+            assert!(!place.must_open_minimized(&screens), "{name}");
+        }
     }
 }

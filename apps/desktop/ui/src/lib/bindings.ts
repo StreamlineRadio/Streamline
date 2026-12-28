@@ -59,7 +59,10 @@ export const commands = {
 	deckSeek: (deckId: string, seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { deckId, seconds }, options),
 	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
 	deckSetVolume: (deckId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { deckId, volume }, options),
-	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	/**
+	 * Fades the song out over `duration_ms`, then empties the deck. A paused song plays while it
+	 * fades.
+	 */
 	deckFadeOut: (deckId: string, durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { deckId, durationMs }, options),
 	/**
 	 * Starts the stream of the encoder that is saved under this id, in place of a running one. A

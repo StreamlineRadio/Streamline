@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -826,6 +826,25 @@ describe('the messages in the deck window', () => {
 			return (await deckState()).loadingFile === null;
 		});
 
+	/**
+	 * Loads a song that gives its first 2 seconds and then stalls, as from a drive that hangs, until
+	 * the `cat` this returns is killed.
+	 */
+	const loadStallingSong = async () => {
+		const start = path.join(app.dataDir, 'start.wav');
+		const stalling = path.join(app.dataDir, 'stalling.wav');
+		await writeFile(start, silentWav(LONG_SONG_SECONDS).subarray(0, silentWav(2).length));
+		await rm(stalling, { force: true });
+		await promisify(execFile)('mkfifo', [stalling]);
+		await app.inspect.call('drop_files', { paths: [stalling] });
+		// It goes on with its input after the file, and that stays open.
+		const writer = spawn('sh', ['-c', 'exec cat "$0" - > "$1"', start, stalling], {
+			stdio: ['pipe', 'ignore', 'inherit']
+		});
+		await loadFile(stalling, false);
+		return writer;
+	};
+
 	/** WebDriver reads the text of an element in a deck window as empty, so it is read here. */
 	const textOf = (selector: string) =>
 		app.ui.executeScript<string>(
@@ -913,6 +932,30 @@ describe('the messages in the deck window', () => {
 	];
 
 	for (const [width, height] of SIZES) {
+		it(
+			`moves nothing while it waits for audio, at ${width}x${height}`,
+			{ skip: isWindows },
+			async () => {
+				await showDeck(width, height);
+				const before = await deckPlaces();
+				const writer = await loadStallingSong();
+				try {
+					await waitUntil(
+						'the song that stalls',
+						async () =>
+							(await deckState()).isReady === true && (await currentTitle()) === 'stalling'
+					);
+					await play();
+					await waitUntil('the word', async () =>
+						(await textOf('[data-deck-window]')).includes('Buffering')
+					);
+					assert.deepEqual(await deckPlaces(), before);
+				} finally {
+					writer.kill();
+				}
+			}
+		);
+
 		it(`has every control in sight, and moves none with Stop and Eject, at ${width}x${height}`, async () => {
 			await showDeck(width, height);
 			const before = await deckPlaces();

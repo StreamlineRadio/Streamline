@@ -298,38 +298,41 @@
 		></div>
 
 		<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-y-auto py-1 pr-1 pl-1.5">
-			<div class="flex min-w-0 items-start gap-2">
-				<div class="min-w-0 flex-1">
-					<div
-						data-testid="deck-title"
-						class="truncate text-sm leading-tight font-semibold select-text"
-					>
-						{#if song === null && shownLoadingFile !== null}
-							{@render spinner()}{m.deck_loading({ file: shownLoadingFile })}
-						{:else}
-							{song?.title ?? m.deck_empty()}
-						{/if}
-					</div>
-					<div
-						data-testid="deck-artist"
-						class={[
-							'truncate text-primary-300 select-text',
-							// As high as a line of the artist, and as small as the next file is elsewhere.
-							isNarrow && nextFile !== null
-								? 'text-[0.6rem] leading-[0.9375rem]'
-								: 'text-xs leading-tight'
-						]}
-					>
-						{#if isNarrow && nextFile !== null}
-							{@render loadingNext(nextFile)}
-						{:else}
-							<!-- A plain space would collapse, and take the line with it. -->
-							{song?.artist ?? '\u00a0'}
-						{/if}
-					</div>
+			<div class="relative min-w-0">
+				<div
+					data-testid="deck-title"
+					class="truncate text-sm leading-tight font-semibold select-text"
+				>
+					{#if song === null && shownLoadingFile !== null}
+						{@render spinner()}{m.deck_loading({ file: shownLoadingFile })}
+					{:else}
+						{song?.title ?? m.deck_empty()}
+					{/if}
+				</div>
+				<div
+					data-testid="deck-artist"
+					class={[
+						'truncate text-primary-300 select-text',
+						// As high as a line of the artist, and as small as the next file is elsewhere.
+						isNarrow && nextFile !== null
+							? 'text-[0.6rem] leading-[0.9375rem]'
+							: 'text-xs leading-tight'
+					]}
+				>
+					{#if isNarrow && nextFile !== null}
+						{@render loadingNext(nextFile)}
+					{:else}
+						<!-- A plain space would collapse, and take the line with it. -->
+						{song?.artist ?? '\u00a0'}
+					{/if}
 				</div>
 				{#if song && deck.isBuffering}
-					<span class="shrink-0 text-xs text-warning-400">{m.deck_buffering()}</span>
+					<!-- Over the end of a long title: beside it, the title would get narrower. -->
+					<span
+						class="pointer-events-none absolute top-0 right-0 bg-primary-950 pl-2 text-xs leading-[1.09375rem] text-warning-400"
+					>
+						{m.deck_buffering()}
+					</span>
 				{/if}
 			</div>
 

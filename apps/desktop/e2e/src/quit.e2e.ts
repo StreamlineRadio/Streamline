@@ -43,7 +43,16 @@ describe(
 			assert.ok((await killWebProcesses(app.dataDir)) > 0, 'found no web process to kill');
 
 			await app.inspect.call('wait_for', { ...DIALOGS, equals: [], timeoutMs: STORE_TIMEOUT_MS });
-			// A quit that is still being asked would be ignored, and open no dialog.
+			// The app opens the page again, which closes the dialogs too, also one that was just asked.
+			await waitUntil(
+				'the page to come back',
+				// Not through WebDriver, whose session ended with the web process.
+				() =>
+					app.inspect.call<boolean>('eval', {
+						script: `document.querySelector('[role="menubar"]') !== null`
+					}),
+				SHELL_TIMEOUT_MS
+			);
 			await app.inspect.call('close_main_window');
 			await waitUntil(
 				'the dialog of the second close',

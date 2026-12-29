@@ -28,6 +28,7 @@ mod files;
 #[cfg(test)]
 mod greedy_logic;
 mod host_api;
+mod http;
 mod install;
 mod lifecycle;
 mod log_budget;

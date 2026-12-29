@@ -208,6 +208,7 @@ impl CompileProgram {
 /// For tests, where the program that runs is not the app.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
+    use rustls::pki_types::CertificateDer;
     use streamline_plugin_api::ModuleId;
 
     use super::*;
@@ -251,6 +252,11 @@ pub mod test_hooks {
             arguments: vec!["--nocapture", "--test-threads=1", "--", TEST, ARGUMENT],
             limits: CompileLimits::default(),
         }
+    }
+
+    /// Has every request of a plugin in this process trust the certificates of this authority too.
+    pub fn trust(root: CertificateDer<'static>) {
+        crate::http::trust(root);
     }
 
     pub fn compile_if_asked() {

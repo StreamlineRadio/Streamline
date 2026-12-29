@@ -295,6 +295,18 @@ Files and connections are in host API 1.2 (#943). A plugin has the same rights a
 - The library reads a file from a place in it, so a module can open a named pipe but not read it.
 - `wasmtime-wasi` and what it needs add 2.3 MB to the stripped app on Linux.
 
+Requests over HTTP and HTTPS are in host API 1.2 too (#948), as `streamline:host/http`. A module can open connections itself, but for HTTPS it would need encryption and a list of certificates of its own.
+
+- It is an interface of our own and not `wasi:http`. That one has many resources, with streams in both directions, and our SDK would have to hide all of them behind one function. Ours has one function, and one resource for the rest of the answer.
+- `wasmtime-wasi-http` is the library for `wasi:http`. Its own encryption brings `webpki-roots`, with a license that isn't in `deny.toml`, and it trusts that list and not the system.
+- The app uses `hyper` for the connection: HTTP/1.1, without its pool. The encryption is the same as for streams, `rustls` with the verifier of the system. All of these were in `Cargo.lock` already, `hyper` only for macOS. Looking up the server, the redirects and the limits are ours. `reqwest` does more, but it looks up names on threads that nobody counts. It also does the handshake on the thread of the modules, where a slow check of a certificate would hold up all of them.
+- The `body` of an answer has the connection. There is no task for it: it only does something while the module waits for the answer or for more of it. So when the module doesn't read, the server has to wait. The connection closes with the `body`, at the end of the answer, and with the instance.
+- Every connection takes a place among the 256, 512 and 1,024 open files, until it is closed. The handshake is a file call, because Windows and macOS can ask the network about a certificate and block the thread. When nobody waits for it any more it ends at once, but a check of the system that hangs keeps its thread and its place.
+- One time limit goes for all of the request until the answer starts, redirects included. Otherwise 10 redirects could take 11 times as long. After that it is the limit for each `read`. An answer can take forever as long as something comes.
+- A server with a few addresses gets a part of the time for each. Otherwise one of IPv6 that goes nowhere takes all of it.
+- An error has a kind and a text. The text has the name and the port of the server and never the rest of the address, because a module puts it in the log and an address can have a password or a key in it.
+- This adds 0.5 MB to the stripped app on Linux.
+
 ## Consequences
 
 - PKG-03 (macOS entitlements): on macOS x64 wasmtime needs no JIT entitlement under the hardened runtime. Apple Silicon is not measured, because no `macos-latest` runner picked the probe up in two tries. Until it is, plan for `com.apple.security.cs.allow-unsigned-executable-memory` on arm64, since wasmtime doesn't use `MAP_JIT`, and run `macos-hardened-runtime.sh` on an arm64 Mac before PKG-03 lands. If `allow-jit` or no entitlement turns out to be enough there, use that instead. Running modules on Pulley avoids the entitlement entirely, at 13 to 51 times slower compute.

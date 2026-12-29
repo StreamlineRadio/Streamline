@@ -300,10 +300,69 @@ A network disk or a server can take long to answer. Only your instance waits for
 
 - `TcpStream::connect_timeout` and `set_read_timeout` say how long you wait for a server. Without them that can be forever.
 - A command, a message or a timer may compute for 10 seconds. Waiting doesn't count. After that the app stops the instance, and the log says that it took too long.
-- A plugin can have 16 file calls at the same time, with all its windows together. All plugins can have 64. More of them wait for their turn. Looking up the name of a server is one too. A call that waits for a dead disk still counts when its window is closed.
+- A plugin can have 16 file calls at the same time, with all its windows together. All plugins can have 64. More of them wait for their turn. Looking up the name of a server is one too, and so is agreeing on the encryption for HTTPS. A call that waits for a dead disk still counts when its window is closed.
 - An instance can have 256 files and connections open, a plugin with all its windows 512, and all plugins together 1,024. After that opening a file fails with `QuotaExceeded`, and a connection with "No file descriptors available". The log has a line about it the first time. A `File` or `TcpStream` closes when you drop it.
 
-`std::net` has no encryption, and the host has no call for HTTPS yet.
+`std::net` has no encryption. For HTTPS there is a call of the host.
+
+## Pages and streams from a server
+
+`http::get` gets what is at an address, with `https://` or `http://`:
+
+```rust
+use streamline_sdk::http;
+
+let page = http::get("https://example.org/now.json")?.text()?;
+```
+
+The app does the request, with the certificates that the system trusts. `http::request` has a method, headers, a body and a time of your own:
+
+```rust
+let answer = http::request("POST", "https://example.org/songs")
+    .header("Content-Type", "application/json")
+    .body(song)
+    .timeout(Duration::from_secs(5))
+    .send()?;
+if answer.status() != 201 {
+    log::warn(format_args!("the song isn't there: {}", answer.status()));
+}
+```
+
+An answer with a status such as 404 is no error. `answer.header("content-type")` gives a header, and `answer.headers()` all of them.
+
+You read an answer like a file, so it can also be a stream that never ends. `text()` reads all of it into memory, and a letter that isn't UTF-8 becomes `�`. Read something large in parts:
+
+```rust
+let mut stream = http::get("https://example.org/live.mp3")?;
+let mut part = vec![0; 64 * 1024];
+let length = stream.read(&mut part)?;
+```
+
+- The answer has to start within 30 seconds. Looking up the server, connecting, sending the body and all redirects are in that time. After that every `read` waits 30 seconds at most. `timeout` changes both.
+- Your instance waits for the server, and its other commands, messages and timers wait too. Other plugins go on.
+- The app follows 10 redirects at most, also from HTTPS to HTTP. `Authorization`, `Cookie`, `Proxy-Authorization` and `Host` don't go along to another server or port, or from HTTPS to HTTP. All other headers do, so also a key in a header with a name of its own. After a 303, and after a 301 or 302 of a `POST`, the next request is a `GET` without the body.
+- The app adds `User-Agent`, `Accept` and `Host` when you don't. It always decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
+- A user name and password in the address, as in `https://alice:secret@example.org/`, go to the server as `Authorization`.
+- The app doesn't unpack anything. Only when you ask for it with `Accept-Encoding` can an answer be compressed, and then you unpack it.
+- The app keeps no cookies, and every request has a connection of its own.
+- A body can be 15 MiB. A request has 100 headers at most. An answer too, and they can be 64 KiB together.
+- An answer counts as an open file until you read all of it or drop it.
+
+What goes wrong is a `std::io::Error`. Its text says what it was and with which server, and has nothing else of the address, so you can show it or put it in the log:
+
+| `kind()`           | What it means                                                                                              |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `InvalidInput`     | The request isn't right, such as an address without `https://`.                                            |
+| `HostUnreachable`  | There is no server with that name, it refuses the connection, or there is no network.                      |
+| `PermissionDenied` | The certificate of the server isn't right, or it doesn't do HTTPS.                                         |
+| `TimedOut`         | It took too long. After a `read` you can read on.                                                          |
+| `UnexpectedEof`    | The connection broke before the end of the answer.                                                         |
+| `InvalidData`      | The answer isn't HTTP, has too many headers, or has too many redirects or one to something else than HTTP. |
+| `QuotaExceeded`    | Too many files and connections are open.                                                                   |
+
+A certificate that you made yourself only works when the system of the user trusts it.
+
+The page of a plugin has no network. It sends a command to the logic, which asks the server.
 
 ## Messages to the user
 
@@ -368,7 +427,7 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files and connections are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections and `http` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
@@ -382,6 +441,6 @@ Your logic runs on WASI 0.2. These work differently there:
 - `std::fs::canonicalize` doesn't work with a path of Windows.
 - A named pipe can be opened, but not read.
 
-A plugin that asks for another part of WASI, such as `wasi:http`, doesn't load. The log says which part it was.
+A plugin that asks for another part of WASI doesn't load, and the log says which part it was. `wasi:http` is one of those. For that the SDK has [`http`](#pages-and-streams-from-a-server).
 
 The host has no call yet for the time zone of the user.

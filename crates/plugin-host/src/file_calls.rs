@@ -91,8 +91,7 @@ impl PluginCalls {
                     module = %self.module,
                     of_this_plugin = OF_ONE_PLUGIN - self.places.available_permits(),
                     of_all_plugins = FILE_CALLS - self.of_all.available_permits(),
-                    "a plugin waits with a file or the name of a server, because too many of those still \
-                     wait for theirs"
+                    "a plugin waits with a file or a server, because too many others still wait for theirs"
                 );
             }
         }

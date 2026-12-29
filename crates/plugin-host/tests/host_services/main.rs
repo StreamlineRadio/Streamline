@@ -1,7 +1,8 @@
-//! What the host gives a module for itself: the log, its settings, the time, timers, messages, files
-//! and connections. With the real module in `dev/test-module/background`, from its package on.
+//! What the host gives a module for itself: the log, its settings, the time, timers, messages, files,
+//! connections and requests. With the real module in `dev/test-module/background`, from its package on.
 
 mod files_and_connections;
+mod http;
 
 use std::collections::HashMap;
 use std::fs::File;

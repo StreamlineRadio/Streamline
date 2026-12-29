@@ -10,12 +10,12 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-type Answer = Result<String, CommandError>;
+pub type Answer = Result<String, CommandError>;
 
 const INSTANCES: [&str; 2] = ["window-1", "window-2"];
 
 /// What the app gives the modules when it quits.
-const TIME_TO_QUIT: Duration = Duration::from_secs(2);
+pub const TIME_TO_QUIT: Duration = Duration::from_secs(2);
 
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -28,13 +28,13 @@ fn with_slashes(path: &Path) -> String {
     server.to_owned() + &path[server.len()..].replace('\\', "/")
 }
 
-fn ok(answer: &str) -> Answer {
+pub fn ok(answer: &str) -> Answer {
     Ok(answer.to_owned())
 }
 
 /// For the tests that only need a module that does what they say. Compiling one takes seconds, so they
 /// share it for as long as one of them runs.
-fn any_module() -> Arc<Rig> {
+pub fn any_module() -> Arc<Rig> {
     static SHARED: Mutex<Weak<Rig>> = Mutex::new(Weak::new());
     let mut shared = SHARED.lock().unwrap();
     shared.upgrade().unwrap_or_else(|| {
@@ -46,7 +46,7 @@ fn any_module() -> Arc<Rig> {
 
 /// The call failed with this kind of `std::io::Error`, and the module went on.
 #[track_caller]
-fn assert_fails(answer: Answer, kind: &str) {
+pub fn assert_fails(answer: Answer, kind: &str) {
     let Err(CommandError::Failed { reason }) = answer else {
         panic!("{answer:?} instead of {kind}");
     };
@@ -55,7 +55,7 @@ fn assert_fails(answer: Answer, kind: &str) {
 
 impl Rig {
     /// Sends a command that takes a while, and goes on.
-    fn start(&self, instance_id: &str, what: &str, text: &str) -> JoinHandle<Answer> {
+    pub fn start(&self, instance_id: &str, what: &str, text: &str) -> JoinHandle<Answer> {
         let payload = json!({ "what": what, "text": text });
         let answer = self
             .modules
@@ -64,13 +64,13 @@ impl Rig {
             .spawn(async { Ok(answer.await?.as_str().unwrap().to_owned()) })
     }
 
-    fn end(&self, answer: JoinHandle<Answer>, limit: Duration) -> Answer {
+    pub fn end(&self, answer: JoinHandle<Answer>, limit: Duration) -> Answer {
         let answer = self.tasks.block_on(async { timeout(limit, answer).await });
         answer.expect("it hangs").unwrap()
     }
 
     /// Another plugin without a window, with the same logic, once it runs.
-    fn add_headless(&self, module_id: &str) {
+    pub fn add_headless(&self, module_id: &str) {
         let manifest = format!(
             "id = \"{module_id}\"\nname = {{ en = \"Other\" }}\nversion = \"1.0.0\"\n\
              author = \"Alice\"\nhostApi = \"^1.2.0\"\nimplements = [\"{BACKGROUND}\"]\n\
@@ -83,7 +83,7 @@ impl Rig {
     }
 
     /// Whether an instance answers a command that doesn't wait for anything.
-    fn assert_goes_on(&self, instance_id: &str) {
+    pub fn assert_goes_on(&self, instance_id: &str) {
         let started = Instant::now();
         assert_eq!(self.act_in(instance_id, "count words", "a"), ok("a 1"));
         assert!(started.elapsed() < Duration::from_secs(5));

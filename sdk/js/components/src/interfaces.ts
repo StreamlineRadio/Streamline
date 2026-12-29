@@ -133,6 +133,8 @@ export interface DeckLoadFailed {
 	reason: string;
 	/** The name of the file. */
 	file: string;
+	/** `true` when a plugin asked for the load, and `false` when the user did. */
+	byModule: boolean;
 }
 
 /**

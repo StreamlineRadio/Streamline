@@ -21,7 +21,7 @@ const INTERFACES = [DECK, LIBRARY, MASTER, NOW_PLAYING_SOURCE];
 /** What a page gets too, and what no type has, because it is for the app itself. */
 const FOR_THE_APP_ITSELF: Record<string, string[]> = {
 	[DECK]: ['meter'],
-	[LIBRARY]: ['undoSortFolderId', 'undoFolders']
+	[LIBRARY]: ['undoSortFolderId', 'undoFolders', 'undoSongs']
 };
 
 interface Shown {

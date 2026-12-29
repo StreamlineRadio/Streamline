@@ -53,8 +53,8 @@ const PARTS: usize = 10;
 /// What an instance may use. A call that needs more time or fuel ends the instance.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// How long a call may have the thread. Waiting in a host function doesn't count, and neither
-    /// does the time that other modules had it.
+    /// How long a call may compute. Waiting in a host function doesn't count, and neither does the
+    /// time that something else on the computer had the thread.
     pub time: Duration,
     /// How much a call may compute: about one per WASM instruction. Unlike time it doesn't depend
     /// on the computer, so a module that stays under it does so for every user.
@@ -443,6 +443,11 @@ impl Drop for Instance {
 pub(crate) struct Ended(watch::Receiver<Option<Crash>>);
 
 impl Ended {
+    /// Whether it is still to come.
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.0.has_changed().is_ok()
+    }
+
     /// Waits for it, and gives the crash that it was. `None` when the instance was dropped, the
     /// runtime shut down, or the host panicked.
     pub(crate) async fn wait(mut self) -> Option<Crash> {

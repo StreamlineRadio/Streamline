@@ -1,0 +1,18 @@
+[package]
+name = "streamline-test-wall"
+description = "The logic of a test module that uses an interface of another one. Empty unless it is built for WASM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wit-bindgen = "0.64"
+
+# Not those of the workspace: the bindings that wit-bindgen writes have unsafe code.
+[lints]

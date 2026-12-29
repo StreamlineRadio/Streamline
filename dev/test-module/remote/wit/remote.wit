@@ -22,6 +22,8 @@ interface commands {
 	shown: func(instance: string, %interface: string) -> result<option<string>, call-error>;
 	/// The events since the last time, such as `deck-a ended {"loadId":1}`.
 	events: func() -> result<list<string>, call-error>;
+	/// Crashes.
+	crash: func() -> result<_, call-error>;
 }
 
 world remote {

@@ -14,6 +14,13 @@ describe('failureText', () => {
 		expect(failureText('network', true)).toBe(failureText('network'));
 	});
 
+	it('says for a recording what is wrong with its disk', () => {
+		expect(failureText('diskFull')).toBe('The disk of the recording is full.');
+		expect(m.encoders_failure_disk_full({}, { locale: 'nl' })).toBe(
+			'De schijf van de opname is vol.'
+		);
+	});
+
 	it('says the same in Dutch', () => {
 		expect(m.encoders_failure_old_connection_held({}, { locale: 'nl' })).toBe(
 			'De server houdt de oude verbinding nog vast. Er wordt opnieuw geprobeerd.'

@@ -1,6 +1,7 @@
 import type { Mount } from '@streamline/components';
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
+import { undoInTextFields } from '../lib/text-undo';
 import { connectHostApi } from './host-api';
 import { ARE_YOU_THERE, type PageMessage } from './page-message';
 import { loadTexts } from './texts';
@@ -35,6 +36,7 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 		host.postMessage({ moduleId, event } satisfies PageMessage, '*', ports);
 	keepTheDocument();
 	captureAppKeys();
+	undoInTextFields();
 	refuseFileDrags();
 	refuseOtherDrags();
 	window.addEventListener(

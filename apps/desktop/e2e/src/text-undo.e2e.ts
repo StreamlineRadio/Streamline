@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { after, afterEach, before, describe, it } from 'node:test';
+import { startApp, type RunningApp } from './app.ts';
+import { dialogsArePlaced } from './dialogs.ts';
+import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { moduleScript, packModule } from './module-package.ts';
+import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
+
+const SHELL_TIMEOUT_MS = 30_000;
+/** By then a key that does nothing would have done it. */
+const NOTHING_MS = 300;
+const MODULE = 'com.example.fields';
+const LIBRARY = '[data-window-id="library-a"]';
+const SEARCH = `${LIBRARY} input[type="search"]`;
+const DIALOG = '[role="dialog"]';
+const FOLDER_NAME = `${DIALOG} input`;
+const ENCODER_NAME = `${DIALOG} input[type="text"]`;
+const PORT = `${DIALOG} input[inputmode="numeric"]`;
+const PASSWORD = `${DIALOG} input[type="password"]`;
+const MODULE_FRAME = '[data-window-id="fields-a"] iframe';
+
+describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () => {
+	let app: RunningApp;
+
+	const valueOf = (selector: string) =>
+		app.ui.executeScript<string>(
+			`const field = document.querySelector(arguments[0]);
+			return field.value ?? field.textContent;`,
+			selector
+		);
+
+	const waitForValue = (selector: string, value: string) =>
+		waitUntil(`"${value}" in ${selector}`, async () => (await valueOf(selector)) === value).catch(
+			async (err) =>
+				assert.fail(`${selector} holds "${await valueOf(selector)}", not "${value}" (${err})`)
+		);
+
+	const staysAt = async (selector: string, value: string) => {
+		await new Promise((resolve) => setTimeout(resolve, NOTHING_MS));
+		assert.equal(await valueOf(selector), value);
+	};
+
+	const undo = () => app.ui.press(KEYS.ctrl, 'z');
+	const redo = () => app.ui.press(KEYS.ctrl, KEYS.shift, 'z');
+
+	/** Clicks in the field and types over what it holds. */
+	const typeOver = async (selector: string, text: string) => {
+		await app.ui.click(selector);
+		await app.ui.press(KEYS.ctrl, 'a');
+		await app.ui.typeInFocused(text);
+		await waitForValue(selector, text);
+	};
+
+	const clickButton = async (label: string) => {
+		await waitUntil(`the button "${label}"`, () =>
+			app.ui.executeScript<boolean>(
+				`const button = [...document.querySelectorAll('button')].find(
+					({ title, textContent }) => title === arguments[0] || textContent.trim() === arguments[0]
+				);
+				button?.click();
+				return Boolean(button);`,
+				label
+			)
+		);
+	};
+
+	const openDialog = async (label: string, field: string) => {
+		await clickButton(label);
+		await waitUntil('the dialog', () =>
+			app.ui.executeScript<boolean>('return document.querySelector(arguments[0]) !== null;', field)
+		);
+		await dialogsArePlaced(app.ui);
+	};
+
+	const closeDialog = async () => {
+		await clickButton('Cancel');
+		await waitUntil('the dialog to go', () =>
+			app.ui.executeScript<boolean>(`return document.querySelector(arguments[0]) === null;`, DIALOG)
+		);
+	};
+
+	before(
+		async () => {
+			app = await startApp({
+				environment: {
+					STREAMLINE_AUDIO_BACKEND: 'null',
+					LANGUAGE: 'en',
+					// No session bus: the run can't reach the keychain of the user who runs it.
+					DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent'
+				}
+			});
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			const packageFile = path.join(app.dataDir, 'fields.slplugin');
+			await writeFile(packageFile, packModule(MODULE, { 'index.js': moduleScript('fields') }));
+			await app.inspect.call('load_module', { path: packageFile });
+			const instance = (id: string, moduleId: string, x: number, y: number) => ({
+				id,
+				moduleId,
+				title: '',
+				x,
+				y,
+				width: 560,
+				height: 300,
+				zIndex: 1,
+				minimized: false,
+				settingsJson: '{}'
+			});
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'e2e',
+						name: 'E2E',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [
+							instance('library-a', 'streamline.library', 20, 20),
+							instance('encoders-a', 'streamline.encoders', 600, 20),
+							instance('fields-a', MODULE, 20, 340)
+						]
+					}
+				}
+			});
+			await app.ui.reload();
+			await waitUntil(
+				'the windows',
+				() =>
+					app.ui.executeScript<boolean>(
+						'return arguments[0].every((selector) => document.querySelector(selector));',
+						[SEARCH, MODULE_FRAME]
+					),
+				SHELL_TIMEOUT_MS
+			);
+			await ignoreFocusLossOfTheSystem(app);
+			await app.ui.switchToFrame(MODULE_FRAME);
+			await waitUntil(
+				'the fields of the module',
+				() => app.ui.executeScript<boolean>(`return document.querySelector('#rich') !== null;`),
+				SHELL_TIMEOUT_MS
+			);
+			await app.ui.switchToFrame(null);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	afterEach(async () => {
+		await app.ui.switchToFrame(null);
+	});
+
+	it('takes back typing, cutting and pasting in the search field, and brings it back', async () => {
+		await typeOver(SEARCH, 'birch');
+		await app.ui.press(KEYS.ctrl, 'a');
+		await app.ui.press(KEYS.ctrl, 'x');
+		await waitForValue(SEARCH, '');
+		await app.ui.press(KEYS.ctrl, 'v');
+		await app.ui.press(KEYS.ctrl, 'v');
+		await waitForValue(SEARCH, 'birchbirch');
+
+		await undo();
+		await waitForValue(SEARCH, 'birch');
+		await undo();
+		await waitForValue(SEARCH, '');
+		await undo();
+		await waitForValue(SEARCH, 'birch');
+		await undo();
+		await waitForValue(SEARCH, '');
+		await redo();
+		await waitForValue(SEARCH, 'birch');
+		await redo();
+		await waitForValue(SEARCH, '');
+		await app.ui.press(KEYS.ctrl, 'y');
+		await waitForValue(SEARCH, 'birch');
+	});
+
+	it('brings nothing back once something else is typed', async () => {
+		await typeOver(SEARCH, 'spruce');
+		await typeOver(SEARCH, 'pine');
+		await undo();
+		await waitForValue(SEARCH, 'spruce');
+		await typeOver(SEARCH, 'yew');
+
+		await redo();
+
+		await staysAt(SEARCH, 'yew');
+	});
+
+	it('works in the name of a folder', async () => {
+		await openDialog('New folder', FOLDER_NAME);
+		await typeOver(FOLDER_NAME, 'Jingles');
+
+		await undo();
+		await waitForValue(FOLDER_NAME, '');
+		await redo();
+		await waitForValue(FOLDER_NAME, 'Jingles');
+
+		await closeDialog();
+	});
+
+	it('works in the dialog of an encoder, and shows no password', async () => {
+		await openDialog('Add encoder', ENCODER_NAME);
+		for (const field of [ENCODER_NAME, PORT, PASSWORD]) {
+			const before = await valueOf(field);
+			await typeOver(field, '8010');
+
+			await undo();
+			await waitForValue(field, before);
+			await redo();
+			await waitForValue(field, '8010');
+		}
+		assert.equal(await app.ui.executeScript('return document.activeElement.type;'), 'password');
+
+		await closeDialog();
+	});
+
+	it('leaves the text of other windows alone', async () => {
+		const before = await valueOf(SEARCH);
+		await typeOver(SEARCH, 'cedar');
+		await openDialog('Add encoder', ENCODER_NAME);
+		await typeOver(ENCODER_NAME, 'Main');
+
+		await undo();
+		await waitForValue(ENCODER_NAME, '');
+		await undo();
+		await undo();
+		await staysAt(SEARCH, 'cedar');
+		await redo();
+		await waitForValue(ENCODER_NAME, 'Main');
+		await closeDialog();
+
+		// What was typed in the dialog is no step here, though it came later.
+		await app.ui.click(SEARCH);
+		await undo();
+		await waitForValue(SEARCH, before);
+	});
+
+	it('leaves a field alone that the app has filled since', async () => {
+		await openDialog('Add encoder', ENCODER_NAME);
+		await typeOver(PORT, '08020');
+		await app.ui.press(KEYS.tab);
+		await waitForValue(PORT, '8020');
+
+		await app.ui.click(PORT);
+		await undo();
+		await staysAt(PORT, '8020');
+		await redo();
+		await staysAt(PORT, '8020');
+
+		await typeOver(PORT, '9');
+		await undo();
+		await waitForValue(PORT, '8020');
+		await undo();
+		await staysAt(PORT, '8020');
+		await closeDialog();
+	});
+
+	it('undoes no change in the Library', async () => {
+		const rpc = (command: string, args: object) => app.inspect.call('rpc', { command, args });
+		const folders = () =>
+			app.ui.executeScript<string>(
+				`return document.querySelector(arguments[0] + ' nav[aria-label="Folders"]').textContent;`,
+				LIBRARY
+			);
+		await rpc('library_create_folder', { parentId: null, name: 'Bumpers' });
+		await rpc('library_create_folder', { parentId: null, name: 'Ads' });
+		await rpc('library_sort_folders', { parentId: null });
+		await waitUntil('the sorted folders', async () => /Ads.*Bumpers/s.test(await folders()));
+		await typeOver(SEARCH, 'elm');
+
+		for (let press = 1; press <= 4; press++) await undo();
+
+		assert.notEqual(await valueOf(SEARCH), 'elm');
+		assert.match(await folders(), /Ads.*Bumpers/s);
+	});
+
+	it('works in the page of a module, and leaves the app and its fields alone', async () => {
+		await typeOver(SEARCH, 'fir');
+		await app.ui.switchToFrame(MODULE_FRAME);
+		for (const field of ['#text', '#number', '#password', '#area', '#rich']) {
+			await app.ui.click(field);
+			for (const digit of '12') await app.ui.press(digit);
+			await waitForValue(field, '12');
+
+			await undo();
+			await waitForValue(field, '');
+			await redo();
+			await waitForValue(field, '12');
+			await undo();
+			await undo();
+			await waitForValue(field, '');
+		}
+
+		await app.ui.switchToFrame(null);
+		await staysAt(SEARCH, 'fir');
+	});
+});

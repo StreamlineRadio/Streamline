@@ -872,18 +872,19 @@ fn an_upload_counts_until_its_connection_closes() {
     for module_id in others {
         rig.add_headless(module_id);
     }
-    let without_reading = |answer: String| {
+    let without_the_body = |answer: String| {
         Server::raw(move |client| {
+            client.head().unwrap();
             client.send(&answer);
             loop {
                 thread::park();
             }
         })
     };
-    let open = without_reading("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n".to_owned());
-    let whole = without_reading(page(""));
+    let open = without_the_body("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n".to_owned());
+    let whole = without_the_body(page(""));
     let location = open.url();
-    let elsewhere = without_reading(format!(
+    let elsewhere = without_the_body(format!(
         "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
     ));
     let keep = |instance_id: &str, server: &Server, count: usize| {

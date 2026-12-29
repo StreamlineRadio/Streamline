@@ -208,6 +208,9 @@ impl CompileProgram {
 /// For tests, where the program that runs is not the app.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
     use rustls::pki_types::CertificateDer;
     use streamline_plugin_api::ModuleId;
 
@@ -215,11 +218,18 @@ pub mod test_hooks {
     use crate::compile_cache::{CodeKey, CompileCache, Saved};
     use crate::runtime::engine;
 
-    /// Compiles a module and puts its code in the cache, for a test that is about something else. The
-    /// app does that with the lowest priority, and next to other tests it can take over its limit.
+    /// Puts the code of a module in the cache, for a test that is about something else. The app
+    /// compiles with the lowest priority, and next to other tests it can take over its limit. This
+    /// does it once for all tests of a process, and those that need the same code wait for it.
     pub fn keep_code(cache: &CompileCache, module: &ModuleId, wasm: &[u8]) {
+        static COMPILED: Mutex<BTreeMap<Vec<u8>, Vec<u8>>> = Mutex::new(BTreeMap::new());
         let key = CodeKey::new(&engine(), wasm, CompileLimits::default());
-        let code = engine().precompile_component(wasm).expect("it compiles");
+        let compile = || engine().precompile_component(wasm).expect("it compiles");
+        let code = {
+            let mut compiled = COMPILED.lock().unwrap();
+            let code = compiled.entry(wasm.to_vec()).or_insert_with(compile);
+            code.clone()
+        };
         cache
             .save(module, &key, &Saved::Code(code))
             .expect("the folder can be written");

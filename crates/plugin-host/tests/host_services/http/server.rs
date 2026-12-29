@@ -166,15 +166,20 @@ impl Server {
 }
 
 impl Client {
+    /// The start of the request, and nothing of its body. An answer before this isn't HTTP.
+    pub fn head(&mut self) -> io::Result<String> {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            self.stream.read_exact(&mut byte)?;
+            head.push(byte[0]);
+        }
+        Ok(String::from_utf8(head).unwrap())
+    }
+
     /// The head of the request and its body.
     fn request(&mut self) -> io::Result<String> {
-        let mut request = Vec::new();
-        let mut byte = [0];
-        while !request.ends_with(b"\r\n\r\n") {
-            self.stream.read_exact(&mut byte)?;
-            request.push(byte[0]);
-        }
-        let mut request = String::from_utf8(request).unwrap();
+        let mut request = self.head()?;
         let length = header(&request, "content-length");
         let length = length.first().map_or(0, |length| length.parse().unwrap());
         let mut body = vec![0; length];

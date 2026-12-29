@@ -48,8 +48,9 @@ impl Rig {
     }
 
     /// As when the user opens the file of a plugin.
-    pub fn install(&self, manifest: &str, logic: &[u8], more: &[(&str, &str)]) {
+    pub fn open_package(&self, manifest: &str, logic: &[u8], more: &[(&str, &str)]) {
         let packed = package(self.folder.path(), manifest, logic, more);
+        test_hooks::keep_code(&self.compile_cache, &packed.id, logic);
         let package = Package::read(&packed.path).unwrap();
         let installed = self.installer().install(&package, PluginSource::File);
         installed.unwrap();
@@ -253,10 +254,10 @@ fn an_update_and_a_removal_can_come_while_a_module_writes_in_its_folder() {
         writing
     };
 
-    rig.install(&version("1.0.0"), BACKGROUND_WASM, &[]);
+    rig.open_package(&version("1.0.0"), BACKGROUND_WASM, &[]);
     rig.wait_until_it_runs(module_id);
     let writing = write_a_lot("large");
-    rig.install(&version("1.1.0"), BACKGROUND_WASM, &[]);
+    rig.open_package(&version("1.1.0"), BACKGROUND_WASM, &[]);
     assert_eq!(rig.end(writing, WAIT), CRASHED);
     let a_file = with_slashes(&own.join("a.txt"));
     assert_eq!(rig.act("read a file", &a_file), ok("kept"));

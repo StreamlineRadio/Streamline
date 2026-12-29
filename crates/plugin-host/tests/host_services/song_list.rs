@@ -19,7 +19,7 @@ impl Rig {
         let messages = messages
             .each_ref()
             .map(|(name, content)| (&**name, *content));
-        self.install(SONG_LIST_MANIFEST, SONG_LIST_WASM, &messages);
+        self.open_package(SONG_LIST_MANIFEST, SONG_LIST_WASM, &messages);
         wait_until("it shows a message", || !self.messages().is_empty());
     }
 }

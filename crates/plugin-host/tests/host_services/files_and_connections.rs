@@ -73,8 +73,7 @@ impl Rig {
     pub fn add_headless(&self, module_id: &str) {
         let manifest = manifest(module_id, BACKGROUND, "kind = \"headless\"\n");
         let folder = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
-        self.lifecycle
-            .installed([package(&folder, &manifest, BACKGROUND_WASM, &[])]);
+        self.install(&folder, &manifest, BACKGROUND_WASM, &[]);
         self.wait_until_it_runs(module_id);
     }
 

@@ -25,6 +25,7 @@ const MAX_MESSAGE_LENGTH: usize = 500;
 const MAX_VERSION_LENGTH: usize = 100;
 const MAX_KEY_LENGTH: usize = 100;
 
+const MAX_PORTS: usize = 50;
 const MAX_SETTINGS: usize = 50;
 const MAX_CHOICES: usize = 50;
 /// In characters, and in every language.
@@ -70,6 +71,9 @@ pub struct Manifest {
     /// The interfaces of other modules it uses.
     #[serde(default)]
     pub requires: Vec<Requirement>,
+    /// Where sound goes into it and comes out of it.
+    #[serde(default)]
+    pub ports: Vec<Port>,
     /// The settings that the app shows for it, in this order.
     #[serde(default)]
     pub settings: Vec<Setting>,
@@ -110,6 +114,27 @@ pub struct Size {
 pub struct Requirement {
     pub interface: InterfaceId,
     pub access: Access,
+}
+
+/// An end of the connections in the routing graph.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Port {
+    /// What the routing graph knows it by.
+    #[serde(deserialize_with = "port_name")]
+    pub name: String,
+    pub label: Text,
+    pub kind: PortKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortKind {
+    Input,
+    Output,
+    /// An input that the module only listens to, as a ducker does to the microphone. Nothing of it
+    /// may be in what comes out of the module.
+    Sidechain,
 }
 
 /// A setting that the app shows in the settings dialog of the module and keeps for it.
@@ -506,6 +531,13 @@ impl Manifest {
                 .iter()
                 .map(|requirement| &requirement.interface),
         )?;
+        if self.ports.len() > MAX_PORTS {
+            return Err(format!(
+                "`ports` has {}, and {MAX_PORTS} is the most",
+                self.ports.len()
+            ));
+        }
+        check_unique("ports", self.ports.iter().map(|port| &port.name))?;
         if self.settings.len() > MAX_SETTINGS {
             return Err(format!(
                 "`settings` has {}, and {MAX_SETTINGS} is the most",
@@ -718,6 +750,23 @@ fn line<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
     Ok(text)
 }
 
+fn port_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    let is_name = name.len() <= MAX_KEY_LENGTH
+        && name.split('.').all(|part| {
+            part.starts_with(|first: char| first.is_ascii_alphabetic())
+                && part.chars().all(|letter| letter.is_ascii_alphanumeric())
+        });
+    if is_name {
+        Ok(name)
+    } else {
+        Err(D::Error::custom(format!(
+            "{name:?} is not the name of a port, such as \"out\" or \"in.a\": letters and digits, a \
+             letter first, with dots in between, {MAX_KEY_LENGTH} characters at most"
+        )))
+    }
+}
+
 fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let key = String::deserialize(deserializer)?;
     let is_key = key.len() <= MAX_KEY_LENGTH
@@ -808,6 +857,7 @@ kind = "headless"
         assert_eq!(manifest.implements, []);
         assert_eq!(manifest.requires, []);
         assert_eq!(manifest.settings, []);
+        assert_eq!(manifest.ports, []);
     }
 
     #[test]
@@ -1370,6 +1420,97 @@ default = ""
         assert_refused(&settings(51), &["`settings` has 51, and 50 is the most"]);
     }
 
+    fn port(name: &str, kind: &str) -> String {
+        format!("\n[[ports]]\nname = \"{name}\"\nlabel = \"Port\"\nkind = \"{kind}\"\n")
+    }
+
+    #[test]
+    fn a_module_with_and_one_without_a_window_can_have_ports_also_a_sidechain() {
+        for manifest in [WINDOW, HEADLESS] {
+            let manifest = Manifest::parse(&format!(
+                "{manifest}{}{}{}",
+                port("in.a", "input"),
+                r#"
+[[ports]]
+name = "sc"
+label = { en = "Listens to", nl = "Luistert naar" }
+kind = "sidechain"
+"#,
+                port("out", "output"),
+            ))
+            .unwrap();
+
+            let ports: Vec<_> = manifest
+                .ports
+                .iter()
+                .map(|port| (port.name.as_str(), port.label.in_language("nl"), port.kind))
+                .collect();
+            assert_eq!(
+                ports,
+                [
+                    ("in.a", "Port", PortKind::Input),
+                    ("sc", "Luistert naar", PortKind::Sidechain),
+                    ("out", "Port", PortKind::Output),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_that_is_not_one_is_refused() {
+        for kind in ["audio", "Sidechain", ""] {
+            assert_refused(
+                &format!("{WINDOW}{}", port("sc", kind)),
+                &["ports", &format!("unknown variant `{kind}`"), "`sidechain`"],
+            );
+        }
+        for name in ["", "1", "in a", "in#a", "in?free", ".in", "in.", "in..a", "é"] {
+            assert_refused(
+                &format!("{WINDOW}{}", port(name, "input")),
+                &["ports", &format!("{name:?} is not the name of a port")],
+            );
+        }
+        assert!(Manifest::parse(&format!("{WINDOW}{}", port(&"a".repeat(100), "input"))).is_ok());
+        assert_refused(
+            &format!("{WINDOW}{}", port(&"a".repeat(101), "input")),
+            &["is not the name of a port"],
+        );
+        for field in ["name", "label", "kind"] {
+            assert_refused(
+                &format!("{WINDOW}{}", without(&port("in", "input"), field)),
+                &["ports", &format!("missing field `{field}`")],
+            );
+        }
+        assert_refused(
+            &format!("{WINDOW}{}gain = 1", port("in", "input")),
+            &["ports", "unknown field `gain`"],
+        );
+    }
+
+    #[test]
+    fn two_ports_with_one_name_are_refused_also_when_they_are_of_another_kind() {
+        assert_refused(
+            &format!(
+                "{WINDOW}{}{}",
+                port("voice", "input"),
+                port("voice", "sidechain")
+            ),
+            &["`ports` has voice twice"],
+        );
+    }
+
+    #[test]
+    fn a_module_has_so_many_ports_at_most() {
+        let ports = |count: usize| {
+            let all: String = (0..count)
+                .map(|index| port(&format!("in{index}"), "input"))
+                .collect();
+            format!("{WINDOW}{all}")
+        };
+        assert!(Manifest::parse(&ports(50)).is_ok());
+        assert_refused(&ports(51), &["`ports` has 51, and 50 is the most"]);
+    }
+
     #[test]
     fn a_field_the_manifest_needs_is_named_when_it_is_missing() {
         for field in ["id", "name", "version", "author", "hostApi", "kind"] {
@@ -1409,7 +1550,6 @@ default = ""
     #[test]
     fn the_fields_of_later_host_apis_are_refused_by_name() {
         for (field, tables) in [
-            ("ports", "[[ports]]\nname = \"out\"\nkind = \"audio\""),
             ("actions", "[[actions]]\nid = \"talk\"\nhold = true"),
             ("dsp", "[[dsp]]\nname = \"gain\""),
         ] {
@@ -1425,7 +1565,7 @@ default = ""
     fn something_unknown_may_need_a_newer_streamline() {
         let hint = "The module may need a newer version of Streamline";
         for text in [
-            format!("{WINDOW}\n[[ports]]\nname = \"out\"\n"),
+            format!("{WINDOW}\n[[actions]]\nid = \"talk\"\n"),
             format!("{WINDOW}resizable = true"),
             format!(
                 "{WINDOW}{}",
@@ -1449,7 +1589,7 @@ default = ""
 
             assert_eq!(Manifest::parse(&manifest), expected);
             assert_eq!(
-                Manifest::parse(&format!("{manifest}\n[[ports]]\nname = \"out\"\n")),
+                Manifest::parse(&format!("{manifest}\n[[actions]]\nid = \"talk\"\n")),
                 expected
             );
         }
@@ -1519,7 +1659,7 @@ default = ""
         let second = Version::new(2, 0, 0);
         let refused = |range: &str| {
             let text = format!(
-                "{}\n[[ports]]\nname = \"out\"\n",
+                "{}\n[[actions]]\nid = \"talk\"\n",
                 WINDOW.replace("^1.0.0", range)
             );
             Manifest::parse_for(&text, &second).unwrap_err()
@@ -1528,7 +1668,7 @@ default = ""
         let err = refused(">=1.0");
         assert!(matches!(err, ManifestError::NeverTested { .. }), "{err:?}");
         let message = err.to_string();
-        for part in ["never tested with host API 2.0.0", "unknown field `ports`"] {
+        for part in ["never tested with host API 2.0.0", "unknown field `actions`"] {
             assert!(message.contains(part), "no {part:?} in: {message}");
         }
 

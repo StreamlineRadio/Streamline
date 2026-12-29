@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager, Runtime, State, Webview};
 
 use crate::first_run;
 use crate::module_switches::{self, ModuleSwitches};
+use crate::ui_messages;
 
 #[tauri::command]
 pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -70,7 +71,7 @@ pub async fn layout_add_instance<R: Runtime>(
     let layouts = layouts.inner().clone();
     let switches = Arc::clone(&switches);
     Ok(blocking(move || {
-        let layout_name = first_run::layout_name(&sys_locale::get_locales().collect::<Vec<_>>());
+        let layout_name = first_run::layout_name(ui_messages::language());
         let added = layouts.add_instance(&module_id, place, &layout_name);
         switches.follow_layout(&app);
         added

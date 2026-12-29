@@ -56,3 +56,15 @@ pub const HELLO_MANIFEST: &str = include_str!("../../../sdk/examples/hello-modul
 
 /// What its package has in `interfaces/`.
 pub const HELLO_WIT: &str = include_str!("../../../sdk/examples/hello-module/interfaces/hello.wit");
+
+/// The files that its package has in `ui/messages/`.
+pub const HELLO_MESSAGES: [(&str, &str); 2] = [
+    (
+        "en.json",
+        include_str!("../../../sdk/examples/hello-module/ui/messages/en.json"),
+    ),
+    (
+        "nl.json",
+        include_str!("../../../sdk/examples/hello-module/ui/messages/nl.json"),
+    ),
+];

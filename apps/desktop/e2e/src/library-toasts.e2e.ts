@@ -8,6 +8,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -244,6 +245,7 @@ describe('the messages of the library in the app', () => {
 		for (;;) {
 			const open = await count(`${TOASTS} button[aria-label="Dismiss"]`);
 			if (open === 0) break;
+			await toastsAreInPlace(app.ui);
 			await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
 			await waitUntil('the toast to leave', async () => (await toastsAtRest()) !== null);
 		}

@@ -2,7 +2,7 @@
 
 `streamline-sdk` is the crate to write the logic of a plugin with. It has the calls of the host in Rust types, and the commands and the state of the [interfaces of the app](./interfaces.md).
 
-`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command, pauses the decks, and has two settings. Copy that folder to start your own.
+`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch. Copy that folder to start your own.
 
 ## Building
 
@@ -32,7 +32,7 @@ The profile only makes the file smaller: the hello-module is 210 KB with it.
 cargo build --release --target wasm32-wasip2
 ```
 
-That gives `target/wasm32-wasip2/release/hello_module.wasm`. In the package it is `logic.wasm`, next to `manifest.toml` and the folder `interfaces/`.
+That gives `target/wasm32-wasip2/release/hello_module.wasm`. In the package it is `logic.wasm`, next to `manifest.toml` and the folders `interfaces/` and `ui/`. A plugin without a window only has a `ui/` when it has [texts](#languages).
 
 ## The module
 
@@ -158,6 +158,34 @@ fn settings_changed(&mut self) {
 }
 ```
 
+## Languages
+
+`text` gives a text of your plugin in the language of Streamline. It comes from the files that the page of your plugin uses, `ui/messages/<language>.json` in the package. A plugin without a window can have them too. This is `ui/messages/nl.json` of the hello-module:
+
+```json
+{
+	"songsPlayed": "Tot nu toe {count} nummers gespeeld."
+}
+```
+
+```rust
+use streamline_sdk::text;
+
+let message = text("songsPlayed", &[("count", &self.songs_played)]);
+```
+
+A value can be anything that `format!` can print. Without values, give `&[]`.
+
+The rules are those of [`hostApi.text`](./ui.md#languages). A text that the language doesn't have is in English, and when `en.json` doesn't have it either you get the key. A `{name}` without a value stays as it is. A file that is broken, or larger than 1 MiB, counts as missing. The log of the app says so when it loads your plugin.
+
+The logic refuses a few files that the page can still use: with half a character such as `"\ud83d"`, a number that is too large such as `1e999`, or 128 or more levels of `{` and `[`.
+
+`streamline_sdk::language()` is the language itself, such as `nl`, also when you have no file for it. It is the same as `hostApi.language` on the page. Use it for a library of your own, such as one that writes numbers and dates.
+
+The app reads the files, so they take no room in your `logic.wasm` and no memory of your instance. In another programming language you get the same from `streamline:host/language`. Its `text` gives the text as it is in the file, or nothing when neither file has it. The values and the key are then up to you.
+
+The language is that of the computer, and it stays the same until the user closes Streamline. On Linux it is the one that other apps show their messages in: `LANGUAGE`, else `LC_ALL`, `LC_MESSAGES` or `LANG`. There is no way to pick another one in Streamline yet.
+
 ## The log
 
 `log::error`, `log::warn`, `log::info` and `log::debug` write a line to the log of the app, with the id of your plugin and of the instance. Help > Open logs folder shows the file. What `println!` and `eprintln!` print is in there too, as `info`.
@@ -261,7 +289,7 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the timers and the messages are new in host API 1.1. A plugin that uses them needs `hostApi = "^1.1.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. A plugin that uses them needs `hostApi = "^1.1.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
@@ -272,4 +300,4 @@ Your logic runs without WASI, apart from printing, the time and what a `HashMap`
 
 There are no environment variables: `std::env::vars` is empty.
 
-The host has no calls yet for the language and the time zone of the user.
+The host has no call yet for the time zone of the user.

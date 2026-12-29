@@ -37,7 +37,7 @@ use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
     Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
-    LoadError, Module, ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache,
+    LoadError, Module, ModuleRuntime, ModuleUis, Modules, UiFiles, UnpackCache, module_texts,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -208,6 +208,8 @@ pub struct LifecycleParts {
     pub compile_cache: Arc<CompileCache>,
     pub tasks: Handle,
     pub db_writer: Arc<Writer>,
+    /// The language of the app, such as `nl`, for as long as it runs.
+    pub language: String,
     pub host_functions: Arc<HostFunctions>,
 }
 
@@ -406,7 +408,11 @@ impl ModuleLifecycle {
             InterfaceSchema::new().field(MODULES_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
-            reader: PackageReader::new(Arc::clone(&parts.unpack_cache), limits.read),
+            reader: PackageReader::new(
+                Arc::clone(&parts.unpack_cache),
+                &parts.language,
+                limits.read,
+            ),
             parts,
             runtime: OnceLock::new(),
             compile_line: Line::default(),
@@ -858,6 +864,7 @@ impl ModuleLifecycle {
             descriptions,
             logic,
             ui_files,
+            texts,
         } = self.reader.read(package).await?;
         self.remember_name(module_id.as_str(), manifest.name.by_language());
         let host_functions = Arc::clone(&self.parts.host_functions);
@@ -877,7 +884,10 @@ impl ModuleLifecycle {
                 &descriptions,
                 logic,
                 attempt,
-                move |linker| host_functions(linker),
+                move |linker| {
+                    module_texts::link(linker, Arc::new(texts))?;
+                    host_functions(linker)
+                },
             )
             .await
             .map_err(|err: LoadError| {
@@ -1235,6 +1245,7 @@ mod tests {
                 compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
+                language: "en".to_owned(),
                 host_functions: peer_gate(&gate, &at_gate, waits_at_start),
             };
             let conn = streamline_db::open(&database).unwrap();

@@ -115,8 +115,6 @@
 	const duration = $derived(deck?.duration ?? 0);
 	/** The file of the song doesn't say it, and the deck has not found out yet. */
 	const isLengthUnknown = $derived(song !== null && duration === 0);
-	/** From 100 minutes on the times are a digit longer, which a small deck has no room for as it is. */
-	const isLong = $derived(duration >= 100 * 60);
 	const isReady = $derived(deck?.isReady === true);
 	const isPlaying = $derived(deck?.isPlaying === true);
 	const isFading = $derived(fadeEndsAt !== null);
@@ -498,10 +496,8 @@ box with a border is painted on whole pixels but turns around its exact centre, 
 		<span
 			data-testid={testId}
 			class={[
-				'font-mono tabular-nums',
-				isNarrow ? 'leading-[0.625rem]' : 'text-[0.7rem] leading-tight',
-				isNarrow && (isLong ? 'text-[0.5rem]' : 'text-[0.55rem]'),
-				isLong && '@max-[12rem]:font-sans',
+				'font-mono tabular-nums @max-[12rem]:font-sans',
+				isNarrow ? 'text-[0.525rem] leading-[0.625rem]' : 'text-[0.7rem] leading-tight',
 				valueClass
 			]}
 		>

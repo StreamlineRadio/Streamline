@@ -269,7 +269,7 @@ fn open_folder(path: &Path) -> io::Result<File> {
 /// What a module still has to read of a folder.
 type Entries = Box<dyn Iterator<Item = FsResult<DirectoryEntry>> + Send>;
 
-/// For Windows, where the library can't list a folder on a network (see `Wasi::target`). Leaves out a
+/// For Windows, where the library can't list a folder on a network (see `Wasi::on_disk`). Leaves out a
 /// name that isn't valid text, because a module can't use it.
 fn list(folder: &Path) -> io::Result<Vec<DirectoryEntry>> {
     let mut entries = Vec::new();
@@ -331,11 +331,6 @@ impl Wasi {
     fn target(&self, folder: &Resource<Descriptor>, path: String) -> FsResult<Target> {
         let folder = self.opened(folder)?;
         if !Arc::ptr_eq(folder, &self.root) {
-            // The library asks Windows for the path of the folder then. For one on a network it makes
-            // `UNC\server\music` of that, which is nowhere.
-            if cfg!(windows) {
-                return Ok(Target::Full(folder.path.join(path)));
-            }
             return Ok(Target::In(Arc::clone(folder), path));
         }
         if let Some(path) = full_path(&path) {
@@ -389,7 +384,9 @@ impl Wasi {
         self.calls.run(work).await
     }
 
-    /// Does something that the library is only needed for in a folder that the module opened itself.
+    /// Does something that the library is only needed for in a folder that the module opened itself. On
+    /// Windows the library would ask the system for the path of that folder, and make `UNC\server\music`
+    /// of one on a network, which is nowhere.
     async fn on_disk<T: Send + 'static>(
         &mut self,
         target: Target,
@@ -402,13 +399,11 @@ impl Wasi {
         + Send
         + 'static,
     ) -> FsResult<T> {
-        match target {
-            Target::Full(path) => {
-                let done = self.calls.run(move || at_path(path)).await;
-                done.map_err(|err| error_code(err).into())
-            }
-            Target::In(..) => self.in_folder(target, Links::Kept, in_folder).await,
+        if matches!(target, Target::In(..)) && !cfg!(windows) {
+            return self.in_folder(target, Links::Kept, in_folder).await;
         }
+        let done = self.calls.run(move || at_path(target.path())).await;
+        done.map_err(|err| error_code(err).into())
     }
 
     /// The same for something that is about two paths.
@@ -428,11 +423,7 @@ impl Wasi {
         + 'static,
     ) -> FsResult<()> {
         match (old, new) {
-            (Target::Full(old), Target::Full(new)) => {
-                let done = self.calls.run(move || at_paths(old, new)).await;
-                done.map_err(|err| error_code(err).into())
-            }
-            (Target::In(old, old_name), Target::In(new, new_name)) => {
+            (Target::In(old, old_name), Target::In(new, new_name)) if !cfg!(windows) => {
                 let work = move || {
                     let mut library = Library::new();
                     let (old, new) = (library.add(&old)?, library.add(&new)?);
@@ -442,8 +433,10 @@ impl Wasi {
                 };
                 self.calls.run(work).await
             }
-            // The standard library never asks this.
-            _ => Err(ErrorCode::Unsupported.into()),
+            (old, new) => {
+                let done = self.calls.run(move || at_paths(old.path(), new.path()));
+                done.await.map_err(|err| error_code(err).into())
+            }
         }
     }
 }
@@ -523,14 +516,20 @@ impl HostDescriptor for Wasi {
         links: PathFlags,
         path: String,
     ) -> FsResult<MetadataHashValue> {
+        let unknown = MetadataHashValue { lower: 0, upper: 0 };
         if path == NOT_A_FULL_PATH {
-            return Ok(MetadataHashValue { lower: 0, upper: 0 });
+            return Ok(unknown);
         }
         let target = self.target(&folder, path)?;
-        self.in_folder(target, links.into(), async move |library, folder, name| {
+        let hash = self.in_folder(target, links.into(), async move |library, folder, name| {
             library.metadata_hash_at(folder, links, name).await
-        })
-        .await
+        });
+        match hash.await {
+            // The standard library asks this for every name in a list, and an error ends the list. Windows
+            // has files that nobody may look at, such as `C:\pagefile.sys`.
+            Err(err) if err.downcast_ref().is_some() => Ok(unknown),
+            hash => hash,
+        }
     }
 
     async fn set_times_at(
@@ -1059,6 +1058,30 @@ mod tests {
         let entries = wasi.read_directory(opened).await.unwrap();
         let entry = wasi.read_directory_entry(entries).await.unwrap();
         assert_eq!(entry.unwrap().name, "a.mp3");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_nobody_may_look_at_doesnt_end_the_list_that_it_is_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.txt");
+        fs::write(&file, "").unwrap();
+        let mut wasi = Wasi::of_a_test();
+        let path = file.to_str().unwrap()[1..].to_owned();
+        let root = |wasi: &mut Wasi| wasi.add(Arc::clone(&wasi.root)).unwrap();
+        let set = |mode| fs::set_permissions(folder.path(), fs::Permissions::from_mode(mode));
+
+        set(0o600).unwrap();
+        let (hashed, described) = (root(&mut wasi), root(&mut wasi));
+        let hash = wasi.metadata_hash_at(hashed, PathFlags::empty(), path.clone());
+        let hash = hash.await;
+        let file = wasi.stat_at(described, PathFlags::empty(), path).await;
+        set(0o700).unwrap();
+
+        assert_eq!(hash.unwrap().lower, 0);
+        let err = file.unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(ErrorCode::Access)));
     }
 
     /// Only Windows uses it.

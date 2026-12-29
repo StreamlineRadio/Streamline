@@ -468,7 +468,10 @@ fn assert_uses_network_folder(rig: &Rig, folder: &Path, share: &str) {
     let list = |folder: &str| rig.act("list a folder", folder);
     let network = format!("{share}{}", text(path));
 
-    // All answers, because it takes a computer with Windows to see one.
+    // All answers, because it takes a computer with Windows to see one. The top of the drive has files
+    // that nobody may look at, such as `pagefile.sys`.
+    let drive = format!(r"{}\", &text(folder)[..2]);
+    let drive = (list(&drive), rig.act("describe", &drive));
     let shares = [share.to_owned(), with_slashes(Path::new(share))];
     let shares = shares.map(|share| (list(&share), rig.act("describe", &share)));
     let above_a_file = rig.act("list the folder of a file", &format!(r"{share}\a.txt"));
@@ -477,14 +480,15 @@ fn assert_uses_network_folder(rig: &Rig, folder: &Path, share: &str) {
     let made = rig.act("make a folder", &deeper);
     let written = rig.act("write a file", &format!("{deeper}/b.txt\nb"));
     let deleted = rig.act("delete a folder", deeper.strip_suffix("/december").unwrap());
-    let answers =
-        format!("{shares:?} {above_a_file:?} {folders:?} {made:?} {written:?} {deleted:?}");
+    let answers = format!(
+        "{drive:?} {shares:?} {above_a_file:?} {folders:?} {made:?} {written:?} {deleted:?}"
+    );
 
     let has_folder = |list: &Answer| {
         let folder = format!("{first_folder}/");
         list.as_ref().is_ok_and(|list| list.contains(&folder))
     };
-    for (list, description) in &shares {
+    for (list, description) in shares.iter().chain([&drive]) {
         assert!(has_folder(list), "{answers}");
         let is_folder = |it: &String| it.starts_with("folder ");
         assert!(description.as_ref().is_ok_and(is_folder), "{answers}");

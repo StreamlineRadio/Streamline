@@ -108,7 +108,7 @@ await hostApi.rpc('deck-1', 'streamline:deck@1', 'seek', { seconds: 30 });
 
 `rpc(instanceId, interface, command, payload)` sends a command to an instance and gives its answer. The names of the command and its arguments are in camelCase. The payload is an object, and you can leave it out. An answer without a value is `null`.
 
-You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app.
+You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app. In TypeScript, [the SDK](./js-sdk.md#the-types-of-the-interfaces) has their types, and those of the state and the events.
 
 Commands to one instance are done one at a time, in the order in which you sent them. A command to another instance doesn't wait for those. A command that you sent may still be done after your window closes.
 
@@ -235,9 +235,44 @@ Both return the function that stops it. When Streamline refuses one, the console
 Keep in mind:
 
 - Your mark for `over` should not move anything. Draw it over your list, or keep the room for it free.
-- On Windows the user can't drag songs out of your window yet, also not to another place in it. Streamline refuses those drags with `denied`. Taking songs from the Library works.
+- On Windows the user can't drag songs out of your window with a finger or a pen, also not to another place in it. Streamline refuses those drags with `denied`. A mouse works.
 - Songs don't go from one window of your system to another. A window that popped out can only drag within itself, and dropping songs outside of it does nothing.
 - Don't call `preventDefault` for `pointermove` or `pointerup`, or stop them, in a listener of the window that comes first. Streamline needs them in your page.
+
+## Meters
+
+Streamline draws the meters for you. You say where a meter is, and whose level it shows:
+
+```js
+const place = document.createElement('div');
+place.style.cssText = 'width: 12px; height: 160px';
+element.append(place);
+
+const stop = hostApi.showMeter(place, { instance: 'deck-1', interface: 'streamline:deck@1' });
+```
+
+The meter fills the element. It goes up when the element is higher than wide, and otherwise to the right. It follows the element when that moves, scrolls or changes its size. In a list that scrolls, only the part that shows is drawn. `showMeter` returns the function that takes the meter away.
+
+Every interface with a live field `level` has a meter: [a deck](./interfaces.md#streamlinedeck1), [the master](./interfaces.md#streamlinemaster1), or an interface that a plugin brings. Your manifest has to require the interface, and `read` is enough:
+
+```toml
+[[requires]]
+interface = "streamline:deck@1"
+access = "read"
+```
+
+An encoder has no level of its own yet. Every encoder sends the master, so show that one: `{ instance: 'master', interface: 'streamline:master@1' }`.
+
+The meters are behind your page:
+
+- What you show over a meter, such as a menu or a dialog, is in front of it.
+- Nothing around the element can have a background, and neither can the element itself. You would see that and not the meter. The console warns about it. So put a meter next to a box with a background, and not in it.
+- `opacity`, `transform` and round corners of your page do nothing to the meter, except that it is hidden at an opacity of 0. A meter in an element that is turned or scaled fills the box around it.
+- While your page scrolls, the meter can be a frame or two behind.
+
+An instance that isn't there shows silence, and the meter starts by itself when the instance comes. When Streamline refuses a meter, the console says why: `denied` when the manifest doesn't require the interface, and `busy` when there are too many.
+
+If you want a meter that looks different, `level` is in the [state](#state) and you can draw it yourself. Don't use a canvas for each one then. From about 8 canvases in a window on, macOS shows all meters in it too late, also those of other modules.
 
 ## Limits
 
@@ -248,9 +283,12 @@ These count per window.
 | Commands without an answer           | 16                   | `busy`                                                            |
 | Covers without an answer             | 200                  | `busy`                                                            |
 | Subscriptions                        | 16                   | The new one is refused, with `busy` in the console                |
+| Meters                               | 32                   | The new one is refused, with `busy` in the console                |
 | Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
 | Text of a message                    | 1000 characters      | The rest is cut off                                               |
 | Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
 | Songs in one drag                    | About 29,000         | The drag doesn't start, with `tooLarge` in the console            |
 | A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
 | State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |
+
+The interfaces of your meters count as subscriptions, each of them once. The meters together can't cover more pixels than your page has, so one that lies over others may not show.

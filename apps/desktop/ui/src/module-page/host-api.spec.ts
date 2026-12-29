@@ -78,6 +78,31 @@ describe('hostApi in the page of a module', () => {
 		expect(log.mock.calls[0][1]).toMatchObject({ kind: 'denied' });
 	});
 
+	it('says in the console why it shows no meter', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.stubGlobal(
+			'IntersectionObserver',
+			class {
+				observe() {}
+				disconnect() {}
+			}
+		);
+		const source = { instance: 'deck-a', interface: DECK };
+		const hide = hostApi.showMeter(document.createElement('div'), source);
+		const [request] = await asked(1);
+		expect(request).toEqual({ id: request.id, kind: 'showMeter', source });
+
+		tell({ kind: 'refused', id: request.id, error: { kind: 'denied' } });
+		await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+		expect(log.mock.calls[0][0]).toContain('showMeter');
+		expect(log.mock.calls[0][1]).toMatchObject({ kind: 'denied' });
+
+		hide();
+		await settled();
+		expect(requests).toHaveLength(1);
+		vi.unstubAllGlobals();
+	});
+
 	it('knows its instance', () => {
 		expect(hostApi.instanceId).toBe('jingles-1');
 	});
@@ -128,13 +153,13 @@ describe('hostApi in the page of a module', () => {
 	it('rejects with why a command was refused', async () => {
 		const refused = [
 			hostApi.rpc('deck-a', DECK, 'play'),
-			hostApi.rpc('deck-a', DECK, 'load'),
-			hostApi.rpc('deck-a', DECK, 'seek')
+			hostApi.rpc('deck-a', DECK, 'load', { song: 'a' }),
+			hostApi.rpc('deck-a', DECK, 'seek', { seconds: NaN })
 		];
 		const [play, load, seek] = await asked(3);
 		tell({ kind: 'refused', id: play.id, error: { kind: 'denied' } });
 		tell({ kind: 'refused', id: load.id, error: { kind: 'failed', reason: 'playing' } });
-		const problem = 'the field seconds is missing';
+		const problem = 'the field seconds is no number';
 		tell({ kind: 'refused', id: seek.id, error: { kind: 'wrongPayload', problem } });
 
 		const errors = (await Promise.allSettled(refused)).map(
@@ -154,7 +179,7 @@ describe('hostApi in the page of a module', () => {
 	});
 
 	it('sends nothing that is too large or can not be a command', async () => {
-		const tooLarge = hostApi.rpc('deck-a', DECK, 'load', { path: 'x'.repeat(2 << 20) });
+		const tooLarge = hostApi.rpc('deck-a', DECK, 'load', { song: 'x'.repeat(2 << 20) });
 		await expect(tooLarge).rejects.toMatchObject({ name: 'HostError', kind: 'tooLarge' });
 		const wrong = hostApi.rpc(undefined as unknown as string, DECK, 'play');
 		await expect(wrong).rejects.toThrow(TypeError);

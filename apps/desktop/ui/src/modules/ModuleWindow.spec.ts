@@ -4,6 +4,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModuleState, StopReason, StoreUpdate } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
+import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import type { PageMessage } from '../module-page/page-message';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import ModuleWindow from './ModuleWindow.svelte';
@@ -50,11 +51,14 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 	};
 	await becomes(first);
 	const { container } = render(ModuleWindow, {
-		windowId: 'jingles-1',
-		moduleId: MODULE_ID,
-		store,
-		showToast: () => () => {},
-		resizable: true
+		props: {
+			windowId: 'jingles-1',
+			moduleId: MODULE_ID,
+			store,
+			showToast: () => () => {},
+			resizable: true
+		},
+		context: new Map([[METER_CANVAS, new MeterCanvas()]])
 	});
 	for (let i = 0; i < 10; i++) await tick();
 	return { container, becomes };

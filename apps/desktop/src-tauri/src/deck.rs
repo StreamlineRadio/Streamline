@@ -660,6 +660,14 @@ impl DeckControl {
         self.ask_in(&mut self.lock(), play_now, false)
     }
 
+    /// The `loadId` of a load whose song is looked up.
+    #[cfg(test)]
+    pub(crate) fn looked_up_load(&self) -> Option<u64> {
+        let inner = self.lock();
+        let looked_up = inner.loads.iter().find(|load| load.song_id.is_some());
+        looked_up.map(|load| load.request_id)
+    }
+
     /// Like `ask` for a load that a module asks for, which doesn't play at once. `None` with
     /// `only_if_empty` when the deck isn't.
     pub fn ask_for_module(

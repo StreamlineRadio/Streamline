@@ -8,6 +8,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
+import { putSystemMouseAside, whileShiftIsHeld } from './system-keys.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -169,6 +170,7 @@ describe('songs that the user drags between windows, in the real app', () => {
 				dataDir,
 				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
 			});
+			await putSystemMouseAside();
 			await waitUntil(
 				'the menu bar',
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
@@ -354,10 +356,13 @@ describe('songs that the user drags between windows, in the real app', () => {
 		});
 
 		it('goes from a queue to the deck, with the keys of the drop', async () => {
-			await app.ui.drag(await queueRow('queue-2', 0), await inWindow('deck-1'), {
-				modifiers: ['shift'],
-				beforeLettingGo: () => waitUntil('the mark on the deck', isMarked)
-			});
+			const [row, deck] = [await queueRow('queue-2', 0), await inWindow('deck-1')];
+			await whileShiftIsHeld(() =>
+				app.ui.drag(row, deck, {
+					modifiers: ['shift'],
+					beforeLettingGo: () => waitUntil('the mark on the deck', isMarked)
+				})
+			);
 
 			await waitForDeck('two');
 			await waitUntil('it to play', async () => (await deckState()).isPlaying === true);

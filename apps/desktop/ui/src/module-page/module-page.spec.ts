@@ -220,10 +220,26 @@ describe('openModulePage', () => {
 		document.body.append(button);
 
 		button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-		expect(told()).toEqual(['opened', 'loaded', 'used']);
+		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed']);
 
 		window.dispatchEvent(new FocusEvent('focus'));
-		expect(told()).toEqual(['opened', 'loaded', 'used', 'used']);
+		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed', 'used']);
+	});
+
+	it('tells it that the user presses or lets go in it, also when the module hides that', async () => {
+		const { opened, told } = openPage(
+			moduleThat(() => {
+				for (const type of ['pointerdown', 'pointerup']) {
+					window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
+				}
+			})
+		);
+		await opened;
+
+		document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+		document.body.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+
+		expect(told()).toEqual(['opened', 'loaded', 'used', 'pressed', 'letGo']);
 	});
 
 	it('says that it is there when the window around it asks, also while the module loads', () => {

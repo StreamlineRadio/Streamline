@@ -13,7 +13,8 @@ import type {
 	ItemPage,
 	LibraryHost,
 	LibraryItem,
-	Position
+	Position,
+	UndoneSongs
 } from './types';
 
 const { interactable, interact } = vi.hoisted(() => {
@@ -65,6 +66,14 @@ export const importing = (extra: Partial<ImportProgress> = {}): ImportProgress =
 	done: 1_200,
 	alreadyThere: 0,
 	unreadable: [],
+	...extra
+});
+
+export const undone = (extra: Partial<UndoneSongs> = {}): UndoneSongs => ({
+	missing: 0,
+	leftFolderIds: [],
+	stayingSongs: 0,
+	stayingFolders: [],
 	...extra
 });
 
@@ -136,7 +145,7 @@ export function renderLibrary({
 		shuffle: vi.fn<LibraryHost['shuffle']>(async () => null),
 		copy: vi.fn<LibraryHost['copy']>(async () => null),
 		undoSort: vi.fn<LibraryHost['undoSort']>(async () => null),
-		undoSongs: vi.fn<LibraryHost['undoSongs']>(async () => ({ missing: 0, leftFolderId: null })),
+		undoSongs: vi.fn<LibraryHost['undoSongs']>(async () => undone()),
 		remove: vi.fn<LibraryHost['remove']>(async () => null),
 		moveTo: vi.fn<LibraryHost['moveTo']>(async () => null),
 		addTo: vi.fn<LibraryHost['addTo']>(async () => null),

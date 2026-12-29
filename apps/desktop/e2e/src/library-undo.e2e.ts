@@ -18,6 +18,8 @@ const MANY_SONGS = 5_000;
 const FREEZE_MS = 1_000;
 const ALL_MEDIA = 'all-media';
 const LIBRARY = '[data-window-id="library-a"]';
+/** A Library as small as it gets. */
+const SMALL_LIBRARY = '[data-window-id="library-b"]';
 const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
 const FOLDERS = `${LIBRARY} nav[aria-label="Folders"] button`;
 const STATUS = `${LIBRARY} [data-library-status]`;
@@ -27,6 +29,7 @@ const DIALOG = '[role="dialog"]';
 const TITLES = ['Ash', 'Birch', 'Cedar', 'Dogwood', 'Elm', 'Fir'];
 const PUT_BACK = 'Put the songs back where they were';
 const TAKE_OUT = 'Take the added songs out of the folder again';
+const TAKE_OUT_FILES = 'Take out again what you added. The files stay on your disk.';
 
 interface Point {
 	x: number;
@@ -94,7 +97,7 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 	};
 
 	/** Where the parts of the window are: they must not move when "Undo" or a message comes and goes. */
-	const places = () =>
+	const places = (library = LIBRARY) =>
 		app.ui.executeScript<Place[]>(
 			`return arguments[1].map((selector) => {
 				const { x, y, width, height } = document
@@ -102,7 +105,7 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 					.getBoundingClientRect();
 				return { x, y, width, height };
 			});`,
-			LIBRARY,
+			library,
 			[
 				'input[type="search"]',
 				'button[title="Menu"]',
@@ -185,6 +188,30 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 		);
 	};
 
+	/**
+	 * Clicks Undo and waits in the page until it is done. A timer that should run every 10 ms
+	 * shows how long the page could do nothing else.
+	 */
+	const undoInPage = () =>
+		app.ui.executeScript<{ doneAfterMs: number; frozenMs: number }>(
+			`const undo = document.querySelector(arguments[0]);
+			const start = performance.now();
+			let last = start;
+			let frozenMs = 0;
+			undo.click();
+			return new Promise((resolve) => {
+				const timer = setInterval(() => {
+					const now = performance.now();
+					frozenMs = Math.max(frozenMs, now - last);
+					last = now;
+					if (document.querySelector(arguments[0])) return;
+					clearInterval(timer);
+					resolve({ doneAfterMs: Math.round(now - start), frozenMs: Math.round(frozenMs) });
+				}, 10);
+			});`,
+			UNDO
+		);
+
 	const waitForNoUndo = () => waitUntil('Undo to go', async () => (await texts(UNDO)).length === 0);
 
 	const waitForMessage = async (text: string) => {
@@ -200,7 +227,7 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 		await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
 	};
 
-	const addFiles = async (paths: string[], folderId: string) => {
+	const addFiles = async (paths: string[], folderId: string, options: object = {}) => {
 		await app.inspect.call('drop_files', { paths });
 		await rpc('library_add', {
 			request: {
@@ -209,7 +236,8 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 				beforeEntryId: null,
 				keepSubfolders: false,
 				asFolders: false,
-				choices: []
+				choices: [],
+				...options
 			}
 		});
 	};
@@ -258,6 +286,18 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 							y: 20,
 							width: 600,
 							height: 560,
+							zIndex: 1,
+							minimized: false,
+							settingsJson: '{}'
+						},
+						{
+							id: 'library-b',
+							moduleId: 'streamline.library',
+							title: 'small library',
+							x: 640,
+							y: 20,
+							width: 240,
+							height: 224,
 							zIndex: 1,
 							minimized: false,
 							settingsJson: '{}'
@@ -468,6 +508,137 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 		});
 	});
 
+	describe('files that were added', () => {
+		const NEW_TITLES = ['Hazel', 'Ivy'];
+		let files: string[];
+
+		const folderRows = () => texts(`${LIBRARY} [data-folder-row]`);
+
+		const clickInSmallLibrary = (text: string) =>
+			clickText(`${SMALL_LIBRARY} [data-library-status] button`, text);
+
+		const bothPlaces = async () => [await places(), await places(SMALL_LIBRARY)];
+
+		/** The folder of this name at the top of the tree, as the store has it. */
+		const folderIdOf = async (name: string) => {
+			const entries =
+				await app.inspect.call<
+					{ instance: string; state: { folders?: { id: string; name: string }[] } }[]
+				>('store_dump');
+			const library = entries.find((entry) => entry.instance === 'library');
+			return library!.state.folders!.find((folder) => folder.name === name)!.id;
+		};
+
+		before(async () => {
+			const added = path.join(app.dataDir, 'added');
+			await mkdir(added);
+			files = [];
+			for (const title of NEW_TITLES) {
+				const file = path.join(added, `${title}.wav`);
+				await writeFile(file, silentWav(1));
+				files.push(file);
+			}
+		});
+
+		it('leave the library and the folder they went to, with nothing moving', async () => {
+			const show = await createFolder('Show');
+			const ash = path.join(app.dataDir, 'music', 'Ash.wav');
+			for (const folderId of [ALL_MEDIA, show]) {
+				await openFolder(folderId === show ? 'Show' : 'All media');
+				const before = await bothPlaces();
+				for (const undo of [() => app.ui.click(UNDO), () => app.ui.press(KEYS.ctrl, 'z')]) {
+					// Ash was in the library already.
+					await addFiles([ash, ...files], folderId);
+					await waitForTitles(ALL_MEDIA, [...TITLES, ...NEW_TITLES]);
+					await waitForUndo(TAKE_OUT_FILES);
+					assert.deepEqual(await bothPlaces(), before);
+
+					await undo();
+
+					await waitForNoUndo();
+					assert.deepEqual(await titlesOf(ALL_MEDIA), TITLES);
+					assert.deepEqual(await titlesOf(show), []);
+					assert.deepEqual(await bothPlaces(), before);
+				}
+			}
+			await openFolder('All media');
+			await rpc('library_delete_folder', { folderId: show });
+		});
+
+		it('leave again when the add still runs, which ends it, and when it was stopped', async () => {
+			await openFolder('All media');
+			const before = await bothPlaces();
+			for (const isStopped of [false, true]) {
+				await addFiles([path.join(app.dataDir, 'many')], ALL_MEDIA);
+				await waitUntil('some songs', async () => (await entryIdsOf(ALL_MEDIA)).length > 200);
+				await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+				await waitUntil('Stop and Undo', async () =>
+					isDeepStrictEqual(await texts(UNDO), ['Stop', 'Undo'])
+				);
+				assert.match((await texts(`${STATUS} p`))[0], /^Adding /);
+				assert.deepEqual(await bothPlaces(), before);
+
+				if (isStopped) {
+					await clickInSmallLibrary('Stop');
+					await waitUntil('the add to stop', async () =>
+						isDeepStrictEqual(await texts(UNDO), ['Undo'])
+					);
+					assert.ok((await entryIdsOf(ALL_MEDIA)).length > TITLES.length);
+				}
+				await clickInSmallLibrary('Undo');
+
+				await waitForNoUndo();
+				assert.deepEqual(await titlesOf(ALL_MEDIA), TITLES);
+				assert.deepEqual(await bothPlaces(), before);
+			}
+		});
+
+		it('leave a folder that the add made and that has something else in it by now, and the window says so', async () => {
+			await openFolder('All media');
+			await addFiles([path.join(app.dataDir, 'added')], ALL_MEDIA, { asFolders: true });
+			await waitForTitles(ALL_MEDIA, [...TITLES, ...NEW_TITLES]);
+			const added = await folderIdOf('added');
+			await rpc('library_create_folder', { parentId: added, name: 'Mine' });
+			await waitForUndo(TAKE_OUT_FILES);
+			const before = await bothPlaces();
+
+			await clickInSmallLibrary('Undo');
+
+			await waitUntil('the message', async () =>
+				(await texts(`${SMALL_LIBRARY} [data-module-toasts] [role="alert"]`)).some((message) =>
+					message.includes('"added" stays, because something else was added to it.')
+				)
+			);
+			await waitForNoUndo();
+			assert.deepEqual(await titlesOf(ALL_MEDIA), TITLES);
+			assert.deepEqual(await folderRows(), ['added']);
+			assert.deepEqual(await bothPlaces(), before);
+			await rpc('library_delete_folder', { folderId: added });
+		});
+
+		it(`leave the library when there are ${MANY_SONGS}, and the window does not freeze`, async (test) => {
+			const big = await createFolder('Big');
+			await openFolder('Big');
+			await addFiles([path.join(app.dataDir, 'many')], big);
+			await waitUntil(
+				'the add to end',
+				async () =>
+					(await entryIdsOf(big)).length === MANY_SONGS &&
+					isDeepStrictEqual(await texts(UNDO), ['Undo']),
+				50_000
+			);
+
+			const { doneAfterMs, frozenMs } = await undoInPage();
+
+			test.diagnostic(`done after ${doneAfterMs} ms, the page froze for ${frozenMs} ms at most`);
+			assert.deepEqual(await entryIdsOf(big), []);
+			assert.deepEqual(await titlesOf(ALL_MEDIA), TITLES);
+			assert.ok(frozenMs < FREEZE_MS, `the page froze for ${frozenMs} ms`);
+			await openFolder('All media');
+			await rpc('library_delete_folder', { folderId: big });
+		});
+	});
+
 	describe(`with ${MANY_SONGS} songs`, () => {
 		let many: string;
 		let other: string;
@@ -485,30 +656,6 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 			},
 			{ timeout: 180_000 }
 		);
-
-		/**
-		 * Clicks Undo and waits in the page until it is done. A timer that should run every 10 ms
-		 * shows how long the page could do nothing else.
-		 */
-		const undoInPage = () =>
-			app.ui.executeScript<{ doneAfterMs: number; frozenMs: number }>(
-				`const undo = document.querySelector(arguments[0]);
-				const start = performance.now();
-				let last = start;
-				let frozenMs = 0;
-				undo.click();
-				return new Promise((resolve) => {
-					const timer = setInterval(() => {
-						const now = performance.now();
-						frozenMs = Math.max(frozenMs, now - last);
-						last = now;
-						if (document.querySelector(arguments[0])) return;
-						clearInterval(timer);
-						resolve({ doneAfterMs: Math.round(now - start), frozenMs: Math.round(frozenMs) });
-					}, 10);
-				});`,
-				UNDO
-			);
 
 		it('puts them all back at once, and the window does not freeze', async (test) => {
 			const entryIds = await entryIdsOf(many);

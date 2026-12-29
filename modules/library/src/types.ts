@@ -109,8 +109,12 @@ export interface MissingSongs {
 export interface UndoneSongs {
 	/** How many songs can't go back, as they are not in the library any more. */
 	missing: number;
-	/** The list that songs were taken out of: the one they had moved to, or were added to. */
-	leftFolderId: string | null;
+	/** The lists that songs were taken out of: the one they had moved to, or those they were added to. */
+	leftFolderIds: string[];
+	/** How many songs of an add stay, because another add has them too. */
+	stayingSongs: number;
+	/** The names of the folders that an add made and that stay, because something else was added to them. */
+	stayingFolders: string[];
 }
 
 /** A line between the folders of a level that a folder is dropped at. */
@@ -239,6 +243,7 @@ export interface LibraryHost {
 	/**
 	 * Undoes the last `move`, `moveTo`, `addTo` or `remove` from a folder: the songs go back to their
 	 * places, or leave the folder they were added to. Rejects when the folder they were in is gone.
+	 * Also undoes the last `add`: what it brought leaves the lists again, and the add ends when it runs.
 	 */
 	undoSongs(): Promise<UndoneSongs>;
 	/** Takes the entries out of the list. In All media that takes the songs out of the library. */

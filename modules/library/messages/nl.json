@@ -90,6 +90,7 @@
 	"library_undo_songs_move_title": "Zet de nummers terug waar ze stonden",
 	"library_undo_songs_add_title": "Haal de toegevoegde nummers weer uit de map",
 	"library_undo_songs_remove_title": "Zet de nummers terug in de map",
+	"library_undo_import_title": "Haal wat je toevoegde er weer uit. De bestanden blijven op je schijf staan.",
 	"library_sort_folders": "Mappen op naam sorteren",
 	"library_sort_subfolders": "Submappen op naam sorteren",
 	"library_sort_folders_failed": "Kan de mappen niet sorteren.",
@@ -200,6 +201,18 @@
 			}
 		}
 	],
+	"library_added_songs_stay": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "1 nummer blijft staan, want het is nog een keer toegevoegd.",
+				"countPlural=*": "{total} nummers blijven staan, want ze zijn nog een keer toegevoegd."
+			}
+		}
+	],
+	"library_added_folder_stays": "\"{name}\" blijft staan, want er is nog iets anders aan toegevoegd.",
+	"library_added_folders_stay": "{names} blijven staan, want er is nog iets anders aan toegevoegd.",
 	"library_undo_songs_folder_gone": "De nummers kunnen niet terug, want de map waar ze in zaten is er niet meer.",
 	"library_undo_songs_failed": "Kan de laatste wijziging aan de nummers niet ongedaan maken.",
 	"library_delete_folder_failed": "Kan de map niet verwijderen.",

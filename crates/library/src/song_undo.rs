@@ -41,12 +41,18 @@ pub(crate) struct LeftSongs {
 }
 
 /// What [`Library::undo_songs`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UndoneSongs {
     /// How many songs can't go back, as they are not in the library any more.
     pub missing: usize,
-    /// The list that songs were taken out of: the one they had moved to, or were added to.
-    pub left_folder_id: Option<String>,
+    /// The lists that songs were taken out of: the one they had moved to, or those they were added
+    /// to.
+    pub left_folder_ids: Vec<String>,
+    /// How many songs of an add stay, because another add has them too.
+    pub staying_songs: usize,
+    /// The names of the folders that an add made and that stay, because something else was added to
+    /// them.
+    pub staying_folders: Vec<String>,
 }
 
 impl SongUndo {
@@ -103,7 +109,8 @@ impl SongUndo {
             .collect();
         let undone = UndoneSongs {
             missing,
-            left_folder_id,
+            left_folder_ids: left_folder_id.into_iter().collect(),
+            ..UndoneSongs::default()
         };
         Ok((undone, lists))
     }
@@ -147,8 +154,18 @@ impl Library {
     /// This is refused with [`Error::NothingToUndo`] without such a change, or when none of the added
     /// songs are there any more, and with [`Error::FolderNotFound`] when the list the songs were in is
     /// gone. The songs then stay where they are.
+    ///
+    /// An add of files by the user also counts as such a change, once it brought something. This ends it
+    /// when it still runs. The songs that it brought leave the library, as
+    /// [`Library::remove_from_library`] does it, and a song that was there before only leaves the folder
+    /// that the add put it in. The folders that the add made go too. What a module added too stays, and
+    /// so does what a later add of the user has too that still runs, and a folder that something else is
+    /// in by now. When this fails halfway, the rest can still be undone.
     pub fn undo_songs(&self) -> Result<UndoneSongs, Error> {
         let mut changes = self.shared.changes();
+        if let Some(add) = changes.add_undo.clone() {
+            return self.undo_add(&mut changes, &add);
+        }
         let undo = Arc::clone(changes.song_undo.as_ref().ok_or(Error::NothingToUndo)?);
         self.shared.change_in(&mut changes, move |conn| {
             let (undone, lists) = match undo.undo(conn) {
@@ -669,7 +686,7 @@ mod tests {
                 } else {
                     test.library.remove_entries(&from, &before[..1]).unwrap();
                 }
-                test.import(test.request(&from, &[picked]));
+                test.import(test.request_by_module(&from, &[picked]));
                 assert_eq!(
                     test.paths_of(&from),
                     ["b.mp3", "a.mp3"].map(|name| test.path(name))
@@ -704,7 +721,7 @@ mod tests {
         test.library
             .remove_entries(&from, &[before[0], before[2]])
             .unwrap();
-        test.import(test.request(&from, &["a.mp3"]));
+        test.import(test.request_by_module(&from, &["a.mp3"]));
         assert_eq!(test.entry_ids_of(&from).len(), 2);
         test.library.undo_songs().unwrap();
         assert_eq!(test.entry_ids_of(&from), before);
@@ -725,7 +742,7 @@ mod tests {
             let undone = test.library.undo_songs().unwrap();
 
             assert_eq!(undone.missing, 0);
-            assert_eq!(undone.left_folder_id.as_ref(), Some(&other));
+            assert_eq!(undone.left_folder_ids, [other.as_str()]);
             assert_eq!(test.entry_ids_of(&lists.pop), lists.pop_ids);
             assert_eq!(test.paths_of(&other), ["/m/e.mp3", "/m/f.mp3"]);
         }

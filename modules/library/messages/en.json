@@ -90,6 +90,7 @@
 	"library_undo_songs_move_title": "Put the songs back where they were",
 	"library_undo_songs_add_title": "Take the added songs out of the folder again",
 	"library_undo_songs_remove_title": "Put the songs back in the folder",
+	"library_undo_import_title": "Take out again what you added. The files stay on your disk.",
 	"library_sort_folders": "Sort folders by name",
 	"library_sort_subfolders": "Sort subfolders by name",
 	"library_sort_folders_failed": "Couldn't sort the folders.",
@@ -200,6 +201,18 @@
 			}
 		}
 	],
+	"library_added_songs_stay": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "1 song stays, because it was added again.",
+				"countPlural=*": "{total} songs stay, because they were added again."
+			}
+		}
+	],
+	"library_added_folder_stays": "\"{name}\" stays, because something else was added to it.",
+	"library_added_folders_stay": "{names} stay, because something else was added to them.",
 	"library_undo_songs_folder_gone": "The songs can't go back, because the folder they were in isn't there any more.",
 	"library_undo_songs_failed": "Couldn't undo the last change to the songs.",
 	"library_delete_folder_failed": "Couldn't delete the folder.",

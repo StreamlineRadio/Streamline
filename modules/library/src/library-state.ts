@@ -9,8 +9,11 @@ export const LIBRARY_INSTANCE = 'library';
 /** A sort of the folders of a level, or the move of one folder. */
 export type FolderChange = 'sort' | 'move';
 
-/** Songs that got another place in their list, went to another list, or were added to or removed from a folder. */
-export type SongChange = 'order' | 'move' | 'add' | 'remove';
+/**
+ * Songs that got another place in their list, went to another list, were added to or removed from a
+ * folder, or came from files that the user added.
+ */
+export type SongChange = 'order' | 'move' | 'add' | 'remove' | 'import';
 
 export type LibraryState = {
 	/** Changes whenever a list may hold other items than before. */
@@ -35,7 +38,13 @@ const STATES: readonly unknown[] = [
 	'failed'
 ] satisfies ImportState[];
 
-const SONG_CHANGES: readonly unknown[] = ['order', 'move', 'add', 'remove'] satisfies SongChange[];
+const SONG_CHANGES: readonly unknown[] = [
+	'order',
+	'move',
+	'add',
+	'remove',
+	'import'
+] satisfies SongChange[];
 
 const count = (value: unknown) => (typeof value === 'number' ? value : 0);
 

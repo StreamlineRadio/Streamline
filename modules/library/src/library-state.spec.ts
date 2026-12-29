@@ -67,7 +67,7 @@ describe('readLibrary', () => {
 	});
 
 	it('reads which change to the songs of a list can be undone, if there is one', () => {
-		for (const change of ['order', 'move', 'add', 'remove']) {
+		for (const change of ['order', 'move', 'add', 'remove', 'import']) {
 			expect(readLibrary({ undoSongs: change }).undoSongs).toBe(change);
 		}
 		expect(readLibrary({ undoSongs: 'yes' }).undoSongs).toBeNull();

@@ -123,8 +123,14 @@ pub struct LibraryMissingSongs {
 pub struct LibraryUndoneSongs {
     /// How many songs can't go back, as they are not in the library any more.
     missing: u32,
-    /// The list that songs were taken out of: the one they had moved to, or were added to.
-    left_folder_id: Option<String>,
+    /// The lists that songs were taken out of: the one they had moved to, or those they were added
+    /// to.
+    left_folder_ids: Vec<String>,
+    /// How many songs of an add stay, because another add has them too.
+    staying_songs: u32,
+    /// The names of the folders that an add made and that stay, because something else was added to
+    /// them.
+    staying_folders: Vec<String>,
 }
 
 /// What an add did: it added every path but these.
@@ -637,6 +643,7 @@ pub async fn library_undo_sort(
 /// "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
 /// removed from a folder go back to their places, and songs that were added to a folder leave it
 /// again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+/// It also undoes an add of files, whose songs leave the library again.
 #[tauri::command]
 pub async fn library_undo_songs(
     library: State<'_, Arc<Library>>,
@@ -1100,7 +1107,9 @@ impl From<UndoneSongs> for LibraryUndoneSongs {
     fn from(undone: UndoneSongs) -> Self {
         Self {
             missing: undone.missing as u32,
-            left_folder_id: undone.left_folder_id,
+            left_folder_ids: undone.left_folder_ids,
+            staying_songs: undone.staying_songs as u32,
+            staying_folders: undone.staying_folders,
         }
     }
 }
@@ -2762,6 +2771,14 @@ mod tests {
         );
         let shown = entry_ids(&app.page_of(&show, "", 0));
         let undo = || app.invoke("library_undo_songs", json!({}));
+        let undone = |missing: u32, left_folder_ids: &[&str]| {
+            json!({
+                "missing": missing,
+                "leftFolderIds": left_folder_ids,
+                "stayingSongs": 0,
+                "stayingFolders": []
+            })
+        };
         let press = |line: u32| {
             app.invoke(
                 "library_move_by_keys",
@@ -2772,7 +2789,7 @@ mod tests {
         assert_eq!(press(2), Value::Null);
         assert_eq!(press(3), Value::Null);
         assert_eq!(app.titles_of(&show), ["b", "c", "a"]);
-        assert_eq!(undo(), json!({"missing": 0, "leftFolderId": null}));
+        assert_eq!(undo(), undone(0, &[]));
         assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
 
         for command in ["library_move", "library_add_to"] {
@@ -2781,7 +2798,7 @@ mod tests {
                 json!({"fromFolderId": show, "entryIds": [shown[1]], "toFolderId": news, "line": null}),
             );
             assert_eq!(app.titles_of(&news), ["b"]);
-            assert_eq!(undo(), json!({"missing": 0, "leftFolderId": news}));
+            assert_eq!(undo(), undone(0, &[&news]));
             assert_eq!(app.titles_of(&news), Vec::<String>::new());
             assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
         }
@@ -2794,7 +2811,7 @@ mod tests {
             "library_remove_from_library",
             json!({"folderId": ALL_MEDIA, "entryIds": [all[1]]}),
         );
-        assert_eq!(undo(), json!({"missing": 1, "leftFolderId": null}));
+        assert_eq!(undo(), undone(1, &[]));
         assert_eq!(app.titles_of(&show), ["a", "c"]);
         assert_eq!(undo(), json!({"kind": "nothingToUndo"}));
 
@@ -2805,6 +2822,51 @@ mod tests {
         app.invoke("library_delete_folder", json!({"folderId": show}));
         assert_eq!(undo(), json!({"kind": "folderGone"}));
         assert_eq!(app.titles_of(&news), ["a"]);
+    }
+
+    #[test]
+    fn undo_of_an_add_takes_its_songs_out_of_the_library_as_removing_them_by_hand_does() {
+        for by_hand in [true, false] {
+            let app = TestApp::with_decks(&[("deck-a", "A")]);
+            let all = library_of(&app, &["a", "b"]);
+            app.start_loading(&song_id_of(&all, "a"));
+
+            if by_hand {
+                app.invoke(
+                    "library_remove",
+                    json!({"folderId": ALL_MEDIA, "entryIds": entry_ids(&all)}),
+                );
+            } else {
+                // The songs are in the list just before the add counts as the last change.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let undone = loop {
+                    let undone = app.invoke("library_undo_songs", json!({}));
+                    if undone != json!({"kind": "nothingToUndo"}) {
+                        break undone;
+                    }
+                    assert!(Instant::now() < deadline, "the add can't be undone");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(
+                    undone,
+                    json!({
+                        "missing": 0,
+                        "leftFolderIds": [ALL_MEDIA],
+                        "stayingSongs": 0,
+                        "stayingFolders": []
+                    })
+                );
+            }
+
+            assert_eq!(app.titles_of(ALL_MEDIA), Vec::<String>::new());
+            let decks = &app.decks.as_ref().unwrap().decks;
+            assert_eq!(
+                json!(decks.songs().song_ids),
+                json!([song_id_of(&all, "a")]),
+                "the deck keeps its song"
+            );
+            assert!(app.dir.path().join("music").join("a.mp3").exists());
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -231,6 +233,97 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     let below = library.page(&query("", 200)).unwrap();
     assert_eq!(below.total, left + 200);
     assert_eq!(below.items[0].entry_id, top);
+}
+
+#[test]
+#[ignore = "measures speed; run it by hand in a release build"]
+fn an_add_of_100_000_files_is_undone_within_its_time_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let seeded = streamline_db::open(&path).unwrap();
+    seeded.execute_batch(SEED).unwrap();
+    let store = Arc::new(Store::new(1));
+    let writer = Arc::new(Writer::spawn(seeded));
+    let library = Library::new(
+        streamline_db::open(&path).unwrap(),
+        Arc::clone(&writer),
+        Arc::clone(&store),
+        BackgroundPool::new(),
+        Arc::new(ReadGate::new()),
+    );
+    library.publish().unwrap();
+    let music = dir.path().join("music");
+    for number in 0..SIZE {
+        let folder = music.join(format!("{:03}", number / 1_000));
+        if number % 1_000 == 0 {
+            fs::create_dir_all(&folder).unwrap();
+        }
+        fs::write(folder.join(format!("{number:06}.mp3")), b"audio").unwrap();
+    }
+    let pop = library.create_folder(None, "Pop").unwrap();
+    let order = |folder_id: &str| library.entry_ids(folder_id, "", 0, u32::MAX).unwrap();
+    let before = order(ALL_MEDIA);
+
+    for (what, target_folder_id, before_entry_id, keep_subfolders) in [
+        ("a folder", &pop, None, false),
+        ("100 new folders in it", &pop, None, true),
+        (
+            "the top of the library",
+            &ALL_MEDIA.to_owned(),
+            Some(before[0]),
+            false,
+        ),
+    ] {
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let started = Instant::now();
+        library
+            .import(ImportRequest {
+                by_module: false,
+                target_folder_id: target_folder_id.clone(),
+                before_entry_id,
+                keep_subfolders,
+                as_folders: false,
+                folder_line: None,
+                paths: vec![PickedPath {
+                    path: music.to_str().unwrap().to_owned(),
+                    choice: None,
+                }],
+            })
+            .unwrap();
+        wait_until_imports_done(&subscription);
+        println!("add 100,000 files to {what}: {:.1?}", started.elapsed());
+        assert_eq!(order(ALL_MEDIA).len(), 2 * before.len());
+
+        let undone = AtomicBool::new(false);
+        let (took, longest_wait) = thread::scope(|scope| {
+            let others = scope.spawn(|| {
+                let mut longest = Duration::ZERO;
+                while !undone.load(Ordering::SeqCst) {
+                    let asked = Instant::now();
+                    writer
+                        .write(|_| Ok(()))
+                        .unwrap()
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    longest = longest.max(asked.elapsed());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                longest
+            });
+            let started = Instant::now();
+            let undoing = library.undo_songs();
+            let took = started.elapsed();
+            undone.store(true, Ordering::SeqCst);
+            undoing.unwrap();
+            (took, others.join().unwrap())
+        });
+        println!("  and undo it: {took:.1?} (another write waited {longest_wait:.1?} at most)");
+        assert!(took < Duration::from_secs(15));
+        assert!(longest_wait < Duration::from_millis(500));
+        assert_eq!(order(ALL_MEDIA), before);
+        assert_eq!(order(&pop), Vec::<i64>::new());
+    }
 }
 
 /// Waits until the list of adds in the store was not empty and then is.

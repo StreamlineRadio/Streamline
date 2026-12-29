@@ -1,6 +1,6 @@
 import type { ModuleToast } from '@streamline/components';
 import { m } from './paraglide/messages.js';
-import type { DeleteOutcome, DeleteProblem } from './types';
+import type { DeleteOutcome, DeleteProblem, UndoneSongs } from './types';
 import { getLocale } from './paraglide/runtime.js';
 
 /** How many of the folders that can't be read the message names. It counts the rest. */
@@ -257,6 +257,24 @@ export function undoSongsErrorToast(err: unknown): Said {
 	return kindOf(err) === 'folderGone'
 		? warning(m.library_undo_songs_folder_gone())
 		: changeErrorToast(err, m.library_undo_songs_failed());
+}
+
+/** What the window says about what "Undo" couldn't put back, or left where it is. */
+export function undoneToasts({ missing, stayingSongs, stayingFolders }: UndoneSongs): Said[] {
+	const said: Said[] = [];
+	const count = (songs: number) => ({ count: songs, total: songs.toLocaleString(getLocale()) });
+	if (missing > 0) said.push(information(m.library_songs_back_without(count(missing))));
+	if (stayingSongs > 0) said.push(information(m.library_added_songs_stay(count(stayingSongs))));
+	if (stayingFolders.length > 0) {
+		said.push(
+			information(
+				stayingFolders.length === 1
+					? m.library_added_folder_stays({ name: stayingFolders[0] })
+					: m.library_added_folders_stay({ names: namesIn(stayingFolders) })
+			)
+		);
+	}
+	return said;
 }
 
 /** The name a taken folder name can be changed to, if the host said one. */

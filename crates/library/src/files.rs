@@ -512,7 +512,7 @@ impl Library {
 }
 
 /// Tries a change again while the writer queue is full, for about 3 seconds.
-pub(crate) fn until_written(change: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+pub(crate) fn until_written<T>(mut change: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
     let mut pause = FIRST_RETRY;
     for _ in 1..WRITE_ATTEMPTS {
         match change() {

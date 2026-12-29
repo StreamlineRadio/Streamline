@@ -7,6 +7,7 @@ import {
 	changeErrorToast,
 	folderErrorToast,
 	information,
+	undoneToasts,
 	undoSongsErrorToast,
 	type Said
 } from './words';
@@ -16,7 +17,8 @@ const SONG_TITLES: Record<SongChange, () => string> = {
 	order: () => m.library_undo_songs_move_title(),
 	move: () => m.library_undo_songs_move_title(),
 	add: () => m.library_undo_songs_add_title(),
-	remove: () => m.library_undo_songs_remove_title()
+	remove: () => m.library_undo_songs_remove_title(),
+	import: () => m.library_undo_import_title()
 };
 
 /** What "Undo" uses of the Library. */
@@ -48,8 +50,21 @@ export function createUndo(library: UndoContext) {
 		return library.undoFolders === 'sort' ? m.library_undo_folders_title() : m.library_undo_title();
 	});
 
-	/** A press of Alt+Up or Down that still moves songs ends first, as that is the last change. Its answer may come before the state that says so. */
+	let isUndoing = false;
+
+	/** The undo of a large add takes a moment. There is one Undo, so another press in that time has nothing to undo. */
 	async function undoLast() {
+		if (isUndoing) return;
+		isUndoing = true;
+		try {
+			await undoLastChange();
+		} finally {
+			isUndoing = false;
+		}
+	}
+
+	/** A press of Alt+Up or Down that still moves songs ends first, as that is the last change. Its answer may come before the state that says so. */
+	async function undoLastChange() {
 		const hasMovedSongs = await keyMoves.finishRunningPress();
 		if (hasMovedSongs || library.undoSongs !== null) await undoSongs();
 		else if (library.undoFolders !== null) await undoFolders(library.undoFolders);
@@ -58,15 +73,9 @@ export function createUndo(library: UndoContext) {
 
 	async function undoSongs() {
 		try {
-			const { missing, leftFolderId } = await library.host.undoSongs();
-			if (leftFolderId === library.shownFolderId) selection.clear();
-			if (missing > 0) {
-				say([
-					information(
-						m.library_songs_back_without({ count: missing, total: numbers.format(missing) })
-					)
-				]);
-			}
+			const undone = await library.host.undoSongs();
+			if (undone.leftFolderIds.includes(library.shownFolderId)) selection.clear();
+			say(undoneToasts(undone));
 		} catch (err) {
 			say([undoSongsErrorToast(err)]);
 		}

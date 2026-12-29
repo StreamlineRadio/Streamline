@@ -5,6 +5,7 @@ import {
 	button,
 	row,
 	openToasts,
+	pause,
 	toastWith,
 	folderTree,
 	treeRow,
@@ -281,6 +282,7 @@ describe('Library', () => {
 					expect(undoButton).toHaveAttribute('title', 'Put the folder back where it was');
 
 					await fireEvent.click(undoButton);
+					await pause();
 					await fireEvent.keyDown(button('Zebra'), { key: 'z', ctrlKey: true });
 
 					expect(host.undoFolders).toHaveBeenCalledTimes(2);

@@ -10,10 +10,11 @@ import {
 	renderWithSlowMoves,
 	row,
 	toastWith,
+	undone,
 	type RenderOptions
 } from './library-harness';
 import type { SongChange } from './library-state';
-import type { LibraryHost } from './types';
+import type { LibraryHost, UndoneSongs } from './types';
 
 describe('"Undo" of the last change to the songs of a list', () => {
 	const undoButton = () => screen.getByRole('button', { name: 'Undo' });
@@ -23,7 +24,8 @@ describe('"Undo" of the last change to the songs of a list', () => {
 		['order', 'Put the songs back where they were'],
 		['move', 'Put the songs back where they were'],
 		['add', 'Take the added songs out of the folder again'],
-		['remove', 'Put the songs back in the folder']
+		['remove', 'Put the songs back in the folder'],
+		['import', 'Take out again what you added. The files stay on your disk.']
 	])('undoes "%s" with the button and with Ctrl+Z, in every folder', async (change, title) => {
 		const { host } = renderLibrary({ folders: folderTree, undoableSongs: change });
 		await row(/Help!/);
@@ -47,13 +49,59 @@ describe('"Undo" of the last change to the songs of a list', () => {
 	])('says that %i of the songs could not go back', async (count, text) => {
 		renderLibrary({
 			undoableSongs: 'move',
-			undoSongs: async () => ({ missing: count, leftFolderId: null })
+			undoSongs: async () => undone({ missing: count })
 		});
 		await row(/Help!/);
 
 		await fireEvent.click(undoButton());
 
 		await vi.waitFor(() => expect(openToasts()).toEqual([toastWith('info', text)]));
+	});
+
+	it.each<[string, Partial<UndoneSongs>, string[]]>([
+		['one song', { stayingSongs: 1 }, ['1 song stays, because it was added again.']],
+		['songs', { stayingSongs: 1200 }, ['1,200 songs stay, because they were added again.']],
+		[
+			'a folder',
+			{ stayingFolders: ['Show'] },
+			['"Show" stays, because something else was added to it.']
+		],
+		[
+			'songs and folders',
+			{ stayingSongs: 2, stayingFolders: ['Show', 'Live', 'Old', 'New', 'News'] },
+			[
+				'2 songs stay, because they were added again.',
+				'Show, Live, Old and 2 more stay, because something else was added to them.'
+			]
+		]
+	])('says that %s of an add stay', async (_name, staying, texts) => {
+		renderLibrary({ undoableSongs: 'import', undoSongs: async () => undone(staying) });
+		await row(/Help!/);
+
+		await fireEvent.click(undoButton());
+
+		await vi.waitFor(() =>
+			expect(openToasts()).toEqual(texts.map((text) => toastWith('info', text)))
+		);
+	});
+
+	it('ignores another press while the undo runs, and takes the next one after it', async () => {
+		let finish!: (answer: UndoneSongs) => void;
+		const undoSongs = vi.fn(() => new Promise<UndoneSongs>((resolve) => (finish = resolve)));
+		renderLibrary({ undoableSongs: 'import', undoSongs });
+		await row(/Help!/);
+
+		await fireEvent.click(undoButton());
+		await fireEvent.click(undoButton());
+		await pressUndoKeys(undoButton());
+		await pause();
+		expect(undoSongs).toHaveBeenCalledOnce();
+		finish(undone());
+		await pause();
+
+		await fireEvent.click(undoButton());
+		await pause();
+		expect(undoSongs).toHaveBeenCalledTimes(2);
 	});
 
 	it('says why the songs stay when the folder they were in is gone', async () => {
@@ -73,13 +121,13 @@ describe('"Undo" of the last change to the songs of a list', () => {
 	});
 
 	it.each([
-		['keeps the selection', null, 1],
-		['keeps the selection when songs leave another list', 'pop', 1],
-		['clears the selection when songs leave the list that shows', 'all-media', 0]
-	])('%s', async (_name, leftFolderId, count) => {
+		['keeps the selection', [], 1],
+		['keeps the selection when songs leave another list', ['pop'], 1],
+		['clears the selection when songs leave the list that shows', ['all-media', 'pop'], 0]
+	])('%s', async (_name, leftFolderIds, count) => {
 		renderLibrary({
 			undoableSongs: 'add',
-			undoSongs: async () => ({ missing: 0, leftFolderId })
+			undoSongs: async () => undone({ leftFolderIds })
 		});
 		await fireEvent.click(await row(/Help!/));
 

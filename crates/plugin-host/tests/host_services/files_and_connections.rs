@@ -133,6 +133,27 @@ fn a_module_makes_lists_and_deletes_folders() {
     assert!(!jingles.exists());
 }
 
+/// Linux takes a path of 4,096 bytes and macOS one of 1,024. A folder can be deeper, because every
+/// program can go down it name by name.
+#[cfg(unix)]
+#[test]
+fn a_module_deletes_a_folder_that_is_deeper_than_a_path_can_be_long() {
+    let rig = any_module();
+    let folder = tempfile::tempdir().unwrap();
+    let deep = folder.path().join("deep");
+    fs::create_dir(&deep).unwrap();
+    fs::write(deep.join("a.txt"), "a").unwrap();
+    for _ in 0..25 {
+        let above = folder.path().join("above");
+        fs::create_dir(&above).unwrap();
+        fs::rename(&deep, above.join("a".repeat(200))).unwrap();
+        fs::rename(&above, &deep).unwrap();
+    }
+
+    assert_eq!(rig.act("delete a folder", text(&deep)), ok(""));
+    assert!(!deep.exists());
+}
+
 #[test]
 fn a_file_that_is_larger_than_a_call_may_hand_over_goes_in_parts() {
     let rig = any_module();

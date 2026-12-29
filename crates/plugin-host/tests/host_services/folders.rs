@@ -7,7 +7,7 @@ use std::sync::mpsc;
 
 use streamline_plugin_host::{Installer, PluginSource, UserFolder};
 
-use super::files_and_connections::{assert_fails, link_to_folder, ok, text, with_slashes};
+use super::files_and_connections::{link_to_folder, ok, text, with_slashes};
 use super::*;
 
 /// The folder that has the own folder of every plugin.
@@ -167,6 +167,15 @@ fn a_link_in_the_place_of_the_own_folder_is_replaced_and_not_followed() {
     );
     let theirs = fs::read_to_string(documents.join("a.txt"));
     assert_eq!(theirs.unwrap(), "of the user");
+
+    let log = rig.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("a link in the place"), "{}", log[0]);
+    for path in [&own, &documents] {
+        // Windows gives the path in a link with `\\?\` before it.
+        let path = format!("{path:?}");
+        assert!(log[0].contains(path.trim_matches('"')), "{}", log[0]);
+    }
 }
 
 #[test]
@@ -192,6 +201,8 @@ fn an_own_folder_that_cant_be_made_is_an_error_that_the_log_explains() {
 fn a_folder_whose_name_isnt_valid_text_is_nothing_and_no_panic() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+
+    use super::files_and_connections::assert_fails;
 
     let module_id = "com.alice.has-odd-names";
     let rig = Rig::with_folders(module_id, |folder| {

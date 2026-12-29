@@ -9,12 +9,13 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf, absolute};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use streamline_db::{Connection, Error, Writer, settings};
 use streamline_plugin_api::ModuleId;
 use wasmtime::component::Linker;
 
+use crate::files::remove_file;
 use crate::logic::InstanceState;
 use crate::unpack_cache::retry_while;
 use crate::wasi::Wasi;
@@ -50,6 +51,7 @@ type Find = dyn Fn(UserFolder) -> Option<PathBuf> + Send + Sync;
 pub struct Folders {
     /// Has the own folder of every module.
     own_folders: PathBuf,
+    making: Mutex<()>,
     find: Box<Find>,
 }
 
@@ -74,6 +76,7 @@ impl Folders {
         Folders {
             // A module only takes a full path, and `STREAMLINE_DATA_DIR` can be another one.
             own_folders: absolute(&own_folders).unwrap_or(own_folders),
+            making: Mutex::default(),
             find: Box::new(find),
         }
     }
@@ -91,6 +94,20 @@ impl Folders {
     /// An id has no `/`, `\` or `..` in it, and no two ids are the same name on any system.
     fn own(&self, module: &ModuleId) -> PathBuf {
         self.own_folders.join(module.as_str())
+    }
+
+    /// Makes the own folder when it isn't there. A link in its place goes, and what that points to stays: it
+    /// can be anywhere, such as in the folder of another module.
+    fn make_own(&self, module: &ModuleId) -> io::Result<()> {
+        let folder = self.own(module);
+        // Another window may replace the link at the same time, and use the folder right after.
+        let _one_at_a_time = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        if folder.is_symlink() {
+            let pointed_to = fs::read_link(&folder).unwrap_or_default();
+            remove_file(folder.clone())?;
+            tracing::warn!(%module, ?folder, ?pointed_to, "a link in the place of the folder of a module was deleted, because that folder can't be somewhere else");
+        }
+        fs::create_dir_all(folder)
     }
 
     /// Deletes the own folder of a plugin that is in [`to_delete`], and forgets that it has to go.
@@ -134,15 +151,6 @@ pub(crate) fn delete_later(conn: &Connection, module_id: &str) -> Result<(), Err
     settings::set(conn, &key(module_id), "")
 }
 
-/// Makes the folder when it isn't there. A link in its place goes, and what that points to stays: it can
-/// be anywhere, such as in the folder of another module.
-fn make(folder: &Path) -> io::Result<()> {
-    if folder.is_symlink() {
-        delete(folder)?;
-    }
-    fs::create_dir_all(folder)
-}
-
 /// Deletes a folder with all that is in it, and of a link only the link itself.
 fn delete(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) {
@@ -177,10 +185,11 @@ pub(crate) fn link(
     linker.func_wrap_async("own", move |mut store, ()| {
         let folders = Arc::clone(&folders);
         Box::new(async move {
-            let own = folders.own(store.data().module());
+            let module = store.data().module().clone();
+            let own = folders.own(&module);
             let wasi = &mut store.data_mut().wasi;
-            let folder = own.clone();
-            if let Err(err) = wasi.calls.run(move || make(&folder)).await {
+            let made = wasi.calls.run(move || folders.make_own(&module)).await;
+            if let Err(err) = made {
                 wasi.warn_once_because("can't make the folder of a module", err);
             }
             Ok((wasi.text_of(own),))
@@ -330,6 +339,39 @@ mod tests {
 
         let own_folders = format!("own={:?}", folder.join("streamline"));
         assert!(printed.contains(&own_folders), "{printed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_that_replace_a_link_at_once_keep_what_the_others_store() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let folder = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("a.txt"), "").unwrap();
+        let folders = Folders::new(folder.path().to_owned(), |_| None);
+        for round in 0..200 {
+            let module = format!("com.alice.round-{round}").parse().unwrap();
+            let own = folders.own(&module);
+            symlink(elsewhere.path(), &own).unwrap();
+            let start = Barrier::new(4);
+
+            thread::scope(|scope| {
+                for window in ["1", "2", "3", "4"] {
+                    let (folders, module, own, start) = (&folders, &module, &own, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        folders.make_own(module).unwrap();
+                        fs::write(own.join(window), "").unwrap();
+                    });
+                }
+            });
+
+            assert_eq!(fs::read_dir(&own).unwrap().count(), 4, "round {round}");
+        }
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
     }
 
     #[test]

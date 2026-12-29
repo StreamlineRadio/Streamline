@@ -315,7 +315,7 @@ if let Some(documents) = folders::documents() {
 | `documents()` | Where the user has documents                                |
 | `downloads()` | Where the browser puts what the user downloads              |
 
-`own` is for what your plugin remembers, such as a cache or a list that is too large for a setting. The app makes the folder when you ask for it. No other plugin has the same one, but all windows of yours do, so two of them can write the same file at the same time.
+`own` is for what your plugin remembers, such as a cache or a list that is too large for a setting. The app makes the folder when you ask for it. The user can't move it with a link: the app deletes the link, makes a new folder in its place, and writes in the log where the link pointed. No other plugin has the same one, but all windows of yours do, so two of them can write the same file at the same time.
 
 It stays when the user updates your plugin or goes back to an older version. When they remove your plugin they choose whether to keep its settings and what it stored, and this folder goes with those. If the app can't make the folder, what you write there fails, and the log says why.
 

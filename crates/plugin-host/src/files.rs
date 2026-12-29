@@ -14,7 +14,6 @@ use std::io::{self, ErrorKind};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::vec;
 
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -26,7 +25,7 @@ use wasmtime_wasi::p2::bindings::filesystem::types::{
     DirectoryEntryStream, ErrorCode, HostDescriptor, HostDirectoryEntryStream, MetadataHashValue,
     NewTimestamp, OpenFlags, PathFlags,
 };
-use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult};
+use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult, ReaddirIterator};
 use wasmtime_wasi::{FsPerms, OpenMode, WasiCtx};
 
 use crate::file_calls::PluginCalls;
@@ -268,10 +267,10 @@ fn open_folder(path: &Path) -> io::Result<File> {
 }
 
 /// What a module still has to read of a folder.
-type Entries = vec::IntoIter<DirectoryEntry>;
+type Entries = Box<dyn Iterator<Item = FsResult<DirectoryEntry>> + Send>;
 
-/// Not by the library, which can't list a folder on a network on Windows (see `Wasi::target`). Leaves
-/// out a name that isn't valid text, because a module can't use it.
+/// For Windows, where the library can't list a folder on a network (see `Wasi::target`). Leaves out a
+/// name that isn't valid text, because a module can't use it.
 fn list(folder: &Path) -> io::Result<Vec<DirectoryEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -297,7 +296,7 @@ fn type_of(file: fs::FileType) -> DescriptorType {
 }
 
 /// Also a link to a folder, which Windows only deletes as a folder. What it points to stays.
-fn remove_file(path: PathBuf) -> io::Result<()> {
+pub(crate) fn remove_file(path: PathBuf) -> io::Result<()> {
     match fs::remove_file(&path) {
         Err(_) if cfg!(windows) && path.is_symlink() => fs::remove_dir(path),
         done => done,
@@ -772,11 +771,18 @@ impl HostDescriptor for Wasi {
         &mut self,
         folder: Resource<Descriptor>,
     ) -> FsResult<Resource<DirectoryEntryStream>> {
-        let folder = Arc::clone(self.opened(&folder)?);
-        let entries = self.calls.run(move || list(&folder.path)).await;
-        let entries = entries.map_err(error_code)?;
-        let entries = self.table.push(entries.into_iter())?;
-        Ok(Resource::new_own(entries.rep()))
+        let entries: Entries = if cfg!(windows) {
+            let folder = Arc::clone(self.opened(&folder)?);
+            let entries = self.calls.run(move || list(&folder.path)).await;
+            Box::new(entries.map_err(error_code)?.into_iter().map(Ok))
+        } else {
+            let entries = self.with_file(&folder, async |library, folder| {
+                let entries = library.read_directory(folder).await?;
+                Ok::<ReaddirIterator, _>(library.table.delete(entries)?)
+            });
+            entries.await?.into_iter()
+        };
+        Ok(Resource::new_own(self.table.push(entries)?.rep()))
     }
 
     async fn stat(&mut self, file: Resource<Descriptor>) -> FsResult<DescriptorStat> {
@@ -807,17 +813,23 @@ impl HostDescriptor for Wasi {
 }
 
 impl HostDirectoryEntryStream for Wasi {
+    /// Leaves out a name that isn't valid text, which the library makes an error of.
     async fn read_directory_entry(
         &mut self,
         entries: Resource<DirectoryEntryStream>,
     ) -> FsResult<Option<DirectoryEntry>> {
         let entries = Resource::<Entries>::new_borrow(entries.rep());
-        Ok(self.table.get_mut(&entries)?.next())
+        let is_not_text =
+            |err: &FsError| matches!(err.downcast_ref(), Some(ErrorCode::IllegalByteSequence));
+        let entries = self.table.get_mut(&entries)?;
+        entries
+            .find(|entry| !entry.as_ref().is_err_and(is_not_text))
+            .transpose()
     }
 
     fn drop(&mut self, entries: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {
         let entries = Resource::<Entries>::new_own(entries.rep());
-        self.table.delete(entries)?;
+        drop(self.table.delete(entries)?);
         Ok(())
     }
 }
@@ -1024,6 +1036,50 @@ mod tests {
         // This is why the SDK gives a path with slashes.
         assert!(folders_above(r"C:\Users\alice\music").is_empty());
         assert_eq!(folders_above(r"C:\Users\alice/music"), [r"C:\Users\alice"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_moves_while_it_is_open_is_still_the_one_that_is_listed() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let music = folder.join("music");
+        fs::create_dir(&music).unwrap();
+        fs::write(music.join("a.mp3"), "").unwrap();
+        let mut wasi = Wasi::of_a_test();
+        let root = wasi.add(Arc::clone(&wasi.root)).unwrap();
+        let path = music.to_str().unwrap()[1..].to_owned();
+        let (how, flags) = (OpenFlags::DIRECTORY, DescriptorFlags::READ);
+        let opened = wasi.open_at(root, PathFlags::empty(), path, how, flags);
+        let opened = opened.await.unwrap();
+
+        fs::rename(&music, folder.join("archive")).unwrap();
+        fs::create_dir(&music).unwrap();
+        fs::write(music.join("b.mp3"), "").unwrap();
+
+        let entries = wasi.read_directory(opened).await.unwrap();
+        let entry = wasi.read_directory_entry(entries).await.unwrap();
+        assert_eq!(entry.unwrap().name, "a.mp3");
+    }
+
+    /// Only Windows uses it.
+    #[test]
+    fn a_list_by_path_has_the_name_and_the_kind_of_everything() {
+        use DescriptorType::{Directory, RegularFile, SymbolicLink};
+
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.mp3"), "").unwrap();
+        fs::create_dir(folder.path().join("é")).unwrap();
+        std::os::unix::fs::symlink("é", folder.path().join("link")).unwrap();
+
+        let mut entries = list(folder.path()).unwrap();
+        entries.sort_by(|one, other| one.name.cmp(&other.name));
+        let entries: Vec<_> = entries.iter().map(|it| (&*it.name, it.type_)).collect();
+        let expected = [
+            ("a.mp3", RegularFile),
+            ("link", SymbolicLink),
+            ("é", Directory),
+        ];
+        assert_eq!(entries, expected);
     }
 
     #[test]

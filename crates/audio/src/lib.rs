@@ -13,6 +13,7 @@ pub mod crossfader;
 pub mod device;
 pub mod ducker;
 pub mod engine;
+pub mod eq;
 pub mod fan_out;
 pub mod graph;
 pub mod levels;

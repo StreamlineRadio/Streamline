@@ -34,7 +34,8 @@ pub const REQUESTS: [u16; 7] = [
 
 #[derive(Clone, Debug)]
 pub enum Reply {
-    /// A frame with this text.
+    /// A frame with this text. After a refusal it hangs up at once, as the DNAS does after a wrong
+    /// password.
     Say(&'static str),
     /// These bytes, and then nothing.
     Raw(Vec<u8>),
@@ -215,8 +216,12 @@ async fn serve(
         };
         let _ = match reply {
             Reply::Say(text) => {
-                let text = [text.as_bytes(), b"\0"].concat();
-                socket.write_all(&frame(message, &text)).await
+                let answer = frame(message, &[text.as_bytes(), b"\0"].concat());
+                let sent = socket.write_all(&answer).await;
+                if text.to_ascii_lowercase().starts_with("nak") {
+                    return;
+                }
+                sent
             }
             Reply::Raw(bytes) => socket.write_all(&bytes).await,
             Reply::Nothing => Ok(()),

@@ -609,7 +609,15 @@
 		} else if (alreadyThere > 0 && added !== null) {
 			const wording =
 				alreadyThere === added ? m.library_all_already_there : m.library_already_there;
-			say([information(wording({ count: alreadyThere, total: numbers.format(added) }))]);
+			say([
+				information(
+					wording({
+						count: alreadyThere,
+						already: numbers.format(alreadyThere),
+						total: numbers.format(added)
+					})
+				)
+			]);
 		}
 	}
 

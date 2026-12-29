@@ -5,6 +5,7 @@ import './app.css';
 import { captureAppKeys } from './lib/key-capture';
 import { refuseOtherDrags } from './lib/other-drags';
 import { reloadWhenBroughtBack } from './lib/page-cache';
+import { undoInTextFields } from './lib/text-undo';
 import { passFileDragsToHost } from './lib/webview2-file-drag';
 import { modulePageStates } from './modules/module-pages';
 import { getLocale } from './paraglide/runtime.js';
@@ -28,6 +29,7 @@ document.documentElement.lang = getLocale();
 // For app.css. WebKitGTK is the web view on Linux only.
 document.documentElement.toggleAttribute('data-linux', /linux/i.test(navigator.userAgent));
 captureAppKeys();
+undoInTextFields();
 passFileDragsToHost();
 refuseOtherDrags();
 reloadWhenBroughtBack();

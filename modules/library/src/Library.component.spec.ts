@@ -577,6 +577,11 @@ describe('Library', () => {
 					'3 of the 5 songs were already in the list. They stay where they are.'
 				)
 			);
+			importsChange([importing({ id: 3, total: 20_000, alreadyThere: 7_200 })]);
+			importsChange([]);
+			await vi.waitFor(() =>
+				expect(messages()).toHaveTextContent('7,200 of the 20,000 songs were already in the list.')
+			);
 		});
 
 		it('says that all of the songs were in the list already, when every one was', async () => {

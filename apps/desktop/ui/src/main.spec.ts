@@ -13,14 +13,25 @@ vi.mock('./lib/bindings', () => ({
 	}
 }));
 
-function launchWithSystemLanguages(languages: string[]) {
+let app: Record<string, unknown> | undefined;
+
+async function launchWithSystemLanguages(languages: string[]) {
 	vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages);
 	document.body.innerHTML = '<div id="app"></div>';
-	return import('./main');
+	app = (await import('./main')).default;
+}
+
+/** Stops its timers too, which would go on without a page. */
+async function unmountApp() {
+	// The Svelte that mounted it. After `resetModules` it would be another one.
+	const { unmount } = await import('svelte');
+	if (app) await unmount(app);
+	app = undefined;
 }
 
 describe('main', () => {
-	afterEach(() => {
+	afterEach(async () => {
+		await unmountApp();
 		clearMocks();
 		history.replaceState(null, '', '/');
 		delete window.popOut;

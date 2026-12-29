@@ -37,13 +37,16 @@ export function isCapturedKey(event: KeyboardEvent): boolean {
 	return !hasModifier(event) && CAPTURED_CODES.test(event.code);
 }
 
+/** The letter of the key in lower case, or the one at its place on a keyboard with other letters, such as Greek. */
+export function letterOf({ key, code }: KeyboardEvent): string {
+	const isOtherLetter = /^\p{L}$/u.test(key) && !/\p{Script=Latin}/u.test(key);
+	return (isOtherLetter ? code.replace(/^Key/, '') : key).toLowerCase();
+}
+
 /** Ctrl+A, or Cmd+A on a Mac, which selects all the text of the page. */
 export function isSelectAllKey(event: KeyboardEvent): boolean {
 	return (
-		(event.ctrlKey || event.metaKey) &&
-		!event.shiftKey &&
-		!event.altKey &&
-		event.key.toLowerCase() === 'a'
+		(event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && letterOf(event) === 'a'
 	);
 }
 

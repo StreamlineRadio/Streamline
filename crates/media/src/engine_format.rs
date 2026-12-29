@@ -6,7 +6,7 @@ use crate::ENGINE_SAMPLE_RATE;
 const CHUNK_FRAMES: usize = 1_024;
 
 /// Turns decoded audio into the engine format: 48 kHz interleaved stereo.
-pub(crate) struct ToEngineFormat {
+pub struct ToEngineFormat {
     resampler: Option<Resampling>,
 }
 
@@ -22,14 +22,21 @@ struct Resampling {
 }
 
 impl ToEngineFormat {
-    pub fn new(sample_rate: u32) -> ToEngineFormat {
+    pub(crate) fn new(sample_rate: u32) -> ToEngineFormat {
+        ToEngineFormat::in_chunks_of(CHUNK_FRAMES, sample_rate)
+    }
+
+    /// Takes audio in once there are `chunk_frames` frames of it, so a small chunk gives its sound
+    /// sooner. Below 256 the sound loses treble. A rate that has little in common with 48,000 comes
+    /// out in larger pieces than the chunk, of up to a second.
+    pub fn in_chunks_of(chunk_frames: usize, sample_rate: u32) -> ToEngineFormat {
         if sample_rate == ENGINE_SAMPLE_RATE {
             return ToEngineFormat { resampler: None };
         }
         let resampler = Fft::new(
             sample_rate as usize,
             ENGINE_SAMPLE_RATE as usize,
-            CHUNK_FRAMES,
+            chunk_frames,
             2,
             FixedSync::Input,
         )
@@ -65,7 +72,8 @@ impl ToEngineFormat {
         resampling.input.drain(..2 * offset);
     }
 
-    /// Appends the rest at the end of the file.
+    /// Appends the rest at the end of the audio, so it comes out as long as it went in. Take a new
+    /// one for what comes after that.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
         let Some(resampling) = &mut self.resampler else {
             return;
@@ -162,6 +170,20 @@ mod tests {
     fn engine_rate_stereo_passes_through_unchanged() {
         let samples = sine(ENGINE_SAMPLE_RATE, 440.0, 10_000, 2);
         assert_eq!(convert(ENGINE_SAMPLE_RATE, &samples, 2, 1_152), samples);
+    }
+
+    #[test]
+    fn a_smaller_chunk_gives_the_same_sound_sooner() {
+        let samples = sine(44_100, 1_000.0, 5_000, 2);
+        let mut converter = ToEngineFormat::in_chunks_of(256, 44_100);
+        let mut out = Vec::new();
+
+        converter.push(&samples[..2 * 512], 2, &mut out);
+        assert_eq!(out.len(), 2 * (320 - 160));
+        converter.push(&samples[2 * 512..], 2, &mut out);
+        converter.finish(&mut out);
+
+        assert_eq!(out, convert(44_100, &samples, 2, 1_152));
     }
 
     #[test]

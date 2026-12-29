@@ -262,10 +262,16 @@ impl Node for Crossfader {
     }
 
     fn process(&mut self, inputs: &[Block], output: &mut Block) {
-        self.process_events(&[], inputs, output);
+        self.process_events(0, &[], inputs, output);
     }
 
-    fn process_events(&mut self, events: &[DueEvent], inputs: &[Block], output: &mut Block) {
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         let Some(mut fader) = self.shared.fader.take() else {
             *output = SILENCE;
             return;

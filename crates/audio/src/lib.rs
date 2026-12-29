@@ -22,6 +22,7 @@ pub mod meters;
 pub mod offline;
 mod output_latency;
 pub mod parameter;
+pub mod pipe;
 #[cfg(target_os = "linux")]
 mod pipewire_default;
 pub mod player;

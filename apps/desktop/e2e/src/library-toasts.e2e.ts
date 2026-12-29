@@ -368,6 +368,40 @@ describe('the messages of the library in the app', () => {
 		await closeEveryToast();
 	});
 
+	it('leaves the buttons of the messages where they are when showing one whole makes them scroll', async () => {
+		await showLibraryWithSongs({ width: 380, height: 300 });
+		await closeEveryToast();
+		// A path so long that its whole message is taller than the window.
+		const farAway = path.join(
+			app.dataDir,
+			...['a', 'b', 'c', 'd'].map((letter) => letter.repeat(200)),
+			'missing.wav'
+		);
+		await dropOnList(missing[0]);
+		await waitForToasts(1);
+		await dropOnList(farAway);
+		await waitForToasts(2);
+		const columns = () =>
+			app.ui.executeScript<number[]>(
+				`return [...document.querySelectorAll(arguments[0] + ' button')].map(
+					(button) => button.getBoundingClientRect().x
+				);`,
+				TOASTS
+			);
+		const before = await columns();
+
+		await app.ui.click(`${TOASTS} button[aria-label="Show the whole message"]`);
+
+		const scrolls = await app.ui.executeScript<boolean>(
+			`const stack = document.querySelector(arguments[0] + ' [data-module-toasts] [role="presentation"]');
+			return stack.scrollHeight > stack.clientHeight;`,
+			LIBRARY
+		);
+		assert.equal(scrolls, true, 'the messages scroll');
+		assert.deepEqual(await columns(), before);
+		await closeEveryToast();
+	});
+
 	it('moves nothing in the compact view either, over rows of 24 px', async () => {
 		await showLibraryWithSongs({ width: 380, height: 420 }, '{"compactView":true}');
 		await closeEveryToast();

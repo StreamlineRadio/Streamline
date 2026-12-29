@@ -120,6 +120,19 @@ describe('HostStore', () => {
 		expect(store.state('host', DIALOGS)).toEqual({ open: [] });
 	});
 
+	it('subscribes again when the host says that updates got lost, until it is stopped', () => {
+		const store = new HostStore();
+		const stop = store.stayConnected();
+		expect(storeSubscribe).toHaveBeenCalledOnce();
+
+		window.dispatchEvent(new Event('host-updates-lost'));
+		expect(storeSubscribe).toHaveBeenCalledTimes(2);
+
+		stop();
+		window.dispatchEvent(new Event('host-updates-lost'));
+		expect(storeSubscribe).toHaveBeenCalledTimes(2);
+	});
+
 	it('says so each time it is subscribed again, until nobody asks any more', async () => {
 		const store = new HostStore();
 		await store.connect();

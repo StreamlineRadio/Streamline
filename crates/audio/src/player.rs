@@ -402,6 +402,7 @@ fn ramp_down_gain(index: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, swap_channel};
     use crate::test_decks::{
         new_deck, ramp_block, ramp_sample, ramp_song, render_until_event, render_until_loaded,
@@ -564,7 +565,7 @@ mod tests {
         let event = deck.events().recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
@@ -595,10 +596,9 @@ mod tests {
         player.play();
         render(&mut graph, 3);
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
-        sender.collect();
 
         graph.render();
         assert_eq!(*graph.output(), ramp_block(3 * BLOCK_FRAMES as u64));
@@ -707,7 +707,7 @@ mod tests {
         ));
         graph.render();
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
@@ -1011,7 +1011,7 @@ mod tests {
         player.play();
         graph.render();
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         player.close();
         receiver.swap_in(&mut graph);

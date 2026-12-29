@@ -3,19 +3,18 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use assert_no_alloc::assert_no_alloc;
 use streamline_core::health::EngineReading;
-use streamline_core::logging;
 
 use crate::backend::Backend;
 use crate::block_ring::BlockWriter;
 use crate::clock::ClockState;
+use crate::collector::{Collector, retire_queue};
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::levels::LevelWriter;
-use crate::priority::promote_to_realtime;
+use crate::realtime::RealtimeThread;
 use crate::sink::{OutputSink, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
@@ -67,6 +66,12 @@ pub struct StatsSnapshot {
     pub render_nanos: u64,
     /// Whether the OS granted the render thread real-time priority.
     pub realtime_priority: bool,
+    /// How often real-time code allocated or freed memory, which it must never do. Only debug
+    /// builds look, and only when `assert_no_alloc::AllocDisabler` is the global allocator.
+    pub realtime_violations: u64,
+    /// How often the render thread found the drop collector's queue full. A graph or a device sent
+    /// by then waited for room.
+    pub full_collector_queues: u64,
 }
 
 impl From<StatsSnapshot> for EngineReading {
@@ -101,19 +106,23 @@ impl StatsHandle {
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
+            realtime_violations: self.xruns.realtime_violations(),
+            full_collector_queues: self.xruns.full_collector_queues(),
         }
     }
 }
 
-/// The running render thread. Dropping it stops the thread.
+/// The running render thread, and the collector that frees what it is done with. Dropping it stops
+/// both threads, and frees the graph that played last on the thread that drops it.
 pub struct Engine {
     graphs: GraphSender,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
     sink: Option<SinkControl>,
     sink_counters: Arc<SinkCounters>,
-    running: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// Dropped in this order: nothing goes to the collector once the render thread has stopped.
+    _render_thread: RealtimeThread,
+    _collector: Collector,
 }
 
 impl Engine {
@@ -145,13 +154,16 @@ impl Engine {
         output: Option<BlockWriter>,
         levels: LevelWriter,
     ) -> io::Result<Self> {
-        let (graphs, receiver) = swap_channel();
         let stats = Arc::new(EngineStats::default());
         let xruns = XrunCounters::default();
-        let (sink, sink_feed) = sink_link();
+        let (graph_queue, retired_graphs) = retire_queue(&xruns);
+        let (sink_queue, retired_sinks) = retire_queue(&xruns);
+        let collector = Collector::start([retired_graphs, retired_sinks])?;
+        let (graphs, receiver) = swap_channel(graph_queue);
+        let (sink, sink_feed) = sink_link(sink_queue);
         let sink_counters = sink.counters();
-        let running = Arc::new(AtomicBool::new(true));
-        let render = RenderThread {
+        let render = Render {
+            clock,
             graph: Box::new(graph),
             graphs: receiver,
             output,
@@ -160,29 +172,26 @@ impl Engine {
             stats: stats.clone(),
             xruns: xruns.clone(),
         };
-        let thread_running = running.clone();
-        let thread = thread::Builder::new()
-            .name(RENDER_THREAD.into())
-            .spawn(move || {
-                let priority = promote_to_realtime(RENDER_THREAD);
-                render
-                    .stats
+        let thread_stats = Arc::clone(&stats);
+        let render_thread = RealtimeThread::start(
+            RENDER_THREAD,
+            render,
+            xruns.clone(),
+            move |granted| {
+                thread_stats
                     .realtime_priority
-                    .store(priority.is_some(), Ordering::Relaxed);
-                // Dropped after the guard: dropping them frees memory.
-                let (mut render, mut clock) = (render, clock);
-                // After the priority log above: from here on, a log call panics in debug builds.
-                logging::mark_realtime_thread();
-                assert_no_alloc(|| render.run(&mut clock, &thread_running));
-            })?;
+                    .store(granted, Ordering::Relaxed);
+            },
+            Render::next_block,
+        )?;
         Ok(Self {
             graphs,
             stats,
             xruns,
             sink: Some(sink),
             sink_counters,
-            running,
-            thread: Some(thread),
+            _render_thread: render_thread,
+            _collector: collector,
         })
     }
 
@@ -199,12 +208,6 @@ impl Engine {
     /// thread hasn't taken yet, so this never waits for the render thread.
     pub fn send_graph(&mut self, graph: Graph) {
         self.graphs.send(graph);
-    }
-
-    /// Drops the graphs the render thread has swapped out. Call it now and then from a thread
-    /// that may free memory: the render thread never does.
-    pub fn collect(&mut self) {
-        self.graphs.collect();
     }
 
     /// The handle a device callback records its underruns into. Health reads them with `stats()`.
@@ -227,16 +230,9 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-struct RenderThread {
+/// What the render thread works on.
+struct Render<C> {
+    clock: C,
     graph: Box<Graph>,
     graphs: GraphReceiver,
     output: Option<BlockWriter>,
@@ -246,33 +242,32 @@ struct RenderThread {
     xruns: XrunCounters,
 }
 
-impl RenderThread {
-    fn run(&mut self, clock: &mut impl Clock, running: &AtomicBool) {
-        while running.load(Ordering::Relaxed) {
-            thread::sleep(PER_BLOCK_SLEEP);
-            let due = clock.wait();
-            for _ in 1..due {
-                self.xruns.record_late_block();
-                self.graph.tap_silence();
-                self.deliver(SILENCE);
-            }
-            if due == 0 {
-                continue;
-            }
-            self.graphs.swap_in(&mut self.graph);
-            let started = Instant::now();
-            self.graph.render();
-            let render_nanos = started.elapsed().as_nanos() as u64;
-            self.stats
-                .render_nanos
-                .fetch_add(render_nanos, Ordering::Relaxed);
-            self.deliver(*self.graph.output());
-            for &entry in self.graph.levels() {
-                if self.levels.push(entry) {
-                    self.stats
-                        .fan_out_dropped_levels
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+impl<C: Clock> Render<C> {
+    /// Waits for the clock and renders the block that is due, if there is one.
+    fn next_block(&mut self) {
+        thread::sleep(PER_BLOCK_SLEEP);
+        let due = self.clock.wait();
+        for _ in 1..due {
+            self.xruns.record_late_block();
+            self.graph.tap_silence();
+            self.deliver(SILENCE);
+        }
+        if due == 0 {
+            return;
+        }
+        self.graphs.swap_in(&mut self.graph);
+        let started = Instant::now();
+        self.graph.render();
+        let render_nanos = started.elapsed().as_nanos() as u64;
+        self.stats
+            .render_nanos
+            .fetch_add(render_nanos, Ordering::Relaxed);
+        self.deliver(*self.graph.output());
+        for &entry in self.graph.levels() {
+            if self.levels.push(entry) {
+                self.stats
+                    .fan_out_dropped_levels
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -297,7 +292,7 @@ mod tests {
     use crate::graph::GraphBuilder;
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
     use crate::tap::{TapHandle, tap_ring};
-    use crate::test_nodes::{Constant, constant_graph, drop_flag_graph, filled};
+    use crate::test_nodes::{Constant, constant_graph, drop_flag_graph, filled, freed_on_graph};
     use assert_no_alloc::permit_alloc;
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -408,18 +403,28 @@ mod tests {
     }
 
     #[test]
-    fn a_swapped_out_graph_is_dropped_by_collect() {
-        let old_dropped = Arc::new(AtomicBool::new(false));
-        let (mut engine, ticks, _output) = start(drop_flag_graph(old_dropped.clone()), 8);
+    fn a_swapped_out_graph_is_freed_on_the_collector_thread_without_another_call() {
+        let (freed, freed_on) = mpsc::channel();
+        let (mut engine, ticks, _output) = start(freed_on_graph(freed), 8);
 
         engine.send_graph(constant_graph(0.5));
         ticks.send(1).unwrap();
+
+        let thread_name = freed_on.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(thread_name, "streamline-collector");
+    }
+
+    #[test]
+    fn the_graph_that_plays_when_the_engine_stops_is_freed_by_who_stops_it() {
+        let (freed, freed_on) = mpsc::channel();
+        let (engine, ticks, _output) = start(freed_on_graph(freed), 8);
+        ticks.send(1).unwrap();
         wait_for_blocks(&engine, 1);
-        assert!(!old_dropped.load(Ordering::SeqCst));
 
-        engine.collect();
+        drop(engine);
 
-        assert!(old_dropped.load(Ordering::SeqCst));
+        let this_thread = thread::current().name().unwrap().to_owned();
+        assert_eq!(freed_on.try_recv(), Ok(this_thread));
     }
 
     #[test]

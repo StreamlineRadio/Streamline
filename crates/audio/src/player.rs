@@ -22,7 +22,7 @@ pub const MAX_VOLUME: f64 = 1.412_537_544_622_754_4;
 
 /// A player that stops or closes ramps to silence over 5 ms. That fits in one block, so a graph
 /// change can't cut it.
-const RAMP_DOWN_FRAMES: usize = 240;
+pub(crate) const RAMP_DOWN_FRAMES: usize = 240;
 
 /// The lowest bit of `PlayerState::play`, and one pause or stop in the bits above it.
 const PLAYS: u64 = 1;
@@ -273,10 +273,16 @@ pub struct Player {
 
 impl Node for Player {
     fn process(&mut self, inputs: &[Block], output: &mut Block) {
-        self.process_events(&[], inputs, output);
+        self.process_events(0, &[], inputs, output);
     }
 
-    fn process_events(&mut self, events: &[DueEvent], _inputs: &[Block], output: &mut Block) {
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        events: &[DueEvent],
+        _inputs: &[Block],
+        output: &mut Block,
+    ) {
         *output = SILENCE;
         if self.state.closed.load(Ordering::Relaxed) {
             return;
@@ -638,7 +644,7 @@ impl Fade {
 }
 
 /// The gain of the frame `index` frames into the block in which a player stops or closes.
-fn ramp_down_gain(index: usize) -> f32 {
+pub(crate) fn ramp_down_gain(index: usize) -> f32 {
     (RAMP_DOWN_FRAMES - 1).saturating_sub(index) as f32 / RAMP_DOWN_FRAMES as f32
 }
 

@@ -36,6 +36,7 @@ pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
 pub use cover_art::{CoverArt, CoverArtError, CoverPicture, read_cover_picture};
 pub use cue_points::CuePoints;
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
+pub use engine_format::ToEngineFormat;
 pub use load_error::LoadError;
 pub use loudness::Loudness;
 pub use metadata::{Metadata, read_metadata};

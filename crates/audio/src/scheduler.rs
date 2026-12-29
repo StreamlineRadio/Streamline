@@ -271,7 +271,7 @@ impl Timeline {
             .next_frame
             .store(self.next_frame, Ordering::Release);
         self.take_due_events(first_frame);
-        graph.render_with(&self.due);
+        graph.render_with(first_frame, &self.due);
         let late_events = self
             .due
             .iter()
@@ -357,23 +357,27 @@ mod tests {
     /// Notes the `Stop`s it gets, by their `fade_frames`, and at which engine frame they ran.
     struct Recorder {
         target: TargetId,
-        first_frame: u64,
         ran: Arc<Mutex<Vec<(u64, u32)>>>,
     }
 
     impl Node for Recorder {
         fn process(&mut self, _inputs: &[Block], _output: &mut Block) {}
 
-        fn process_events(&mut self, events: &[DueEvent], _inputs: &[Block], _output: &mut Block) {
+        fn process_events(
+            &mut self,
+            first_frame: u64,
+            events: &[DueEvent],
+            _inputs: &[Block],
+            _output: &mut Block,
+        ) {
             for event in events_for(events, self.target) {
                 let Action::Stop { fade_frames } = event.action else {
                     unreachable!("the tests only schedule stops for it");
                 };
-                let frame = self.first_frame + event.offset as u64;
+                let frame = first_frame + event.offset as u64;
                 self.ran.lock().unwrap().push((frame, fade_frames));
                 event.set_has_run(true);
             }
-            self.first_frame += BLOCK;
         }
     }
 
@@ -394,7 +398,6 @@ mod tests {
             let mut builder = GraphBuilder::new();
             let node = builder.add(Recorder {
                 target,
-                first_frame: 0,
                 ran: Arc::clone(&ran),
             });
             let xruns = XrunCounters::default();

@@ -5,8 +5,11 @@ use crate::ENGINE_SAMPLE_RATE;
 
 const CHUNK_FRAMES: usize = 1_024;
 
+/// 120 dB over full scale. The sums of the resampler stay far below what an `f32` can hold.
+const LOUDEST_SAMPLE: f32 = 1e6;
+
 /// Turns decoded audio into the engine format: 48 kHz interleaved stereo.
-pub(crate) struct ToEngineFormat {
+pub struct ToEngineFormat {
     resampler: Option<Resampling>,
 }
 
@@ -22,14 +25,21 @@ struct Resampling {
 }
 
 impl ToEngineFormat {
-    pub fn new(sample_rate: u32) -> ToEngineFormat {
+    pub(crate) fn new(sample_rate: u32) -> ToEngineFormat {
+        ToEngineFormat::in_chunks_of(CHUNK_FRAMES, sample_rate)
+    }
+
+    /// Takes audio in once there are `chunk_frames` frames of it, so a small chunk gives its sound
+    /// sooner. Below 256 the sound loses treble. A rate that has little in common with 48,000 comes
+    /// out in larger pieces than the chunk, of up to a second.
+    pub fn in_chunks_of(chunk_frames: usize, sample_rate: u32) -> ToEngineFormat {
         if sample_rate == ENGINE_SAMPLE_RATE {
             return ToEngineFormat { resampler: None };
         }
         let resampler = Fft::new(
             sample_rate as usize,
             ENGINE_SAMPLE_RATE as usize,
-            CHUNK_FRAMES,
+            chunk_frames,
             2,
             FixedSync::Input,
         )
@@ -49,13 +59,15 @@ impl ToEngineFormat {
         }
     }
 
-    /// Takes interleaved samples with `channels` channels and appends what is ready to `out`.
+    /// Takes interleaved samples with `channels` channels and appends what is ready to `out`. A sample
+    /// that is not a number, or infinite, becomes silence, and one beyond `LOUDEST_SAMPLE` gets that
+    /// loudness. So what comes out is always a number.
     pub fn push(&mut self, samples: &[f32], channels: usize, out: &mut Vec<f32>) {
         let Some(resampling) = &mut self.resampler else {
-            append_stereo(samples, channels, out);
+            append_playable(samples, channels, out);
             return;
         };
-        append_stereo(samples, channels, &mut resampling.input);
+        append_playable(samples, channels, &mut resampling.input);
         resampling.frames_in += (samples.len() / channels) as u64;
         let chunk_frames = resampling.resampler.input_frames_next();
         let mut offset = 0;
@@ -65,7 +77,8 @@ impl ToEngineFormat {
         resampling.input.drain(..2 * offset);
     }
 
-    /// Appends the rest at the end of the file.
+    /// Appends the rest at the end of the audio, so it comes out as long as it went in. Take a new
+    /// one for what comes after that.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
         let Some(resampling) = &mut self.resampler else {
             return;
@@ -106,6 +119,19 @@ impl Resampling {
         out.extend_from_slice(&self.chunk[2 * skipped..2 * frames_written]);
         self.frames_out += (frames_written - skipped) as u64;
         frames_read
+    }
+}
+
+/// Like `append_stereo`, without the samples that would break the resampler, which panics on them.
+fn append_playable(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+    let start = out.len();
+    append_stereo(samples, channels, out);
+    for sample in &mut out[start..] {
+        *sample = if sample.is_finite() {
+            sample.clamp(-LOUDEST_SAMPLE, LOUDEST_SAMPLE)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -162,6 +188,39 @@ mod tests {
     fn engine_rate_stereo_passes_through_unchanged() {
         let samples = sine(ENGINE_SAMPLE_RATE, 440.0, 10_000, 2);
         assert_eq!(convert(ENGINE_SAMPLE_RATE, &samples, 2, 1_152), samples);
+    }
+
+    #[test]
+    fn a_smaller_chunk_gives_the_same_sound_sooner() {
+        let samples = sine(44_100, 1_000.0, 5_000, 2);
+        let mut converter = ToEngineFormat::in_chunks_of(256, 44_100);
+        let mut out = Vec::new();
+
+        converter.push(&samples[..2 * 512], 2, &mut out);
+        assert_eq!(out.len(), 2 * (320 - 160));
+        converter.push(&samples[2 * 512..], 2, &mut out);
+        converter.finish(&mut out);
+
+        assert_eq!(out, convert(44_100, &samples, 2, 1_152));
+    }
+
+    #[test]
+    fn a_broken_sample_does_not_break_the_ones_after_it() {
+        for sample_rate in [44_100, 45_423, ENGINE_SAMPLE_RATE] {
+            let clean = sine(sample_rate, 1_000.0, 3 * sample_rate as usize, 2);
+            for broken in [f32::NAN, f32::INFINITY, f32::MAX] {
+                let mut samples = clean.clone();
+                samples[2_000..2_006]
+                    .copy_from_slice(&[broken, -broken, -broken, broken, 0.0, 0.0]);
+
+                let heard = convert(sample_rate, &samples, 2, 1_152);
+
+                assert!(heard.iter().all(|sample| sample.is_finite()));
+                let expected = convert(sample_rate, &clean, 2, 1_152);
+                // It takes in up to a second at a time.
+                assert_eq!(heard[4 * 48_000..], expected[4 * 48_000..]);
+            }
+        }
     }
 
     #[test]

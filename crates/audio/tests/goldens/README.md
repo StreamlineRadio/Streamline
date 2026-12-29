@@ -20,6 +20,9 @@ Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit flo
 | `eq.wav`                      | a tone in each band of an EQ: the bands go up or down one after the other, then all back       |
 | `delay.wav`                   | a short tone that a delay with feedback repeats, with a new time and no feedback on the way    |
 | `agc.wav`                     | a loud tone into a fast AGC, whose window starts out empty and whose target rises on the way   |
+| `pipe_late.wav`               | a tone from a pipe that runs dry, goes on with a full stock, and is finished                   |
+| `pipe_changes.wav`            | a pipe that is cleared and goes on with another tone, one that takes over, and a stop          |
+| `pipe_44100_mono.wav`         | 50 ms of a tone from a mono pipe at 44.1 kHz, which comes out as 2,400 frames                  |
 
 The sources are generated in the test, never decoded, so a render does not depend on a deck's read-ahead.
 

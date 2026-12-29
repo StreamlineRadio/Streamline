@@ -34,9 +34,16 @@ pub trait Node: Send {
     /// are none.
     fn process(&mut self, inputs: &[Block], output: &mut Block);
 
-    /// Like `process`, for a node that the scheduler has events for. `events` has the ones of every
-    /// node that are due in this block, in the order they run in.
-    fn process_events(&mut self, _events: &[DueEvent], inputs: &[Block], output: &mut Block) {
+    /// Like `process`, for a node that needs the engine frame that the block starts at, or that the
+    /// scheduler has events for. `events` has the ones of every node that are due in this block, in
+    /// the order they run in.
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         self.process(inputs, output);
     }
 }
@@ -267,12 +274,13 @@ struct TapPoint {
 }
 
 impl Graph {
-    /// Renders a block in which nothing is scheduled. `Timeline::render` renders one on a timeline.
+    /// Renders a block at engine frame 0, in which nothing is scheduled. `Timeline::render` renders one
+    /// on a timeline.
     pub fn render(&mut self) {
-        self.render_with(&[]);
+        self.render_with(0, &[]);
     }
 
-    pub(crate) fn render_with(&mut self, events: &[DueEvent]) {
+    pub(crate) fn render_with(&mut self, first_frame: u64, events: &[DueEvent]) {
         for index in 0..self.nodes.len() {
             let inputs = &mut self.inputs[..self.nodes[index].input_count()];
             inputs.fill(SILENCE);
@@ -288,7 +296,7 @@ impl Graph {
                     }
                 }
             }
-            self.nodes[index].process_events(events, inputs, &mut self.outputs[index]);
+            self.nodes[index].process_events(first_frame, events, inputs, &mut self.outputs[index]);
         }
         for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
             entry.level = BlockLevel::of(&self.outputs[source]);

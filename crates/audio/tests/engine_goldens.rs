@@ -9,6 +9,7 @@
 //! diff in a PR, so the run prints the largest change per file:
 //! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens -- --nocapture`
 
+use std::cell::RefCell;
 use std::env;
 use std::f64::consts::TAU;
 use std::fs;
@@ -24,6 +25,7 @@ use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render, render_on_timeline};
+use streamline_audio::pipe::{OutputFormat, OutputPipe, PipeWriter, Pipes};
 use streamline_audio::scheduler::timeline;
 use streamline_audio::tap::{TapHandle, tap_ring};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
@@ -573,6 +575,115 @@ fn render_agc() -> Rendered {
         Script::new().at(Duration::from_millis(80), || agc.set_target_db(-6.0)),
     )
     .unwrap()
+}
+
+fn pipe_graph(port: &OutputPipe) -> Graph {
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(port.node());
+    builder.compile(output_node).unwrap()
+}
+
+/// Opens a pipe with 20 ms in stock, the least there is.
+fn open_pipe(port: &OutputPipe, sample_rate: u32, channels: usize) -> PipeWriter {
+    let format = OutputFormat {
+        sample_rate,
+        channels,
+        stock: Duration::from_millis(20),
+    };
+    port.open(format).unwrap()
+}
+
+/// Puts these frames of a 48 kHz tone in stock. All of them have to fit.
+fn put_tone(writer: &mut PipeWriter, frequency: f64, frames: Range<u32>) {
+    let samples: Vec<f32> = frames
+        .map(|frame| (TAU * frequency * f64::from(frame) / f64::from(SAMPLE_RATE)).sin() as f32)
+        .flat_map(|sample| [0.4 * sample, 0.2 * sample])
+        .collect();
+    assert!(writer.try_write(&mut &samples[..]).unwrap(), "no room");
+}
+
+/// Starts when the stock is full, runs dry, waits until the stock is full again, and is finished with
+/// less than that in stock.
+fn render_pipe_that_is_late() -> Rendered {
+    let port = Pipes::default().output();
+    let writer = RefCell::new(open_pipe(&port, SAMPLE_RATE, CHANNELS));
+    let put = |frames| put_tone(&mut writer.borrow_mut(), 440.0, frames);
+
+    render(
+        &mut pipe_graph(&port),
+        Duration::from_millis(100),
+        Script::new()
+            .at(Duration::ZERO, || put(0..600))
+            .at(Duration::from_millis(10), || put(600..1_200))
+            .at(Duration::from_millis(50), || put(1_200..1_700))
+            .at(Duration::from_millis(60), || put(1_700..2_200))
+            .at(Duration::from_millis(70), || put(2_200..2_500))
+            .at(Duration::from_millis(75), || {
+                assert!(!writer.borrow_mut().try_finish().unwrap());
+            }),
+    )
+    .unwrap()
+}
+
+/// A jump in the sound, a pipe that takes over, and one that stops.
+fn render_pipe_changes() -> Rendered {
+    let port = Pipes::default().output();
+    let first = RefCell::new(open_pipe(&port, SAMPLE_RATE, CHANNELS));
+    let second = RefCell::new(None);
+    let put = |frequency| put_tone(&mut first.borrow_mut(), frequency, 0..1_100);
+
+    render(
+        &mut pipe_graph(&port),
+        Duration::from_millis(80),
+        Script::new()
+            .at(Duration::ZERO, || put(440.0))
+            .at(Duration::from_millis(10), || first.borrow_mut().clear())
+            .at(Duration::from_millis(20), || put(1_000.0))
+            .at(Duration::from_millis(30), || {
+                let mut writer = open_pipe(&port, SAMPLE_RATE, CHANNELS);
+                put_tone(&mut writer, 330.0, 0..1_100);
+                *second.borrow_mut() = Some(writer);
+            })
+            .at(Duration::from_millis(45), || {
+                second.borrow_mut().take();
+            }),
+    )
+    .unwrap()
+}
+
+/// 50 ms of a tone at 44.1 kHz, in mono, written while there is room.
+fn render_pipe_at_another_rate() -> Rendered {
+    let port = Pipes::default().output();
+    let mut writer = open_pipe(&port, 44_100, 1);
+    let samples: Vec<f32> = (0..2_205)
+        .map(|frame| 0.4 * (TAU * 1_000.0 * f64::from(frame) / 44_100.0).cos() as f32)
+        .collect();
+    let mut rest = &samples[..];
+    let feeds = RefCell::new(|| {
+        if writer.try_write(&mut rest).unwrap() {
+            writer.try_finish().unwrap();
+        }
+    });
+    let script = (0..12).fold(Script::new(), |script, step| {
+        script.at(5 * step * Duration::from_millis(1), || feeds.borrow_mut()())
+    });
+
+    render(&mut pipe_graph(&port), Duration::from_millis(60), script).unwrap()
+}
+
+#[test]
+fn a_pipe_that_is_late_and_goes_on_matches_its_golden() {
+    assert_matches_golden("pipe_late", &render_pipe_that_is_late());
+}
+
+#[test]
+fn a_clear_a_take_over_and_a_stop_of_a_pipe_match_their_golden() {
+    assert_matches_golden("pipe_changes", &render_pipe_changes());
+}
+
+#[test]
+fn a_mono_pipe_at_another_rate_matches_its_golden() {
+    assert_matches_golden("pipe_44100_mono", &render_pipe_at_another_rate());
 }
 
 #[test]

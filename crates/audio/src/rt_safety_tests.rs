@@ -28,6 +28,7 @@ use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
+use crate::pipe::{OutputFormat, Pipes};
 use crate::player::PlayerHandle;
 use crate::realtime::build_output_stream;
 use crate::scheduler::{QUEUE_CAPACITY, timeline};
@@ -407,6 +408,69 @@ fn rendering_into_taps_does_not_allocate_even_when_their_rings_overflow() {
     );
     assert_eq!(reader.dropped_blocks(), 4);
     assert!(reader.pop().is_some());
+}
+
+#[test]
+fn pipes_do_not_allocate_or_free_whatever_happens_to_them() {
+    let pipes = Pipes::default();
+    let (output, input) = (pipes.output(), pipes.input());
+    let pipe_graph = || {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(output.node());
+        let output_node = builder.add(input.node());
+        builder.connect(source, output_node);
+        Box::new(builder.compile(output_node).unwrap())
+    };
+    let mut graph = pipe_graph();
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    let mut allocations = 0;
+    let mut render = |graph: &mut Graph, blocks: usize| {
+        allocations += allocations_in(|| {
+            for _ in 0..blocks {
+                timeline.render(graph);
+            }
+        });
+    };
+    let format = OutputFormat {
+        stock: Duration::from_millis(20),
+        ..OutputFormat::default()
+    };
+    let samples = [0.5; 4 * BLOCK_FRAMES * CHANNELS];
+    let mut frames = [[0.0; CHANNELS]; BLOCK_FRAMES];
+
+    let mut writer = output.open(format).unwrap();
+    let mut reader = input.open(format.stock).unwrap();
+    render(&mut graph, 1);
+    writer.write(&samples).unwrap();
+    // Late, and with a reader that is too slow.
+    render(&mut graph, 10);
+    assert_eq!(writer.underruns(), 1);
+    reader.read(&mut frames).unwrap();
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    writer.clear();
+    render(&mut graph, 1);
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    // Taken over twice, by one that nobody has any more when the render thread lets go of it.
+    let gone_already = output.open(format).unwrap();
+    drop((writer, gone_already));
+    let mut writer = output.open(format).unwrap();
+    drop(reader);
+    drop(input.open(format.stock).unwrap());
+    let _reader = input.open(format.stock).unwrap();
+    render(&mut graph, 1);
+    graph = pipe_graph();
+    writer.write(&samples).unwrap();
+    assert!(!writer.try_finish().unwrap());
+    render(&mut graph, 5);
+    assert!(writer.try_finish().unwrap());
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    drop((writer, output, input));
+    render(&mut graph, 2);
+
+    assert_eq!(allocations, 0);
 }
 
 #[test]

@@ -11,10 +11,17 @@ use tauri::{Manager, Runtime, Window, WindowEvent};
 use super::{DroppedFiles, files_and_folders};
 #[cfg(any(target_os = "macos", test))]
 use crate::lifecycle::MAIN_WINDOW;
+use crate::system_input::held_keys;
 
 impl DroppedFiles {
     /// What the system says about a drag over the main window. It calls the position physical, but
     /// GTK and AppKit have already taken the scale of the screen out, so it is in CSS pixels.
+    ///
+    /// The drop doesn't say which keys are held, and the webview hears of no key while the program
+    /// the files come from holds the drag, so the system is asked. Under Wayland, GDK only hears of
+    /// keys while the window has the focus, and during a drag from another program that program has
+    /// it. Shift then reads as it was when the window lost the focus, which is nearly always up, so
+    /// a drop with Shift held acts like a plain drop.
     pub(super) fn heard(self: &Arc<Self>, event: &DragDropEvent) {
         match event {
             DragDropEvent::Enter { paths, position } => {
@@ -24,7 +31,7 @@ impl DroppedFiles {
             DragDropEvent::Leave => self.left(),
             DragDropEvent::Drop { paths, position } => {
                 let paths = files_and_folders(paths);
-                self.dropped(paths, position.x, position.y, shift_held());
+                self.dropped(paths, position.x, position.y, held_keys().shift);
             }
             _ => {}
         }
@@ -50,29 +57,6 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if let WindowEvent::DragDrop(event) = event {
         window.state::<Arc<DroppedFiles>>().heard(event);
     }
-}
-
-/// Whether Shift is down right now. The drop event doesn't say, and the webview hears of no key
-/// while the program the files come from holds the drag, so the keyboard is asked.
-///
-/// On Wayland, GDK only hears of modifier keys while the window has the keyboard focus, and during
-/// a drag from another program that program has it. Shift then reads as it was when the window
-/// lost the focus, which is nearly always up, so a drop with Shift held acts like a plain drop.
-#[cfg(target_os = "linux")]
-fn shift_held() -> bool {
-    use gtk::gdk::{Display, Keymap, ModifierType};
-
-    gtk::is_initialized_main_thread()
-        && Display::default()
-            .and_then(|display| Keymap::for_display(&display))
-            .is_some_and(|keymap| keymap.modifier_state() & ModifierType::SHIFT_MASK.bits() != 0)
-}
-
-#[cfg(target_os = "macos")]
-fn shift_held() -> bool {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
-
-    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift)
 }
 
 #[cfg(test)]

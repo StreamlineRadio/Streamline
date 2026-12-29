@@ -691,6 +691,18 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		expect(field('Greeting')).toHaveValue('Hey');
 	});
 
+	// The field keeps the focus in the page then, and a browser sends no change event.
+	it('saves what was typed when the user goes to another app', async () => {
+		open({ settings: fields });
+		field('Greeting').focus();
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
+
+		await fireEvent.blur(field('Greeting'));
+
+		expect(field('Greeting')).toHaveFocus();
+		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+	});
+
 	it('saves what was typed when the dialog closes before the field is left', async () => {
 		const { unmount } = open({ settings: fields });
 		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });

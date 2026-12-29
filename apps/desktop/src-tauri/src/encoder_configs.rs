@@ -1,11 +1,12 @@
-//! The encoders the user saved, in the `encoder_configs` table. For now each one is MP3 to
-//! Icecast. A config never holds the password. Its server can change here without the password
+//! The encoders the user saved, in the `encoder_configs` table. The webview only lists and saves
+//! MP3 to Icecast for now; a recording that is in the table can be started. A config never holds the password. Its server can change here without the password
 //! going along: that stays with the server it was saved for (see `streamline_core::secrets`).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use streamline_broadcast::encoders::recording::RecordingConfig;
 use streamline_broadcast::encoders::{
     EncoderError, EncoderFieldError, Encoders, StreamConfig, encoder_config, encoder_field, failed,
     invalid_fields, password_ref,
@@ -23,6 +24,13 @@ pub struct SavedEncoder {
     pub name: String,
     #[serde(flatten)]
     pub config: StreamConfig,
+}
+
+/// What a saved encoder runs with.
+#[derive(Debug, PartialEq)]
+pub enum RunConfig {
+    Stream(StreamConfig),
+    Recording(RecordingConfig),
 }
 
 /// The saved encoders, in the order they were first saved.
@@ -114,10 +122,9 @@ impl EncoderConfigs {
     }
 
     /// The config of the encoder that is saved under this id.
-    pub fn get(&self, encoder_id: &str) -> Result<StreamConfig, EncoderError> {
+    pub fn get(&self, encoder_id: &str) -> Result<RunConfig, EncoderError> {
         let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
-        row.and_then(saved_encoder)
-            .map(|encoder| encoder.config)
+        row.and_then(run_config)
             .ok_or_else(|| failed("no encoder is saved under this id"))
     }
 
@@ -147,7 +154,15 @@ impl EncoderConfigs {
     }
 }
 
-/// None for a row that isn't MP3 to Icecast: the encoders can't run one yet.
+/// None for a row that the encoders can't run yet.
+fn run_config(row: EncoderConfig) -> Option<RunConfig> {
+    if row.kind == "file" {
+        return RecordingConfig::from_row(row).map(RunConfig::Recording);
+    }
+    saved_encoder(row).map(|encoder| RunConfig::Stream(encoder.config))
+}
+
+/// None for a row that isn't MP3 to Icecast: the webview has no dialog for one yet.
 fn saved_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
     if row.kind != "icecast" || row.format != "mp3" {
         return None;

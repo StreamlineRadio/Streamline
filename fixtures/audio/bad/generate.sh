@@ -5,7 +5,7 @@
 #
 #   generate.sh [OUT_DIR]
 #
-# Needs ffmpeg with the adpcm_ms, alac and libopus encoders. Set FFMPEG to pick a binary.
+# Needs ffmpeg with the adpcm_ms and alac encoders. Set FFMPEG to pick a binary.
 
 set -euo pipefail
 
@@ -50,7 +50,3 @@ ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 
 	-c:a adpcm_ms -fflags +bitexact -flags:a +bitexact "$out_dir/adpcm.wav"
 ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 1 \
 	-c:a alac -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/alac.m4a"
-
-# Opus with 6 channels (5.1), which the Opus decoder doesn't take.
-ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.1" -ac 6 \
-	-c:a libopus -b:a 192k -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/opus-5.1.opus"

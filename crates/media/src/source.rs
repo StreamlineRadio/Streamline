@@ -13,16 +13,16 @@ use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
-use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
-use symphonia_adapter_libopus::OpusDecoder;
 
 use crate::adts;
 use crate::end_tags::without_end_tags;
 use crate::hidden_tags::WithoutTags;
+use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::skipped_tag::SkippedTag;
 use crate::vorbis_header::has_normal_codebooks;
@@ -232,23 +232,13 @@ impl Source {
             (0, 0)
         };
         let output_gain = opus_header.as_ref().map_or(1.0, |header| header.gain);
-        let mut decoder_params = codec_params.clone();
-        if is_opus {
-            // The decoder would trim the pre-skip from the first packet it decodes, also when a
-            // seek made that a packet from the middle of the file. It reads the pre-skip from an
-            // Ogg header only, and gets no gain from it.
-            decoder_params.extra_data = None;
-        }
-        let headers = decoder_params.extra_data.as_deref().unwrap_or_default();
-        if decoder_params.codec == CODEC_ID_VORBIS && !has_normal_codebooks(headers) {
+        let headers = codec_params.extra_data.as_deref().unwrap_or_default();
+        if codec_params.codec == CODEC_ID_VORBIS && !has_normal_codebooks(headers) {
             return Err(LoadError::Corrupt);
         }
         let decoder = codecs()
-            .make_audio_decoder(&decoder_params, &AudioDecoderOptions::default())
-            .map_err(|err| match err {
-                SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
-                err => load_error(err),
-            })?;
+            .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+            .map_err(packet_error)?;
         let is_mp3 = codec_params.codec == CODEC_ID_MP3;
         let guessed_mp3_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
@@ -683,12 +673,12 @@ impl OpusHeader {
     }
 }
 
-/// Symphonia's decoders and libopus, which Symphonia lacks.
+/// Symphonia's decoders and one for Opus, which Symphonia lacks.
 fn codecs() -> &'static CodecRegistry {
     static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
         let mut registry = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut registry);
-        registry.register_audio_decoder::<OpusDecoder>();
+        registry.register_audio_decoder::<FrontPairDecoder>();
         registry
     });
     &CODECS
@@ -751,8 +741,63 @@ fn start_reading(
         media = without_end_tags(media, is_flac).map_err(|err| LoadError::Io(err.kind()))?;
     }
     let read_error = ReadError::default();
-    let stream = MediaSourceStream::new(read_error.watch(media), Default::default());
+    let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
+    let mut start = Vec::new();
+    // This stays in the stream's buffer, so the probe doesn't read it from the file again. An error
+    // comes back in the probe.
+    let _ = stream
+        .by_ref()
+        .take(opus::MAX_HEADER_PAGE_BYTES as u64)
+        .read_to_end(&mut start);
+    stream.seek_buffered(0);
+    if let Some(start) = opus::check_first_page(&start).map_err(packet_error)? {
+        let other_start = OtherStart {
+            media: Box::new(stream),
+            start,
+            position: 0,
+        };
+        stream = MediaSourceStream::new(Box::new(other_start), Default::default());
+    }
     Ok((stream, read_error))
+}
+
+/// A file that starts with `start` instead of with as many bytes of its own.
+struct OtherStart {
+    media: Box<dyn MediaSource>,
+    start: Vec<u8>,
+    position: u64,
+}
+
+impl Read for OtherStart {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.media.read(buffer)?;
+        let start = usize::try_from(self.position)
+            .ok()
+            .and_then(|position| self.start.get(position..))
+            .unwrap_or_default();
+        for (byte, other) in buffer[..length].iter_mut().zip(start) {
+            *byte = *other;
+        }
+        self.position += length as u64;
+        Ok(length)
+    }
+}
+
+impl Seek for OtherStart {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.position = self.media.seek(to)?;
+        Ok(self.position)
+    }
+}
+
+impl MediaSource for OtherStart {
+    fn is_seekable(&self) -> bool {
+        self.media.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.media.byte_len()
+    }
 }
 
 /// The first error that reading a file gave. The probe takes a file it can't read for a file it
@@ -1041,7 +1086,12 @@ mod tests {
 
     #[test]
     fn damaged_m4as_neither_panic_nor_hang() {
-        for name in ["aac-faststart.m4a", "aac-moov-end.m4a", "opus.m4a"] {
+        for name in [
+            "aac-faststart.m4a",
+            "aac-moov-end.m4a",
+            "opus.m4a",
+            "surround/5.1.m4a",
+        ] {
             assert_survives_damage(name);
         }
     }
@@ -1053,6 +1103,8 @@ mod tests {
             "vorbis.ogg",
             "opus.opus",
             "opus-mono.opus",
+            "opus-5.1.opus",
+            "surround/discrete.opus",
             "wav.wav",
         ] {
             assert_survives_damage(name);

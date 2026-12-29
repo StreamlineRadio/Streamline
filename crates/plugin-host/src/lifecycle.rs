@@ -17,10 +17,11 @@ use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
+use streamline_core::layouts::{WindowSize, built_in_window_size};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, ModuleId};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
@@ -119,6 +120,9 @@ pub struct ModuleState {
     /// Only of a plugin that runs, and another number each time that it starts. A web UI that was
     /// opened for an earlier run is not for this one.
     pub run: Option<u32>,
+    /// Only of a plugin that runs: the instance behind the window. The windows of a singleton have
+    /// the same one.
+    pub instance_id: Option<String>,
     /// Only of a module that is not installed: its name by language, when it was ever read here.
     pub name: Option<Name>,
 }
@@ -140,8 +144,12 @@ pub enum ModuleStatus {
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
     Crashed,
-    /// It took too long or computed too much, or its start never ended.
+    /// It took too long or computed too much, its start never ended, or its page did not answer.
     Hung,
+    /// Its page asked for more than the app can take.
+    Flooded,
+    /// One of the pages in a window did one of the above, and nothing tells which.
+    Suspected,
     /// The package is not the one that was installed.
     Changed,
     /// The package is gone or damaged, or this version of the app can't run it.
@@ -158,7 +166,7 @@ pub enum StopReason {
     AppTooOld,
 }
 
-/// What the user can switch of a module.
+/// What the user can switch of a module, and what a new window of it takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleSwitch {
@@ -167,6 +175,11 @@ pub struct ModuleSwitch {
     pub enabled: bool,
     /// Its windows are away while it runs on.
     pub hidden: bool,
+    /// By language. A built-in module has none: the app has its name.
+    pub name: Option<Name>,
+    /// Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+    /// load, so there is no window of it to add.
+    pub window_size: Option<WindowSize>,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -238,9 +251,10 @@ enum Load {
 struct Loaded {
     module_id: String,
     module: Module,
+    /// Of a new window. A headless module has none.
+    window_size: Option<WindowSize>,
     brings: Vec<Arc<Description>>,
     requires: Vec<InterfaceId>,
-    is_headless: bool,
     /// All its windows show the same instance.
     is_singleton: bool,
 }
@@ -272,10 +286,14 @@ impl Drop for Task {
 }
 
 impl Loaded {
+    fn is_headless(&self) -> bool {
+        self.window_size.is_none()
+    }
+
     /// The instance that a window shows. A singleton has one for all its windows, and a headless
     /// module has one without a window.
     fn instance_id<'a>(&'a self, window: &'a ModuleWindow) -> &'a str {
-        if self.is_headless || self.is_singleton {
+        if self.is_headless() || self.is_singleton {
             &self.module_id
         } else {
             &window.id
@@ -355,6 +373,7 @@ impl ModuleLifecycle {
                 .field("interface", FieldType::String)
                 .field("otherModule", FieldType::String)
                 .field("run", FieldType::Number)
+                .field("instanceId", FieldType::String)
                 .field("name", FieldType::Json),
         );
         parts.store.register_interface(
@@ -448,6 +467,42 @@ impl ModuleLifecycle {
             let switch = state.switch(&window.module_id);
             self.is_missing(&state, &window.module_id) || switch.enabled && !switch.hidden
         })
+    }
+
+    /// The windows in the layout that show the page of a plugin now.
+    pub fn open_pages(&self) -> Vec<ModuleWindow> {
+        let state = self.lock();
+        let windows = state.windows.iter().filter(|window| {
+            let switch = state.switch(&window.module_id);
+            let instance = state.instances.get(&state.instance_id(&window.id));
+            switch.enabled
+                && !switch.hidden
+                && instance.is_some_and(|instance| instance.status == InstanceStatus::Running)
+        });
+        windows.cloned().collect()
+    }
+
+    /// Ends what runs in these windows because of what a page of it does. It closes its page then,
+    /// and stays that way until the user loads it again.
+    pub fn stop(&self, window_ids: &[String], reason: StopReason) {
+        let mut state = self.lock();
+        for window_id in window_ids {
+            let instance_id = state.instance_id(window_id);
+            let Some(instance) = state.instances.get_mut(&instance_id) else {
+                continue;
+            };
+            if instance.status == InstanceStatus::Running {
+                tracing::warn!(instance_id, ?reason, "the page of a module is closed");
+                instance.status = InstanceStatus::Stopped(reason);
+                self.parts.modules.stop(&instance_id);
+            }
+        }
+        self.publish(&mut state);
+    }
+
+    /// The id of the instance that a window shows, also when it doesn't run.
+    pub fn instance_in(&self, window_id: &str) -> String {
+        self.lock().instance_id(window_id)
     }
 
     /// Starts what is stopped in this window, or the headless module with this id. When its package
@@ -641,7 +696,7 @@ impl ModuleLifecycle {
         let mut wanted: HashMap<String, Arc<Loaded>> = HashMap::new();
         for (module_id, load) in &state.loads {
             if let Load::Ready(loaded) = load
-                && loaded.is_headless
+                && loaded.is_headless()
                 && state.may_run(module_id, module_id)
             {
                 wanted.insert(module_id.clone(), Arc::clone(loaded));
@@ -705,7 +760,7 @@ impl ModuleLifecycle {
         }
         let load = match loaded {
             Ok((loaded, ui_files)) => {
-                if !loaded.is_headless {
+                if !loaded.is_headless() {
                     let module_id = loaded.module_id.parse().expect("it is of a manifest");
                     self.parts.uis.allow(module_id, ui_files);
                 }
@@ -758,7 +813,10 @@ impl ModuleLifecycle {
                 .iter()
                 .map(|requirement| requirement.interface.clone())
                 .collect(),
-            is_headless: manifest.kind == Kind::Headless,
+            window_size: manifest.ui.map(|ui| WindowSize {
+                width: ui.default_size.width,
+                height: ui.default_size.height,
+            }),
             is_singleton: manifest.singleton,
         };
         Ok((loaded, ui_files))
@@ -793,7 +851,9 @@ impl ModuleLifecycle {
             }
         };
         let mut state = self.lock();
-        if let Some(instance) = state.current(&instance_id, run) {
+        if let Some(instance) = state.current(&instance_id, run)
+            && !matches!(instance.status, InstanceStatus::Stopped(_))
+        {
             instance.status = InstanceStatus::Stopped(reason);
             self.parts.modules.stop(&instance_id);
             self.publish(&mut state);
@@ -824,7 +884,7 @@ impl ModuleLifecycle {
             .loads
             .iter()
             .filter_map(|(module_id, load)| match load {
-                Load::Ready(loaded) if loaded.is_headless => Some((
+                Load::Ready(loaded) if loaded.is_headless() => Some((
                     module_id.clone(),
                     self.module_state(state, module_id, module_id),
                 )),
@@ -880,6 +940,7 @@ impl ModuleLifecycle {
             interface,
             other_module,
             run: instance.map(|instance| instance.task.run),
+            instance_id: instance.map(|_| instance_id.to_owned()),
             name: state.names.get(module_id).filter(|_| is_missing).cloned(),
         }
     }
@@ -930,10 +991,16 @@ impl ModuleLifecycle {
             .chain(built_ins)
             .map(|module_id| {
                 let Switch { enabled, hidden } = state.switch(&module_id);
+                let built_in = self.is_built_in(&module_id);
                 let switch = ModuleSwitch {
-                    built_in: self.is_built_in(&module_id),
+                    built_in,
                     enabled,
                     hidden,
+                    name: state.names.get(&module_id).filter(|_| !built_in).cloned(),
+                    window_size: match state.loads.get(&module_id) {
+                        Some(Load::Ready(loaded)) => loaded.window_size,
+                        _ => built_in_window_size(&module_id),
+                    },
                 };
                 (module_id, json!(switch))
             })
@@ -1157,11 +1224,9 @@ mod tests {
             );
             assert_eq!(entry["available"], json!(shown.0 == "running"), "{entry:?}");
             let is_plugin = entry["moduleId"] != json!(DECK);
-            assert_eq!(
-                entry["run"].is_number(),
-                shown.0 == "running" && is_plugin,
-                "{entry:?}"
-            );
+            let has_ui = shown.0 == "running" && is_plugin;
+            assert_eq!(entry["run"].is_number(), has_ui, "{entry:?}");
+            assert_eq!(entry["instanceId"].is_string(), has_ui, "{entry:?}");
             Some(shown)
         }
 
@@ -1199,6 +1264,19 @@ mod tests {
 
         fn switches(&self) -> Value {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
+        }
+
+        fn until_loaded(&self, module_id: &str) {
+            let deadline = Instant::now() + WAIT;
+            while self.switches()[module_id]["windowSize"].is_null() {
+                assert!(Instant::now() < deadline, "{module_id} isn't loaded");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn open_pages(&self) -> Vec<String> {
+            let windows = self.lifecycle.open_pages().into_iter();
+            windows.map(|window| window.id).collect()
         }
 
         fn may_load_the_ui(&self) -> bool {
@@ -1292,6 +1370,11 @@ defaultSize = { width = 480, height = 320 }
         rig.until("a", RUNNING);
         rig.until("b", RUNNING);
         assert!(rig.may_load_the_ui());
+        assert_eq!(rig.lifecycle.instance_in("a"), "a");
+        assert_eq!(
+            rig.entry("a", MODULE_INTERFACE).unwrap()["instanceId"],
+            json!("a")
+        );
         rig.tell("a", "count").unwrap();
         assert_eq!(rig.tell("a", "count"), Ok(json!(2)));
         assert_eq!(rig.tell("b", "count"), Ok(json!(1)), "each has its own");
@@ -1392,6 +1475,58 @@ defaultSize = { width = 480, height = 320 }
         assert_eq!(rig.tell("a", "count"), Ok(json!(1)));
         assert_eq!(rig.tell("b", "count"), Ok(json!(2)), "it ran on");
         assert!(rig.entry("a", NOTES).is_some());
+    }
+
+    #[test]
+    fn a_window_whose_page_is_in_the_way_stays_stopped_until_it_is_loaded_again() {
+        for (reason, shown) in [
+            (StopReason::Hung, "hung"),
+            (StopReason::Flooded, "flooded"),
+            (StopReason::Suspected, "suspected"),
+        ] {
+            let rig = Rig::new();
+            rig.run_jingles(&["a", "b"]);
+
+            rig.lifecycle.stop(&["a".to_owned()], reason);
+
+            rig.assert_is("a", stopped(shown));
+            // The end of the instance is not taken for a crash.
+            rig.assert_that_it_stays("a", stopped(shown));
+            rig.assert_is("b", RUNNING);
+            assert_eq!(rig.open_pages(), ["b"]);
+            rig.lifecycle.load_again("a");
+            rig.until("a", RUNNING);
+            assert_eq!(rig.open_pages(), ["a", "b"]);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn stopping_leaves_what_has_no_page_alone() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.lifecycle.crash("a");
+        rig.until("a", stopped("crashed"));
+
+        let ids = ["a", "gone"].map(str::to_owned);
+        rig.lifecycle.stop(&ids, StopReason::Hung);
+
+        rig.assert_is("a", stopped("crashed"));
+    }
+
+    #[test]
+    fn only_a_plugin_that_the_user_sees_has_an_open_page() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        rig.follow(&[("a", JINGLES), ("deck", DECK), ("gone", "com.alice.other")]);
+        assert_eq!(rig.open_pages(), ["a"]);
+
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        assert!(rig.open_pages().is_empty());
+        rig.lifecycle.set_hidden(JINGLES, false).unwrap();
+        assert_eq!(rig.open_pages(), ["a"]);
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert!(rig.open_pages().is_empty());
     }
 
     #[test]
@@ -1612,10 +1747,21 @@ defaultSize = { width = 480, height = 320 }
         rig.lifecycle.installed([impostor, rig.jingles()]);
         rig.follow(&[("deck", DECK)]);
         rig.until("deck", RUNNING);
-        let switch = |built_in, enabled, hidden| json!({"builtIn": built_in, "enabled": enabled, "hidden": hidden});
+        let deck = |enabled, hidden| {
+            let size = json!({"width": 480, "height": 208});
+            json!({"builtIn": true, "enabled": enabled, "hidden": hidden, "name": null, "windowSize": size})
+        };
+        let jingles = |enabled, hidden| {
+            let (name, size) = (
+                json!({"en": "Jingles"}),
+                json!({"width": 480, "height": 320}),
+            );
+            json!({"builtIn": false, "enabled": enabled, "hidden": hidden, "name": name, "windowSize": size})
+        };
+        rig.until_loaded(JINGLES);
         assert_eq!(
             rig.switches(),
-            json!({DECK: switch(true, true, false), JINGLES: switch(false, true, false)})
+            json!({DECK: deck(true, false), JINGLES: jingles(true, false)})
         );
 
         rig.lifecycle.set_enabled(DECK, false).unwrap();
@@ -1625,12 +1771,32 @@ defaultSize = { width = 480, height = 320 }
         assert!(!rig.lifecycle.is_enabled(DECK));
         assert_eq!(
             rig.switches(),
-            json!({DECK: switch(true, false, false), JINGLES: switch(false, true, true)})
+            json!({DECK: deck(false, false), JINGLES: jingles(true, true)})
         );
         assert_eq!(
             rig.lifecycle.set_enabled("com.alice.gone", false),
             Err(SwitchError::UnknownModule)
         );
+    }
+
+    #[test]
+    fn a_plugin_has_a_size_for_a_new_window_while_its_package_is_loaded() {
+        const LOGGER: &str = "com.alice.logger";
+        let rig = Rig::new();
+        let logger = rig.package(&manifest(LOGGER, "headless", ""), PEER_WASM);
+        let gone = InstalledPackage {
+            id: "com.alice.gone".parse().unwrap(),
+            ..logger.clone()
+        };
+        rig.lifecycle.installed([rig.jingles(), logger, gone]);
+        rig.until_loaded(JINGLES);
+        rig.until(LOGGER, RUNNING);
+
+        assert_eq!(rig.switches()[LOGGER]["windowSize"], Value::Null);
+        assert_eq!(rig.switches()["com.alice.gone"]["windowSize"], Value::Null);
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.switches()[JINGLES]["windowSize"], Value::Null);
+        assert_eq!(rig.switches()[JINGLES]["name"], json!({"en": "Jingles"}));
     }
 
     #[test]
@@ -1685,6 +1851,11 @@ defaultSize = { width = 480, height = 320 }
         rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
         rig.until("a", RUNNING);
         rig.until("b", RUNNING);
+        for window_id in ["a", "b"] {
+            assert_eq!(rig.lifecycle.instance_in(window_id), JINGLES);
+            let shown = rig.entry(window_id, MODULE_INTERFACE).unwrap();
+            assert_eq!(shown["instanceId"], json!(JINGLES));
+        }
         rig.follow(&[("b", JINGLES)]);
         assert_eq!(rig.tell(JINGLES, "count"), Ok(json!(1)));
         rig.follow(&[("a", JINGLES), ("b", JINGLES)]);

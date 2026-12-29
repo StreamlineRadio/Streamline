@@ -21,6 +21,7 @@ mod load_error;
 mod loudness;
 mod metadata;
 mod ogg_comments;
+mod opus;
 mod peaks;
 mod read_gate;
 mod seek_points;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-drag-input"
+description = "Enables the module_drag_input command without any pre-configured scope."
+commands.allow = ["module_drag_input"]
+
+[[permission]]
+identifier = "deny-module-drag-input"
+description = "Denies the module_drag_input command without any pre-configured scope."
+commands.deny = ["module_drag_input"]

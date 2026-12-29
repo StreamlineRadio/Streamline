@@ -78,7 +78,8 @@ use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
-    InstalledPackage, LifecycleParts, ModuleLifecycle, ModuleUis, Modules, UnpackCache, ui_protocol,
+    CompileCache, CompileProgram, InstalledPackage, LifecycleParts, ModuleLifecycle, ModuleUis,
+    Modules, UnpackCache, compile_if_asked, ui_protocol,
 };
 use tauri::Manager;
 
@@ -96,6 +97,7 @@ use crate::window_place::MainWindowPlace;
 static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 fn main() {
+    compile_if_asked();
     let context = tauri::generate_context!();
     #[cfg(debug_assertions)]
     let context = {
@@ -196,13 +198,17 @@ fn main() {
             modules: Arc::clone(&modules),
             uis: Arc::clone(&module_uis),
             built_ins: plugin_discovery::bundled(),
-            cache: Arc::new(UnpackCache::new(paths.plugin_unpack_cache())),
+            unpack_cache: Arc::new(UnpackCache::new(paths.plugin_unpack_cache())),
+            compile_program: CompileProgram::this_app()
+                .expect("the system knows which program runs"),
+            compile_cache: Arc::new(CompileCache::new(paths.plugin_compile_cache())),
             tasks: runtime.handle().clone(),
             db_writer: Arc::clone(&db_writer),
             host_functions: Arc::new(|_| Ok(())),
         },
         &streamline_db::open(&paths.db()).expect("the database opens"),
         &layouts,
+        &window_defaults,
         &paths.plugins(),
     );
     let quit_confirmation = QuitConfirmation::new(Arc::clone(&on_air), Arc::clone(&dialogs));
@@ -389,8 +395,6 @@ fn main() {
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
-            #[cfg(target_os = "macos")]
-            file_drop::on_window_event(window, event);
         })
         .setup(move |app| {
             #[cfg(debug_assertions)]
@@ -462,9 +466,11 @@ fn start_modules(
     parts: LifecycleParts,
     db_reader: &streamline_db::Connection,
     layouts: &Layouts,
+    window_defaults: &WindowDefaults,
     plugins_folder: &Path,
 ) -> Arc<ModuleLifecycle> {
     let modules = ModuleLifecycle::new(parts, db_reader).expect("the module switches load");
+    module_switches::follow_defaults(&modules, window_defaults);
     module_switches::follow_layout(&modules, layouts);
     let installed = InstalledPackage::list(db_reader, plugins_folder)
         .inspect_err(|err| tracing::warn!(%err, "can't read the installed plugins"));
@@ -610,10 +616,18 @@ fn store_epoch() -> u32 {
 mod tests {
     use std::sync::mpsc;
 
+    use streamline_plugin_host::test_hooks;
+
     #[cfg(debug_assertions)]
     use streamline_broadcast::test_host::null_engine;
 
     use super::*;
+
+    /// Compiles in a process of its own, for the tests of the app that load a module.
+    #[test]
+    fn compiles_for_the_other_tests() {
+        test_hooks::compile_if_asked();
+    }
 
     #[test]
     #[cfg(debug_assertions)]

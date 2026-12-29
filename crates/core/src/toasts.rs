@@ -56,7 +56,8 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-    fn countdown_ms(self) -> u32 {
+    /// How long a message of this kind shows, unless it stays until the user does something.
+    pub fn countdown_ms(self) -> u32 {
         match self {
             Self::Success | Self::Info => SHORT_COUNTDOWN_MS,
             Self::Warning | Self::Error => LONG_COUNTDOWN_MS,

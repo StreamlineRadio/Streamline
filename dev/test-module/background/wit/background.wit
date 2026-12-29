@@ -1,0 +1,9 @@
+package test:background@1.0.0;
+
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Does one of the things in `src/lib.rs`, such as `print`, with this text. The answer is a text
+	/// too, and an error comes in its own words.
+	act: func(what: string, text: string) -> result<string, call-error>;
+}

@@ -562,7 +562,8 @@ mod tests {
     use streamline_db::{Error, Writer, folder_entries, pending_imports, song_id};
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
-    use streamline_plugin_host::{Limits, ModuleRuntime};
+    use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
+    use streamline_sdk::{library, state};
     use streamline_test_module::LIBRARIAN_WASM;
     use tempfile::TempDir;
 
@@ -633,7 +634,11 @@ mod tests {
                     .build()
                     .unwrap(),
                 modules,
-                module_runtime: ModuleRuntime::start(Limits::default()),
+                module_runtime: ModuleRuntime::start(
+                    Limits::default(),
+                    test_hooks::compile_program(),
+                    None,
+                ),
                 library,
                 writer,
                 read_gate,
@@ -745,15 +750,31 @@ mod tests {
         fn wait_until_shown(
             &self,
             what: &str,
-            condition: impl Fn(&Map<String, Value>) -> bool,
+            condition: impl Fn(&Value) -> bool,
         ) -> Map<String, Value> {
             let deadline = Instant::now() + WAIT;
             loop {
                 let shown = self.shown();
-                if condition(&shown) {
+                // The first snapshot can still be on its way, and then every field is null.
+                if condition(&Value::Object(shown.clone())) {
                     return shown;
                 }
                 assert!(Instant::now() < deadline, "no {what}: {shown:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Waits until the logic of the plugin got the event with this list. The plugin gets what the
+        /// library sends in more than one go, so an older state can be there before the event is.
+        fn wait_for_event_of(&self, folder_id: &str) -> String {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let events = self.logic("events", Value::Null).unwrap();
+                let events: Vec<String> = serde_json::from_value(events).unwrap();
+                if let Some(event) = events.into_iter().find(|event| event.contains(folder_id)) {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "no event of {folder_id}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1064,6 +1085,40 @@ mod tests {
     }
 
     #[test]
+    fn the_sdk_reads_what_the_library_shows_and_sends() {
+        let shop = Shop::new();
+        shop.logic("follow", Value::Null).unwrap();
+        let pop = shop.library.create_folder(None, "Pop").unwrap();
+        let loud = shop.library.create_folder(Some(&pop), "Loud").unwrap();
+        let song_ids = shop.seed(["Intro".to_owned()]);
+        shop.library.add_entries(&loud, 0, &song_ids).unwrap();
+
+        let shown = shop.wait_until_shown("the folders", |library| {
+            library["folders"][0]["children"][0].is_object()
+        });
+        let shown: library::State = serde_json::from_value(Value::Object(shown)).unwrap();
+        assert_eq!(shown.folders[0].name, "Pop");
+        assert_eq!(shown.folders[0].children[0].id, loud);
+        assert!(shown.revision > 0);
+
+        let event = shop.wait_for_event_of(&loud);
+        let (name, payload) = event.split_once(' ').unwrap();
+        let event = state::Event {
+            source: state::Source {
+                instance: LIBRARY_INSTANCE.to_owned(),
+                interface: LIBRARY_INTERFACE.to_owned(),
+            },
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+        };
+        assert!(matches!(
+            library::Event::read(&event),
+            Some(library::Event::ListsChanged { folder_ids: Some(folder_ids), .. })
+                if folder_ids == [loud]
+        ));
+    }
+
+    #[test]
     fn an_add_without_a_path_or_a_list_that_can_be_used_adds_nothing() {
         let shop = Shop::new();
         let one = shop.copy("flac.flac", "one.flac");
@@ -1128,6 +1183,10 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), MAX_ADDS, "{ids:?}");
         assert!(!ids.contains(&first), "{ids:?}");
+        // As a plugin with the SDK reads it.
+        let imports: Vec<library::Import> =
+            serde_json::from_value(state["imports"].clone()).unwrap();
+        assert!(imports.iter().all(|import| import.state == "waiting"));
         assert!(add(PLUGIN).is_ok());
         drop(release);
     }

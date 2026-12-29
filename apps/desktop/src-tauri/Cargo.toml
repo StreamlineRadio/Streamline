@@ -50,7 +50,25 @@ webkit2gtk = { version = "3", features = ["v2_40"] }
 webkit2gtk-sys = { version = "3", features = ["v2_42"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSDragging",
+    "NSEvent",
+    "NSPasteboard",
+    "NSResponder",
+    "NSView",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSString",
+    "NSURL",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
@@ -60,10 +78,13 @@ windows-core = "0.62"
 [dev-dependencies]
 streamline-broadcast = { path = "../../../crates/broadcast", features = ["test-hooks"] }
 streamline-media = { path = "../../../crates/media", features = ["test-hooks"] }
+streamline-plugin-host = { path = "../../../crates/plugin-host", features = ["test-hooks"] }
+streamline-sdk = { path = "../../../sdk/rust" }
 streamline-test-module = { path = "../../../dev/test-module" }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+zip = { version = "9", default-features = false }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

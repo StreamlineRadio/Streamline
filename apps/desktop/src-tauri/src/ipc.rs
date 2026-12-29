@@ -3,7 +3,7 @@ use std::sync::Arc;
 use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
-use streamline_plugin_host::{ModuleState, ModuleSwitch};
+use streamline_plugin_host::{ModuleMessages, ModuleState, ModuleSwitch};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
@@ -109,6 +109,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::module_commands::module_set_enabled::<R>,
             crate::module_commands::module_set_hidden::<R>,
             crate::module_commands::module_load_again::<R>,
+            crate::module_commands::module_message_close::<R>,
             crate::module_commands::module_opening::<R>,
             crate::secrets::secret_store,
             crate::secrets::secret_server,
@@ -135,6 +136,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<HealthFrame>()
         .typ::<OpenDialog>()
         .typ::<OpenToast>()
+        .typ::<ModuleMessages>()
         .typ::<ModuleState>()
         .typ::<ModuleSwitch>()
 }

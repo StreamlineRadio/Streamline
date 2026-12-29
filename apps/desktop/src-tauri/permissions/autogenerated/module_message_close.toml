@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-message-close"
+description = "Enables the module_message_close command without any pre-configured scope."
+commands.allow = ["module_message_close"]
+
+[[permission]]
+identifier = "deny-module-message-close"
+description = "Denies the module_message_close command without any pre-configured scope."
+commands.deny = ["module_message_close"]

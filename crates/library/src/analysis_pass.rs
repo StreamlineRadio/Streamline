@@ -355,15 +355,19 @@ impl State {
         });
     }
 
-    /// Lets the songs go again that waited for a file that answers now, or for the time to try again.
+    /// Lets the songs go again that waited for a drive that answers now, or for the time to try again.
+    /// A song that hung itself waits for that time too: its read can end just after the limit every
+    /// time, and would start again without end.
     fn let_go(&mut self, now: Instant) {
         let count = self.hanging.len();
         for folder in &mut self.hanging {
             folder.reads.retain(ReadLeftBehind::still_hangs);
         }
         self.hanging.retain(|folder| !folder.reads.is_empty());
-        let answered = self.hanging.len() < count;
-        if answered || self.retry_at.is_some_and(|retry_at| now >= retry_at) {
+        if self.hanging.len() < count {
+            self.lap_needed = true;
+        }
+        if self.retry_at.is_some_and(|retry_at| now >= retry_at) {
             self.set_aside.clear();
             self.retry_at = None;
             self.paused = false;
@@ -648,6 +652,11 @@ mod tests {
         );
     }
 
+    /// Lets the time to try again come now.
+    fn try_again_now(pass: &AnalysisPass) {
+        pass.pass.state().retry_at = Some(Instant::now());
+    }
+
     fn touch(path: &str) {
         let file = File::options().write(true).open(path).unwrap();
         file.set_modified(SystemTime::now() + Duration::from_secs(60))
@@ -893,9 +902,74 @@ mod tests {
         pass.analyze_next(&test.song(&on_drive[0]).unwrap().id);
         thread::sleep(A_WHILE);
         assert_eq!(hangs.load(Ordering::SeqCst), hung, "a deck song hangs too");
+        wait_until(
+            || pass.pass.state().set_aside.len() == hung,
+            "a read that hangs was not left behind",
+        );
 
         drop(answer);
-        wait_until_analysed(&test, &on_drive);
+        let (tried, waited): (Vec<_>, Vec<_>) = on_drive
+            .into_iter()
+            .partition(|path| pass.pass.state().set_aside.contains(path));
+        wait_until_analysed(&test, &waited);
+        assert!(!tried.iter().any(|path| is_analysed(&test, path)));
+        try_again_now(&pass);
+        wait_until_analysed(&test, &tried);
+    }
+
+    #[test]
+    fn a_read_that_always_ends_just_after_the_limit_waits_for_the_next_try() {
+        let test = TestLibrary::new();
+        let paths = add_songs(&test, "a", 4);
+        let slow = PathBuf::from(&paths[1]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let pass = started_with(&test, FAST, {
+            let reads = Arc::clone(&reads);
+            move |analyzer: &mut Analyzer| {
+                analyzer.hang_limit = Duration::from_millis(100);
+                before_each_read(move |path| {
+                    if path == slow {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                    Ok(())
+                })(analyzer);
+            }
+        });
+
+        // The others in its folder go on once it ends.
+        wait_until_analysed(&test, &[&paths[..1], &paths[2..]].concat());
+        thread::sleep(3 * A_WHILE);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        try_again_now(&pass);
+        wait_until(
+            || reads.load(Ordering::SeqCst) == 2,
+            "it was not tried again",
+        );
+    }
+
+    #[test]
+    fn an_answer_of_a_drive_lets_go_only_what_waited_for_it() {
+        let now = Instant::now();
+        let mut state = State {
+            set_aside: HashSet::from(["/media/disk/1.mp3".to_owned()]),
+            retry_at: Some(now + NEVER),
+            paused: true,
+            ..State::default()
+        };
+        let running = Arc::new(());
+        state.add_hanging(Path::new("/mnt/nas/1.mp3"), ReadLeftBehind::of(&running));
+        state.let_go(now);
+        assert!(state.hangs("/mnt/nas/2.mp3") && !state.lap_needed);
+
+        drop(running);
+        state.let_go(now);
+
+        assert!(!state.hangs("/mnt/nas/2.mp3") && state.lap_needed);
+        assert!(state.set_aside.contains("/media/disk/1.mp3") && state.paused);
+        state.let_go(now + NEVER);
+        assert!(state.set_aside.is_empty() && !state.paused);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! The types come from modules, and nothing interrupts the host while it checks a value. So it
 //! prepares the types once, when the module loads, and refuses those that are too large.
 
-use std::collections::HashMap;
+mod wit;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde_json::{Map, Value, json};
@@ -28,6 +30,9 @@ const MAX_TYPE_PARTS: usize = 10_000;
 
 /// The most bytes in the name of a field or a case. Every value that has it comes with a copy.
 const MAX_NAME_BYTES: usize = 100;
+
+/// ADR 0002: what belongs to one module can't go to another.
+const NOT_PLAIN: &str = "it has a type that is not plain data";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PayloadError {
@@ -84,8 +89,9 @@ pub(crate) fn camel_case(name: &str) -> String {
     camel
 }
 
-/// The types of a command.
-#[derive(Debug)]
+/// The types of a command. Two are equal when they have the same types and the same names in them,
+/// in the same order. What the types themselves are called doesn't count.
+#[derive(Debug, PartialEq)]
 pub(crate) struct Signature {
     parameters: Names<Shape>,
     result: Option<Shape>,
@@ -135,20 +141,28 @@ impl Signature {
     }
 
     /// The arguments of a function of a `client` as an object, like `read` takes them, without the
-    /// instance that comes first.
-    pub(crate) fn arguments_for_the_target(&self, arguments: &[Val]) -> Value {
+    /// instance that comes first. Fields without a value are left out: the app may be older than the
+    /// module, and refuses a field that it doesn't know.
+    pub(crate) fn arguments_for_the_app(&self, arguments: &[Val]) -> Value {
         let named = self.parameters.all.iter().zip(arguments).skip(1);
         named
-            .map(|(parameter, argument)| (parameter.json_name.clone(), to_json(argument)))
+            .map(|(parameter, argument)| {
+                let argument = as_json(argument, AbsentField::LeftOut);
+                (parameter.json_name.clone(), argument)
+            })
             .collect()
     }
 
-    /// The result of a command that went well with this value.
-    pub(crate) fn read_result(&self, value: &Value) -> Result<Val, PayloadError> {
+    /// The result of a command that the app did with this value. The app may be newer than the
+    /// module, so an object can have fields that the module doesn't know. It doesn't get those.
+    pub(crate) fn read_result_of_the_app(&self, value: &Value) -> Result<Val, PayloadError> {
         let Some(shape) = &self.result else {
             return Err(wrong("should be nothing"));
         };
-        let mut memory = Memory::new();
+        let mut memory = Memory {
+            skips_unknown_fields: true,
+            ..Memory::new()
+        };
         memory.take(shape.slot())?;
         memory.read(shape, &json!({"ok": value}))
     }
@@ -165,14 +179,14 @@ impl Signature {
 }
 
 /// A type, prepared for all the values that it will be asked about.
-#[derive(Debug)]
-struct Shape {
+#[derive(Debug, PartialEq)]
+pub(crate) struct Shape {
     kind: Kind,
     /// The bytes of a value itself in the memory of a module, without the texts and lists in it.
     size: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Kind {
     Bool,
     S8,
@@ -217,6 +231,25 @@ impl Shape {
         Shape { kind, size }
     }
 
+    /// Whether the value is one of this type, within [`MAX_PAYLOAD_BYTES`].
+    pub(crate) fn check_json(&self, value: &Value) -> Result<(), PayloadError> {
+        let mut memory = Memory::new();
+        memory.take(self.slot())?;
+        memory.read(self, value).map(drop)
+    }
+
+    /// The same for the value of a case, which is null for one without a type.
+    pub(crate) fn check_case_in_json(
+        shape: &Option<Shape>,
+        value: &Value,
+    ) -> Result<(), PayloadError> {
+        match shape {
+            Some(shape) => shape.check_json(value),
+            None if value.is_null() => Ok(()),
+            None => Err(wrong("has no value")),
+        }
+    }
+
     /// The bytes of a value next to others. No type needs more than 8 bytes to start at.
     fn slot(&self) -> usize {
         self.size.next_multiple_of(8)
@@ -228,27 +261,41 @@ fn largest<'a>(cases: impl Iterator<Item = &'a Option<Shape>>) -> usize {
 }
 
 /// Fields, cases or flags, which a value has by their name.
-#[derive(Debug)]
-struct Names<T> {
+#[derive(Debug, PartialEq)]
+pub(crate) struct Names<T> {
     all: Vec<Named<T>>,
     /// The places in `all`, by the name in WIT and by that in JSON.
     by_name: HashMap<String, usize>,
     by_json_name: HashMap<String, usize>,
 }
 
-#[derive(Debug)]
-struct Named<T> {
-    name: String,
-    json_name: String,
-    inside: T,
+#[derive(Debug, PartialEq)]
+pub(crate) struct Named<T> {
+    pub(crate) name: String,
+    pub(crate) json_name: String,
+    pub(crate) inside: T,
+}
+
+impl<T> Default for Names<T> {
+    fn default() -> Self {
+        Names {
+            all: Vec::new(),
+            by_name: HashMap::new(),
+            by_json_name: HashMap::new(),
+        }
+    }
 }
 
 impl<T> Names<T> {
-    fn named(&self, name: &str) -> Option<&Named<T>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Named<T>> {
+        self.all.iter()
+    }
+
+    pub(crate) fn named(&self, name: &str) -> Option<&Named<T>> {
         self.by_name.get(name).map(|place| &self.all[*place])
     }
 
-    fn json_named(&self, json_name: &str) -> Option<&Named<T>> {
+    pub(crate) fn json_named(&self, json_name: &str) -> Option<&Named<T>> {
         self.by_json_name
             .get(json_name)
             .map(|place| &self.all[*place])
@@ -320,8 +367,7 @@ impl TypeReader {
             Type::Flags(flags) => {
                 Kind::Flags(self.names(flags.names().map(|name| (name, ())), |_, ()| Ok(()))?)
             }
-            // ADR 0002: what belongs to one module can't go to another.
-            _ => return Err("it has a type that is not plain data".to_owned()),
+            _ => return Err(NOT_PLAIN.to_owned()),
         }))
     }
 
@@ -329,21 +375,26 @@ impl TypeReader {
         ty.map(|ty| self.shape(ty)).transpose()
     }
 
-    fn names<'a, T, U>(
+    /// Names that are all different, with what is inside each of them.
+    pub(crate) fn names<'a, T, U>(
         &mut self,
         items: impl Iterator<Item = (&'a str, T)>,
         read: impl Fn(&mut Self, T) -> Result<U, String>,
     ) -> Result<Names<U>, String> {
-        let mut names = Names {
-            all: Vec::new(),
-            by_name: HashMap::new(),
-            by_json_name: HashMap::new(),
-        };
+        let mut names = Names::default();
+        let mut taken = HashSet::new();
         for (name, inside) in items {
             self.take_part()?;
             if name.len() > MAX_NAME_BYTES {
                 return Err(format!(
                     "a name in its types is longer than {MAX_NAME_BYTES} bytes"
+                ));
+            }
+            // A component can't have both `is-on` and `ison`, and in JSON `a1` and `a-1` are the same.
+            if !taken.insert(name.replace('-', "").to_ascii_lowercase()) {
+                return Err(format!(
+                    "`{name}` is there twice, or only differs in hyphens and capitals from another \
+                     name"
                 ));
             }
             let item = Named {
@@ -361,14 +412,27 @@ impl TypeReader {
     }
 
     fn take_part(&mut self) -> Result<(), String> {
-        self.parts_left = self.parts_left.checked_sub(1).ok_or_else(|| {
-            format!("the types of its commands have more than {MAX_TYPE_PARTS} parts")
-        })?;
+        self.parts_left = self
+            .parts_left
+            .checked_sub(1)
+            .ok_or_else(|| format!("its types have more than {MAX_TYPE_PARTS} parts"))?;
         Ok(())
     }
 }
 
+/// What an object has of an optional field without a value.
+#[derive(Clone, Copy, PartialEq)]
+enum AbsentField {
+    Null,
+    LeftOut,
+}
+
 pub(crate) fn to_json(value: &Val) -> Value {
+    as_json(value, AbsentField::Null)
+}
+
+fn as_json(value: &Val, absent: AbsentField) -> Value {
+    let to_json = |value: &Val| as_json(value, absent);
     let list = |values: &[Val]| values.iter().map(to_json).collect();
     let tagged =
         |tag: &str, value: &Val| Value::Object(Map::from_iter([(camel_case(tag), to_json(value))]));
@@ -393,6 +457,7 @@ pub(crate) fn to_json(value: &Val) -> Value {
             .collect(),
         Val::Record(fields) => fields
             .iter()
+            .filter(|(_, value)| absent == AbsentField::Null || *value != Val::Option(None))
             .map(|(name, value)| (camel_case(name), to_json(value)))
             .collect(),
         Val::Enum(name) | Val::Variant(name, None) => camel_case(name).into(),
@@ -410,12 +475,15 @@ pub(crate) fn to_json(value: &Val) -> Value {
 /// it takes in a module.
 struct Memory {
     left: usize,
+    /// Whether an object may have fields that its type doesn't have.
+    skips_unknown_fields: bool,
 }
 
 impl Memory {
     fn new() -> Self {
         Memory {
             left: MAX_PAYLOAD_BYTES,
+            skips_unknown_fields: false,
         }
     }
 
@@ -620,6 +688,9 @@ impl Memory {
             };
             values.push((field.name.clone(), value));
         }
+        if self.skips_unknown_fields {
+            return Ok(values);
+        }
         match given.keys().find(|name| fields.json_named(name).is_none()) {
             Some(unknown) => Err(wrong("is not a field that this command knows").inside(unknown)),
             None => Ok(values),
@@ -643,6 +714,24 @@ impl Memory {
             (None, Some(_)) => Err(wrong("has no value").inside(name)),
         }
     }
+}
+
+/// Whether arguments for the app are within [`MAX_PAYLOAD_BYTES`]. The app has no types of WIT to
+/// count them by, so every value counts for 8 bytes next to its texts.
+pub(crate) fn check_size(value: &Value) -> Result<(), PayloadError> {
+    fn take(memory: &mut Memory, value: &Value) -> Result<(), PayloadError> {
+        memory.take(8)?;
+        match value {
+            Value::String(text) => memory.take(text.len()),
+            Value::Array(values) => values.iter().try_for_each(|value| take(memory, value)),
+            Value::Object(fields) => fields.iter().try_for_each(|(name, value)| {
+                memory.take(name.len())?;
+                take(memory, value)
+            }),
+            _ => Ok(()),
+        }
+    }
+    take(&mut Memory::new(), value)
 }
 
 fn whole_number<T: TryFrom<i128>>(value: &Value) -> Result<T, PayloadError> {
@@ -706,10 +795,14 @@ mod tests {
     /// A command with these parameters, each with a type in WAT. The ones that need a name are
     /// `$note`, `$shape`, `$colour`, `$rights` and `$many`, an enum with 2,000 cases.
     fn command(parameters: &[(&str, &str)]) -> ComponentFunc {
-        let parameters: String = parameters
+        let parameters: Vec<_> = parameters
             .iter()
             .map(|(name, ty)| format!("(param \"{name}\" {ty})"))
             .collect();
+        function(&parameters.join(" "))
+    }
+
+    fn function(types: &str) -> ComponentFunc {
         let cases: String = (0..2_000).map(|index| format!("\"c{index}\" ")).collect();
         let wasm = wat::parse_str(format!(
             r#"(component (import "i" (instance
@@ -723,7 +816,7 @@ mod tests {
                 (export "colour" (type $colour (eq $colour')))
                 (type $rights' (flags "may-read" "may-write"))
                 (export "rights" (type $rights (eq $rights')))
-                (export "f" (func {parameters})))))"#
+                (export "f" (func {types})))))"#
         ))
         .unwrap();
         let engine = Engine::default();
@@ -984,6 +1077,63 @@ mod tests {
         for value in [json!(1), json!({}), json!({"ok": 1, "err": "a"})] {
             assert!(problem("(result u8 (error string))", value).contains("the name of a case"));
         }
+    }
+
+    /// The signature of a command of the app that gives this type.
+    fn answers(ty: &str) -> Signature {
+        let types = format!("(param \"it\" u8) (result (result {ty} (error string)))");
+        TypeReader::new().signature(&function(&types)).unwrap()
+    }
+
+    #[test]
+    fn an_answer_of_a_newer_app_has_fields_that_the_module_doesnt_get() {
+        let newer = json!([{"noteId": 1, "pinnedBy": "Bob", "colour": "red"}]);
+        let known = json!({"ok": [{"noteId": 1, "pinnedBy": "Bob"}]});
+        let signature = answers("(list $note)");
+
+        let answer = signature.read_result_of_the_app(&newer).unwrap();
+
+        assert_eq!(to_json(&answer), known);
+        assert_eq!(signature.check_result(&answer), Ok(()));
+        // What it does know has to be there with its type.
+        for wrong in [json!([{"pinnedBy": "Bob"}]), json!([{"noteId": "1"}])] {
+            assert!(signature.read_result_of_the_app(&wrong).is_err());
+        }
+        let long = json!([{"noteId": 1, "pinnedBy": "a".repeat(MAX_PAYLOAD_BYTES)}]);
+        assert_eq!(
+            signature.read_result_of_the_app(&long),
+            Err(PayloadError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn an_older_app_doesnt_hear_of_fields_without_a_value() {
+        let signature = TypeReader::new()
+            .signature(&command(&[
+                ("instance", "string"),
+                ("notes", "(list $note)"),
+            ]))
+            .unwrap();
+        let notes = json!([{"noteId": 1, "pinnedBy": null}, {"noteId": 2, "pinnedBy": "Bob"}]);
+        let arguments = signature.read(&json!({"instance": "a", "notes": notes}));
+
+        let for_the_app = signature.arguments_for_the_app(&arguments.unwrap());
+
+        assert_eq!(
+            for_the_app,
+            json!({"notes": [{"noteId": 1}, {"noteId": 2, "pinnedBy": "Bob"}]})
+        );
+    }
+
+    #[test]
+    fn arguments_for_the_app_that_take_too_much_memory_are_refused() {
+        let text = |length: usize| json!({"it": "a".repeat(length)});
+        // The object, the name and the text itself.
+        let most = MAX_PAYLOAD_BYTES - 18;
+        assert_eq!(check_size(&text(most)), Ok(()));
+        assert_eq!(check_size(&text(most + 1)), Err(PayloadError::TooLarge));
+        let list = json!({"it": vec![0; MAX_PAYLOAD_BYTES / 8]});
+        assert_eq!(check_size(&list), Err(PayloadError::TooLarge));
     }
 
     /// The two ways to count have to agree, whether a value is read from JSON or comes from a

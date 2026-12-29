@@ -1,0 +1,10 @@
+package com-alice:raw@1.0.0;
+
+/// Shows and sends whatever the tests want under `com.alice:playlist@1`, and fails with the error of
+/// the host.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	publish: func(field: string, value: string) -> result<_, call-error>;
+	emit: func(event: string, payload: string) -> result<_, call-error>;
+}

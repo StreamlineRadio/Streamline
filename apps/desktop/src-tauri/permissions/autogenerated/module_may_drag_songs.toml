@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-may-drag-songs"
+description = "Enables the module_may_drag_songs command without any pre-configured scope."
+commands.allow = ["module_may_drag_songs"]
+
+[[permission]]
+identifier = "deny-module-may-drag-songs"
+description = "Denies the module_may_drag_songs command without any pre-configured scope."
+commands.deny = ["module_may_drag_songs"]

@@ -14,7 +14,7 @@ use streamline_core::store::{
 use streamline_plugin_api::Manifest;
 use streamline_plugin_host::{
     CommandError, InstanceState, Limits, Linker, LoadError, MAX_PAYLOAD_BYTES, MAX_STATE_BYTES,
-    Module, ModuleRuntime, Modules,
+    Module, ModuleRuntime, Modules, Sender,
 };
 use streamline_test_module::{PEER_GATE, PEER_WASM};
 use tokio::sync::Semaphore;
@@ -137,7 +137,7 @@ impl Host {
         let manifest = Manifest::parse(manifest).unwrap();
         within_time(
             self.modules
-                .load(&self.runtime, &manifest, wasm, host_functions),
+                .load(&self.runtime, &manifest, &[], wasm, host_functions),
         )
     }
 
@@ -304,6 +304,13 @@ fn a_subscription_to_what_the_manifest_doesnt_have_is_refused() {
     assert_eq!(
         unknown,
         failed(r#"StateError::UnknownInterface("test:notes@2")"#)
+    );
+    let may_read = |interface| host.modules.check_read("reader", interface);
+    assert_eq!(may_read(NOTES), Ok(()));
+    assert_eq!(may_read(BOARD), Err(CommandError::Denied));
+    assert_eq!(
+        host.modules.check_read("nobody", NOTES),
+        Err(CommandError::Unavailable)
     );
     // The app may keep something of its own for an instance.
     host.store.publish("reader", SETTINGS, Map::new()).unwrap();
@@ -576,68 +583,60 @@ fn the_ui_of_an_instance_reads_what_its_module_may_read() {
     let host = Host::new();
     host.start(&["writer"], &host.peer(&[]));
     host.start(&["reader"], &host.peer(&[READ_NOTES]));
+    let follow = |instance_id: &str, interfaces: &[&str]| {
+        let interfaces = interfaces.iter().map(ToString::to_string).collect();
+        let (subscription, _) = host.modules.subscribe(instance_id, interfaces)?;
+        Ok(sources_in_snapshot(&subscription))
+    };
 
-    let sources = |instance_id: &str| notes_in_snapshot(&host.modules.subscribe(instance_id));
-    assert_eq!(sources("writer"), ["writer"]);
-    assert_eq!(sources("reader"), ["reader", "writer"]);
-    assert_eq!(sources("nobody"), [] as [String; 0]);
+    let of_both = [("reader", NOTES), ("writer", NOTES)].map(source);
+    assert_eq!(follow("reader", &[NOTES]), Ok(of_both.into()));
+    assert_eq!(
+        follow("writer", &[NOTES]),
+        Ok(vec![source(("writer", NOTES))])
+    );
+    assert_eq!(follow("reader", &[]), Ok(vec![]));
+    assert_eq!(follow("reader", &[BOARD]), Err(CommandError::Denied));
+    assert_eq!(
+        follow("reader", &[NOTES, SETTINGS]),
+        Err(CommandError::UnknownInterface)
+    );
+    assert_eq!(follow("nobody", &[NOTES]), Err(CommandError::Unavailable));
 }
 
-/// The instances with notes in the snapshot that comes next.
-fn notes_in_snapshot(subscription: &Subscription) -> Vec<String> {
+type Source = (String, String);
+
+fn source((instance, interface): (&str, &str)) -> Source {
+    (instance.to_owned(), interface.to_owned())
+}
+
+/// The instances, with the interface of each, in the snapshot that comes next.
+fn sources_in_snapshot(subscription: &Subscription) -> Vec<Source> {
     let messages = within_time(subscription.messages());
     let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
         panic!("{messages:?} is not a snapshot");
     };
     entries
         .iter()
-        .filter(|entry| entry.interface == NOTES)
-        .map(|entry| entry.instance.clone())
+        .map(|entry| source((&entry.instance, &entry.interface)))
         .collect()
 }
 
-/// The window stays open, and what its module may read can be something else afterwards.
 #[test]
-fn a_ui_reads_no_more_than_the_module_that_runs_now() {
+fn what_a_ui_follows_ends_with_its_instance() {
     let host = Host::new();
-    let may_read = host.peer(&[READ_NOTES]);
-    let may_not = host.peer(&[]);
-    host.start(&["writer"], &may_not);
-    let ui = host.modules.subscribe("reader");
-    let other_ui = host.modules.subscribe("writer");
-    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
-    assert_eq!(notes_in_snapshot(&other_ui), ["writer"]);
-    let publish = |number: usize| {
-        let changes = Map::from_iter([
-            ("number".to_owned(), json!(number)),
-            ("level".to_owned(), json!(number)),
-        ]);
-        host.store.publish("writer", NOTES, changes).unwrap();
+    host.start(&["a", "b"], &host.peer(&[]));
+    let ended = |instance_id| {
+        let (_, instance) = host.modules.subscribe(instance_id, vec![]).unwrap();
+        instance.ended()
     };
+    let (of_a, of_b) = (ended("a"), ended("b"));
 
-    host.start(&["reader"], &may_read);
-    assert_eq!(notes_in_snapshot(&ui), ["reader", "writer"]);
-    publish(1);
-    assert_eq!(within_time(ui.messages()).len(), 1);
-    publish(2);
-    host.start(&["reader"], &may_not);
-    publish(3);
-    assert_eq!(notes_in_snapshot(&ui), ["reader"]);
+    host.modules.stop("a");
 
-    host.start(&["reader"], &may_read);
-    publish(4);
-    assert_eq!(within_time(ui.messages()).len(), 2);
-    publish(5);
-    host.modules.stop("reader");
-    publish(6);
-    assert_eq!(notes_in_snapshot(&ui), [] as [String; 0]);
-    let next = ui.next(Instant::now());
-    let none = within_time(async { tokio::time::timeout(LIVE_INTERVAL * 3, next).await });
-    assert!(none.is_err(), "{none:?}");
-    // The UI of another module saw all of it.
-    let seen = within_time(other_ui.messages());
-    let of_writer = |message: &&StoreMessage| matches!(message, StoreMessage::Patch { instance, .. } if instance == "writer");
-    assert_eq!(seen.iter().filter(of_writer).count(), 6);
+    within_time(of_a);
+    let still_runs = within_time(async { tokio::time::timeout(LIVE_INTERVAL, of_b).await });
+    assert!(still_runs.is_err());
 }
 
 // Commands
@@ -949,10 +948,13 @@ impl Host {
         let sent: Arc<Mutex<Vec<_>>> = Arc::default();
         self.modules.do_commands_of(RELAY, {
             let sent = Arc::clone(&sent);
-            move |instance_id, command, arguments| {
-                let answer = answer(instance_id, &arguments);
-                let command = (instance_id.to_owned(), command.to_owned(), arguments);
-                sent.lock().unwrap().push(command);
+            move |command| {
+                assert_eq!(command.sender.module_id(), "com.alice.notes");
+                let answer = answer(command.instance, &command.arguments);
+                let (instance, name) = (command.instance.to_owned(), command.name.to_owned());
+                sent.lock()
+                    .unwrap()
+                    .push((instance, name, command.arguments));
                 Box::pin(async move { answer })
             }
         });
@@ -989,6 +991,68 @@ fn an_instance_of_the_app_gets_the_commands_of_uis_and_logic_by_the_names_of_the
             ("app".to_owned(), "newest".to_owned(), json!({}))
         ]
     );
+}
+
+type End = fn(&Host);
+
+#[test]
+fn the_app_knows_when_the_instance_that_sent_a_command_ended() {
+    let ends: [(&str, End); 4] = [
+        ("stopped", |host| host.modules.stop("a")),
+        ("started again", |host| host.start(&["a"], &host.peer(&[]))),
+        ("crashed", |host| {
+            let trap = host.modules.send("a", "a", NOTES, "trap", &Value::Null);
+            assert_eq!(within_time(trap), Err(CommandError::Unavailable));
+        }),
+        ("shut down", |host| host.runtime.shutdown()),
+    ];
+    for (how, end) in ends {
+        let host = Host::new();
+        host.start(&["a", "b"], &host.peer(&[]));
+        let senders: Arc<Mutex<Vec<Sender>>> = Arc::default();
+        host.modules.do_commands_of(RELAY, {
+            let senders = Arc::clone(&senders);
+            move |command| {
+                senders.lock().unwrap().push(command.sender);
+                Box::pin(async { Ok(json!("")) })
+            }
+        });
+        let payload = json!({"route": [], "text": ""});
+        within_time(host.modules.send("a", "app", RELAY, "pass", &payload)).unwrap();
+        host.pass("a", &["app"], "").unwrap();
+        host.pass("b", &["app"], "").unwrap();
+        let [from_ui, from_logic, other] = &senders.lock().unwrap()[..] else {
+            panic!("not three commands");
+        };
+        assert!(from_ui.runs() && from_logic.runs() && other.runs());
+
+        end(&host);
+
+        within_time(from_ui.clone().ended());
+        assert!(!from_ui.runs() && !from_logic.runs(), "{how}");
+        assert_eq!(other.runs(), how != "shut down", "{how}");
+    }
+}
+
+#[test]
+fn an_instance_that_is_stopped_doesnt_run_from_that_moment() {
+    let host = Host::new();
+    host.start(&["a"], &host.peer(&[]));
+    let runs = Arc::new(Mutex::new(None));
+    host.modules.do_commands_of(RELAY, {
+        let runs = Arc::clone(&runs);
+        move |command| {
+            *runs.lock().unwrap() = Some(command.sender);
+            Box::pin(async { Ok(json!("")) })
+        }
+    });
+    let payload = json!({"route": [], "text": ""});
+    drop(host.modules.send("a", "app", RELAY, "pass", &payload));
+    let sender = runs.lock().unwrap().take().unwrap();
+
+    host.modules.stop("a");
+
+    assert!(!sender.runs());
 }
 
 #[test]
@@ -1037,6 +1101,7 @@ fn a_refusal_of_the_app_reaches_the_ui_and_the_logic() {
             reason: "playing".to_owned(),
         }),
         "odd" => Ok(json!(1)),
+        "long" => Ok("a".repeat(MAX_PAYLOAD_BYTES).into()),
         _ => Err(CommandError::Unavailable),
     });
     let payload = json!({"route": [], "text": ""});
@@ -1050,6 +1115,10 @@ fn a_refusal_of_the_app_reaches_the_ui_and_the_logic() {
         Err(CommandError::Unavailable)
     );
     assert_eq!(host.pass("a", &["odd"], ""), Err(CommandError::Unsupported));
+    assert_eq!(host.pass("a", &["long"], ""), Err(CommandError::TooLarge));
+    let long = json!({"route": [], "text": "a".repeat(MAX_PAYLOAD_BYTES)});
+    let too_long = host.modules.send("a", "full", RELAY, "pass", &long);
+    assert_eq!(within_time(too_long), Err(CommandError::TooLarge));
     assert_eq!(
         host.pass("a", &["grow", "full"], ""),
         Err(CommandError::TooLarge)

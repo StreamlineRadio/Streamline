@@ -5,13 +5,14 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use streamline_encode::StreamTags;
 use streamline_stream::{IcecastConfig, StreamError, send_titles};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::support::{PASSWORD, eventually, icecast_config};
+use crate::support::{PASSWORD, eventually, icecast_config, title};
 
 const REQUEST_LINE_START: &str = "GET /admin/metadata?mode=updinfo&mount=%2Flive&song=";
 const REQUEST_LINE_END: &str = "&charset=UTF-8 HTTP/1.1";
@@ -137,15 +138,18 @@ async fn serve(mut socket: TcpStream, answer: Answer, requests: Arc<Mutex<Vec<Re
 
 type Sending = JoinHandle<Result<(), StreamError>>;
 
-fn send_titles_to(server: &MetadataServer, first_title: &str) -> (watch::Sender<String>, Sending) {
+fn send_titles_to(
+    server: &MetadataServer,
+    first_title: &str,
+) -> (watch::Sender<StreamTags>, Sending) {
     send_titles_with(icecast_config(server.port, "/live", PASSWORD), first_title)
 }
 
 fn send_titles_with(
     icecast_config: IcecastConfig,
     first_title: &str,
-) -> (watch::Sender<String>, Sending) {
-    let (titles, mut receiver) = watch::channel(first_title.to_owned());
+) -> (watch::Sender<StreamTags>, Sending) {
+    let (titles, mut receiver) = watch::channel(title(first_title));
     let sending = tokio::spawn(async move { send_titles(&icecast_config, &mut receiver).await });
     (titles, sending)
 }
@@ -341,8 +345,8 @@ async fn a_second_title_waits_for_its_turn_and_is_the_newest_title() {
     let (titles, _sending) = send_titles_to(&server, "one");
     drop(server.first_request().await);
 
-    titles.send("two".to_owned()).unwrap();
-    titles.send("three".to_owned()).unwrap();
+    titles.send(title("two")).unwrap();
+    titles.send(title("three")).unwrap();
 
     eventually("the second request", || server.requests().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;

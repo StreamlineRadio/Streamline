@@ -5,19 +5,27 @@ import type { Position } from './types';
 /** How far the pointer goes from where it went down on a row before that is a drag and not a click. */
 export const DRAG_THRESHOLD = 4;
 
+/** What is held during a drag. `add` is Ctrl, or Option on a Mac: the songs are added where they land instead of moved. */
+export interface DragKeys {
+	shift: boolean;
+	add: boolean;
+}
+
+const keysOf = (event: { shiftKey: boolean; ctrlKey: boolean; altKey: boolean }): DragKeys => ({
+	shift: event.shiftKey,
+	add: event.ctrlKey || event.altKey
+});
+
 export interface RowDragHandlers {
 	/**
 	 * The pointer went `DRAG_THRESHOLD` pixels from `origin`, where it went down. Returns false
 	 * when the row there can't be dragged.
 	 */
 	begin(origin: Position): boolean;
-	move(at: Position): void;
-	/**
-	 * The pointer was let go at `at`. `add` is set when Ctrl, or Option on a Mac, was held: the songs
-	 * are then added where they land instead of moved.
-	 */
-	drop(at: Position, keys: { add: boolean }): void;
-	/** The user pressed Escape. */
+	move(at: Position, keys: DragKeys): void;
+	/** The pointer was let go at `at`. */
+	drop(at: Position, keys: DragKeys): void;
+	/** The user pressed Escape, the pointer got lost or the rows went away. */
 	cancel(): void;
 }
 
@@ -40,14 +48,19 @@ export function dragRows(
 			dragging = false;
 			stopInteraction = undefined;
 			window.removeEventListener('keydown', cancelOnEscape, true);
+			window.removeEventListener('pointercancel', cancel, true);
 		};
+
+		function cancel() {
+			stopInteraction?.();
+			finish();
+			handlers.cancel();
+		}
 
 		function cancelOnEscape(event: KeyboardEvent) {
 			if (event.key !== 'Escape' || !dragging) return;
 			event.stopPropagation();
-			stopInteraction?.();
-			finish();
-			handlers.cancel();
+			cancel();
 		}
 
 		const interactable = interact(element)
@@ -72,20 +85,22 @@ export function dragRows(
 							}
 							dragging = true;
 							window.addEventListener('keydown', cancelOnEscape, true);
+							// interact.js ends a drag that lost its pointer like one that was let go.
+							window.addEventListener('pointercancel', cancel, true);
 						}
-						handlers.move(at);
+						handlers.move(at, keysOf(event));
 					},
 					end(event) {
 						const wasDragging = dragging;
 						finish();
 						if (!wasDragging) return;
-						const add = Boolean(event.ctrlKey || event.altKey);
-						handlers.drop({ x: event.client.x, y: event.client.y }, { add });
+						handlers.drop({ x: event.client.x, y: event.client.y }, keysOf(event));
 					}
 				}
 			});
 
 		return () => {
+			if (dragging) cancel();
 			finish();
 			interactable.unset();
 		};

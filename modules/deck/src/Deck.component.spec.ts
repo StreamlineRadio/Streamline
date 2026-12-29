@@ -47,6 +47,7 @@ const remaining = () => screen.getByTestId('deck-remaining');
 describe('Deck', () => {
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 	});
 
 	it('asks for a song while it is empty, and has nothing to play, stop, eject, fade or seek', () => {
@@ -133,18 +134,40 @@ describe('Deck', () => {
 		expect(remaining()).toHaveTextContent('-3:00.0');
 	});
 
-	it('fades out a playing song, and only a playing one', async () => {
-		const { onfadeout, rerender } = renderDeck({ ...loaded, isPlaying: true });
+	it('fades out a playing song and a paused one', async () => {
+		for (const deck of [{ ...loaded, isPlaying: true }, loaded]) {
+			const { onfadeout, unmount } = renderDeck(deck);
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
-		expect(onfadeout).toHaveBeenCalledOnce();
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
 
-		await rerender({ deck: loaded });
-		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			expect(onfadeout).toHaveBeenCalledOnce();
+			unmount();
+		}
+	});
+
+	it('cancels the first load with Eject, and has nothing to stop', async () => {
+		const { oneject } = renderDeck({ ...empty, loadingFile: 'slow.mp3' });
+		const eject = screen.getByRole('button', { name: 'Eject' });
+		expect(eject).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
+
+		await fireEvent.click(eject);
+
+		expect(oneject).toHaveBeenCalledOnce();
 	});
 
 	describe('a control that turns off while it has the focus', () => {
 		const playing = { ...loaded, isPlaying: true };
+
+		it('leaves the focus in the deck: Eject of a load it cancels', async () => {
+			const { container, rerender } = renderDeck({ ...empty, loadingFile: 'slow.mp3' });
+			screen.getByRole('button', { name: 'Eject' }).focus();
+
+			await rerender({ deck: empty });
+
+			expect(container.firstElementChild).toHaveFocus();
+		});
 
 		it.each(['Play', 'Stop', 'Eject'])(
 			'leaves the focus in the deck: %s of a deck that is emptied',
@@ -887,6 +910,50 @@ describe('Deck', () => {
 			expect(remaining()).toHaveTextContent('-0:02.0');
 		});
 
+		/** A paused song has yet to start when the fade is asked for. The deck says so a moment later. */
+		async function startPausedFade() {
+			vi.useFakeTimers();
+			const rendered = renderDeck(loaded);
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			return rendered;
+		}
+
+		const started: DeckState = { ...playing, startedAt: 2000 };
+
+		it('counts the fade of a paused song down from the click, before and after it plays', async () => {
+			const { rerender } = await startPausedFade();
+
+			expect(remaining()).toHaveTextContent('-0:03.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			await pass(200);
+			await rerender({ deck: { ...loaded, volume: 0.5 } });
+			await rerender({ deck: started });
+			await pass(800);
+
+			expect(remaining()).toHaveTextContent('-0:02.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+		});
+
+		it('shows the time left in the song again when the fade of a paused song is paused', async () => {
+			const { rerender } = await startPausedFade();
+			await rerender({ deck: started });
+			await pass(1000);
+
+			await rerender({ deck: { ...loaded, startedAt: 2000 } });
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
+		it('gives a paused song its time left back when the deck never starts it', async () => {
+			await startPausedFade();
+
+			await pass(4000);
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
 		it('shows the time left in the song again when a pause drops the fade', async () => {
 			const { rerender } = await startFade();
 			await pass(1000);
@@ -1189,6 +1256,21 @@ describe('Deck', () => {
 			}
 
 			expect(nextLine()).toHaveTextContent('Loading next: next.mp3');
+		});
+
+		it('says it in place of the artist in a deck too narrow for one more line', async () => {
+			vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(126);
+			const { rerender } = renderLoading({ ...playing, loadingFile: 'next.mp3' });
+			const artist = screen.getByTestId('deck-artist');
+			expect(artist).toHaveTextContent('The Artist');
+
+			await pass(500);
+			expect(artist.textContent?.trim()).toBe('Loading next: next.mp3');
+			expect(artist).toContainElement(screen.getByTestId('deck-spinner'));
+			expect(nextLine().textContent).toBe('\u00a0');
+
+			await rerender({ deck: playing });
+			expect(artist.textContent?.trim()).toBe('The Artist');
 		});
 
 		it('keeps its line while nothing loads, so the deck keeps its height when it comes and goes', () => {

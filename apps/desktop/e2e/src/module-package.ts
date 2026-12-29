@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import path from 'node:path';
 import { crc32 } from 'node:zlib';
 
 const LOCAL_FILE = 0x04034b50;
@@ -14,12 +15,18 @@ const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0
 
 /**
  * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
- * control the instances of the interfaces in `controls`.
+ * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
+ * and with their description, which can't have commands because the logic has none. With
+ * `isSingleton` one instance is behind all its windows.
  */
 export const packModule = (
 	moduleId: string,
 	ui: Record<string, string>,
-	controls: string[] = []
+	{
+		controls = [],
+		brings = {},
+		isSingleton = false
+	}: { controls?: string[]; brings?: Record<string, string>; isSingleton?: boolean } = {}
 ): Buffer => {
 	const requires = controls.map(
 		(name) => `
@@ -34,15 +41,50 @@ version = "1.0.0"
 author = "E2E"
 hostApi = "^1.0.0"
 kind = "window"
+singleton = ${isSingleton}
+implements = ${JSON.stringify(Object.keys(brings))}
 
 [ui]
 defaultSize = { width = 480, height = 320 }
 ${requires.join('')}`;
-	const files = Object.entries<string | Buffer>({
+	return pack({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
-		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]))
+		...Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content])),
+		...Object.fromEntries(
+			Object.values(brings).map((text, index) => [`interfaces/${index}.wit`, text])
+		)
 	});
+};
+
+/**
+ * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. It
+ * can get another id, and leave out one of its files.
+ */
+export const packExample = (
+	name: string,
+	{ moduleId, without }: { moduleId?: string; without?: string } = {}
+): Buffer => {
+	const example = path.resolve(import.meta.dirname, '../../../../sdk/examples', name);
+	const built = path.join(example, 'dist');
+	const names = readdirSync(built, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
+	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
+	const files: Record<string, string | Buffer> = {
+		...Object.fromEntries(
+			names.map((file) => [file.replaceAll(path.sep, '/'), readFileSync(path.join(built, file))])
+		),
+		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
+		'logic.wasm': EMPTY_COMPONENT
+	};
+	if (without) delete files[without];
+	return pack(files);
+};
+
+/** A zip that stores the files as they are. */
+const pack = (named: Record<string, string | Buffer>): Buffer => {
+	const files = Object.entries(named);
 	const contents: Buffer[] = [];
 	const directory: Buffer[] = [];
 	let offset = 0;

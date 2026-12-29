@@ -22,7 +22,9 @@ use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::{MasterHandle, add_master_bus};
-use streamline_audio::meters::{level_publisher, meter_instance, meter_publisher};
+use streamline_audio::meters::{
+    deck_level_publisher, master_level_publisher, meter_instance, meter_publisher,
+};
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
@@ -471,7 +473,7 @@ impl AudioEngine {
             player.instance.clone(),
             player.player.playhead(Arc::clone(&self.clock)),
         );
-        let mut level = level_publisher(
+        let mut level = deck_level_publisher(
             Arc::clone(&self.store),
             player.instance.clone(),
             player.node,
@@ -582,6 +584,20 @@ impl AudioEngine {
     /// stays what it was.
     pub fn set_output_enabled(&self, enabled: bool) {
         self.output_volume.silence(!enabled);
+    }
+
+    /// Whether an output device is open, so this computer plays what the app plays. While a device
+    /// opens that can't be told without waiting for it, and this says yes.
+    pub fn may_have_open_output(&self) -> bool {
+        self.try_lock().is_none_or(|parts| {
+            parts
+                .as_ref()
+                .is_some_and(|parts| parts.local_output.is_open())
+        })
+    }
+
+    pub fn is_output_enabled(&self) -> bool {
+        !self.output_volume.is_silenced()
     }
 
     /// Lets the Local Output follow the clock and the volume. Skips the look while a device opens,
@@ -733,15 +749,21 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
-    /// The engine's counters, for dev-inspect's `stats`.
+    /// The engine's clock and counters, for dev-inspect's `stats`.
     #[cfg(debug_assertions)]
     pub fn stats(&self) -> serde_json::Value {
+        use streamline_audio::clock::ClockSource;
+
         let stats = self.stats.snapshot();
         let output_device = self
             .lock()
             .as_ref()
             .and_then(|parts| parts.sink.device_id().map(str::to_owned));
         serde_json::json!({
+            "clock": match self.clock.source() {
+                ClockSource::Device => "device",
+                ClockSource::Timer => "timer",
+            },
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
             "lateEvents": stats.late_events,
@@ -756,7 +778,21 @@ impl AudioEngine {
             "realtimeViolations": stats.realtime_violations,
             "fullCollectorQueues": stats.full_collector_queues,
             "outputDevice": output_device,
+            "outputEnabled": self.is_output_enabled(),
         })
+    }
+
+    /// Shows `device_id` as the open output on the null backend, which has no devices, for
+    /// dev-inspect's `open_fake_device` and the tests. Nothing plays on it.
+    #[cfg(debug_assertions)]
+    pub fn open_fake_device(&self, device_id: &str) -> Result<(), String> {
+        if self.backend != Backend::Null {
+            return Err("only the null backend takes a fake device".to_owned());
+        }
+        let mut parts = self.lock();
+        let parts = parts.as_mut().ok_or(STOPPED)?;
+        parts.local_output.opened(device_id, device_id);
+        Ok(())
     }
 
     /// Makes the output device fail like an unplugged one, for dev-inspect's `drop_device`. An id
@@ -830,9 +866,11 @@ fn start_fan_out(
     publishers: &PlayerPublishers,
 ) -> io::Result<(FanOut, LevelWriter)> {
     let mut meters = meter_publisher(Arc::clone(store));
+    let mut master_level = master_level_publisher(Arc::clone(store));
     let publishers = Arc::clone(publishers);
     FanOut::start(move |entries| {
         meters(entries);
+        master_level(entries);
         for (_, publish) in lock_publishers(&publishers).iter_mut() {
             publish(entries);
         }
@@ -1106,6 +1144,23 @@ mod tests {
         audio_engine.check_output(Instant::now());
 
         assert_eq!(output_state(&host.store)["volume"], 0.25);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_output_may_be_open_while_it_shows_a_device_and_while_one_opens() {
+        let host = host();
+        let audio_engine = engine_with_a_gone_device(&host, Instant::now());
+        assert!(!audio_engine.may_have_open_output(), "its device is gone");
+
+        let opening = audio_engine.lock();
+        assert!(audio_engine.may_have_open_output(), "a device opens");
+        drop(opening);
+        audio_engine.open_fake_device("speakers").unwrap();
+
+        assert!(audio_engine.may_have_open_output());
+        audio_engine.stop();
+        assert!(!audio_engine.may_have_open_output());
     }
 
     /// A pick holds the parts for as long as the device takes to open.

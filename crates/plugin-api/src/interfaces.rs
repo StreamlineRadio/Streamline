@@ -1,5 +1,6 @@
 //! The interfaces that the app has for modules. `docs/plugins/interfaces.md` says what every
-//! command, field and event means, and the types of the commands are in `wit/interfaces`.
+//! command, field and event means, and their types are in `wit/interfaces`. A test compares those
+//! with what is here.
 //!
 //! Within a major version they only grow: a command keeps its parameters and its result, a field
 //! keeps its type, and none of them goes away.
@@ -10,9 +11,23 @@ use crate::{FieldType, InterfaceId, InterfaceSchema};
 pub const DECK: &str = "streamline:deck@1";
 /// Has a title for the listeners.
 pub const NOW_PLAYING_SOURCE: &str = "streamline:now-playing-source@1";
+/// The songs of the user, in lists.
+pub const LIBRARY: &str = "streamline:library@1";
+/// The one instance of [`LIBRARY`].
+pub const LIBRARY_INSTANCE: &str = "library";
+/// The mix of everything that plays, which goes to the listeners.
+pub const MASTER: &str = "streamline:master@1";
+/// The one instance of [`MASTER`].
+pub const MASTER_INSTANCE: &str = "master";
 
-pub fn all() -> [(InterfaceId, InterfaceSchema); 2] {
-    [(DECK, deck()), (NOW_PLAYING_SOURCE, now_playing_source())].map(|(name, schema)| {
+pub fn all() -> [(InterfaceId, InterfaceSchema); 4] {
+    [
+        (DECK, deck()),
+        (NOW_PLAYING_SOURCE, now_playing_source()),
+        (LIBRARY, library()),
+        (MASTER, master()),
+    ]
+    .map(|(name, schema)| {
         (
             name.parse().expect("it is the name of an interface"),
             schema,
@@ -56,4 +71,25 @@ pub fn now_playing_source() -> InterfaceSchema {
         .field("isPlaying", FieldType::Bool)
         .field("lastStartedAt", FieldType::Number)
         .field("sendMetadata", FieldType::Bool)
+}
+
+pub fn library() -> InterfaceSchema {
+    InterfaceSchema::new()
+        .command("readList")
+        .command("findSongs")
+        .command("addFiles")
+        .command("stopAdding")
+        .command("removeSongs")
+        .command("deleteFiles")
+        .field("folders", FieldType::Json)
+        .field("revision", FieldType::Number)
+        .field("undoSortFolderId", FieldType::String)
+        .field("undoFolders", FieldType::String)
+        .field("undoSongs", FieldType::String)
+        .field("imports", FieldType::Json)
+        .event("listsChanged")
+}
+
+pub fn master() -> InterfaceSchema {
+    InterfaceSchema::new().live_field("level", FieldType::Json)
 }

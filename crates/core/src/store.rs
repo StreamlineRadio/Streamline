@@ -341,19 +341,6 @@ impl Store {
         Subscription { queue }
     }
 
-    /// Has a subscription start over with a snapshot, because its `sees` gives other answers now.
-    /// What waited for it is gone.
-    pub fn start_over(&self, subscription: &SubscriptionHandle) {
-        if let Some(queue) = subscription.0.upgrade() {
-            let inner = self.lock();
-            let mut pending = queue.lock();
-            let snapshot = inner.snapshot(self.epoch, pending.seq, &queue.sees);
-            pending.start_over(snapshot);
-            drop(pending);
-            queue.messages_ready.notify_one();
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -531,19 +518,6 @@ impl Subscription {
             },
         };
         (!update.messages.is_empty() || !update.live.is_empty()).then_some(update)
-    }
-
-    /// To have the store do something with the subscription without keeping it.
-    pub fn handle(&self) -> SubscriptionHandle {
-        SubscriptionHandle(Arc::downgrade(&self.queue))
-    }
-}
-
-pub struct SubscriptionHandle(Weak<SubscriberQueue>);
-
-impl SubscriptionHandle {
-    pub fn is_subscribed(&self) -> bool {
-        self.0.strong_count() > 0
     }
 }
 
@@ -1025,49 +999,6 @@ mod tests {
         assert!(Instant::now() >= live_from);
         // So live values come 30 times a second at most.
         assert!(LIVE_INTERVAL >= Duration::from_secs(1) / 30);
-    }
-
-    #[test]
-    fn a_subscription_that_starts_over_gets_a_snapshot_of_what_it_sees_now() {
-        let store = deck_store();
-        let sees_all = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let subscription = store.subscribe_to(QUEUE_CAPACITY, {
-            let sees_all = Arc::clone(&sees_all);
-            move |instance, _| {
-                instance == "deck-a" || sees_all.load(std::sync::atomic::Ordering::Relaxed)
-            }
-        });
-        let publish = |deck: &str| {
-            store
-                .publish(deck, DECK, changes(json!({"volume": 1, "position": 1})))
-                .unwrap();
-        };
-        publish("deck-a");
-        publish("deck-b");
-
-        sees_all.store(false, std::sync::atomic::Ordering::Relaxed);
-        store.start_over(&subscription.handle());
-        publish("deck-b");
-        publish("deck-a");
-
-        let messages = drain(&subscription);
-        let mut mirror = StoreMirror::default();
-        for message in &messages {
-            mirror.apply(message).unwrap();
-        }
-        assert!(matches!(
-            messages[..],
-            [StoreMessage::Snapshot { .. }, StoreMessage::Patch { .. }]
-        ));
-        assert_eq!(mirror.state("deck-b", DECK), None);
-        let live = next_live(&subscription);
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].instance, "deck-a");
-
-        let handle = subscription.handle();
-        drop(subscription);
-        assert!(!handle.is_subscribed());
-        store.start_over(&handle);
     }
 
     #[test]

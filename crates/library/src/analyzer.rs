@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
 use streamline_core::priority::lower_to_lowest;
-use streamline_db::songs::{self, Song};
+use streamline_db::songs::{self, Song, SongAnalysis};
 use streamline_db::{Connection, Error, Writer, song_id};
 use streamline_media::{Analysis, AnalysisError, LoadError, ReadGate};
 
@@ -49,9 +49,9 @@ pub enum AnalyzeError {
 }
 
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
-/// under the song id, and the song row records that it is done. For a file that can't be decoded
-/// the row records that instead, and no pass reads it again. A file that can't be read is tried
-/// again.
+/// under the song id, and its loudness and cue points, which go in the song row. For a file that
+/// can't be decoded the row records that instead, and no pass reads it again. A file that can't be
+/// read is tried again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind.
@@ -322,16 +322,27 @@ impl Analyzer {
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
-        self.record(song, cancel)
+        self.record(song, &analysis, cancel)
     }
 
-    /// Writes that the song is analysed, and returns once that is committed. A song whose file
-    /// changed meanwhile has a new id by now, so nothing is written for it.
-    fn record(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
+    /// Writes what the pass measured of the song, and returns once that is committed. A song whose
+    /// file changed meanwhile has a new id by now, so nothing is written for it.
+    fn record(
+        &self,
+        song: &Song,
+        analysis: &Analysis,
+        cancel: &CancelToken,
+    ) -> Result<(), AnalyzeError> {
+        let measured = SongAnalysis {
+            loudness_lufs: analysis.loudness.integrated_lufs,
+            true_peak_dbtp: analysis.loudness.true_peak_dbtp,
+            cue_in_ms: analysis.cue_points.in_ms,
+            cue_out_ms: analysis.cue_points.out_ms,
+        };
         let analyzed_at = now_millis();
         let id = song.id.clone();
         self.write(cancel, move |conn| {
-            songs::set_analysis(conn, &id, analyzed_at).map(drop)
+            songs::set_analysis(conn, &id, &measured, analyzed_at).map(drop)
         })
     }
 
@@ -666,6 +677,33 @@ mod tests {
         }
         let seek_points = read_seek_points(&setup.cache, &song.id).unwrap();
         assert!(!seek_points.is_empty());
+    }
+
+    #[test]
+    fn an_analysis_stores_the_loudness_the_true_peak_and_the_cue_points() {
+        let setup = Setup::new();
+        for (fixture_name, name) in [
+            ("silence/edges.flac", "edges.flac"),
+            ("silence/silent.flac", "silent.flac"),
+        ] {
+            let song = setup.add_song(fixture_name, name);
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            let read_gate = Arc::new(ReadGate::new());
+            let measured =
+                streamline_media::analyze(&fixture(fixture_name), &read_gate, || false).unwrap();
+            assert_eq!(
+                songs::get_analysis(&setup.reader, &song.id).unwrap(),
+                Some(SongAnalysis {
+                    loudness_lufs: measured.loudness.integrated_lufs,
+                    true_peak_dbtp: measured.loudness.true_peak_dbtp,
+                    cue_in_ms: measured.cue_points.in_ms,
+                    cue_out_ms: measured.cue_points.out_ms,
+                }),
+                "{name}"
+            );
+        }
     }
 
     #[test]

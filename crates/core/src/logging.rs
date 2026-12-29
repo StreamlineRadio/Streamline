@@ -63,6 +63,10 @@ pub fn mark_realtime_thread() {
     REALTIME_THREAD.set(true);
 }
 
+pub fn is_realtime_thread() -> bool {
+    REALTIME_THREAD.get()
+}
+
 fn build(
     log_dir: &Path,
     console: bool,
@@ -105,8 +109,9 @@ fn build(
     ))
 }
 
-/// Masks registered secrets and the password in any `scheme://user:password@host` URL.
-pub(crate) fn redact(line: &str) -> Cow<'_, str> {
+/// Masks registered secrets and the password in any `scheme://user:password@host` URL. Every line of
+/// the log gets this. It is only needed before text is cut, which can leave half a secret.
+pub fn redact(line: &str) -> Cow<'_, str> {
     let mut redacted = Cow::Borrowed(line);
     for secret in SECRETS
         .lock()
@@ -170,7 +175,7 @@ struct RealtimeGuard;
 impl<S: Subscriber> Layer<S> for RealtimeGuard {
     fn on_event(&self, _event: &Event<'_>, _context: Context<'_, S>) {
         debug_assert!(
-            !REALTIME_THREAD.get(),
+            !is_realtime_thread(),
             "a real-time thread logged; count the event instead"
         );
     }

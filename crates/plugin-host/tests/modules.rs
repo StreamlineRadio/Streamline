@@ -14,7 +14,7 @@ use streamline_core::store::{
 use streamline_plugin_api::Manifest;
 use streamline_plugin_host::{
     CommandError, InstanceState, Limits, Linker, LoadError, MAX_PAYLOAD_BYTES, MAX_STATE_BYTES,
-    Module, ModuleRuntime, Modules, Sender,
+    Module, ModuleRuntime, Modules, Sender, test_hooks,
 };
 use streamline_test_module::{PEER_GATE, PEER_WASM};
 use tokio::sync::Semaphore;
@@ -32,6 +32,12 @@ const CONTROL_RELAY: (&str, &str) = (RELAY, "control");
 
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
+
+/// Compiles in a process of its own, for the tests here that load a module.
+#[test]
+fn compiles_for_the_other_tests() {
+    test_hooks::compile_if_asked();
+}
 
 fn within_time<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -89,7 +95,7 @@ impl Host {
         let interfaces = [(NOTES, notes), (RELAY, relay), (BOARD, board)]
             .map(|(interface, schema)| (interface.parse().unwrap(), schema));
         Host {
-            runtime: ModuleRuntime::start(Limits::default()),
+            runtime: ModuleRuntime::start(Limits::default(), test_hooks::compile_program(), None),
             modules: Arc::new(Modules::new(Arc::clone(&store), interfaces)),
             store,
             gate: Arc::new(Semaphore::new(0)),

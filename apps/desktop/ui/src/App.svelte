@@ -8,6 +8,7 @@
 		commands,
 		type AudioHost,
 		type ModuleInstance,
+		type ModuleMessages as MessagesOfModule,
 		type ModuleState,
 		type ModuleSwitch_Serialize,
 		type OpenDialog,
@@ -24,6 +25,7 @@
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
+	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import TestSettingsWindow, {
 		TEST_SETTINGS_MODULE_ID,
@@ -54,6 +56,9 @@
 
 	const openToasts = $derived(
 		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
+	);
+	const moduleMessages = $derived(
+		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
 	);
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
@@ -201,5 +206,6 @@
 	</main>
 	<HostStatusBar {store} {version} />
 </div>
+<ModuleMessages messagesByModule={moduleMessages} />
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

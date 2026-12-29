@@ -87,7 +87,6 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
         .on_new_window(navigation::refuse_new_window)
         .browser_accelerator_keys(false);
     // Tauri's handler keeps a dragged link from the page, see `file_drop`.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let builder = builder.disable_drag_drop_handler();
     let window = if in_background || place.is_some() {
         build_then_show(builder, in_background, place)?
@@ -100,8 +99,9 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
         module_ui::keep_modules_in_frames(&window)?;
         module_ui::turn_off_link_hints(&window)?;
         module_ui::take_no_messages(&window)?;
-        crate::file_drop::take_file_drags(&window)?;
     }
+    #[cfg(not(target_os = "windows"))]
+    crate::file_drop::take_file_drags(&window)?;
     Ok(window)
 }
 

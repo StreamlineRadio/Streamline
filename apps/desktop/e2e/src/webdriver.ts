@@ -173,6 +173,40 @@ export class Session {
 	}
 
 	/**
+	 * Moves the mouse pointer to `to`, in viewport pixels, and keeps it there while `action` runs. The
+	 * mouse of the display can also move into the page, see `drag`, and until `action` is done the
+	 * page drops what comes from any other place.
+	 */
+	async withPointerAt(to: { x: number; y: number }, action: () => Promise<void>): Promise<void> {
+		const [x, y] = [Math.round(to.x), Math.round(to.y)];
+		const types = ['over', 'enter', 'move', 'out', 'leave'].flatMap((what) => [
+			`pointer${what}`,
+			`mouse${what}`
+		]);
+		await this.executeScript(
+			`const [x, y, types] = arguments;
+			window.dropOtherPlaces = (event) => {
+				if (event.clientX !== x || event.clientY !== y) event.stopImmediatePropagation();
+			};
+			for (const type of types) window.addEventListener(type, window.dropOtherPlaces, true);
+			return null;`,
+			x,
+			y,
+			types
+		);
+		try {
+			await this.movePointer(to, 0);
+			await action();
+		} finally {
+			await this.executeScript(
+				`for (const type of arguments[0]) window.removeEventListener(type, window.dropOtherPlaces, true);
+				return null;`,
+				types
+			);
+		}
+	}
+
+	/**
 	 * The apps of the other test files run at the same time on the same display. When one of their
 	 * windows opens or closes, the page gets a mouse move from where the mouse of the display is,
 	 * with no button down. In the middle of a press that turns a click into a drag, and a drag

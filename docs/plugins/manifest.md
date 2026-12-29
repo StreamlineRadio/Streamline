@@ -64,6 +64,8 @@ A module has 50 settings at most.
 
 When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default.
 
+The logic of your module reads the values with `list` of `streamline:host/settings`, and hears of a change when it exports `streamline:host/settings-listener`. The Rust SDK has [`settings::read`](./rust-sdk.md#settings) for it. The logic always gets values that fit the manifest.
+
 ### No passwords
 
 A `text` setting is not for a password or a token. The app keeps it as plain text and shows it on screen. Passwords belong to the secrets API of the host, which keeps them away from plugins. The host API doesn't have a secrets API yet (#836).
@@ -73,6 +75,7 @@ A `text` setting is not for a password or a token. The app keeps it as plain tex
 `hostApi` says which versions of the host API your module works with. The version of the app that loads it has to be among them.
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
+- `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, timers and messages.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

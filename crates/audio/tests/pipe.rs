@@ -85,6 +85,13 @@ fn numbered(frame: usize) -> [f32; CHANNELS] {
 
 #[test]
 fn what_a_pipe_plays_is_read_on_the_frame_it_told_while_graphs_come_and_go() {
+    // A loaded machine can hold the writer up for longer than the stock lasts.
+    let in_time = (0..5).any(|_| play_and_read_two_seconds());
+    assert!(in_time, "the writer was too late five times");
+}
+
+/// False when the writer was too late, so that the sound has a hole.
+fn play_and_read_two_seconds() -> bool {
     let pipes = Pipes::default();
     let (output, input) = (pipes.output(), pipes.input());
     let mut engine = start(graph_of(&output, &input, true));
@@ -116,10 +123,8 @@ fn what_a_pipe_plays_is_read_on_the_frame_it_told_while_graphs_come_and_go() {
     let first_frame = first_frame.unwrap();
     let (told, underruns) = writes.join().unwrap();
 
-    // A loaded machine can hold the writer up for so long that the stock runs dry.
     if underruns > 0 {
-        eprintln!("the writer was too late: this run proves nothing");
-        return;
+        return false;
     }
     let start = heard
         .iter()
@@ -134,4 +139,5 @@ fn what_a_pipe_plays_is_read_on_the_frame_it_told_while_graphs_come_and_go() {
         assert_eq!(frame, first_frame + (start + sample) as u64);
     }
     assert_eq!(engine.stats().realtime_violations, 0);
+    true
 }

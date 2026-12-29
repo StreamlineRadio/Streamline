@@ -48,7 +48,8 @@ impl Ring {
         self.read.fetch_max(index, Ordering::AcqRel);
     }
 
-    fn slot(&self, index: u64) -> &[AtomicU32] {
+    /// The words of a slot. They stay after it was taken, until `capacity` more slots are pushed.
+    pub(crate) fn slot(&self, index: u64) -> &[AtomicU32] {
         let start = (index % self.capacity) as usize * self.words_per_slot;
         &self.words[start..start + self.words_per_slot]
     }

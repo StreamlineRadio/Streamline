@@ -43,6 +43,8 @@ pub const STOCKS: RangeInclusive<Duration> = Duration::from_millis(20)..=Duratio
 pub const SAMPLE_RATES: RangeInclusive<u32> = 8_000..=384_000;
 
 const SAMPLES_PER_BLOCK: usize = CHANNELS * BLOCK_FRAMES;
+/// After the samples of a block, an output pipe has a word that is 1 when a finished sound ends there.
+const END_MARK: usize = SAMPLES_PER_BLOCK;
 /// Before the samples of a block, an input pipe has its first frame, in two words.
 const FRAME_WORDS: usize = 2;
 /// The frames that a writer converts at a time.
@@ -209,7 +211,7 @@ impl<State> Port<State> {
 /// What an output pipe has besides its ring.
 #[derive(Default)]
 struct Playback {
-    /// The slot after the last one of a sound that is finished. 0 when none is.
+    /// The slot after the last finished sound that is in the ring as a whole.
     end_slot: AtomicU64,
     /// The slots before this one were thrown away.
     cleared_to: AtomicU64,
@@ -269,10 +271,9 @@ impl OutputPipe {
             ..Playback::default()
         };
         Ok(PipeWriter {
-            opened: self.port.open(format.stock, SAMPLES_PER_BLOCK, playback)?,
+            opened: self.port.open(format.stock, END_MARK + 1, playback)?,
             format,
             converter: new_converter(format.sample_rate),
-            step: Vec::with_capacity(format.channels * STEP_FRAMES),
             converted: Vec::new(),
             sound_slot: 0,
             sound_frames: 0,
@@ -306,9 +307,7 @@ pub struct PipeWriter {
     opened: Arc<Opened<Playback>>,
     format: OutputFormat,
     converter: ToEngineFormat,
-    /// What goes into the converter next.
-    step: Vec<f32>,
-    /// What came out of it and isn't in the ring yet.
+    /// What came out of the converter and isn't in the ring yet.
     converted: Vec<f32>,
     /// The slot that the sound that is being written started at, and its length so far, in frames of
     /// its own sample rate.
@@ -320,7 +319,8 @@ pub struct PipeWriter {
 
 impl PipeWriter {
     /// Puts samples in stock, left and right in turn, and waits until all of them are in. The sound
-    /// starts when the stock is full. A sample that is not a number, or infinite, becomes silence.
+    /// starts when the stock is full. A sample that is not a number, or infinite, becomes silence, and
+    /// one that is more than 120 dB over full scale gets that loudness.
     pub fn write(&mut self, mut samples: &[f32]) -> Result<(), PipeError> {
         while !self.try_write(&mut samples)? {
             thread::sleep(BLOCK_TIME);
@@ -341,13 +341,7 @@ impl PipeWriter {
                 return Ok(true);
             }
             let (step, rest) = samples.split_at(samples.len().min(channels * STEP_FRAMES));
-            let only_numbers = step
-                .iter()
-                .map(|sample| if sample.is_finite() { *sample } else { 0.0 });
-            self.step.clear();
-            self.step.extend(only_numbers);
-            self.converter
-                .push(&self.step, channels, &mut self.converted);
+            self.converter.push(step, channels, &mut self.converted);
             self.sound_frames += (step.len() / channels) as u64;
             self.is_finishing = false;
             *samples = rest;
@@ -374,15 +368,17 @@ impl PipeWriter {
             self.converter.finish(&mut self.converted);
             let blocks = self.converted.len().div_ceil(SAMPLES_PER_BLOCK);
             self.converted.resize(blocks * SAMPLES_PER_BLOCK, 0.0);
-            let end_slot = ring.write_index() + blocks as u64;
-            let playback = &self.opened.state;
-            // Before the last block is in the ring, so the render thread knows that it is the last.
-            playback.end_slot.store(end_slot, Ordering::Release);
-            if ring.read_index() == end_slot {
-                // It fell silent already, so the next one doesn't start in the middle of a sound.
-                playback.starts_soft.store(false, Ordering::Relaxed);
+            let written = ring.write_index();
+            if blocks == 0 && self.sound_frames > 0 {
+                // Its last block went into the ring without the mark.
+                ring.slot(written - 1)[END_MARK].store(1, Ordering::Relaxed);
             }
-            self.start_at(end_slot);
+            if blocks == 0 && ring.read_index() == written {
+                // It fell silent already, so the next one doesn't start in the middle of a sound.
+                let starts_soft = &self.opened.state.starts_soft;
+                starts_soft.store(false, Ordering::Relaxed);
+            }
+            self.start_at(written + blocks as u64);
         }
         self.push_blocks();
         Ok(self.opened.ring.read_index() >= self.sound_slot)
@@ -392,10 +388,9 @@ impl PipeWriter {
     /// the sound after it comes in over 5 ms, once the stock is full again.
     pub fn clear(&mut self) {
         let next_slot = self.opened.ring.write_index();
-        let playback = &self.opened.state;
-        playback.cleared_to.store(next_slot, Ordering::Release);
-        // Takes back a `try_finish` whose last blocks weren't in the ring yet.
-        playback.end_slot.store(0, Ordering::Release);
+        let cleared_to = &self.opened.state.cleared_to;
+        cleared_to.store(next_slot, Ordering::Release);
+        self.is_finishing = false;
         self.converted.clear();
         self.start_at(next_slot);
     }
@@ -432,7 +427,8 @@ impl PipeWriter {
         self.converter = new_converter(self.format.sample_rate);
     }
 
-    /// Moves whole blocks into the ring while it has room. True when none is left.
+    /// Moves whole blocks into the ring while it has room, and marks the last one of a finished sound.
+    /// True when none is left.
     fn push_blocks(&mut self) -> bool {
         let ring = &self.opened.ring;
         let mut pushed = 0;
@@ -441,10 +437,18 @@ impl PipeWriter {
             if ring.write_index() - ring.read_index() == ring.capacity() {
                 break;
             }
-            ring.push_with(|slot| store(slot, block));
             pushed += 1;
+            let is_end = self.is_finishing && pushed == blocks.len();
+            ring.push_with(|slot| {
+                store(slot, block);
+                slot[END_MARK].store(u32::from(is_end), Ordering::Relaxed);
+            });
         }
         let is_all = pushed == blocks.len();
+        if is_all && self.is_finishing {
+            let end_slot = &self.opened.state.end_slot;
+            end_slot.store(ring.write_index(), Ordering::Release);
+        }
         self.converted.drain(..pushed * SAMPLES_PER_BLOCK);
         is_all
     }
@@ -511,10 +515,10 @@ impl Opened<Playback> {
             self.stop(output);
             return false;
         }
-        // The writer stores these three in the opposite order. So the last block of a finished sound is
-        // never here without the news that it is the last, and what is here was not thrown away.
-        let written = self.ring.write_index();
+        // The writer stores these three in the opposite order. So a finished sound is in the ring as a
+        // whole, and what is in the ring was not thrown away.
         let end_slot = playback.end_slot.load(Ordering::Acquire);
+        let written = self.ring.write_index();
         let cleared_to = playback.cleared_to.load(Ordering::Acquire);
         let read = self.ring.read_index();
         if read < cleared_to {
@@ -526,12 +530,13 @@ impl Opened<Playback> {
 
         let starts = playback.start_frame.load(Ordering::Relaxed) == NOT_PLAYING;
         let is_full = written - read == self.ring.capacity();
-        let is_finished = read < end_slot && end_slot <= written;
+        let is_finished = read < end_slot;
         if starts && !is_full && !is_finished {
             return true;
         }
-        let is_late = read + 1 == written && written != end_slot;
-        let start_frame = if is_late || read + 1 == end_slot {
+        let is_end = self.ring.slot(read)[END_MARK].load(Ordering::Relaxed) == 1;
+        let is_late = read + 1 == written && !is_end;
+        let start_frame = if is_late || is_end {
             NOT_PLAYING
         } else {
             first_frame.wrapping_sub(read * BLOCK_FRAMES as u64)
@@ -609,7 +614,6 @@ impl InputPipe {
             opened: self
                 .port
                 .open(stock, FRAME_WORDS + SAMPLES_PER_BLOCK, Listening::default())?,
-            port: Arc::clone(&self.port),
             block: [[0.0; CHANNELS]; BLOCK_FRAMES],
             block_frame: 0,
             taken: BLOCK_FRAMES,
@@ -618,8 +622,8 @@ impl InputPipe {
         })
     }
 
-    /// How many frames the readers of this port missed since the port was made. It only goes up, and
-    /// it is apart from `XrunCounters`.
+    /// How many frames the readers of this port missed since the port was made. It goes up in the
+    /// block in which they are lost, also when the reader is stuck. It is apart from `XrunCounters`.
     pub fn missed_frames(&self) -> u64 {
         self.port.trouble.load(Ordering::Relaxed)
     }
@@ -645,7 +649,6 @@ pub struct Reading {
 /// calls it. A caller that has its own way to wait calls `try_read`, about once per block.
 pub struct PipeReader {
     opened: Arc<Opened<Listening>>,
-    port: Arc<Port<Listening>>,
     /// The oldest block, the engine frame it starts at, and how many of its frames were read.
     block: [[f32; CHANNELS]; BLOCK_FRAMES],
     block_frame: u64,
@@ -691,7 +694,6 @@ impl PipeReader {
             }
             if reading.frames == 0 {
                 (reading.frame, reading.missed) = (frame, missed);
-                self.port.trouble.fetch_add(missed, Ordering::Relaxed);
             }
             let room = &mut frames[reading.frames..];
             let count = room.len().min(BLOCK_FRAMES - self.taken);
@@ -745,7 +747,7 @@ impl Node for InputPipeNode {
                     .store(first_frame, Ordering::Relaxed);
             }
             // A block that has no room goes in place of the oldest one. The reader finds the gap.
-            opened.ring.push_with(|slot| {
+            let is_oldest_lost = opened.ring.push_with(|slot| {
                 let (frame_words, samples) = slot.split_at(FRAME_WORDS);
                 frame_words[0].store(first_frame as u32, Ordering::Relaxed);
                 frame_words[1].store((first_frame >> u32::BITS) as u32, Ordering::Relaxed);
@@ -756,6 +758,10 @@ impl Node for InputPipeNode {
                     words[1].store(right.to_bits(), Ordering::Relaxed);
                 }
             });
+            if is_oldest_lost {
+                let missed_frames = &self.port.trouble;
+                missed_frames.fetch_add(BLOCK_FRAMES as u64, Ordering::Relaxed);
+            }
         }
         self.port.current.store(current);
     }
@@ -994,6 +1000,38 @@ mod tests {
             writer.clear();
             rig.render(1);
         }
+    }
+
+    #[test]
+    fn sounds_that_are_finished_right_after_each_other_are_all_heard_to_their_end() {
+        const SOUNDS: usize = 200_000;
+        let mut rig = Rig::new();
+        let mut writer = rig.port.open(SHORT).unwrap();
+        let samples = [0.5, -0.5].repeat(BLOCK);
+
+        let (mut heard_frames, mut faded_frames) = (0, 0);
+        thread::scope(|scope| {
+            let writes = scope.spawn(move || {
+                for index in 0..SOUNDS {
+                    // A sound of a whole block is in the ring before it is finished.
+                    let frames = if index % 2 == 0 { BLOCK } else { BLOCK - 6 };
+                    let mut rest = &samples[..CHANNELS * frames];
+                    while !writer.try_write(&mut rest).unwrap() {
+                        thread::yield_now();
+                    }
+                    writer.try_finish().unwrap();
+                }
+                writer.finish().unwrap();
+            });
+            while !writes.is_finished() {
+                for sample in rig.render(1) {
+                    heard_frames += usize::from(sample == 0.5);
+                    faded_frames += usize::from(sample != 0.5 && sample != 0.0);
+                }
+            }
+        });
+        assert_eq!((faded_frames, rig.port.underruns()), (0, 0));
+        assert_eq!(heard_frames, SOUNDS * (BLOCK - 3));
     }
 
     #[test]
@@ -1345,6 +1383,38 @@ mod tests {
         let heard = rig.render(1);
         assert_eq!(heard[..3], [0.0; 3]);
         assert_eq!(heard[3..], plain(3..BLOCK));
+    }
+
+    #[test]
+    fn samples_that_are_far_too_loud_do_not_break_the_sound_after_them() {
+        for sample_rate in [44_100, 45_423, 48_000, 384_000] {
+            let mut rig = Rig::new();
+            let mut writer = rig
+                .port
+                .open(OutputFormat {
+                    sample_rate,
+                    ..SHORT
+                })
+                .unwrap();
+            let mut samples = tone(sample_rate, 997.0, 3);
+            for (frame, sample) in [f32::MAX, f32::MIN, f32::MAX].into_iter().enumerate() {
+                samples[2_000 + 2 * frame] = sample;
+                samples[2_000 + 2 * frame + 1] = -sample;
+            }
+
+            let mut heard = rig.feed(&mut writer, &samples);
+            heard.extend(rig.finish(&mut writer));
+
+            assert!(heard.iter().all(|sample| sample.is_finite()));
+            // The converter takes up to a second at a time.
+            for (frame, heard) in heard.iter().enumerate().take(130_000).skip(110_000) {
+                let expected = 0.5 * sine_sample(997.0, frame as u64);
+                assert!(
+                    (heard - expected).abs() < 0.04,
+                    "{sample_rate} Hz: {heard} in frame {frame}, not {expected}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1749,6 +1819,28 @@ mod tests {
         };
         assert_eq!(read_ready(&mut reader, 10).0, expected);
         assert_eq!(rig.port.missed_frames(), 2 * 256);
+    }
+
+    #[test]
+    fn a_port_counts_what_a_reader_misses_while_it_is_stuck() {
+        let mut rig = InputRig::new();
+        let mut stuck = rig.port.open(SHORT.stock).unwrap();
+        for blocks in 0..10 {
+            assert_eq!(rig.port.missed_frames(), 256 * blocks_over(blocks));
+            rig.render(1);
+        }
+
+        // Neither the read that finds the gap, nor what was still in stock at the end, counts.
+        assert_eq!(read_ready(&mut stuck, 100).0.missed, 6 * 256);
+        assert_eq!(rig.port.missed_frames(), 6 * 256);
+        drop(stuck);
+        rig.render(10);
+        assert_eq!(rig.port.missed_frames(), 6 * 256);
+    }
+
+    /// How many of these blocks a stock of 20 ms has no room for.
+    fn blocks_over(blocks: u64) -> u64 {
+        blocks.saturating_sub(4)
     }
 
     #[test]

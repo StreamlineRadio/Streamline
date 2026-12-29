@@ -124,6 +124,7 @@ pub struct Port {
     #[serde(deserialize_with = "port_name")]
     pub name: String,
     pub label: Text,
+    #[serde(rename = "type")]
     pub kind: PortKind,
 }
 
@@ -1421,7 +1422,7 @@ default = ""
     }
 
     fn port(name: &str, kind: &str) -> String {
-        format!("\n[[ports]]\nname = \"{name}\"\nlabel = \"Port\"\nkind = \"{kind}\"\n")
+        format!("\n[[ports]]\nname = \"{name}\"\nlabel = \"Port\"\ntype = \"{kind}\"\n")
     }
 
     #[test]
@@ -1434,7 +1435,7 @@ default = ""
 [[ports]]
 name = "sc"
 label = { en = "Listens to", nl = "Luistert naar" }
-kind = "sidechain"
+type = "sidechain"
 "#,
                 port("out", "output"),
             ))
@@ -1477,7 +1478,7 @@ kind = "sidechain"
             &format!("{WINDOW}{}", port(&"a".repeat(101), "input")),
             &["is not the name of a port"],
         );
-        for field in ["name", "label", "kind"] {
+        for field in ["name", "label", "type"] {
             assert_refused(
                 &format!("{WINDOW}{}", without(&port("in", "input"), field)),
                 &["ports", &format!("missing field `{field}`")],

@@ -78,24 +78,24 @@ A port is where sound goes into your module or comes out of it. Each `[[ports]]`
 [[ports]]
 name = "in"
 label = { en = "Music", nl = "Muziek" }
-kind = "input"
+type = "input"
 
 [[ports]]
 name = "sc"
 label = { en = "Listens to", nl = "Luistert naar" }
-kind = "sidechain"
+type = "sidechain"
 
 [[ports]]
 name = "out"
 label = { en = "Sound", nl = "Geluid" }
-kind = "output"
+type = "output"
 ```
 
 Every port has these fields:
 
 - `name`: what the routing graph knows the port by. Letters and digits, a letter first, and dots in between as in `in.a`. It has 100 characters at most, and no other port of the module has the same name.
 - `label`: a text, or one per language with at least `en`. One line of 100 characters at most.
-- `kind`: `input`, `output` or `sidechain`.
+- `type`: `input`, `output` or `sidechain`.
 
 A `sidechain` is an input your module only listens to. A plugin that turns the music down while someone talks has the microphone on its sidechain. Nothing of a sidechain may be in what your module puts out.
 

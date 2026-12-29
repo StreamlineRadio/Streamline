@@ -13,7 +13,7 @@ interface WebView2 {
 }
 
 /** WebView2 when the page runs in it, so on Windows. */
-function webView2(): WebView2 | undefined {
+export function webView2(): WebView2 | undefined {
 	return (window as Window & { chrome?: { webview?: WebView2 } }).chrome?.webview;
 }
 

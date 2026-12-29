@@ -99,9 +99,9 @@ describe('Deck', () => {
 				const elementsBefore = elements();
 				const classesBefore = classes();
 
-				await rerender({ deck: { ...withoutLength, position: 0, duration: 5_999.9 } });
+				await rerender({ deck: { ...withoutLength, position: 0, duration: 18_000 } });
 
-				expect(times()).toEqual(['0:00.0', '99:59.9', '-99:59.9']);
+				expect(times()).toEqual(['0:00.0', '300:00.0', '-300:00.0']);
 				expect(elements()).toEqual(elementsBefore);
 				expect(classes()).toEqual(classesBefore);
 			}

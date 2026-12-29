@@ -878,6 +878,17 @@ describe('the messages in the deck window', () => {
 	const times = async () =>
 		(await Promise.all(TIMES.map((testId) => textOf(`[data-testid="${testId}"]`)))).join(' ');
 
+	/** The letters the times are in, once for all that have the same ones. */
+	const lettersOfTheTimes = () =>
+		app.ui.executeScript<string[]>(
+			`const letters = arguments[0].map((testId) => {
+				const { fontFamily, fontSize } = getComputedStyle(document.querySelector('[data-testid="' + testId + '"]'));
+				return fontSize + ' ' + fontFamily;
+			});
+			return [...new Set(letters)];`,
+			TIMES
+		);
+
 	/** Whether there is room between the three times, and between them and the edges of their panel. */
 	const areTimesApart = () =>
 		app.ui.executeScript<boolean>(
@@ -982,6 +993,10 @@ describe('the messages in the deck window', () => {
 				)
 			);
 			const before = await deckPlaces();
+			const letters = await lettersOfTheTimes();
+			assert.equal(letters.length, 1);
+			// Only a wide deck has room for these.
+			assert.equal(letters[0].includes('monospace'), width === 480, letters[0]);
 			const mix = path.join(app.dataDir, 'mix.wav');
 			await writeLongWav(mix, HOURS_LONG_SONG_SECONDS);
 
@@ -995,6 +1010,7 @@ describe('the messages in the deck window', () => {
 			await waitUntil('the middle of the mix', async () => (await times()).startsWith('150:00.0'));
 
 			assert.equal(await times(), '150:00.0 300:00.0 -150:00.0');
+			assert.deepEqual(await lettersOfTheTimes(), letters);
 			assert.deepEqual(await deckPlaces(), before);
 			assert.ok(await fitsInTheDeck(), 'nothing scrolls');
 			assert.ok(await areTimesApart(), 'the times are in their panel, and not in each other');

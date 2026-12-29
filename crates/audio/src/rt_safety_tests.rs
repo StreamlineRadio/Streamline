@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 use streamline_media::{Deck, DeckEvent, SeekMode};
 
+use crate::agc::AgcHandle;
 use crate::backend::Backend;
 use crate::block_ring::block_ring;
 use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
@@ -209,6 +210,45 @@ fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp
         0
     );
     assert_eq!(*current.output(), [[0.25; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn an_agc_does_not_allocate_also_when_it_changes_and_goes_on_in_a_new_graph() {
+    let agc = AgcHandle::default();
+    let master = MasterHandle::default();
+    let agc_graph = || {
+        let mut builder = GraphBuilder::new();
+        let bus = add_master_bus(&mut builder, &master);
+        let source = builder.add(Constant(0.5));
+        let agc_node = builder.add(agc.node());
+        builder.connect(source, agc_node);
+        builder.connect(agc_node, bus.input);
+        builder.compile(bus.output).unwrap()
+    };
+    let mut current = Box::new(agc_graph());
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(agc_graph());
+    let gain_db = agc.gain_db();
+
+    assert_eq!(
+        allocations_in(|| {
+            for _ in 0..100 {
+                current.render();
+            }
+            agc.set_target_db(-30.0);
+            agc.set_attack(Duration::from_millis(50));
+            agc.set_release(Duration::from_millis(100));
+            agc.set_max_gain_db(3.0);
+            agc.set_gate_db(-60.0);
+            current.render();
+            receiver.swap_in(&mut current);
+            for _ in 0..200 {
+                current.render();
+            }
+        }),
+        0
+    );
+    assert!((gain_db.get() + 24.0).abs() < 0.1, "{}", gain_db.get());
 }
 
 #[test]

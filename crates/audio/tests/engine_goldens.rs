@@ -17,6 +17,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
@@ -29,8 +30,9 @@ use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 /// The limiter's release rate comes from `f32::exp`, which each platform's math library computes,
 /// and a rate one step in the last place off moves a rendered sample by up to 6.2e-5. Nothing
 /// else varies between platforms in a way that matters: the graph and the master only add,
-/// multiply and divide, a step in the last place of the crossfader's `f32::sin` is 6e-8, and
-/// another math library's `f64` sine differs in the 16th digit, which the cast to `f32` drops.
+/// multiply and divide, a step in the last place of the crossfader's `f32::sin` or of the AGC's
+/// `f32::powf` is about 1e-7, and another math library's `f64` sine differs in the 16th digit,
+/// which the cast to `f32` drops.
 const TOLERANCE: f32 = 1e-4;
 const UPDATE_VARIABLE: &str = "STREAMLINE_UPDATE_GOLDENS";
 /// The bytes `Rendered::write_wav` writes before the samples.
@@ -467,6 +469,31 @@ fn render_crossfader_changes() -> Rendered {
             }),
     )
     .unwrap()
+}
+
+/// A loud tone into a fast AGC. The window starts out empty, so the gain stands still at first, then
+/// comes up and goes down again. On the way down the target rises.
+fn render_agc() -> Rendered {
+    let agc = AgcHandle::default();
+    agc.set_attack(Duration::from_millis(50));
+    agc.set_release(Duration::from_millis(100));
+    let mut builder = GraphBuilder::new();
+    let tone = builder.add(Tone::new(440.0, [0.8, 0.4]));
+    let output_node = builder.add(agc.node());
+    builder.connect(tone, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(100),
+        Script::new().at(Duration::from_millis(80), || agc.set_target_db(-6.0)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_agc_matches_its_golden() {
+    assert_matches_golden("agc", &render_agc());
 }
 
 #[test]

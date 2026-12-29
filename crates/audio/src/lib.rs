@@ -4,6 +4,7 @@
 //! anything when the binary installs `assert_no_alloc::AllocDisabler` as its global allocator in
 //! debug builds. What a real-time thread is done with goes to the drop collector, in `collector`.
 
+pub mod agc;
 pub mod backend;
 pub mod block_ring;
 pub mod clock;

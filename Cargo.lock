@@ -5422,6 +5422,7 @@ dependencies = [
  "streamline-encode",
  "streamline-media",
  "streamline-plugin-api",
+ "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

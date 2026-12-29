@@ -1,8 +1,9 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { render } from '@testing-library/svelte';
+import { render, screen } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
+import { Modal } from './index';
+import { FolderField, StatusBar } from './internal';
 import { getLocale } from './paraglide/runtime.js';
-import FolderField from './forms/FolderField.svelte';
-import StatusBar from './StatusBar.svelte';
 
 function browserLanguages(languages: string[]) {
 	vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages);
@@ -10,8 +11,24 @@ function browserLanguages(languages: string[]) {
 
 describe('locale detection', () => {
 	afterEach(() => {
-		localStorage.clear();
+		document.documentElement.removeAttribute('lang');
 		vi.restoreAllMocks();
+	});
+
+	it.each([
+		{ page: 'en', browser: 'nl-NL', locale: 'en' },
+		{ page: 'nl', browser: 'en-US', locale: 'nl' },
+		{ page: 'nl-BE', browser: 'en-US', locale: 'nl' },
+		{ page: 'ja', browser: 'nl-NL', locale: 'en' }
+	])('uses $locale on a page in $page, not the $browser of the browser', (languages) => {
+		browserLanguages([languages.browser]);
+		document.documentElement.lang = languages.page;
+		expect(getLocale()).toBe(languages.locale);
+	});
+
+	it('uses the browser language on a page that does not say its own', () => {
+		browserLanguages(['nl-NL', 'en']);
+		expect(getLocale()).toBe('nl');
 	});
 
 	it('uses English when the browser asks for nothing the app has', () => {
@@ -19,26 +36,21 @@ describe('locale detection', () => {
 		expect(getLocale()).toBe('en');
 	});
 
-	it('uses the browser language', () => {
-		browserLanguages(['nl-NL', 'en']);
-		expect(getLocale()).toBe('nl');
+	it('does not store the detected language', () => {
+		browserLanguages(['nl-NL']);
+		getLocale();
+		expect(localStorage).toHaveLength(0);
 	});
 
-	it('does not store the detected language', async () => {
+	it('gives a plugin the texts in the language of its page', () => {
 		browserLanguages(['nl-NL']);
-		vi.resetModules();
-		(await import('./paraglide/runtime.js')).getLocale();
-		expect(localStorage.getItem('PARAGLIDE_LOCALE')).toBeNull();
-	});
-
-	it('follows the system language again on every launch', async () => {
-		browserLanguages(['nl-NL']);
-		vi.resetModules();
-		expect((await import('./paraglide/runtime.js')).getLocale()).toBe('nl');
-
-		browserLanguages(['en-US']);
-		vi.resetModules();
-		expect((await import('./paraglide/runtime.js')).getLocale()).toBe('en');
+		document.documentElement.lang = 'en';
+		render(Modal, {
+			title: 'Jingle',
+			onClose: vi.fn(),
+			children: createRawSnippet(() => ({ render: () => '<p>Which one?</p>' }))
+		});
+		expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
 	});
 
 	it('renders component strings in the detected language', () => {

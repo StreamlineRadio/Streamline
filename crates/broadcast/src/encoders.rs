@@ -1,13 +1,17 @@
-//! The encoders the app runs. Each reads a tap on the engine's out, encodes MP3 on its own
-//! thread and streams it to an Icecast server. A start carries the whole config: the app starts no
-//! encoder by itself. The password isn't in it, and only goes to the server it was saved or entered
-//! for. The status of each encoder is in the store, under
-//! [`STATUS_INTERFACE`] with the encoder id as the instance.
+//! The encoders the app runs. Each reads a tap on the engine's out and encodes it on its own
+//! thread. It streams MP3 to an Icecast server, or records to files (see [`recording`]). A start
+//! carries the whole config: the app starts no encoder by itself. The password isn't in it, and
+//! only goes to the server it was saved or entered for. The status of each encoder is in the
+//! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
+
+pub mod recording;
 
 use std::collections::HashMap;
+use std::io;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -27,7 +31,9 @@ use streamline_encode::{
     BitrateMode, ByteReader, Codec, ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus,
     Mp3Codec, PcmFormat, PcmWriter, validate_config,
 };
-use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
+use streamline_stream::{
+    FileOutput, IcecastConfig, StreamError, StreamState, stream_with_reconnect,
+};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -44,6 +50,9 @@ const DEFAULT_USERNAME: &str = "source";
 /// Each encoder has its own thread and a tap on the engine's out.
 const MAX_ENCODERS: u32 = 16;
 const MAX_ENCODER_ID_LENGTH: usize = 64;
+/// How long a stop and a quit wait for the last bytes of the recordings to get to the disk. After
+/// that the files are completed in the background, for as long as the app runs.
+const FILES_WAIT: Duration = Duration::from_secs(2);
 
 pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
 
@@ -145,6 +154,7 @@ pub enum EncoderFieldError {
 /// The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
 /// instance. The encoder sends its counts twice a second, as live values. The stream sends its
 /// state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+/// For a recording the file is what the connection is for a stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderStatusView {
@@ -166,7 +176,7 @@ pub struct EncoderStatusView {
     /// Input frames at 48 kHz that never reached the encoder.
     #[specta(type = Number)]
     pub dropouts_pcm: u64,
-    /// Encoded bytes the stream fell too far behind to send.
+    /// Encoded bytes the stream fell too far behind to send, or the disk to write.
     #[specta(type = Number)]
     pub dropouts_net: u64,
     #[specta(type = Number)]
@@ -176,8 +186,9 @@ pub struct EncoderStatusView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum EncoderRunState {
-    /// The first connection is being made.
+    /// The first connection is being made, or the first file.
     Connecting,
+    /// The stream is on the server, or the recording is written to its file.
     Live,
     /// The connection was refused or dropped, and a new one is waiting or being made.
     Reconnecting,
@@ -203,8 +214,17 @@ pub enum EncoderFailure {
     Protocol,
     /// None is stored or the keychain doesn't give it, and none was entered.
     NoPassword,
-    /// The MP3 encoder failed.
+    /// The encoder failed.
     Codec,
+    /// The folder of the recording isn't there, or its file was deleted.
+    FileMissing,
+    /// There is no permission to write the recording there.
+    FileNotWritable,
+    DiskFull,
+    /// The drive doesn't take larger files.
+    FileTooLarge,
+    /// The drive or the network share of the recording failed.
+    FileFailed,
 }
 
 impl From<StreamState> for EncoderRunState {
@@ -316,7 +336,8 @@ pub struct Encoders {
 struct CurrentRun {
     run: u64,
     status: EncoderStatusView,
-    server: StreamServer,
+    /// `None` for a recording.
+    server: Option<StreamServer>,
     /// For a restart on the same server, which goes on with it and doesn't wait on the keychain.
     entered_password: Option<SecretString>,
 }
@@ -324,6 +345,8 @@ struct CurrentRun {
 #[derive(Default)]
 struct Running {
     encoders: HashMap<String, RunningEncoder>,
+    /// The files of the recordings that were stopped, which can still get their last bytes.
+    unfinished_files: Vec<Arc<FileOutput>>,
     /// Tells a stream that ended apart from a newer one with the same encoder id.
     next_run: u64,
     quitting: bool,
@@ -331,20 +354,43 @@ struct Running {
     turned_off: bool,
 }
 
-/// Dropping it stops the stream, then the encoder, which encodes what is left in its ring.
-struct RunningEncoder {
-    run: u64,
-    stream: JoinHandle<()>,
-    pump: JoinHandle<()>,
-    _encoder: Encoder,
-}
-
-impl Drop for RunningEncoder {
-    fn drop(&mut self) {
-        self.stream.abort();
-        self.pump.abort();
+impl Running {
+    fn unfinished_files(&mut self) -> &mut Vec<Arc<FileOutput>> {
+        self.unfinished_files.retain(|files| !files.is_finished());
+        &mut self.unfinished_files
     }
 }
+
+struct RunningEncoder {
+    run: u64,
+    sink: Sink,
+    pump: JoinHandle<()>,
+    encoder: Encoder,
+}
+
+/// Where the output of an encoder goes.
+enum Sink {
+    Stream(JoinHandle<()>),
+    Files(Arc<FileOutput>),
+}
+
+impl RunningEncoder {
+    /// Stops the stream, then the encoder, which encodes what is left in its ring. The files of a
+    /// recording still get that, and nobody waits for it here.
+    fn stop(self) {
+        if let Sink::Stream(stream) = &self.sink {
+            stream.abort();
+        }
+        self.pump.abort();
+        drop(self.encoder);
+        if let Sink::Files(files) = &self.sink {
+            files.finish();
+        }
+    }
+}
+
+type OnStatus = Box<dyn FnMut(EncoderStatus) + Send>;
+type StartedEncoder = (Encoder, PcmWriter, ByteReader);
 
 impl Encoders {
     pub fn new(
@@ -390,7 +436,7 @@ impl Encoders {
         config: StreamConfig,
         entered: Option<EnteredPassword>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
-        check(&config)?;
+        check(&encoder_config(&config, String::new()))?;
         if let Some(EnteredPassword {
             password, server, ..
         }) = &entered
@@ -437,6 +483,32 @@ impl Encoders {
         entered: Option<EnteredPassword>,
         codec: Box<dyn Codec>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
+        let encoder_id = config.encoder_id.clone();
+        let server = config.server();
+        let (has_password, receiver) = oneshot::channel();
+        self.launch(
+            &encoder_id,
+            Some((server, entered)),
+            |on_status| Encoder::start(codec, on_status),
+            |run, bytes, entered_password| {
+                let stream =
+                    Arc::clone(self).stream(config, run, bytes, entered_password, has_password);
+                Ok(Sink::Stream(self.runtime.spawn(stream)))
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    /// Runs an encoder under this id, in place of the one that runs. `login` is the server of a
+    /// stream, and what the user entered for this start. `start_sink` gets the number of the run,
+    /// for its reports, and the password that was entered for it.
+    fn launch(
+        self: &Arc<Self>,
+        encoder_id: &str,
+        login: Option<(StreamServer, Option<EnteredPassword>)>,
+        start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
+        start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
+    ) -> Result<(), EncoderError> {
         let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
         let mut running = self.lock();
         if running.quitting {
@@ -444,16 +516,14 @@ impl Encoders {
         }
         if running.turned_off {
             // To the caller it is an encoder that was stopped before it had its password.
-            return Ok(oneshot::channel().1);
+            return Ok(());
         }
-        let encoder_id = config.encoder_id.clone();
-        let server = config.server();
-        let entered_password = match &entered {
+        let entered_password = login.as_ref().and_then(|(server, entered)| match entered {
             Some(entered) => Some(entered.password.clone()),
-            None => self.entered_password(&encoder_id, &server),
-        };
-        if let Some(replaced) = self.take(&mut running, &encoder_id) {
-            self.retire(&encoder_id, replaced);
+            None => self.entered_password(encoder_id, server),
+        });
+        if let Some(replaced) = self.take(&mut running, encoder_id) {
+            self.retire(encoder_id, replaced);
         } else if running.encoders.len() >= MAX_ENCODERS as usize {
             self.toasts
                 .raise(Toast::error("encoders_too_many").param("max", MAX_ENCODERS));
@@ -462,13 +532,12 @@ impl Encoders {
 
         let run = running.next_run;
         running.next_run += 1;
-        let counters = self.health.add_encoder(&encoder_id);
+        let counters = self.health.add_encoder(encoder_id);
         let tap_dropped_blocks = Arc::new(AtomicU64::new(0));
         let status_tap_dropped_blocks = Arc::clone(&tap_dropped_blocks);
         let encoders = Arc::downgrade(self);
-        let status_encoder_id = encoder_id.clone();
-        let bitrate_kbps = codec.bitrate_kbps();
-        let (encoder, pcm, bytes) = Encoder::start(codec, move |status| {
+        let status_encoder_id = encoder_id.to_owned();
+        let (encoder, pcm, bytes) = start_encoder(Box::new(move |status| {
             let tap_dropped_blocks = status_tap_dropped_blocks.load(Ordering::Relaxed);
             record_status(&counters, &status, tap_dropped_blocks);
             let Some(encoders) = encoders.upgrade() else {
@@ -480,61 +549,74 @@ impl Encoders {
             if status.state == EncoderState::Failed {
                 stop_failed(&encoders, &status_encoder_id, run, &status);
             }
-        })
+        }))
         .map_err(failed)?;
         let tap = audio_engine.add_tap(run).map_err(failed)?;
 
-        if let Some(EnteredPassword {
-            password,
-            remember: true,
-            ..
-        }) = entered
-        {
-            self.secrets
-                .remember(&password_ref(&encoder_id), &server, password);
-        }
-        let status = EncoderStatusView::starting(bitrate_kbps);
-        self.forget(&encoder_id);
-        self.publish_status(&encoder_id, None, &status);
+        let server = login.map(|(server, entered)| {
+            if let Some(EnteredPassword {
+                password,
+                remember: true,
+                ..
+            }) = entered
+            {
+                self.secrets
+                    .remember(&password_ref(encoder_id), &server, password);
+            }
+            server
+        });
+        let status = EncoderStatusView::starting((bytes.bytes_per_second() / 125) as u32);
+        // Held until the run is in, so the first report of the sink waits for it.
+        let mut runs = lock(&self.runs);
+        let sink = match start_sink(run, bytes, entered_password.clone()) {
+            Ok(sink) => sink,
+            Err(err) => {
+                // The encoder reports once more when it is dropped.
+                drop(runs);
+                audio_engine.remove_tap(run);
+                return Err(failed(err));
+            }
+        };
+        self.forget(encoder_id);
+        self.publish_status(encoder_id, None, &status);
         let current = CurrentRun {
             run,
             status,
             server,
-            entered_password: entered_password.clone(),
-        };
-        lock(&self.runs).insert(encoder_id.clone(), current);
-        let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
-        let (has_password, receiver) = oneshot::channel();
-        let stream = self.runtime.spawn(Arc::clone(self).stream(
-            config,
-            run,
-            bytes,
             entered_password,
-            has_password,
-        ));
+        };
+        runs.insert(encoder_id.to_owned(), current);
+        drop(runs);
+        let pump = self.runtime.spawn(pump(tap, pcm, tap_dropped_blocks));
         running.encoders.insert(
-            encoder_id.clone(),
+            encoder_id.to_owned(),
             RunningEncoder {
                 run,
-                stream,
+                sink,
                 pump,
-                _encoder: encoder,
+                encoder,
             },
         );
         tracing::info!(encoder_id, "encoder started");
-        Ok(receiver)
+        Ok(())
     }
 
     /// Removes the tap of the run it stops, so a start of the same id that comes in between
-    /// keeps its own tap.
+    /// keeps its own tap. The file of a recording is complete then, unless its disk hangs.
     pub fn stop(&self, encoder_id: &str) {
         let stopped = self.take(&mut self.lock(), encoder_id);
         if let Some(stopped) = stopped {
+            let files = match &stopped.sink {
+                Sink::Files(files) => vec![Arc::clone(files)],
+                Sink::Stream(_) => Vec::new(),
+            };
             self.retire(encoder_id, stopped);
+            wait_for_files(&files);
         }
     }
 
-    /// At quit: stops every encoder, and refuses to start another.
+    /// At quit: stops every encoder, and refuses to start another. It waits for the files of the
+    /// recordings together, once everything is stopped, so a disk that hangs holds up no stream.
     pub fn stop_all(&self) {
         self.stop_every(|running| running.quitting = true);
     }
@@ -565,6 +647,8 @@ impl Encoders {
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
         }
+        let files = mem::take(self.lock().unfinished_files());
+        wait_for_files(&files);
     }
 
     /// Stops the encoder of a stream that ended, unless a newer one took its id since. Returns
@@ -587,7 +671,11 @@ impl Encoders {
         lock(&self.runs)
             .get(encoder_id)
             .filter(|current| {
-                current.status.state != EncoderRunState::Failed && current.server.is_same_as(server)
+                current.status.state != EncoderRunState::Failed
+                    && current
+                        .server
+                        .as_ref()
+                        .is_some_and(|current| current.is_same_as(server))
             })
             .and_then(|current| current.entered_password.clone())
     }
@@ -617,6 +705,9 @@ impl Encoders {
         }
         self.on_air.set(encoder_id, false);
         drop(runs);
+        if let Sink::Files(files) = &taken.sink {
+            running.unfinished_files().push(Arc::clone(files));
+        }
         Some(taken)
     }
 
@@ -671,7 +762,7 @@ impl Encoders {
         if let Some(audio_engine) = &self.audio_engine {
             audio_engine.remove_tap(encoder.run);
         }
-        drop(encoder);
+        encoder.stop();
         tracing::info!(encoder_id, "encoder stopped");
     }
 
@@ -767,6 +858,21 @@ impl Encoders {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A write to a disk that hangs can't be stopped, so this doesn't wait for ever.
+fn wait_for_files(files: &[Arc<FileOutput>]) {
+    let deadline = Instant::now() + FILES_WAIT;
+    let hanging = files
+        .iter()
+        .filter(|files| !files.wait_until(deadline))
+        .count();
+    if hanging > 0 {
+        tracing::warn!(
+            hanging,
+            "the disk of a recording hangs, so its file isn't complete yet"
+        );
+    }
 }
 
 fn is_current(running: &Running, encoder_id: &str, run: u64) -> bool {
@@ -866,8 +972,8 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
     }
 }
 
-fn check(config: &StreamConfig) -> Result<(), EncoderError> {
-    let fields = invalid_fields(config);
+fn check(row: &EncoderConfig) -> Result<(), EncoderError> {
+    let fields = invalid_row_fields(row);
     if fields.is_empty() {
         Ok(())
     } else {
@@ -904,16 +1010,20 @@ pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
 }
 
 pub fn invalid_fields(config: &StreamConfig) -> Vec<InvalidField> {
+    invalid_row_fields(&encoder_config(config, String::new()))
+}
+
+fn invalid_row_fields(row: &EncoderConfig) -> Vec<InvalidField> {
     let mut fields = Vec::new();
-    if !valid_encoder_id(&config.encoder_id) {
+    if !valid_encoder_id(&row.id) {
         fields.push(encoder_field(
             "encoderId",
             EncoderFieldError::InvalidEncoderId,
         ));
     }
-    if let Err(errors) = validate_config(&encoder_config(config, String::new())) {
+    if let Err(errors) = validate_config(row) {
         tracing::info!(
-            encoder_id = config.encoder_id,
+            encoder_id = row.id,
             ?errors,
             "the encoder config is invalid"
         );

@@ -1,13 +1,14 @@
-//! Keeps an Icecast stream up. A refused or dropped connection is retried with a backoff, and the
-//! encoder keeps running meanwhile.
+//! Keeps a stream up. A refused or dropped connection is retried with a backoff, and the encoder
+//! keeps running meanwhile.
 
 use std::time::Duration;
 
 use streamline_encode::ByteReader;
 use tokio::time::Instant;
 
+use crate::connection::Connection;
 use crate::icecast::TlsHandshakes;
-use crate::{IcecastClient, IcecastConfig, StreamError};
+use crate::{IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, StreamError};
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -123,12 +124,45 @@ pub async fn stream_with_reconnect_trusting(
     .await
 }
 
+/// [`stream_with_reconnect`] for a Shoutcast server, with the same rules. There is no certificate to
+/// check, so [`StreamError::Certificate`] doesn't happen.
+pub async fn stream_to_shoutcast_with_reconnect(
+    shoutcast_config: &ShoutcastConfig,
+    reader: &mut ByteReader,
+    on_status: impl FnMut(StreamStatus),
+) -> StreamError {
+    let connect = || async {
+        ShoutcastClient::connect(shoutcast_config)
+            .await
+            .map(|client| client.connection)
+    };
+    keep_connected(&shoutcast_config.label(), connect, reader, on_status).await
+}
+
 async fn stream_with(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
-    mut on_status: impl FnMut(StreamStatus),
+    on_status: impl FnMut(StreamStatus),
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> StreamError {
+    let connect = || async {
+        IcecastClient::connect_with(icecast_config, tls_handshakes)
+            .await
+            .map(|client| client.connection)
+    };
+    keep_connected(&icecast_config.mount, connect, reader, on_status).await
+}
+
+/// The loop of [`stream_with_reconnect`], for any protocol. The log calls the stream `stream`.
+async fn keep_connected<Connecting>(
+    stream: &str,
+    connect: impl Fn() -> Connecting,
+    reader: &mut ByteReader,
+    mut on_status: impl FnMut(StreamStatus),
+) -> StreamError
+where
+    Connecting: Future<Output = Result<Connection, StreamError>>,
+{
     let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
     let mut status = StreamStatus {
@@ -141,9 +175,8 @@ async fn stream_with(
     let mut dropped_while_up = 0;
     on_status(status.clone());
     loop {
-        let connected = IcecastClient::connect_with(icecast_config, tls_handshakes).await;
-        let (failure, was_live) = match connected {
-            Ok(mut client) => {
+        let (failure, was_live) = match connect().await {
+            Ok(mut connection) => {
                 let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
                 status.gap_bytes += reader.start_over(burst_bytes) as u64;
@@ -154,7 +187,7 @@ async fn stream_with(
                 status.state = StreamState::Live;
                 on_status(status.clone());
                 let connected_at = Instant::now();
-                let failure = client.send_from(reader).await;
+                let failure = connection.send_from(reader).await;
                 dropped_while_up = reader.dropped_bytes();
                 if connected_at.elapsed() >= HEALTHY_AFTER {
                     backoff.reset();
@@ -178,9 +211,9 @@ async fn stream_with(
         let delay = backoff.next_delay();
         // A failed connect is already in the log, from the client.
         if was_live {
-            tracing::warn!(mount = %icecast_config.mount, %failure, "the connection dropped");
+            tracing::warn!(%stream, %failure, "the connection dropped");
         }
-        tracing::info!(mount = %icecast_config.mount, ?delay, "retrying the stream");
+        tracing::info!(%stream, ?delay, "retrying the stream");
         status.state = StreamState::Reconnecting;
         status.last_error = Some(failure);
         on_status(status.clone());
@@ -197,7 +230,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::icecast::HANDSHAKE_TIMEOUT;
+    use crate::connection::HANDSHAKE_TIMEOUT;
     use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]

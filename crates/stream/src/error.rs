@@ -11,15 +11,20 @@ pub enum StreamError {
     /// The server doesn't let this source on (403).
     #[error("the server forbids this source")]
     Forbidden,
-    /// The server has no such mount (404).
-    #[error("the server has no such mount")]
+    /// The server has no such mount (404), or no such Shoutcast stream.
+    #[error("the server has no such mount or stream")]
     MountNotFound,
-    /// Another source is live on this mount (409, as Icecast 2.5 answers).
-    #[error("another source is already on this mount")]
+    /// Another source is live on this mount (409, as Icecast 2.5 answers) or Shoutcast stream.
+    #[error("another source is already on this mount or stream")]
     MountInUse,
     /// The server's source limit is reached (503, as Icecast 2.5 answers).
     #[error("the server has no room for another source")]
     ServerFull,
+    /// The server took the password, and hung up on the details of the stream without a reason. A
+    /// Shoutcast server does that for a bitrate that it doesn't allow, and for a stream number that
+    /// its settings don't have. It could also be a server that just went down, so this is retried.
+    #[error("the server refused the stream, maybe for its bitrate or its stream number")]
+    Refused,
     /// The connection failed, timed out or dropped.
     #[error("network error: {0}")]
     Network(String),

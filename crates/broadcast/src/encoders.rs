@@ -242,7 +242,7 @@ impl From<&StreamError> for EncoderFailure {
     fn from(error: &StreamError) -> Self {
         match error {
             StreamError::Auth => Self::Auth,
-            StreamError::Forbidden => Self::Forbidden,
+            StreamError::Forbidden | StreamError::Refused => Self::Forbidden,
             StreamError::MountNotFound => Self::MountNotFound,
             StreamError::MountInUse => Self::MountInUse,
             StreamError::ServerFull => Self::ServerFull,
@@ -2088,6 +2088,13 @@ mod tests {
             shown(StreamError::Tls("handshake failure".to_owned())).unwrap(),
             "tls"
         );
+    }
+
+    #[test]
+    fn a_stream_that_shoutcast_refuses_without_a_reason_shows_as_forbidden() {
+        let shown = serde_json::to_value(EncoderFailure::from(&StreamError::Refused));
+
+        assert_eq!(shown.unwrap(), "forbidden");
     }
 
     #[test]

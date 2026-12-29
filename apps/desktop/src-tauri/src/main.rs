@@ -13,6 +13,7 @@ mod graphics;
 mod ipc;
 mod layouts;
 mod library;
+mod library_interface;
 mod lifecycle;
 mod module_commands;
 mod module_switches;
@@ -20,8 +21,12 @@ mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+#[cfg(target_os = "linux")]
+mod page_start;
+mod page_watch;
 mod plugin_discovery;
 mod plugins;
+mod process_usage;
 mod second_launch;
 mod secrets;
 #[cfg(test)]
@@ -32,8 +37,10 @@ mod server_question;
 mod settings;
 mod state;
 mod system;
+mod system_input;
 mod system_message;
 mod ui_messages;
+mod window_place;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -65,6 +72,7 @@ use streamline_core::settings::Settings;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_core::window_defaults::WindowDefaults;
+use streamline_core::window_place::PlaceKeeper;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
@@ -80,6 +88,7 @@ use crate::encoder_configs::EncoderConfigs;
 use crate::file_drop::DroppedFiles;
 use crate::module_switches::ModuleSwitches;
 use crate::plugin_discovery::PluginDiscovery;
+use crate::window_place::MainWindowPlace;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -100,7 +109,7 @@ fn main() {
     // process is gone.
     let instance = second_launch::claim_data_folder(&paths);
     #[cfg(target_os = "linux")]
-    graphics::keep_dmabuf_off(&paths.db());
+    graphics::set_webkit_variables(&paths.db());
     let log_guard = logging::init(&paths.logs())
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();
@@ -144,6 +153,10 @@ fn main() {
         Arc::clone(&db_writer),
         streamline_db::open(&paths.db()).expect("the database opens"),
     );
+    let main_window_place = MainWindowPlace::new(PlaceKeeper::open(
+        Arc::clone(&db_writer),
+        &streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
     let secrets = Arc::new(
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
@@ -202,16 +215,13 @@ fn main() {
 
     // The decks and the library share the gate, so scans yield to any deck.
     let read_gate = Arc::new(ReadGate::new());
-    let library = Arc::new(
-        Library::new(
-            streamline_db::open(&paths.db()).expect("the database opens"),
-            db_writer,
-            Arc::clone(&store),
-            background_pool.clone(),
-            Arc::clone(&read_gate),
-        )
-        .expect("the library loads"),
-    );
+    let library = Arc::new(Library::new(
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        db_writer,
+        Arc::clone(&store),
+        background_pool.clone(),
+        Arc::clone(&read_gate),
+    ));
     let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
@@ -254,6 +264,19 @@ fn main() {
     if let Some(decks) = &decks {
         deck_interface::provide(&modules, Arc::clone(decks));
     }
+    let library_desk = library_interface::provide(
+        &modules,
+        Arc::clone(&library),
+        decks.clone(),
+        streamline_db::open(&paths.db()).expect("the database opens"),
+    )
+    .expect("the library loads");
+    // Well before the database, so what the last change did is saved.
+    lifecycle.on_shutdown(
+        ShutdownStage::Jobs,
+        "library changes of modules",
+        move || library_desk.close(),
+    );
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -273,6 +296,7 @@ fn main() {
         audio_engine.clone(),
         Arc::clone(&on_air),
         Arc::clone(&dialogs),
+        layouts.clone(),
     ));
 
     let plugin_discovery = PluginDiscovery::new(
@@ -355,10 +379,12 @@ fn main() {
         .manage(settings)
         .manage(layouts)
         .manage(window_defaults)
+        .manage(main_window_place)
         .manage(library)
         .manage(modules)
         .manage(module_lifecycle)
         .manage(module_switches)
+        .manage(page_watch::OpeningWindows::default())
         .manage(state::StoreSubscriptions::default())
         .manage(paths)
         .on_window_event(|window, event| {
@@ -373,6 +399,7 @@ fn main() {
                 server_question::NativeQuestion(app.handle().clone()),
             ))));
             lifecycle::start(app, in_background)?;
+            page_watch::start(app.handle(), module_uis);
             second_launch::listen(&instance_at_start, app.handle(), move |handover| {
                 launch_requests_at_start.receive(&handover);
             })?;
@@ -476,6 +503,7 @@ fn dev_inspect_hooks(
     launch_requests: Arc<LaunchRequests>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
+    let fake_device_engine = audio_engine.clone();
     let dragged_files = Arc::clone(&dropped_files);
     streamline_dev_inspect::Hooks {
         engine_stats: Some(Box::new(move || {
@@ -488,6 +516,12 @@ fn dev_inspect_hooks(
                 .as_ref()
                 .ok_or("the app runs without an audio engine")?
                 .drop_device(device_id)
+        })),
+        open_fake_device: Some(Box::new(move |device_id| {
+            fake_device_engine
+                .as_ref()
+                .ok_or("the app runs without an audio engine")?
+                .open_fake_device(device_id)
         })),
         slow_sink: Some(Box::new(move |kbps| {
             slow_sink.set(kbps);

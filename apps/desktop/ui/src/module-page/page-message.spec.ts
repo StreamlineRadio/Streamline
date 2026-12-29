@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { isPageMessage } from './page-message';
 
 describe('isPageMessage', () => {
-	it.each(['opened', 'loaded', 'failed', 'used'])('takes a page that says %s', (event) => {
-		expect(isPageMessage({ moduleId: 'com.alice.jingles', event })).toBe(true);
-	});
+	it.each(['opened', 'loaded', 'failed', 'used', 'pressed', 'letGo'])(
+		'takes a page that says %s',
+		(event) => {
+			expect(isPageMessage({ moduleId: 'com.alice.jingles', event })).toBe(true);
+		}
+	);
 
 	it.each([
 		['nothing', undefined],

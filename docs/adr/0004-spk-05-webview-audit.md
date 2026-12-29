@@ -4,7 +4,7 @@
 - Date: 2026-12-11
 - Issue: #129 (SPK-05)
 - Spike: [`spikes/spk-05-webview`](../../spikes/spk-05-webview) (raw results in `results/`, tables via `scripts/summarize.sh`)
-- Feeds: SHL-13, UIH-05, HK-01, HK-04, SDK-02, PKG-06
+- Feeds: SHL-13, UIH-05, HK-01, HK-04, SDK-11, PKG-06
 
 ## Context
 
@@ -99,6 +99,18 @@ From the docs, not measured:
 - WebView2 has browser accelerator keys (F5 and Ctrl+R reload, Ctrl+F find, Ctrl+P print, F7 caret browsing, F12 devtools). `WebviewWindowBuilder::browser_accelerator_keys(false)` turns them off.
 - macOS: Cmd shortcuts go through the app menu first. Copy and paste in text fields need an Edit menu, which Tauri's default macOS menu has.
 
+### A window that stays empty on Linux (2026-12-29, #973)
+
+With the DMABUF renderer off WebKitGTK doesn't composite. The web process then sends a picture of the page, and the app draws the window from it. On X11, while another app kept taking the focus, 38 of 1594 starts ended in an empty window. Without that app it was 0 of 439. It also happened in a release build (5 of 418) and before #964 (5 of 400). The main thread wasn't stuck for good, but it answered only twice a second. On Wayland I didn't see it: 0 of 143, with a draw every 50 ms.
+
+- As long as the web process has no picture to send, a draw waits for one on the main thread, for 500 ms (`DrawingAreaProxyCoordinatedGraphics::forceUpdateIfNeeded`, WebKitGTK 2.52.6). It has none from when a page starts to come in until its files are there. That is about 20 ms.
+- The files of the page come from the app. wry gives each answer to the main loop with the priority of idle work (200, `MainContext::invoke`), and GTK draws at 120. So an answer waits for as long as there is something to draw.
+- Every change of the focus draws the window again. When one falls in those 20 ms, and the next ones come within 500 ms of each other, there is always a draw to do. The answers stay in the queue, the page gets no files, and so it has no picture either.
+
+In a bad start all 24 draws in 12 seconds took 500 ms, and the answers of three files never left the queue. In 300 good starts no draw waited. With only the priority of the answers raised it was 0 of 549.
+
+The app now draws nothing of a web view until its page has loaded (`page_start.rs`). The window shows its background until then, as it already did. With that it was 0 of 1379, with the other app beside it, and 0 of 545 in a release build. It is the same for a page that opens again after its web process ended.
+
 ### Other platform notes
 
 - **WebKitGTK:** Tauri 2 needs webkit2gtk 4.1 (libsoup 3). The DMABUF blank-window and "Error 71" bugs on some proprietary GPU drivers (tauri-apps/tauri#9394) did not show in the nested compositor, which does not composite on the GPU, so that is not proof they are gone. Turning DMABUF off cost no CPU here and saved 35 to 40 MiB per window.
@@ -121,6 +133,7 @@ From the docs, not measured:
    - Windows: turn the native handler off, because it blocks HTML5 drag and drop in WebView2. File paths come through the WebView2 drop bridge: the page's `drop` handler passes `dataTransfer.files` to `chrome.webview.postMessageWithAdditionalObjects`, and the app reads each path from `ICoreWebView2File`. That worked on the runner for files and folders. The bridge stays until Tauri ships the same thing (tauri-apps/tauri#15861).
    - macOS: turn the native handler off (#833), because it keeps every drag from the page. A view of our own lies over the webview and takes the file drags (`file_drop/appkit.rs`). Every other drag goes to the webview. The view refuses a drag that the app itself started. No module drag got that far in the measurement, so that is a guard for when WebKit writes a file in another way.
    - No pointer-event drags between windows: they need the global cursor position and window positions, which native Wayland doesn't give.
+   - The custom type doesn't get to or from the page of a module (2026-12-26, #302). Such a page has an origin of its own (ADR 0005), and then WebKitGTK only shows `text/plain` of a drag from another window. Within one window it refuses the drag altogether. So #302 only drags within one window, with the pointer, and songs don't move between windows yet.
    - Pointer-event drags inside one window are fine. They work on all platforms (see the table: "Pointer drag, same window"), because the page gets the pointer position itself. The library list uses one to reorder songs (LIB-13).
 5. **Hotkeys (HK-01, HK-04):** one capture-phase `keydown` listener per window. F-keys are always captured; Space is captured unless a text field has focus, with `preventDefault()` so a focused button doesn't also fire. On Windows, call `browser_accelerator_keys(false)` on every window.
 6. **Linux graphics:** start WebKitGTK with the DMABUF renderer off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, set before GTK starts) and offer a setting to turn it back on. Off saved 35 to 40 MiB per window, cost no CPU here, and keeps clear of the blank-window and "Error 71" bugs on affected drivers.
@@ -128,14 +141,15 @@ From the docs, not measured:
 
 ## Consequences
 
-- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575), and so are the file drops of decision 4 (#577, `apps/desktop/src-tauri/src/file_drop.rs`). Nothing else from the decision is: no meter canvas, no key listener.
-- Open issues that take the decision: UIH-05 (#302) for song drags, HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, SDK-02 (#361) for the meter canvas in the module UI host, PKG-06 (#380) for the dependency list.
-- SDK-02 and the module UI host: the host gives each window one meter canvas, and modules register their meters on it through the host API instead of drawing their own.
+- Built so far: every Tauri command in `apps/desktop/src-tauri` is `async` except `app_version`, which only returns the version (decision 2). Decision 6 is built (#575), and so are the file drops of decision 4 (#577, `apps/desktop/src-tauri/src/file_drop.rs`). Song drags are built within one window (#302, `apps/desktop/ui/src/lib/song-drag.ts`), except out of the page of a module on Windows (ADR 0005). Decision 1 is built for modules with a page of their own (#864, see below). Nothing else from the decision is: no key listener.
+- Open issues that take the decision: HK-01 (#328) and HK-04 (#331) for keys, SHL-13 (#318) for pop-outs, PKG-06 (#380) for the dependency list.
+- The host gives each window one meter canvas (`apps/desktop/ui/src/meters/meter-canvas.ts`), and modules register their meters on it with `hostApi.showMeter` instead of drawing their own (#864). ADR 0005 has how that works with a page in a frame. The Deck, the Encoders and the status bar are still parts of the app and keep their HTML meters. The Deck gets on the canvas when it becomes a plugin (#338), and so do the Encoders (#343).
 - CORE and plugin host code register commands that can block as `async`.
 - The window builder turns Tauri's drag-drop handler off on every platform, and each has its own way to hear of files: GTK, a view over the webview on macOS, and the WebView2 bridge on Windows. The UI sees one "files dropped" shape (paths, position and whether Shift was held), whichever way it arrived. Tauri's own IPC handler also receives the bridge's messages. The page posts strings, as in the spike, so Tauri logs a console error for each one. An object can't be used yet: wry's listener fails on it, and WebView2 then doesn't call the bridge's listener (tauri-apps/wry#1969, an open PR, would fix that). A new kind of window, such as a pop-out, needs the same two steps on Windows. The bridge goes away when tauri-apps/tauri#15861 lands.
 - A webview loads a link that is dropped on it, and then the app is gone. So the page refuses every drag that nothing took (`other-drags.ts`), and the host refuses every address but the app's own page, for every webview (`navigation.rs`; ADR 0005 has the exception for the page of a module). WebKitGTK shows dragged files to the page as `text/uri-list` without `text/plain`, and not as `Files`. The page has to leave those alone there, or the host doesn't get them. The page of a new kind of window needs `refuseOtherDrags` too.
 - Native Wayland gives no window positions: `inner_position()` and `cursor_position()` read (0, 0). Saving and restoring pop-out placement, and the missing-monitor clamp, need a Wayland answer in SHL-13 (#318), which depends on CORE-12b (#176).
 - The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it from the database file before it builds the Tauri app. `std::env::set_var` is unsafe and the workspace denies unsafe code, so when the variable is not set and the user didn't turn the renderer on, the app starts itself again with the variable set (same process id, same arguments). A variable the user set wins, whatever it says. A setting that can't be read counts as off.
+- A page whose load makes no progress for 3 minutes gets a new web process, whatever the reason is (`page_start.rs`, #973). The next time it waits 6 minutes, and after that 10. Only the progress of that page counts. WebKitGTK doesn't say which web process a window has, so what the web processes compute can be of another window. A slow computer stays well within this: with 3% of one core for the whole app the page was there after 19 seconds, and the longest time without progress was 6 seconds.
 - PKG-06 can take the dependency list above.
 - AGT and CI: macOS end-to-end tests need the embedded WebDriver route. Native Wayland input tests can use KWin's fake input the way `spk05-wl-input` does.
 

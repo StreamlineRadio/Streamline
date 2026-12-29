@@ -23,11 +23,14 @@ pub use manifest::{
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use schema::{Field, FieldType, InterfaceSchema};
-pub use text::Text;
+pub use text::{Text, is_language, without_hidden_characters};
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works
 /// with. Within a major version the host API only grows.
 pub const HOST_API_VERSION: Version = Version::new(1, 0, 0);
+
+/// The WIT package that every interface between modules uses.
+pub const HOST_WIT: &str = include_str!("../wit/host.wit");
 
 #[cfg(test)]
 mod tests {
@@ -37,6 +40,6 @@ mod tests {
     fn the_wit_package_has_the_version_of_the_host_api() {
         let package = format!("package streamline:host@{HOST_API_VERSION};");
 
-        assert!(include_str!("../wit/host.wit").contains(&package));
+        assert!(HOST_WIT.contains(&package));
     }
 }

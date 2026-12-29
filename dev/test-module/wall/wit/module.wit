@@ -1,0 +1,8 @@
+package test:wall@1.0.0;
+
+world wall {
+	import streamline:host/state@1.0.0;
+	import com-alice:playlist/client@1.0.0;
+	export streamline:host/subscriber@1.0.0;
+	export com-bob:wall/commands@1.0.0;
+}

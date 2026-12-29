@@ -10,6 +10,9 @@ const { interactable, interact } = vi.hoisted(() => {
 
 vi.mock('interactjs', () => ({ default: interact }));
 
+const NO_KEYS = { shiftKey: false, ctrlKey: false, altKey: false };
+const NOTHING_HELD = { shift: false, add: false };
+
 type Mocks = { [Name in keyof RowDragHandlers]: Mock<RowDragHandlers[Name]> };
 
 function attach(overrides: Partial<Mocks> = {}, allowFrom?: string) {
@@ -30,9 +33,10 @@ function attach(overrides: Partial<Mocks> = {}, allowFrom?: string) {
 		cleanup,
 		interaction,
 		start: (x: number, y: number) => listeners.start({ clientX0: x, clientY0: y, interaction }),
-		move: (x: number, y: number) => listeners.move({ client: { x, y }, interaction }),
-		end: (x: number, y: number, keys: { ctrlKey?: boolean; altKey?: boolean } = {}) =>
-			listeners.end({ client: { x, y }, interaction, ...keys })
+		move: (x: number, y: number, keys: Partial<typeof NO_KEYS> = {}) =>
+			listeners.move({ client: { x, y }, interaction, ...NO_KEYS, ...keys }),
+		end: (x: number, y: number, keys: Partial<typeof NO_KEYS> = {}) =>
+			listeners.end({ client: { x, y }, interaction, ...NO_KEYS, ...keys })
 	};
 }
 
@@ -62,7 +66,10 @@ describe('dragRows', () => {
 		move(100, 100 + DRAG_THRESHOLD);
 
 		expect(handlers.begin).toHaveBeenCalledExactlyOnceWith({ x: 100, y: 100 });
-		expect(handlers.move).toHaveBeenCalledExactlyOnceWith({ x: 100, y: 100 + DRAG_THRESHOLD });
+		expect(handlers.move).toHaveBeenCalledExactlyOnceWith(
+			{ x: 100, y: 100 + DRAG_THRESHOLD },
+			NOTHING_HELD
+		);
 	});
 
 	it('follows the pointer from then on, and tells where it is let go', () => {
@@ -74,8 +81,11 @@ describe('dragRows', () => {
 		end(15, 80);
 
 		expect(handlers.begin).toHaveBeenCalledOnce();
-		expect(handlers.move.mock.calls).toEqual([[{ x: 10, y: 40 }], [{ x: 12, y: 70 }]]);
-		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, { add: false });
+		expect(handlers.move.mock.calls).toEqual([
+			[{ x: 10, y: 40 }, NOTHING_HELD],
+			[{ x: 12, y: 70 }, NOTHING_HELD]
+		]);
+		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, NOTHING_HELD);
 	});
 
 	it('tells that the songs are to be added when Ctrl, or Option on a Mac, is held as the pointer is let go', () => {
@@ -86,8 +96,36 @@ describe('dragRows', () => {
 
 			end(15, 80, keys);
 
-			expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, { add: true });
+			expect(handlers.drop).toHaveBeenCalledExactlyOnceWith(
+				{ x: 15, y: 80 },
+				{ shift: false, add: true }
+			);
 		}
+	});
+
+	it('tells whether Shift is held, also on the way', () => {
+		const { handlers, start, move, end } = attach();
+		start(10, 10);
+
+		move(10, 40, { shiftKey: true });
+		end(15, 80, { shiftKey: true });
+
+		const held = { shift: true, add: false };
+		expect(handlers.move).toHaveBeenCalledExactlyOnceWith({ x: 10, y: 40 }, held);
+		expect(handlers.drop).toHaveBeenCalledExactlyOnceWith({ x: 15, y: 80 }, held);
+	});
+
+	it('cancels the drag when the pointer is lost, and drops nothing', () => {
+		const { handlers, interaction, start, move, end } = attach();
+		start(10, 10);
+		move(10, 50);
+
+		window.dispatchEvent(new Event('pointercancel'));
+		end(10, 50);
+
+		expect(interaction.stop).toHaveBeenCalledOnce();
+		expect(handlers.cancel).toHaveBeenCalledOnce();
+		expect(handlers.drop).not.toHaveBeenCalled();
 	});
 
 	it('drags by other rows when it is told which', () => {
@@ -158,7 +196,7 @@ describe('dragRows', () => {
 		expect(handlers.begin).toHaveBeenLastCalledWith({ x: 20, y: 20 });
 	});
 
-	it('stops listening when the element goes', () => {
+	it('cancels the drag when the element goes, and stops listening', () => {
 		const { cleanup, handlers, start, move } = attach();
 		start(10, 10);
 		move(10, 50);
@@ -167,6 +205,6 @@ describe('dragRows', () => {
 		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
 
 		expect(interactable.unset).toHaveBeenCalledOnce();
-		expect(handlers.cancel).not.toHaveBeenCalled();
+		expect(handlers.cancel).toHaveBeenCalledOnce();
 	});
 });

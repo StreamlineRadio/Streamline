@@ -34,8 +34,8 @@ const LOCATE_BATCH: usize = 200;
 /// The pool key of the job that runs the checks.
 const RUNNER_KEY: &str = "library-checks";
 
-/// How often saving what a delete did is tried again while the writer queue is full.
-const REMOVE_ATTEMPTS: usize = 10;
+/// How often a change that may not get lost is tried while the writer queue is full.
+const WRITE_ATTEMPTS: usize = 10;
 
 /// The checks that wait.
 #[derive(Default)]
@@ -250,7 +250,7 @@ fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Upda
 
 /// Opens the file, and returns its size and modification time. A path that is not a file, such as
 /// a folder, fails like a file that is not there.
-fn open_file(path: &str) -> io::Result<(i64, i64)> {
+pub(crate) fn open_file(path: &str) -> io::Result<(i64, i64)> {
     // The metadata comes first: opening a pipe would wait for the other end.
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {
@@ -507,18 +507,23 @@ impl Library {
     /// Takes the items out of the library. Waits while the writer queue is full, so a file that
     /// is gone doesn't keep its item.
     fn remove_deleted(&self, song_ids: &[String]) -> Result<(), Error> {
-        let mut pause = FIRST_RETRY;
-        for _ in 1..REMOVE_ATTEMPTS {
-            match self.remove_from_library(song_ids) {
-                Err(Error::WriterFull) => {
-                    thread::sleep(pause);
-                    pause = (pause * 2).min(LAST_RETRY);
-                }
-                result => return result,
-            }
-        }
-        self.remove_from_library(song_ids)
+        until_written(|| self.remove_from_library(song_ids))
     }
+}
+
+/// Tries a change again while the writer queue is full, for about 3 seconds.
+pub(crate) fn until_written(change: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    let mut pause = FIRST_RETRY;
+    for _ in 1..WRITE_ATTEMPTS {
+        match change() {
+            Err(Error::WriterFull) => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(LAST_RETRY);
+            }
+            result => return result,
+        }
+    }
+    change()
 }
 
 fn as_str(path: &Path) -> &str {
@@ -628,6 +633,7 @@ mod tests {
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
     use serde_json::json;
     use streamline_core::pool::{Lane, QueueFull};
+    use streamline_core::store::StoreMessage;
     use streamline_db::folder_entries::{SortDirection, SortField};
     use streamline_db::folders::ALL_MEDIA;
     use streamline_db::song_id;
@@ -637,7 +643,7 @@ mod tests {
         delete_failure, is_network_path,
     };
     use crate::SearchQuery;
-    use crate::testing::TestLibrary;
+    use crate::testing::{TestLibrary, block_on};
 
     fn fixture(name: &str) -> Vec<u8> {
         fs::read(
@@ -675,6 +681,26 @@ mod tests {
         }
         test.import_music();
         test
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_a_change_of_the_lists_with_its_item() {
+        let test = with_files(&["a.mp3", "b.mp3"]);
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        let subscription = test.subscribe();
+
+        check(&test, &["a.mp3", "b.mp3"]);
+
+        let messages = block_on(subscription.messages());
+        let changed: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                StoreMessage::Event { event, payload, .. } => Some((event.as_str(), payload)),
+                _ => None,
+            })
+            .collect();
+        let payload = json!({"revision": revision(&test), "folderIds": [ALL_MEDIA]});
+        assert_eq!(changed, [("listsChanged", &payload)]);
     }
 
     #[test]

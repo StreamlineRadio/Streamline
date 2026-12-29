@@ -95,7 +95,13 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 
 	/** Types over what the field in focus holds, key by key, as a user does. */
 	const typeOver = async (text: string) => {
-		await app.ui.press(KEYS.ctrl, 'a');
+		await waitUntil('all of the field to be selected', async () => {
+			await app.ui.press(KEYS.ctrl, 'a');
+			return run<boolean>(
+				`const { value, selectionStart, selectionEnd } = document.activeElement;
+				return selectionStart === 0 && selectionEnd === value.length;`
+			);
+		});
 		for (const key of text) await app.ui.press(key);
 	};
 

@@ -21,6 +21,7 @@ streamline-library = { path = "../../../crates/library" }
 streamline-media = { path = "../../../crates/media" }
 streamline-plugin-api = { path = "../../../crates/plugin-api" }
 streamline-plugin-host = { path = "../../../crates/plugin-host" }
+memory-stats = { version = "1", features = ["always_use_statm"] }
 os_info = "3"
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
 same-file = "1"
@@ -71,6 +72,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
+windows = { version = "0.62", default-features = false, features = ["std", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62"
 
 [dev-dependencies]

@@ -105,6 +105,14 @@ export interface MissingSongs {
 	count: number;
 }
 
+/** What the undo of a change to the songs of a list did. */
+export interface UndoneSongs {
+	/** How many songs can't go back, as they are not in the library any more. */
+	missing: number;
+	/** The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId: string | null;
+}
+
 /** A line between the folders of a level that a folder is dropped at. */
 export interface DropLine {
 	/** The folder below the line, or `null` for the line below the last one. */
@@ -153,6 +161,21 @@ export interface DeleteOutcome {
 	removalFailed: boolean;
 }
 
+/** Songs of the Library on their way to another window of the app, such as a Deck. */
+export interface OutgoingSongs {
+	/** Tells the host where the pointer is. A window that takes the songs shows it. */
+	move(at: DragPoint): void;
+	/** Gives the songs to the window at that point. One that takes no songs gets none. */
+	drop(at: DragPoint): Promise<unknown>;
+	cancel(): void;
+}
+
+/** Where the pointer is, and whether Shift is held, and Ctrl, or Option on a Mac, for a copy. */
+export interface DragPoint extends Position {
+	shift: boolean;
+	copy: boolean;
+}
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
@@ -181,6 +204,11 @@ export interface LibraryHost {
 	 */
 	move(folderId: string, entryIds: number[], line: number): Promise<unknown>;
 	/**
+	 * Moves the entries as `move` does, for a press of the keys that move songs. The moves of one
+	 * `keyRow` that come right after each other are one change for `undoSongs`.
+	 */
+	moveByKeys(folderId: string, entryIds: number[], line: number, keyRow: string): Promise<unknown>;
+	/**
 	 * Moves the entries to the line of another list, or to its bottom for `null`. Out of All media
 	 * the songs are added, since they stay in it.
 	 */
@@ -208,6 +236,11 @@ export interface LibraryHost {
 	copy(folderId: string, entryIds: number[], what: CopyWhat): Promise<unknown>;
 	/** Puts the list back in the order it had before the last sort or shuffle. */
 	undoSort(folderId: string): Promise<unknown>;
+	/**
+	 * Undoes the last `move`, `moveTo`, `addTo` or `remove` from a folder: the songs go back to their
+	 * places, or leave the folder they were added to. Rejects when the folder they were in is gone.
+	 */
+	undoSongs(): Promise<UndoneSongs>;
 	/** Takes the entries out of the list. In All media that takes the songs out of the library. */
 	remove(folderId: string, entryIds: number[]): Promise<unknown>;
 	/** Takes the songs of the entries out of the library. Their files stay on disk. */
@@ -246,6 +279,8 @@ export interface LibraryHost {
 	 * deck is done with the load, and rejects when the deck goes away first.
 	 */
 	loadSong(songId: string): Promise<unknown>;
+	/** The user drags the songs of these entries, which can also go to the other windows of the app. */
+	dragSongs(folderId: string, entryIds: number[]): OutgoingSongs;
 	/**
 	 * Checks the files of the songs in the background. A song whose file can't be opened turns
 	 * missing, and one whose file is back turns normal, each with the songs of its folder on disk.

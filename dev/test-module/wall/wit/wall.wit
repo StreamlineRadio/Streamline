@@ -1,0 +1,11 @@
+package com-bob:wall@1.0.0;
+
+/// Shows the playlists of others. The tests tell it what to do.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Adds a song to the playlist with this instance.
+	ask-for: func(playlist: string, title: string) -> result<u32, call-error>;
+	/// What it got about the playlists since the last time, each in a few words.
+	seen: func() -> result<list<string>, call-error>;
+}

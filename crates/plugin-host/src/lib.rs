@@ -9,10 +9,13 @@
 //! decides which modules run, and says in the store how they do.
 
 mod arguments;
+#[cfg(test)]
+mod brought_interfaces_tests;
 mod bundled;
 mod commands;
 mod compile_cost;
 mod compiler;
+mod description;
 mod discovery;
 mod host_api;
 mod lifecycle;
@@ -20,6 +23,7 @@ mod logic;
 mod module_state;
 mod modules;
 mod names;
+mod offers;
 mod one_line;
 mod package;
 mod package_reader;
@@ -36,7 +40,8 @@ mod ui_reader;
 mod unpack_cache;
 
 pub use bundled::{Bundled, BundledError};
-pub use commands::{AppAnswer, AppCommands, CommandError};
+pub use commands::{AppAnswer, AppCommand, AppCommands, CommandError};
+pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
     Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
 };
@@ -47,14 +52,14 @@ pub use lifecycle::{
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_state::MAX_STATE_BYTES;
-pub use modules::{Module, Modules};
+pub use modules::{Module, Modules, Sender};
 pub use package::{Package, PackageError};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
 pub use ui_files::UiFiles;
-pub use ui_protocol::ModuleUis;
+pub use ui_protocol::{Flooding, ModuleUis};
 pub use unpack_cache::UnpackCache;
 /// What goes in and out of a call, and what host functions are put in.
 pub use wasmtime::component::{Linker, Val};

@@ -1,9 +1,9 @@
 //! The library (LIB-05, LIB-13, LIB-09, LIB-14): the commands of the Library window. They page
 //! through a list with search, add the files and folders the user picked or dropped to a list, at
 //! the bottom or at a spot, stop an add, order a list (move entries to a line, sort all with its
-//! undo), move or add entries to another list, remove entries from a list or the library, create,
-//! rename, move, order (also sorted by name, with undo) and delete folders, undo the last sort or
-//! move of folders, check the files of items, locate a file that moved, and delete files from the
+//! undo), move or add entries to another list, remove entries from a list or the library, undo the
+//! last change to what is in a list, create, rename, move, order (also sorted by name, with undo) and
+//! delete folders, undo the last sort or move of folders, check the files of items, locate a file that moved, and delete files from the
 //! device. An add and a locate only take the paths of the last pick or the last drops, so the
 //! webview can't have the library open a path the user didn't hand it. The folders
 //! and the progress of the adds reach the webview through the store, as `streamline:library@1`.
@@ -19,9 +19,9 @@ use specta::Type;
 use streamline_core::settings::{SettingKey, SettingValue, Settings};
 use streamline_db::songs::Song;
 use streamline_library::{
-    DeleteFailure, DeleteMode, FolderChoice, FolderClash, FolderLine, GoBackProblem, ImportError,
-    ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE, PickedPath,
-    SearchQuery, SortDirection, SortField, Spot, Transfer,
+    DeleteFailure, DeleteMode, DeleteReport, FolderChoice, FolderClash, FolderLine, GoBackProblem,
+    ImportError, ImportRequest, Item, Library, LocateError, MissingSongs, OnNameClash, PAGE_SIZE,
+    PickedPath, SearchQuery, SortDirection, SortField, Spot, Transfer, UndoneSongs,
 };
 use tauri::State;
 
@@ -33,7 +33,7 @@ use crate::system::{PickedPaths, is_network_path};
 
 /// Search text is cut to this many characters: more than fits in a search box, and about what
 /// [`Library::page`] looks at.
-const MAX_SEARCH_CHARS: usize = 2_000;
+pub const MAX_SEARCH_CHARS: usize = 2_000;
 
 /// A folder name is cut to this many characters, which is what the name box takes.
 pub const MAX_FOLDER_NAME_CHARS: usize = 255;
@@ -60,7 +60,7 @@ pub enum LibraryError {
     /// The list is not as long as the webview thought, because it changed meanwhile. Nothing
     /// changed.
     ListChanged,
-    /// The list was not the last one sorted, or it changed since.
+    /// There is no change that can be undone, or not any more.
     NothingToUndo,
     /// A folder there has this name already, ignoring capitals. Nothing changed.
     FolderNameTaken {
@@ -115,6 +115,16 @@ pub enum LibraryGoBackProblem {
 pub struct LibraryMissingSongs {
     folder_name: String,
     count: u32,
+}
+
+/// What the undo of a change to what is in a list did.
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryUndoneSongs {
+    /// How many songs can't go back, as they are not in the library any more.
+    missing: u32,
+    /// The list that songs were taken out of: the one they had moved to, or were added to.
+    left_folder_id: Option<String>,
 }
 
 /// What an add did: it added every path but these.
@@ -371,6 +381,7 @@ pub async fn library_add(
             .collect();
         library
             .import(ImportRequest {
+                by_module: false,
                 target_folder_id: request.folder_id,
                 before_entry_id: request.before_entry_id.map(|entry_id| entry_id.0),
                 keep_subfolders: request.keep_subfolders,
@@ -419,7 +430,8 @@ pub async fn library_entry_ids(
 /// is above the first item and the number of items is below the last, as the list was when the
 /// webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
 /// media the items are added, since they stay in the library. The entries keep their order among
-/// themselves. An id that is not an entry of that list any more is skipped.
+/// themselves. An id that is not an entry of that list any more is skipped. [`library_undo_songs`]
+/// undoes it.
 #[tauri::command]
 pub async fn library_move(
     library: State<'_, Arc<Library>>,
@@ -439,9 +451,30 @@ pub async fn library_move(
     .await
 }
 
+/// Moves the entries within their list to a line, as [`library_move`] does, for a press of the keys
+/// that move songs. The moves of one `key_row` that come right after each other are one change for
+/// [`library_undo_songs`].
+#[tauri::command]
+pub async fn library_move_by_keys(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+    line: u32,
+    key_row: String,
+) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .move_by_keys(&folder_id, &raw_ids(entry_ids), i64::from(line), &key_row)
+            .map(drop)
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
 /// line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
-/// may then hold an item more than once.
+/// may then hold an item more than once. [`library_undo_songs`] undoes it.
 #[tauri::command]
 pub async fn library_add_to(
     library: State<'_, Arc<Library>>,
@@ -549,6 +582,24 @@ pub async fn library_copy(
     .await
 }
 
+/// The songs of these entries, for when they are dragged out of the Library: in the order of the
+/// list, and a song that is in it twice comes twice. An id that is not an entry of the list is
+/// skipped.
+#[tauri::command]
+pub async fn library_song_ids(
+    library: State<'_, Arc<Library>>,
+    folder_id: String,
+    entry_ids: Vec<LibraryId>,
+) -> Result<Vec<String>, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .song_ids_of_entries(&folder_id, &raw_ids(entry_ids))
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// The text of `what` for each song, one line each, leaving out the songs that have none.
 fn copy_text(songs: &[Song], what: LibraryCopy) -> String {
     songs
@@ -583,9 +634,26 @@ pub async fn library_undo_sort(
     blocking(move || library.undo_sort(&folder_id).map_err(db_error)).await
 }
 
+/// "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
+/// removed from a folder go back to their places, and songs that were added to a folder leave it
+/// again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+#[tauri::command]
+pub async fn library_undo_songs(
+    library: State<'_, Arc<Library>>,
+) -> Result<LibraryUndoneSongs, LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || {
+        library
+            .undo_songs()
+            .map(LibraryUndoneSongs::from)
+            .map_err(db_error)
+    })
+    .await
+}
+
 /// "Remove from this folder": takes the entries out of the list. The items stay in the library,
 /// except when the list is All media: there this is "Remove from the library". An id that is not
-/// an entry any more is skipped.
+/// an entry any more is skipped. [`library_undo_songs`] undoes a removal from a folder.
 #[tauri::command]
 pub async fn library_remove(
     library: State<'_, Arc<Library>>,
@@ -857,18 +925,8 @@ pub async fn library_delete_from_device(
             LibraryDeleteItems::Songs { song_ids } => library.items(&song_ids),
         }
         .map_err(db_error)?;
-        let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
-        let in_decks = decks
-            .map(|decks| items_in_decks(&decks, &songs))
-            .unwrap_or_default();
-        let mode = if permanently {
-            DeleteMode::Permanent
-        } else {
-            DeleteMode::Trash
-        };
-        let report = library
-            .delete_from_device(&song_ids, mode, &in_decks)
-            .map_err(db_error)?;
+        let report =
+            delete_files(&library, decks.as_deref(), &songs, permanently).map_err(db_error)?;
         let failed = report
             .failed
             .into_iter()
@@ -889,6 +947,25 @@ pub async fn library_delete_from_device(
         })
     })
     .await
+}
+
+/// Deletes the files of these items, except those in a deck, as [`library_delete_from_device`] says.
+pub fn delete_files(
+    library: &Library,
+    decks: Option<&Decks>,
+    songs: &[Song],
+    permanently: bool,
+) -> Result<DeleteReport, streamline_db::Error> {
+    let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+    let in_decks = decks
+        .map(|decks| items_in_decks(decks, songs))
+        .unwrap_or_default();
+    let mode = if permanently {
+        DeleteMode::Permanent
+    } else {
+        DeleteMode::Trash
+    };
+    library.delete_from_device(&song_ids, mode, &in_decks)
 }
 
 /// The items that are in a deck or on their way into one: by id, or because a deck may have their
@@ -1019,6 +1096,15 @@ impl From<MissingSongs> for LibraryMissingSongs {
     }
 }
 
+impl From<UndoneSongs> for LibraryUndoneSongs {
+    fn from(undone: UndoneSongs) -> Self {
+        Self {
+            missing: undone.missing as u32,
+            left_folder_id: undone.left_folder_id,
+        }
+    }
+}
+
 impl From<GoBackProblem> for LibraryGoBackProblem {
     fn from(problem: GoBackProblem) -> Self {
         match problem {
@@ -1064,7 +1150,7 @@ impl From<DeleteFailure> for DeleteProblem {
 }
 
 /// The title of the song, or its file name when its tags have none.
-fn title_of(song: &Song) -> String {
+pub fn title_of(song: &Song) -> String {
     song.title
         .clone()
         .unwrap_or_else(|| file_name(Path::new(&song.path)))
@@ -1086,7 +1172,7 @@ impl From<Item> for LibraryItem {
     }
 }
 
-fn cut(text: &str, max_chars: usize) -> String {
+pub fn cut(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
@@ -1116,7 +1202,7 @@ fn refuse_not_handed_over(
 /// The paths that can be added, in the one spelling the library keeps so a file can't be in there
 /// twice, and each path that can't be, with why. A path inside a folder that is added too is left
 /// out, so the order they were dropped in makes no difference.
-fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
+pub fn checked_paths(paths: Vec<PathBuf>) -> (Vec<String>, Vec<RefusedPath>) {
     let mut addable = Vec::new();
     let mut skipped = Vec::new();
     for path in paths {
@@ -1141,7 +1227,7 @@ fn has_subfolder(folder: &str) -> bool {
 }
 
 /// The one spelling of a path that the library keeps, so a file can't be in there twice.
-fn spelling(path: &Path) -> String {
+pub fn spelling(path: &Path) -> String {
     path.components()
         .collect::<PathBuf>()
         .to_string_lossy()
@@ -1166,7 +1252,7 @@ fn refused_with(
 /// Why the path can't be added, if it can't. A network path is refused before the disk is
 /// asked: opening one would send the user's Windows credentials to its server. Only a file or a
 /// folder is opened: opening a pipe waits for a writer, and would hold up a thread for good.
-fn problem_with(path: &Path) -> Option<PathProblem> {
+pub fn problem_with(path: &Path) -> Option<PathProblem> {
     if is_network_path(path) {
         return Some(PathProblem::NetworkPath);
     }
@@ -1362,16 +1448,14 @@ mod tests {
             let db_path = dir.path().join("streamline.db");
             let pool = BackgroundPool::new();
             let writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
-            let library = Arc::new(
-                Library::new(
-                    streamline_db::open(&db_path).unwrap(),
-                    Arc::clone(&writer),
-                    Arc::new(Store::new(1)),
-                    pool.clone(),
-                    Arc::new(ReadGate::new()),
-                )
-                .unwrap(),
-            );
+            let library = Arc::new(Library::new(
+                streamline_db::open(&db_path).unwrap(),
+                Arc::clone(&writer),
+                Arc::new(Store::new(1)),
+                pool.clone(),
+                Arc::new(ReadGate::new()),
+            ));
+            library.publish().unwrap();
             let dropped = Arc::new(DroppedFiles::new(Arc::new(Store::new(1))));
             let picked = Arc::new(PickedPaths::default());
             let clipboard = Arc::new(RecordedClipboard::default());
@@ -2170,6 +2254,34 @@ mod tests {
     }
 
     #[test]
+    fn dragged_entries_give_their_songs_in_the_order_of_the_list_also_one_that_is_in_it_twice() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["a", "b", "c"]);
+        let pop = app.create_folder(None, "Pop");
+        for entries in [entry_ids(&all), vec![entry_ids(&all)[0].clone()]] {
+            app.invoke(
+                "library_add_to",
+                json!({"fromFolderId": ALL_MEDIA, "entryIds": entries, "toFolderId": pop, "line": null}),
+            );
+        }
+        let in_pop = entry_ids(&app.page_of(&pop, "", 0));
+
+        let song_ids = app.invoke(
+            "library_song_ids",
+            json!({"folderId": pop, "entryIds": [in_pop[3], in_pop[2], in_pop[0], entry_ids(&all)[1]]}),
+        );
+
+        assert_eq!(
+            song_ids,
+            json!([
+                song_id_of(&all, "a"),
+                song_id_of(&all, "c"),
+                song_id_of(&all, "a")
+            ])
+        );
+    }
+
+    #[test]
     fn a_clipboard_that_refuses_the_text_says_the_copy_failed() {
         let app = TestApp::new();
         let ids = entry_ids(&library_of(&app, &["a"]));
@@ -2632,6 +2744,65 @@ mod tests {
             ),
             json!({"kind": "folderGone"})
         );
+    }
+
+    #[test]
+    fn undo_of_songs_undoes_a_move_an_add_a_removal_and_a_row_of_key_presses() {
+        let app = TestApp::new();
+        let all = entry_ids(&library_of(&app, &["a", "b", "c"]));
+        let (show, news) = (
+            app.create_folder(None, "Show"),
+            app.create_folder(None, "News"),
+        );
+        app.invoke(
+            "library_add_to",
+            json!({"fromFolderId": ALL_MEDIA, "entryIds": all, "toFolderId": show, "line": null}),
+        );
+        let shown = entry_ids(&app.page_of(&show, "", 0));
+        let undo = || app.invoke("library_undo_songs", json!({}));
+        let press = |line: u32| {
+            app.invoke(
+                "library_move_by_keys",
+                json!({"folderId": show, "entryIds": [shown[0]], "line": line, "keyRow": "one"}),
+            )
+        };
+
+        assert_eq!(press(2), Value::Null);
+        assert_eq!(press(3), Value::Null);
+        assert_eq!(app.titles_of(&show), ["b", "c", "a"]);
+        assert_eq!(undo(), json!({"missing": 0, "leftFolderId": null}));
+        assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
+
+        for command in ["library_move", "library_add_to"] {
+            app.invoke(
+                command,
+                json!({"fromFolderId": show, "entryIds": [shown[1]], "toFolderId": news, "line": null}),
+            );
+            assert_eq!(app.titles_of(&news), ["b"]);
+            assert_eq!(undo(), json!({"missing": 0, "leftFolderId": news}));
+            assert_eq!(app.titles_of(&news), Vec::<String>::new());
+            assert_eq!(entry_ids(&app.page_of(&show, "", 0)), shown);
+        }
+
+        app.invoke(
+            "library_remove",
+            json!({"folderId": show, "entryIds": shown}),
+        );
+        app.invoke(
+            "library_remove_from_library",
+            json!({"folderId": ALL_MEDIA, "entryIds": [all[1]]}),
+        );
+        assert_eq!(undo(), json!({"missing": 1, "leftFolderId": null}));
+        assert_eq!(app.titles_of(&show), ["a", "c"]);
+        assert_eq!(undo(), json!({"kind": "nothingToUndo"}));
+
+        app.invoke(
+            "library_move",
+            json!({"fromFolderId": show, "entryIds": [shown[0]], "toFolderId": news, "line": null}),
+        );
+        app.invoke("library_delete_folder", json!({"folderId": show}));
+        assert_eq!(undo(), json!({"kind": "folderGone"}));
+        assert_eq!(app.titles_of(&news), ["a"]);
     }
 
     #[test]
@@ -3243,6 +3414,25 @@ mod tests {
         );
         assert!(app.dir.path().join("music").join("a.mp3").exists());
         assert_eq!(app.titles_of(ALL_MEDIA), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_song_dropped_on_a_deck_is_on_its_way_into_it() {
+        let app = TestApp::with_decks(&[("deck-a", "A")]);
+        let song_id = song_id_of(&library_of(&app, &["a"]), "a");
+        let drop_on = |deck_id: &str, song_id: &Value| {
+            app.invoke(
+                "deck_load_song",
+                json!({"deckId": deck_id, "songId": song_id, "playNow": false}),
+            )
+        };
+
+        assert_eq!(drop_on("deck-a", &json!("nope"))["kind"], "unknownSong");
+        assert_eq!(drop_on("deck-b", &song_id)["kind"], "noDeck");
+        assert_eq!(drop_on("deck-a", &song_id), Value::Null);
+
+        let decks = &app.decks.as_ref().unwrap().decks;
+        assert_eq!(json!(decks.songs().song_ids), json!([song_id]));
     }
 
     #[test]

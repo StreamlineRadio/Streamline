@@ -1,3 +1,4 @@
+import { faPlus } from '@fortawesome/free-solid-svg-icons';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
@@ -68,6 +69,16 @@ describe('ContextMenu', () => {
 		expect(onselect).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
 		expect(entry('Remove')).toBeDisabled();
+	});
+
+	it('shows the icon of an item before its label, which screen readers skip', () => {
+		renderMenu([{ label: 'Deck', icon: faPlus }, { label: 'Library' }]);
+
+		const icon = entry('Deck').querySelector('svg');
+		expect(icon).toHaveAttribute('data-icon', 'plus');
+		expect(icon).toHaveAttribute('aria-hidden', 'true');
+		expect(entry('Deck').textContent?.trim()).toBe('Deck');
+		expect(entry('Library').querySelector('svg')).toBeNull();
 	});
 
 	it('draws a line above an item that asks for one', () => {

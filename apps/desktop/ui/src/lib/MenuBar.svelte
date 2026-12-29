@@ -1,7 +1,11 @@
 <script lang="ts" module>
+	import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
+
 	export interface MenuEntry {
 		id: string;
 		label: string;
+		/** Shows before the label of an action. Screen readers skip it. */
+		icon?: IconDefinition;
 		/** A radio or check entry shows whether it is on. An info entry is text only. */
 		kind?: 'action' | 'radio' | 'check' | 'info';
 		checked?: boolean;
@@ -23,6 +27,7 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { m } from '../paraglide/messages.js';
 
 	let { menus }: { menus: Menu[] } = $props();
@@ -303,6 +308,8 @@
 						</svg>
 					{/if}
 				</span>
+			{:else if entry.icon}
+				<FontAwesomeIcon icon={entry.icon} class="size-3 shrink-0" />
 			{/if}
 			{entry.label}
 		</button>

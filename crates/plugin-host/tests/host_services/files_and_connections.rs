@@ -77,8 +77,7 @@ impl Rig {
              kind = \"headless\"\n"
         );
         let folder = tempfile::tempdir_in(self._folder.path()).unwrap().keep();
-        self.lifecycle
-            .installed([package(&folder, &manifest, BACKGROUND_WASM, &[])]);
+        self.install(&folder, &manifest, BACKGROUND_WASM, &[]);
         self.wait_until_it_runs(module_id);
     }
 

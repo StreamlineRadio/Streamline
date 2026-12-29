@@ -64,6 +64,7 @@ struct Rig {
     store: Arc<Store>,
     modules: Arc<Modules>,
     lifecycle: Arc<ModuleLifecycle>,
+    compile_cache: Arc<CompileCache>,
     tasks: tokio::runtime::Runtime,
     _folder: TempDir,
 }
@@ -148,6 +149,7 @@ impl Rig {
             .unwrap();
         let database = folder.path().join("streamline.db");
         let writer = Writer::spawn(streamline_db::open(&database).unwrap());
+        let compile_cache = Arc::new(CompileCache::new(folder.path().join("compiled")));
         let parts = LifecycleParts {
             store: Arc::clone(&store),
             modules: Arc::clone(&modules),
@@ -155,7 +157,7 @@ impl Rig {
             built_ins: Bundled::parse("modules = []").unwrap(),
             unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
             compile_program: test_hooks::compile_program(),
-            compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
+            compile_cache: Arc::clone(&compile_cache),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             language: language.to_owned(),
@@ -168,15 +170,24 @@ impl Rig {
              version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.2.0\"\n\
              implements = [\"{implements}\"]\n{more}"
         );
-        lifecycle.installed([package(folder.path(), &manifest, logic, files)]);
-        Rig {
+        let rig = Rig {
             module_id: module_id.to_owned(),
             store,
             modules,
             lifecycle,
+            compile_cache,
             tasks,
             _folder: folder,
-        }
+        };
+        rig.install(rig._folder.path(), &manifest, logic, files);
+        rig
+    }
+
+    /// The tests here are about what a module does, so it is compiled already.
+    fn install(&self, folder: &Path, manifest: &str, logic: &[u8], files: &[(&str, &str)]) {
+        let package = package(folder, manifest, logic, files);
+        test_hooks::keep_code(&self.compile_cache, &package.id, logic);
+        self.lifecycle.installed([package]);
     }
 
     /// The windows with the settings that they have of their own.

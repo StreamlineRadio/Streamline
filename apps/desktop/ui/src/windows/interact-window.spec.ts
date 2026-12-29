@@ -5,10 +5,12 @@ const { interactable, interact } = vi.hoisted(() => {
 	const interactable = {
 		draggable: vi.fn(),
 		resizable: vi.fn(),
+		on: vi.fn(),
 		unset: vi.fn()
 	};
 	interactable.draggable.mockReturnValue(interactable);
 	interactable.resizable.mockReturnValue(interactable);
+	interactable.on.mockReturnValue(interactable);
 	const interact = Object.assign(
 		vi.fn(() => interactable),
 		{
@@ -65,8 +67,23 @@ function resizeOptions() {
 	return interactable.resizable.mock.calls[0][0];
 }
 
+/** Whether the browser may start to select text now. */
+const maySelect = () => window.dispatchEvent(new Event('selectstart', { cancelable: true }));
+
+/** The user presses, and interact.js knows whether that takes hold of what it is on. */
+function press(action: 'drag' | 'resize' | null) {
+	window.dispatchEvent(new PointerEvent('pointerdown'));
+	const [type, listener] = interactable.on.mock.calls.at(-1)!;
+	expect(type).toBe('down');
+	listener({ interaction: { prepared: { name: action } } });
+}
+
+const letGo = () => window.dispatchEvent(new PointerEvent('pointerup'));
+
 describe('interactWindow', () => {
 	beforeEach(() => {
+		letGo();
+		interactable.on.mockClear();
 		interact.mockClear();
 		interactable.draggable.mockClear();
 		interactable.resizable.mockClear();
@@ -291,6 +308,79 @@ describe('interactWindow', () => {
 		resizeOptions().listeners.end();
 
 		expect(handlers.onEnd).toHaveBeenCalledOnce();
+	});
+
+	it.each(['drag', 'resize'] as const)(
+		'selects no text while the user holds the window for a %s, and can after that',
+		(action) => {
+			attach();
+
+			press(action);
+			expect(maySelect()).toBe(false);
+
+			letGo();
+			expect(maySelect()).toBe(true);
+		}
+	);
+
+	it('leaves the text alone in a press that takes hold of nothing', () => {
+		attach();
+
+		press(null);
+
+		expect(maySelect()).toBe(true);
+	});
+
+	it.each(['pointercancel', 'pointerdown'])(
+		'selects text again after a %s, when the app never heard that the user let go',
+		(type) => {
+			attach();
+			press('resize');
+
+			window.dispatchEvent(new PointerEvent(type));
+
+			expect(maySelect()).toBe(true);
+		}
+	);
+
+	describe('with text that is selected', () => {
+		const selection = getSelection()!;
+
+		beforeEach(() => {
+			document.body.innerHTML = '<p>Yesterday</p>';
+			selection.selectAllChildren(document.body.firstElementChild!);
+		});
+
+		/** What WebKit does when the press takes the focus out of the window with the text. */
+		function loseSelection() {
+			selection.removeAllRanges();
+			document.dispatchEvent(new Event('selectionchange'));
+		}
+
+		it.each(['drag', 'resize'] as const)(
+			'keeps it when the user holds a window for a %s',
+			(action) => {
+				attach();
+
+				press(action);
+				loseSelection();
+
+				expect(String(selection)).toBe('Yesterday');
+			}
+		);
+
+		it('leaves it to the browser in a press that takes hold of nothing, and after the gesture', () => {
+			attach();
+			press(null);
+			loseSelection();
+			expect(String(selection)).toBe('');
+
+			selection.selectAllChildren(document.body.firstElementChild!);
+			press('resize');
+			letGo();
+			loseSelection();
+			expect(String(selection)).toBe('');
+		});
 	});
 
 	it('stops listening when the window goes away', () => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { moduleScript, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
@@ -42,6 +43,7 @@ const DECK_TITLE = '[data-testid="deck-title"]';
 const DECK_MESSAGE = '[data-window-id="deck-a"] [role="alert"]';
 const DECK_ERROR = `${DECK_MESSAGE} .select-text`;
 const ENCODERS = '[data-window-id="streamline.encoders-a"]';
+const PLUGIN = 'com.example.queue';
 
 describe('selecting text in the app', () => {
 	let app: RunningApp;
@@ -121,6 +123,9 @@ describe('selecting text in the app', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			const plugin = path.join(app.dataDir, 'plugin.slplugin');
+			await writeFile(plugin, packModule(PLUGIN, { 'index.js': moduleScript('queue') }));
+			await app.inspect.call('load_module', { path: plugin });
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {
@@ -133,10 +138,16 @@ describe('selecting text in the app', () => {
 						instances: [
 							moduleWindow('library-a', 'streamline.library', 20, 20, 420, 1),
 							moduleWindow('deck-a', 'streamline.deck', 420, 20, 200, 2),
-							moduleWindow('streamline.encoders-a', 'streamline.encoders', 420, 240, 200, 3)
+							moduleWindow('streamline.encoders-a', 'streamline.encoders', 420, 240, 200, 3),
+							moduleWindow('plugin-a', PLUGIN, 820, 20, 200, 4)
 						]
 					}
 				}
+			});
+			// A window that comes back to its place could snap to another one.
+			await app.inspect.call('rpc', {
+				command: 'settings_set',
+				args: { key: 'ui.snapWindows', value: false }
 			});
 			await app.ui.reload();
 			await ignoreFocusLossOfTheSystem(app);
@@ -308,6 +319,58 @@ describe('selecting text in the app', () => {
 
 		await waitUntil('the title to be selected', async () => (await selectedText()) === 'Alpha');
 	});
+
+	const windowRect = (windowId: string) =>
+		run<{ x: number; y: number; right: number; bottom: number }>(
+			`const { x, y, right, bottom } = document
+				.querySelector('[data-window-id="' + arguments[0] + '"]').getBoundingClientRect();
+			return { x, y, right, bottom };`,
+			windowId
+		);
+
+	it('selects no text when the corner of a deck goes over its title and back, and can right after', async () => {
+		await clearSelection();
+		const deck = await windowRect('deck-a');
+		const corner = { x: deck.right - 3, y: deck.bottom - 3 };
+
+		await app.ui.drag(corner, await middleOfText(DECK_TITLE), { hold: true });
+		assert.ok((await windowRect('deck-a')).right < deck.right);
+		assert.equal(await selectedText(), '');
+		await app.ui.movePointer(corner);
+		await app.ui.release();
+		assert.deepEqual(await windowRect('deck-a'), deck);
+		assert.equal(await selectedText(), '');
+
+		await app.ui.doubleClick(await middleOfText(DECK_TITLE));
+		await waitUntil('the title to be selected', async () => (await selectedText()) === 'Alpha');
+	});
+
+	for (const windowId of ['deck-a', 'streamline.encoders-a', 'plugin-a']) {
+		it(`keeps the text that is selected when ${windowId} is moved and resized`, async () => {
+			await clearSelection();
+			await app.ui.doubleClick(await middleOfText(DECK_TITLE));
+			await waitUntil('the title to be selected', async () => (await selectedText()) === 'Alpha');
+			const { x, y, right, bottom } = await windowRect(windowId);
+
+			for (const held of [
+				{ x: x + 60, y: y + 16 },
+				// Further in, a press can be on the scrollbar of the window.
+				{ x: right - 1, y: y + 100 },
+				{ x: x + 3, y: bottom - 3 }
+			]) {
+				await app.ui.drag(held, { x: held.x + 40, y: held.y + 30 }, { hold: true });
+				assert.notDeepEqual(
+					await windowRect(windowId),
+					{ x, y, right, bottom },
+					`held at ${JSON.stringify(held)}`
+				);
+				await app.ui.movePointer(held);
+				await app.ui.release();
+				assert.deepEqual(await windowRect(windowId), { x, y, right, bottom });
+				assert.equal(await selectedText(), 'Alpha');
+			}
+		});
+	}
 
 	it('selects the text of an error with the mouse, and only that text', async () => {
 		await failToLoad();

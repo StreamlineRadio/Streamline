@@ -38,6 +38,7 @@ impl GainHandle {
         self.gain.set(10.0_f32.powf(gain_db / 20.0));
     }
 
+    /// A node for the graph being built. Put it in one graph at a time, once.
     pub fn node(&self) -> Gain {
         Gain {
             gain: self.gain.attach(),

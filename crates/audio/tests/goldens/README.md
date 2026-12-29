@@ -12,10 +12,14 @@ Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit flo
 | `gain_steps.wav`              | a tone through a gain node: down 12 dB, to silence, then up 6 dB                               |
 | `gain_change_during_ramp.wav` | the same tone, while the gain turns around twice in the middle of a ramp                       |
 | `utility_bus.wav`             | three tones, each through a gain node, into a bus with a meter behind it                       |
+| `crossfader_linear.wav`       | two tones into a crossfader, with a 60 ms ramp from A to B that starts inside a block          |
+| `crossfader_equal_power.wav`  | the same ramp along the equal-power curve                                                      |
+| `crossfader_cut.wav`          | the same ramp along the cut curve, which goes over in 10 ms from the middle on                 |
+| `crossfader_changes.wav`      | the same tones: to B, back to A during that, another curve, then a ramp that is late           |
 
 The sources are generated in the test, never decoded, so a render does not depend on a deck's read-ahead.
 
-A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. The limiter's release rate comes from `f32::exp`, and that is the one place where platforms can differ in the last bit.
+A render passes when the reference has the header and the length `write_wav` gives for it, and every sample is within `TOLERANCE` (1e-4) of its reference. Platforms can differ in the last bit in two places: the limiter's release rate comes from `f32::exp`, and the equal-power curve of the crossfader from `f32::sin`.
 
 After a change that is meant to alter the output, rewrite the references:
 

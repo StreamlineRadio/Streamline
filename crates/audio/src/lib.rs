@@ -8,6 +8,7 @@ pub mod backend;
 pub mod block_ring;
 pub mod clock;
 mod collector;
+pub mod crossfader;
 pub mod device;
 pub mod engine;
 pub mod fan_out;

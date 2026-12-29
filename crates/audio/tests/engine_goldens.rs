@@ -9,6 +9,7 @@
 //! diff in a PR, so the run prints the largest change per file:
 //! `STREAMLINE_UPDATE_GOLDENS=1 cargo test -p streamline-audio --test engine_goldens -- --nocapture`
 
+use std::cell::RefCell;
 use std::env;
 use std::f64::consts::TAU;
 use std::fs;
@@ -16,7 +17,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use streamline_audio::graph::{GraphBuilder, Node};
+use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
+use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render};
 use streamline_audio::tap::{TapHandle, tap_ring};
@@ -27,8 +29,8 @@ use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 /// The limiter's release rate comes from `f32::exp`, which each platform's math library computes,
 /// and a rate one step in the last place off moves a rendered sample by up to 6.2e-5. Nothing
 /// else varies between platforms in a way that matters: the graph and the master only add,
-/// multiply and divide, and another math library's sine differs in the 16th digit, which the
-/// cast to `f32` drops.
+/// multiply and divide, a step in the last place of the crossfader's `f32::sin` is 6e-8, and
+/// another math library's `f64` sine differs in the 16th digit, which the cast to `f32` drops.
 const TOLERANCE: f32 = 1e-4;
 const UPDATE_VARIABLE: &str = "STREAMLINE_UPDATE_GOLDENS";
 /// The bytes `Rendered::write_wav` writes before the samples.
@@ -413,6 +415,74 @@ fn render_utility_bus() -> Rendered {
         Script::new().at(Duration::from_millis(30), || gains[1].set_gain_db(-12.0)),
     )
     .unwrap()
+}
+
+/// Two tones into a crossfader.
+fn crossfader_graph(crossfader: &CrossfaderHandle) -> Graph {
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(crossfader.node());
+    let tone_a = builder.add(Tone::new(440.0, [0.4, 0.2]));
+    let tone_b = builder.add(Tone::new(1_000.0, [0.1, 0.3]));
+    builder.connect_to_input(tone_a, output_node, INPUT_A);
+    builder.connect_to_input(tone_b, output_node, INPUT_B);
+    builder.compile(output_node).unwrap()
+}
+
+/// From A to B along `curve` in 60 ms, scheduled for a frame in the middle of a block.
+fn render_scheduled_crossfade(curve: Curve) -> Rendered {
+    let mut crossfader = CrossfaderHandle::default();
+    crossfader.set_curve(curve);
+    crossfader.set_position(-1.0);
+    crossfader.ramp_at(1_000, 1.0, Duration::from_millis(60));
+
+    render(
+        &mut crossfader_graph(&crossfader),
+        Duration::from_millis(100),
+        Script::new(),
+    )
+    .unwrap()
+}
+
+/// To B, back to A in the middle of that, another curve, and a ramp whose start has passed.
+fn render_crossfader_changes() -> Rendered {
+    let crossfader = RefCell::new(CrossfaderHandle::default());
+    let mut graph = crossfader_graph(&crossfader.borrow());
+
+    render(
+        &mut graph,
+        Duration::from_millis(100),
+        Script::new()
+            .at(Duration::from_millis(10), || {
+                crossfader.borrow().set_position(1.0)
+            })
+            .at(Duration::from_millis(16), || {
+                crossfader.borrow().set_position(-0.5)
+            })
+            .at(Duration::from_millis(40), || {
+                crossfader.borrow().set_curve(Curve::Linear)
+            })
+            .at(Duration::from_millis(60), || {
+                let length = Duration::from_millis(20);
+                crossfader.borrow_mut().ramp_at(0, 1.0, length);
+            }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_scheduled_crossfade_matches_the_golden_of_its_curve() {
+    for (curve, name) in [
+        (Curve::Linear, "crossfader_linear"),
+        (Curve::EqualPower, "crossfader_equal_power"),
+        (Curve::Cut, "crossfader_cut"),
+    ] {
+        assert_matches_golden(name, &render_scheduled_crossfade(curve));
+    }
+}
+
+#[test]
+fn the_changes_of_a_crossfader_match_their_golden() {
+    assert_matches_golden("crossfader_changes", &render_crossfader_changes());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Toast, ToastStack } from '@streamline/components';
+	import { Toast, ToastStack } from '@streamline/components/internal';
 	import { commands, type ModuleMessages } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import { getLocale } from '../paraglide/runtime.js';

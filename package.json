@@ -12,15 +12,15 @@
 		"test-servers:down": "node scripts/test-servers.ts down",
 		"compile": "pnpm -r --if-present compile",
 		"check": "pnpm -r --if-present check",
-		"lint": "prettier --check . && eslint *.ts && pnpm -r --parallel --if-present lint",
-		"lint:fix": "prettier --write . && eslint --fix *.ts && pnpm -r --parallel --if-present lint:fix",
+		"lint": "prettier --check . && eslint *.ts sdk/examples && pnpm -r --parallel --if-present lint",
+		"lint:fix": "prettier --write . && eslint --fix *.ts sdk/examples && pnpm -r --parallel --if-present lint:fix",
 		"test": "pnpm -r --if-present test",
 		"e2e": "pnpm --filter @streamline/desktop-e2e e2e",
 		"prepare": "husky"
 	},
 	"packageManager": "pnpm@11.9.0",
 	"lint-staged": {
-		"*.{ts,js}": [
+		"*.{ts,js,svelte}": [
 			"prettier --write",
 			"eslint --fix --quiet"
 		],

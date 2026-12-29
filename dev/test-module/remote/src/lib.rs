@@ -77,6 +77,10 @@ impl commands::Guest for Module {
     fn events() -> Result<Vec<String>, CallError> {
         Ok(EVENTS.take())
     }
+
+    fn crash() -> Result<(), CallError> {
+        core::arch::wasm32::unreachable()
+    }
 }
 
 impl subscriber::Guest for Module {

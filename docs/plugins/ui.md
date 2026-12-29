@@ -1,0 +1,256 @@
+# The web UI of a module
+
+A module with a window has a web UI in `ui/` of its package. It starts at `ui/index.js`, an ES module that exports `mount`.
+
+```js
+export function mount(element, hostApi) {
+	const button = document.createElement('button');
+	button.textContent = 'Play';
+	button.onclick = () => hostApi.rpc('deck-1', 'streamline:deck@1', 'play');
+	element.append(button);
+}
+```
+
+Streamline calls `mount` once for every window of your module. `element` is an empty element that fills the window. The window says that it is loading until `mount` is done, so you can return a promise. When `index.js` has no `mount`, or `mount` throws, the window says that the module can't be loaded, and the reason is in the console.
+
+Every window has a page of its own, in a frame without access to the app or the network ([ADR 0005](../adr/0005-module-ui-isolation.md)). `hostApi` is the only way out. It works the same in Streamline and in a window that popped out. When your module stops, its page goes away at once and there is no call to clean up. When it starts again, it gets a new page and a new `mount`.
+
+[The SDK](./js-sdk.md) has the types of all this, and the components that Streamline itself is made of.
+
+## Your own instance
+
+`hostApi.instanceId` is the instance behind the window. It is the target of a command for your own logic, and the source of your own state. For most modules it is the id of the window. All windows of a singleton have the same instance.
+
+## Colors
+
+Your page has the colors of Streamline as CSS variables, from before `mount` is called. The page itself has no background, so you see that of the window.
+
+```css
+.song {
+	color: var(--color-primary-100);
+	border-bottom: 1px solid var(--color-primary-700);
+}
+.song:hover {
+	background: var(--color-primary-800);
+}
+```
+
+There are six colors: `primary`, `secondary`, `success`, `danger`, `warning` and `info`. Each has the shades 50, 100, 200 and so on up to 900, and 950. So `--color-danger-500` is one of them.
+
+Streamline itself uses them like this:
+
+| Variable                | For                                         |
+| ----------------------- | ------------------------------------------- |
+| `--color-primary-900`   | The background of a window                  |
+| `--color-primary-800`   | A title bar or a button, on that background |
+| `--color-primary-700`   | Borders                                     |
+| `--color-primary-100`   | Text. Your page starts with it              |
+| `--color-primary-300`   | Text that matters less                      |
+| `--color-secondary-500` | What is selected or has the focus           |
+
+`success`, `warning` and `danger` are for what goes well, needs attention or went wrong. Text in these colors has the shade 300.
+
+Only the dark theme is there now. When Streamline gets another one, the variables get other values while your page is open. So use the variables themselves and no copies of their values. A script can read one with `getComputedStyle(document.documentElement).getPropertyValue('--color-primary-100')`.
+
+If you build your CSS with Tailwind 4, take the theme from [the SDK](./js-sdk.md). With `theme(reference)` you get classes such as `bg-primary-900`, and they use the variables of your page.
+
+```css
+@import 'tailwindcss';
+@import '@streamline/components/theme.css' theme(reference);
+```
+
+## Languages
+
+Your texts go in one JSON file per language, in `ui/messages/`. That is all it takes. This is `ui/messages/en.json`:
+
+```json
+{
+	"play": "Play",
+	"added": "{count} jingles added to {folder}"
+}
+```
+
+And `ui/messages/nl.json`:
+
+```json
+{
+	"play": "Afspelen",
+	"added": "{count} jingles toegevoegd aan {folder}"
+}
+```
+
+```js
+button.textContent = hostApi.text('play');
+line.textContent = hostApi.text('added', { count: 3, folder: 'Intro' });
+```
+
+`text(key, values)` gives the text in the language of Streamline. A `{name}` in it becomes the value with that name. A `{name}` without a value stays as it is.
+
+You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key. An empty text (`"play": ""`) counts as missing.
+
+A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped.
+
+Show a text with `textContent`, as above. It is not HTML, and a value can be the title of a song with a `<` in it.
+
+`hostApi.language` is the language of Streamline, such as `nl`, also when you have no file for it. Use it for numbers and dates:
+
+```js
+new Intl.NumberFormat(hostApi.language).format(1234.5);
+```
+
+If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out. The language stays the same for as long as your page is open.
+
+## Commands
+
+```js
+await hostApi.rpc('deck-1', 'streamline:deck@1', 'seek', { seconds: 30 });
+```
+
+`rpc(instanceId, interface, command, payload)` sends a command to an instance and gives its answer. The names of the command and its arguments are in camelCase. The payload is an object, and you can leave it out. An answer without a value is `null`.
+
+You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app.
+
+Commands to one instance are done one at a time, in the order in which you sent them. A command to another instance doesn't wait for those. A command that you sent may still be done after your window closes.
+
+When a command is refused, the promise rejects with a `HostError`. Its `kind` says why:
+
+| `kind`             | When                                                                            |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `unknownInterface` | There is no such interface                                                      |
+| `unknownVersion`   | The interface is there, but not with this major version                         |
+| `unknownCommand`   | The interface has no such command                                               |
+| `wrongPayload`     | The payload doesn't fit the command. `message` says what is wrong               |
+| `tooLarge`         | The payload or the answer is larger than 1 MiB                                  |
+| `denied`           | Your manifest doesn't require control over the interface                        |
+| `unavailable`      | The instance isn't there or doesn't run                                         |
+| `unsupported`      | The other module has an older version of the interface, without this command    |
+| `busy`             | Too many commands wait, for the other module or in this window. Try again later |
+| `circular`         | The other module waits for yours                                                |
+| `failed`           | The other module refused. `reason` is what it said                              |
+
+A later version of the host API can have more kinds, also within the same major version. Treat a `kind` that you don't know as `failed`. Every error has a `message`, but only `failed` itself has a `reason`.
+
+## State
+
+```js
+const decks = new Map();
+const stop = hostApi.state.subscribe(['streamline:deck@1'], (message) => {
+	if (message.kind === 'snapshot') {
+		decks.clear();
+		for (const { instance, state } of message.entries) decks.set(instance, state);
+	} else if (message.kind === 'patch' || message.kind === 'live') {
+		decks.set(message.instance, { ...decks.get(message.instance), ...message.changes });
+	} else if (message.kind === 'removed') {
+		decks.delete(message.instance);
+	}
+});
+```
+
+`state.subscribe(interfaces, listener)` follows every instance with one of these interfaces. It returns the function that stops it. Your manifest has to require each interface, with `read` or `control`. For an interface that your module implements itself you get your own instance without that.
+
+- `snapshot` has all state there is, in `entries`. It comes first. It can also come later, when your window fell behind. It takes the place of everything you had, and you may have missed events.
+- `patch` has the fields that changed, in `changes`. A new instance starts with one, which may be empty.
+- `live` has the latest value of live fields, such as the position of a deck. It comes 30 times a second at most, and the values in between are skipped.
+- `removed` says that the instance is gone.
+- `event` has the name in `event` and the rest in `payload`.
+
+All of them but `snapshot` have the `instance` and the `interface` that they are about.
+
+A later version of the host API can have more kinds, also within the same major version. Ignore a message with a `kind` that you don't know. So end with a check for the last kind that you use, like the example does, and not with an `else` for everything that is left.
+
+The next messages wait until your listener returns. A listener that takes long only slows down its own subscription. When it throws, the error goes to the console and the rest goes on. A subscription that is refused, for example because the manifest doesn't require the interface, says so in the console.
+
+## Messages
+
+```js
+const close = hostApi.showToast({ kind: 'warning', text: 'There are no more jingles.' });
+```
+
+The message shows in the top third of the window that you call it from. `kind` is `info`, `success`, `warning` or `error`. The text shows as it is, never as HTML, so give it in [the language of the user](#languages). `showToast` returns the function that closes the message again.
+
+- `info` and `success` close after 8 seconds, `warning` and `error` after 15.
+- With `lasting: true` a message stays until you close it. Use that for a problem, and close it once the problem is over. The user can hide it. It is then an icon in the title bar of the window, or at the bottom right of a window that popped out.
+- The same text twice is one message, which starts its time again.
+- Messages that don't fit wait behind a "+N".
+
+## Cover art
+
+```js
+const cover = await hostApi.coverArt(song.id, 64);
+if (cover) image.src = URL.createObjectURL(cover);
+```
+
+`coverArt(songId, size)` gives the cover of a song as a `Blob` with a JPEG. The size is 64 or 256, the most pixels that it is wide and high. It gives `null` when there is no cover. Streamline doesn't read the covers of songs yet, so for now that is always the case.
+
+Call `URL.revokeObjectURL` when you no longer show it.
+
+## Dragging songs
+
+The user can drag songs from one window to another: from the Library to a deck or to your window, and from your window to a deck or to another module. For both ways your manifest has to require the library:
+
+```toml
+[[requires]]
+interface = "streamline:library@1"
+access = "read"
+```
+
+`read` is enough for the drag itself. To look up the titles of the songs with `findSongs` you need `control`.
+
+This lets the user drag songs out of a list:
+
+```js
+const stop = hostApi.dragSongs(list, (pressed) => {
+	const row = pressed.closest('[data-song-id]');
+	return row ? [row.dataset.songId] : [];
+});
+```
+
+`dragSongs(element, songsAt)` follows the pointer from where the user presses in `element`. After 4 pixels it calls `songsAt` with the element that was pressed. Return the ids of the songs that go along, in their order. Without any there is no drag, and a press in a text field never starts one. Streamline does the rest: a deck shows that it takes the songs, Escape cancels, and the click at the end of a drag doesn't get to your list. A deck loads the first song only.
+
+And this takes the songs that the user drops on your window:
+
+```js
+const stop = hostApi.takeSongs((drag) => {
+	if (drag.kind === 'over') showLineAt(drag.y);
+	else if (drag.kind === 'left') hideLine();
+	else if (drag.kind === 'dropped') {
+		if (drag.fromHere) moveSongs(drag.songIds, drag.y);
+		else addSongs(drag.songIds, drag.y);
+	}
+});
+```
+
+- `over` says where the songs are over your window. It comes again when the pointer moves.
+- `left` says that they are no longer over it. It also comes right before `dropped`, so hiding your mark in one place is enough.
+- `dropped` has the ids in `songIds`. Before the drop you don't know which songs they are. The same song can be in it twice.
+
+Ignore a `kind` that you don't know, like the example does. A later version of the host API can have more.
+
+`x` and `y` are in your page, like `clientX` and `clientY` of an event. `shift` and `copy` say what the user holds. On a deck Shift means "play this now". `copy` is Ctrl, or Option on a Mac. In the Library that adds the songs where they land and leaves them where they were too. Do the same if that makes sense for your list.
+
+A drag out of your window that ends in your window comes to `takeSongs` as well, so you can let the user change the order with it. `over` and `dropped` then have `fromHere: true`, which Streamline sets. For songs from the Library or from another window of your module it is `false`. Go by that, and not by what you remember of your last drag: you don't hear that the user cancelled it, and the next drop can have the same song from the Library.
+
+Both return the function that stops it. When Streamline refuses one, the console says why. `denied` means that the manifest doesn't require the library, or that a drag started without the user pressing in your page.
+
+Keep in mind:
+
+- Your mark for `over` should not move anything. Draw it over your list, or keep the room for it free.
+- On Windows the user can't drag songs out of your window yet, also not to another place in it. Streamline refuses those drags with `denied`. Taking songs from the Library works.
+- Songs don't go from one window of your system to another. A window that popped out can only drag within itself, and dropping songs outside of it does nothing.
+- Don't call `preventDefault` for `pointermove` or `pointerup`, or stop them, in a listener of the window that comes first. Streamline needs them in your page.
+
+## Limits
+
+These count per window.
+
+| What                                 | At most              | After that                                                        |
+| ------------------------------------ | -------------------- | ----------------------------------------------------------------- |
+| Commands without an answer           | 16                   | `busy`                                                            |
+| Covers without an answer             | 200                  | `busy`                                                            |
+| Subscriptions                        | 16                   | The new one is refused, with `busy` in the console                |
+| Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
+| Text of a message                    | 1000 characters      | The rest is cut off                                               |
+| Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
+| Songs in one drag                    | About 29,000         | The drag doesn't start, with `tooLarge` in the console            |
+| A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
+| State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |

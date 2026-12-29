@@ -5,6 +5,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use secrecy::SecretString;
+use streamline_encode::StreamTags;
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError, send_titles_trusting};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -135,7 +136,10 @@ async fn logs_never_hold_the_password() {
             .await
             .is_err()
     );
-    let (titles, mut receiver) = watch::channel("Artist - Title".to_owned());
+    let (titles, mut receiver) = watch::channel(StreamTags {
+        title: Some("Artist - Title".to_owned()),
+        artist: None,
+    });
     drop(titles);
     assert_eq!(
         send_titles_trusting(&icecast_config(updating), &mut receiver, &[]).await,

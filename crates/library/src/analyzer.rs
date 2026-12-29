@@ -57,7 +57,8 @@ pub(crate) enum AnalyzeError {
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
 /// under the song id, and its loudness and cue points, which go in the song row. The cover in its
 /// tags goes to the cache too, as thumbnails. For a file that can't be decoded the row records that
-/// instead, and no pass reads it again. A file that can't be read is tried again.
+/// instead, and no pass reads it again until the app is updated. A file that can't be read is tried
+/// again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind for the sweep of the cache.
@@ -102,7 +103,7 @@ impl Analyzer {
     }
 
     /// Analyses one song on a thread of the pool, and returns how long the song is. `None` for a song
-    /// that has been analysed, or that failed to decode, as its file is now: nothing is done then.
+    /// that needs no analysis: nothing is done then.
     pub(crate) fn run(
         &self,
         song: &Song,
@@ -248,7 +249,7 @@ impl Analyzer {
             tracing::warn!(
                 ?reason,
                 path = song.path,
-                "cannot decode a song, leaving it until its file changes"
+                "cannot decode a song, leaving it until its file changes or the app is updated"
             );
         }
         Ok(())
@@ -299,8 +300,8 @@ pub(crate) fn write_committed<T: Send + 'static>(
     Ok(None)
 }
 
-/// Whether another pass over the same file would fail in the same way. A read that failed can
-/// work later: a share comes back, or a permission is restored.
+/// Whether another pass of this version over the same file would fail in the same way. A read that
+/// failed can work later: a share comes back, or a permission is restored.
 pub(crate) fn fails_until_the_file_changes(reason: &LoadError) -> bool {
     match reason {
         LoadError::Empty
@@ -464,6 +465,7 @@ mod tests {
                 peaks_key: None,
                 analyzed_at: None,
                 analysis_failed_key: None,
+                analysis_failed_version: None,
                 artwork_key: None,
             };
             let to_write = song.clone();

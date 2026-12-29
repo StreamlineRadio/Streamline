@@ -12,6 +12,8 @@ export interface LibraryItem {
 	path: string;
 	/** The last check of the file could not open it. */
 	missing: boolean;
+	/** The analysis could not decode the file, so no deck can play it. False when it is missing. */
+	unplayable: boolean;
 }
 
 export interface ItemPage {

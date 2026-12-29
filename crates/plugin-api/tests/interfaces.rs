@@ -155,6 +155,7 @@ fn the_values_of_the_library_have_these_types() {
                 "duration: option<f64>,",
                 "path: string,",
                 "missing: bool,",
+                "unplayable: option<bool>,",
             ],
         ),
         ("record entry", vec!["id: u64,", "song: song,"]),

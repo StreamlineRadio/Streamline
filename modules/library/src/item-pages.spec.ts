@@ -7,7 +7,8 @@ const item = (index: number, text = ''): LibraryItem => ({
 	songId: `song-${index}`,
 	title: `${text}song ${index}`,
 	path: `/music/${index}.mp3`,
-	missing: false
+	missing: false,
+	unplayable: false
 });
 
 /** The page the host answers for `offset`, from a list of `total` items. */

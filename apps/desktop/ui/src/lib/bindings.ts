@@ -1030,6 +1030,8 @@ export type LibraryItem_Deserialize = {
 	path: string,
 	/**  The last check of the file could not open it. */
 	missing: boolean,
+	/**  The analysis could not decode the file, so no deck can play it. False when it is missing. */
+	unplayable: boolean,
 };
 
 export type LibraryItem_Serialize = {
@@ -1042,6 +1044,8 @@ export type LibraryItem_Serialize = {
 	path: string,
 	/**  The last check of the file could not open it. */
 	missing: boolean,
+	/**  The analysis could not decode the file, so no deck can play it. False when it is missing. */
+	unplayable: boolean,
 };
 
 /**  The songs that a folder came back without, as they left the merged folder since. */

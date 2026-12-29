@@ -217,7 +217,8 @@ export interface LibraryState {
 export interface LibraryEvents {
 	/**
 	 * Songs came into these lists, left them or got another place, or a song in them changed, such
-	 * as one whose file is missing now. It comes after its `revision` is in the state.
+	 * as one whose file is missing now or turned out to be unplayable. It comes after its
+	 * `revision` is in the state.
 	 */
 	listsChanged: LibraryListsChanged;
 }
@@ -241,6 +242,12 @@ export interface LibrarySong {
 	path: string;
 	/** The app couldn't open the file the last time that it looked. */
 	missing: boolean;
+	/**
+	 * The app can't play the file: it is damaged, or of a kind that the app doesn't read. The app
+	 * finds out in the background, so it is `false` until then, and again when the file changes.
+	 * It is also `false` while the song is `missing`. An app from before this field gives nothing.
+	 */
+	unplayable: boolean | null;
 }
 
 /** A song in a list. A folder can have the same song twice, so the place has an id too. */

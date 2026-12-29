@@ -10,6 +10,7 @@ pub mod block_ring;
 pub mod clock;
 mod collector;
 pub mod crossfader;
+pub mod delay;
 pub mod device;
 pub mod ducker;
 pub mod engine;

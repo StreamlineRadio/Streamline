@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Toast, ToastStack } from '@streamline/components';
+	import { Toast, ToastStack } from '@streamline/components/internal';
 	import { commands, type OpenToast } from './bindings';
 	import { translate } from './messages';
 

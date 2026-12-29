@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-subscribe"
+description = "Enables the module_subscribe command without any pre-configured scope."
+commands.allow = ["module_subscribe"]
+
+[[permission]]
+identifier = "deny-module-subscribe"
+description = "Denies the module_subscribe command without any pre-configured scope."
+commands.deny = ["module_subscribe"]

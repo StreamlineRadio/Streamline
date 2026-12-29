@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -233,6 +234,7 @@ describe('two deck windows in the app', () => {
 		await waitUntil('the message in deck B', async () =>
 			/empty\.mp3/.test(await toastText('deck-2'))
 		);
+		await toastsAreInPlace(app.ui);
 
 		assert.equal(await toastText('deck-1'), '');
 		assert.deepEqual(

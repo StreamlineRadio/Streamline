@@ -1,0 +1,32 @@
+package test:librarian@1.0.0;
+
+/// Reads and changes the library. The tests tell it what to do.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+	use streamline:library/types@1.0.0.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+
+	/// These do the command of that name on the library.
+	read-list: func(query: list-query) -> result<page, call-error>;
+	find-songs: func(songs: list<song-ref>) -> result<list<option<song>>, call-error>;
+	add-files: func(request: add-request) -> result<add-outcome, call-error>;
+	stop-adding: func(import-id: u64) -> result<_, call-error>;
+	remove-songs: func(songs: list<string>) -> result<_, call-error>;
+	delete-files: func(songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+
+	/// The titles of the whole list, read page after page.
+	titles: func(folder-id: string) -> result<list<string>, call-error>;
+
+	/// Follows the state of the library from here on.
+	follow: func() -> result<_, call-error>;
+	/// What the library shows, as a JSON object.
+	shown: func() -> result<string, call-error>;
+	/// The events since the last time, such as `listsChanged {"folderIds":["all-media"],"revision":1}`.
+	events: func() -> result<list<string>, call-error>;
+}
+
+world librarian {
+	import streamline:host/state@1.0.0;
+	import streamline:library/client@1.0.0;
+	export streamline:host/subscriber@1.0.0;
+	export commands;
+}

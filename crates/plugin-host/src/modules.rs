@@ -7,30 +7,34 @@
 //! are held to the same contract.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
-use streamline_core::store::{QUEUE_CAPACITY, Store, Subscription, SubscriptionHandle};
+use streamline_core::store::{Store, Subscription};
 use streamline_plugin_api::{Access, InterfaceId, InterfaceSchema, Manifest};
+use tokio::sync::watch;
 use wasmtime::component::Linker;
 
-use crate::commands::{self, AppAnswer, AppCommands, CommandError, Commands, Waits};
+use crate::Description;
+use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
+use crate::host_api::streamline::host::state::StateError;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_state;
-use crate::payload::TypeReader;
+use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
 
 pub struct Modules {
     store: Arc<Store>,
-    /// Those that modules may implement and require. The app has other state in the store, and
-    /// no module gets to that by naming it.
+    /// Those of the app that modules may implement and require. The app has other state in the
+    /// store, and no module gets to that by naming it.
     interfaces: HashMap<InterfaceId, InterfaceSchema>,
+    /// Those that plugins bring, from the plugins that are there now.
+    described: Mutex<HashMap<InterfaceId, Arc<Description>>>,
     /// What the app does itself, by the name of the interface.
     app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
     /// The instances by their id.
     running: Mutex<HashMap<String, Running>>,
-    /// The subscriptions of UIs. Locked after `running` and before the store.
-    uis: Mutex<Vec<Ui>>,
     pub(crate) waits: Waits,
 }
 
@@ -48,29 +52,71 @@ pub(crate) struct Starting {
     commands: Arc<Commands>,
 }
 
-/// What a module may do with others: the names of the interfaces in its manifest.
-pub(crate) struct Contract {
-    implements: HashSet<String>,
-    reads: HashSet<String>,
-    controls: HashSet<String>,
+/// An interface that is there now.
+pub(crate) enum Interface<'a> {
+    OfTheApp(&'a InterfaceSchema),
+    OfAPlugin(Arc<Description>),
 }
 
-/// The UI of an instance that follows the state.
-struct Ui {
-    instance_id: String,
-    /// That of the instance, as long as it runs.
-    contract: Arc<Mutex<Option<Arc<Contract>>>>,
-    subscription: SubscriptionHandle,
+/// What a module may do with others: the names of the interfaces in its manifest.
+pub(crate) struct Contract {
+    pub(crate) module_id: String,
+    implements: HashSet<String>,
+    /// Of an interface that comes with a plugin, which may not be there now.
+    reads: HashSet<String>,
+    controls: HashSet<String>,
+    /// Those of `controls`, by the interface as the logic of the module names it.
+    in_wit: HashMap<InterfaceId, String>,
 }
 
 pub(crate) struct Running {
     pub(crate) contract: Arc<Contract>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) instance: Instance,
+    /// Gone at once when the instance is stopped. The end of its task can come a bit later.
+    stopped: watch::Sender<()>,
+}
+
+impl Running {
+    pub(crate) fn sender(&self) -> Sender {
+        Sender {
+            contract: Arc::clone(&self.contract),
+            stopped: self.stopped.subscribe(),
+            ended: self.instance.ended(),
+        }
+    }
+}
+
+/// The instance that sends a command to the app, or whose UI follows the state.
+#[derive(Clone)]
+pub struct Sender {
+    pub(crate) contract: Arc<Contract>,
+    stopped: watch::Receiver<()>,
+    ended: Ended,
+}
+
+impl Sender {
+    pub fn module_id(&self) -> &str {
+        &self.contract.module_id
+    }
+
+    /// Whether it still runs: it wasn't stopped, it didn't crash and the modules aren't shut down.
+    /// One that comes back under the same id is another sender.
+    pub fn runs(&self) -> bool {
+        self.stopped.has_changed().is_ok() && self.ended.is_ahead()
+    }
+
+    /// Waits until it doesn't run any more.
+    pub async fn ended(mut self) {
+        tokio::select! {
+            _ = self.stopped.changed() => {}
+            _ = self.ended.wait() => {}
+        }
+    }
 }
 
 impl Modules {
-    /// `interfaces` are all that modules can have between them.
+    /// `interfaces` are those that the app has for modules. More can come with plugins.
     pub fn new(
         store: Arc<Store>,
         interfaces: impl IntoIterator<Item = (InterfaceId, InterfaceSchema)>,
@@ -82,9 +128,9 @@ impl Modules {
         Modules {
             store,
             interfaces,
+            described: Mutex::default(),
             app_commands: Mutex::default(),
             running: Mutex::default(),
-            uis: Mutex::default(),
             waits: Waits::default(),
         }
     }
@@ -94,7 +140,7 @@ impl Modules {
     pub fn do_commands_of(
         &self,
         interface: &str,
-        commands: impl Fn(&str, &str, Value) -> AppAnswer + Send + Sync + 'static,
+        commands: impl Fn(AppCommand<'_>) -> AppAnswer + Send + Sync + 'static,
     ) {
         lock(&self.app_commands).insert(interface.to_owned(), Arc::new(commands));
     }
@@ -103,13 +149,38 @@ impl Modules {
         lock(&self.app_commands).get(interface).cloned()
     }
 
+    /// The interfaces that plugins bring, in place of those of before. They have to be here before
+    /// an instance of such a plugin starts.
+    pub fn set_described(&self, interfaces: impl IntoIterator<Item = Arc<Description>>) {
+        let mut described = lock(&self.described);
+        let before = mem::take(&mut *described);
+        for description in interfaces {
+            let interface = description.interface();
+            let is_known = before
+                .get(interface)
+                .is_some_and(|known| Arc::ptr_eq(known, &description));
+            if !is_known {
+                self.store
+                    .register_interface(&interface.to_string(), description.schema());
+            }
+            described.insert(interface.clone(), description);
+        }
+    }
+
+    /// Whether the app has the interface itself.
+    pub(crate) fn app_has(&self, interface: &InterfaceId) -> bool {
+        self.interfaces.contains_key(interface)
+    }
+
     /// Loads the logic of a module and connects it to the others, as far as its manifest goes.
+    /// `descriptions` are the interfaces that its package brings.
     ///
     /// `host_functions` puts in the linker what else the module gets from the host.
     pub async fn load(
         self: &Arc<Self>,
         runtime: &ModuleRuntime,
         manifest: &Manifest,
+        descriptions: &[Arc<Description>],
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
@@ -129,12 +200,19 @@ impl Modules {
         let mut commands = HashMap::new();
         let mut types = TypeReader::new();
         for interface in &manifest.implements {
-            if let Some(schema) = self.interfaces.get(interface) {
+            let description = descriptions.iter().find(|it| it.interface() == interface);
+            if let Some(description) = description {
+                commands.extend(commands::described(&logic, description, &mut types)?);
+            } else if let Some(schema) = self.interfaces.get(interface) {
                 commands.extend(commands::implemented(
                     &logic, interface, schema, &mut types,
                 )?);
-            } else {
+            } else if interface.is_of_the_app() {
                 tracing::warn!(module = %manifest.id, %interface, "a module implements an interface that this version of the app doesn't have");
+            } else {
+                return Err(LoadError::NotImplemented(format!(
+                    "{interface}: its package has no description of it in `interfaces/`"
+                )));
             }
         }
         Ok(Module {
@@ -145,7 +223,9 @@ impl Modules {
     }
 
     fn contract(&self, manifest: &Manifest) -> Contract {
-        let known = |interface: &&InterfaceId| self.interfaces.contains_key(interface);
+        // The app keeps state of its own under names that modules can't have.
+        let known =
+            |interface: &&InterfaceId| self.app_has(interface) || !interface.is_of_the_app();
         let required = |access: Access| {
             manifest
                 .requires
@@ -154,9 +234,13 @@ impl Modules {
                 .map(|requirement| &requirement.interface)
         };
         Contract {
+            module_id: manifest.id.to_string(),
             implements: names(manifest.implements.iter().filter(known)),
             reads: names(required(Access::Read).filter(known)),
             controls: names(required(Access::Control)),
+            in_wit: required(Access::Control)
+                .map(|interface| (interface.in_wit(), interface.to_string()))
+                .collect(),
         }
     }
 
@@ -190,17 +274,15 @@ impl Modules {
             contract: starting.contract,
             commands: starting.commands,
             instance,
+            stopped: watch::channel(()).0,
         };
-        running.insert(instance_id.clone(), started);
-        self.update_uis(&running, &instance_id);
+        running.insert(instance_id, started);
         ended
     }
 
     /// Stops an instance, whatever it is doing, and takes its state away.
     pub fn stop(&self, instance_id: &str) {
-        let mut running = self.running();
-        self.remove(&mut running, instance_id);
-        self.update_uis(&running, instance_id);
+        self.remove(&mut self.running(), instance_id);
     }
 
     fn remove(&self, running: &mut HashMap<String, Running>, instance_id: &str) {
@@ -211,41 +293,37 @@ impl Modules {
         }
     }
 
-    /// What the UI of an instance may read: the state of the instance itself and, as long as it
-    /// runs, of those with an interface that its module requires. When the instance starts or
-    /// stops, the subscription starts over with a snapshot of what the UI may read then.
-    pub fn subscribe(&self, instance_id: &str) -> Subscription {
-        // Until the UI is in the list, so no start or stop goes past it.
-        let running = self.running();
-        let contract = Arc::new(Mutex::new(contract_of(&running, instance_id)));
-        let own_id = instance_id.to_owned();
-        let subscription = self.store.subscribe_to(QUEUE_CAPACITY, {
-            let contract = Arc::clone(&contract);
-            move |instance, interface| {
-                instance == own_id
-                    || lock(&contract)
-                        .as_ref()
-                        .is_some_and(|contract| contract.reads(interface))
-            }
-        });
-        let mut uis = lock(&self.uis);
-        uis.retain(|ui| ui.subscription.is_subscribed());
-        uis.push(Ui {
-            instance_id: instance_id.to_owned(),
-            contract,
-            subscription: subscription.handle(),
-        });
-        subscription
+    /// What the UI of an instance gets of these interfaces: the same as its logic. It is over when
+    /// the instance ends, and the second value tells when that is.
+    pub fn subscribe(
+        &self,
+        instance_id: &str,
+        interfaces: Vec<String>,
+    ) -> Result<(Subscription, Sender), CommandError> {
+        let instance = self.sender(instance_id)?;
+        let subscription = self
+            .read(instance_id, &instance.contract, interfaces)
+            .map_err(|error| match error {
+                StateError::Denied(_) => CommandError::Denied,
+                _ => CommandError::UnknownInterface,
+            })?;
+        Ok((subscription, instance))
     }
 
-    /// Has the UIs of an instance go by the contract that it has now.
-    fn update_uis(&self, running: &HashMap<String, Running>, instance_id: &str) {
-        for ui in lock(&self.uis).iter() {
-            if ui.instance_id == instance_id {
-                *lock(&ui.contract) = contract_of(running, instance_id);
-                self.store.start_over(&ui.subscription);
-            }
+    /// Whether the module of an instance may read this interface of others.
+    pub fn check_read(&self, instance_id: &str, interface: &str) -> Result<(), CommandError> {
+        if self.sender(instance_id)?.contract.reads(interface) {
+            Ok(())
+        } else {
+            Err(CommandError::Denied)
         }
+    }
+
+    pub(crate) fn sender(&self, instance_id: &str) -> Result<Sender, CommandError> {
+        self.running()
+            .get(instance_id)
+            .map(Running::sender)
+            .ok_or(CommandError::Unavailable)
     }
 
     /// Has an instance end as if it crashed.
@@ -279,22 +357,45 @@ impl Modules {
         lock(&self.running)
     }
 
-    /// The interface of this name, such as `streamline:deck@1`.
-    pub(crate) fn interface(
-        &self,
-        name: &str,
-    ) -> Result<(InterfaceId, &InterfaceSchema), CommandError> {
+    /// The interface of this name, such as `streamline:deck@1`, when it is there now.
+    pub(crate) fn interface(&self, name: &str) -> Result<Interface<'_>, CommandError> {
         let interface: InterfaceId = name.parse().map_err(|_| CommandError::UnknownInterface)?;
-        match self.interfaces.get(&interface) {
-            Some(schema) => Ok((interface, schema)),
-            None if self
-                .interfaces
-                .keys()
-                .any(|known| known.is_version_of(&interface)) =>
-            {
-                Err(CommandError::UnknownVersion)
-            }
-            None => Err(CommandError::UnknownInterface),
+        if let Some(schema) = self.interfaces.get(&interface) {
+            return Ok(Interface::OfTheApp(schema));
+        }
+        let described = lock(&self.described);
+        if let Some(description) = described.get(&interface) {
+            return Ok(Interface::OfAPlugin(Arc::clone(description)));
+        }
+        let mut known = self.interfaces.keys().chain(described.keys());
+        if known.any(|known| known.is_version_of(&interface)) {
+            Err(CommandError::UnknownVersion)
+        } else {
+            Err(CommandError::UnknownInterface)
+        }
+    }
+}
+
+impl Interface<'_> {
+    pub(crate) fn has_command(&self, name: &str) -> bool {
+        match self {
+            Interface::OfTheApp(schema) => schema.has_command(name),
+            Interface::OfAPlugin(description) => description.commands().json_named(name).is_some(),
+        }
+    }
+
+    /// The store checks the names of the fields and the events, and the types of the app.
+    pub(crate) fn check_field(&self, field: &str, value: &Value) -> Result<(), PayloadError> {
+        match self {
+            Interface::OfTheApp(_) => Ok(()),
+            Interface::OfAPlugin(description) => description.check_field(field, value),
+        }
+    }
+
+    pub(crate) fn check_event(&self, event: &str, payload: &Value) -> Result<(), PayloadError> {
+        match self {
+            Interface::OfTheApp(_) => Ok(()),
+            Interface::OfAPlugin(description) => description.check_event(event, payload),
         }
     }
 }
@@ -319,11 +420,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn contract_of(running: &HashMap<String, Running>, instance_id: &str) -> Option<Arc<Contract>> {
-    let running = running.get(instance_id)?;
-    Some(Arc::clone(&running.contract))
-}
-
 fn names<'a>(interfaces: impl Iterator<Item = &'a InterfaceId>) -> HashSet<String> {
     interfaces.map(InterfaceId::to_string).collect()
 }
@@ -341,6 +437,11 @@ impl Contract {
     /// Whether it may send others the commands of this interface.
     pub(crate) fn controls(&self, interface: &str) -> bool {
         self.controls.contains(interface)
+    }
+
+    /// The same for an interface as the logic of the module names it, with its real name.
+    pub(crate) fn controlled_in_wit(&self, interface: &InterfaceId) -> Option<&str> {
+        self.in_wit.get(interface).map(String::as_str)
     }
 
     /// Whether the instance `own_id`, which has this contract, may read what `instance_id` shows.
@@ -383,7 +484,7 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let wasm = wat::parse_str("(component)").unwrap();
-                let module = modules.load(&runtime, &manifest, wasm, |_| Ok(()));
+                let module = modules.load(&runtime, &manifest, &[], wasm, |_| Ok(()));
                 let module = module.await.unwrap();
 
                 let first = start(&module).await;

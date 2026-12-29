@@ -65,6 +65,20 @@ describe('IconButton', () => {
 		expect(getByRole('button').className).toContain('hover:bg-danger-950');
 	});
 
+	it.each([
+		['plain', {}],
+		['destructive', { destructive: true }],
+		['active', { active: true }],
+		['success', { active: true, activeVariant: 'success' as const }],
+		['danger', { active: true, activeVariant: 'danger' as const }]
+	])('keeps its colours under the pointer while it is off: %s', (_, variant) => {
+		const { getByRole } = render(IconButton, { icon: fakeIcon, title: 'Eject', ...variant });
+
+		const classes = [...getByRole('button').classList];
+
+		expect(classes.filter((name) => name.startsWith('hover:'))).toEqual([]);
+	});
+
 	it('applies success active classes when active and activeVariant is success', () => {
 		const { getByRole } = render(IconButton, {
 			icon: fakeIcon,

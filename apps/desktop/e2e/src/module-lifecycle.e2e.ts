@@ -15,8 +15,13 @@ const SONG_SECONDS = 60;
 const DECK = 'streamline.deck';
 const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
+const LOCAL_OUTPUT = 'streamline.local-output';
 const JINGLES = 'com.example.jingles';
 const DECK_INTERFACE = 'streamline:deck@1';
+const PLAYLIST_INTERFACE = 'com.example:playlist@1';
+/** The `index.js` of the jingles, and that of a module that shows nothing. */
+const JINGLES_SCRIPT = `export const mount = (element) => (element.textContent = 'jingles');`;
+const EMPTY_SCRIPT = 'export const mount = () => {};';
 const CRASHED = 'This module crashed and has stopped.';
 
 type Place = { x: number; y: number; width: number; height: number; zIndex: string };
@@ -34,7 +39,7 @@ const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex
 	settingsJson: '{}'
 });
 
-/** Modules that the user turns off, hides, loads again after a crash, and misses. */
+/** Modules that the user turns off, hides, loads again after a crash, and misses, also for each other. */
 describe('the modules in the app', () => {
 	let dataDir: string;
 	let packageFile: string;
@@ -106,14 +111,26 @@ describe('the modules in the app', () => {
 	};
 
 	/** Asks to turn the module off, and presses `label` in the question that must come. */
-	const turnOffAndPress = async (moduleId: string, message: string, label: string) => {
+	const turnOffAndPress = async (
+		moduleId: string,
+		message: string,
+		label: string,
+		redButtons: string[] = []
+	) => {
 		const answered = setEnabled(moduleId, false);
 		await waitUntil('the question', () => windowShowsDialog(app.ui));
-		const question = await run<{ message: string; isRed: boolean }>(
+		const question = await run<{ message: string; isRed: boolean; redButtons: string[] }>(
 			`const message = document.querySelector('[role="dialog"] p');
-			return { message: message.textContent.trim(), isRed: message.classList.contains('text-danger-300') };`
+			const buttons = [...document.querySelectorAll('[role="dialog"] button')];
+			return {
+				message: message.textContent.trim(),
+				isRed: message.classList.contains('text-danger-300'),
+				redButtons: buttons
+					.filter((button) => button.classList.contains('bg-danger-500'))
+					.map((button) => button.textContent.trim())
+			};`
 		);
-		assert.deepEqual(question, { message, isRed: true });
+		assert.deepEqual(question, { message, isRed: true, redButtons });
 		await run(
 			`[...document.querySelectorAll('[role="dialog"] button')]
 				.find((button) => button.textContent.trim() === arguments[0])
@@ -190,8 +207,10 @@ describe('the modules in the app', () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(SONG_SECONDS));
 			packageFile = path.join(dataDir, 'jingles.slplugin');
-			const script = `document.querySelector('#module').textContent = 'jingles';`;
-			await writeFile(packageFile, packModule(JINGLES, { 'index.js': script }, [DECK_INTERFACE]));
+			await writeFile(
+				packageFile,
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: [DECK_INTERFACE] })
+			);
 			await start();
 			await installJingles();
 			await rpc('layout_save', {
@@ -257,10 +276,27 @@ describe('the modules in the app', () => {
 		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
 	});
 
+	it('asks in red before it turns off the Local Output while a device is open', async () => {
+		const message =
+			'If you turn the Local Output off, this computer goes silent. The stream goes on.';
+		const before = await places();
+		// The null backend has no device to open.
+		await app.inspect.call('open_fake_device', { id: 'speakers' });
+
+		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
+
+		assert.equal(await press('Cancel'), false);
+		assert.deepEqual(await places(), before);
+
+		assert.equal(await press('Turn off'), true);
+		assert.deepEqual(await places(), before);
+		await setEnabled(LOCAL_OUTPUT, true);
+	});
+
 	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {
-		const send = (senderId: string, method: string, payload: object = {}) =>
+		const send = (windowId: string, method: string, payload: object = {}) =>
 			rpc('module_rpc', {
-				senderId,
+				windowId,
 				instanceId: 'deck-1',
 				interface: DECK_INTERFACE,
 				method,
@@ -390,6 +426,66 @@ describe('the modules in the app', () => {
 
 			await jinglesRun(inApp);
 			assert.equal(await placeholder(), null);
+			assert.deepEqual(await places(), before);
+		}
+	);
+
+	it(
+		'waits for a module that brings the interface it needs, and says which one that is',
+		{ timeout: 90_000 },
+		async () => {
+			const before = await places();
+			const load = async (name: string, module: Buffer) => {
+				const file = path.join(dataDir, name);
+				await writeFile(file, module);
+				await app.inspect.call('load_module', { path: file });
+			};
+			const playlist = (songs: string) => ({
+				[PLAYLIST_INTERFACE]: `package com-example:playlist@1.0.0;
+					interface state { record fields { songs: ${songs} } }`
+			});
+
+			await load(
+				'needs-a-playlist.slplugin',
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: [PLAYLIST_INTERFACE] })
+			);
+
+			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
+				`This module needs a module that offers ${PLAYLIST_INTERFACE}. There is none now that can run. This module starts by itself once there is one.`
+			]);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'playlist.slplugin',
+				packModule(
+					'com.example.playlist',
+					{ 'index.js': EMPTY_SCRIPT },
+					{ brings: playlist('list<string>') }
+				)
+			);
+
+			await jinglesRun(inApp);
+			assert.equal(await placeholder(), null);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'another-playlist.slplugin',
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { brings: playlist('u32') })
+			);
+
+			assert.deepEqual(await waitUntil('the placeholder', placeholder), [
+				`This module can't run next to com.example.playlist: they have different versions of ${PLAYLIST_INTERFACE}.`
+			]);
+			assert.deepEqual(await places(), before);
+
+			await load(
+				'needs-a-newer-app.slplugin',
+				packModule(JINGLES, { 'index.js': JINGLES_SCRIPT }, { controls: ['streamline:deck@2'] })
+			);
+
+			const newerApp =
+				"This module needs streamline:deck@2. This version of Streamline doesn't have it, a newer one may.";
+			await waitUntil('the other text', async () => (await placeholder())?.[0] === newerApp);
 			assert.deepEqual(await places(), before);
 		}
 	);

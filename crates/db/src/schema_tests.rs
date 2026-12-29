@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::{migrate, open, open_with, secrets, song_id};
+use crate::{migrate, open, open_with, secrets, song_id, songs};
 
 fn test_db() -> (TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -57,6 +57,34 @@ fn v2_adds_the_analysis_columns_to_songs() {
         )
         .unwrap();
     assert_eq!(without_analysis, 1);
+}
+
+#[test]
+fn v11_leaves_the_songs_of_before_it_to_be_analysed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let before = open_with(&path, |conn| migrate::migrate_up_to(conn, 10)).unwrap();
+    before
+        .execute(
+            "INSERT INTO songs (id, path, file_size, file_mtime, added_at) VALUES ('a', '/music/a.mp3', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+    drop(before);
+
+    let conn = open(&path).unwrap();
+
+    let song = songs::get(&conn, "a").unwrap().unwrap();
+    assert_eq!(song.analysis_failed_key, None);
+    assert!(song.needs_analysis());
+    let columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('songs') WHERE name = 'analysis_failed_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 1);
 }
 
 #[test]

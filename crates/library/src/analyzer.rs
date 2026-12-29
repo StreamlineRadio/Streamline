@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -11,8 +12,8 @@ use std::time::Duration;
 use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
 use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song};
-use streamline_db::{Error, Writer, song_id};
-use streamline_media::{AnalysisError, LoadError, ReadGate};
+use streamline_db::{Connection, Error, Writer, song_id};
+use streamline_media::{Analysis, AnalysisError, LoadError, ReadGate};
 
 use crate::{millis, now_millis};
 
@@ -23,6 +24,13 @@ const LAST_RETRY: Duration = Duration::from_secs(1);
 const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(250);
 
 const RETRY_THREAD: &str = "streamline-analyzer-retry";
+
+/// [`streamline_media::analyze`], in whose place the tests put a pass over a file that breaks.
+type AnalyzeFile = Arc<
+    dyn Fn(&Path, &Arc<ReadGate>, &dyn Fn() -> bool) -> Result<Analysis, AnalysisError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyzeError {
@@ -41,7 +49,9 @@ pub enum AnalyzeError {
 }
 
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
-/// under the song id, and the song row records that it is done.
+/// under the song id, and the song row records that it is done. For a file that can't be decoded
+/// the row records that instead, and no pass reads it again. A file that can't be read is tried
+/// again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind.
@@ -52,6 +62,7 @@ pub struct Analyzer {
     pool: BackgroundPool,
     cache_dir: PathBuf,
     pending: Arc<Mutex<Pending>>,
+    analyze_file: AnalyzeFile,
 }
 
 /// What [`Analyzer::analyze_pending`] has still to do. Every clone of the analyzer shares it.
@@ -126,14 +137,18 @@ impl Analyzer {
             pool,
             cache_dir,
             pending: Arc::default(),
+            analyze_file: Arc::new(|path, read_gate, cancelled| {
+                streamline_media::analyze(path, read_gate, cancelled)
+            }),
         }
     }
 
     /// Analyses one song on `lane`: [`Lane::Interactive`] for the song that plays next, which
-    /// never waits for bulk work. Does nothing for a song that has been analysed as its file is
-    /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it. A song that
-    /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and
-    /// goes back to waiting when this job is cancelled.
+    /// never waits for bulk work. Does nothing for a song that has been analysed, or that failed
+    /// to decode, as its file is now. The job's key is the song id, so
+    /// `BackgroundPool::cancel_key` stops it. A song that still waits in
+    /// [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and goes back to
+    /// waiting when this job is cancelled.
     ///
     /// A full queue on the lane refuses the job with [`QueueFull`]. Nothing changes then, so the
     /// caller can ask again later.
@@ -206,6 +221,8 @@ impl Analyzer {
                 let _done = done;
                 match analyzer.run(&song, cancel) {
                     Ok(()) | Err(AnalyzeError::Cancelled) => {}
+                    // Logged where the song was marked.
+                    Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {}
                     Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
                 }
             }));
@@ -289,13 +306,19 @@ impl Analyzer {
             return Ok(());
         }
         check_unchanged(song)?;
-        let analysis = streamline_media::analyze(Path::new(&song.path), &self.read_gate, || {
+        let analyzed = (self.analyze_file)(Path::new(&song.path), &self.read_gate, &|| {
             cancel.is_cancelled()
-        })
-        .map_err(|err| match err {
-            AnalysisError::Cancelled => AnalyzeError::Cancelled,
-            AnalysisError::Failed(reason) => AnalyzeError::Decode(reason),
-        })?;
+        });
+        let analysis = match analyzed {
+            Ok(analysis) => analysis,
+            Err(AnalysisError::Cancelled) => return Err(AnalyzeError::Cancelled),
+            Err(AnalysisError::Failed(reason)) => {
+                if fails_until_the_file_changes(&reason) {
+                    self.mark_failed(song, &reason, cancel)?;
+                }
+                return Err(AnalyzeError::Decode(reason));
+            }
+        };
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
@@ -306,16 +329,51 @@ impl Analyzer {
     /// changed meanwhile has a new id by now, so nothing is written for it.
     fn record(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
         let analyzed_at = now_millis();
+        let id = song.id.clone();
+        self.write(cancel, move |conn| {
+            songs::set_analysis(conn, &id, analyzed_at).map(drop)
+        })
+    }
+
+    /// Writes that the song's file can't be decoded, and logs why once that is committed. Like
+    /// [`Analyzer::record`], it writes nothing for a song whose file changed meanwhile.
+    fn mark_failed(
+        &self,
+        song: &Song,
+        reason: &LoadError,
+        cancel: &CancelToken,
+    ) -> Result<(), AnalyzeError> {
+        let id = song.id.clone();
+        let marked = Arc::new(AtomicBool::new(false));
+        let marked_by_writer = Arc::clone(&marked);
+        self.write(cancel, move |conn| {
+            let updated = songs::set_analysis_failed(conn, &id)?;
+            marked_by_writer.store(updated, Ordering::Relaxed);
+            Ok(())
+        })?;
+        if marked.load(Ordering::Relaxed) {
+            tracing::warn!(
+                ?reason,
+                path = song.path,
+                "cannot decode a song, leaving it until its file changes"
+            );
+        }
+        Ok(())
+    }
+
+    /// Makes `change` on the writer, again after a pause while its queue is full, and returns
+    /// once it is committed. A cancelled pass writes nothing.
+    fn write(
+        &self,
+        cancel: &CancelToken,
+        change: impl Fn(&Connection) -> Result<(), Error> + Clone + Send + 'static,
+    ) -> Result<(), AnalyzeError> {
         let mut pause = FIRST_RETRY;
         let committed = loop {
             if cancel.is_cancelled() {
                 return Err(AnalyzeError::Cancelled);
             }
-            let id = song.id.clone();
-            let written = self
-                .writer
-                .write(move |conn| songs::set_analysis(conn, &id, analyzed_at).map(drop));
-            match written {
+            match self.writer.write(change.clone()) {
                 Ok(committed) => break committed,
                 Err(Error::WriterFull) => {
                     thread::sleep(pause);
@@ -328,6 +386,20 @@ impl Analyzer {
             .blocking_recv()
             .map_err(|_| Error::WriterStopped)??;
         Ok(())
+    }
+}
+
+/// Whether another pass over the same file would fail in the same way. A read that failed can
+/// work later: a share comes back, or a permission is restored.
+fn fails_until_the_file_changes(reason: &LoadError) -> bool {
+    match reason {
+        LoadError::Empty
+        | LoadError::Truncated
+        | LoadError::Unsupported
+        | LoadError::UnsupportedCodec
+        | LoadError::NoAudio
+        | LoadError::Corrupt => true,
+        LoadError::Io(_) | LoadError::Busy => false,
     }
 }
 
@@ -348,16 +420,21 @@ fn check_unchanged(song: &Song) -> Result<(), AnalyzeError> {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::time::SystemTime;
 
     use streamline_core::media_protocol::peaks_path;
     use streamline_core::pool::{JobError, QueuePlace};
     use streamline_db::Connection;
-    use streamline_media::{PEAK_LEVELS, read_seek_points};
+    use streamline_media::{PEAK_LEVELS, analyze_broken_file, read_seek_points};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::testing::TestLibrary;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -457,6 +534,7 @@ mod tests {
                 missing: false,
                 peaks_key: None,
                 analyzed_at: None,
+                analysis_failed_key: None,
             };
             let to_write = song.clone();
             block_on(async {
@@ -475,7 +553,55 @@ mod tests {
         }
 
         fn analyzed(&self, song: &Song) -> bool {
-            !self.song(&song.path).needs_analysis()
+            let row = self.song(&song.path);
+            row.analyzed_at.is_some() && row.peaks_key.as_deref() == Some(row.id.as_str())
+        }
+
+        /// The row of the song is marked as one that failed to decode.
+        fn marked(&self, song: &Song) -> bool {
+            let row = self.song(&song.path);
+            row.analysis_failed_key.as_deref() == Some(row.id.as_str())
+        }
+
+        fn run(&self, song: &Song, lane: Lane) -> Result<(), AnalyzeError> {
+            block_on(self.analyzer.analyze(song, lane).unwrap().join()).unwrap()
+        }
+
+        /// Analyses the pending songs, and returns once none waits or has a job.
+        fn run_pending(&self, songs: Vec<Song>) {
+            self.analyzer.analyze_pending(songs);
+            self.wait_until(
+                || self.pending_counts() == (0, 0),
+                "the pending songs were not let go",
+            );
+        }
+
+        /// Every read of the pass fails or panics once `broken_after` bytes are read.
+        fn break_reads(&mut self, broken_after: u64, panics: bool) {
+            self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+                analyze_broken_file(path, broken_after, panics, read_gate, cancelled)
+            });
+        }
+
+        /// The pass reads the file as it is again.
+        fn mend_reads(&mut self) {
+            self.analyzer.analyze_file = Arc::new(|path, read_gate, cancelled| {
+                streamline_media::analyze(path, read_gate, cancelled)
+            });
+        }
+
+        /// Holds a pass back before it opens the file: the receiver hears that it got there, and
+        /// the sender lets it go on.
+        fn pause_the_pass(&mut self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (arrived_sender, arrived) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+                arrived_sender.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                streamline_media::analyze(path, read_gate, cancelled)
+            });
+            (arrived, release)
         }
 
         /// Fills every thread of the bulk lane with a job that waits until the sender is dropped.
@@ -616,19 +742,325 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_decoded_stays_unanalysed() {
+    fn a_file_that_fails_to_decode_is_marked_and_gets_no_job_again() {
         let setup = Setup::new();
-        let path = setup.music.join("notes.mp3");
-        fs::write(&path, b"this is not audio").unwrap();
-        let song = setup.scan(&path);
+        let song = setup.add_song("bad/zero-channels.wav", "a.wav");
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
+        setup.run_pending(vec![song.clone()]);
 
+        assert!(setup.marked(&song));
+        assert!(!setup.analyzed(&song));
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(vec![setup.song(&song.path)]);
+        assert_eq!(setup.pending_counts(), (0, 0));
+        drop(release);
+    }
+
+    /// The header of a WAV file, and no samples.
+    fn wav_without_samples() -> Vec<u8> {
+        let mut wav = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        // PCM, mono, 8000 Hz, 16 bits.
+        wav.extend_from_slice(b"\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0");
+        wav.extend_from_slice(b"data\0\0\0\0");
+        wav
+    }
+
+    #[test]
+    fn every_reason_that_says_the_file_is_bad_marks_the_song() {
+        let setup = Setup::new();
+        let silent = setup.music.join("no-samples.wav");
+        fs::write(&silent, wav_without_samples()).unwrap();
+        let songs = [
+            (
+                setup.add_song("bad/empty.mp3", "empty.mp3"),
+                LoadError::Empty,
+            ),
+            (
+                setup.add_song("bad/truncated.flac", "truncated.flac"),
+                LoadError::Truncated,
+            ),
+            (
+                setup.add_song("bad/not-audio.mp3", "not-audio.mp3"),
+                LoadError::Unsupported,
+            ),
+            (
+                setup.add_song("bad/alac.m4a", "alac.m4a"),
+                LoadError::UnsupportedCodec,
+            ),
+            (setup.scan(&silent), LoadError::NoAudio),
+            (
+                setup.add_song("bad/zero-channels.wav", "corrupt.wav"),
+                LoadError::Corrupt,
+            ),
+        ];
+
+        for (song, reason) in songs {
+            let outcome = setup.run(&song, Lane::Bulk);
+
+            assert!(
+                matches!(&outcome, Err(AnalyzeError::Decode(found)) if *found == reason),
+                "{reason:?}: {outcome:?}"
+            );
+            assert!(setup.marked(&song), "{reason:?}");
+            assert!(!setup.song(&song.path).needs_analysis(), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_decoder_marks_the_song() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        setup.break_reads(100, true);
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(outcome, Err(AnalyzeError::Decode(LoadError::Corrupt))),
+            "{outcome:?}"
+        );
+        assert!(setup.marked(&song));
+    }
+
+    #[test]
+    fn a_marked_song_that_becomes_next_is_not_read_again() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        setup.run_pending(vec![song.clone()]);
+        setup.analyzer.analyze_file = Arc::new(|path, _, _| panic!("{path:?} was read again"));
+
+        let outcome = setup.run(&setup.song(&song.path), Lane::Interactive);
+
+        assert!(matches!(outcome, Ok(())), "{outcome:?}");
+    }
+
+    /// An analyzer over the library of the test, which caches in `cache`.
+    fn analyzer_of(test: &TestLibrary, cache: &TempDir) -> Analyzer {
+        Analyzer::new(
+            Arc::clone(&test.writer),
+            Arc::clone(&test.read_gate),
+            test.pool.clone(),
+            cache.path().to_owned(),
+        )
+    }
+
+    /// The pass fails on `broken`, the file check sees the file turn into `flac.flac`, and the
+    /// pass after it stores the peaks.
+    fn assert_a_mended_file_is_analysed_again(broken: &[u8]) {
+        let test = TestLibrary::new();
+        let cache = tempfile::tempdir().unwrap();
+        let analyzer = analyzer_of(&test, &cache);
+        let path = test.create("a.flac", broken);
+        test.import_music();
+        let failed = test.song(&path).unwrap();
+        let outcome = block_on(analyzer.analyze(&failed, Lane::Bulk).unwrap().join());
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
             "{outcome:?}"
         );
+        assert!(!test.song(&path).unwrap().needs_analysis());
+
+        fs::write(&path, fs::read(fixture("flac.flac")).unwrap()).unwrap();
+        // A time of its own, so the check sees a change also when the size is the same.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        test.library
+            .check_files(std::slice::from_ref(&failed.id))
+            .unwrap();
+        test.wait_until_checks_done();
+
+        let changed = test.song(&path).unwrap();
+        assert_ne!(changed.id, failed.id);
+        assert!(changed.needs_analysis());
+        let outcome = block_on(analyzer.analyze(&changed, Lane::Bulk).unwrap().join());
+        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert_eq!(
+            test.song(&path).unwrap().peaks_key.as_deref(),
+            Some(changed.id.as_str())
+        );
+        assert!(peaks_path(cache.path(), &changed.id, 0).exists());
+    }
+
+    #[test]
+    fn a_marked_song_whose_file_changes_size_is_analysed_again() {
+        assert_a_mended_file_is_analysed_again(b"this is not audio");
+    }
+
+    #[test]
+    fn a_marked_song_whose_file_changes_only_its_time_is_analysed_again() {
+        let size = fs::metadata(fixture("flac.flac")).unwrap().len();
+        assert_a_mended_file_is_analysed_again(&vec![b'x'; size as usize]);
+    }
+
+    #[test]
+    fn a_file_that_changes_during_a_pass_that_fails_leaves_the_song_unmarked() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        let (arrived, release) = setup.pause_the_pass();
+        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
+        arrived.recv_timeout(WAIT).expect("the pass started");
+
+        let touched = File::options().write(true).open(&song.path).unwrap();
+        touched
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let rescanned = setup.scan(Path::new(&song.path));
+        release.send(()).unwrap();
+
+        let outcome = block_on(handle.join());
+        assert!(
+            matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        assert!(rescanned.needs_analysis());
         assert!(setup.song(&song.path).needs_analysis());
+    }
+
+    #[test]
+    fn a_cancelled_pass_marks_no_song() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        let (arrived, release) = setup.pause_the_pass();
+        setup.analyzer.analyze_pending(vec![song.clone()]);
+        arrived.recv_timeout(WAIT).expect("the pass started");
+
+        setup.pool.cancel_key(&song.id);
+        release.send(()).unwrap();
+        setup.wait_until(
+            || setup.pending_counts() == (0, 0),
+            "the cancelled job did not end",
+        );
+
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        assert!(!setup.analyzed(&song));
+    }
+
+    #[test]
+    fn a_share_that_drops_marks_no_song_and_the_next_pass_tries_it_again() {
+        let size = fs::metadata(fixture("flac.flac")).unwrap().len();
+        // Before the probe is finished, and after audio was decoded.
+        for broken_after in [100, size * 3 / 4] {
+            let mut setup = Setup::new();
+            let song = setup.add_song("flac.flac", "a.flac");
+            setup.break_reads(broken_after, false);
+
+            let outcome = setup.run(&song, Lane::Bulk);
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(AnalyzeError::Decode(LoadError::Io(
+                        io::ErrorKind::ConnectionReset
+                    )))
+                ),
+                "after {broken_after} bytes: {outcome:?}"
+            );
+            let row = setup.song(&song.path);
+            assert_eq!(row.analysis_failed_key, None);
+            assert!(row.needs_analysis());
+
+            setup.mend_reads();
+            setup.run_pending(vec![row]);
+
+            assert!(setup.analyzed(&song));
+            assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_not_marked_and_is_analysed_once_it_is_back() {
+        let setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        let elsewhere = setup.music.join("elsewhere");
+        fs::rename(&song.path, &elsewhere).unwrap();
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Unreadable(io::ErrorKind::NotFound))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        fs::rename(&elsewhere, &song.path).unwrap();
+        setup.run_pending(vec![setup.song(&song.path)]);
+        assert!(setup.analyzed(&song));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_opened_is_not_marked_and_is_analysed_once_it_may() {
+        let setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        fs::set_permissions(&song.path, Permissions::from_mode(0o000)).unwrap();
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Decode(LoadError::Io(
+                    io::ErrorKind::PermissionDenied
+                )))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        fs::set_permissions(&song.path, Permissions::from_mode(0o644)).unwrap();
+        setup.run_pending(vec![setup.song(&song.path)]);
+        assert!(setup.analyzed(&song));
+    }
+
+    /// What the whole test run logs.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_song_that_fails_to_decode_is_logged_once() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        // Global, because the pass runs on a thread of the pool.
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+        .unwrap();
+        let setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "logged-once.mp3");
+
+        setup.run_pending(vec![song.clone()]);
+        setup.run_pending(vec![setup.song(&song.path)]);
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // By the file name: the log writes the path quoted, which doubles each `\` of Windows.
+        let about_the_song: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("logged-once.mp3"))
+            .collect();
+        assert_eq!(about_the_song.len(), 1, "{about_the_song:?}");
+        assert!(
+            about_the_song[0].contains("Unsupported"),
+            "{about_the_song:?}"
+        );
     }
 
     #[test]

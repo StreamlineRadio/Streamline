@@ -1258,6 +1258,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::broken_file::BrokenFile;
     #[cfg(any(target_os = "linux", windows))]
     use crate::test_files::WriteLease;
     use crate::test_files::{SilentPipe, wait_until};
@@ -1318,47 +1319,6 @@ mod tests {
         })
     }
 
-    /// A file that breaks once `broken_after` bytes are read: its reads panic, like a decoder bug
-    /// would, or fail like a share that drops.
-    struct BrokenFile {
-        file: File,
-        broken_after: u64,
-        panics: bool,
-        read: u64,
-    }
-
-    impl Read for BrokenFile {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.read >= self.broken_after {
-                assert!(!self.panics, "a bug in the decoder");
-                return Err(io::ErrorKind::ConnectionReset.into());
-            }
-            let length = buffer
-                .len()
-                .min(4_096)
-                .min((self.broken_after - self.read) as usize);
-            let read = self.file.read(&mut buffer[..length])?;
-            self.read += read as u64;
-            Ok(read)
-        }
-    }
-
-    impl Seek for BrokenFile {
-        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-            self.file.seek(to)
-        }
-    }
-
-    impl MediaSource for BrokenFile {
-        fn is_seekable(&self) -> bool {
-            true
-        }
-
-        fn byte_len(&self) -> Option<u64> {
-            self.file.metadata().ok().map(|metadata| metadata.len())
-        }
-    }
-
     /// Opens files whose name starts with "panic" or "failing" through a `BrokenFile`.
     fn deck_with_broken_files(broken_after: u64) -> (Deck, DeckOutput) {
         deck_with_opener(move |path| {
@@ -1366,12 +1326,7 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy();
             let panics = name.starts_with("panic");
             if panics || name.starts_with("failing") {
-                Ok(Box::new(BrokenFile {
-                    file,
-                    broken_after,
-                    panics,
-                    read: 0,
-                }))
+                Ok(Box::new(BrokenFile::new(file, broken_after, panics)))
             } else {
                 Ok(Box::new(file))
             }

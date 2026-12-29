@@ -614,11 +614,7 @@ fn start_reading(
         return Err(LoadError::Empty);
     }
     let read_error = ReadError::default();
-    let noting_media = ErrorNotingMedia {
-        media,
-        read_error: read_error.clone(),
-    };
-    let mut stream = MediaSourceStream::new(Box::new(noting_media), Default::default());
+    let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     let mut start = Vec::new();
     // This stays in the stream's buffer, so the probe doesn't read it from the file again. An error
     // comes back in the probe.
@@ -680,9 +676,21 @@ impl MediaSource for OtherStart {
 /// The first error that reading a file gave. The probe takes a file it can't read for a file it
 /// doesn't know, so this says which it was.
 #[derive(Clone, Default)]
-struct ReadError(Arc<OnceLock<io::ErrorKind>>);
+pub(crate) struct ReadError(Arc<OnceLock<io::ErrorKind>>);
 
 impl ReadError {
+    /// `media`, with the errors of reading it noted here.
+    pub(crate) fn watch(&self, media: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
+        Box::new(ErrorNotingMedia {
+            media,
+            read_error: self.clone(),
+        })
+    }
+
+    pub(crate) fn first(&self) -> Option<io::ErrorKind> {
+        self.0.get().copied()
+    }
+
     fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(err) = &result {
             let _ = self.0.set(err.kind());
@@ -692,14 +700,16 @@ impl ReadError {
 
     /// `err`, a probe's, with the read error that was behind it, if any.
     fn explain(&self, err: LoadError) -> LoadError {
-        match (err, self.0.get()) {
-            (LoadError::Unsupported, Some(kind)) => LoadError::Io(*kind),
+        match (err, self.first()) {
+            (LoadError::Unsupported, Some(kind)) => LoadError::Io(kind),
             (err, _) => err,
         }
     }
 }
 
-/// A file that notes the first error of reading it.
+/// A file that notes the first error of reading it. It tries an interrupted read again, which
+/// Symphonia doesn't, and a seek that is refused as invalid isn't noted: the bytes of the file
+/// asked for it, such as a tag that says it is longer than the file.
 struct ErrorNotingMedia {
     media: Box<dyn MediaSource>,
     read_error: ReadError,
@@ -707,13 +717,21 @@ struct ErrorNotingMedia {
 
 impl Read for ErrorNotingMedia {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_error.note(self.media.read(buffer))
+        loop {
+            match self.media.read(buffer) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                read => return self.read_error.note(read),
+            }
+        }
     }
 }
 
 impl Seek for ErrorNotingMedia {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.read_error.note(self.media.seek(to))
+        match self.media.seek(to) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(err),
+            seeked => self.read_error.note(seeked),
+        }
     }
 }
 

@@ -15,9 +15,11 @@ use streamline_core::media_protocol::{is_song_id, peaks_path};
 use symphonia::core::io::MediaSource;
 use tempfile::NamedTempFile;
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::broken_file::BrokenFile;
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
-use crate::source::{Source, packet_error};
+use crate::source::{ReadError, Source, packet_error};
 use crate::{LoadError, Peaks, ReadGate, SeekPoints};
 
 /// What one pass learned about a song.
@@ -41,24 +43,55 @@ pub fn analyze(
     read_gate: &Arc<ReadGate>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
+    let media = open(path, read_gate)?;
+    analyze_media(Box::new(media), extension_of(path), cancelled)
+}
+
+/// Like [`analyze`], of a file that breaks once `broken_after` bytes of it are read: its reads
+/// fail like a share that drops, or with `panics` they panic, as a decoder bug would.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn analyze_broken_file(
+    path: &Path,
+    broken_after: u64,
+    panics: bool,
+    read_gate: &Arc<ReadGate>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Analysis, AnalysisError> {
+    let media = BrokenFile::new(open(path, read_gate)?, broken_after, panics);
+    analyze_media(Box::new(media), extension_of(path), cancelled)
+}
+
+fn open(path: &Path, read_gate: &Arc<ReadGate>) -> Result<GatedFile, AnalysisError> {
     let file = File::open(path).map_err(|err| AnalysisError::Failed(LoadError::Io(err.kind())))?;
-    let media = GatedFile {
+    Ok(GatedFile {
         file,
         read_gate: Arc::clone(read_gate),
-    };
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    analyze_media(Box::new(media), extension, cancelled)
+    })
+}
+
+fn extension_of(path: &Path) -> Option<&str> {
+    path.extension().and_then(|extension| extension.to_str())
 }
 
 /// Analyses a stream. `extension` is a hint for the format, as in [`analyze`]. A panic in a decoder
-/// fails the analysis like a corrupt file does.
+/// fails the analysis like a corrupt file does. A read that fails fails it with [`LoadError::Io`].
 pub(crate) fn analyze_media(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
-        .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)))
+    let read_error = ReadError::default();
+    let media = read_error.watch(media);
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
+        .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)));
+    // A reader can take a read that fails for the end of the audio, or for damage in it, so
+    // what it made of the file then says nothing about the file.
+    match read_error.first() {
+        Some(kind) if outcome != Err(AnalysisError::Cancelled) => {
+            Err(AnalysisError::Failed(LoadError::Io(kind)))
+        }
+        _ => outcome,
+    }
 }
 
 fn decode(
@@ -370,6 +403,201 @@ mod tests {
         let result = analyze_media(Box::new(stream), Some("mp3"), || false);
 
         assert_eq!(result, Err(AnalysisError::Failed(LoadError::Corrupt)));
+    }
+
+    /// A file with one read that fails with `kind` and then works again, like a share that drops
+    /// for a moment.
+    struct OneBadRead {
+        inner: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+        fails_at: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for OneBadRead {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == self.fails_at {
+                return Err(self.kind.into());
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for OneBadRead {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    impl MediaSource for OneBadRead {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    const DROPPED: Result<Analysis, AnalysisError> = Err(AnalysisError::Failed(LoadError::Io(
+        io::ErrorKind::ConnectionReset,
+    )));
+
+    #[test]
+    fn a_share_that_drops_fails_the_pass_with_the_read_error_however_far_it_was() {
+        let read_gate = Arc::new(ReadGate::new());
+        for name in FORMATS {
+            let path = fixture(name);
+            let length = fs::metadata(&path).unwrap().len();
+            // An eighth of the file more each time, until a share that drops there gives audio
+            // first. The index at the end of an M4A takes a while.
+            let after_audio = (1..=16)
+                .map(|eighths| length * eighths / 8)
+                .find(|&broken_after| {
+                    let file = BrokenFile::new(File::open(&path).unwrap(), broken_after, false);
+                    Source::open(Box::new(file), extension_of(&path))
+                        .is_ok_and(|mut source| matches!(source.next_packet(), Ok(Some(_))))
+                })
+                .expect(name);
+
+            // At 100 bytes the probe isn't finished.
+            for broken_after in [0, 100, after_audio] {
+                let result = analyze_broken_file(&path, broken_after, false, &read_gate, || false);
+
+                assert_eq!(result, DROPPED, "{name} broken after {broken_after} bytes");
+            }
+        }
+    }
+
+    /// Analyses the fixture with one read at a time failing with `kind`, and gives each result to
+    /// `check` with the analysis of a run without a failure.
+    fn with_one_bad_read(
+        name: &str,
+        kind: io::ErrorKind,
+        check: impl Fn(Result<Analysis, AnalysisError>, &Analysis, usize),
+    ) {
+        let path = fixture(name);
+        let bytes = fs::read(&path).unwrap();
+        let run = |fails_at| {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let media = OneBadRead {
+                inner: Cursor::new(bytes.clone()),
+                reads: Arc::clone(&reads),
+                fails_at,
+                kind,
+            };
+            let result = analyze_media(Box::new(media), extension_of(&path), || false);
+            (result, reads.load(Ordering::SeqCst))
+        };
+        let (whole, reads) = run(usize::MAX);
+        let whole = whole.unwrap();
+
+        for fails_at in 0..reads {
+            check(run(fails_at).0, &whole, fails_at);
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_fails_the_pass_even_when_the_decoder_goes_on() {
+        for name in FORMATS {
+            with_one_bad_read(
+                name,
+                io::ErrorKind::ConnectionReset,
+                |result, _, fails_at| {
+                    assert_eq!(result, DROPPED, "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        for name in FORMATS {
+            with_one_bad_read(
+                name,
+                io::ErrorKind::Interrupted,
+                |result, whole, fails_at| {
+                    assert_eq!(result.as_ref(), Ok(whole), "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
+
+    /// The fixture with the footer of an APEv2 tag that says the tag is longer than the file, so
+    /// a reader of the tag seeks to before the first byte.
+    fn with_an_ape_footer_too_long(name: &str) -> Vec<u8> {
+        let mut bytes = fs::read(fixture(name)).unwrap();
+        let tag_length = u32::try_from(bytes.len()).unwrap() + 1_000;
+        bytes.extend_from_slice(b"APETAGEX");
+        // Version 2, the length, one item, no flags and 8 reserved bytes.
+        for field in [2_000, tag_length, 1, 0, 0, 0] {
+            bytes.extend_from_slice(&u32::to_le_bytes(field));
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_seek_that_the_bytes_of_the_file_ask_for_in_vain_is_not_a_read_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let analyze_with_footer = |name: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, with_an_ape_footer_too_long(name)).unwrap();
+            analyze(&path, &Arc::new(ReadGate::new()), || false)
+        };
+
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav"] {
+            let result = analyze_with_footer(name);
+
+            assert_eq!(result, Ok(analyze_fixture(name)), "{name}");
+        }
+        // Symphonia takes the footer for a part of the last FLAC frame, and drops that frame.
+        assert_eq!(
+            analyze_with_footer("flac.flac"),
+            Err(AnalysisError::Failed(LoadError::Truncated))
+        );
+    }
+
+    /// A file on a drive that fails the seeks a file in memory refuses with `kind`.
+    struct FailingSeek {
+        inner: Cursor<Vec<u8>>,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for FailingSeek {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for FailingSeek {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to).map_err(|_| self.kind.into())
+        }
+    }
+
+    impl MediaSource for FailingSeek {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_seek_that_the_drive_fails_fails_the_pass_even_when_the_decoder_goes_on() {
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
+            let media = FailingSeek {
+                inner: Cursor::new(with_an_ape_footer_too_long(name)),
+                kind: io::ErrorKind::ConnectionReset,
+            };
+            let extension = name.rsplit('.').next();
+
+            let result = analyze_media(Box::new(media), extension, || false);
+
+            assert_eq!(result, DROPPED, "{name}");
+        }
     }
 
     #[test]

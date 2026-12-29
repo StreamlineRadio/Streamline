@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 use streamline_core::store::{InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
 use streamline_db::Writer;
 use streamline_plugin_host::{
-    Bundled, CommandError, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
+    Bundled, CommandError, CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
     MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, ModuleWindow, Modules, Package,
-    UnpackCache,
+    UnpackCache, test_hooks,
 };
 use streamline_test_module::BACKGROUND_WASM;
 use tempfile::TempDir;
@@ -46,6 +46,12 @@ minimum = 0
 maximum = 10
 step = 0.5
 "#;
+
+/// Compiles in a process of its own, for the tests here that load a module.
+#[test]
+fn compiles_for_the_other_tests() {
+    test_hooks::compile_if_asked();
+}
 
 /// The module in an app, under an id that the test chooses. The tests share one log, and the id tells
 /// what is from which test.
@@ -115,7 +121,9 @@ impl Rig {
             modules: Arc::clone(&modules),
             uis: Arc::new(ModuleUis::default()),
             built_ins: Bundled::parse("modules = []").unwrap(),
-            cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+            unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+            compile_program: test_hooks::compile_program(),
+            compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             host_functions: Arc::new(|_| Ok(())),

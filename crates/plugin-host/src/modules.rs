@@ -18,6 +18,7 @@ use wasmtime::component::Linker;
 
 use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
+use crate::compiler::Attempt;
 use crate::host_api::streamline::host::state::StateError;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
@@ -193,6 +194,28 @@ impl Modules {
         wasm: impl AsRef<[u8]> + Send + 'static,
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
+        let attempt = Attempt::default();
+        self.try_to_load(
+            runtime,
+            manifest,
+            descriptions,
+            wasm,
+            attempt,
+            host_functions,
+        )
+        .await
+    }
+
+    /// The same, for a module that has a place in the line or that was refused before.
+    pub(crate) async fn try_to_load(
+        self: &Arc<Self>,
+        runtime: &ModuleRuntime,
+        manifest: &Manifest,
+        descriptions: &[Arc<Description>],
+        wasm: impl AsRef<[u8]> + Send + 'static,
+        attempt: Attempt,
+        host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
+    ) -> Result<Module, LoadError> {
         let contract = Arc::new(self.contract(manifest));
         let modules = Arc::clone(self);
         let connect = {
@@ -205,7 +228,7 @@ impl Modules {
             }
         };
         let logic = runtime
-            .load_with(manifest.id.clone(), wasm, connect)
+            .load_with(manifest.id.clone(), wasm, attempt, connect)
             .await?;
         let mut commands = HashMap::new();
         let mut types = TypeReader::new();
@@ -474,12 +497,13 @@ impl Contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_process::test_hooks::compile_program;
     use crate::runtime::Limits;
 
     /// It is at work on the thread of the runtime while another one stops it.
     #[test]
     fn an_instance_that_was_replaced_shows_nothing_any_more() {
-        let runtime = ModuleRuntime::start(Limits::default());
+        let runtime = ModuleRuntime::start(Limits::default(), compile_program(), None);
         let modules = Arc::new(Modules::new(Arc::new(Store::new(1)), []));
         let manifest = Manifest::parse(
             r#"

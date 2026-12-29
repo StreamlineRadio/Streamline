@@ -1,13 +1,16 @@
 //! How much memory it takes to compile a component, estimated before wasmtime does it.
 //!
-//! wasmtime has no limit on that, and a file of a few KB can need more memory than there is. What
-//! it makes can be far more than what is in the file. It writes out a component every time that it
-//! is made, it keeps track of every value of a function at every branch in it, and it makes code
-//! for every function that goes from one component to another.
+//! The process that compiles has a limit too (see `compile_process`). This is a first check, so most
+//! of what is too much is refused before it takes anything. wasmtime has no limit of its own, and a
+//! file of a few KB can need more memory than there is. What it makes can be far more than what is
+//! in the file. It writes out a component every time that it is made, it keeps track of every value
+//! of a function at every branch in it, and it makes code for every function that goes from one
+//! component to another.
 //!
 //! The numbers are bytes, measured with wasmtime 52 and rounded up from the worst case. Real
-//! modules take about a quarter of the estimate.
+//! modules take between a quarter and a half of the estimate.
 
+use std::borrow::Cow;
 use std::mem;
 use std::ops::Range;
 
@@ -22,14 +25,15 @@ use wasmtime::wasmparser::{
     SubType, ValidPayload, Validator, ValidatorResources, WasmFeatures, WasmModuleResources,
 };
 
-use crate::compiler::MAX_THREADS;
+use crate::compile_process::MAX_THREADS;
 use crate::logic::LoadError;
 use crate::one_line::one_line;
 
 /// The most that a component may take.
 const MAX_BYTES: u64 = 1_500_000_000;
 
-const TOO_MUCH: LoadError = LoadError::TooComplex("it takes too much memory to compile");
+const TOO_MUCH: LoadError =
+    LoadError::TooComplex(Cow::Borrowed("it takes too much memory to compile"));
 
 /// The most that its functions may take one after the other. This is for the time: up to a minute
 /// on one thread.
@@ -110,7 +114,7 @@ impl Cost {
             return Err(TOO_MUCH);
         }
         if self.code > MAX_CODE_BYTES {
-            return Err(LoadError::TooComplex("it takes too long to compile"));
+            return Err(LoadError::TooComplex("it takes too long to compile".into()));
         }
         Ok(())
     }
@@ -215,12 +219,12 @@ fn function_bytes(
         branches += branches_of(&operator);
         block_values += values_of_block(&operator, function.resources());
         code += match called_type(&operator, function.resources()) {
-            Some(ty) => 4_000 + 700 * passed_values(ty),
+            Some(ty) => 4_000 + 800 * passed_values(ty),
             None => operator_bytes(wasm[at as usize]),
         };
     }
-    // Without any values a branch takes as much as with 50.
-    let values = u64::from(function.len_locals()) + u64::from(stack) + 50;
+    // Without any values a branch takes as much as with 55.
+    let values = u64::from(function.len_locals()) + u64::from(stack) + 55;
     *allocations = function.into_allocations();
     // Each of these gets a table of all branches before it.
     let for_each_branch = values * 100 + block_values * 4;
@@ -325,6 +329,10 @@ fn module_section(section: &Payload<'_>, module: &mut Reading) -> Result<u64, Bi
                 }
             }
         }
+        // A group of them can be one part of the section.
+        Payload::ImportSection(imports) => {
+            bytes += 2 * ITEM * imports.clone().into_imports().count() as u64;
+        }
         Payload::TableSection(tables) => {
             for table in tables.clone() {
                 let elements = table?.ty.initial.saturating_mul(10);
@@ -335,7 +343,7 @@ fn module_section(section: &Payload<'_>, module: &mut Reading) -> Result<u64, Bi
             for memory in memories.clone() {
                 let memory = memory?;
                 let page = 1 << memory.page_size_log2.unwrap_or(16);
-                bytes += ITEM + 2 * memory.initial.saturating_mul(page).min(MAX_MEMORY_IMAGE);
+                bytes += ITEM + 4 * memory.initial.saturating_mul(page).min(MAX_MEMORY_IMAGE);
             }
         }
         Payload::GlobalSection(globals) => {
@@ -349,10 +357,10 @@ fn module_section(section: &Payload<'_>, module: &mut Reading) -> Result<u64, Bi
                     ElementItems::Functions(functions) => functions.count(),
                     ElementItems::Expressions(_, elements) => elements.count(),
                 };
-                bytes += callable * (1 + u64::from(elements));
+                bytes += callable + (callable + 2 * ITEM) * u64::from(elements);
             }
         }
-        Payload::DataSection(segments) => module.start += 40_000 * u64::from(segments.count()),
+        Payload::DataSection(segments) => module.start += 50_000 * u64::from(segments.count()),
         _ => {}
     }
     Ok(bytes)
@@ -371,8 +379,9 @@ fn component_section(
     types: TypesRef<'_>,
     component: &mut Reading,
 ) -> Result<(), LoadError> {
-    const HANDED_ON: LoadError =
-        LoadError::TooComplex("a component in it is used outside the one it is written in");
+    const HANDED_ON: LoadError = LoadError::TooComplex(Cow::Borrowed(
+        "a component in it is used outside the one it is written in",
+    ));
     let entity = |kind: ComponentExternalKind, index: u32| match kind {
         ComponentExternalKind::Component => Err(HANDED_ON),
         ComponentExternalKind::Module => Ok(ComponentEntityType::Module(types.module_at(index))),
@@ -614,6 +623,8 @@ fn type_bytes(ty: ComponentEntityType, types: TypesRef<'_>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_process::{CompileLimits, test_hooks::compile_with};
+    use crate::greedy_logic;
 
     fn estimated(text: &str) -> Cost {
         estimate(&wat::parse_str(text).unwrap()).unwrap()
@@ -705,7 +716,7 @@ mod tests {
             ("(table 0 funcref)", FUNCTION),
             ("(memory 0)", ITEM),
             ("(type (func (param i32 i32)))", FUNCTION + 2 * PASSED_VALUE),
-            ("(elem funcref (ref.func $f))", 2 * FUNCTION),
+            ("(elem funcref (ref.func $f))", 2 * FUNCTION + 2 * ITEM),
             ("(elem func)", FUNCTION),
         ] {
             let more = hundred(part, |parts| {
@@ -714,6 +725,15 @@ mod tests {
 
             assert!(more >= 100 * each, "{more} for {part}");
         }
+    }
+
+    #[test]
+    fn the_imports_of_a_core_module_count_when_nothing_uses_it() {
+        let module = |imports: &str| format!("(component (core module (type (func)) {imports}))");
+
+        let more = hundred(r#"(import "a" "f$n" (func (type 0)))"#, module);
+
+        assert_eq!(more, 100 * 2 * ITEM);
     }
 
     /// The code for these runs in one function when the module starts.
@@ -725,7 +745,7 @@ mod tests {
         let sum = "(i32.add (i32.const 1) (i32.const 1))";
 
         assert_eq!(start(""), 0);
-        assert_eq!(start(&format!(r#"(data (offset {sum}) "")"#)), 40_000);
+        assert_eq!(start(&format!(r#"(data (offset {sum}) "")"#)), 50_000);
         // The count, the type, 5 bytes of code and the end.
         assert_eq!(start(&format!("(global i32 {sum})")), 300 * 9);
     }
@@ -819,13 +839,13 @@ mod tests {
 
     #[test]
     fn a_function_takes_its_values_at_every_branch() {
-        // Three variables, two values on the stack at most, and 50.
+        // Three variables, two values on the stack at most, and 55.
         let set = "(local.set 1 (i32.add (local.get 0) (local.get 0)))";
-        assert_eq!(function(2, set), 55 * 100 + 3 * 200 + 4_000 + 200);
+        assert_eq!(function(2, set), 60 * 100 + 3 * 200 + 4_000 + 200);
 
         // One less on the stack.
         let branch = "(if (local.get 0) (then))";
-        let ten = (1 + 10 * 2) * 54 * 100 + 10 * (200 + 4_000 + 200) + 200;
+        let ten = (1 + 10 * 2) * 59 * 100 + 10 * (200 + 4_000 + 200) + 200;
         assert_eq!(function(2, &branch.repeat(10)), ten);
     }
 
@@ -928,7 +948,7 @@ mod tests {
         let calls = |values: usize| module(values) - without_calls(values);
 
         // A call through a table has four branches, and each has the parameters and the stack.
-        assert_eq!(calls(100) - calls(0), 2 * 200 * 700 + 4 * 200 * 100);
+        assert_eq!(calls(100) - calls(0), 2 * 200 * 800 + 4 * 200 * 100);
     }
 
     #[test]
@@ -955,7 +975,7 @@ mod tests {
         let branches = "(if (local.get 0) (then))".repeat(500);
         let function = format!(
             "(func (param i32) (local {}) {branches})",
-            "i64 ".repeat(947)
+            "i64 ".repeat(942)
         );
         let module = |functions: usize| {
             let text = format!("(component (core module {}))", function.repeat(functions));
@@ -968,140 +988,54 @@ mod tests {
         assert!(refused.contains("too long"), "{refused}");
     }
 
-    /// All of these are at most a few hundred KB, and wasmtime needs more than 1.5 GB for each, or
-    /// many minutes.
+    /// wasmtime can take more for something after an update, and then the numbers here are too low.
+    #[test]
+    fn a_compile_takes_no_more_memory_than_the_estimate() {
+        /// What the process takes for itself.
+        const PROCESS: u64 = if cfg!(target_os = "linux") {
+            20 << 20
+        } else {
+            32 << 20
+        };
+        for greedy in greedy_logic::ALL {
+            let what = greedy.what;
+            let wasm = greedy.component(greedy.some);
+            let estimate = estimate(&wasm).unwrap().bytes();
+            let compile = |memory_bytes| {
+                let limits = CompileLimits {
+                    memory_bytes,
+                    // With fewer it takes less than the estimate has room for.
+                    threads: MAX_THREADS,
+                    ..CompileLimits::default()
+                };
+                compile_with(limits, &wasm)
+            };
+
+            if let Err(err) = compile(PROCESS + estimate) {
+                panic!("{what}: it takes more than {estimate}: {err}");
+            }
+            // Only there it is known well enough what the process takes.
+            if cfg!(target_os = "linux") {
+                assert!(
+                    compile(PROCESS + estimate / 10).is_err(),
+                    "{what}: it takes far less than {estimate}"
+                );
+            }
+        }
+    }
+
+    /// All of these are at most a few MB, and wasmtime needs more than 1.5 GB for each, or many
+    /// minutes.
     #[test]
     fn a_small_file_that_takes_too_much_memory_is_refused() {
-        let module = |inside: &str| format!("(component (core module {inside}))");
-        let many = |count: usize, part: &str| -> String {
-            (0..count)
-                .map(|n| part.replace("$n", &n.to_string()))
-                .collect()
-        };
-        let thousand = "i32 ".repeat(1_000);
-        let zeros = "(i32.const 0) ".repeat(1_000);
-        let changed = many(901, "(local.set $n (i32.const 1))");
-        let record = many(9_999, r#"(field "f$n" u8)"#);
+        for greedy in greedy_logic::ALL {
+            let refused = check(&greedy.component(greedy.too_many));
 
-        for (what, text) in [
-            (
-                "a table to jump with, and variables",
-                module(&format!(
-                    "(func (param i32) (local {thousand}) (block (block (br_if 0 (local.get 0))
-                        {changed} (br_table {} (local.get 0)))))",
-                    "0 ".repeat(20_000)
-                )),
-            ),
-            (
-                "a large type that goes from one component to another",
-                format!(
-                    r#"(component
-                        (component $c
-                            (type $record' (record {record}))
-                            (export $record "record" (type $record'))
-                            (core module $m (memory (export "m") 1) (func (export "f") (param i32))
-                                (func (export "r") (param i32 i32 i32 i32) (result i32) unreachable))
-                            (core instance $i (instantiate $m))
-                            (func $f (param "record" $record) (canon lift (core func $i "f")
-                                (memory (core memory $i "m")) (realloc (core func $i "r"))))
-                            (export "f" (func $f)))
-                        (instance $c (instantiate $c))
-                        (core module $m (memory (export "m") 1))
-                        (core instance $i (instantiate $m))
-                        {})"#,
-                    r#"(core func (canon lower (func $c "f") (memory (core memory $i "m"))))"#.repeat(40)
-                ),
-            ),
-            (
-                "tables that start full",
-                module(&format!(
-                    "(func $f) {}",
-                    "(table 1048576 funcref (ref.func $f))".repeat(200)
-                )),
-            ),
-            (
-                "memories with something at both ends",
-                module(&many(
-                    60,
-                    r#"(memory $m$n 245) (data (memory $m$n) (i32.const 0) "a")
-                        (data (memory $m$n) (i32.const 16000000) "a")"#,
-                )),
-            ),
-            (
-                "calls with many values",
-                module(&format!(
-                    "(func $f (param {thousand}) (result {thousand}) {zeros} {})",
-                    "(call $f)".repeat(1_500)
-                )),
-            ),
-            (
-                "functions with many parameters that can be called from outside",
-                module(&format!(
-                    "(type $t (func (param {thousand}))) {} (elem declare func {})",
-                    many(15_000, "(func $f$n (type $t))"),
-                    many(15_000, "$f$n ")
-                )),
-            ),
-            (
-                "functions of nothing",
-                module(&"(func)".repeat(300_000)),
-            ),
-            (
-                "types that differ",
-                module(
-                    &(0..200_000)
-                        .map(|n| {
-                            let digits = (0..18).map(|digit| if n >> digit & 1 == 1 { "i64 " } else { "i32 " });
-                            format!("(type (func (param {})))", digits.collect::<String>())
-                        })
-                        .collect::<String>(),
-                ),
-            ),
-            (
-                "data for a place that is computed",
-                module(&format!(
-                    "(memory 1) {}",
-                    r#"(data (offset (i32.add (i32.const 0) (i32.const 0))) "a")"#.repeat(60_000)
-                )),
-            ),
-            (
-                "a table that is filled by code",
-                module(&format!(
-                    "(func $f) (table 400000 funcref) (elem (i32.const 0) funcref {})",
-                    "(ref.func $f)".repeat(400_000)
-                )),
-            ),
-            (
-                "a long function",
-                module(&format!(
-                    "(memory 1) (func (param i32) (result i32) (local.get 0) {})",
-                    "(memory.grow)".repeat(60_000)
-                )),
-            ),
-            (
-                "blocks that give a value",
-                module(&format!(
-                    "(func (param i32) {})",
-                    "(drop (if (result i32) (local.get 0) (then (i32.const 1)) (else (i32.const 2))))"
-                        .repeat(15_000)
-                )),
-            ),
-            (
-                "long names",
-                format!(
-                    r#"(component {} (instance (instantiate $c)))"#,
-                    (0..13).fold(
-                        format!(r#"(component $c (component $e) (instance $e (instantiate $e)) (instance (export "{}" (instance $e))))"#, "a".repeat(90_000)),
-                        |inner, _| format!("(component $c {inner} (instance (instantiate $c)) (instance (instantiate $c)))")
-                    )
-                ),
-            ),
-        ] {
-            let wasm = wat::parse_str(&text).unwrap_or_else(|err| panic!("{what}: {err}"));
-
-            let refused = check(&wasm);
-
-            assert!(matches!(refused, Err(LoadError::TooComplex(_))), "{what}");
+            assert!(
+                matches!(refused, Err(LoadError::TooComplex(_))),
+                "{}: {refused:?}",
+                greedy.what
+            );
         }
     }
 }

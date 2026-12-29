@@ -1,5 +1,6 @@
 //! The logic of a module, compiled and connected to what the host gives it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,8 +8,8 @@ use std::time::Instant;
 use streamline_core::store::Subscription;
 use streamline_plugin_api::ModuleId;
 use tokio::sync::watch;
+use wasmtime::StoreLimits;
 use wasmtime::component::{Component, InstancePre, Linker};
-use wasmtime::{Engine, StoreLimits};
 
 use crate::allowance::Allowance;
 use crate::module_log::ModuleLog;
@@ -16,7 +17,7 @@ use crate::module_settings::SettingValues;
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 use crate::timers::Timers;
-use crate::{compile_cost, module_log, module_settings, timers, wasi};
+use crate::{module_log, module_settings, timers, wasi};
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
 /// 370 MB of memory. A module in Rust is between 50 KB and a few MB. One that brings an interpreter
@@ -39,7 +40,7 @@ pub enum LoadError {
     TooLarge,
     /// It takes too much memory or time to compile, however small the file is.
     #[error("the logic of the module is too complex: {0}")]
-    TooComplex(&'static str),
+    TooComplex(Cow<'static, str>),
     /// It is for a newer version of the app, or it asks for something that its manifest doesn't.
     #[error("the module needs something that it doesn't get: {0}")]
     Unsatisfied(String),
@@ -91,19 +92,12 @@ impl InstanceState {
 }
 
 impl Logic {
-    pub(crate) fn compile(
-        engine: &Engine,
+    pub(crate) fn link(
         module: ModuleId,
-        wasm: &[u8],
+        component: Component,
         host_functions: impl FnOnce(&mut Linker<InstanceState>, &Component) -> wasmtime::Result<()>,
     ) -> Result<Self, LoadError> {
-        if wasm.len() > MAX_LOGIC_BYTES {
-            return Err(LoadError::TooLarge);
-        }
-        compile_cost::check(wasm)?;
-        let component = Component::from_binary(engine, wasm)
-            .map_err(|err| LoadError::Compile(one_line(format_args!("{err:#}"))))?;
-        let mut linker = Linker::new(engine);
+        let mut linker = Linker::new(component.engine());
         let component = host_functions(&mut linker, &component)
             .and_then(|()| module_log::link(&mut linker))
             .and_then(|()| module_settings::link(&mut linker))

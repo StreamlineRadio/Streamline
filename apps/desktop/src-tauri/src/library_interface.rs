@@ -562,7 +562,7 @@ mod tests {
     use streamline_db::{Error, Writer, folder_entries, pending_imports, song_id};
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
-    use streamline_plugin_host::{Limits, ModuleRuntime};
+    use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
     use streamline_sdk::{library, state};
     use streamline_test_module::LIBRARIAN_WASM;
     use tempfile::TempDir;
@@ -634,7 +634,11 @@ mod tests {
                     .build()
                     .unwrap(),
                 modules,
-                module_runtime: ModuleRuntime::start(Limits::default()),
+                module_runtime: ModuleRuntime::start(
+                    Limits::default(),
+                    test_hooks::compile_program(),
+                    None,
+                ),
                 library,
                 writer,
                 read_gate,

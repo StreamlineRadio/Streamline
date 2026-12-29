@@ -45,7 +45,7 @@ impl AppPaths {
         &self.root
     }
 
-    /// Peaks, art and unpacked plugins. Safe to delete.
+    /// Peaks, art, and unpacked and compiled plugins. Safe to delete.
     pub fn cache(&self) -> PathBuf {
         self.root.join("cache")
     }
@@ -70,6 +70,10 @@ impl AppPaths {
 
     pub fn plugin_unpack_cache(&self) -> PathBuf {
         self.cache().join("plugins")
+    }
+
+    pub fn plugin_compile_cache(&self) -> PathBuf {
+        self.cache().join("compiled-plugins")
     }
 
     /// WebKit and WebView2 storage and cache.
@@ -149,6 +153,10 @@ mod tests {
         assert_eq!(
             paths.plugin_unpack_cache(),
             Path::new("/data/cache/plugins")
+        );
+        assert_eq!(
+            paths.plugin_compile_cache(),
+            Path::new("/data/cache/compiled-plugins")
         );
         assert_eq!(paths.webview(), Path::new("/data/webview"));
     }

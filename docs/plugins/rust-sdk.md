@@ -238,6 +238,21 @@ When the user turns your plugin off while it works, `publish` and `emit` fail wi
 
 A panic ends the instance. The app then says that it crashed, and has a button to load it again. The log of the app has the text of the panic under `printed`, and the names of the functions that led there when you build without `strip`.
 
+## How large it can be
+
+The app compiles your `logic.wasm` to machine code in a process of its own. These are the limits:
+
+| What                     | Limit     | What a real one takes          |
+| ------------------------ | --------- | ------------------------------ |
+| `logic.wasm`             | 8 MB      | 50 KB to a few MB for Rust     |
+| The memory to compile it | 1 GB      | 0.4 GB for a file of 4.7 MB    |
+| The time to compile it   | 2 minutes | 1.6 seconds for the same file  |
+| The machine code         | 128 MB    | 1 to 6 times as large as yours |
+
+Above a limit the window of your plugin says that it couldn't be loaded, and the log of the app has the reason. The app first estimates the memory, so it can also refuse a file before it compiles it. A small file can take a lot too: a function with thousands of branches and as many variables does.
+
+The app keeps the machine code. So the first start of a new version takes longer than the ones after it, and that is most of a second for 2 MB.
+
 ## Later versions
 
 A plugin that you built keeps working with every later Streamline of the same major host API. It doesn't see new fields, and `Event::read` gives `None` for a new event.

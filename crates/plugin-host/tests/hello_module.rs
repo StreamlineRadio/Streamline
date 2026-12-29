@@ -13,8 +13,9 @@ use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
 use streamline_db::Writer;
 use streamline_plugin_api::interfaces::{self, DECK};
 use streamline_plugin_host::{
-    Bundled, CommandError, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
+    Bundled, CommandError, CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
     MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, Modules, Package, UnpackCache,
+    test_hooks,
 };
 use streamline_test_module::{HELLO_MANIFEST, HELLO_WASM, HELLO_WIT};
 use tempfile::TempDir;
@@ -31,6 +32,12 @@ const WAIT: Duration = Duration::from_secs(20);
 
 /// Between two things that a test does again and again, so the module has room to run.
 const PAUSE: Duration = Duration::from_micros(100);
+
+/// Compiles in a process of its own, for the tests here that load a module.
+#[test]
+fn compiles_for_the_other_tests() {
+    test_hooks::compile_if_asked();
+}
 
 /// The hello-module in an app that has decks.
 struct Rig {
@@ -87,7 +94,9 @@ impl Rig {
             modules: Arc::clone(&modules),
             uis: Arc::new(ModuleUis::default()),
             built_ins: Bundled::parse("modules = []").unwrap(),
-            cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+            unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
+            compile_program: test_hooks::compile_program(),
+            compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             host_functions: Arc::new(|_| Ok(())),

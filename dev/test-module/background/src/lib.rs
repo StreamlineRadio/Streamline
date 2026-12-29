@@ -1,12 +1,13 @@
 #![cfg(target_family = "wasm")]
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use exports::test::background::commands;
 use serde_json::{Map, Value};
 use streamline_sdk::messages::{self, Kind};
-use streamline_sdk::{CallError, Module, instance_id, log, settings, timers};
+use streamline_sdk::{CallError, Module, instance_id, language, log, settings, text, timers};
 
 streamline_sdk::generate!({
     path: ["wit/background.wit"],
@@ -66,6 +67,8 @@ impl Background {
             }
             "count words" => return Ok(count_words(text)),
             "instance id" => return Ok(instance_id()),
+            "language" => return Ok(language()),
+            "text" => return Ok(text_with_values(text)),
             "settings" => {
                 let settings: Map<String, Value> = settings::read().map_err(failed)?;
                 return Ok(Value::Object(settings).to_string());
@@ -130,6 +133,18 @@ fn count_words(text: &str) -> String {
         .collect();
     counts.sort();
     counts.join(", ")
+}
+
+/// `asked` is the key and the values, such as `played count=3 folder=Intro`.
+fn text_with_values(asked: &str) -> String {
+    let mut parts = asked.split(' ');
+    let key = parts.next().unwrap();
+    let values: Vec<_> = parts.map(|part| part.split_once('=').unwrap()).collect();
+    let values: Vec<_> = values
+        .iter()
+        .map(|(name, value)| (*name, value as &dyn Display))
+        .collect();
+    text(key, &values)
 }
 
 fn number(text: &str) -> u32 {

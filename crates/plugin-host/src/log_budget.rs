@@ -132,12 +132,15 @@ mod tests {
     fn when_all_write_too_much_the_log_says_who_wrote_the_most() {
         let budget = LogBudget::default();
         let floods = |number| format!("com.alice.floods-{number}");
-        for number in 1..=4 {
-            write_too_much(&budget, &floods(number));
-        }
         let little = "com.carol.little".parse().unwrap();
-        assert!(budget.take(&little, LINE));
-        assert_eq!(write_too_much(&budget, "com.bob.wall"), 99);
+        // A warning that first comes on a thread without a log can be off for the other test too.
+        logged_during(|| {
+            for number in 1..=4 {
+                write_too_much(&budget, &floods(number));
+            }
+            assert!(budget.take(&little, LINE));
+            assert_eq!(write_too_much(&budget, "com.bob.wall"), 99);
+        });
 
         let log = logged_during(|| {
             assert!(!budget.take(&little, LINE));

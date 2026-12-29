@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use crate::{module_ui, page_start};
-use crate::{native_quit, navigation, window_place};
+use crate::{native_quit, navigation, ui_messages, window_place};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
@@ -85,6 +85,7 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     // developer tools go too: a debug build has them in the context menu.
     let builder = builder
         .on_new_window(navigation::refuse_new_window)
+        .initialization_script_for_all_frames(ui_messages::language_script())
         .browser_accelerator_keys(false);
     // Tauri's handler keeps a dragged link from the page, see `file_drop`.
     let builder = builder.disable_drag_drop_handler();

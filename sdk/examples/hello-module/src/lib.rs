@@ -1,12 +1,12 @@
 //! The logic of a small plugin. It counts the songs that the decks play, says hello to whoever asks,
 //! and pauses all decks at once. The user chooses how it says hello, and after how many songs it shows
-//! a message.
+//! a message. It speaks the language of the app, with the texts in `ui/messages/`.
 
 use exports::com_example::hello::commands;
 use serde::{Deserialize, Serialize};
 use streamline_sdk::messages::{self, Kind};
 use streamline_sdk::state::{self, Followed, Message, StateError};
-use streamline_sdk::{CallError, Module, deck, log, settings};
+use streamline_sdk::{CallError, Module, deck, log, settings, text};
 
 // Makes the trait `commands::Guest` from the WIT file, and `export!` for the end of this file.
 streamline_sdk::generate!({
@@ -67,9 +67,8 @@ impl Module for Hello {
                 .songs_played
                 .is_multiple_of(self.settings.message_every)
             {
-                let text = format!("{} songs played so far.", self.songs_played);
                 // It is only nice to know, so nothing happens when the app doesn't show it.
-                let _ = messages::show(Kind::Info, &text);
+                let _ = messages::show(Kind::Info, &self.songs_played());
             }
         }
     }
@@ -95,14 +94,20 @@ impl Hello {
         }
     }
 
+    /// In the language of the app.
+    fn songs_played(&self) -> String {
+        text("songsPlayed", &[("count", &self.songs_played)])
+    }
+
     fn greet(&self, name: &str) -> Result<String, CallError> {
         if name.is_empty() {
             return Err(CallError::Failed("noName".to_owned()));
         }
         state::emit(HELLO, "greeted", &name)?;
         Ok(format!(
-            "{} {name}! {} songs played so far.",
-            self.settings.greeting, self.songs_played
+            "{} {name}! {}",
+            self.settings.greeting,
+            self.songs_played()
         ))
     }
 

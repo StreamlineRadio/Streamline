@@ -88,7 +88,7 @@ line.textContent = hostApi.text('added', { count: 3, folder: 'Intro' });
 
 You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key. An empty text (`"play": ""`) counts as missing.
 
-A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped.
+A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped. The logic of your module [refuses a few files](./rust-sdk.md#languages) that the page can still use.
 
 Show a text with `textContent`, as above. It is not HTML, and a value can be the title of a song with a `<` in it.
 
@@ -98,7 +98,11 @@ Show a text with `textContent`, as above. It is not HTML, and a value can be the
 new Intl.NumberFormat(hostApi.language).format(1234.5);
 ```
 
-If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out. The language stays the same for as long as your page is open.
+If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out.
+
+The language is that of the computer, and it stays the same until the user closes Streamline. There is no way to pick another one in Streamline yet.
+
+The logic of your module has the same language and the same texts. [In Rust](./rust-sdk.md#languages) that is `streamline_sdk::text`.
 
 ## Commands
 

@@ -35,30 +35,14 @@ fn web_processes() -> Option<WebProcesses> {
     None
 }
 
-/// The processes that the app started.
-#[cfg(target_os = "linux")]
-fn children() -> String {
-    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
-    threads
-        .flatten()
-        .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
-        .collect()
-}
-
-/// How often the processes of the webview have waited for the disk, for a part of their program or
-/// their libraries.
-#[cfg(target_os = "linux")]
-pub fn web_disk_reads() -> u64 {
-    children()
-        .split_whitespace()
-        .filter_map(process::disk_reads)
-        .sum()
-}
-
 /// The children of the app that are of WebKit.
 #[cfg(target_os = "linux")]
 fn web_processes() -> Option<WebProcesses> {
-    children()
+    let threads = std::fs::read_dir("/proc/self/task").ok()?.flatten();
+    let children: String = threads
+        .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
+        .collect();
+    children
         .split_whitespace()
         .filter_map(process::usage)
         .reduce(|sum, process| WebProcesses {
@@ -89,30 +73,18 @@ mod process {
         })
     }
 
-    /// `None` when it is gone, or not of WebKit.
-    pub fn disk_reads(id: &str) -> Option<u64> {
-        major_faults(&read_to_string(format!("/proc/{id}/stat")).ok()?)
-    }
-
-    pub fn major_faults(stat: &str) -> Option<u64> {
-        numbers_from(12, stat)?.next()
-    }
-
+    /// The name is in parentheses, and can have some of its own.
     pub fn web_cpu(stat: &str) -> Option<Duration> {
-        let mut times = numbers_from(14, stat)?;
-        let mut next = || times.next();
-        let ticks = next()? + next()?;
-        Some(Duration::from_millis(ticks * 1000 / TICKS_PER_SECOND))
-    }
-
-    /// The fields of a process of WebKit from this one on, as `man proc_pid_stat` counts them. The
-    /// name before them is in parentheses, and can have some of its own.
-    fn numbers_from(field: usize, stat: &str) -> Option<impl Iterator<Item = u64>> {
         let (start, fields) = stat.rsplit_once(')')?;
         let (_, name) = start.split_once('(')?;
-        let numbers = fields.split_whitespace().skip(field - 3);
-        name.starts_with("WebKit")
-            .then(|| numbers.map_while(|number| number.parse().ok()))
+        if !name.starts_with("WebKit") {
+            return None;
+        }
+        // The 14th and 15th in `man proc_pid_stat`, of which the first two are gone here.
+        let mut times = fields.split_whitespace().skip(11).take(2);
+        let mut next = || times.next()?.parse::<u64>().ok();
+        let ticks = next()? + next()?;
+        Some(Duration::from_millis(ticks * 1000 / TICKS_PER_SECOND))
     }
 
     pub fn memory(status: &str) -> Option<u64> {
@@ -176,7 +148,6 @@ mod tests {
         assert_eq!(process::web_cpu(other), Some(Duration::from_secs(3)));
         assert_eq!(process::web_cpu(&stat.replace("WebKit", "bash")), None);
         assert_eq!(process::web_cpu(""), None);
-        assert_eq!(process::major_faults(stat), Some(7));
         let status = "Name:\tWebKitWebProces\nVmRSS:\t  154200 kB\nThreads:\t9\n";
         assert_eq!(process::memory(status), Some(154_200 * 1024));
         assert_eq!(process::memory("Name:\tx\n"), None);

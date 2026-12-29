@@ -8,7 +8,9 @@
 //! here until its page has loaded. The window shows its background, as it did before.
 //!
 //! A page that stays away for another reason gets a new web process, and so does one whose web
-//! process crashed. The rest of the app, and the sound with it, doesn't notice either of them.
+//! process crashed. When there is a module in the page, `page_watch` does the latter, because it
+//! stops the module that can have done it. The rest of the app, and the sound with it, doesn't notice
+//! any of this.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,19 +19,21 @@ use std::time::{Duration, Instant};
 use gtk::glib::object::ObjectExt;
 use gtk::glib::{self, ControlFlow, Propagation};
 use gtk::prelude::WidgetExt;
-use tauri::{Runtime, WebviewWindow};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use webkit2gtk::{BackForwardListExt, LoadEvent, WebProcessTerminationReason, WebView, WebViewExt};
 
-use crate::process_usage;
+use crate::page_watch;
 
-/// How many seconds a page may take to load without a sign of life. It normally takes less than one.
-const PATIENCE: u32 = 60;
+/// How many seconds the load of a page may stand still. It normally takes less than one in all. This
+/// long, because nothing tells a slow computer from a page that is stuck: WebKit doesn't say which web
+/// process a window has, and what they do together can be of another window.
+const PATIENCE: u32 = 180;
 
-/// It takes twice as long every next time, up to this. So a page that needs more than `PATIENCE`
-/// gets there as well.
+/// It gets twice as long every next time, up to this. So a page that needs more than `PATIENCE` gets
+/// there as well.
 const MOST_PATIENCE: u32 = 600;
 
-/// Debug builds take another `PATIENCE` from here, so that a test doesn't take a minute.
+/// Debug builds take another `PATIENCE` from here, so that a test doesn't take minutes.
 const PATIENCE_ENV: &str = "STREAMLINE_PAGE_PATIENCE_SECONDS";
 
 /// Debug builds have the web view draw itself for this many milliseconds while its page loads, as
@@ -37,13 +41,8 @@ const PATIENCE_ENV: &str = "STREAMLINE_PAGE_PATIENCE_SECONDS";
 #[cfg(debug_assertions)]
 const KEEP_DRAWING_ENV: &str = "STREAMLINE_KEEP_DRAWING_MS";
 
-/// The web processes compute more than this in a second when they load a page. They need 900 ms for
-/// all of it, so on a computer that is too busy to give them this much, it is there within
-/// `PATIENCE`.
-const QUIET: Duration = Duration::from_millis(20);
-
 /// A page whose web process crashed opens again at once, but not when it crashed this short before
-/// as well. Then `page_watch` first stops the module that did it, or the page waits for `PATIENCE`.
+/// as well. Then it waits for `PATIENCE`.
 const CRASHES_AGAIN: Duration = Duration::from_secs(10);
 
 struct PageStart {
@@ -51,35 +50,30 @@ struct PageStart {
     /// Since the web process started.
     is_loaded: Cell<bool>,
     is_watched: Cell<bool>,
-    silence: RefCell<Silence>,
+    standstill: RefCell<Standstill>,
     last_crash: Cell<Option<Instant>>,
 }
 
-/// How long a page that loads has shown no sign of life.
-struct Silence {
+/// How long the load of a page has made no progress.
+struct Standstill {
     seconds: u32,
     patience: u32,
-    web_cpu: Duration,
-    web_disk_reads: u64,
 }
 
-impl Silence {
+impl Standstill {
     fn new(patience: u32) -> Self {
-        Silence {
+        Standstill {
             seconds: 0,
             patience,
-            web_cpu: Duration::ZERO,
-            web_disk_reads: 0,
         }
     }
 
-    /// Takes what the web processes did up to now, once a second. True when this takes too long.
-    fn is_too_long(&mut self, web_cpu: Duration, web_disk_reads: u64) -> bool {
-        let computed = web_cpu.saturating_sub(std::mem::replace(&mut self.web_cpu, web_cpu));
-        let last_disk_reads = std::mem::replace(&mut self.web_disk_reads, web_disk_reads);
-        if computed > QUIET || web_disk_reads > last_disk_reads {
-            return false;
-        }
+    fn ends(&mut self) {
+        self.seconds = 0;
+    }
+
+    /// Call it once a second. True when this takes too long.
+    fn is_too_long(&mut self) -> bool {
         self.seconds += 1;
         if self.seconds < self.patience {
             return false;
@@ -100,12 +94,8 @@ fn patience() -> u32 {
 }
 
 impl PageStart {
-    /// `reload` doesn't know the page before WebKit got the first of it.
     fn open(&self, webview: &WebView) {
-        let known = webview
-            .back_forward_list()
-            .and_then(|pages| pages.current_item());
-        if known.is_some() {
+        if has_begun(webview) {
             webview.reload();
         } else {
             webview.load_uri(&self.address);
@@ -119,18 +109,27 @@ impl PageStart {
     }
 }
 
+/// Whether WebKit got the first of a page. It can't reload one before that, and there is no module in
+/// it.
+fn has_begun(webview: &WebView) -> bool {
+    webview
+        .back_forward_list()
+        .is_some_and(|pages| pages.current_item().is_some())
+}
+
 pub fn guard<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
-    window.with_webview(|platform_webview| {
+    let (app, label) = (window.app_handle().clone(), window.label().to_owned());
+    window.with_webview(move |platform_webview| {
         let webview = platform_webview.inner();
         let page = Rc::new(PageStart {
             address: webview.uri().map(String::from).unwrap_or_default(),
             is_loaded: Cell::new(!webview.is_loading()),
             is_watched: Cell::new(false),
-            silence: RefCell::new(Silence::new(patience())),
+            standstill: RefCell::new(Standstill::new(patience())),
             last_crash: Cell::new(None),
         });
         draw_once_loaded(&webview, &page);
-        open_again_after_a_crash(&webview, &page);
+        open_again_after_a_crash(app, label, &webview, &page);
         watch(&webview, &page);
         #[cfg(debug_assertions)]
         if let Some(time) = number_from_env(KEEP_DRAWING_ENV) {
@@ -150,18 +149,23 @@ fn draw_once_loaded(webview: &WebView, page: &Rc<PageStart>) {
     });
     let loading_page = Rc::clone(page);
     webview.connect_estimated_load_progress_notify(move |_| {
-        loading_page.silence.borrow_mut().seconds = 0;
+        loading_page.standstill.borrow_mut().ends();
     });
     let page = Rc::clone(page);
     webview.connect_load_changed(move |webview, event| {
         if event == LoadEvent::Finished && !page.is_loaded.replace(true) {
-            *page.silence.borrow_mut() = Silence::new(patience());
+            *page.standstill.borrow_mut() = Standstill::new(patience());
             webview.queue_draw();
         }
     });
 }
 
-fn open_again_after_a_crash(webview: &WebView, page: &Rc<PageStart>) {
+fn open_again_after_a_crash<R: Runtime>(
+    app: AppHandle<R>,
+    label: String,
+    webview: &WebView,
+    page: &Rc<PageStart>,
+) {
     let page = Rc::clone(page);
     webview.connect_web_process_terminated(move |webview, reason| {
         page.is_loaded.set(false);
@@ -170,8 +174,9 @@ fn open_again_after_a_crash(webview: &WebView, page: &Rc<PageStart>) {
         if reason == WebProcessTerminationReason::TerminatedByApi {
             return;
         }
-        let opens = page.is_first_crash(Instant::now());
-        tracing::warn!(?reason, opens, "the web process of a window ended");
+        let has_modules = has_begun(webview) && page_watch::has_modules(&app, &label);
+        let opens = !has_modules && page.is_first_crash(Instant::now());
+        tracing::warn!(label, ?reason, opens, "the web process of a window ended");
         if opens {
             page.open(webview);
         }
@@ -193,15 +198,8 @@ fn watch(webview: &WebView, page: &Rc<PageStart>) {
             page.is_watched.set(false);
             return ControlFlow::Break;
         }
-        let web_cpu = process_usage::now()
-            .web
-            .map_or(Duration::ZERO, |web| web.cpu);
-        let web_disk_reads = process_usage::web_disk_reads();
         // The signals of a page that opens borrow it too, so not in the condition itself.
-        let is_too_long = page
-            .silence
-            .borrow_mut()
-            .is_too_long(web_cpu, web_disk_reads);
+        let is_too_long = page.standstill.borrow_mut().is_too_long();
         if is_too_long {
             tracing::warn!("the page of a window does not load, starting its web process again");
             webview.terminate_web_process();
@@ -239,67 +237,33 @@ fn keep_drawing(webview: &WebView, time: Duration) {
 mod tests {
     use super::*;
 
-    const NOTHING: Duration = Duration::ZERO;
-
-    /// How many seconds it takes until this is too long, when the web processes do this much in
-    /// each of them.
-    fn seconds_until_too_long(
-        silence: &mut Silence,
-        cpu_each: Duration,
-        reads_each: u64,
-    ) -> Option<u32> {
-        let (mut cpu, mut reads) = (silence.web_cpu, silence.web_disk_reads);
-        (1..=2 * MOST_PATIENCE).find(|_| {
-            cpu += cpu_each;
-            reads += reads_each;
-            silence.is_too_long(cpu, reads)
-        })
-    }
-
-    #[test]
-    fn a_page_without_a_sign_of_life_takes_too_long_after_a_minute() {
-        let mut silence = Silence::new(PATIENCE);
-
-        assert_eq!(seconds_until_too_long(&mut silence, NOTHING, 0), Some(60));
+    /// How many seconds it takes until this is too long.
+    fn seconds_until_too_long(standstill: &mut Standstill) -> Option<u32> {
+        (1..=2 * MOST_PATIENCE).find(|_| standstill.is_too_long())
     }
 
     /// It may be a computer that is slower than this expects.
     #[test]
-    fn every_next_time_takes_twice_as_long_up_to_ten_minutes() {
-        let mut silence = Silence::new(PATIENCE);
+    fn a_page_gets_three_minutes_and_twice_as_long_every_next_time_up_to_ten() {
+        let mut standstill = Standstill::new(PATIENCE);
 
-        let times: Vec<_> = (0..6)
-            .map(|_| seconds_until_too_long(&mut silence, NOTHING, 0).unwrap())
+        let times: Vec<_> = (0..4)
+            .map(|_| seconds_until_too_long(&mut standstill).unwrap())
             .collect();
 
-        assert_eq!(times, [60, 120, 240, 480, 600, 600]);
+        assert_eq!(times, [180, 360, 600, 600]);
     }
 
     #[test]
-    fn a_page_that_computes_is_slow_but_not_stuck() {
-        let mut silence = Silence::new(PATIENCE);
-        let little = QUIET + Duration::from_millis(10);
+    fn a_page_that_makes_progress_now_and_then_is_slow_but_not_stuck() {
+        let mut standstill = Standstill::new(PATIENCE);
 
-        assert_eq!(seconds_until_too_long(&mut silence, little, 0), None);
-    }
+        for _ in 0..10 {
+            assert!((1..PATIENCE).all(|_| !standstill.is_too_long()));
+            standstill.ends();
+        }
 
-    /// A slow disk: the libraries of WebKit come in while nothing computes.
-    #[test]
-    fn a_page_that_waits_for_the_disk_is_slow_but_not_stuck() {
-        let mut silence = Silence::new(PATIENCE);
-
-        assert_eq!(seconds_until_too_long(&mut silence, NOTHING, 1), None);
-    }
-
-    /// The new process starts to count from zero again.
-    #[test]
-    fn a_new_web_process_that_does_nothing_takes_too_long_as_well() {
-        let mut silence = Silence::new(PATIENCE);
-        assert!(!silence.is_too_long(Duration::from_secs(9), 900));
-
-        assert!(!silence.is_too_long(QUIET, 3));
-        assert!((2..PATIENCE).all(|_| !silence.is_too_long(QUIET, 3)));
-        assert!(silence.is_too_long(QUIET, 3));
+        assert_eq!(seconds_until_too_long(&mut standstill), Some(PATIENCE));
     }
 
     #[test]
@@ -308,7 +272,7 @@ mod tests {
             address: String::new(),
             is_loaded: Cell::new(true),
             is_watched: Cell::new(false),
-            silence: RefCell::new(Silence::new(PATIENCE)),
+            standstill: RefCell::new(Standstill::new(PATIENCE)),
             last_crash: Cell::new(None),
         };
         let first = Instant::now();

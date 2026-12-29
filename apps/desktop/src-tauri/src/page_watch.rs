@@ -570,6 +570,18 @@ async fn watch<R: Runtime>(app: AppHandle<R>, module_uis: Arc<ModuleUis>) {
     }
 }
 
+/// Whether the page of this window has the UI of a plugin in it. Then `watch` opens it again when its
+/// web process crashed, after it stopped the plugins that can have done that.
+#[cfg(target_os = "linux")]
+pub fn has_modules<R: Runtime>(app: &AppHandle<R>, label: &str) -> bool {
+    let windows = app.state::<Arc<ModuleLifecycle>>().open_pages();
+    windows.iter().any(|window| {
+        let pop_out = pop_out_label(&window.id);
+        let is_popped_out = app.get_webview_window(&pop_out).is_some();
+        label == if is_popped_out { &pop_out } else { MAIN_WINDOW }
+    })
+}
+
 /// Waits until the main thread had time for something new.
 async fn main_thread<R: Runtime>(app: &AppHandle<R>) {
     let (had_time, waits) = oneshot::channel();

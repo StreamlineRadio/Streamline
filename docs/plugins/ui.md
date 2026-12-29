@@ -186,7 +186,7 @@ const cover = await hostApi.coverArt(song.id, 64);
 if (cover) image.src = URL.createObjectURL(cover);
 ```
 
-`coverArt(songId, size)` gives the cover of a song as a `Blob` with a JPEG. The size is 64 or 256, the most pixels that it is wide and high. It gives `null` when there is no cover. Streamline doesn't read the covers of songs yet, so for now that is always the case.
+`coverArt(songId, size)` gives the cover of a song as a `Blob`. The size is 64 or 256, the most pixels that it is wide and high. A cover that is see-through somewhere is a PNG, and what your page has behind it shows through. All others are a JPEG. It gives `null` when there is no cover, or when Streamline hasn't read it yet.
 
 Call `URL.revokeObjectURL` when you no longer show it.
 

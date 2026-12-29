@@ -280,16 +280,23 @@ describe('hostApi in the page of a module', () => {
 		expect(end).toEqual({ id: show.id, kind: 'closeToast' });
 	});
 
-	it('gets the cover of a song as a JPEG, and null without one', async () => {
-		const covers = [hostApi.coverArt('song-1', 64), hostApi.coverArt('song-2', 256)];
-		const [first, second] = await asked(2);
+	it('gets the cover of a song with its type, and null without one', async () => {
+		const covers = [
+			hostApi.coverArt('song-1', 64),
+			hostApi.coverArt('song-2', 256),
+			hostApi.coverArt('song-3', 256)
+		];
+		const [first, second, third] = await asked(3);
 		expect(first).toEqual({ id: first.id, kind: 'coverArt', songId: 'song-1', size: 64 });
-		tell({ kind: 'answered', id: first.id, value: new Uint8Array([1, 2, 3]).buffer });
-		tell({ kind: 'answered', id: second.id, value: null });
+		const bytes = new Uint8Array([1, 2, 3]).buffer;
+		tell({ kind: 'answered', id: first.id, value: { type: 'image/jpeg', bytes } });
+		tell({ kind: 'answered', id: second.id, value: { type: 'image/png', bytes } });
+		tell({ kind: 'answered', id: third.id, value: null });
 
-		const [cover, none] = await Promise.all(covers);
+		const [photo, seeThrough, none] = await Promise.all(covers);
 
-		expect(cover).toMatchObject({ type: 'image/jpeg', size: 3 });
+		expect(photo).toMatchObject({ type: 'image/jpeg', size: 3 });
+		expect(seeThrough).toMatchObject({ type: 'image/png', size: 3 });
 		expect(none).toBeNull();
 	});
 });

@@ -3,8 +3,9 @@
 //! size or level against a fixed shape and builds the path itself, so nothing outside the cache
 //! can be asked for.
 //!
-//! The cache layout is `art/<size>/<songId>.jpg` and `peaks/<level>/<songId>.bin`. `art_path` and
-//! `peaks_path` are its one definition, for this handler and for whatever writes the files.
+//! The cache layout is `art/<size>/<songId>.jpg` or `.png`, and `peaks/<level>/<songId>.bin`.
+//! `art_path` and `peaks_path` are its one definition, for this handler and for whatever writes the
+//! files.
 
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -27,6 +28,32 @@ const LOCAL_HOST: &str = "localhost";
 /// The thumbnails of a cover, by the length of their longest side in pixels.
 pub const ART_SIZES: [u32; 2] = [64, 256];
 const PEAK_LEVELS: [u8; 3] = [0, 1, 2];
+
+/// What the thumbnails of a cover are. A song has all of them in one format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtFormat {
+    Jpeg,
+    /// For a cover that is see-through somewhere, which a JPEG can't be.
+    Png,
+}
+
+impl ArtFormat {
+    pub const ALL: [ArtFormat; 2] = [ArtFormat::Jpeg, ArtFormat::Png];
+
+    fn extension(self) -> &'static str {
+        match self {
+            ArtFormat::Jpeg => "jpg",
+            ArtFormat::Png => "png",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            ArtFormat::Jpeg => "image/jpeg",
+            ArtFormat::Png => "image/png",
+        }
+    }
+}
 
 /// `songs.id`: 32 lowercase hex digits.
 const SONG_ID_LENGTH: usize = 32;
@@ -52,21 +79,26 @@ pub fn respond(
             .body(Vec::new())
             .expect("a response with valid headers builds");
     }
-    let (path, content_type) = match locate(cache_dir, request.uri()) {
-        Ok(found) => found,
+    let candidates = match locate(cache_dir, request.uri()) {
+        Ok(candidates) => candidates,
         Err(status) => return empty(status, origin),
     };
-    match read_cache_file(&path) {
-        Ok(bytes) => builder(StatusCode::OK, origin)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(bytes)
-            .expect("a response with valid headers builds"),
-        Err(err) if err.kind() == ErrorKind::NotFound => empty(StatusCode::NOT_FOUND, origin),
-        Err(err) => {
-            tracing::warn!(path = %path.display(), %err, "cannot serve a media cache entry");
-            empty(StatusCode::INTERNAL_SERVER_ERROR, origin)
+    for (path, content_type) in candidates {
+        match read_cache_file(&path) {
+            Ok(bytes) => {
+                return builder(StatusCode::OK, origin)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(bytes)
+                    .expect("a response with valid headers builds");
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), %err, "cannot serve a media cache entry");
+                return empty(StatusCode::INTERNAL_SERVER_ERROR, origin);
+            }
         }
     }
+    empty(StatusCode::NOT_FOUND, origin)
 }
 
 /// Reads a regular file of a sane size. It opens the path once and checks the open handle, so
@@ -104,11 +136,11 @@ fn read_regular_file(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn art_path(cache_dir: &Path, song_id: &str, size: u32) -> PathBuf {
+pub fn art_path(cache_dir: &Path, song_id: &str, size: u32, format: ArtFormat) -> PathBuf {
     cache_dir
         .join("art")
         .join(size.to_string())
-        .join(format!("{song_id}.jpg"))
+        .join(format!("{song_id}.{}", format.extension()))
 }
 
 pub fn peaks_path(cache_dir: &Path, song_id: &str, level: u8) -> PathBuf {
@@ -118,9 +150,9 @@ pub fn peaks_path(cache_dir: &Path, song_id: &str, level: u8) -> PathBuf {
         .join(format!("{song_id}.bin"))
 }
 
-/// The cache file a URL asks for and its content type. The path comes from the checked pieces
-/// only, never from the URL text.
-fn locate(cache_dir: &Path, uri: &Uri) -> Result<(PathBuf, &'static str), StatusCode> {
+/// The cache files that a URL can ask for, each with its content type. The cache has at most one of
+/// them. The paths come from the checked pieces only, never from the URL text.
+fn locate(cache_dir: &Path, uri: &Uri) -> Result<Vec<(PathBuf, &'static str)>, StatusCode> {
     let host = uri.host().filter(|host| *host != LOCAL_HOST);
     let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
     let segments: Vec<&str> = host.into_iter().chain(path.split('/')).collect();
@@ -131,17 +163,22 @@ fn locate(cache_dir: &Path, uri: &Uri) -> Result<(PathBuf, &'static str), Status
         "art" => {
             let size = fixed_value(&ART_SIZES, query_value(uri, "size"));
             match (size, is_song_id(song_id)) {
-                (Some(size), true) => Ok((art_path(cache_dir, song_id, size), "image/jpeg")),
+                (Some(size), true) => Ok(ArtFormat::ALL
+                    .map(|format| {
+                        let path = art_path(cache_dir, song_id, size, format);
+                        (path, format.content_type())
+                    })
+                    .into()),
                 _ => Err(StatusCode::BAD_REQUEST),
             }
         }
         "peaks" => {
             let level = fixed_value(&PEAK_LEVELS, query_value(uri, "level"));
             match (level, is_song_id(song_id)) {
-                (Some(level), true) => Ok((
+                (Some(level), true) => Ok(vec![(
                     peaks_path(cache_dir, song_id, level),
                     "application/octet-stream",
-                )),
+                )]),
                 _ => Err(StatusCode::BAD_REQUEST),
             }
         }
@@ -246,8 +283,14 @@ mod tests {
     #[test]
     fn serves_each_art_size_by_song_id() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
-        store(art_path(cache.path(), SONG_ID, 256), b"large");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
+        store(
+            art_path(cache.path(), SONG_ID, 256, ArtFormat::Jpeg),
+            b"large",
+        );
 
         let small = get(
             cache.path(),
@@ -263,6 +306,31 @@ mod tests {
         assert_eq!(small.body(), b"small");
         assert_eq!(large.status(), StatusCode::OK);
         assert_eq!(large.body(), b"large");
+    }
+
+    #[test]
+    fn serves_a_see_through_cover_as_a_png() {
+        let cache = tempfile::tempdir().unwrap();
+        for size in ART_SIZES {
+            let path = art_path(cache.path(), SONG_ID, size, ArtFormat::Png);
+            store(path, &size.to_le_bytes());
+        }
+
+        for size in ART_SIZES {
+            for host in ["localhost/", ""] {
+                let uri = format!("streamline-media://{host}art/{SONG_ID}?size={size}");
+                let response = get(cache.path(), &uri);
+
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                assert_eq!(content_type(&response), "image/png", "{uri}");
+                assert_eq!(response.body(), &size.to_le_bytes(), "{uri}");
+            }
+        }
+        let by_name = format!("streamline-media://localhost/art/{SONG_ID}.png?size=64");
+        assert_eq!(
+            get(cache.path(), &by_name).status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]
@@ -287,7 +355,10 @@ mod tests {
     #[test]
     fn answers_to_the_url_forms_a_webview_sends() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
 
         for uri in [
             format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
@@ -303,7 +374,10 @@ mod tests {
     #[test]
     fn unknown_art_and_peaks_are_not_found() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
         store(peaks_path(cache.path(), SONG_ID, 0), b"coarse");
 
         for uri in [
@@ -342,7 +416,10 @@ mod tests {
     fn size_and_level_must_be_one_of_the_fixed_values() {
         let cache = tempfile::tempdir().unwrap();
         for size in [64, 128, 256] {
-            store(art_path(cache.path(), SONG_ID, size), b"art");
+            store(
+                art_path(cache.path(), SONG_ID, size, ArtFormat::Jpeg),
+                b"art",
+            );
         }
         for level in 0..=3u8 {
             store(peaks_path(cache.path(), SONG_ID, level), b"peaks");
@@ -378,7 +455,10 @@ mod tests {
     #[test]
     fn other_query_parameters_are_ignored() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
 
         let response = get(
             cache.path(),
@@ -397,7 +477,7 @@ mod tests {
         for secret in ["secret.jpg", "secret.bin", "secret"] {
             fs::write(root.path().join(secret), b"outside the cache").unwrap();
         }
-        store(art_path(&cache_dir, SONG_ID, 64), b"small");
+        store(art_path(&cache_dir, SONG_ID, 64, ArtFormat::Jpeg), b"small");
 
         let attempts = [
             ("art/..?size=64", StatusCode::BAD_REQUEST),
@@ -467,7 +547,7 @@ mod tests {
     #[test]
     fn refuses_every_method_but_get_and_changes_nothing() {
         let cache = tempfile::tempdir().unwrap();
-        let art = art_path(cache.path(), SONG_ID, 64);
+        let art = art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg);
         store(art.clone(), b"small");
         let uri = format!("streamline-media://localhost/art/{SONG_ID}?size=64");
 
@@ -508,7 +588,10 @@ mod tests {
     #[test]
     fn the_apps_own_origins_can_read_every_answer() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
 
         for origin in app_origins() {
             for (uri, status) in [
@@ -541,7 +624,10 @@ mod tests {
     #[test]
     fn other_origins_cannot_read_an_answer() {
         let cache = tempfile::tempdir().unwrap();
-        store(art_path(cache.path(), SONG_ID, 64), b"small");
+        store(
+            art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg),
+            b"small",
+        );
         let uri = format!("streamline-media://localhost/art/{SONG_ID}?size=64");
 
         for origin in [
@@ -575,35 +661,39 @@ mod tests {
 
     #[test]
     fn a_cache_entry_that_cannot_be_read_is_a_server_error() {
-        let cache = tempfile::tempdir().unwrap();
-        fs::create_dir_all(art_path(cache.path(), SONG_ID, 64)).unwrap();
+        for format in ArtFormat::ALL {
+            let cache = tempfile::tempdir().unwrap();
+            fs::create_dir_all(art_path(cache.path(), SONG_ID, 64, format)).unwrap();
 
-        let response = get(
-            cache.path(),
-            &format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
-        );
+            let response = get(
+                cache.path(),
+                &format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
+            );
 
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
     #[test]
     #[cfg(unix)]
     fn a_symlink_in_the_cache_is_not_followed() {
-        let root = tempfile::tempdir().unwrap();
-        let cache_dir = root.path().join("cache");
-        let secret = root.path().join("secret");
-        fs::write(&secret, b"outside the cache").unwrap();
-        let art = art_path(&cache_dir, SONG_ID, 64);
-        fs::create_dir_all(art.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&secret, &art).unwrap();
+        for format in ArtFormat::ALL {
+            let root = tempfile::tempdir().unwrap();
+            let cache_dir = root.path().join("cache");
+            let secret = root.path().join("secret");
+            fs::write(&secret, b"outside the cache").unwrap();
+            let art = art_path(&cache_dir, SONG_ID, 64, format);
+            fs::create_dir_all(art.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&secret, &art).unwrap();
 
-        let response = get(
-            &cache_dir,
-            &format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
-        );
+            let response = get(
+                &cache_dir,
+                &format!("streamline-media://localhost/art/{SONG_ID}?size=64"),
+            );
 
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(response.body().is_empty());
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(response.body().is_empty());
+        }
     }
 
     #[test]

@@ -341,7 +341,7 @@ mod tests {
     use lofty::file::TaggedFileExt;
     use lofty::picture::Picture;
     use lofty::tag::{Tag, TagExt};
-    use streamline_core::media_protocol::{ART_SIZES, art_path, peaks_path};
+    use streamline_core::media_protocol::{ART_SIZES, ArtFormat, art_path, peaks_path};
     use streamline_core::pool::{BackgroundPool, JobError, JobHandle};
     use streamline_db::Connection;
     use streamline_media::{PEAK_LEVELS, analyze_broken_file, read_seek_points};
@@ -488,7 +488,11 @@ mod tests {
 
         /// Which of the thumbnails of the song the cache has.
         fn stored_art(&self, song: &Song) -> [bool; ART_SIZES.len()] {
-            ART_SIZES.map(|size| art_path(&self.cache, &song.id, size).is_file())
+            ART_SIZES.map(|size| {
+                ArtFormat::ALL
+                    .iter()
+                    .any(|format| art_path(&self.cache, &song.id, size, *format).is_file())
+            })
         }
 
         fn song(&self, path: &str) -> Song {
@@ -640,12 +644,14 @@ mod tests {
     #[test]
     fn an_analysis_stores_the_cover_and_sets_the_artwork_key() {
         let setup = Setup::new();
-        for (fixture_name, name) in [
-            ("mp3-cbr.mp3", "a.mp3"),
-            ("flac.flac", "a.flac"),
-            ("aac-faststart.m4a", "a.m4a"),
+        let see_through = fs::read(fixture("../pictures/palette.png")).unwrap();
+        for (fixture_name, name, cover) in [
+            ("mp3-cbr.mp3", "a.mp3", cover()),
+            ("flac.flac", "a.flac", cover()),
+            ("aac-faststart.m4a", "a.m4a", cover()),
+            ("flac.flac", "see-through.flac", see_through),
         ] {
-            let song = setup.add_song_with_cover(fixture_name, name, &cover());
+            let song = setup.add_song_with_cover(fixture_name, name, &cover);
 
             setup.run(&song, Lane::Bulk).unwrap();
 

@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::fs::{self, ReadDir};
 use std::io;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockWriteGuard};
 
 use streamline_core::media_protocol::is_song_id;
@@ -52,12 +52,13 @@ impl CacheSweep<'_> {
         let mut library = self.library()?;
         let mut swept = Swept::default();
         // Every song has its files in the same folders.
-        for (kind, sample) in cache_files(self.cache_dir, &song_id_of(0)) {
+        for (kind, samples) in cache_files(self.cache_dir, &song_id_of(0)) {
             if self.cancel.is_cancelled() {
                 break;
             }
-            if let Err(err) = self.sweep_folder(kind, &sample, &mut library, &mut swept)? {
-                tracing::warn!(%err, folder = ?sample.parent(), "cannot look through the cache");
+            if let Err(err) = self.sweep_folder(kind, &samples, &mut library, &mut swept)? {
+                let folder = samples[0].parent();
+                tracing::warn!(%err, ?folder, "cannot look through the cache");
             }
         }
         Ok(swept)
@@ -72,12 +73,12 @@ impl CacheSweep<'_> {
         Ok(library)
     }
 
-    /// Goes through the folder that `sample` is in. The inner error is one of the folder, and then
-    /// no song forgets its files.
+    /// Goes through the folder that the `samples` are in: the names that a song's file can have
+    /// there. The inner error is one of the folder, and then no song forgets its files.
     fn sweep_folder(
         &self,
         kind: CacheFile,
-        sample: &Path,
+        samples: &[PathBuf],
         library: &mut LibrarySongs,
         swept: &mut Swept,
     ) -> Result<io::Result<()>, Error> {
@@ -91,7 +92,7 @@ impl CacheSweep<'_> {
             })
             .map(|(number, _)| *number)
             .collect();
-        let entries = match self.list(sample) {
+        let entries = match self.list(&samples[0]) {
             Ok(entries) => entries,
             Err(err) => return Ok(Err(err)),
         };
@@ -115,11 +116,12 @@ impl CacheSweep<'_> {
                 self.delete(&path, swept);
                 continue;
             }
+            let has_extension_of = |sample: &PathBuf| sample.extension() == path.extension();
+            if !samples.iter().any(has_extension_of) {
+                continue;
+            }
             let song_id = path.file_stem().and_then(OsStr::to_str);
-            let Some(number) = song_id
-                .filter(|_| path.extension() == sample.extension())
-                .and_then(song_number)
-            else {
+            let Some(number) = song_id.and_then(song_number) else {
                 continue;
             };
             without_file.remove(&number);
@@ -196,8 +198,10 @@ impl CacheSweep<'_> {
             Ok(gone)
         })?;
         for song_id in gone.unwrap_or_default() {
-            for (_, path) in cache_files(self.cache_dir, &song_id) {
-                self.delete(&path, swept);
+            for (_, paths) in cache_files(self.cache_dir, &song_id) {
+                for path in paths {
+                    self.delete(&path, swept);
+                }
             }
         }
         Ok(())
@@ -221,7 +225,7 @@ impl CacheSweep<'_> {
                 .filter(|number| {
                     cache_files(self.cache_dir, &song_id_of(*number))
                         .iter()
-                        .any(|(of, path)| *of == kind && is_absent(path))
+                        .any(|(of, paths)| *of == kind && paths.iter().all(|path| is_absent(path)))
                 })
                 .collect();
             if without_file.is_empty() {
@@ -264,12 +268,11 @@ fn song_id_of(number: u128) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
 
-    use streamline_core::media_protocol::{art_path, peaks_path};
+    use streamline_core::media_protocol::{ART_SIZES, ArtFormat, art_path, peaks_path};
     use streamline_core::pool::Lane;
     use streamline_db::folder_entries;
     use streamline_db::folders::ALL_MEDIA;
@@ -298,21 +301,26 @@ mod tests {
             }
         }
 
-        /// Adds a song for each name, with all its files in the cache, as the analysis does.
+        /// Adds a song for each name, with all its files in the cache, as the analysis does. The
+        /// covers are a JPEG and a PNG in turns.
         fn add_analysed(&self, names: &[&str]) -> Vec<String> {
             let paths: Vec<String> = names.iter().map(|name| format!("/m/{name}.mp3")).collect();
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
             let song_ids = self.test.add_to_library(&paths);
-            for song_id in &song_ids {
-                self.analyse(song_id);
+            for (song_id, format) in song_ids.iter().zip(ArtFormat::ALL.into_iter().cycle()) {
+                self.analyse(song_id, format);
             }
             song_ids
         }
 
         /// What the analysis does at its end.
-        fn analyse(&self, song_id: &str) {
-            for (_, path) in cache_files(&self.cache, song_id) {
-                create(&path);
+        fn analyse(&self, song_id: &str, format: ArtFormat) {
+            for level in 0..3 {
+                create(&peaks_path(&self.cache, song_id, level));
+            }
+            create(&self.cache.join(format!("seek-points/{song_id}.bin")));
+            for size in ART_SIZES {
+                create(&art_path(&self.cache, song_id, size, format));
             }
             let song_id = song_id.to_owned();
             self.test.write(move |conn| {
@@ -368,7 +376,8 @@ mod tests {
         fn files_of(&self, song_id: &str) -> usize {
             cache_files(&self.cache, song_id)
                 .iter()
-                .filter(|(_, path)| path.exists())
+                .flat_map(|(_, paths)| paths)
+                .filter(|path| path.exists())
                 .count()
         }
 
@@ -555,6 +564,9 @@ mod tests {
             format!("art/64/{gone}"),
             format!("art/64/{gone}.jpg.bak"),
             format!("art/64/{gone}.JPG"),
+            format!("art/64/{gone}.PNG"),
+            format!("art/128/{gone}.png"),
+            format!("art/{gone}.png"),
             format!("art/64/{}.jpg", gone.to_uppercase()),
             format!("art/64/{gone}0.jpg"),
             "art/64/notes.jpg".to_owned(),
@@ -562,6 +574,7 @@ mod tests {
             ".writing-a1b2c3.tmp".to_owned(),
             format!("peaks/3/{gone}.bin"),
             format!("peaks/0/{gone}.jpg"),
+            format!("peaks/0/{gone}.png"),
             format!("peaks/0/deeper/{gone}.bin"),
             format!("seek-points/0/{gone}.bin"),
             format!("plugins/{gone}.bin"),
@@ -572,16 +585,22 @@ mod tests {
         for path in &others {
             create(path);
         }
-        // A folder with the name of a cache file.
-        let folder = art_path(&setup.cache, &gone, 256);
-        create(&folder.join("inside.txt"));
+        // Folders with the name of a cache file.
+        let folders = ArtFormat::ALL.map(|format| art_path(&setup.cache, &gone, 256, format));
+        for folder in &folders {
+            create(&folder.join("inside.txt"));
+        }
 
         assert_eq!(setup.sweep(), NOTHING);
 
         for path in &others {
             assert!(path.exists(), "{path:?}");
         }
-        assert!(folder.join("inside.txt").exists());
+        assert!(
+            folders
+                .iter()
+                .all(|folder| folder.join("inside.txt").exists())
+        );
     }
 
     #[cfg(unix)]
@@ -596,7 +615,7 @@ mod tests {
         let precious = outside.path().join(format!("{gone}.jpg"));
         create(&precious);
         // A link in the place of a file.
-        let link = art_path(&setup.cache, &gone, 256);
+        let link = art_path(&setup.cache, &gone, 256, ArtFormat::Jpeg);
         symlink(&precious, &link).unwrap();
         // A link in the place of a folder, for a folder with files of the cache itself too.
         fs::remove_dir_all(setup.cache.join("art/64")).unwrap();
@@ -618,14 +637,19 @@ mod tests {
     #[test]
     fn a_song_whose_files_are_gone_is_analysed_again() {
         let setup = Setup::new();
-        let song_ids = setup.add_analysed(&["a", "b", "c", "d"]);
-        fs::remove_file(peaks_path(&setup.cache, &song_ids[1], 2)).unwrap();
-        fs::remove_file(art_path(&setup.cache, &song_ids[2], 64)).unwrap();
+        let song_ids = setup.add_analysed(&["a", "b", "c", "d", "e", "f"]);
+        fs::remove_file(peaks_path(&setup.cache, &song_ids[2], 2)).unwrap();
+        for (song_id, size, format) in [
+            (&song_ids[4], 64, ArtFormat::Jpeg),
+            (&song_ids[5], 256, ArtFormat::Png),
+        ] {
+            fs::remove_file(art_path(&setup.cache, song_id, size, format)).unwrap();
+        }
 
         assert_eq!(
             setup.sweep(),
             Swept {
-                forgotten: 2,
+                forgotten: 3,
                 ..NOTHING
             }
         );
@@ -633,10 +657,11 @@ mod tests {
             .iter()
             .map(|song_id| setup.needs_analysis(song_id))
             .collect();
-        assert_eq!(need_analysis, [false, true, true, false]);
+        assert_eq!(need_analysis, [false, false, true, false, true, true]);
+        assert_eq!(setup.sweep(), NOTHING);
 
         fs::remove_dir_all(&setup.cache).unwrap();
-        assert_eq!(setup.sweep().forgotten, 2);
+        assert_eq!(setup.sweep().forgotten, 3);
         assert!(song_ids.iter().all(|song_id| setup.needs_analysis(song_id)));
     }
 

@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use streamline_core::media_protocol::{ART_SIZES, art_path, is_song_id, peaks_path};
+use streamline_core::media_protocol::{ART_SIZES, ArtFormat, art_path, is_song_id, peaks_path};
 use tempfile::NamedTempFile;
 
 use crate::peaks::PEAK_LEVELS;
@@ -22,19 +22,23 @@ pub enum CacheFile {
     CoverArt,
 }
 
-/// Every file that the cache can have of a song, each in a folder of its own. None for a song id
-/// that isn't one (such as `../x`).
-pub fn cache_files(cache_dir: &Path, song_id: &str) -> Vec<(CacheFile, PathBuf)> {
+/// Every file that the cache can have of a song, each in a folder of its own, with the names that it
+/// can have there. The cache has it under one of them. Empty for a song id that isn't one (such as
+/// `../x`).
+pub fn cache_files(cache_dir: &Path, song_id: &str) -> Vec<(CacheFile, Vec<PathBuf>)> {
     if !is_song_id(song_id) {
         return Vec::new();
     }
     let peaks = (0..PEAK_LEVELS).map(|level| {
         let path = peaks_path(cache_dir, song_id, level as u8);
-        (CacheFile::Peaks, path)
+        (CacheFile::Peaks, vec![path])
     });
     let seek_points =
-        seek_points_path(cache_dir, song_id).map(|path| (CacheFile::SeekPoints, path));
-    let cover_art = ART_SIZES.map(|size| (CacheFile::CoverArt, art_path(cache_dir, song_id, size)));
+        seek_points_path(cache_dir, song_id).map(|path| (CacheFile::SeekPoints, vec![path]));
+    let cover_art = ART_SIZES.map(|size| {
+        let paths = ArtFormat::ALL.map(|format| art_path(cache_dir, song_id, size, format));
+        (CacheFile::CoverArt, paths.into())
+    });
     peaks.chain(seek_points).chain(cover_art).collect()
 }
 
@@ -119,9 +123,12 @@ mod tests {
         let files = cache_files(cache, song_id);
 
         assert_eq!(files.len(), 6);
-        for (_, path) in files {
-            assert!(path.starts_with(cache));
-            assert_eq!(path.file_stem().unwrap(), song_id);
+        for (_, paths) in files {
+            for path in &paths {
+                assert!(path.starts_with(cache));
+                assert_eq!(path.file_stem().unwrap(), song_id);
+                assert_eq!(path.parent(), paths[0].parent());
+            }
         }
         assert!(cache_files(cache, "../d2cb26a4358f79c069d3542f5dfec").is_empty());
     }

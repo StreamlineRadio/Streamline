@@ -9,7 +9,7 @@ import type {
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
 import { Meters } from './meters';
-import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
+import { writeRequest, type CoverFile, type HostMessage, type PageQuestion } from './port-messages';
 import { dragSongsOut } from './song-drags';
 import type { Texts } from './texts';
 
@@ -120,8 +120,8 @@ export function connectHostApi(
 		},
 		showMeter: (element, source) => meters.show(++lastId, element, source),
 		async coverArt(songId, size) {
-			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
-			return jpeg && new Blob([jpeg], { type: 'image/jpeg' });
+			const cover = (await ask({ kind: 'coverArt', songId, size })) as CoverFile | null;
+			return cover && new Blob([cover.bytes], { type: cover.type });
 		}
 	});
 

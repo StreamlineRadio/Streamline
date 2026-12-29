@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -14,10 +14,16 @@ const DECK = 'streamline.deck';
 const DECK_INTERFACE = 'streamline:deck@1';
 const REMOTE = 'com.example.remote';
 const SONG_WITH_COVER = 'd2cb26a4358f79c069d3542f5dfec22b';
+const SONG_WITH_SEE_THROUGH_COVER = '11111111111111111111111111111111';
 const SONG_WITHOUT_COVER = '00000000000000000000000000000000';
 /** An orange JPEG, 3 pixels wide and 2 high. */
 const COVER =
 	'/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////2wBDAVVaWnhpeOuCguv/////////////////////////////////////////////////////////////////////////wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAP/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwT/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCoCYr/2Q==';
+/** 300 pixels wide and high. */
+const SEE_THROUGH_COVER = path.resolve(
+	import.meta.dirname,
+	'../../../../fixtures/pictures/palette.png'
+);
 
 const moduleWindow = (id: string, moduleId: string, x: number, y: number, zIndex: number) => ({
 	id,
@@ -155,6 +161,7 @@ describe('what a module does with hostApi, in the real app', () => {
 			const covers = path.join(dataDir, 'cache/art/64');
 			await mkdir(covers, { recursive: true });
 			await writeFile(path.join(covers, `${SONG_WITH_COVER}.jpg`), Buffer.from(COVER, 'base64'));
+			await copyFile(SEE_THROUGH_COVER, path.join(covers, `${SONG_WITH_SEE_THROUGH_COVER}.png`));
 			const packageFile = path.join(dataDir, 'remote.slplugin');
 			const ui = { 'index.js': moduleScript('remote') };
 			await writeFile(
@@ -292,6 +299,9 @@ describe('what a module does with hostApi, in the real app', () => {
 		it('gets the cover of a song', async () => {
 			assert.deepEqual(await ask(windowId, 'showCover', SONG_WITH_COVER), {
 				value: { type: 'image/jpeg', width: 3, height: 2 }
+			});
+			assert.deepEqual(await ask(windowId, 'showCover', SONG_WITH_SEE_THROUGH_COVER), {
+				value: { type: 'image/png', width: 300, height: 300 }
 			});
 			assert.deepEqual(await ask(windowId, 'showCover', SONG_WITHOUT_COVER), { value: null });
 			const outside = await ask(windowId, 'showCover', '../../../streamline.db');

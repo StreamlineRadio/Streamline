@@ -1,6 +1,7 @@
 //! The cover of a song: the picture in the tags of its file, as the thumbnails that the cache
 //! holds.
 
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -10,7 +11,7 @@ use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{TaggedFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
 use lofty::tag::Tag;
-use streamline_core::media_protocol::{ART_SIZES, art_path, is_song_id};
+use streamline_core::media_protocol::{ART_SIZES, ArtFormat, art_path, is_song_id};
 use symphonia::core::io::MediaSource;
 
 use crate::ReadGate;
@@ -44,7 +45,7 @@ pub enum CoverArtError {
 /// The picture in the tags of a song that becomes its cover, as it is in the file.
 pub struct CoverPicture(Picture);
 
-/// A cover as one JPEG for each of [`ART_SIZES`].
+/// A cover as a thumbnail for each of [`ART_SIZES`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoverArt {
     thumbnails: Thumbnails,
@@ -119,14 +120,25 @@ fn choose(file: &TaggedFile) -> Option<Picture> {
 }
 
 impl CoverArt {
-    /// Writes the thumbnails to the cache, under the song's id. A song id that isn't one (such as
-    /// `../x`) is refused, so nothing is written outside the cache.
+    /// Writes the thumbnails to the cache, under the song's id, in place of those of an earlier
+    /// analysis. A song id that isn't one (such as `../x`) is refused, so nothing is written outside
+    /// the cache.
     pub fn store(&self, cache_dir: &Path, song_id: &str) -> io::Result<()> {
         if !is_song_id(song_id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        for (thumbnail, size) in self.thumbnails.iter().zip(ART_SIZES) {
-            write_file(&art_path(cache_dir, song_id, size), thumbnail)?;
+        let Thumbnails { format, files } = &self.thumbnails;
+        // The other format goes first, so a song never has both, also when this stops halfway.
+        for other in ArtFormat::ALL.into_iter().filter(|other| other != format) {
+            for size in ART_SIZES {
+                match fs::remove_file(art_path(cache_dir, song_id, size, other)) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                    _ => {}
+                }
+            }
+        }
+        for (file, size) in files.iter().zip(ART_SIZES) {
+            write_file(&art_path(cache_dir, song_id, size, *format), file)?;
         }
         Ok(())
     }
@@ -170,13 +182,11 @@ impl MediaSource for TagReads {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::Cursor;
     use std::path::PathBuf;
 
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
     use lofty::picture::{MimeType, PictureType};
-    use streamline_core::media_protocol::art_path;
 
     use super::*;
     use crate::broken_file::BrokenFile;
@@ -214,7 +224,10 @@ mod tests {
     fn assert_cover(found: Result<Option<CoverArt>, CoverArtError>, expected: [u8; 3]) {
         let cover_art = found.unwrap().expect("a cover");
         assert_eq!(
-            cover_art.thumbnails.map(|thumbnail| colour(&thumbnail)),
+            cover_art
+                .thumbnails
+                .files
+                .map(|thumbnail| colour(&thumbnail)),
             [expected; 2]
         );
     }
@@ -397,11 +410,80 @@ mod tests {
 
         // The cover of the fixture is 104 x 104.
         for (size, longest_side) in [(64, 64), (256, 104)] {
-            let thumbnail = fs::read(art_path(cache.path(), SONG_ID, size)).unwrap();
+            let thumbnail =
+                fs::read(art_path(cache.path(), SONG_ID, size, ArtFormat::Jpeg)).unwrap();
             let thumbnail =
                 image::load_from_memory_with_format(&thumbnail, ImageFormat::Jpeg).unwrap();
             assert_eq!(thumbnail.width().max(thumbnail.height()), longest_side);
         }
+    }
+
+    fn see_through_cover() -> Vec<u8> {
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pictures/palette.png"))
+            .unwrap()
+    }
+
+    fn cover_art_of(picture: Vec<u8>) -> CoverArt {
+        let thumbnails = make_thumbnails(&picture).unwrap();
+        CoverArt { thumbnails }
+    }
+
+    /// The formats that the cache has of the cover, for each size.
+    fn stored_formats(cache_dir: &Path) -> [Vec<ArtFormat>; 2] {
+        ART_SIZES.map(|size| {
+            let is_stored = |format| art_path(cache_dir, SONG_ID, size, format).is_file();
+            let formats = ArtFormat::ALL.into_iter();
+            formats.filter(|format| is_stored(*format)).collect()
+        })
+    }
+
+    #[test]
+    fn a_cover_is_served_as_it_was_stored_also_after_one_of_the_other_format() {
+        let cache = tempfile::tempdir().unwrap();
+        for (picture, format, content_type) in [
+            (cover(RED), ArtFormat::Jpeg, "image/jpeg"),
+            (see_through_cover(), ArtFormat::Png, "image/png"),
+            (cover(BLUE), ArtFormat::Jpeg, "image/jpeg"),
+        ] {
+            let cover_art = cover_art_of(picture);
+
+            cover_art.store(cache.path(), SONG_ID).unwrap();
+
+            assert_eq!(stored_formats(cache.path()), [vec![format], vec![format]]);
+            for (size, file) in ART_SIZES.into_iter().zip(cover_art.thumbnails.files) {
+                let uri = format!("streamline-media://localhost/art/{SONG_ID}?size={size}");
+                let request = http::Request::get(uri).body(Vec::new()).unwrap();
+                let response =
+                    streamline_core::media_protocol::respond(cache.path(), &[], &request);
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-type"], content_type);
+                assert_eq!(*response.body(), file);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cover_that_is_stored_halfway_has_one_format_and_can_be_stored_again() {
+        let cache = tempfile::tempdir().unwrap();
+        cover_art_of(cover(RED))
+            .store(cache.path(), SONG_ID)
+            .unwrap();
+        let see_through = cover_art_of(see_through_cover());
+        let in_the_way = art_path(cache.path(), SONG_ID, 256, ArtFormat::Png);
+        fs::create_dir_all(in_the_way.join("a folder")).unwrap();
+
+        assert!(see_through.store(cache.path(), SONG_ID).is_err());
+        assert_eq!(
+            stored_formats(cache.path()),
+            [vec![ArtFormat::Png], Vec::new()]
+        );
+
+        fs::remove_dir_all(&in_the_way).unwrap();
+        see_through.store(cache.path(), SONG_ID).unwrap();
+        assert_eq!(
+            stored_formats(cache.path()),
+            [vec![ArtFormat::Png], vec![ArtFormat::Png]]
+        );
     }
 
     #[test]
@@ -422,7 +504,7 @@ mod tests {
     #[test]
     fn a_cover_that_cannot_be_written_leaves_nothing_behind() {
         let cache = tempfile::tempdir().unwrap();
-        let taken = art_path(cache.path(), SONG_ID, 64);
+        let taken = art_path(cache.path(), SONG_ID, 64, ArtFormat::Jpeg);
         fs::create_dir_all(taken.join("in the way")).unwrap();
         let front = picture(PictureType::CoverFront, MimeType::Png, cover(RED));
         let song = song_with_pictures("mp3-cbr.mp3", vec![front]);

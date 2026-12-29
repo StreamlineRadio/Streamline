@@ -98,6 +98,18 @@ From the docs, not measured:
 - WebView2 has browser accelerator keys (F5 and Ctrl+R reload, Ctrl+F find, Ctrl+P print, F7 caret browsing, F12 devtools). `WebviewWindowBuilder::browser_accelerator_keys(false)` turns them off.
 - macOS: Cmd shortcuts go through the app menu first. Copy and paste in text fields need an Edit menu, which Tauri's default macOS menu has.
 
+### A window that stays empty on Linux (2026-12-29, #973)
+
+With the DMABUF renderer off WebKitGTK doesn't composite. The web process then sends a picture of the page, and the app draws the window from it. On X11, while another app kept taking the focus, 38 of 1594 starts ended in an empty window. Without that app it was 0 of 439. It also happened in a release build (5 of 418) and before #964 (5 of 400). The main thread wasn't stuck for good, but it answered only twice a second. On Wayland I didn't see it: 0 of 143, with a draw every 50 ms.
+
+- As long as the web process has no picture to send, a draw waits for one on the main thread, for 500 ms (`DrawingAreaProxyCoordinatedGraphics::forceUpdateIfNeeded`, WebKitGTK 2.52.6). It has none from when a page starts to come in until its files are there. That is about 20 ms.
+- The files of the page come from the app. wry gives each answer to the main loop with the priority of idle work (200, `MainContext::invoke`), and GTK draws at 120. So an answer waits for as long as there is something to draw.
+- Every change of the focus draws the window again. When one falls in those 20 ms, and the next ones come within 500 ms of each other, there is always a draw to do. The answers stay in the queue, the page gets no files, and so it has no picture either.
+
+In a bad start all 24 draws in 12 seconds took 500 ms, and the answers of three files never left the queue. In 300 good starts no draw waited. With only the priority of the answers raised it was 0 of 549.
+
+The app now draws nothing of a web view until its page has loaded (`page_start.rs`). The window shows its background until then, as it already did. With that it was 0 of 1379, with the other app beside it, and 0 of 545 in a release build. It is the same for a page that opens again after its web process ended.
+
 ### Other platform notes
 
 - **WebKitGTK:** Tauri 2 needs webkit2gtk 4.1 (libsoup 3). The DMABUF blank-window and "Error 71" bugs on some proprietary GPU drivers (tauri-apps/tauri#9394) did not show in the nested compositor, which does not composite on the GPU, so that is not proof they are gone. Turning DMABUF off cost no CPU here and saved 35 to 40 MiB per window.
@@ -136,6 +148,7 @@ From the docs, not measured:
 - A webview loads a link that is dropped on it, and then the app is gone. On Linux Tauri's handler only takes a drag that offers `text/uri-list`, and browsers offer a link without it. So the page refuses every drag that nothing took (`other-drags.ts`), and the host refuses every address but the app's own page, for every webview (`navigation.rs`; ADR 0005 has the exception for the page of a module). WebKitGTK shows dragged files to the page as `text/uri-list` without `text/plain`, and not as `Files`. The page has to leave those alone, or the host doesn't get them. The page of a new kind of window needs `refuseOtherDrags` too.
 - Native Wayland gives no window positions: `inner_position()` and `cursor_position()` read (0, 0). Saving and restoring pop-out placement, and the missing-monitor clamp, need a Wayland answer in SHL-13 (#318), which depends on CORE-12b (#176).
 - The DMABUF setting is Linux-only and needs a restart, since the variable has to be set before WebKitGTK starts. The app reads it from the database file before it builds the Tauri app. `std::env::set_var` is unsafe and the workspace denies unsafe code, so when the variable is not set and the user didn't turn the renderer on, the app starts itself again with the variable set (same process id, same arguments). A variable the user set wins, whatever it says. A setting that can't be read counts as off.
+- A page whose load makes no progress for 3 minutes gets a new web process, whatever the reason is (`page_start.rs`, #973). The next time it waits 6 minutes, and after that 10. Only the progress of that page counts. WebKitGTK doesn't say which web process a window has, so what the web processes compute can be of another window. A slow computer stays well within this: with 3% of one core for the whole app the page was there after 19 seconds, and the longest time without progress was 6 seconds.
 - PKG-06 can take the dependency list above.
 - AGT and CI: macOS end-to-end tests need the embedded WebDriver route. Native Wayland input tests can use KWin's fake input the way `spk05-wl-input` does.
 

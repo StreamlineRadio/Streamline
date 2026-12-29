@@ -19,6 +19,9 @@ use std::time::Duration;
 
 use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
+use streamline_audio::delay::DelayHandle;
+use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
+use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render, render_on_timeline};
@@ -33,9 +36,9 @@ use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 /// The limiter's release rate comes from `f32::exp`, which each platform's math library computes,
 /// and a rate one step in the last place off moves a rendered sample by up to 6.2e-5. Nothing
 /// else varies between platforms in a way that matters: the graph and the master only add,
-/// multiply and divide, a step in the last place of the crossfader's `f32::sin` or of the AGC's
-/// `f32::powf` is about 1e-7, and another math library's `f64` sine differs in the 16th digit,
-/// which the cast to `f32` drops.
+/// multiply and divide, a step in the last place of the crossfader's `f32::sin` or of the
+/// `f32::powf` of the AGC, the Ducker and the EQ is about 1e-7, and another math library's `f64`
+/// sine or tangent differs in the 16th digit, which the cast to `f32` drops.
 const TOLERANCE: f32 = 1e-4;
 const UPDATE_VARIABLE: &str = "STREAMLINE_UPDATE_GOLDENS";
 /// The bytes `Rendered::write_wav` writes before the samples.
@@ -475,6 +478,85 @@ fn render_crossfader_changes() -> Rendered {
     .unwrap()
 }
 
+/// A tone that goes down for a short sound on the sidechain, stays down for the hold, and goes down
+/// again on its way back.
+fn render_ducker() -> Rendered {
+    let ducker = DuckerHandle::default();
+    ducker.set_hold(Duration::from_millis(50));
+    ducker.set_release(Duration::from_millis(50));
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(ducker.node());
+    let tone = builder.add(Tone::new(440.0, [0.8, 0.4]));
+    let voice = builder.add(Tone::new(200.0, [0.0, 0.5]).heard_between(5..10));
+    let late_voice = builder.add(Tone::new(200.0, [0.5, 0.0]).heard_between(85..100));
+    builder.connect(tone, output_node);
+    builder.connect_sidechain(voice, output_node, SIDECHAIN);
+    builder.connect_sidechain(late_voice, output_node, SIDECHAIN);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(&mut graph, Duration::from_millis(100), Script::new()).unwrap()
+}
+
+/// A tone in each band. The bands go to the ends of the range one after the other, and all back.
+fn render_eq() -> Rendered {
+    let eq = EqHandle::default();
+    let mut builder = GraphBuilder::new();
+    let output_node = builder.add(eq.node());
+    for (frequency, amplitude) in [
+        (60.0, [0.2, 0.1]),
+        (1_000.0, [0.1, 0.1]),
+        (12_000.0, [0.1, 0.2]),
+    ] {
+        let tone = builder.add(Tone::new(frequency, amplitude));
+        builder.connect(tone, output_node);
+    }
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(100),
+        Script::new()
+            .at(Duration::from_millis(10), || {
+                eq.set_gain_db(Band::Low, 12.0)
+            })
+            .at(Duration::from_millis(30), || {
+                eq.set_gain_db(Band::Mid, -24.0)
+            })
+            .at(Duration::from_millis(50), || {
+                eq.set_gain_db(Band::High, 6.0)
+            })
+            .at(Duration::from_millis(75), || {
+                for band in [Band::Low, Band::Mid, Band::High] {
+                    eq.set_gain_db(band, 0.0);
+                }
+            }),
+    )
+    .unwrap()
+}
+
+/// A short tone that comes back every 15 ms, and later every 10 ms.
+fn render_delay() -> Rendered {
+    let delay = DelayHandle::default();
+    delay.set_time(Duration::from_millis(15));
+    delay.set_feedback(0.7);
+    let mut builder = GraphBuilder::new();
+    let tone = builder.add(Tone::new(440.0, [0.8, 0.4]).heard_between(0..7));
+    let output_node = builder.add(delay.node());
+    builder.connect(tone, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(100),
+        Script::new()
+            .at(Duration::from_millis(50), || {
+                delay.set_time(Duration::from_millis(10))
+            })
+            .at(Duration::from_millis(80), || delay.set_feedback(0.0)),
+    )
+    .unwrap()
+}
+
 /// A loud tone into a fast AGC. The window starts out empty, so the gain stands still at first, then
 /// comes up and goes down again. On the way down the target rises.
 fn render_agc() -> Rendered {
@@ -607,6 +689,21 @@ fn a_mono_pipe_at_another_rate_matches_its_golden() {
 #[test]
 fn the_agc_matches_its_golden() {
     assert_matches_golden("agc", &render_agc());
+}
+
+#[test]
+fn the_ducker_matches_its_golden() {
+    assert_matches_golden("ducker", &render_ducker());
+}
+
+#[test]
+fn the_eq_matches_its_golden() {
+    assert_matches_golden("eq", &render_eq());
+}
+
+#[test]
+fn the_delay_matches_its_golden() {
+    assert_matches_golden("delay", &render_delay());
 }
 
 #[test]

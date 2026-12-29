@@ -483,7 +483,7 @@ describe('Library', () => {
 				pointer.move({ x: 900, y: 20 }, { shiftKey: true });
 				pointer.end({ x: 910, y: 25 }, { ctrlKey: true });
 
-				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [5, 3]);
+				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [5, 3], 'Song 2');
 				expect(songs.move).toHaveBeenCalledExactlyOnceWith({
 					x: 900,
 					y: 20,
@@ -507,7 +507,7 @@ describe('Library', () => {
 				pointer.move({ x: 900, y: 20 });
 				pointer.end({ x: 900, y: 20 });
 
-				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [2]);
+				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', [2], 'Song 1');
 				expect(songs.drop).toHaveBeenCalledExactlyOnceWith({ x: 900, y: 20, ...plain });
 			});
 

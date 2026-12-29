@@ -74,6 +74,16 @@
 	"ask_before_closing_window": "Vragen voor het sluiten van een venster",
 	"no_modules_to_add": "Er zijn geen modules om toe te voegen",
 	"library_song_files": "Nummers",
+	"dragged_songs": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer",
+				"countPlural=*": "{total} nummers"
+			}
+		}
+	],
 	"first_run_layout_name": "Standaard",
 	"module_deck": "Deck",
 	"module_library": "Bibliotheek",

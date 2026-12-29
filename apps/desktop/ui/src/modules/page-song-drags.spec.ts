@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SongDrag, addSongTarget } from '../lib/song-drag';
+import { songDragLabel } from '../lib/song-drag-label.svelte';
 import type { DragInput } from '../lib/bindings';
 import type { HostMessage, PageQuestion } from '../module-page/port-messages';
 import { PageSongDrags } from './page-song-drags';
 
 const { commands } = vi.hoisted(() => ({
-	commands: { moduleMayDragSongs: vi.fn(), moduleDragInput: vi.fn() }
+	commands: { moduleMayDragSongs: vi.fn(), moduleDragInput: vi.fn(), moduleSongTitle: vi.fn() }
 }));
 vi.mock('../lib/bindings', () => ({ commands }));
 
@@ -79,6 +80,7 @@ describe('PageSongDrags', () => {
 		document.elementFromPoint = (x, y) => document.elementsFromPoint(x, y)[0] ?? null;
 		[isActive, isHovered] = [true, true];
 		commands.moduleMayDragSongs.mockReset().mockResolvedValue(null);
+		commands.moduleSongTitle.mockReset().mockResolvedValue('Yesterday');
 		input = { pressedAt: null, keys: null };
 		commands.moduleDragInput.mockReset().mockImplementation(async () => input);
 		deck.hover.mockReset();
@@ -331,6 +333,116 @@ describe('PageSongDrags', () => {
 
 			expect(told).toEqual([refused]);
 			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('go nowhere once another app gets the focus', async () => {
+			const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+			await dragsToDeck();
+			hasFocus.mockReturnValue(false);
+			await nextFrame();
+			expect(deck.hover).toHaveBeenLastCalledWith(null);
+
+			letsGo(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('go on when the app never had the focus, as right after the press that gives it', async () => {
+			const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+			await dragsToDeck();
+			hasFocus.mockReturnValue(true);
+			await nextFrame();
+
+			letsGo(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledOnce();
+		});
+
+		describe('with a label at the pointer', () => {
+			const shown = () => songDragLabel.current;
+
+			it('has the title that the library has, and is in the page of the app', async () => {
+				asks(...starts(point(10, 5)));
+				await nextFrame();
+				expect(shown()).toEqual({ text: 'Yesterday', x: 110, y: 5 });
+				expect(commands.moduleSongTitle).toHaveBeenCalledExactlyOnceWith('window-1', SONG);
+
+				asks({ kind: 'moveSongs', at: point(120, 15) });
+				await nextFrame();
+				expect(shown()).toEqual({ text: 'Yesterday', x: 220, y: 15 });
+			});
+
+			it('says how many songs there are, and then needs no title', async () => {
+				asks({ kind: 'pressSongs' }, { kind: 'dragSongs', songIds: [SONG, SONG], at: point(10) });
+				await nextFrame();
+
+				expect(shown()?.text).toBe('2 songs');
+				expect(commands.moduleSongTitle).not.toHaveBeenCalled();
+			});
+
+			it.each([
+				['the library does not have the song', () => Promise.resolve(null)],
+				['the title can not be read', () => Promise.reject({ kind: 'failed', reason: 'no disk' })]
+			])('says that it is one song when %s', async (_problem, answer) => {
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				commands.moduleSongTitle.mockImplementation(answer);
+				asks(...starts());
+				await nextFrame();
+
+				expect(shown()?.text).toBe('1 song');
+			});
+
+			it('is not there for a module that may not drag songs', async () => {
+				commands.moduleMayDragSongs.mockRejectedValue({ kind: 'denied' });
+				asks(...starts());
+				await nextFrame();
+				await nextFrame();
+
+				expect(shown()).toBeNull();
+				expect(commands.moduleSongTitle).not.toHaveBeenCalled();
+			});
+
+			it.each([
+				[
+					'drops them on a window',
+					() => {
+						letsGo(230);
+						asks({ kind: 'dropSongs', at: point(130) });
+					}
+				],
+				[
+					'drops them beside the windows',
+					() => {
+						letsGo(400);
+						asks({ kind: 'dropSongs', at: point(300) });
+					}
+				],
+				['presses Escape', () => asks({ kind: 'cancelSongs' })],
+				[
+					'presses Escape in the app',
+					() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+				]
+			])('goes when the user %s', async (_end, finish) => {
+				await dragsToDeck();
+				expect(shown()).not.toBeNull();
+
+				finish();
+				await later();
+
+				expect(shown()).toBeNull();
+			});
+
+			it('goes with the page of the module', async () => {
+				await dragsToDeck();
+
+				drags.end();
+
+				expect(shown()).toBeNull();
+			});
 		});
 
 		it('move at most once for each animation frame, however much the page sends', async () => {
@@ -857,7 +969,7 @@ describe('PageSongDrags', () => {
 		it('are told in its own coordinates, and which ones at the drop only', async () => {
 			asks({ kind: 'takeSongs' });
 			await later();
-			const drag = new SongDrag(async () => [SONG]);
+			const drag = new SongDrag(async () => [SONG], 'Yesterday');
 
 			drag.move(point(50));
 			drag.move(point(130, 8));
@@ -929,7 +1041,7 @@ describe('PageSongDrags', () => {
 			asks({ kind: 'takeSongs' });
 			await later();
 
-			await new SongDrag(async () => [SONG]).drop(point(130));
+			await new SongDrag(async () => [SONG], 'Yesterday').drop(point(130));
 
 			expect(told).toEqual([refused]);
 		});
@@ -945,7 +1057,7 @@ describe('PageSongDrags', () => {
 			await later();
 			stop();
 
-			await new SongDrag(async () => [SONG]).drop(point(130));
+			await new SongDrag(async () => [SONG], 'Yesterday').drop(point(130));
 
 			expect(told).toEqual([]);
 			expect(commands.moduleMayDragSongs).toHaveBeenCalledOnce();

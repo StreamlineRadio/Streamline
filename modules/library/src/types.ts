@@ -279,8 +279,11 @@ export interface LibraryHost {
 	 * deck is done with the load, and rejects when the deck goes away first.
 	 */
 	loadSong(songId: string): Promise<unknown>;
-	/** The user drags the songs of these entries, which can also go to the other windows of the app. */
-	dragSongs(folderId: string, entryIds: number[]): OutgoingSongs;
+	/**
+	 * The user drags the songs of these entries, which can also go to the other windows of the app.
+	 * `title` is that of the song that the user took hold of.
+	 */
+	dragSongs(folderId: string, entryIds: number[], title: string): OutgoingSongs;
 	/**
 	 * Checks the files of the songs in the background. A song whose file can't be opened turns
 	 * missing, and one whose file is back turns normal, each with the songs of its folder on disk.

@@ -128,6 +128,26 @@ describe('dragRows', () => {
 		expect(handlers.drop).not.toHaveBeenCalled();
 	});
 
+	it('cancels the drag when another app gets the focus, as Escape would not get here then', () => {
+		const { handlers, interaction, start, move, end } = attach();
+		const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+		start(10, 10);
+		move(10, 50);
+
+		// The focus only goes to the page of a plugin.
+		window.dispatchEvent(new Event('blur'));
+		expect(handlers.cancel).not.toHaveBeenCalled();
+
+		hasFocus.mockReturnValue(false);
+		window.dispatchEvent(new Event('blur'));
+		end(10, 50);
+
+		expect(interaction.stop).toHaveBeenCalledOnce();
+		expect(handlers.cancel).toHaveBeenCalledOnce();
+		expect(handlers.drop).not.toHaveBeenCalled();
+		hasFocus.mockRestore();
+	});
+
 	it('drags by other rows when it is told which', () => {
 		attach({}, '[data-folder-row]');
 

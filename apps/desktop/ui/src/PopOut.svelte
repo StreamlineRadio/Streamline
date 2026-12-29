@@ -2,6 +2,7 @@
 	import { faCircleExclamation } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import { onMount } from 'svelte';
+	import SongDragLabel from './lib/SongDragLabel.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { MeterCanvas, setMeterCanvas } from './meters/meter-canvas';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
@@ -46,3 +47,4 @@
 		</div>
 	{/if}
 </main>
+<SongDragLabel />

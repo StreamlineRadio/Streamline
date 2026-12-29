@@ -10,12 +10,14 @@ use serde_json::Value;
 use specta::Type;
 use specta_typescript::Unknown;
 use streamline_core::store::StoreUpdate;
+use streamline_library::Library;
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{CommandError, ModuleLifecycle, Modules, SwitchError};
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview};
 use tokio::sync::oneshot;
 
+use crate::library::title_of;
 use crate::module_switches::{self, ModuleSwitches};
 use crate::page_watch::OpeningWindows;
 use crate::state::StoreSubscriptions;
@@ -167,6 +169,25 @@ pub async fn module_drag_input<R: Runtime>(
     });
     sent.map_err(|_| CommandError::Unavailable)?;
     asked.await.map_err(|_| CommandError::Unavailable)
+}
+
+/// The title of a song that the user drags out of the UI in the window `window_id`, for the label at
+/// the pointer. None for one that isn't in the library. The page of the module itself is never told.
+/// Refused when that module may not drag songs.
+#[tauri::command]
+pub async fn module_song_title<R: Runtime>(
+    webview: Webview<R>,
+    window_id: String,
+    song_id: String,
+) -> Result<Option<String>, CommandError> {
+    check_may_drag_songs(&webview, &window_id)?;
+    let library = Arc::clone(&webview.state::<Arc<Library>>());
+    let songs = tauri::async_runtime::spawn_blocking(move || library.items(&[song_id]))
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|found| found.map_err(|err| err.to_string()))
+        .map_err(|reason| CommandError::Failed { reason })?;
+    Ok(songs.first().map(title_of))
 }
 
 /// Turns a module on or off. Its windows go away and come back in their place. Returns false when

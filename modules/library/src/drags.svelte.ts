@@ -350,7 +350,7 @@ export function createDrags(library: DragsContext) {
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
 			const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
 			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
-			outgoing = library.host.dragSongs(fromFolderId, entryIds);
+			outgoing = library.host.dragSongs(fromFolderId, entryIds, item.title);
 			return true;
 		},
 		move(at, { shift, add }) {

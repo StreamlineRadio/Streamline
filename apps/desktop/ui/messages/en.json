@@ -74,6 +74,16 @@
 	"ask_before_closing_window": "Ask before closing a window",
 	"no_modules_to_add": "There are no modules to add",
 	"library_song_files": "Songs",
+	"dragged_songs": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} song",
+				"countPlural=*": "{total} songs"
+			}
+		}
+	],
 	"first_run_layout_name": "Default",
 	"module_deck": "Deck",
 	"module_library": "Library",

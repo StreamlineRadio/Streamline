@@ -106,6 +106,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::module_commands::module_unsubscribe::<R>,
             crate::module_commands::module_may_drag_songs::<R>,
             crate::module_commands::module_drag_input::<R>,
+            crate::module_commands::module_song_title::<R>,
             crate::module_commands::module_set_enabled::<R>,
             crate::module_commands::module_set_hidden::<R>,
             crate::module_commands::module_load_again::<R>,

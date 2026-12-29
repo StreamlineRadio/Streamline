@@ -25,7 +25,7 @@ export interface RowDragHandlers {
 	move(at: Position, keys: DragKeys): void;
 	/** The pointer was let go at `at`. */
 	drop(at: Position, keys: DragKeys): void;
-	/** The user pressed Escape, the pointer got lost or the rows went away. */
+	/** The user pressed Escape or went to another app, the pointer got lost or the rows went away. */
 	cancel(): void;
 }
 
@@ -49,6 +49,7 @@ export function dragRows(
 			stopInteraction = undefined;
 			window.removeEventListener('keydown', cancelOnEscape, true);
 			window.removeEventListener('pointercancel', cancel, true);
+			window.removeEventListener('blur', cancelWhenAway);
 		};
 
 		function cancel() {
@@ -61,6 +62,11 @@ export function dragRows(
 			if (event.key !== 'Escape' || !dragging) return;
 			event.stopPropagation();
 			cancel();
+		}
+
+		/** Another app has the focus, so the user can't cancel any more. The page of a plugin is no other app. */
+		function cancelWhenAway() {
+			if (!document.hasFocus()) cancel();
 		}
 
 		const interactable = interact(element)
@@ -87,6 +93,7 @@ export function dragRows(
 							window.addEventListener('keydown', cancelOnEscape, true);
 							// interact.js ends a drag that lost its pointer like one that was let go.
 							window.addEventListener('pointercancel', cancel, true);
+							window.addEventListener('blur', cancelWhenAway);
 						}
 						handlers.move(at, keysOf(event));
 					},

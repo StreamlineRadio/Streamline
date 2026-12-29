@@ -273,6 +273,12 @@ describe('ModuleConnection', () => {
 				expect(page.about(2)).toEqual([]);
 			});
 
+			it('leave no timer behind when none of them waits', () => {
+				page.storeConnectsAgain();
+
+				expect(vi.getTimerCount()).toBe(0);
+			});
+
 			it('that have no answer after 5 seconds are refused, and never sent twice, and the next ones go out', async () => {
 				await page.sends(
 					rpc(1, 'deck-a', 'load'),

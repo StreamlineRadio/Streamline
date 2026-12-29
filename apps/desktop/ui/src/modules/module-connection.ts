@@ -87,7 +87,9 @@ export class ModuleConnection {
 	 */
 	#startOver() {
 		const sentCommands = this.#commands.sent();
-		setTimeout(() => this.#commands.refuse(sentCommands), LATE_ANSWER_MS);
+		if (sentCommands.length > 0) {
+			setTimeout(() => this.#commands.refuse(sentCommands), LATE_ANSWER_MS);
+		}
 		this.#covers.refuse(this.#covers.sent());
 		this.#ending.clear();
 		for (const subscription of this.#subscriptions.values()) subscription.startOver();

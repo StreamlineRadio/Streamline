@@ -67,7 +67,7 @@
 	}
 </script>
 
-<div class="flex h-full flex-col gap-2 overflow-y-auto p-3">
+<div class="flex h-full flex-col gap-2 overflow-y-auto p-3" data-local-output>
 	<label class="flex flex-col gap-1">
 		<span class="form-field-label">{m.local_output_device()}</span>
 		<select

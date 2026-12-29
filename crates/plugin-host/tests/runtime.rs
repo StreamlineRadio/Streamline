@@ -36,6 +36,15 @@ impl std::io::Write for Captured {
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
 
+/// Windows counts what a thread computes in whole steps, and the first one can end right after a
+/// call began. So a call can end up to one step before its time. The limit of the app is 64 steps,
+/// and takes a 65th to go over, so there it is never early.
+const CLOCK_STEP: Duration = if cfg!(windows) {
+    Duration::from_micros(15_625)
+} else {
+    Duration::ZERO
+};
+
 /// Far more than any test needs, so whatever ends a call here, it is not its own limits.
 const NO_LIMITS: Limits = Limits {
     time: Duration::from_secs(3600),
@@ -203,17 +212,16 @@ fn a_host_function_knows_which_module_calls_it() {
 
 #[test]
 fn a_call_that_never_ends_runs_out_of_time() {
-    let host = Host::new(Limits {
-        time: Duration::from_millis(100),
-        ..NO_LIMITS
-    });
+    let time = Duration::from_millis(100);
+    let host = Host::new(Limits { time, ..NO_LIMITS });
     let (instance, other) = (host.instance(), host.instance());
     let started = Instant::now();
 
     let result = run(&instance, "spin", vec![]);
 
+    let elapsed = started.elapsed();
     assert_eq!(result.unwrap_err(), CallError::Crashed(Crash::OutOfTime));
-    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(elapsed >= time - CLOCK_STEP, "{elapsed:?}");
     assert!(!instance.is_available());
     assert_others_go_on(&host, &other);
 }

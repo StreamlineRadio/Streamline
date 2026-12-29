@@ -6,14 +6,15 @@
 //! that is slow, or stuck behind a stalled main thread, falls behind in the store's bounded queue
 //! and gets a fresh snapshot, instead of a backlog piling up in the event loop.
 //!
-//! The main window gets all of the store. The window of a module gets what its instance may read.
+//! The main window gets all of the store. The window of a module that popped out gets how that
+//! module does. What the module itself follows goes to its UI in the same way, docked or popped
+//! out: each subscription of a UI is one here, with its own channel and acknowledgements.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use streamline_core::store::{LIVE_INTERVAL, QUEUE_CAPACITY, Store, StoreUpdate, Subscription};
-use streamline_plugin_host::Modules;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview, Window, WindowEvent};
@@ -21,9 +22,15 @@ use tokio::sync::Notify;
 
 use crate::module_commands::popped_out_instance;
 
-/// One subscription per webview. A reload, or a resync, subscribes again and replaces it.
 #[derive(Default)]
-pub struct StoreSubscriptions(Mutex<HashMap<String, WebviewSubscription>>);
+pub struct StoreSubscriptions(Mutex<HashMap<Subscriber, WebviewSubscription>>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct Subscriber {
+    webview_label: String,
+    /// The number that the page gave to a subscription of a module. Its own has none.
+    of_module: Option<u32>,
+}
 
 struct WebviewSubscription {
     acknowledged: Arc<Notify>,
@@ -39,16 +46,14 @@ impl Drop for WebviewSubscription {
 /// Sends a snapshot and then every patch, removal and event over `on_update`, with the latest
 /// live values. It waits for `store_ack` after each update before it sends the next. Call it
 /// again after a gap or a new epoch to resync.
+///
+/// A page that calls it is new or missed something, so what the modules in it followed ends too.
+/// They subscribe again after this.
 #[tauri::command]
 pub async fn store_subscribe<R: Runtime>(webview: Webview<R>, on_update: Channel<StoreUpdate>) {
-    subscribe(
-        readable_state(
-            webview.label(),
-            &webview.state::<Arc<Store>>(),
-            &webview.state::<Arc<Modules>>(),
-        ),
-        &webview.state::<StoreSubscriptions>(),
+    webview.state::<StoreSubscriptions>().start_page(
         webview.label(),
+        &webview.state::<Arc<Store>>(),
         on_update,
     );
 }
@@ -58,17 +63,78 @@ pub async fn store_subscribe<R: Runtime>(webview: Webview<R>, on_update: Channel
 pub async fn store_ack<R: Runtime>(webview: Webview<R>) {
     webview
         .state::<StoreSubscriptions>()
-        .acknowledge(webview.label());
+        .acknowledge(webview.label(), None);
 }
 
 impl StoreSubscriptions {
-    fn acknowledge(&self, webview_label: &str) {
-        if let Some(subscription) = self.lock().get(webview_label) {
+    fn start_page(&self, webview_label: &str, store: &Store, on_update: Channel<StoreUpdate>) {
+        let subscription = match popped_out_instance(webview_label) {
+            Some(window_id) => {
+                let window_id = window_id.to_owned();
+                store.subscribe_to(QUEUE_CAPACITY, move |instance, _| instance == window_id)
+            }
+            None => store.subscribe(QUEUE_CAPACITY),
+        };
+        self.forget(webview_label);
+        self.start(webview_label, None, |acknowledged| {
+            send_updates(subscription, on_update, acknowledged)
+        });
+    }
+
+    /// Follows the state for a module, until its instance ends. One with the same number in this
+    /// webview ends.
+    pub fn start_of_module(
+        &self,
+        webview_label: &str,
+        number: u32,
+        subscription: Subscription,
+        instance_ended: impl Future<Output = ()> + Send + 'static,
+        on_update: Channel<StoreUpdate>,
+    ) {
+        self.start(webview_label, Some(number), |acknowledged| async move {
+            tokio::select! {
+                () = instance_ended => {}
+                () = send_updates(subscription, on_update, acknowledged) => {}
+            }
+        });
+    }
+
+    pub fn stop_of_module(&self, webview_label: &str, number: u32) {
+        self.lock()
+            .remove(&Subscriber::new(webview_label, Some(number)));
+    }
+
+    /// `of_module` is the number of a subscription of a module.
+    pub fn acknowledge(&self, webview_label: &str, of_module: Option<u32>) {
+        let subscriber = Subscriber::new(webview_label, of_module);
+        if let Some(subscription) = self.lock().get(&subscriber) {
             subscription.acknowledged.notify_one();
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, WebviewSubscription>> {
+    fn start<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        webview_label: &str,
+        of_module: Option<u32>,
+        sending: impl FnOnce(Arc<Notify>) -> F,
+    ) {
+        let acknowledged = Arc::new(Notify::new());
+        // Locked first, so the page can't acknowledge an update of a subscription that isn't in yet.
+        let mut subscriptions = self.lock();
+        let task = tauri::async_runtime::spawn(sending(Arc::clone(&acknowledged)));
+        subscriptions.insert(
+            Subscriber::new(webview_label, of_module),
+            WebviewSubscription { acknowledged, task },
+        );
+    }
+
+    /// Ends all that go to this webview.
+    fn forget(&self, webview_label: &str) {
+        self.lock()
+            .retain(|subscriber, _| subscriber.webview_label != webview_label);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Subscriber, WebviewSubscription>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -76,57 +142,45 @@ impl StoreSubscriptions {
 /// A closed window can't resync, so its task stops with it.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if matches!(event, WindowEvent::Destroyed) {
-        window
-            .state::<StoreSubscriptions>()
-            .lock()
-            .remove(window.label());
+        window.state::<StoreSubscriptions>().forget(window.label());
     }
 }
 
-fn readable_state(webview_label: &str, store: &Store, modules: &Modules) -> Subscription {
-    match popped_out_instance(webview_label) {
-        Some(instance_id) => modules.subscribe(instance_id),
-        None => store.subscribe(QUEUE_CAPACITY),
-    }
-}
-
-fn subscribe(
-    subscription: Subscription,
-    subscriptions: &StoreSubscriptions,
-    webview_label: &str,
-    on_update: Channel<StoreUpdate>,
-) {
-    let acknowledged = Arc::new(Notify::new());
-    let task = tauri::async_runtime::spawn({
-        let acknowledged = Arc::clone(&acknowledged);
-        async move {
-            let mut next_live = Instant::now();
-            loop {
-                let update = subscription.next(next_live).await;
-                if !update.live.is_empty() {
-                    next_live = Instant::now() + LIVE_INTERVAL;
-                }
-                if on_update.send(update).is_err() {
-                    return;
-                }
-                acknowledged.notified().await;
-            }
+impl Subscriber {
+    fn new(webview_label: &str, of_module: Option<u32>) -> Self {
+        Subscriber {
+            webview_label: webview_label.to_owned(),
+            of_module,
         }
-    });
+    }
+}
 
-    subscriptions.lock().insert(
-        webview_label.to_owned(),
-        WebviewSubscription { acknowledged, task },
-    );
+async fn send_updates(
+    subscription: Subscription,
+    on_update: Channel<StoreUpdate>,
+    acknowledged: Arc<Notify>,
+) {
+    let mut next_live = Instant::now();
+    loop {
+        let update = subscription.next(next_live).await;
+        if !update.live.is_empty() {
+            next_live = Instant::now() + LIVE_INTERVAL;
+        }
+        if on_update.send(update).is_err() {
+            return;
+        }
+        acknowledged.notified().await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::future::pending;
     use std::sync::mpsc;
     use std::time::Duration;
-    use streamline_core::store::{FieldType, InterfaceSchema, StoreMessage};
+    use streamline_core::store::{FieldType, InterfaceSchema};
     use tauri::ipc::InvokeResponseBody;
     use tauri::test::{mock_builder, mock_context, noop_assets};
 
@@ -143,10 +197,6 @@ mod tests {
                 .live_field("position", FieldType::Number),
         );
         store
-    }
-
-    fn everything(store: &Store) -> Subscription {
-        store.subscribe(QUEUE_CAPACITY)
     }
 
     fn collecting_channel() -> (Channel<StoreUpdate>, mpsc::Receiver<Value>) {
@@ -166,24 +216,21 @@ mod tests {
     }
 
     #[test]
-    fn a_popout_reads_only_the_state_of_its_own_instance() {
-        let store = Arc::new(deck_store());
+    fn a_popout_reads_only_the_state_of_its_own_window() {
+        let store = deck_store();
         for instance in ["deck-a", "deck-b"] {
             store
                 .publish(instance, DECK, change(json!({"isPlaying": true})))
                 .unwrap();
         }
-        let modules = Modules::new(Arc::clone(&store), []);
         let instances = |webview_label: &str| {
-            let subscription = readable_state(webview_label, &store, &modules);
-            let messages = tauri::async_runtime::block_on(subscription.messages());
-            let [StoreMessage::Snapshot { entries, .. }] = &messages[..] else {
-                panic!("{messages:?} is not a snapshot");
-            };
-            entries
-                .iter()
-                .map(|entry| entry.instance.clone())
-                .collect::<Vec<_>>()
+            let (on_update, updates) = collecting_channel();
+            let subscriptions = StoreSubscriptions::default();
+            subscriptions.start_page(webview_label, &store, on_update);
+            let update = updates.recv_timeout(WAIT).unwrap();
+            let entries = update["messages"][0]["entries"].as_array().unwrap();
+            let instances = entries.iter().map(|entry| entry["instance"].clone());
+            instances.collect::<Vec<_>>()
         };
 
         assert_eq!(instances("module-deck-a"), ["deck-a"]);
@@ -203,7 +250,7 @@ mod tests {
             store.publish("deck-a", DECK, change(json!({}))).unwrap();
             let subscriptions = StoreSubscriptions::default();
             let (on_update, updates) = collecting_channel();
-            subscribe(everything(&store), &subscriptions, "main", on_update);
+            subscriptions.start_page("main", &store, on_update);
             let bridge = Self {
                 store,
                 subscriptions,
@@ -228,7 +275,7 @@ mod tests {
         }
 
         fn acknowledge(&self) {
-            self.subscriptions.acknowledge("main");
+            self.subscriptions.acknowledge("main", None);
         }
 
         fn next_update(&self) -> Value {
@@ -309,12 +356,9 @@ mod tests {
         let bridge = Bridge::new();
 
         let (on_update, second_updates) = collecting_channel();
-        subscribe(
-            everything(&bridge.store),
-            &bridge.subscriptions,
-            "main",
-            on_update,
-        );
+        bridge
+            .subscriptions
+            .start_page("main", &bridge.store, on_update);
         second_updates.recv_timeout(WAIT).unwrap();
         bridge.acknowledge();
         bridge.publish(json!({"isPlaying": true}));
@@ -351,20 +395,101 @@ mod tests {
             .build()
             .expect("mock window builds");
         let (on_update, updates) = collecting_channel();
-        subscribe(
-            everything(&store),
-            &app.state::<StoreSubscriptions>(),
-            "main",
-            on_update,
-        );
-        updates.recv_timeout(WAIT).unwrap();
+        let subscriptions = app.state::<StoreSubscriptions>();
+        subscriptions.start_page("main", &store, on_update);
+        let (on_update, updates_of_module) = collecting_channel();
+        follow_for_module(&subscriptions, 1, &store, pending(), on_update);
+        for updates in [&updates, &updates_of_module] {
+            updates.recv_timeout(WAIT).unwrap();
+        }
 
         on_window_event(&window.as_ref().window(), &WindowEvent::Destroyed);
 
-        assert_eq!(
-            updates.recv_timeout(WAIT),
-            Err(mpsc::RecvTimeoutError::Disconnected)
+        assert_ended(&updates);
+        assert_ended(&updates_of_module);
+    }
+
+    fn follow_for_module(
+        subscriptions: &StoreSubscriptions,
+        number: u32,
+        store: &Store,
+        instance_ended: impl Future<Output = ()> + Send + 'static,
+        on_update: Channel<StoreUpdate>,
+    ) {
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        subscriptions.start_of_module("main", number, subscription, instance_ended, on_update);
+    }
+
+    fn assert_ended(updates: &mpsc::Receiver<Value>) {
+        let next = updates.recv_timeout(WAIT);
+        assert_eq!(next, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// Whatever the page and the other modules in it do.
+    #[test]
+    fn each_subscription_of_a_module_waits_for_its_own_acknowledgements() {
+        let bridge = Bridge::new();
+        let [first, second] = [1, 2].map(|number| {
+            let (on_update, updates) = collecting_channel();
+            follow_for_module(
+                &bridge.subscriptions,
+                number,
+                &bridge.store,
+                pending(),
+                on_update,
+            );
+            assert_eq!(
+                updates.recv_timeout(WAIT).unwrap()["messages"],
+                snapshot(1, json!({}))
+            );
+            updates
+        });
+
+        bridge.publish(json!({"isPlaying": true}));
+        bridge.acknowledge();
+        bridge.subscriptions.acknowledge("main", Some(2));
+        bridge.subscriptions.acknowledge("module-a", Some(1));
+
+        assert_eq!(bridge.next_update()["messages"][0]["seq"], 2);
+        let update = second.recv_timeout(WAIT).unwrap();
+        assert_eq!(update["messages"][0]["seq"], 2);
+        assert!(first.recv_timeout(QUIET).is_err());
+
+        bridge.subscriptions.stop_of_module("main", 1);
+        assert_ended(&first);
+        bridge.publish(json!({"isPlaying": false}));
+        bridge.subscriptions.acknowledge("main", Some(2));
+        assert!(second.recv_timeout(WAIT).is_ok());
+    }
+
+    #[test]
+    fn what_a_module_follows_ends_with_its_instance_and_when_the_page_starts_over() {
+        let bridge = Bridge::new();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (on_update, updates) = collecting_channel();
+        let ended = async move { drop(stopped.await) };
+        follow_for_module(&bridge.subscriptions, 1, &bridge.store, ended, on_update);
+        let (on_update, other_updates) = collecting_channel();
+        follow_for_module(
+            &bridge.subscriptions,
+            2,
+            &bridge.store,
+            pending(),
+            on_update,
         );
+        for updates in [&updates, &other_updates] {
+            updates.recv_timeout(WAIT).unwrap();
+        }
+
+        stop.send(()).unwrap();
+        assert_ended(&updates);
+        assert!(other_updates.recv_timeout(QUIET).is_err());
+
+        let (on_update, _updates) = collecting_channel();
+        bridge
+            .subscriptions
+            .start_page("main", &bridge.store, on_update);
+        assert_ended(&other_updates);
     }
 
     #[test]

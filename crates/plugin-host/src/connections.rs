@@ -2,6 +2,7 @@
 //! are (see [`Wasi::open_place`]), and how many threads look up the name of a server.
 
 use std::mem;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::vec;
 
@@ -22,7 +23,7 @@ use wasmtime_wasi::p2::{
     DynInputStream, DynOutputStream, DynPollable, Pollable, SocketError, SocketResult, TcpSocket,
     UdpSocket, subscribe,
 };
-use wasmtime_wasi::runtime::{AbortOnDropJoinHandle, spawn};
+use wasmtime_wasi::runtime::{AbortOnDropJoinHandle, poll_noop, spawn};
 use wasmtime_wasi::sockets::{WasiSocketsCtx, WasiSocketsCtxView};
 
 use crate::logic::InstanceState;
@@ -196,7 +197,10 @@ impl HostResolveAddressStream for Wasi {
         &mut self,
         addresses: Resource<ResolveAddressStream>,
     ) -> SocketResult<Option<IpAddress>> {
-        match self.table.get_mut(&lookup(&addresses))? {
+        let lookup = self.table.get_mut(&lookup(&addresses))?;
+        // Not every module subscribes before it asks again.
+        let _ = poll_noop(Pin::new(&mut lookup.ready()));
+        match lookup {
             Lookup::Busy(_) => Err(ErrorCode::WouldBlock.into()),
             Lookup::Done(Ok(addresses)) => Ok(addresses.next()),
             Lookup::Done(failed) => {
@@ -217,5 +221,38 @@ impl HostResolveAddressStream for Wasi {
         self.table
             .delete(Resource::<Lookup>::new_own(addresses.rep()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    /// The standard library of a module does, and another component doesn't have to.
+    #[tokio::test]
+    async fn a_module_can_ask_for_the_addresses_until_they_are_there() {
+        let mut wasi = Wasi::of_a_test();
+        let network = instance_network::Host::instance_network(&mut wasi.library()).unwrap();
+        let addresses = wasi
+            .resolve_addresses(network, "127.0.0.1".to_owned())
+            .unwrap();
+        let mut next = || wasi.resolve_next_address(Resource::new_borrow(addresses.rep()));
+
+        let first = timeout(Duration::from_secs(5), async {
+            loop {
+                match next().map_err(|err| err.downcast().unwrap()) {
+                    Err(ErrorCode::WouldBlock) => sleep(Duration::from_millis(5)).await,
+                    answer => return answer,
+                }
+            }
+        });
+        let first = first.await.expect("it is there").unwrap();
+
+        assert!(matches!(first, Some(IpAddress::Ipv4((127, 0, 0, 1)))));
+        assert!(next().unwrap().is_none());
     }
 }

@@ -160,6 +160,10 @@ const NOT_IN_WIT: [(&str, &str); 1] = [(
     "\t/** The folders in it, in the order of the user. */\n\tchildren: LibraryFolder[];\n",
 )];
 
+/// Fields that are newer than their interface, by the type in TypeScript that they are in. An older
+/// app sends no such field, and a window gets what the app sends as it is.
+const CAME_LATER: [(&str, &str); 1] = [("LibrarySong", "unplayable")];
+
 /// What the documentation of a field says when it is only for the app itself. A plugin does get the
 /// field, but it is no part of what the interface promises, so the types leave it out.
 const FOR_THE_APP_ITSELF: &str = "For the app itself.";
@@ -303,10 +307,10 @@ impl<'a> TypeScript<'a> {
         format!("{indent}/**\n{}{indent} */\n", lines.collect::<String>())
     }
 
-    fn fields(&self, fields: &[Field], may_be_left_out: bool) -> String {
+    fn fields(&self, fields: &[Field], may_be_left_out: impl Fn(&Field) -> bool) -> String {
         let promised = fields.iter().filter(|it| !is_for_the_app_itself(it));
         let fields = promised.map(|field| {
-            let member = self.member(&field.name, field.ty, may_be_left_out);
+            let member = self.member(&field.name, field.ty, may_be_left_out(field));
             format!("{}\t{member};\n", self.docs(&field.docs, "\t"))
         });
         fields.collect()
@@ -338,7 +342,9 @@ impl<'a> TypeScript<'a> {
         let docs = self.docs(&ty.docs, "");
         match &ty.kind {
             TypeDefKind::Record(record) => {
-                let mut fields = self.fields(&record.fields, self.given.contains(&id));
+                let mut fields = self.fields(&record.fields, |field| {
+                    self.given.contains(&id) || CAME_LATER.contains(&(&name, &field.name))
+                });
                 for (_, missing) in NOT_IN_WIT.iter().filter(|(ty, _)| *ty == name) {
                     fields += missing;
                 }
@@ -375,7 +381,7 @@ impl<'a> TypeScript<'a> {
         let state = self.described.part("state").expect("it shows something");
         let docs = self.docs(&state.docs, "");
         let fields = ["fields", "live-fields"].map(|it| self.described.fields(it));
-        let fields = self.fields(&fields.concat(), false);
+        let fields = self.fields(&fields.concat(), |_| false);
         definitions.push(format!(
             "{docs}export interface {prefix}State {{\n{fields}}}\n"
         ));
@@ -487,6 +493,17 @@ fn what_is_optional_can_only_be_left_out_of_what_a_command_takes() {
     };
     assert!(of("PlaylistSongRequest").contains("artist?: string | null;"));
     assert!(of("PlaylistSong").contains("artist: string | null;"));
+}
+
+#[test]
+fn a_field_that_came_later_can_be_missing_in_what_an_older_app_sends() {
+    let library = Described::all()
+        .into_iter()
+        .find(|it| it.name == interfaces::LIBRARY);
+    let definitions = TypeScript::new(&library.unwrap()).definitions().concat();
+
+    assert!(definitions.contains("\tunplayable?: boolean | null;"));
+    assert!(definitions.contains("\tduration: number | null;"));
 }
 
 #[test]

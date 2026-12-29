@@ -263,20 +263,23 @@ impl Pass {
         let mut state = self.state();
         state.running.remove(&song.id);
         let changed = matches!(outcome, Err(AnalyzeError::Changed));
+        // Not `is_unplayable`: a song can come back while its analysis runs, and the lists then show
+        // its old mark.
+        let was_marked = song.is_marked_as_failed();
         match outcome {
             Ok(length) => {
                 state.set_aside.remove(&song.path);
                 let shown = song.duration_sec.map(f64::round);
                 let has_other_length =
                     length.is_some_and(|length| shown != Some(length.as_secs_f64().round()));
-                if has_other_length || song.is_unplayable() {
+                if has_other_length || was_marked {
                     state.changed_songs.push(song.id.clone());
                 }
             }
             Err(AnalyzeError::Cancelled) => {}
             // Logged where the song was marked.
             Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {
-                if !song.is_unplayable() {
+                if !was_marked {
                     state.changed_songs.push(song.id.clone());
                 }
             }
@@ -1265,6 +1268,36 @@ mod tests {
         wait_until_analysed(&test, &paths);
         assert!(!is_unplayable(&test, &paths[0]));
         wait_until(|| revision(&test) > before, "the lists were not told");
+    }
+
+    #[test]
+    fn the_lists_hear_whether_a_song_lost_its_mark_also_when_it_still_counted_as_missing() {
+        for can_be_played in [true, false] {
+            let test = TestLibrary::new();
+            let paths = if can_be_played {
+                add_songs(&test, "a", 1)
+            } else {
+                add_damaged_songs(&test, "a", 1)
+            };
+            mark_in_another_version(&test);
+            // Its drive is back, and no check has seen that yet.
+            test.write(|conn| {
+                conn.execute("UPDATE songs SET missing = 1", [])?;
+                Ok(())
+            });
+            let song = || test.song(&paths[0]).unwrap();
+            let before = revision(&test);
+
+            let pass = started(&test);
+            pass.analyze_next(&song().id);
+
+            wait_until(|| !song().needs_analysis(), "it was not analysed");
+            if can_be_played {
+                wait_until(|| revision(&test) > before, "the lists were not told");
+            }
+            thread::sleep(A_WHILE);
+            assert_eq!(revision(&test), before + u64::from(can_be_played));
+        }
     }
 
     #[test]

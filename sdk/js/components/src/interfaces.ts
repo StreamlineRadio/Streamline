@@ -245,9 +245,10 @@ export interface LibrarySong {
 	/**
 	 * The app can't play the file: it is damaged, or of a kind that the app doesn't read. The app
 	 * finds out in the background, so it is `false` until then, and again when the file changes.
-	 * It is also `false` while the song is `missing`. An app from before this field gives nothing.
+	 * It is also `false` while the song is `missing`. With an app from before this field, logic gets
+	 * nothing here, and a window gets no such field.
 	 */
-	unplayable: boolean | null;
+	unplayable?: boolean | null;
 }
 
 /** A song in a list. A folder can have the same song twice, so the place has an id too. */

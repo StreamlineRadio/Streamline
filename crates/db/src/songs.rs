@@ -53,14 +53,20 @@ impl Song {
     pub fn needs_analysis(&self) -> bool {
         let id = Some(self.id.as_str());
         (self.analyzed_at.is_none() || self.peaks_key.as_deref() != id)
-            && (self.analysis_failed_key.as_deref() != id
-                || self.analysis_failed_version.as_deref() != Some(APP_VERSION))
+            && !(self.is_marked_as_failed()
+                && self.analysis_failed_version.as_deref() == Some(APP_VERSION))
+    }
+
+    /// The analysis pass of some version of the app could not decode the file as it is now. A song
+    /// that is missing keeps this mark for when it is back.
+    pub fn is_marked_as_failed(&self) -> bool {
+        self.analysis_failed_key.as_deref() == Some(self.id.as_str())
     }
 
     /// The analysis pass could not decode the file as it is now, so no deck can play it. False
     /// while the file is missing: then that is all there is to say about it.
     pub fn is_unplayable(&self) -> bool {
-        !self.missing && self.analysis_failed_key.as_deref() == Some(self.id.as_str())
+        !self.missing && self.is_marked_as_failed()
     }
 }
 

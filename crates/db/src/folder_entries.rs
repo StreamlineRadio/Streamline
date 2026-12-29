@@ -7,7 +7,7 @@
 //! them that way, so run them inside a transaction, as the writer does.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -16,9 +16,8 @@ use rand::seq::SliceRandom;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::Error;
 use crate::folders::NameSortKey;
-use crate::merged_adds;
+use crate::{Error, merged_adds, undoable_adds};
 
 /// A row of the `folder_entries` table. The id is never used again after the entry is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,34 +397,43 @@ pub fn restore_places(
 /// id that is not an entry of this folder is skipped. The songs stay, and so do their entries
 /// in other folders: use [`remove_songs`] to take a song out of the library.
 pub fn remove(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<usize, Error> {
-    let mut delete = conn.prepare("DELETE FROM folder_entries WHERE id = ?1 AND folder_id = ?2")?;
-    let mut removed = 0;
+    let mut delete = conn.prepare(
+        "DELETE FROM folder_entries WHERE id = ?1 AND folder_id = ?2 RETURNING position",
+    )?;
+    let mut positions = Vec::new();
     for entry_id in entry_ids {
-        removed += delete.execute(params![entry_id, folder_id])?;
+        positions.extend(
+            delete
+                .query_row(params![entry_id, folder_id], |row| row.get::<_, i64>(0))
+                .optional()?,
+        );
     }
-    if removed > 0 {
-        renumber(conn, folder_id)?;
+    if let Some(first) = positions.iter().min() {
+        renumber(conn, folder_id, *first)?;
     }
-    Ok(removed)
+    Ok(positions.len())
 }
 
 /// Removes the songs from the library: all their entries, in every folder. Returns the folders
 /// that had an entry, in id order. The `songs` rows stay, with their play counts.
 pub fn remove_songs(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<Vec<String>, Error> {
-    let mut folders_of =
-        conn.prepare("SELECT DISTINCT folder_id FROM folder_entries WHERE song_id = ?1")?;
-    let mut delete = conn.prepare("DELETE FROM folder_entries WHERE song_id = ?1")?;
-    let mut changed_folders = BTreeSet::new();
+    let mut delete = conn
+        .prepare("DELETE FROM folder_entries WHERE song_id = ?1 RETURNING folder_id, position")?;
+    let mut first_gaps: BTreeMap<String, i64> = BTreeMap::new();
     for song_id in song_ids {
-        for folder_id in folders_of.query_map([song_id.as_ref()], |row| row.get::<_, String>(0))? {
-            changed_folders.insert(folder_id?);
+        let mut removed = delete.query([song_id.as_ref()])?;
+        while let Some(row) = removed.next()? {
+            let position: i64 = row.get("position")?;
+            first_gaps
+                .entry(row.get("folder_id")?)
+                .and_modify(|first| *first = position.min(*first))
+                .or_insert(position);
         }
-        delete.execute([song_id.as_ref()])?;
     }
-    for folder_id in &changed_folders {
-        renumber(conn, folder_id)?;
+    for (folder_id, first_gap) in &first_gaps {
+        renumber(conn, folder_id, *first_gap)?;
     }
-    Ok(changed_folders.into_iter().collect())
+    Ok(first_gaps.into_keys().collect())
 }
 
 /// The folders that have an entry of one of the songs, in id order.
@@ -448,15 +456,20 @@ pub fn folders_holding(
 /// holds a song once, so when both have an entry there, `into`'s goes and `from`'s stays where
 /// it is. Run it inside a transaction, as the writer does.
 pub fn give_entries(conn: &Connection, from: &str, into: &str) -> Result<(), Error> {
-    let removed = conn.execute(
-        "DELETE FROM folder_entries WHERE song_id = ?2 AND folder_id = 'all-media'
-         AND EXISTS (
-             SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
-         )",
-        [from, into],
-    )?;
-    if removed > 0 {
-        renumber(conn, "all-media")?;
+    undoable_adds::follow_join(conn, from, into)?;
+    let gap = conn
+        .query_row(
+            "DELETE FROM folder_entries WHERE song_id = ?2 AND folder_id = 'all-media'
+             AND EXISTS (
+                 SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
+             )
+             RETURNING position",
+            [from, into],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(gap) = gap {
+        renumber(conn, "all-media", gap)?;
     }
     conn.execute(
         "UPDATE folder_entries SET song_id = ?2 WHERE song_id = ?1",
@@ -646,7 +659,7 @@ const SET_ORDER: &str = "UPDATE folder_entries SET position = wanted.key
      WHERE folder_entries.id = wanted.value AND +folder_entries.folder_id = ?1
          AND folder_entries.position != wanted.key";
 
-fn ids_json(ids: &[i64]) -> String {
+pub(crate) fn ids_json(ids: &[i64]) -> String {
     format!(
         "[{}]",
         ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
@@ -664,16 +677,17 @@ fn already_in_library(err: rusqlite::Error) -> Error {
     }
 }
 
-/// Closes the gaps in the folder's positions, and only writes the entries that move.
-fn renumber(conn: &Connection, folder_id: &str) -> Result<(), Error> {
+/// Closes the gaps in the folder's positions, of which `first_gap` is the first. It only reads the
+/// entries behind it, and only writes the ones that move.
+fn renumber(conn: &Connection, folder_id: &str, first_gap: i64) -> Result<(), Error> {
     conn.execute(
         "UPDATE folder_entries SET position = ranked.new_position
          FROM (
-             SELECT id, ROW_NUMBER() OVER (ORDER BY position) - 1 AS new_position
-             FROM folder_entries WHERE folder_id = ?1
+             SELECT id, ?2 + ROW_NUMBER() OVER (ORDER BY position) - 1 AS new_position
+             FROM folder_entries WHERE folder_id = ?1 AND position > ?2
          ) AS ranked
          WHERE folder_entries.id = ranked.id AND folder_entries.position != ranked.new_position",
-        [folder_id],
+        params![folder_id, first_gap],
     )?;
     Ok(())
 }

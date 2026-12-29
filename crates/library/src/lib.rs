@@ -1,7 +1,7 @@
 //! Music library: folders and their lists, adding files, checking, locating and deleting their
 //! files, and search.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,7 @@ use streamline_db::{Connection, Error, Writer};
 use streamline_plugin_api::interfaces;
 use tokio::sync::oneshot;
 
+mod add_undo;
 mod analyzer;
 mod cover_turns;
 mod entries;
@@ -24,6 +25,7 @@ mod folders;
 mod import;
 mod song_undo;
 
+use add_undo::AddUndo;
 use folder_undo::FolderUndo;
 use song_undo::SongUndo;
 
@@ -45,9 +47,9 @@ pub use streamline_media::ReadGate;
 /// on every change of a folder or a list; `undoSortFolderId`, the list whose sort can be undone,
 /// if any; `undoFolders`, the last change of folders when that is what can be undone, `sort` or
 /// `move`; `undoSongs`, the last change to what is in a list when that is what can be undone:
-/// `order`, `move` (to another list), `add` or `remove` (at most one of these three is set: there is
-/// one Undo, for the last change of any kind); and `imports`, the adds that run or wait, in the order
-/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. Those of the user come
+/// `order`, `move` (to another list), `add`, `remove` or `import`, for files that the user added (at
+/// most one of these three is set: there is one Undo, for the last change of any kind); and
+/// `imports`, the adds that run or wait, in the order they run, as `{ id, state, total, done, alreadyThere, unreadable }`. Those of the user come
 /// before those of modules. `state` is `waiting` (also when it made way for the user, and then it
 /// keeps its counts), `adding`, `diskMissing` (tried again at the next start) or `failed` (also
 /// tried again at the next start). `total` is null until the files are counted, `alreadyThere` counts
@@ -181,6 +183,11 @@ struct Changes {
     folder_undo: Option<Arc<FolderUndo>>,
     /// Set only while the other two are not.
     song_undo: Option<Arc<SongUndo>>,
+    /// Set only while the other three are not.
+    add_undo: Option<Arc<AddUndo>>,
+    /// The adds of the user that take the Undo once they bring something: those since the last change
+    /// that can be undone. A change after them keeps the Undo, also when they go on.
+    adds_to_undo: BTreeSet<i64>,
     /// The commit of the newest tree that was counted.
     tree_commit: u64,
 }
@@ -218,6 +225,15 @@ enum UndoChange {
     SetSongs(SongUndo),
     /// Forgets the last change to what is in a list.
     ClearSongs,
+    /// The user asked for this add.
+    AddAsked(i64),
+    /// This add brought something. When it is one of the user, it replaces the change that could be
+    /// undone.
+    AddBrought(i64),
+    /// An add that made or moved folders right away, which replaces the change that could be undone.
+    SetAdd(AddUndo),
+    /// Forgets the last add.
+    ClearAdd,
 }
 
 impl<T> Changed<T> {
@@ -288,24 +304,37 @@ impl Changes {
         match undo_change {
             UndoChange::Keep | UndoChange::Stay => {}
             UndoChange::Set(undo) => {
+                self.forget_undo();
                 self.sort_undo = Some(undo);
                 self.sort_undo_commit = commit;
-                self.folder_undo = None;
-                self.song_undo = None;
             }
             UndoChange::SetFolders(undo) => {
+                self.forget_undo();
                 self.folder_undo = Some(undo);
-                self.sort_undo = None;
-                self.song_undo = None;
             }
             UndoChange::ClearFolders => self.folder_undo = None,
             UndoChange::SetSongs(undo) => {
                 let undo = undo.going_on_from(self.song_undo.as_deref());
+                self.forget_undo();
                 self.song_undo = Some(Arc::new(undo));
-                self.sort_undo = None;
-                self.folder_undo = None;
             }
             UndoChange::ClearSongs => self.song_undo = None,
+            UndoChange::AddAsked(import_id) => {
+                self.adds_to_undo.insert(import_id);
+            }
+            UndoChange::AddBrought(import_id) => {
+                if self.adds_to_undo.contains(&import_id) {
+                    let later_adds = self.adds_to_undo.split_off(&(import_id + 1));
+                    self.forget_undo();
+                    self.add_undo = Some(Arc::new(AddUndo::new(import_id)));
+                    self.adds_to_undo = later_adds;
+                }
+            }
+            UndoChange::SetAdd(undo) => {
+                self.forget_undo();
+                self.add_undo = Some(Arc::new(undo));
+            }
+            UndoChange::ClearAdd => self.add_undo = None,
             UndoChange::Clear(sorted) => {
                 if self
                     .sort_undo
@@ -341,6 +370,15 @@ impl Changes {
         fields
     }
 
+    /// For the change that comes in its place.
+    fn forget_undo(&mut self) {
+        self.sort_undo = None;
+        self.folder_undo = None;
+        self.song_undo = None;
+        self.add_undo = None;
+        self.adds_to_undo.clear();
+    }
+
     fn undo_folder_id(&self) -> Option<String> {
         self.sort_undo.as_ref().map(|undo| undo.folder_id.clone())
     }
@@ -350,7 +388,14 @@ impl Changes {
     }
 
     fn undo_songs(&self) -> Option<&'static str> {
-        self.song_undo.as_ref().map(|undo| undo.name())
+        let add = self.add_undo.as_ref().map(|_| "import");
+        self.song_undo.as_ref().map(|undo| undo.name()).or(add)
+    }
+
+    /// The adds that Undo is for, or can be for later.
+    fn undoable_adds(&self) -> Vec<i64> {
+        let last_add = self.add_undo.as_ref().map(|undo| undo.import_id);
+        self.adds_to_undo.iter().copied().chain(last_add).collect()
     }
 }
 
@@ -654,6 +699,18 @@ mod testing {
                         choice: None,
                     })
                     .collect(),
+            }
+        }
+
+        /// As [`TestLibrary::request`], for an add that leaves the undo alone.
+        pub fn request_by_module(
+            &self,
+            target_folder_id: &str,
+            relative_paths: &[&str],
+        ) -> ImportRequest {
+            ImportRequest {
+                by_module: true,
+                ..self.request(target_folder_id, relative_paths)
             }
         }
 

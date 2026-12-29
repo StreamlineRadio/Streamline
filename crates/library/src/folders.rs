@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use streamline_db::folder_entries::{self, MovedEntry};
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
-use streamline_db::{Connection, Error, merged_adds, pending_imports};
+use streamline_db::{Connection, Error, merged_adds, pending_imports, undoable_adds};
 use uuid::Uuid;
 
 use crate::folder_undo::{
@@ -330,6 +330,7 @@ fn merge(conn: &Connection, source: Folder, target_id: &str) -> Result<MergedFol
         .map(|(before, after)| MovedEntry { before, after })
         .collect();
     merged_adds::follow_merge(conn, &entries)?;
+    undoable_adds::follow_merge(conn, source_id, target_id, &entries)?;
     let mut subfolders = Vec::new();
     for subfolder_id in folders::level_ids(conn, Some(source_id))? {
         let subfolder = existing(conn, &subfolder_id)?;

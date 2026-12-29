@@ -219,8 +219,9 @@ export const commands = {
 	 * "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
 	 * removed from a folder go back to their places, and songs that were added to a folder leave it
 	 * again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+	 * It also undoes an add of files, whose songs leave the library again.
 	 */
-	libraryUndoSongs: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryUndoneSongs_Serialize>("library_undo_songs", undefined, options),
+	libraryUndoSongs: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryUndoneSongs>("library_undo_songs", undefined, options),
 	/**
 	 * "Remove from this folder": takes the entries out of the list. The items stay in the library,
 	 * except when the list is All media: there this is "Remove from the library". An id that is not
@@ -1084,22 +1085,21 @@ export type LibrarySortDirection = "ascending" | "descending";
 export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
 
 /**  What the undo of a change to what is in a list did. */
-export type LibraryUndoneSongs = LibraryUndoneSongs_Serialize | LibraryUndoneSongs_Deserialize;
-
-/**  What the undo of a change to what is in a list did. */
-export type LibraryUndoneSongs_Deserialize = {
+export type LibraryUndoneSongs = {
 	/**  How many songs can't go back, as they are not in the library any more. */
 	missing: number,
-	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
-	leftFolderId?: string | null,
-};
-
-/**  What the undo of a change to what is in a list did. */
-export type LibraryUndoneSongs_Serialize = {
-	/**  How many songs can't go back, as they are not in the library any more. */
-	missing: number,
-	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
-	leftFolderId: string | null,
+	/**
+	 *  The lists that songs were taken out of: the one they had moved to, or those they were added
+	 *  to.
+	 */
+	leftFolderIds: string[],
+	/**  How many songs of an add stay, because a module added them too. */
+	stayingSongs: number,
+	/**
+	 *  The names of the folders that an add made and that stay, because something else was added to
+	 *  them.
+	 */
+	stayingFolders: string[],
 };
 
 export type LiveValue = {

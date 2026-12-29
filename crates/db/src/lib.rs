@@ -20,6 +20,7 @@ pub mod settings;
 mod song_index_tests;
 pub mod song_search;
 pub mod songs;
+pub mod undoable_adds;
 mod writer;
 
 pub use migrate::{backup, migrate};
@@ -114,6 +115,7 @@ fn open_with(
     conn.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut conn)?;
     conn.execute_batch(merged_adds::TABLES)?;
+    conn.execute_batch(undoable_adds::TABLES)?;
     Ok(conn)
 }
 

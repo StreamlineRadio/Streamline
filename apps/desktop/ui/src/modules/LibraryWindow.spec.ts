@@ -525,7 +525,12 @@ describe('LibraryWindow', () => {
 	});
 
 	it('shows "Undo" while the host says songs that moved can go back, and puts them back', async () => {
-		commands.libraryUndoSongs.mockResolvedValue({ missing: 0, leftFolderId: null });
+		commands.libraryUndoSongs.mockResolvedValue({
+			missing: 0,
+			leftFolderIds: [],
+			stayingSongs: 0,
+			stayingFolders: []
+		});
 		const { store, send, libraryPatch } = await connectedStore();
 		renderWindow(store);
 		await screen.findByRole('button', { name: /So What/ });

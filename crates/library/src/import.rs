@@ -26,11 +26,12 @@ use streamline_db::pending_imports::{
     self, FolderChoice, ImportedFolder, PendingImport, PickedPath,
 };
 use streamline_db::songs::{self, Song};
-use streamline_db::{Connection, Error, folder_entries, merged_adds, song_id};
+use streamline_db::{Connection, Error, folder_entries, merged_adds, song_id, undoable_adds};
 use streamline_media::read_metadata;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::add_undo::AddUndo;
 use crate::files::{open_file, until_written};
 use crate::folders::{FolderLine, free_name, trimmed_name};
 use crate::{
@@ -248,6 +249,9 @@ impl Library {
     /// The choices are saved with the add, so it never asks again. With `as_folders` the folders
     /// of the picked ones are there when this returns, also when they hold no audio.
     ///
+    /// [`Library::undo_songs`] undoes an add of the user. It replaces the change that could be undone
+    /// before once it brings something, unless there was a newer change by then.
+    ///
     /// A picked path that can't be read refuses the whole add with
     /// [`ImportError::Unreadable`], and merging into All media is refused with
     /// [`Error::FolderNameOfAllMedia`]. A full writer queue refuses it with
@@ -269,7 +273,9 @@ impl Library {
             return Err(QueueFull.into());
         }
         let place = self.pool.reserve(Lane::Bulk)?;
-        let import_id = self.change(move |conn| {
+        let mut changes = self.shared.changes();
+        let undoable_adds = changes.undoable_adds();
+        let import_id = self.shared.change_in(&mut changes, move |conn| {
             let ImportRequest {
                 by_module,
                 target_folder_id,
@@ -308,27 +314,44 @@ impl Library {
             )?;
             if by_module {
                 pending_imports::mark_by_module(conn, import_id)?;
+            } else {
+                undoable_adds::begin(conn, import_id, &undoable_adds)?;
             }
+            let asked = if by_module {
+                UndoChange::Keep
+            } else {
+                UndoChange::AddAsked(import_id)
+            };
             if !as_folders {
-                return Ok(Changed::lists(import_id, Vec::new()));
+                return Ok(Changed {
+                    undo: asked,
+                    ..Changed::lists(import_id, Vec::new())
+                });
             }
-            let mut folder_ids = Vec::new();
+            let mut picked_folders = Vec::new();
             for (picked, _) in saved
                 .iter()
                 .zip(&is_folder)
                 .filter(|(_, is_folder)| **is_folder)
             {
-                folder_ids.extend(make_picked_folder(conn, import_id, parent_id, picked)?);
+                picked_folders.extend(make_picked_folder(conn, import_id, parent_id, picked)?);
             }
+            let has_made = picked_folders.iter().any(|(_, is_new)| *is_new);
+            let mut moved = Vec::new();
             if let Some(line) = folder_line {
-                let mut before_folder_id = line.before_folder_id;
-                for folder_id in folder_ids.into_iter().rev() {
-                    folders::place(conn, &folder_id, parent_id, before_folder_id.as_deref())?;
-                    before_folder_id = Some(folder_id);
-                }
+                moved = place_at_line(conn, parent_id, picked_folders, line)?;
             }
-            Changed::tree(conn, import_id, Vec::new())
+            let undo = if !by_module && (has_made || !moved.is_empty()) {
+                UndoChange::SetAdd(AddUndo::with_moved_folders(import_id, moved))
+            } else {
+                asked
+            };
+            Ok(Changed {
+                undo,
+                ..Changed::tree(conn, import_id, Vec::new())?
+            })
         })?;
+        drop(changes);
         self.enqueue([(import_id, by_module)], place);
         Ok(import_id)
     }
@@ -350,6 +373,12 @@ impl Library {
     /// [`Error::WriterFull`], and the add goes on.
     pub fn stop_import(&self, import_id: i64) -> Result<(), Error> {
         forget(&self.shared, import_id)?;
+        self.leave_queue(import_id);
+        Ok(())
+    }
+
+    /// Ends an add that is not saved any more: it reads no further, and the store has it no longer.
+    pub(crate) fn leave_queue(&self, import_id: i64) {
         let mut imports = self.shared.imports();
         if let Some(progress) = imports.progress(import_id) {
             progress.stop.store(true, atomic::Ordering::Release);
@@ -358,7 +387,6 @@ impl Library {
             .queue
             .retain(|progress| progress.import_id != import_id);
         publish(&self.shared, &imports, Map::new());
-        Ok(())
     }
 
     /// Forgets the add when it waits, also for its disk or the next start, so it never begins. One
@@ -985,7 +1013,14 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
                 to_all_media.push(file.song_id.clone());
             }
         }
-        match destinations.list_for(file)? {
+        let destination = destinations.list_for(file)?;
+        if import.by_module {
+            let folder_id = destination
+                .as_ref()
+                .map_or(ALL_MEDIA, |list| &list.folder_id);
+            undoable_adds::note_wanted(conn, folder_id, &file.song_id)?;
+        }
+        match destination {
             Some(Destination {
                 folder_id,
                 disk_path,
@@ -1014,6 +1049,7 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
         let position = pending_imports::spot_position(conn, &import)?;
         let entry_ids = folder_entries::insert(conn, target, position, &at_spot)?;
         merged_adds::note_entries(conn, target, &entry_ids)?;
+        undoable_adds::note_entries(conn, import.id, &entry_ids)?;
         last_entry_id = entry_ids.last().copied();
         lists.push(target.to_owned());
     }
@@ -1023,6 +1059,7 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
             let bottom = folder_entries::count(conn, &folder_id)?;
             let entry_ids = folder_entries::insert(conn, &folder_id, bottom, &song_ids)?;
             merged_adds::note_entries(conn, &folder_id, &entry_ids)?;
+            undoable_adds::note_entries(conn, import.id, &entry_ids)?;
             lists.push(folder_id);
         }
     }
@@ -1044,23 +1081,62 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     })
 }
 
-/// Makes the folder for a picked folder, unless the add has one for it, and returns its id. A
-/// folder on disk without a name gets none, so its files go into the target.
+/// Makes the folder for a picked folder, unless the add has one for it, and returns its id and
+/// whether it is new. A folder on disk without a name gets none, so its files go into the target.
 fn make_picked_folder(
     conn: &Connection,
     import_id: i64,
     parent_id: Option<&str>,
     picked: &PickedPath,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<(String, bool)>, Error> {
     let Some(name) = folder_name(Path::new(&picked.path)) else {
         return Ok(None);
     };
     if pending_imports::imported_folder(conn, import_id, &picked.path)?.is_some() {
         return Ok(None);
     }
-    let (folder_id, _) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    let (folder_id, is_new) = folder_for(conn, parent_id, &name, picked.choice.as_ref(), true)?;
+    if is_new {
+        undoable_adds::note_folder(conn, import_id, &folder_id)?;
+    }
     pending_imports::set_imported_folder(conn, import_id, &picked.path, &folder_id)?;
-    Ok(Some(folder_id))
+    Ok(Some((folder_id, is_new)))
+}
+
+/// Puts the folders at the line, in their order. Returns the ones that were in `parent_id` already
+/// when that gave them another place, from the top one down, each with the folders that were above
+/// it.
+fn place_at_line(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    folders: Vec<(String, bool)>,
+    line: FolderLine,
+) -> Result<Vec<(String, Vec<String>)>, Error> {
+    let is_new = |id: &String| {
+        folders
+            .iter()
+            .any(|(new_id, is_new)| *is_new && new_id == id)
+    };
+    let order_without_new = || -> Result<Vec<String>, Error> {
+        let mut order = folders::level_ids(conn, parent_id)?;
+        order.retain(|id| !is_new(id));
+        Ok(order)
+    };
+    let before = order_without_new()?;
+    let mut before_folder_id = line.before_folder_id;
+    for (folder_id, _) in folders.iter().rev() {
+        folders::place(conn, folder_id, parent_id, before_folder_id.as_deref())?;
+        before_folder_id = Some(folder_id.clone());
+    }
+    if order_without_new()? == before {
+        return Ok(Vec::new());
+    }
+    Ok(before
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| folders.iter().any(|(folder_id, _)| folder_id == *id))
+        .map(|(index, id)| (id.clone(), before[..index].to_vec()))
+        .collect())
 }
 
 /// The folder that `name` becomes in `parent_id`, and whether it is new. A subfolder, or a picked
@@ -1174,7 +1250,10 @@ impl Destinations<'_> {
             let choice = picked.choice.as_ref().filter(|_| *depth == 0);
             let (folder_id, is_new) =
                 folder_for(self.conn, parent_id.as_deref(), name, choice, *depth == 0)?;
-            self.made |= is_new;
+            if is_new {
+                undoable_adds::note_folder(self.conn, self.import.id, &folder_id)?;
+                self.made = true;
+            }
             pending_imports::set_imported_folder(self.conn, self.import.id, disk_path, &folder_id)?;
             self.known.insert(
                 disk_path.clone(),
@@ -1341,7 +1420,12 @@ impl<'a> Batches<'a> {
             )) => {
                 self.finished |= in_flight.last;
                 let mut changes = self.shared.changes();
-                let fields = changes.record(commit, UndoChange::Keep, &lists, tree.as_deref());
+                let undo = if lists.is_empty() && tree.is_none() {
+                    UndoChange::Keep
+                } else {
+                    UndoChange::AddBrought(self.import_id)
+                };
+                let fields = changes.record(commit, undo, &lists, tree.as_deref());
                 let mut imports = self.shared.imports();
                 if let Some(progress) = imports.progress(self.import_id) {
                     progress.done += files;
@@ -2856,7 +2940,7 @@ mod tests {
         test.create("Show/a.mp3", b"audio");
         merge_into_the_top_level(&test, &old_show);
 
-        let mut request = as_folders(test.request(ALL_MEDIA, &["Show"]));
+        let mut request = as_folders(test.request_by_module(ALL_MEDIA, &["Show"]));
         request.folder_line = above(&rock);
         request.paths[0].choice = Some(FolderChoice::Merge);
         test.import(request);
@@ -3463,10 +3547,7 @@ mod tests {
     }
 
     fn import_by_module(test: &TestLibrary, relative_path: &str) -> i64 {
-        let request = ImportRequest {
-            by_module: true,
-            ..test.request(ALL_MEDIA, &[relative_path])
-        };
+        let request = test.request_by_module(ALL_MEDIA, &[relative_path]);
         test.library.import(request).unwrap()
     }
 

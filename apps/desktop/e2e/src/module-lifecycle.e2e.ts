@@ -276,12 +276,18 @@ describe('the modules in the app', () => {
 		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
 	});
 
-	it('asks in red before it turns off the Local Output while a device is open', async () => {
+	it('asks in red before it turns off the Local Output while this computer would go silent', async () => {
 		const message =
 			'If you turn the Local Output off, this computer goes silent. The stream goes on.';
 		const before = await places();
 		// The null backend has no device to open.
 		await app.inspect.call('open_fake_device', { id: 'speakers' });
+		assert.equal(await setEnabled(LOCAL_OUTPUT, false), true, 'it has no window, so it is silent');
+		await setEnabled(LOCAL_OUTPUT, true);
+		const { id } = await rpc<{ id: string }>('layout_add_instance', {
+			moduleId: LOCAL_OUTPUT,
+			place: { x: 16, y: 16, width: 420, height: 240 }
+		});
 
 		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
 
@@ -291,6 +297,7 @@ describe('the modules in the app', () => {
 		assert.equal(await press('Turn off'), true);
 		assert.deepEqual(await places(), before);
 		await setEnabled(LOCAL_OUTPUT, true);
+		await rpc('layout_remove_instance', { instanceId: id });
 	});
 
 	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {

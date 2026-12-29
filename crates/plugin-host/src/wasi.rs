@@ -34,9 +34,11 @@ use crate::{connections, files};
 /// functions which wait always have.
 const MAX_WRITE: usize = 4_096;
 
-/// How many files and connections all plugins can have open together, and one instance. The system has a
-/// limit too, for the whole app, and the decks and the streams need room in it.
+/// How many files and connections all plugins can have open together, one plugin with all its instances,
+/// and one instance. The system has a limit too, for the whole app, and the decks and the streams need
+/// room in it.
 const OPEN: usize = 1_024;
+pub(crate) const OPEN_OF_ONE_PLUGIN: usize = 512;
 const OPEN_OF_ONE_INSTANCE: usize = 256;
 
 /// How much an instance can have of anything in the host, such as streams and what it waits for. One
@@ -114,10 +116,9 @@ pub(crate) struct Wasi {
     pub(crate) closing: Vec<Closing>,
 }
 
-/// Counts one open file or connection for as long as it is there.
+/// Counts one open file or connection for as long as it is there, also when its instance ended.
 pub(crate) struct OpenPlace {
-    _of_instance: OwnedSemaphorePermit,
-    _of_all: OwnedSemaphorePermit,
+    _of_each_limit: Vec<OwnedSemaphorePermit>,
 }
 
 /// A file that closes.
@@ -145,22 +146,25 @@ impl Wasi {
 
     /// For one more file or connection. `None` when too many are open.
     pub(crate) async fn open_place(&mut self) -> Option<OpenPlace> {
-        let is_full = |places: &Semaphore| places.available_permits() == 0;
-        if is_full(&self.open) || is_full(&self.open_of_all) {
+        let is_full = |places: &Arc<Semaphore>| places.available_permits() == 0;
+        if self.open_limits().into_iter().any(is_full) {
             // The files that the module is done with may still have theirs.
             self.wait_for_all_closes().await;
         }
         let one_of = |places: &Arc<Semaphore>| Arc::clone(places).try_acquire_owned().ok();
-        let place = one_of(&self.open).zip(one_of(&self.open_of_all));
+        let place: Option<_> = self.open_limits().into_iter().map(one_of).collect();
         if place.is_none() {
             self.warn_once(
                 "a module can't open a file or a connection, because too many are open already",
             );
         }
-        place.map(|(of_instance, of_all)| OpenPlace {
-            _of_instance: of_instance,
-            _of_all: of_all,
+        place.map(|places| OpenPlace {
+            _of_each_limit: places,
         })
+    }
+
+    fn open_limits(&self) -> [&Arc<Semaphore>; 3] {
+        [&self.open, &self.calls.open, &self.open_of_all]
     }
 
     /// Windows doesn't delete or rename a folder with an open file in it.
@@ -178,6 +182,17 @@ impl Wasi {
             }
         };
         let _ = timeout(CLOSE_LIMIT, closed).await;
+    }
+}
+
+#[cfg(test)]
+impl Wasi {
+    /// In the runtime of the test.
+    pub(crate) fn of_a_test() -> Self {
+        let module: ModuleId = "com.alice.jingles".parse().unwrap();
+        let log = ModuleLog::new(module.clone(), "a".to_owned(), Arc::default());
+        let shared = SharedWasi::new(Handle::current()).unwrap();
+        shared.instance(&module, Arc::new(Mutex::new(log)))
     }
 }
 

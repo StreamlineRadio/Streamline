@@ -70,7 +70,6 @@ impl Rig {
     }
 
     /// Another plugin without a window, with the same logic, once it runs.
-    #[cfg(unix)]
     fn add_headless(&self, module_id: &str) {
         let manifest = format!(
             "id = \"{module_id}\"\nname = {{ en = \"Other\" }}\nversion = \"1.0.0\"\n\
@@ -761,26 +760,55 @@ fn a_connection_counts_as_an_open_file() {
     }
 }
 
+const OPEN_OF_ONE_PLUGIN: usize = 512;
+
 #[test]
-fn all_plugins_together_have_so_many_files_open_at_most() {
-    const OF_ALL: usize = 1_024;
-    let ids = ["window-1", "window-2", "window-3", "window-4", "window-5"];
+fn a_plugin_has_so_many_files_open_at_most_in_all_its_windows() {
+    let ids = ["window-1", "window-2", "window-3"];
     let rig = Rig::windows("com.alice.keeps-more", &ids);
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("a.txt");
     fs::write(&file, "a").unwrap();
-    let many = format!("{}\n{}", text(&file), OPEN_OF_ONE_INSTANCE);
+    let many = format!("{}\n{OPEN_OF_ONE_INSTANCE}", text(&file));
 
-    for id in &ids[..OF_ALL / OPEN_OF_ONE_INSTANCE] {
+    for id in &ids[..OPEN_OF_ONE_PLUGIN / OPEN_OF_ONE_INSTANCE] {
         let kept = rig.act_in(id, "keep files open", &many);
         assert_eq!(kept, ok(&OPEN_OF_ONE_INSTANCE.to_string()));
     }
-    let kept = rig.act_in("window-5", "keep files open", &many).unwrap();
+    let kept = rig.act_in("window-3", "keep files open", &many).unwrap();
     assert!(kept.starts_with("0 "), "{kept}");
 
     // The end of an instance closes its files.
-    rig.follow(&[("window-5", "{}")]);
+    rig.follow(&[("window-3", "{}")]);
     wait_until("they closed", || {
-        rig.act_in("window-5", "read a file", text(&file)) == ok("a")
+        rig.act_in("window-3", "close everything", "").unwrap();
+        rig.act_in("window-3", "keep files open", &many) == ok(&OPEN_OF_ONE_INSTANCE.to_string())
+    });
+}
+
+#[test]
+fn all_plugins_together_have_so_many_files_open_at_most() {
+    const OF_ALL: usize = 1_024;
+    let ids = ["one", "two", "three", "four", "five"].map(|id| format!("com.alice.keeps-{id}"));
+    let rig = Rig::headless(&ids[0]);
+    ids[1..].iter().for_each(|id| rig.add_headless(id));
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    fs::write(&file, "a").unwrap();
+    let many = format!("{}\n{OPEN_OF_ONE_INSTANCE}", text(&file));
+
+    let (full, [one_more]) = ids.split_at(OF_ALL / OPEN_OF_ONE_INSTANCE) else {
+        unreachable!()
+    };
+    for id in full {
+        let kept = rig.act_in(id, "keep files open", &many);
+        assert_eq!(kept, ok(&OPEN_OF_ONE_INSTANCE.to_string()));
+    }
+    let kept = rig.act_in(one_more, "keep files open", &many).unwrap();
+    assert!(kept.starts_with("0 "), "{kept}");
+
+    rig.act_in(&full[0], "close everything", "").unwrap();
+    wait_until("they closed", || {
+        rig.act_in(one_more, "read a file", text(&file)) == ok("a")
     });
 }

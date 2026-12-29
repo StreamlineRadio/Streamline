@@ -301,7 +301,7 @@ A network disk or a server can take long to answer. Only your instance waits for
 - `TcpStream::connect_timeout` and `set_read_timeout` say how long you wait for a server. Without them that can be forever.
 - A command, a message or a timer may compute for 10 seconds. Waiting doesn't count. After that the app stops the instance, and the log says that it took too long.
 - A plugin can have 16 file calls at the same time, with all its windows together. All plugins can have 64. More of them wait for their turn. Looking up the name of a server is one too. A call that waits for a dead disk still counts when its window is closed.
-- An instance can have 256 files and connections open, and all plugins together 1,024. After that opening a file fails with `QuotaExceeded`, and a connection with "No file descriptors available". The log has a line about it the first time. A `File` or `TcpStream` closes when you drop it.
+- An instance can have 256 files and connections open, a plugin with all its windows 512, and all plugins together 1,024. After that opening a file fails with `QuotaExceeded`, and a connection with "No file descriptors available". The log has a line about it the first time. A `File` or `TcpStream` closes when you drop it.
 
 `std::net` has no encryption, and the host has no call for HTTPS yet.
 

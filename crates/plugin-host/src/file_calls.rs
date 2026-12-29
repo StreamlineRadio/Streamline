@@ -14,6 +14,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinError;
 
+use crate::wasi::OPEN_OF_ONE_PLUGIN;
+
 /// How many run at once. The next ones wait until there is room.
 pub(crate) const FILE_CALLS: usize = 64;
 
@@ -29,7 +31,7 @@ pub(crate) struct FileCalls {
     plugins: Mutex<HashMap<ModuleId, Arc<PluginCalls>>>,
 }
 
-/// Of one plugin.
+/// Of one plugin, with all its instances.
 pub(crate) struct PluginCalls {
     module: ModuleId,
     tasks: Handle,
@@ -37,6 +39,8 @@ pub(crate) struct PluginCalls {
     of_all: Arc<Semaphore>,
     waited: Arc<AtomicU64>,
     has_warned: AtomicBool,
+    /// Has a permit for every file and connection that it can still open.
+    pub(crate) open: Arc<Semaphore>,
 }
 
 /// Room for one call. The call itself has it, and not who waits for it.
@@ -66,6 +70,7 @@ impl FileCalls {
                 of_all: Arc::clone(&self.places),
                 waited: Arc::clone(&self.waited),
                 has_warned: AtomicBool::new(false),
+                open: Arc::new(Semaphore::new(OPEN_OF_ONE_PLUGIN)),
             })
         });
         Arc::clone(calls)

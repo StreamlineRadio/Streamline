@@ -786,7 +786,6 @@ mod slow_close_tests {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::OwnedFd;
-    use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -794,8 +793,7 @@ mod slow_close_tests {
     use wasmtime_wasi::p2::bindings::io::streams::HostOutputStream;
 
     use super::*;
-    use crate::module_log::ModuleLog;
-    use crate::wasi::SharedWasi;
+    use crate::wasi::OPEN_OF_ONE_PLUGIN;
 
     /// More than the most that anything here may wait for the file.
     const SLOW: Duration = Duration::from_secs(5);
@@ -817,23 +815,12 @@ mod slow_close_tests {
         (OwnedFd::from(file).into(), other_side)
     }
 
-    fn wasi() -> Wasi {
-        let module = "com.alice.jingles".parse().unwrap();
-        let log = ModuleLog::new(
-            "com.alice.jingles".parse().unwrap(),
-            "a".into(),
-            Arc::default(),
-        );
-        let shared = SharedWasi::new(Handle::current()).unwrap();
-        shared.instance(&module, Arc::new(Mutex::new(log)))
-    }
-
     impl Wasi {
-        fn add_file(&mut self, file: File, path: &Path) -> Resource<Descriptor> {
+        async fn add_file(&mut self, file: File, path: &Path) -> Resource<Descriptor> {
             let mode = OpenMode::READ | OpenMode::WRITE;
             let file = wasmtime_wasi::filesystem::File::new(file, FsPerms::ReadWrite, mode, true);
-            let calls = Arc::clone(&self.calls);
-            let file = OpenFile::new(Descriptor::File(file), path.to_owned(), None, calls);
+            let (place, calls) = (self.open_place().await, Arc::clone(&self.calls));
+            let file = OpenFile::new(Descriptor::File(file), path.to_owned(), place, calls);
             self.add(Arc::new(file)).unwrap()
         }
 
@@ -858,9 +845,9 @@ mod slow_close_tests {
 
     #[tokio::test]
     async fn a_file_that_doesnt_close_holds_up_no_other_file() {
-        let mut wasi = wasi();
+        let mut wasi = Wasi::of_a_test();
         let (file, _other_side) = slow_to_close();
-        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        let file = wasi.add_file(file, Path::new("/dead/a.txt")).await;
         HostDescriptor::drop(&mut wasi, file).unwrap();
         let other = NamedTempFile::new().unwrap();
 
@@ -873,11 +860,11 @@ mod slow_close_tests {
     /// only when the file is closed.
     #[tokio::test]
     async fn deleting_files_and_opening_the_same_one_wait_until_a_file_is_closed() {
-        let mut wasi = wasi();
+        let mut wasi = Wasi::of_a_test();
         let path = NamedTempFile::new().unwrap().into_temp_path();
         for deletes in [false, true] {
             let (file, other_side) = slow_to_close();
-            let file = wasi.add_file(file, &path);
+            let file = wasi.add_file(file, &path).await;
             HostDescriptor::drop(&mut wasi, file).unwrap();
             let started = Instant::now();
             tokio::spawn(async {
@@ -896,9 +883,9 @@ mod slow_close_tests {
 
     #[tokio::test]
     async fn a_file_that_doesnt_close_holds_up_deleting_once_and_not_for_long() {
-        let mut wasi = wasi();
+        let mut wasi = Wasi::of_a_test();
         let (file, _other_side) = slow_to_close();
-        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        let file = wasi.add_file(file, Path::new("/dead/a.txt")).await;
         HostDescriptor::drop(&mut wasi, file).unwrap();
         let paths = [(); 2].map(|()| NamedTempFile::new().unwrap().into_temp_path());
 
@@ -913,9 +900,9 @@ mod slow_close_tests {
 
     #[tokio::test]
     async fn the_end_of_an_instance_doesnt_wait_for_its_files() {
-        let mut wasi = wasi();
+        let mut wasi = Wasi::of_a_test();
         let (file, _other_side) = slow_to_close();
-        wasi.add_file(file, Path::new("/dead/a.txt"));
+        wasi.add_file(file, Path::new("/dead/a.txt")).await;
 
         let started = Instant::now();
         drop(wasi);
@@ -923,10 +910,26 @@ mod slow_close_tests {
     }
 
     #[tokio::test]
+    async fn a_file_of_an_instance_that_ended_counts_until_it_is_closed() {
+        let mut wasi = Wasi::of_a_test();
+        let of_plugin = Arc::clone(&wasi.calls.open);
+        let (file, other_side) = slow_to_close();
+        wasi.add_file(file, Path::new("/dead/a.txt")).await;
+        drop(wasi);
+
+        tokio::time::sleep(AT_ONCE).await;
+        assert_eq!(of_plugin.available_permits(), OPEN_OF_ONE_PLUGIN - 1);
+        drop(other_side);
+        let all = u32::try_from(OPEN_OF_ONE_PLUGIN).unwrap();
+        let closed = tokio::time::timeout(SLOW / 2, of_plugin.acquire_many(all));
+        assert!(closed.await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_stream_closes_its_file_on_another_thread() {
-        let mut wasi = wasi();
+        let mut wasi = Wasi::of_a_test();
         let (file, _other_side) = slow_to_close();
-        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        let file = wasi.add_file(file, Path::new("/dead/a.txt")).await;
         let again = Resource::new_own(file.rep());
         let stream = wasi.append_via_stream(file).unwrap();
         HostDescriptor::drop(&mut wasi, again).unwrap();

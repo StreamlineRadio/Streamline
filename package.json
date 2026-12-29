@@ -5,22 +5,22 @@
 	"scripts": {
 		"dev": "tauri dev",
 		"tauri": "tauri",
-		"bindings": "cargo test -p streamline export_bindings",
-		"bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts",
+		"bindings": "cargo test -p streamline export_bindings && cargo test -p streamline-plugin-api export_interface_types",
+		"bindings:check": "pnpm bindings && git diff --exit-code -- apps/desktop/ui/src/lib/bindings.ts sdk/js/components/src/interfaces.ts",
 		"test-servers": "node scripts/test-servers.ts",
 		"test-servers:up": "node scripts/test-servers.ts up",
 		"test-servers:down": "node scripts/test-servers.ts down",
 		"compile": "pnpm -r --if-present compile",
 		"check": "pnpm -r --if-present check",
-		"lint": "prettier --check . && eslint *.ts && pnpm -r --parallel --if-present lint",
-		"lint:fix": "prettier --write . && eslint --fix *.ts && pnpm -r --parallel --if-present lint:fix",
+		"lint": "prettier --check . && eslint *.ts sdk/examples && pnpm -r --parallel --if-present lint",
+		"lint:fix": "prettier --write . && eslint --fix *.ts sdk/examples && pnpm -r --parallel --if-present lint:fix",
 		"test": "pnpm -r --if-present test",
 		"e2e": "pnpm --filter @streamline/desktop-e2e e2e",
 		"prepare": "husky"
 	},
 	"packageManager": "pnpm@11.9.0",
 	"lint-staged": {
-		"*.{ts,js}": [
+		"*.{ts,js,svelte}": [
 			"prettier --write",
 			"eslint --fix --quiet"
 		],

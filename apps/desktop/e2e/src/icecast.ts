@@ -90,9 +90,10 @@ export const killSource = async (icecast: Icecast, mount: string): Promise<void>
 	if (!response.ok) throw new Error(`Icecast answered ${response.status} to killing ${mount}`);
 };
 
-/** Listens to a mount and counts what comes in. Icecast ends the listening when the source goes. */
+/** Listens to a mount and keeps what comes in. Icecast ends the listening when the source goes. */
 export class Listener {
 	readonly #abort = new AbortController();
+	readonly #chunks: Uint8Array[] = [];
 	#bytes = 0;
 	#hasEnded = false;
 	#lastChunkAtMs = performance.now();
@@ -112,6 +113,11 @@ export class Listener {
 
 	get bytes(): number {
 		return this.#bytes;
+	}
+
+	/** All it has heard since it joined. */
+	get heard(): Uint8Array {
+		return Buffer.concat(this.#chunks);
 	}
 
 	/** Whether Icecast has hung up on this listener. */
@@ -137,6 +143,7 @@ export class Listener {
 				this.#longestGapMs = Math.max(this.#longestGapMs, now - this.#lastChunkAtMs);
 				this.#lastChunkAtMs = now;
 				this.#bytes += chunk.byteLength;
+				this.#chunks.push(chunk);
 			}
 		} catch {
 			// Icecast may reset the connection instead of closing it, which ends the listening too.

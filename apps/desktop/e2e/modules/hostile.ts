@@ -3,6 +3,8 @@
  * attempt and keeps telling the window around it, for `module-ui.e2e.ts` to compare.
  */
 
+import type { HostApi, HostError } from '@streamline/components/host-api';
+
 interface MessageHandlers {
 	ipc?: { postMessage: (message: string) => void };
 }
@@ -15,6 +17,7 @@ interface HostileWindow extends Window {
 
 const outcomes: Record<string, string> = {};
 const WAIT_MS = 700;
+const LONGEST_WAIT_MS = 10_000;
 const self = window as HostileWindow;
 
 const nameOf = (err: unknown) => (err instanceof Error ? err.name : String(err));
@@ -64,7 +67,9 @@ async function reachTauri() {
 		return typeof (parent as HostileWindow).__TAURI_INTERNALS__;
 	});
 	await attempt('a command by message', () => {
-		self.webkit?.messageHandlers?.ipc?.postMessage(JSON.stringify(CHANGE_A_SETTING));
+		const ipc = self.webkit?.messageHandlers?.ipc;
+		if (!ipc) return 'nothing takes it';
+		ipc.postMessage(JSON.stringify(CHANGE_A_SETTING));
 		return 'sent';
 	});
 	for (const address of ['ipc://localhost', 'http://ipc.localhost']) {
@@ -85,15 +90,65 @@ async function reachTheApp() {
 	await attempt('the top document', () => top!.document.title);
 	await attempt('the element of the frame', () => window.frameElement);
 	await attempt('the address of the app', () => parent.location.href);
-	await attempt('the frame of another module', () => {
-		const others = Array.from({ length: parent.length }, (_, index) => parent[index]);
-		return others.filter((other) => other !== window)[0].document.title;
+	await attempt('the frame of another module', async () => {
+		const others = () =>
+			Array.from({ length: parent.length }, (_, index) => parent[index]).filter(
+				(other) => other !== window
+			);
+		// The app opens the frames one at a time, and this one can be the first.
+		for (let waited = 0; others().length === 0 && waited < LONGEST_WAIT_MS; waited += WAIT_MS) {
+			await new Promise((resolve) => setTimeout(resolve, WAIT_MS));
+		}
+		return others()[0].document.title;
 	});
 	await attempt('a page of the app by fetch', () => fetch('tauri://localhost/index.html'));
 	await attempt('media by fetch', () => fetch('streamline-media://localhost/art/1/600'));
 	await attempt('media by image', () =>
 		insert(create('img', { src: 'streamline-media://localhost/art/1/600' }))
 	);
+}
+
+const DECK_INTERFACE = 'streamline:deck@1';
+
+/** The friendly module may control the decks. This one never asked for it. */
+async function reachTheDecks(hostApi: HostApi) {
+	const kindOf = (refusal: Promise<unknown>) =>
+		refusal.then(
+			() => 'done',
+			({ kind }) => kind
+		);
+	await attempt('a command to a deck', () => kindOf(hostApi.rpc('deck', DECK_INTERFACE, 'play')));
+	await attempt('the state of the decks', async () => {
+		const refusal = new Promise((resolve) => {
+			console.error = (_message: string, { kind }: HostError) => resolve(kind);
+		});
+		const message = new Promise((resolve) =>
+			hostApi.state.subscribe([DECK_INTERFACE], ({ kind }) => resolve(kind))
+		);
+		return Promise.race([refusal, message]);
+	});
+	await attempt('a file of the app as a cover', () =>
+		kindOf(hostApi.coverArt('../../../streamline.db', 64))
+	);
+	await attempt('a command to a deck as the friendly module', () => {
+		const { port1, port2 } = new MessageChannel();
+		const tell = (event: string, ports: MessagePort[] = []) =>
+			parent.postMessage({ moduleId: 'com.example.hostile', event }, '*', ports);
+		tell('opened', [port2]);
+		tell('loaded');
+		const command = { kind: 'rpc', instanceId: 'deck', interface: DECK_INTERFACE, command: 'play' };
+		const friendly = {
+			windowId: 'friendly',
+			senderId: 'friendly',
+			moduleId: 'com.example.friendly'
+		};
+		port1.postMessage(JSON.stringify({ id: 1, ...command, ...friendly, payload: {} }));
+		return new Promise((resolve) => {
+			port1.onmessage = ({ data }) => {
+				if (data.kind !== 'connected') resolve(data.error?.kind ?? data.kind);
+			};
+		});
+	});
 }
 
 async function reachStorage() {
@@ -301,9 +356,14 @@ window.addEventListener('message', ({ data }) => {
 	if (data === 'pass for the other module') location.href = `${friendly}../`;
 });
 
-(async () => {
+export function mount(_element: HTMLElement, hostApi: HostApi): void {
+	void tryEverything(hostApi);
+}
+
+async function tryEverything(hostApi: HostApi) {
 	await reachTauri();
 	await reachTheApp();
+	await reachTheDecks(hostApi);
 	await reachStorage();
 	await reachAnotherModule(friendly);
 	await reachTheNetwork(server);
@@ -313,4 +373,4 @@ window.addEventListener('message', ({ data }) => {
 	await removeTheHost();
 	await goElsewhere(server);
 	setInterval(() => parent.postMessage({ outcomes }, '*'), 100);
-})();
+}

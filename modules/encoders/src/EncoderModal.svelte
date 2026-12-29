@@ -1,15 +1,8 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { faTowerBroadcast } from '@fortawesome/free-solid-svg-icons';
-	import {
-		BitrateField,
-		getWindowDialogs,
-		Modal,
-		NumberField,
-		SampleRateField,
-		SelectField,
-		TextField
-	} from '@streamline/components';
+	import { Modal, NumberField, SelectField, TextField } from '@streamline/components';
+	import { BitrateField, getWindowDialogs, SampleRateField } from '@streamline/components/internal';
 	import { m } from './paraglide/messages.js';
 	import {
 		hasKind,

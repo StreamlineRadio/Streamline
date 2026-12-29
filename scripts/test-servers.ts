@@ -7,6 +7,15 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT_COMPOSE_PORTS = [8000, 9000, 9001];
 const ICECAST_SOURCE_PASSWORD = 'hackme';
+const SHOUTCAST_PASSWORD = 'hackme';
+const SHOUTCAST_ADMIN_PASSWORD = 'hackmeadmin';
+const SERVICES = ['icecast', 'shoutcast'];
+
+/** The host ports. Shoutcast takes its sources on the port after the one for listeners. */
+interface Ports {
+	icecast: number;
+	shoutcast: number;
+}
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const composeFile = path.join(repoRoot, 'dev', 'docker-compose.test.yml');
@@ -15,16 +24,25 @@ const envPath = path.join(repoRoot, 'dev', '.test-servers.env');
 export const projectName = (checkoutPath: string): string =>
 	`streamline-test-${createHash('sha256').update(checkoutPath).digest('hex').slice(0, 8)}`;
 
-const osFreePort = (): Promise<number> =>
+/** Binds the port, or any free one for 0, and gives the port it got. */
+const bindPort = (port: number): Promise<number> =>
 	new Promise((resolve, reject) => {
 		const server = createServer();
 		server.once('error', reject);
-		server.listen(0, '127.0.0.1', () => {
+		server.listen(port, '127.0.0.1', () => {
 			const address = server.address();
-			const port = typeof address === 'object' && address ? address.port : 0;
-			server.close(() => resolve(port));
+			const boundPort = typeof address === 'object' && address ? address.port : 0;
+			server.close(() => resolve(boundPort));
 		});
 	});
+
+const osFreePort = (): Promise<number> => bindPort(0);
+
+const portIsFree = (port: number): Promise<boolean> =>
+	bindPort(port).then(
+		() => true,
+		() => false
+	);
 
 export const freePort = async (nextPort: () => Promise<number> = osFreePort): Promise<number> => {
 	for (;;) {
@@ -33,14 +51,37 @@ export const freePort = async (nextPort: () => Promise<number> = osFreePort): Pr
 	}
 };
 
-export const envFileContents = (project: string, icecastPort: number): string =>
-	[
-		`COMPOSE_PROJECT_NAME=${project}`,
-		`ICECAST_PORT=${icecastPort}`,
-		`ICECAST_SOURCE_PASSWORD=${ICECAST_SOURCE_PASSWORD}`,
-		`ICECAST_URL=http://127.0.0.1:${icecastPort}`,
-		''
-	].join('\n');
+/** The first of two free ports in a row. */
+export const freePortPair = async (
+	nextPort: () => Promise<number> = osFreePort,
+	isFree: (port: number) => Promise<boolean> = portIsFree
+): Promise<number> => {
+	for (;;) {
+		const port = await freePort(nextPort);
+		const secondPort = port + 1;
+		if (secondPort > 65535 || ROOT_COMPOSE_PORTS.includes(secondPort)) continue;
+		if (await isFree(secondPort)) return port;
+	}
+};
+
+const composeVariables = (ports: Ports): Record<string, string> => ({
+	ICECAST_PORT: String(ports.icecast),
+	SHOUTCAST_PORT: String(ports.shoutcast),
+	SHOUTCAST_SOURCE_PORT: String(ports.shoutcast + 1)
+});
+
+export const envFileContents = (project: string, ports: Ports): string =>
+	Object.entries({
+		COMPOSE_PROJECT_NAME: project,
+		...composeVariables(ports),
+		ICECAST_SOURCE_PASSWORD,
+		ICECAST_URL: `http://127.0.0.1:${ports.icecast}`,
+		SHOUTCAST_PASSWORD,
+		SHOUTCAST_ADMIN_PASSWORD,
+		SHOUTCAST_URL: `http://127.0.0.1:${ports.shoutcast}`
+	})
+		.map(([key, value]) => `${key}=${value}\n`)
+		.join('');
 
 export const parseEnvFile = (text: string): Record<string, string> =>
 	Object.fromEntries(
@@ -57,66 +98,86 @@ export const parseEnvFile = (text: string): Record<string, string> =>
 const readEnvFile = (): Record<string, string> | undefined =>
 	existsSync(envPath) ? parseEnvFile(readFileSync(envPath, 'utf8')) : undefined;
 
-const compose = (project: string, icecastPort: number, args: string[], quiet = false) =>
+const compose = (project: string, ports: Ports, args: string[], quiet = false) =>
 	spawnSync('docker', ['compose', '--project-name', project, '--file', composeFile, ...args], {
-		env: { ...process.env, ICECAST_PORT: String(icecastPort) },
+		env: { ...process.env, ...composeVariables(ports) },
 		encoding: 'utf8',
 		stdio: quiet ? 'pipe' : 'inherit'
 	});
 
-const isRunning = (project: string, icecastPort: number): boolean => {
-	const psResult = compose(project, icecastPort, ['ps', '--quiet'], true);
-	return psResult.status === 0 && psResult.stdout.trim() !== '';
+/** The ports in the env file, or 0 where it has none. */
+const knownPorts = (): Ports => {
+	const env = readEnvFile();
+	return {
+		icecast: Number(env?.ICECAST_PORT ?? 0),
+		shoutcast: Number(env?.SHOUTCAST_PORT ?? 0)
+	};
 };
 
-const printUrls = (env: Record<string, string>) => {
-	console.log(`Icecast: ${env.ICECAST_URL} (source password: ${env.ICECAST_SOURCE_PASSWORD})`);
+const runningServices = (project: string): string[] => {
+	const psResult = compose(project, knownPorts(), ['ps', '--services'], true);
+	return psResult.status === 0 ? psResult.stdout.split('\n').filter(Boolean) : [];
 };
 
-const up = async (project: string) => {
-	const existing = readEnvFile();
-	const icecastPort =
-		existing && isRunning(project, Number(existing.ICECAST_PORT))
-			? Number(existing.ICECAST_PORT)
-			: await freePort();
-	const contents = envFileContents(project, icecastPort);
-	writeFileSync(envPath, contents);
-	const upResult = compose(project, icecastPort, ['up', '--detach', '--wait']);
+const printUrls = (services: string[]) => {
+	const env = readEnvFile() ?? {};
+	if (services.includes('icecast')) {
+		console.log(`Icecast: ${env.ICECAST_URL} (source password: ${env.ICECAST_SOURCE_PASSWORD})`);
+	}
+	if (services.includes('shoutcast')) {
+		console.log(
+			`Shoutcast: ${env.SHOUTCAST_URL} (source port: ${env.SHOUTCAST_SOURCE_PORT}, password: ${env.SHOUTCAST_PASSWORD}, admin password: ${env.SHOUTCAST_ADMIN_PASSWORD})`
+		);
+	}
+};
+
+/** Starts the services, or all of them when none is named. Those that run keep their ports. */
+const up = async (project: string, services: string[]) => {
+	const running = runningServices(project);
+	const known = knownPorts();
+	const ports: Ports = {
+		icecast: running.includes('icecast') ? known.icecast : await freePort(),
+		shoutcast: running.includes('shoutcast') ? known.shoutcast : await freePortPair()
+	};
+	writeFileSync(envPath, envFileContents(project, ports));
+	const upResult = compose(project, ports, ['up', '--detach', '--wait', ...services]);
 	if (upResult.status !== 0) process.exit(upResult.status ?? 1);
-	printUrls(parseEnvFile(contents));
+	printUrls(runningServices(project));
 };
 
 const down = (project: string) => {
-	const icecastPort = Number(readEnvFile()?.ICECAST_PORT ?? 0);
-	const downResult = compose(project, icecastPort, ['down', '--volumes', '--remove-orphans']);
+	const downResult = compose(project, knownPorts(), ['down', '--volumes', '--remove-orphans']);
 	rmSync(envPath, { force: true });
 	if (downResult.status !== 0) process.exit(downResult.status ?? 1);
 };
 
 const status = (project: string) => {
-	const env = readEnvFile();
-	if (!env || !isRunning(project, Number(env.ICECAST_PORT))) {
+	const running = runningServices(project);
+	if (running.length === 0) {
 		console.log(`Test servers are down (project ${project}).`);
 		return;
 	}
 	console.log(`Test servers are up (project ${project}).`);
-	printUrls(env);
+	printUrls(running);
 };
 
 const printEnv = () => {
 	if (existsSync(envPath)) process.stdout.write(readFileSync(envPath, 'utf8'));
 };
 
-const main = async (command: string | undefined) => {
+const main = async (command: string | undefined, services: string[]) => {
 	const project = projectName(repoRoot);
-	if (command === 'up') await up(project);
+	const isKnown = (service: string) => SERVICES.includes(service);
+	if (command === 'up' && services.every(isKnown)) await up(project, services);
 	else if (command === 'down') down(project);
 	else if (command === 'status') status(project);
 	else if (command === 'env') printEnv();
 	else {
-		console.error('Usage: node scripts/test-servers.ts <up|down|status|env>');
+		console.error('Usage: node scripts/test-servers.ts <up [icecast] [shoutcast]|down|status|env>');
 		process.exit(2);
 	}
 };
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv[2]);
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+	await main(process.argv[2], process.argv.slice(3));
+}

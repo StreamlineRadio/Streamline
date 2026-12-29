@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { envFileContents, freePort, parseEnvFile, projectName } from './test-servers.ts';
+import {
+	envFileContents,
+	freePort,
+	freePortPair,
+	parseEnvFile,
+	projectName
+} from './test-servers.ts';
 
 describe('projectName', () => {
 	it('is streamline-test- plus 8 hex characters of the checkout path', () => {
@@ -21,14 +27,43 @@ describe('freePort', () => {
 	});
 });
 
+describe('freePortPair', () => {
+	it('skips a pair with a port of the root compose file', async () => {
+		const offered = [7999, 8000, 8999, 9000, 9001, 41234];
+		const port = await freePortPair(
+			async () => offered.shift() as number,
+			async () => true
+		);
+		assert.equal(port, 41234);
+	});
+
+	it('skips a pair whose second port is taken or does not exist', async () => {
+		const offered = [41234, 65535, 51234];
+		const port = await freePortPair(
+			async () => offered.shift() as number,
+			async (candidate) => candidate !== 41235
+		);
+		assert.equal(port, 51234);
+	});
+
+	it('finds a pair on this machine', async () => {
+		assert.ok((await freePortPair()) > 0);
+	});
+});
+
 describe('env file', () => {
-	it('round-trips the project and the Icecast details', () => {
-		const text = envFileContents('streamline-test-0123abcd', 41234);
+	it('round-trips the project and the details of both servers', () => {
+		const text = envFileContents('streamline-test-0123abcd', { icecast: 41234, shoutcast: 51234 });
 		assert.deepEqual(parseEnvFile(text), {
 			COMPOSE_PROJECT_NAME: 'streamline-test-0123abcd',
 			ICECAST_PORT: '41234',
 			ICECAST_SOURCE_PASSWORD: 'hackme',
-			ICECAST_URL: 'http://127.0.0.1:41234'
+			ICECAST_URL: 'http://127.0.0.1:41234',
+			SHOUTCAST_PORT: '51234',
+			SHOUTCAST_SOURCE_PORT: '51235',
+			SHOUTCAST_PASSWORD: 'hackme',
+			SHOUTCAST_ADMIN_PASSWORD: 'hackmeadmin',
+			SHOUTCAST_URL: 'http://127.0.0.1:51234'
 		});
 	});
 

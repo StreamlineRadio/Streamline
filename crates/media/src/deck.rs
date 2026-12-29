@@ -387,6 +387,8 @@ impl DeckOutput {
     /// is paused: a load or seek only becomes ready once the old audio is gone. `read` does it
     /// while the deck plays, with a fade.
     pub fn sync(&mut self) {
+        // Nothing waits for audio any more. The last block before the pause can have come up short.
+        self.shared.starved.store(false, Ordering::Relaxed);
         if let Some(flush) = self.flush_requested() {
             self.flush(flush);
         }
@@ -399,19 +401,23 @@ impl DeckOutput {
     /// ready.
     pub fn read(&mut self, out: &mut [f32]) -> usize {
         let wanted = out.len() / 2;
+        let mut switches = self.shared.switching.load(Ordering::Acquire);
         let mut faded = 0;
         if let Some(flush) = self.flush_requested() {
             faded = self.fade_out(&mut out[..2 * wanted]);
             self.flush(flush);
             self.fade_in_left = FADE_FRAMES;
+            switches = true;
         }
         let (read, _) = self.ring.pop_partial_slice(&mut out[2 * faded..2 * wanted]);
         let frames = read.len() / 2;
         self.fade_in(&mut out[2 * faded..2 * (faded + frames)]);
         self.position += frames as u64;
-        // While the ring switches to new audio, a short read isn't buffering. `at_end` is read
-        // first: the deck's thread sets `switching` before it clears `at_end`.
+        // While the ring switches to new audio, a short read isn't buffering. The switch can also
+        // end between taking the audio and here. `at_end` is read before `switching`: the deck's
+        // thread sets `switching` before it clears `at_end`.
         let starved = faded + frames < wanted
+            && !switches
             && !self.shared.at_end.load(Ordering::Acquire)
             && !self.shared.switching.load(Ordering::Acquire);
         self.shared.starved.store(starved, Ordering::Relaxed);
@@ -1652,6 +1658,52 @@ mod tests {
             output.read(&mut second);
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(!deck.is_buffering());
+    }
+
+    /// The read that is busy while the new audio comes in has none yet, and then finds the switch
+    /// done.
+    #[test]
+    fn a_seek_never_counts_as_buffering() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut block = [0.0; 2 * 16];
+
+        for seek in 0..200 {
+            let before = output.switches();
+            deck.seek(Duration::ZERO, SeekMode::Exact);
+            wait_until(|| !deck.is_ready(), "the seek did not start");
+            while output.switches() == before {
+                output.read(&mut block);
+                assert!(!output.is_starved(), "at the switch of seek {seek}");
+            }
+            while output.read(&mut block) == 0 {
+                assert!(!output.is_starved(), "after the switch of seek {seek}");
+            }
+            next_event(&deck, &mut output);
+        }
+    }
+
+    #[test]
+    fn a_deck_that_stops_while_it_buffers_no_longer_says_so_also_not_of_the_next_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let slow = fixture_copy(directory.path(), "wav.wav", "slow.wav");
+        let next = fixture_copy(directory.path(), "flac.flac", "next.flac");
+        let (deck, mut output) = deck_with_slow_files(Duration::from_millis(5));
+        deck.load(&slow);
+        next_event(&deck, &mut output);
+        output.read(&mut vec![0.0; 2 * 48_000]);
+        assert!(deck.is_buffering());
+
+        output.sync();
+        assert!(!deck.is_buffering());
+
+        deck.load(&next);
+        next_event(&deck, &mut output);
+        assert!(deck.is_ready());
         assert!(!deck.is_buffering());
     }
 

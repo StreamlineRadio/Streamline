@@ -1,4 +1,4 @@
-import { elementUnderToasts } from '@streamline/components';
+import { elementUnderToasts } from '@streamline/components/internal';
 import type { Position } from './types';
 
 /** Where dragged songs land: at a line of a list, or at its bottom for `null`. */

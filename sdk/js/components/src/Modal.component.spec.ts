@@ -55,6 +55,18 @@ describe('Modal', () => {
 		expect(getByText('SETTINGS')).toBeTruthy();
 	});
 
+	it('cuts a long eyebrow off on one line, and tells all of it in a tooltip', () => {
+		const eyebrow = 'W'.repeat(100);
+		const { getByText } = render(Modal, {
+			title: 'T',
+			eyebrow,
+			onClose: vi.fn(),
+			children: childrenSnippet
+		});
+		expect(getByText(eyebrow).classList).toContain('truncate');
+		expect(getByText(eyebrow).title).toBe(eyebrow);
+	});
+
 	it('renders actions snippet when provided', () => {
 		const { getByText } = render(Modal, {
 			title: 'T',

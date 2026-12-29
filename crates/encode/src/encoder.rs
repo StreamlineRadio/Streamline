@@ -2,15 +2,18 @@
 
 use std::any::Any;
 use std::io;
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::byte_ring::ByteRing;
+use crate::byte_ring::{ByteRing, Chunk, FileEnd};
 use crate::convert::{Converter, PcmFormat};
+use crate::ogg_pages;
 use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
+use crate::stream_tags::StreamTags;
 
 /// The sample rate of the audio an encoder takes in: the engine's internal rate.
 pub const INPUT_SAMPLE_RATE: u32 = 48_000;
@@ -31,16 +34,39 @@ pub trait Codec: Send {
     /// it before every call to [`Codec::encode`].
     fn pcm_format(&self) -> PcmFormat;
 
-    /// The configured bitrate. Sizes the byte ring and shows in the status.
+    /// The configured bitrate, or the highest one for a codec that has none to configure. Sizes the
+    /// byte ring and shows in the status.
     fn bitrate_kbps(&self) -> u32;
 
     /// Encodes `pcm` and appends the output to `out`. The output of a call is whole frames of the
-    /// codec's format, so a chunk starts where a decoder can start. A codec that has only part of
-    /// a frame holds it back until the next call or [`Codec::finish`].
+    /// codec's format, so a chunk starts where a decoder can start. For Ogg it is whole pages. For
+    /// Ogg and FLAC a decoder needs [`Codec::stream_headers`] too. A codec that has only part of a
+    /// frame or page holds it back until the next call or [`Codec::finish`].
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError>;
+
+    /// Ends the logical stream with the audio so far, and starts one with `tags` for the audio that
+    /// comes next: a chained Ogg stream, where the audio plays on without a gap. The change comes
+    /// with that audio. When none comes before [`Codec::finish`], no stream starts.
+    ///
+    /// The codecs that don't write Ogg do nothing: their titles go to the server on their own.
+    fn start_stream(&mut self, _tags: StreamTags) {}
+
+    /// The header pages of the Ogg stream that the next output goes on with, or the header of the
+    /// FLAC file. A sink that starts there can't play it without them. `None` when the next output
+    /// starts with headers of its own, and for the codecs that don't write any.
+    fn stream_headers(&self) -> Option<Arc<[u8]>> {
+        None
+    }
 
     /// Flushes what the codec still holds when the encoder stops.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError>;
+
+    /// The header with what is only known after [`Codec::finish`], like the length of the audio. It
+    /// goes over the first bytes of a file with all of the output, see
+    /// [`ByteReader::final_header`]. `None` for the codecs that have nothing to add.
+    fn final_header(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// A codec failure. It stops the encoder.
@@ -84,10 +110,29 @@ pub struct EncoderStatus {
     pub last_error: Option<CodecError>,
 }
 
+/// When an encoder ends a file and starts the next one. The last sample of a file is followed by the
+/// first one of the next. Without a limit there is one file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rotation {
+    /// The length of a file, in audio.
+    pub every: Option<Duration>,
+    /// The most bytes in a file. It has to leave room for more than a second at the bitrate of the
+    /// codec: the encoder ends a file that has less than that left.
+    pub max_bytes: Option<u64>,
+}
+
+/// Makes the codec of each file. They all have to take the same [`PcmFormat`].
+pub type MakeCodec = Box<dyn FnMut() -> Result<Box<dyn Codec>, CodecError> + Send>;
+
+/// The tags of the logical stream the encoder thread has to start. Neither side is a real-time
+/// thread, so a short lock is fine.
+type NextTags = Arc<Mutex<Option<StreamTags>>>;
+
 /// A running encoder. Dropping it stops the thread: the encoder encodes what is already in the
 /// PCM ring, flushes the codec and sends a last status.
 pub struct Encoder {
     stop: Arc<AtomicBool>,
+    next_tags: NextTags,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -98,6 +143,34 @@ impl Encoder {
     /// rejected with [`io::ErrorKind::InvalidInput`].
     pub fn start(
         codec: Box<dyn Codec>,
+        on_status: impl FnMut(EncoderStatus) + Send + 'static,
+    ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        Self::start_with(codec, None, on_status)
+    }
+
+    /// Like [`Encoder::start`], for files: the output of every codec is one. The [`ByteReader`]
+    /// goes from file to file with [`ByteReader::next_file`].
+    pub fn start_files(
+        mut make_codec: MakeCodec,
+        rotation: Rotation,
+        on_status: impl FnMut(EncoderStatus) + Send + 'static,
+    ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        let codec = make_codec().map_err(io::Error::other)?;
+        let format = codec.pcm_format();
+        let next_files = NextFiles {
+            make_codec,
+            max_samples: rotation.every.map(|every| {
+                let frames = (every.as_secs_f64() * f64::from(format.sample_rate)).round();
+                (frames as u64).max(1) * format.channels as u64
+            }),
+            max_bytes: rotation.max_bytes,
+        };
+        Self::start_with(codec, Some(next_files), on_status)
+    }
+
+    fn start_with(
+        codec: Box<dyn Codec>,
+        next_files: Option<NextFiles>,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
     ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
         if codec.bitrate_kbps() == 0 {
@@ -116,12 +189,17 @@ impl Encoder {
             listeners: AtomicU32::new(LISTENERS_UNKNOWN),
             buffering_events: AtomicU64::new(0),
         });
+        let next_tags = NextTags::default();
         let worker = Worker {
             codec,
             converter,
             converted: Vec::new(),
             input,
             output: Arc::clone(&output),
+            next_tags: Arc::clone(&next_tags),
+            tags: None,
+            next_files,
+            file: File::default(),
             frames: 0,
             bytes: 0,
         };
@@ -132,10 +210,31 @@ impl Encoder {
             .spawn(move || worker.run(&thread_stop, on_status))?;
         let encoder = Encoder {
             stop,
+            next_tags,
             thread: Some(thread),
         };
-        Ok((encoder, writer, ByteReader { output }))
+        let reader = ByteReader {
+            output,
+            file: 0,
+            file_end: None,
+            sink_is_in: None,
+            sink_bytes: 0,
+            renumbered: None,
+            streams_renumbered: 0,
+        };
+        Ok((encoder, writer, reader))
     }
+
+    /// Starts a new logical stream with `tags`, see [`Codec::start_stream`]. It starts with the
+    /// audio that the encoder thread takes from the ring next. Of the tags that come before that,
+    /// the newest count.
+    pub fn start_stream(&self, tags: StreamTags) {
+        *lock(&self.next_tags) = Some(tags);
+    }
+}
+
+fn lock(next_tags: &NextTags) -> MutexGuard<'_, Option<StreamTags>> {
+    next_tags.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Encoder {
@@ -150,19 +249,97 @@ impl Drop for Encoder {
 /// The output of an encoder, for the stream task or file writer.
 pub struct ByteReader {
     output: Arc<Output>,
+    /// The file that the sink is at.
+    file: u64,
+    /// The end of that file, once the sink has its last chunk.
+    file_end: Option<FileEnd>,
+    /// The headers of the Ogg stream or the FLAC file that the sink has the start of.
+    sink_is_in: Option<Arc<[u8]>>,
+    /// How much of the file the sink has.
+    sink_bytes: u64,
+    /// The serial number of an Ogg stream in the ring, and the one that the sink gets for it.
+    renumbered: Option<(u32, u32)>,
+    streams_renumbered: u32,
 }
 
 impl ByteReader {
-    /// The oldest chunk of encoded bytes, if any.
+    /// The oldest chunk of encoded bytes, if any. The chunks of the next file wait for
+    /// [`ByteReader::next_file`].
+    ///
+    /// It can be in the middle of an Ogg stream or a FLAC file whose headers the sink doesn't have,
+    /// because it starts over or because the ring was full and dropped them. Then the headers come
+    /// first. What is left of an Ogg stream gets another serial number, which makes it a new
+    /// logical stream: a listener may have heard the old one.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        self.output.bytes.pop()
+        let Chunk {
+            mut bytes,
+            starts_in,
+            ends_in,
+            file_end,
+            ..
+        } = self.output.bytes.pop(self.file)?;
+        self.file_end = file_end;
+        if bytes.is_empty() {
+            return None;
+        }
+        self.sink_bytes += bytes.len() as u64;
+        if let Some(headers) = starts_in
+            && !self
+                .sink_is_in
+                .as_ref()
+                .is_some_and(|sink_is_in| Arc::ptr_eq(sink_is_in, &headers))
+        {
+            bytes.splice(..0, headers.iter().copied());
+            if ogg_pages::are_pages(&headers) {
+                let serial = ogg_pages::serial(&headers);
+                self.streams_renumbered += 1;
+                self.renumbered = Some((serial, serial.wrapping_add(self.streams_renumbered)));
+            }
+        }
+        if let Some((serial, new_serial)) = self.renumbered {
+            ogg_pages::renumber(&mut bytes, serial, new_serial);
+        }
+        self.sink_is_in = ends_in;
+        Some(bytes)
     }
 
-    /// Drops the oldest chunks until at most `keep_bytes` are left, and returns how many bytes
-    /// that was. Unlike an overflow of the ring, this isn't counted in [`Dropouts::net`]: the
-    /// caller owns the reason, like a gap while the stream was down.
-    pub fn trim_to(&mut self, keep_bytes: usize) -> usize {
+    /// Goes on with the next file, once [`ByteReader::pop`] has given all of this one and the encoder
+    /// has output for the next. Returns whether it did. Get [`ByteReader::final_header`] first. A
+    /// file that the ring dropped all of is skipped.
+    pub fn next_file(&mut self) -> bool {
+        match self.output.bytes.oldest_file() {
+            Some(file) if file > self.file => {
+                self.file = file;
+                self.file_end = None;
+                self.sink_is_in = None;
+                self.sink_bytes = 0;
+                self.renumbered = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// For a sink that starts from nothing, like a new connection. Drops the oldest chunks until at
+    /// most `keep_bytes` are left, and returns how many bytes that was. Unlike an overflow of the
+    /// ring, this isn't counted in [`Dropouts::net`]: the caller owns the reason, like a gap while
+    /// the stream was down.
+    pub fn start_over(&mut self, keep_bytes: usize) -> usize {
+        self.sink_is_in = None;
+        self.sink_bytes = 0;
         self.output.bytes.trim_to(keep_bytes)
+    }
+
+    /// What a file writer puts over the first bytes of the file when it is complete: a header of
+    /// the same size, with what only the end could tell, see [`Codec::final_header`]. It is there
+    /// once the encoder is done with the file and [`ByteReader::pop`] has given its last chunk.
+    ///
+    /// It is an extra. A file plays without it, so a sink that can't go back leaves it out. It is
+    /// `None` when the codec has none, when the encoder failed, and when the sink doesn't have all
+    /// of the output, because the ring was full or it started over halfway: then it would be wrong.
+    pub fn final_header(&self) -> Option<&[u8]> {
+        let file_end = self.file_end.as_ref()?;
+        (file_end.bytes == self.sink_bytes).then_some(&file_end.final_header)
     }
 
     /// How many bytes a second of audio takes at the codec's configured bitrate.
@@ -171,7 +348,7 @@ impl ByteReader {
     }
 
     /// Bytes the ring has dropped because it was full, since the encoder started. Bytes that
-    /// [`ByteReader::trim_to`] dropped are not in it.
+    /// [`ByteReader::start_over`] dropped are not in it.
     pub fn dropped_bytes(&self) -> u64 {
         self.output.bytes.dropped()
     }
@@ -210,7 +387,29 @@ struct Worker {
     converted: Vec<f32>,
     input: PcmReader,
     output: Arc<Output>,
+    next_tags: NextTags,
+    /// The tags of the logical stream that the codec is in. The next file starts with them.
+    tags: Option<StreamTags>,
+    /// `None` when there is only one file, or a stream.
+    next_files: Option<NextFiles>,
+    file: File,
     frames: u64,
+    bytes: u64,
+}
+
+struct NextFiles {
+    make_codec: MakeCodec,
+    /// Samples in the format of the codec, of all channels together.
+    max_samples: Option<u64>,
+    max_bytes: Option<u64>,
+}
+
+/// The file that the encoder is at.
+#[derive(Default)]
+struct File {
+    /// Counted from 0.
+    index: u64,
+    samples: u64,
     bytes: u64,
 }
 
@@ -257,6 +456,10 @@ impl Worker {
     }
 
     fn encode(&mut self, pcm: &[f32]) -> Result<(), CodecError> {
+        if let Some(tags) = lock(&self.next_tags).take() {
+            self.codec.start_stream(tags.clone());
+            self.tags = Some(tags);
+        }
         self.converted.clear();
         self.converter.convert(pcm, &mut self.converted);
         self.encode_converted()?;
@@ -265,11 +468,63 @@ impl Worker {
     }
 
     fn encode_converted(&mut self) -> Result<(), CodecError> {
-        if !self.converted.is_empty() {
-            let mut chunk = Vec::new();
-            self.codec.encode(&self.converted, &mut chunk)?;
-            self.push(chunk);
+        let converted = mem::take(&mut self.converted);
+        let mut rest = converted.as_slice();
+        while !rest.is_empty() {
+            if self.room_in_file() == 0 {
+                self.start_next_file()?;
+            }
+            let room = usize::try_from(self.room_in_file()).unwrap_or(usize::MAX);
+            let (pcm, later) = rest.split_at(room.min(rest.len()));
+            let mut bytes = Vec::new();
+            let starts_in = self.codec.stream_headers();
+            self.codec.encode(pcm, &mut bytes)?;
+            self.push(bytes, starts_in, false);
+            self.file.samples += pcm.len() as u64;
+            rest = later;
         }
+        self.converted = converted;
+        Ok(())
+    }
+
+    /// How many samples still go in the file. There is always room for the first.
+    fn room_in_file(&self) -> u64 {
+        let Some(next_files) = &self.next_files else {
+            return u64::MAX;
+        };
+        // What the codec makes of the next samples is only known afterwards, and it holds some back.
+        let next_bytes = self.output.bytes_per_second as u64;
+        let is_full = next_files
+            .max_bytes
+            .is_some_and(|max_bytes| self.file.bytes + next_bytes > max_bytes);
+        if is_full && self.file.samples > 0 {
+            return 0;
+        }
+        next_files
+            .max_samples
+            .map_or(u64::MAX, |max_samples| max_samples - self.file.samples)
+    }
+
+    fn start_next_file(&mut self) -> Result<(), CodecError> {
+        self.finish_file()?;
+        if let Some(next_files) = &mut self.next_files {
+            self.codec = (next_files.make_codec)()?;
+        }
+        if let Some(tags) = &self.tags {
+            self.codec.start_stream(tags.clone());
+        }
+        self.file = File {
+            index: self.file.index + 1,
+            ..File::default()
+        };
+        Ok(())
+    }
+
+    fn finish_file(&mut self) -> Result<(), CodecError> {
+        let mut bytes = Vec::new();
+        let starts_in = self.codec.stream_headers();
+        self.codec.finish(&mut bytes)?;
+        self.push(bytes, starts_in, true);
         Ok(())
     }
 
@@ -285,16 +540,29 @@ impl Worker {
         self.converted.clear();
         self.converter.finish(&mut self.converted);
         self.encode_converted()?;
-        let mut chunk = Vec::new();
-        self.codec.finish(&mut chunk)?;
-        self.push(chunk);
-        Ok(())
+        self.finish_file()
     }
 
-    fn push(&mut self, chunk: Vec<u8>) {
-        if !chunk.is_empty() {
-            self.bytes += chunk.len() as u64;
-            self.output.bytes.push(chunk);
+    fn push(&mut self, bytes: Vec<u8>, starts_in: Option<Arc<[u8]>>, ends_file: bool) {
+        self.bytes += bytes.len() as u64;
+        self.file.bytes += bytes.len() as u64;
+        let final_header = if ends_file {
+            self.codec.final_header()
+        } else {
+            None
+        };
+        let file_end = final_header.map(|final_header| FileEnd {
+            final_header,
+            bytes: self.file.bytes,
+        });
+        if !bytes.is_empty() || file_end.is_some() {
+            self.output.bytes.push(Chunk {
+                bytes,
+                starts_in,
+                ends_in: self.codec.stream_headers(),
+                file: self.file.index,
+                file_end,
+            });
         }
     }
 

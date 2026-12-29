@@ -68,7 +68,7 @@ pub(crate) enum MergedSubfolder {
     Merged(MergedFolder),
 }
 
-/// The songs that a folder came back without, as they were removed or moved away since it merged.
+/// The songs that a folder came back without, as they left the library since it merged.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MissingSongs {
     pub folder_name: String,
@@ -252,7 +252,7 @@ mod tests {
 
     use crate::OnNameClash::{Merge, Number, Refuse};
     use crate::testing::TestLibrary;
-    use crate::{FolderLine, MissingSongs, SortDirection, SortField, Spot, Transfer};
+    use crate::{FolderLine, MissingSongs, SortDirection, SortField};
 
     /// The line above the folder, or below the last one for `None`.
     fn line(before_folder_id: Option<&String>) -> Option<FolderLine> {
@@ -529,33 +529,18 @@ mod tests {
         test.library
             .rename_folder(&shows.show, "Shows", Refuse)
             .unwrap();
-        let first = test.entry_ids_of(&shows.show)[0];
-        test.library.remove_entries(&shows.show, &[first]).unwrap();
+        test.library
+            .remove_from_library(&shows.songs[1..2])
+            .unwrap();
         test.library.undo_folders().unwrap();
 
-        assert_eq!(test.paths_of(&shows.show), ["/m/b.mp3", "/m/d.mp3"]);
+        assert_eq!(test.paths_of(&shows.show), ["/m/a.mp3", "/m/d.mp3"]);
         assert_eq!(level(&test, Some(&shows.show)), ["Jingles", "Ads", "New"]);
         assert_eq!(level(&test, None), ["Rock", "Shows", "Zouk", "Old"]);
         assert_eq!(test.entry_ids_of(&shows.old_show), old_show);
         assert_eq!(level(&test, Some(&shows.old_show)), ["News", "jingles"]);
         assert_eq!(test.paths_of(&shows.old_jingles), ["/m/f.mp3"]);
         assert_eq!(level(&test, Some(&shows.old)), ["First", "show", "Last"]);
-    }
-
-    #[test]
-    fn songs_of_the_merged_folder_that_moved_within_it_still_split() {
-        let test = TestLibrary::new();
-        let shows = shows(&test);
-        let before = everything(&test);
-        shows.merge(&test);
-        let last = *test.entry_ids_of(&shows.show).last().unwrap();
-
-        test.library
-            .move_entries(&shows.show, &[last], &shows.show, 0)
-            .unwrap();
-        test.library.undo_folders().unwrap();
-
-        assert_eq!(everything(&test), before);
     }
 
     /// Merges, lets `change` change the library, and expects Undo to be refused for `problem`.
@@ -569,25 +554,13 @@ mod tests {
 
     #[test]
     fn a_merge_that_lost_songs_splits_without_them_and_says_how_many() {
-        let last = |test: &TestLibrary, folder_id: &str| {
-            vec![*test.entry_ids_of(folder_id).last().unwrap()]
-        };
         let test = TestLibrary::new();
         let shows = shows(&test);
-        let old_show = test.entry_ids_of(&shows.old_show);
         shows.merge(&test);
 
-        let removed = last(&test, &shows.show);
-        test.library.remove_entries(&shows.show, &removed).unwrap();
-        let moved = last(&test, &shows.jingles);
+        // e is in Old/show twice, and f in its subfolder.
         test.library
-            .transfer_entries(
-                &shows.jingles,
-                &moved,
-                &shows.rock,
-                Spot::Bottom,
-                Transfer::Move,
-            )
+            .remove_from_library(&shows.songs[4..6])
             .unwrap();
         let missing = test.library.undo_folders().unwrap();
 
@@ -595,30 +568,13 @@ mod tests {
             missing,
             Some(MissingSongs {
                 folder_name: "show".to_owned(),
-                count: 2
+                count: 3
             })
         );
-        assert_eq!(test.entry_ids_of(&shows.old_show), old_show[..2]);
-        assert_eq!(test.paths_of(&shows.show), ["/m/a.mp3", "/m/b.mp3"]);
-        assert_eq!(test.paths_of(&shows.old_jingles), Vec::<String>::new());
-        assert_eq!(test.paths_of(&shows.rock), ["/m/f.mp3"]);
-        assert_eq!(level(&test, Some(&shows.old)), ["First", "show", "Last"]);
-    }
-
-    #[test]
-    fn a_song_that_left_the_library_since_the_merge_stays_away() {
-        let test = TestLibrary::new();
-        let shows = shows(&test);
-        shows.merge(&test);
-
-        test.library
-            .remove_from_library(&shows.songs[4..5])
-            .unwrap();
-        let missing = test.library.undo_folders().unwrap();
-
-        assert_eq!(missing.unwrap().count, 2);
         assert_eq!(test.paths_of(&shows.old_show), ["/m/a.mp3"]);
         assert_eq!(test.paths_of(&shows.show), ["/m/a.mp3", "/m/b.mp3"]);
+        assert_eq!(test.paths_of(&shows.old_jingles), Vec::<String>::new());
+        assert_eq!(level(&test, Some(&shows.old)), ["First", "show", "Last"]);
     }
 
     #[test]

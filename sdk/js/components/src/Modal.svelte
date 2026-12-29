@@ -145,7 +145,7 @@
 		style:width
 		class={[
 			'flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
-			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-w-[92vw]'
+			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-h-full max-w-[92vw]'
 		]}
 		{@attach open}
 	>
@@ -165,7 +165,10 @@
 					{/if}
 					<div class="flex min-w-0 flex-1 flex-col leading-tight">
 						{#if eyebrow}
-							<span class="text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase">
+							<span
+								class="truncate text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase"
+								title={eyebrow}
+							>
 								{eyebrow}
 							</span>
 						{/if}
@@ -176,7 +179,7 @@
 					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 				</div>
 
-				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm">
+				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm" data-dialog-body>
 					{@render children()}
 				</div>
 

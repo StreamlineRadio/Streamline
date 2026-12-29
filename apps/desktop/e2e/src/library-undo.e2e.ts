@@ -7,6 +7,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -193,6 +194,8 @@ describe('Undo of a change to the songs of a list, in the app', () => {
 	};
 
 	const dismissMessage = async () => {
+		// While it slides in, its X is outside the window and can't be clicked.
+		await toastsAreInPlace(app.ui);
 		await app.ui.click(`${TOASTS} button[aria-label="Dismiss"]`);
 		await waitUntil('no message', async () => (await texts(TOASTS)).length === 0);
 	};

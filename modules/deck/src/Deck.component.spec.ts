@@ -104,9 +104,6 @@ describe('Deck', () => {
 				expect(times()).toEqual(['0:00.0', '99:59.9', '-99:59.9']);
 				expect(elements()).toEqual(elementsBefore);
 				expect(classes()).toEqual(classesBefore);
-				// As wide as the longest time below 100 minutes.
-				expect(screen.getByTestId('deck-duration')).toHaveClass('min-w-[7ch]');
-				expect(remaining()).toHaveClass('min-w-[8ch]');
 			}
 		);
 

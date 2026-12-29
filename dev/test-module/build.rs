@@ -9,7 +9,8 @@ const TARGET: &str = "wasm32-wasip2";
 const HELLO_MODULE: &str = "../../sdk/examples/hello-module";
 
 /// The folder of each test module, with the variable that says where its component is.
-const MODULES: [(&str, &str); 6] = [
+const MODULES: [(&str, &str); 7] = [
+    ("background", "TEST_BACKGROUND_WASM"),
     ("guest", "TEST_MODULE_WASM"),
     ("librarian", "TEST_LIBRARIAN_WASM"),
     ("peer", "TEST_PEER_WASM"),

@@ -2,16 +2,21 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use streamline_core::store::Subscription;
 use streamline_plugin_api::ModuleId;
-use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Component, InstancePre, Linker, ResourceType};
+use tokio::sync::watch;
+use wasmtime::component::{Component, InstancePre, Linker};
 use wasmtime::{Engine, StoreLimits};
 
-use crate::compile_cost;
+use crate::allowance::Allowance;
+use crate::module_log::ModuleLog;
+use crate::module_settings::SettingValues;
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
+use crate::timers::Timers;
+use crate::{compile_cost, module_log, module_settings, timers, wasi};
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
 /// 370 MB of memory. A module in Rust is between 50 KB and a few MB. One that brings an interpreter
@@ -56,6 +61,13 @@ pub struct InstanceState {
     pub(crate) subscription: Option<Subscription>,
     /// The bytes of each field that it published, by the interface and the field.
     pub(crate) published: HashMap<(String, String), usize>,
+    pub(crate) created: Instant,
+    pub(crate) log: ModuleLog,
+    /// As they are now.
+    pub(crate) settings: watch::Receiver<SettingValues>,
+    pub(crate) timers: Timers,
+    /// How many messages it may show.
+    pub(crate) messages: Allowance,
 }
 
 /// Which instance it is. The host gives the id, and an instance that comes back later gets the
@@ -93,44 +105,12 @@ impl Logic {
             .map_err(|err| LoadError::Compile(one_line(format_args!("{err:#}"))))?;
         let mut linker = Linker::new(engine);
         let component = host_functions(&mut linker, &component)
-            .and_then(|()| refuse_wasi_calls(&mut linker, &component))
+            .and_then(|()| module_log::link(&mut linker))
+            .and_then(|()| module_settings::link(&mut linker))
+            .and_then(|()| timers::link(&mut linker))
+            .and_then(|()| wasi::link(&mut linker, &component))
             .and_then(|()| linker.instantiate_pre(&component))
             .map_err(|err| LoadError::Unsatisfied(one_line(format_args!("{err:#}"))))?;
         Ok(Logic { module, component })
     }
-}
-
-/// There is no WASI (ADR 0002), but the standard library of most languages imports parts of it,
-/// to print a panic for example. A module that has them loads, and crashes when it calls one.
-fn refuse_wasi_calls(
-    linker: &mut Linker<InstanceState>,
-    component: &Component,
-) -> wasmtime::Result<()> {
-    let engine = linker.engine().clone();
-    for (interface, import) in component.component_type().imports(&engine) {
-        let ComponentItem::ComponentInstance(instance) = import.ty else {
-            continue;
-        };
-        if !interface.starts_with("wasi:") {
-            continue;
-        }
-        let mut stub = linker.instance(interface)?;
-        for (name, export) in instance.exports(&engine) {
-            match export.ty {
-                ComponentItem::ComponentFunc(_) => {
-                    let function = format!("{interface}#{name}");
-                    stub.func_new(name, move |_, _, _, _| {
-                        Err(wasmtime::Error::msg(format!(
-                            "the module calls {function}, and there is no WASI"
-                        )))
-                    })?;
-                }
-                ComponentItem::Resource(_) => {
-                    stub.resource(name, ResourceType::host::<()>(), |_, _| Ok(()))?;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
 }

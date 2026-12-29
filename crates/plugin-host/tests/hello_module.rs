@@ -1,6 +1,7 @@
 //! The example of the Rust SDK, `sdk/examples/hello-module`, from its package to what it says and
 //! does. It has nothing but the SDK, so this is also the test that the SDK and the host go together.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -12,8 +13,8 @@ use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
 use streamline_db::Writer;
 use streamline_plugin_api::interfaces::{self, DECK};
 use streamline_plugin_host::{
-    Bundled, CommandError, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleLifecycle,
-    ModuleUis, Modules, Package, UnpackCache,
+    Bundled, CommandError, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
+    MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, Modules, Package, UnpackCache,
 };
 use streamline_test_module::{HELLO_MANIFEST, HELLO_WASM, HELLO_WIT};
 use tempfile::TempDir;
@@ -229,6 +230,32 @@ fn it_answers_a_command_and_sends_an_event() {
         ),
         "{messages:?}"
     );
+}
+
+#[test]
+fn it_goes_by_what_the_user_chose() {
+    let rig = Rig::new();
+    let chosen = r#"{"greeting": "Good morning", "messageEvery": 2}"#.to_owned();
+
+    rig.lifecycle
+        .follow_defaults(|| Some(HashMap::from([(INSTANCE.to_owned(), chosen)])));
+
+    // It hears of it like of everything else, one thing after the other.
+    rig.wait_until("it greets like that", |rig| {
+        let greeting = rig.tell("greet", json!({"name": "Alice"})).unwrap();
+        greeting == "Good morning Alice! 0 songs played so far."
+    });
+    for songs in 1..=5 {
+        rig.deck_sends("deck-a", "ended", json!({"loadId": songs}));
+        rig.wait_until_played(songs);
+    }
+    let texts = || {
+        let shown = rig.shown(INSTANCE, MODULE_MESSAGES_INTERFACE)?;
+        let open = shown["open"].as_array()?.iter();
+        Some(open.map(|it| it["text"].clone()).collect::<Vec<_>>())
+    };
+    let expected = ["2 songs played so far.", "4 songs played so far."].map(Value::from);
+    assert_eq!(texts(), Some(expected.to_vec()));
 }
 
 #[test]

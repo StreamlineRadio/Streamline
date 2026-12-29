@@ -5401,6 +5401,7 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-core",
+ "zip",
 ]
 
 [[package]]
@@ -5585,6 +5586,7 @@ version = "0.0.1"
 dependencies = [
  "semver",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "url",
@@ -5658,6 +5660,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "streamline-test-background"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "streamline-sdk",
 ]
 
 [[package]]

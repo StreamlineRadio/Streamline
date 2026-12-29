@@ -5,11 +5,12 @@ use crate::state::{self, Message};
 /// The logic of a plugin. There is one value of it for every instance, and [`module!`](crate::module)
 /// says which type it is.
 ///
-/// An instance does one thing at a time: a command, or a call to [`receive`](Self::receive). While it
-/// waits for the answer of another module, everything else for it waits too.
+/// An instance does one thing at a time: a command, or one of the functions here. While it waits for the
+/// answer of another module, everything else for it waits too.
 ///
-/// A panic ends the instance. The app says that it crashed, and the user can load it again. The same
-/// goes for what needs WASI, such as `println!`, `std::time` and a `HashMap`.
+/// A panic ends the instance. The app says that it crashed, its log has the text of the panic, and the
+/// user can load it again. The same goes for what a plugin can't do here, such as opening a file or a
+/// connection, `std::thread::sleep` and `std::process::exit`.
 pub trait Module: Sized + 'static {
     /// Makes the instance. This comes before everything else, and the instance can already do
     /// everything here: follow others, show its state and send commands.
@@ -18,6 +19,13 @@ pub trait Module: Sized + 'static {
     /// Gets what the instances show and send that it follows with
     /// [`subscribe`](crate::state::subscribe).
     fn receive(&mut self, _message: Message) {}
+
+    /// The user changed one or more settings of the plugin. [`settings::read`](crate::settings::read)
+    /// gives them as they are now.
+    fn settings_changed(&mut self) {}
+
+    /// A timer of [`timers`](crate::timers) rang. The id is the one that the module gave it.
+    fn timer_rang(&mut self, _timer: u32) {}
 }
 
 /// Makes a type that implements [`Module`] the logic of this crate. Use it once.
@@ -56,6 +64,18 @@ macro_rules! module {
                 }
             }
 
+            impl $crate::__private::SettingsListener for $module {
+                fn changed() {
+                    RUNNING.with(|running| running.settings_changed());
+                }
+            }
+
+            impl $crate::__private::TimerListener for $module {
+                fn ring(timer: u32) {
+                    RUNNING.with(|running| running.with(|module| module.timer_rang(timer)));
+                }
+            }
+
             #[cfg(target_family = "wasm")]
             #[used]
             #[unsafe(link_section = ".init_array")]
@@ -91,6 +111,13 @@ impl<M: Module> Running<M> {
             }
         });
     }
+
+    /// One that hasn't started reads the new settings when it does.
+    pub fn settings_changed(&self) {
+        if let Some(module) = &mut *self.0.borrow_mut() {
+            module.settings_changed();
+        }
+    }
 }
 
 /// Runs when the host makes the instance. The others don't find it yet, so it can't show anything or
@@ -107,6 +134,7 @@ mod tests {
     #[derive(Default)]
     struct Counter {
         received: usize,
+        settings_changes: usize,
     }
 
     impl Module for Counter {
@@ -116,6 +144,10 @@ mod tests {
 
         fn receive(&mut self, _message: Message) {
             self.received += 1;
+        }
+
+        fn settings_changed(&mut self) {
+            self.settings_changes += 1;
         }
     }
 
@@ -142,5 +174,16 @@ mod tests {
         running.receive(vec![snapshot()]);
 
         assert_eq!(running.with(|counter| counter.received), 11);
+    }
+
+    #[test]
+    fn a_module_hears_of_settings_only_after_its_start() {
+        let running = Running::<Counter>::default();
+
+        running.settings_changed();
+        assert_eq!(running.with(|counter| counter.settings_changes), 0);
+
+        running.settings_changed();
+        assert_eq!(running.with(|counter| counter.settings_changes), 1);
     }
 }

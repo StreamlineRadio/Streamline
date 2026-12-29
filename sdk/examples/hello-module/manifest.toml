@@ -2,10 +2,26 @@ id = "com.example.hello"
 name = "Hello"
 version = "1.0.0"
 author = "Example"
-hostApi = "^1.0.0"
+hostApi = "^1.1.0"
 kind = "headless"
 implements = ["com.example:hello@1"]
 
 [[requires]]
 interface = "streamline:deck@1"
 access = "control"
+
+[[settings]]
+key = "greeting"
+label = { en = "Greeting", nl = "Groet" }
+type = "text"
+default = "Hello"
+maxLength = 40
+
+[[settings]]
+key = "messageEvery"
+label = { en = "Show a message each time that so many songs played", nl = "Toon een bericht na elke zoveel nummers" }
+type = "number"
+default = 25
+minimum = 1
+maximum = 1000
+step = 1

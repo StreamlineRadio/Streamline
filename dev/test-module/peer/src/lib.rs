@@ -11,7 +11,7 @@ use test::peer::gate;
 use test::relay::client;
 
 wit_bindgen::generate!({
-    path: ["../../../crates/plugin-api/wit", "wit/notes.wit", "wit/relay.wit", "wit/peer.wit"],
+    path: ["wit/host-1.0.0.wit", "wit/notes.wit", "wit/relay.wit", "wit/peer.wit"],
     world: "test:peer/peer",
     generate_all,
 });

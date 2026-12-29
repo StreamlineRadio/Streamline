@@ -105,8 +105,9 @@ fn build(
     ))
 }
 
-/// Masks registered secrets and the password in any `scheme://user:password@host` URL.
-pub(crate) fn redact(line: &str) -> Cow<'_, str> {
+/// Masks registered secrets and the password in any `scheme://user:password@host` URL. Every line of
+/// the log gets this. It is only needed before text is cut, which can leave half a secret.
+pub fn redact(line: &str) -> Cow<'_, str> {
     let mut redacted = Cow::Borrowed(line);
     for secret in SECRETS
         .lock()

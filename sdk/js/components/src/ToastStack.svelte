@@ -1,5 +1,5 @@
 <script lang="ts" generics="Item extends { id: number }">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { ClassValue } from 'svelte/elements';
@@ -14,10 +14,13 @@
 		/** The place and look of the stack. The count of waiting toasts goes under the nearest box
 		 * with a position: the stack's own, or one around it when the stack scrolls. */
 		class?: ClassValue;
+		/** The owner holds the stack, so nothing in it moves: a toast that closes leaves a gap, also after
+		 * its X, and one that opens waits. */
+		hold?: boolean;
 		toast: Snippet<[Item]>;
 	}
 
-	let { toasts, max = Infinity, class: stackClass, toast }: Props = $props();
+	let { toasts, max = Infinity, class: stackClass, hold = false, toast }: Props = $props();
 
 	const newestFirst = $derived([...toasts].reverse());
 
@@ -37,9 +40,14 @@
 	let stack = $state<HTMLElement>();
 	const isOpen = (item: Item) => toasts.some((open) => open.id === item.id);
 	const activeHold = $derived(held?.some(isOpen) ? held : null);
+	let heldByOwner = $state.raw<Item[] | null>(null);
 	const shown = $derived(
-		activeHold ? withoutClosedAtTheEnd(activeHold) : newestFirst.slice(0, max)
+		heldByOwner?.map((item) => toasts.find((open) => open.id === item.id) ?? item) ??
+			(activeHold ? withoutClosedAtTheEnd(activeHold) : newestFirst.slice(0, max))
 	);
+	$effect.pre(() => {
+		heldByOwner = hold ? untrack(() => shown) : null;
+	});
 	const waiting = $derived(
 		toasts.filter((open) => !shown.some((item) => item.id === open.id)).length
 	);

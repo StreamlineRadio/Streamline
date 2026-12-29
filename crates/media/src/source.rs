@@ -5,19 +5,24 @@ use std::time::Duration;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
+use symphonia::core::formats::probe::{Hint, Probe};
+use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
-use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
-use symphonia_adapter_libopus::OpusDecoder;
 
+use crate::end_tags::without_end_tags;
+use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
+use crate::skipped_tag::SkippedTag;
+use crate::tag_pictures::without_pictures;
+use crate::vorbis_header::has_normal_codebooks;
 use crate::{LoadError, SeekMode};
 
 /// Packets in a row that may fail to decode before the rest of the file counts as corrupt. A
@@ -156,7 +161,7 @@ pub(crate) struct Packet<'a> {
 
 impl Source {
     pub fn open(media: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media)?;
+        let (stream, read_error) = start_reading(media, extension)?;
         let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
         Source::from_format(format)
     }
@@ -167,7 +172,7 @@ impl Source {
         media: Box<dyn MediaSource>,
         extension: Option<&str>,
     ) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media)?;
+        let (stream, read_error) = start_reading(media, extension)?;
         let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
         let is_mp3 = format
             .default_track(TrackType::Audio)
@@ -221,19 +226,13 @@ impl Source {
             (0, 0)
         };
         let output_gain = opus_header.as_ref().map_or(1.0, |header| header.gain);
-        let mut decoder_params = codec_params.clone();
-        if is_opus {
-            // The decoder would trim the pre-skip from the first packet it decodes, also when a
-            // seek made that a packet from the middle of the file. It reads the pre-skip from an
-            // Ogg header only, and gets no gain from it.
-            decoder_params.extra_data = None;
+        let headers = codec_params.extra_data.as_deref().unwrap_or_default();
+        if codec_params.codec == CODEC_ID_VORBIS && !has_normal_codebooks(headers) {
+            return Err(LoadError::Corrupt);
         }
         let decoder = codecs()
-            .make_audio_decoder(&decoder_params, &AudioDecoderOptions::default())
-            .map_err(|err| match err {
-                SymphoniaError::Unsupported(_) => LoadError::UnsupportedCodec,
-                err => load_error(err),
-            })?;
+            .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+            .map_err(packet_error)?;
         let is_mp3 = codec_params.codec == CODEC_ID_MP3;
         let guessed_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
@@ -273,6 +272,13 @@ impl Source {
             next_offset: None,
             decoded: Vec::new(),
         })
+    }
+
+    /// The duration, if the file says what it is. For a raw AAC file `duration` is a guess from the
+    /// size of some of its packets, and can be far too short.
+    pub fn stated_duration(&self) -> Option<Duration> {
+        self.duration
+            .filter(|_| self.format.format_info().format != FORMAT_ID_ADTS)
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one
@@ -587,15 +593,26 @@ impl OpusHeader {
     }
 }
 
-/// Symphonia's decoders and libopus, which Symphonia lacks.
+/// Symphonia's decoders and one for Opus, which Symphonia lacks.
 fn codecs() -> &'static CodecRegistry {
     static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
         let mut registry = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut registry);
-        registry.register_audio_decoder::<OpusDecoder>();
+        registry.register_audio_decoder::<FrontPairDecoder>();
         registry
     });
     &CODECS
+}
+
+/// Symphonia's readers, which pass over ID3v2 tags.
+fn formats() -> &'static Probe {
+    static FORMATS: LazyLock<Probe> = LazyLock::new(|| {
+        let mut probe = Probe::new();
+        probe.register_metadata_at_tier::<SkippedTag<'_>>(Tier::Preferred);
+        symphonia::default::register_enabled_formats(&mut probe);
+        probe
+    });
+    &FORMATS
 }
 
 fn probe(
@@ -606,7 +623,7 @@ fn probe(
     if let Some(extension) = extension {
         hint.with_extension(extension);
     }
-    symphonia::default::get_probe()
+    formats()
         .probe(
             &hint,
             stream,
@@ -616,28 +633,100 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream, with a check that it has bytes.
+/// A file's media stream without the pictures in its tags, with a check that it has bytes. A FLAC
+/// file ends where a tag at its end starts.
 fn start_reading(
     media: Box<dyn MediaSource>,
+    extension: Option<&str>,
 ) -> Result<(MediaSourceStream<'static>, ReadError), LoadError> {
     if media.byte_len() == Some(0) {
         return Err(LoadError::Empty);
     }
+    let mut media = media;
+    // Before the load notes the errors, so one that the check gets over is never the reason of
+    // another failure. The analysis pass watches `media` further out, and does fail on it.
+    if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
+        media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
+    }
+    media = without_pictures(media).map_err(|err| LoadError::Io(err.kind()))?;
     let read_error = ReadError::default();
-    let noting_media = ErrorNotingMedia {
-        media,
-        read_error: read_error.clone(),
-    };
-    let stream = MediaSourceStream::new(Box::new(noting_media), Default::default());
+    let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
+    let mut start = Vec::new();
+    // This stays in the stream's buffer, so the probe doesn't read it from the file again. An error
+    // comes back in the probe.
+    let _ = stream
+        .by_ref()
+        .take(opus::MAX_HEADER_PAGE_BYTES as u64)
+        .read_to_end(&mut start);
+    stream.seek_buffered(0);
+    if let Some(start) = opus::check_first_page(&start).map_err(packet_error)? {
+        let other_start = OtherStart {
+            media: Box::new(stream),
+            start,
+            position: 0,
+        };
+        stream = MediaSourceStream::new(Box::new(other_start), Default::default());
+    }
     Ok((stream, read_error))
+}
+
+/// A file that starts with `start` instead of with as many bytes of its own.
+struct OtherStart {
+    media: Box<dyn MediaSource>,
+    start: Vec<u8>,
+    position: u64,
+}
+
+impl Read for OtherStart {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.media.read(buffer)?;
+        let start = usize::try_from(self.position)
+            .ok()
+            .and_then(|position| self.start.get(position..))
+            .unwrap_or_default();
+        for (byte, other) in buffer[..length].iter_mut().zip(start) {
+            *byte = *other;
+        }
+        self.position += length as u64;
+        Ok(length)
+    }
+}
+
+impl Seek for OtherStart {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.position = self.media.seek(to)?;
+        Ok(self.position)
+    }
+}
+
+impl MediaSource for OtherStart {
+    fn is_seekable(&self) -> bool {
+        self.media.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.media.byte_len()
+    }
 }
 
 /// The first error that reading a file gave. The probe takes a file it can't read for a file it
 /// doesn't know, so this says which it was.
 #[derive(Clone, Default)]
-struct ReadError(Arc<OnceLock<io::ErrorKind>>);
+pub(crate) struct ReadError(Arc<OnceLock<io::ErrorKind>>);
 
 impl ReadError {
+    /// `media`, with the errors of reading it noted here.
+    pub(crate) fn watch(&self, media: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
+        Box::new(ErrorNotingMedia {
+            media,
+            read_error: self.clone(),
+        })
+    }
+
+    pub(crate) fn first(&self) -> Option<io::ErrorKind> {
+        self.0.get().copied()
+    }
+
     fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(err) = &result {
             let _ = self.0.set(err.kind());
@@ -647,14 +736,16 @@ impl ReadError {
 
     /// `err`, a probe's, with the read error that was behind it, if any.
     fn explain(&self, err: LoadError) -> LoadError {
-        match (err, self.0.get()) {
-            (LoadError::Unsupported, Some(kind)) => LoadError::Io(*kind),
+        match (err, self.first()) {
+            (LoadError::Unsupported, Some(kind)) => LoadError::Io(kind),
             (err, _) => err,
         }
     }
 }
 
-/// A file that notes the first error of reading it.
+/// A file that notes the first error of reading it. It tries an interrupted read again, which
+/// Symphonia doesn't, and a seek that is refused as invalid isn't noted: the bytes of the file
+/// asked for it, such as a tag that says it is longer than the file.
 struct ErrorNotingMedia {
     media: Box<dyn MediaSource>,
     read_error: ReadError,
@@ -662,13 +753,21 @@ struct ErrorNotingMedia {
 
 impl Read for ErrorNotingMedia {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_error.note(self.media.read(buffer))
+        loop {
+            match self.media.read(buffer) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                read => return self.read_error.note(read),
+            }
+        }
     }
 }
 
 impl Seek for ErrorNotingMedia {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.read_error.note(self.media.seek(to))
+        match self.media.seek(to) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(err),
+            seeked => self.read_error.note(seeked),
+        }
     }
 }
 
@@ -713,6 +812,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_seek_that_the_bytes_of_the_file_ask_for_in_vain_is_not_a_read_error() {
+        let read_error = ReadError::default();
+        let mut media = read_error.watch(Box::new(Cursor::new(vec![0; 10])));
+
+        assert!(media.seek(SeekFrom::Current(-1)).is_err());
+
+        assert_eq!(read_error.first(), None);
+    }
 
     /// More packets than any of the 3 s fixtures has, even with the damage in them.
     const MAX_PACKETS: usize = 100_000;
@@ -886,7 +995,12 @@ mod tests {
 
     #[test]
     fn damaged_m4as_neither_panic_nor_hang() {
-        for name in ["aac-faststart.m4a", "aac-moov-end.m4a", "opus.m4a"] {
+        for name in [
+            "aac-faststart.m4a",
+            "aac-moov-end.m4a",
+            "opus.m4a",
+            "surround/5.1.m4a",
+        ] {
             assert_survives_damage(name);
         }
     }
@@ -898,6 +1012,8 @@ mod tests {
             "vorbis.ogg",
             "opus.opus",
             "opus-mono.opus",
+            "opus-5.1.opus",
+            "surround/discrete.opus",
             "wav.wav",
         ] {
             assert_survives_damage(name);

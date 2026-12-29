@@ -1,4 +1,6 @@
-//! Turning modules on and off, and hiding them. The lifecycle of the modules does it for the plugins.
+//! What runs goes by two things: the windows of the active layout, and the switches of the modules.
+//!
+//! Turning modules on and off, and hiding them: the lifecycle of the modules does it for the plugins.
 //! The built-in modules have no package yet, so what turning one off takes is here:
 //!
 //! | Module | Off |
@@ -7,8 +9,10 @@
 //! | Encoders | every stream stops, and none starts |
 //! | Local Output | this computer plays nothing, the streams go on |
 //! | Library | only its windows go, the library itself is part of the app |
+//!
+//! This computer also plays nothing while the layout has no Local Output window.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
@@ -37,6 +41,9 @@ pub struct ModuleSwitches {
     audio_engine: Option<Arc<AudioEngine>>,
     on_air: Arc<OnAir>,
     dialogs: Arc<Dialogs>,
+    layouts: Layouts,
+    /// Held while the Local Output goes on or off, so what came last counts.
+    output: StdMutex<()>,
     /// Held for a whole change, the question too. So there is one question at a time, and the
     /// change that came last is the last one done.
     changing: Mutex<()>,
@@ -51,6 +58,7 @@ impl ModuleSwitches {
         audio_engine: Option<Arc<AudioEngine>>,
         on_air: Arc<OnAir>,
         dialogs: Arc<Dialogs>,
+        layouts: Layouts,
     ) -> Self {
         let switches = ModuleSwitches {
             lifecycle,
@@ -59,6 +67,8 @@ impl ModuleSwitches {
             audio_engine,
             on_air,
             dialogs,
+            layouts,
+            output: StdMutex::new(()),
             changing: Mutex::new(()),
         };
         for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
@@ -67,8 +77,9 @@ impl ModuleSwitches {
         switches
     }
 
-    /// Turns a module on or off. A Deck that plays and Encoders that are on air ask first. False
-    /// when the user kept the module on, or when nothing showed the question.
+    /// Turns a module on or off. A Deck that plays, Encoders that are on air and a Local Output
+    /// with an open device ask first. False when the user kept the module on, or when nothing
+    /// showed the question.
     pub async fn set_enabled(
         self: &Arc<Self>,
         module_id: String,
@@ -99,17 +110,31 @@ impl ModuleSwitches {
 
     async fn may_turn_off(&self, module_id: &str) -> bool {
         let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
+        let would_go_silent = || {
+            self.lifecycle.is_enabled(module_id)
+                && self
+                    .audio_engine
+                    .as_ref()
+                    .is_some_and(|audio_engine| audio_engine.may_have_open_output())
+        };
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
             ENCODERS_MODULE_ID if self.on_air.is_on_air() => {
                 ("module_off_encoders_title", "module_off_encoders_message")
             }
+            LOCAL_OUTPUT_MODULE_ID if would_go_silent() => (
+                "module_off_local_output_title",
+                "module_off_local_output_message",
+            ),
             _ => return true,
         };
-        let question = Dialog::new(title_key, message_key, CANCEL)
-            .button(TURN_OFF, "module_off_confirm")
-            .button(CANCEL, "module_off_cancel")
-            .warning();
+        let question = Dialog::new(title_key, message_key, CANCEL);
+        let question = if module_id == LOCAL_OUTPUT_MODULE_ID {
+            question.danger_button(TURN_OFF, "module_off_confirm")
+        } else {
+            question.button(TURN_OFF, "module_off_confirm")
+        };
+        let question = question.button(CANCEL, "module_off_cancel").warning();
         self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(TURN_OFF)
     }
 
@@ -122,13 +147,35 @@ impl ModuleSwitches {
                 }
             }
             ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
-            LOCAL_OUTPUT_MODULE_ID => {
-                if let Some(audio_engine) = &self.audio_engine {
-                    audio_engine.set_output_enabled(enabled);
-                }
-            }
+            LOCAL_OUTPUT_MODULE_ID => self.update_output(),
             _ => {}
         }
+    }
+
+    /// Has everything that has windows in the active layout go by the ones there are now. It blocks
+    /// like [`Decks::follow`].
+    pub fn follow_layout<R: Runtime>(&self, app: &AppHandle<R>) {
+        follow_layout(&self.lifecycle, &self.layouts);
+        close_pop_outs(app, &self.lifecycle);
+        if let Some(decks) = &self.decks {
+            decks.follow();
+        }
+        self.update_output();
+    }
+
+    /// This computer plays while the Local Output is on and has a window.
+    fn update_output(&self) {
+        let Some(audio_engine) = &self.audio_engine else {
+            return;
+        };
+        let _output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let layout = self.layouts.active();
+        let has_window = layout.is_some_and(|layout| {
+            let mut windows = layout.instances.iter();
+            windows.any(|window| window.module_id == LOCAL_OUTPUT_MODULE_ID)
+        });
+        audio_engine
+            .set_output_enabled(has_window && self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID));
     }
 }
 
@@ -187,6 +234,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -206,7 +254,9 @@ pub(crate) mod tests {
     use tauri::{App, WebviewWindowBuilder};
 
     use super::*;
+    use crate::deck;
     use crate::decks::tests::Rig;
+    use crate::page_watch::OpeningWindows;
     use crate::ui_messages::{self, MESSAGE_FILES};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -241,6 +291,24 @@ pub(crate) mod tests {
         modules
     }
 
+    pub(crate) fn switches(
+        host: &Host,
+        modules: &Arc<ModuleLifecycle>,
+        dialogs: &Arc<Dialogs>,
+        layouts: &Layouts,
+        decks: Option<Arc<Decks>>,
+    ) -> Arc<ModuleSwitches> {
+        Arc::new(ModuleSwitches::new(
+            Arc::clone(modules),
+            decks,
+            Arc::clone(&host.encoders),
+            host.audio_engine.as_deref().cloned(),
+            Arc::clone(&host.on_air),
+            Arc::clone(dialogs),
+            layouts.clone(),
+        ))
+    }
+
     struct Fixture {
         folder: tempfile::TempDir,
         host: Host,
@@ -262,17 +330,18 @@ pub(crate) mod tests {
             decks.save(&[("deck-a", "A")]).unwrap();
             follow_layout(&modules, &decks.layouts);
             let dialogs = Arc::new(Dialogs::new(Arc::clone(&host.store)));
-            let switches = ModuleSwitches::new(
-                Arc::clone(&modules),
+            let switches = switches(
+                &host,
+                &modules,
+                &dialogs,
+                &decks.layouts,
                 Some(Arc::clone(&decks.decks)),
-                Arc::clone(&host.encoders),
-                host.audio_engine.as_deref().cloned(),
-                Arc::clone(&host.on_air),
-                Arc::clone(&dialogs),
             );
             let app = mock_builder()
                 .manage(modules)
-                .manage(Arc::new(switches))
+                .manage(switches)
+                .manage(decks.layouts.clone())
+                .manage(OpeningWindows::default())
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
                 .build(mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
@@ -300,6 +369,12 @@ pub(crate) mod tests {
                     let question = wait_for_question(store);
                     assert_eq!(question["isWarning"], true);
                     assert_eq!(question["cancelChoice"], CANCEL);
+                    let buttons = question["buttons"].as_array().unwrap().iter();
+                    let red = buttons.filter(|button| button["isDanger"] == true);
+                    assert_eq!(
+                        red.count(),
+                        usize::from(module_id == LOCAL_OUTPUT_MODULE_ID)
+                    );
                     let dialog_id = question["id"].as_u64().unwrap() as u32;
                     assert!(dialogs.shown(dialog_id));
                     assert!(dialogs.answer(dialog_id, choice.to_owned()));
@@ -308,6 +383,26 @@ pub(crate) mod tests {
                 answer.join().unwrap();
                 reply
             })
+        }
+
+        fn plays_here(&self) -> bool {
+            let audio_engine = self.host.audio_engine.as_ref().unwrap();
+            audio_engine.is_output_enabled()
+        }
+
+        fn add_window(&self, module_id: &str) -> String {
+            let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
+            let args = json!({"moduleId": module_id, "place": place});
+            let added = invoke(&self.window, "layout_add_instance", args);
+            added["id"].as_str().expect("the new window").to_owned()
+        }
+
+        fn remove_window(&self, window_id: &str) {
+            let args = json!({"instanceId": window_id});
+            assert_eq!(
+                invoke(&self.window, "layout_remove_instance", args),
+                Value::Null
+            );
         }
 
         fn deck_state(&self) -> Value {
@@ -383,6 +478,8 @@ pub(crate) mod tests {
             "module_off_deck_message",
             "module_off_encoders_title",
             "module_off_encoders_message",
+            "module_off_local_output_title",
+            "module_off_local_output_message",
             "module_off_confirm",
             "module_off_cancel",
         ];
@@ -439,6 +536,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    fn turning_off_the_local_output_asks_only_while_this_computer_would_go_silent() {
+        let fixture = Fixture::new();
+        let off = || fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        let is_on = || {
+            let lifecycle = fixture.app.state::<Arc<ModuleLifecycle>>();
+            lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID)
+        };
+        assert_eq!(off(), json!(true), "no device is open");
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
+        audio_engine.open_fake_device("speakers").unwrap();
+
+        let kept = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, CANCEL);
+        assert_eq!(kept, json!(false));
+        assert!(is_on());
+
+        let turned_off = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, TURN_OFF);
+
+        assert_eq!(turned_off, json!(true));
+        assert!(!is_on());
+        assert_eq!(off(), json!(true), "it is off already");
+    }
+
+    #[test]
+    fn this_computer_plays_while_there_is_a_local_output_window_and_the_module_is_on() {
+        let fixture = Fixture::new();
+        assert!(!fixture.plays_here());
+
+        let first = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        let second = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        assert!(fixture.plays_here());
+        fixture.remove_window(&first);
+        assert!(fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        assert!(!fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        assert!(fixture.plays_here());
+
+        fixture.remove_window(&second);
+
+        assert!(!fixture.plays_here());
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        assert!(!fixture.plays_here());
+    }
+
+    #[test]
+    fn a_deck_comes_and_goes_with_its_window_and_the_others_play_on() {
+        let fixture = Fixture::new();
+        fixture.decks.play_long_song("deck-a", "on");
+
+        let added = fixture.add_window(DECK_MODULE_ID);
+        assert!(fixture.decks.decks.deck(&added).is_ok());
+        fixture.remove_window(&added);
+
+        assert!(fixture.decks.decks.deck(&added).is_err());
+        assert!(fixture.decks.decks.is_playing());
+
+        fixture.remove_window("deck-a");
+        assert!(!fixture.has_deck());
+        assert_eq!(fixture.deck_state(), Value::Null);
+    }
+
+    #[test]
+    fn a_deck_takes_its_new_place_for_the_library_as_soon_as_its_window_is_renamed() {
+        let fixture = Fixture::new();
+        let deck_b = fixture.add_window(DECK_MODULE_ID);
+        let song = fixture
+            .decks
+            .add_song(&deck::tests::fixture("wav.wav"), "Song");
+        let args = json!({"instanceId": "deck-a", "title": " Studio "});
+
+        let title = invoke(&fixture.window, "layout_rename_instance", args);
+        fixture.decks.load_from_library(&song).unwrap();
+
+        assert_eq!(title, "Studio");
+        fixture.decks.wait_until_loaded(&deck_b, "Song");
+        assert_eq!(fixture.deck_state()["currentSong"], Value::Null);
+    }
+
+    #[test]
     fn hiding_a_module_asks_nothing_and_it_plays_on() {
         let fixture = Fixture::new();
         fixture.decks.play_long_song("deck-a", "on");
@@ -488,6 +667,34 @@ pub(crate) mod tests {
         assert_eq!(to_close(), ["module-not-in-the-layout"]);
         fixture.set_enabled(DECK_MODULE_ID, false);
         assert_eq!(to_close(), ["module-deck-a", "module-not-in-the-layout"]);
+    }
+
+    #[test]
+    fn a_page_only_tells_which_of_its_own_windows_opens() {
+        let fixture = Fixture::new();
+        let pop_out = open(&fixture.app, "module-deck-a");
+        let opens = |window, id| invoke(window, "module_opening", json!({"windowId": id}));
+        let turns = || BTreeMap::from_iter(fixture.app.state::<OpeningWindows>().take());
+        let are = |main: &[&str], pop_out: &[&str]| {
+            [("main", main), ("module-deck-a", pop_out)]
+                .map(|(label, ids)| {
+                    (
+                        label.to_owned(),
+                        ids.iter().map(|id| id.to_string()).collect(),
+                    )
+                })
+                .into()
+        };
+
+        assert_eq!(opens(&fixture.window, Some("jingles-1")), Value::Null);
+        assert_eq!(opens(&fixture.window, Some("jingles-2")), Value::Null);
+        assert_eq!(opens(&pop_out, Some("deck-a")), Value::Null);
+        assert_eq!(turns(), are(&["jingles-1", "jingles-2"], &["deck-a"]));
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "they go on");
+
+        opens(&pop_out, None);
+        assert_eq!(turns(), are(&["jingles-2"], &["deck-a"]), "it just ended");
+        assert_eq!(turns(), are(&["jingles-2"], &[]));
     }
 
     #[test]

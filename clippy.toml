@@ -1,0 +1,9 @@
+# Real-time code starts in crates/audio/src/realtime.rs, which checks that it never allocates or frees memory.
+disallowed-methods = [
+	{ path = "audio_thread_priority::promote_current_thread_to_real_time", reason = "start the thread as a streamline_audio::realtime::RealtimeThread" },
+	{ path = "audio_thread_priority::promote_thread_to_real_time", reason = "start the thread as a streamline_audio::realtime::RealtimeThread" },
+	{ path = "cpal::traits::DeviceTrait::build_input_stream", reason = "build the stream in streamline_audio::realtime" },
+	{ path = "cpal::traits::DeviceTrait::build_input_stream_raw", reason = "build the stream in streamline_audio::realtime" },
+	{ path = "cpal::traits::DeviceTrait::build_output_stream", reason = "build the stream in streamline_audio::realtime" },
+	{ path = "cpal::traits::DeviceTrait::build_output_stream_raw", reason = "build the stream in streamline_audio::realtime" },
+]

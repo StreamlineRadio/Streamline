@@ -6,6 +6,7 @@ const MODIFIER_KEYS = { ctrl: '\uE009', shift: '\uE008' };
 /** The values WebDriver gives keys that have no character. */
 export const KEYS = {
 	alt: '\uE00A',
+	backspace: '\uE003',
 	ctrl: '\uE009',
 	enter: '\uE007',
 	escape: '\uE00C',
@@ -16,10 +17,19 @@ export const KEYS = {
 	pageDown: '\uE00F',
 	end: '\uE010',
 	home: '\uE011',
+	left: '\uE012',
 	up: '\uE013',
+	right: '\uE014',
 	down: '\uE015',
 	f10: '\uE03A'
 };
+export interface WindowRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
 const REQUEST_TIMEOUT_MS = 60_000;
 const RELOAD_TIMEOUT_MS = 30_000;
 /** The app hears of the pointer again about 0.2 seconds after the button went up. */
@@ -75,6 +85,25 @@ export class Session {
 		await send('POST', `${this.#url}/window/rect`, { width, height });
 	}
 
+	/** Where the window is and its size. */
+	windowRect(): Promise<WindowRect> {
+		return send('GET', `${this.#url}/window/rect`);
+	}
+
+	/** Moves the window as well as sizing it. */
+	async setWindowRect(rect: WindowRect): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, rect);
+	}
+
+	async maximizeWindow(): Promise<void> {
+		await send('POST', `${this.#url}/window/maximize`, {});
+	}
+
+	/** Un-maximizes the window, without saying where it goes. */
+	async restoreWindow(): Promise<void> {
+		await send('POST', `${this.#url}/window/rect`, {});
+	}
+
 	/** The windows of the app that the driver can work in. */
 	windows(): Promise<string[]> {
 		return send('GET', `${this.#url}/window/handles`);
@@ -120,8 +149,8 @@ export class Session {
 	}
 
 	/**
-	 * Moves the mouse pointer to `to`, in viewport pixels, with no button pressed. It goes in steps,
-	 * or in one when it takes no time.
+	 * Moves the mouse pointer to `to`, in viewport pixels, with no button pressed, and returns after
+	 * `durationMs`.
 	 */
 	async movePointer(to: { x: number; y: number }, durationMs = 300): Promise<void> {
 		await send('POST', `${this.#url}/actions`, {
@@ -131,7 +160,12 @@ export class Session {
 					id: 'mouse',
 					parameters: { pointerType: 'mouse' },
 					actions: [
-						{ type: 'pointerMove', duration: durationMs, x: Math.round(to.x), y: Math.round(to.y) }
+						{
+							type: 'pointerMove',
+							duration: durationMs,
+							x: Math.round(to.x),
+							y: Math.round(to.y)
+						}
 					]
 				}
 			]
@@ -173,12 +207,37 @@ export class Session {
 	}
 
 	/**
-	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels.
-	 *
 	 * The apps of the other test files run at the same time on the same display. When one of their
 	 * windows opens or closes, the page gets a mouse move from where the mouse of the display is,
-	 * with no button down, and the drag follows it. The driver's moves while the button is down have
-	 * the button set, so until the button is let go the page drops the moves that have none.
+	 * with no button down. In the middle of a press that turns a click into a drag, and a drag
+	 * follows it. The driver's own moves have the button set while it is down, so while the left
+	 * button is down the page drops the moves that have none. Nothing is pressed again: a click the
+	 * app loses stays lost. The page hears nothing of a press in a frame, so `drag` says it itself.
+	 */
+	async #ignoreMovesOfTheSystemInAPress(): Promise<void> {
+		await this.executeScript(
+			`if (window.ignoresMovesOfTheSystem) return null;
+			window.ignoresMovesOfTheSystem = true;
+			let isDown = false;
+			const follow = (event) => {
+				if (event.isTrusted) isDown = event.type === 'pointerdown' && event.button === 0;
+			};
+			const drop = (event) => {
+				if (!(isDown || window.isInADrag) || !event.isTrusted || event.buttons !== 0) return;
+				event.preventDefault();
+				event.stopImmediatePropagation();
+			};
+			for (const type of ['pointerdown', 'pointerup', 'pointercancel']) {
+				window.addEventListener(type, follow, true);
+			}
+			for (const type of ['pointermove', 'mousemove']) window.addEventListener(type, drop, true);
+			return null;`
+		);
+	}
+
+	/**
+	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
+	 * `hold` the button stays down until `release`.
 	 *
 	 * `beforeLettingGo` runs at `to`, with the button still down. The keys go up a while after the
 	 * button, as nobody lets go of both at once.
@@ -187,9 +246,11 @@ export class Session {
 		from: { x: number; y: number },
 		to: { x: number; y: number },
 		{
+			hold = false,
 			modifiers = [],
 			beforeLettingGo
 		}: {
+			hold?: boolean;
 			modifiers?: (keyof typeof MODIFIER_KEYS)[];
 			beforeLettingGo?: () => Promise<unknown>;
 		} = {}
@@ -208,17 +269,8 @@ export class Session {
 					action.type === 'pause' ? action : { ...action, value: MODIFIER_KEYS[modifier] }
 				)
 			}));
-		await this.executeScript(
-			`window.dropMoveOfTheSystem = (event) => {
-				if (!event.isTrusted || event.buttons !== 0) return;
-				event.preventDefault();
-				event.stopImmediatePropagation();
-			};
-			for (const type of ['pointermove', 'mousemove']) {
-				window.addEventListener(type, window.dropMoveOfTheSystem, true);
-			}
-			return null;`
-		);
+		await this.#ignoreMovesOfTheSystemInAPress();
+		await this.executeScript('window.isInADrag = true; return null;');
 		try {
 			await send('POST', `${this.#url}/actions`, {
 				actions: [
@@ -231,6 +283,7 @@ export class Session {
 					)
 				]
 			});
+			if (hold) return;
 			await beforeLettingGo?.();
 			await send('POST', `${this.#url}/actions`, {
 				actions: [
@@ -243,13 +296,21 @@ export class Session {
 				]
 			});
 		} finally {
-			await this.executeScript(
-				`for (const type of ['pointermove', 'mousemove']) {
-					window.removeEventListener(type, window.dropMoveOfTheSystem, true);
-				}
-				return null;`
-			);
+			await this.executeScript('window.isInADrag = false; return null;');
 		}
+	}
+
+	async release(): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: [{ type: 'pointerUp', button: 0 }]
+				}
+			]
+		});
 	}
 
 	/**
@@ -265,6 +326,7 @@ export class Session {
 			modifiers = []
 		}: { button?: number; modifiers?: (keyof typeof MODIFIER_KEYS)[] } = {}
 	): Promise<void> {
+		await this.#ignoreMovesOfTheSystemInAPress();
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{
@@ -323,6 +385,7 @@ export class Session {
 			{ type: 'pointerDown', button: 0 },
 			{ type: 'pointerUp', button: 0 }
 		];
+		await this.#ignoreMovesOfTheSystemInAPress();
 		await send('POST', `${this.#url}/actions`, {
 			actions: [
 				{

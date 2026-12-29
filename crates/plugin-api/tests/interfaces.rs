@@ -7,10 +7,10 @@ use streamline_plugin_api::{Field, FieldType, InterfaceSchema, interfaces};
 
 const DECK_WIT: &str = include_str!("../wit/interfaces/deck.wit");
 const LIBRARY_WIT: &str = include_str!("../wit/interfaces/library.wit");
-const MASTER_WIT: &str = include_str!("../wit/interfaces/master.wit");
-const NOW_PLAYING_SOURCE_WIT: &str = include_str!("../wit/interfaces/now-playing-source.wit");
 /// Of the example that authors copy.
 const HELLO_WIT: &str = include_str!("../../../sdk/examples/hello-module/interfaces/hello.wit");
+const MASTER_WIT: &str = include_str!("../wit/interfaces/master.wit");
+const NOW_PLAYING_SOURCE_WIT: &str = include_str!("../wit/interfaces/now-playing-source.wit");
 
 fn interface<'a>(wit: &'a str, name: &str) -> &'a str {
     let (_, from) = wit.split_once(&format!("\ninterface {name} {{")).unwrap();
@@ -241,7 +241,12 @@ fn the_state_and_the_events_have_these_types() {
         ("record ended", vec!["load-id: u64,"]),
         (
             "record load-failed",
-            vec!["load-id: u64,", "reason: string,", "file: string,"],
+            vec![
+                "load-id: u64,",
+                "reason: string,",
+                "file: string,",
+                "by-module: bool,",
+            ],
         ),
         (
             "variant events",
@@ -275,6 +280,7 @@ fn the_state_and_the_events_have_these_types() {
                 "imports: list<%import>,",
                 "undo-sort-folder-id: option<string>,",
                 "undo-folders: option<string>,",
+                "undo-songs: option<string>,",
             ],
         ),
         (
@@ -322,6 +328,7 @@ fn the_library_shows_this_state() {
             ("revision", FieldType::Number),
             ("undoSortFolderId", FieldType::String),
             ("undoFolders", FieldType::String),
+            ("undoSongs", FieldType::String),
             ("imports", FieldType::Json),
         ],
     );

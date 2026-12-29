@@ -196,7 +196,8 @@
 				id={listId}
 				role="listbox"
 				class={[
-					'absolute inset-x-0 top-full z-30 max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl',
+					// `box-content`: the border is not part of the height, which is that of 6 options.
+					'absolute inset-x-0 top-full z-30 box-content max-h-48 overflow-y-auto rounded border border-primary-700 bg-primary-950 shadow-xl',
 					// The list opens with the focus, which a refused save puts here.
 					error && errorBelow ? 'mt-5' : 'mt-1'
 				]}

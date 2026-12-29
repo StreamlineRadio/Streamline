@@ -1121,16 +1121,16 @@ describe('Deck', () => {
 		expect(screen.getByText('Buffering')).toBeInTheDocument();
 	});
 
-	it('says it is buffering in the row of the title, which is taller, so no control moves', async () => {
+	it('says it is buffering over the end of the title, so nothing moves or gets narrower', async () => {
 		const { rerender } = renderDeck({ ...loaded, isPlaying: true });
-		const titleRow = screen.getByText('Song Title').parentElement!.parentElement!;
+		const titleRow = screen.getByText('Song Title').parentElement!;
 		const rows = () => [...titleRow.parentElement!.children];
 		const rowsBefore = rows();
 
 		await rerender({ deck: { ...loaded, isPlaying: true, isBuffering: true } });
 
 		expect(titleRow).toContainElement(screen.getByText('Buffering'));
-		expect(titleRow).toHaveClass('items-start');
+		expect(screen.getByText('Buffering')).toHaveClass('absolute');
 		expect(rows()).toEqual(rowsBefore);
 	});
 

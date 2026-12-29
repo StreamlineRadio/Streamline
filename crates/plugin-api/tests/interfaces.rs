@@ -273,6 +273,7 @@ fn the_state_and_the_events_have_these_types() {
                 "imports: list<%import>,",
                 "undo-sort-folder-id: option<string>,",
                 "undo-folders: option<string>,",
+                "undo-songs: option<string>,",
             ],
         ),
         (
@@ -320,6 +321,7 @@ fn the_library_shows_this_state() {
             ("revision", FieldType::Number),
             ("undoSortFolderId", FieldType::String),
             ("undoFolders", FieldType::String),
+            ("undoSongs", FieldType::String),
             ("imports", FieldType::Json),
         ],
     );

@@ -421,4 +421,18 @@ describe('WindowToasts', () => {
 			expect(windowToasts.in('library').map((toast) => toast.folded)).toEqual([true, false]);
 		});
 	});
+
+	it('counts what a minimized window does not show: the warnings, the errors and the folded toasts', () => {
+		const windowToasts = new WindowToasts();
+		const showToast = windowToasts.showIn('library');
+		showToast({ kind: 'info', text: 'info' });
+		showToast({ kind: 'success', text: 'success' });
+		showToast({ kind: 'warning', text: 'warning' });
+		showToast({ kind: 'error', text: 'error', lasting: true });
+
+		windowToasts.fold('library', windowToasts.in('library')[3].id);
+
+		expect(windowToasts.problemsIn('library')).toBe(2);
+		expect(windowToasts.problemsIn('other')).toBe(0);
+	});
 });

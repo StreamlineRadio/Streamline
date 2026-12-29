@@ -7,6 +7,7 @@ mod deck;
 mod engine_format;
 mod load_error;
 mod metadata;
+mod opus;
 mod peaks;
 mod read_gate;
 mod seek_points;
@@ -20,7 +21,7 @@ pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
 pub use load_error::LoadError;
 pub use metadata::{Metadata, read_metadata};
 pub use peaks::{PEAK_LEVELS, Peaks};
-pub use read_gate::ReadGate;
+pub use read_gate::{DeckBusy, ReadGate};
 pub use seek_points::{SeekPoint, SeekPoints};
 
 /// The engine's sample rate. Decks hand out 48 kHz interleaved stereo `f32`.

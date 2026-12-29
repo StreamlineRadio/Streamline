@@ -38,7 +38,7 @@ describe('the messages of modules without a window', () => {
 
 	const act = (module: string, what: string, text: string) =>
 		rpc<string>('module_rpc', {
-			senderId: `test.${module}`,
+			windowId: `test.${module}`,
 			instanceId: `test.${module}`,
 			interface: 'test:background@1',
 			method: 'act',

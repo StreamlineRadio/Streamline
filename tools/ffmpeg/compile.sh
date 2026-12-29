@@ -217,7 +217,10 @@ windows)
 		--disable-stripping '--extra-ldflags=-static -s -Wl,--no-insert-timestamp'
 	;;
 macos)
+	# libavutil/aarch64/crc.S is under the GPL, and FFmpeg 9.1 compiles it into an LGPL build too. The first three options
+	# leave it out. AAC has no use for it.
 	compile aarch64-apple-darwin ffmpeg \
+		--disable-armv8 --disable-arm-crc --disable-pmull \
 		--enable-cross-compile --target-os=darwin --arch=arm64 '--cc=clang -arch arm64' \
 		--extra-cflags=-mmacosx-version-min=11.0 --extra-ldflags=-mmacosx-version-min=11.0
 	compile x86_64-apple-darwin ffmpeg \

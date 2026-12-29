@@ -29,6 +29,7 @@ FFmpeg 9.1 of 2026-11-20, the newest stable release. `compile.sh` has its SHA-25
 
 - `--disable-autodetect` keeps out every library that happens to be on the computer that builds. `--disable-network`, `--disable-avdevice`, `--disable-swscale` and `--disable-doc` take out the rest.
 - The `ffmpeg` program itself always takes 12 small filters with it, such as `crop` and `trim`. They can't be turned off, and are LGPL.
+- On Apple silicon, `--disable-armv8 --disable-arm-crc --disable-pmull` leave out `libavutil/aarch64/crc.S`. That file is under the GPL, and FFmpeg 9.1 compiles it into an LGPL build without a word: `LICENSE.md` doesn't have it in the list of GPL files. The third check below found it in the first run on a Mac. It computes checksums that AAC doesn't use, and the AAC that comes out is the same without it.
 - `--disable-x86asm` leaves out the assembler code that needs nasm. That costs a quarter more processor time, 1.6% of a core in place of 1.3%. In return no platform needs nasm, and all three are built with the same options.
 
 ### How it is linked

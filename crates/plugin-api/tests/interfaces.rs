@@ -239,7 +239,12 @@ fn the_state_and_the_events_have_these_types() {
         ("record ended", vec!["load-id: u64,"]),
         (
             "record load-failed",
-            vec!["load-id: u64,", "reason: string,", "file: string,"],
+            vec![
+                "load-id: u64,",
+                "reason: string,",
+                "file: string,",
+                "by-module: bool,",
+            ],
         ),
         (
             "variant events",

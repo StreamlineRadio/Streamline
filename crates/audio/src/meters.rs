@@ -1,13 +1,14 @@
 //! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
 //! and of every metered node, and publishes the per-channel peak and true RMS of that window as
 //! live fields of the store, which reach the webview at most 30 times a second. A deck shows those
-//! of its player as its `level` too.
+//! of its player as its `level` too, and so does the master those of the output node.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_plugin_api::interfaces::{self, MASTER, MASTER_INSTANCE};
 
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::playhead::DECK_INTERFACE;
@@ -172,12 +173,28 @@ pub fn meter_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 
 /// A consumer for `FanOut::start`, for the player `node` of the deck `instance`. Publishes what its
 /// meter shows as the live field `level`, on `DECK_INTERFACE`, from the first sound on. Modules can
 /// read a deck, and not the meters of the app.
-pub fn level_publisher(
+pub fn deck_level_publisher(
     store: Arc<Store>,
     instance: impl Into<String>,
     node: u32,
 ) -> impl FnMut(&[LevelEntry]) + Send + 'static {
-    let instance = instance.into();
+    level_publisher(store, DECK_INTERFACE, instance.into(), node)
+}
+
+/// The same for the output node, as the one instance of `MASTER`. That is there from the start, and
+/// is silent then.
+pub fn master_level_publisher(store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 'static {
+    store.register_interface(MASTER, interfaces::master());
+    publish_level(&store, MASTER, MASTER_INSTANCE, Frame::default());
+    level_publisher(store, MASTER, MASTER_INSTANCE.to_owned(), MASTER_NODE)
+}
+
+fn level_publisher(
+    store: Arc<Store>,
+    interface: &'static str,
+    instance: String,
+    node: u32,
+) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     let mut meter = Meter {
         published: Some(Frame::default()),
         ..Meter::new()
@@ -187,14 +204,17 @@ pub fn level_publisher(
         for entry in entries.iter().filter(|entry| entry.node == node) {
             meter.push(entry.level);
         }
-        let Some(frame) = meter.changed() else {
-            return;
-        };
-        let level = json!({"peak": frame.peak, "rms": frame.rms_level});
-        let changes = Map::from_iter([("level".to_owned(), level)]);
-        if let Err(err) = store.publish(&instance, DECK_INTERFACE, changes) {
-            tracing::error!(?err, instance, "the level of a deck was not published");
+        if let Some(frame) = meter.changed() {
+            publish_level(&store, interface, &instance, frame);
         }
+    }
+}
+
+fn publish_level(store: &Store, interface: &str, instance: &str, frame: Frame) {
+    let level = json!({"peak": frame.peak, "rms": frame.rms_level});
+    let changes = Map::from_iter([("level".to_owned(), level)]);
+    if let Err(err) = store.publish(instance, interface, changes) {
+        tracing::error!(?err, interface, instance, "a level was not published");
     }
 }
 
@@ -419,7 +439,7 @@ mod tests {
         let store = Arc::new(Store::new(1));
         store.register_interface(DECK_INTERFACE, streamline_plugin_api::interfaces::deck());
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = level_publisher(store, "deck-a", 3);
+        let mut publish = deck_level_publisher(store, "deck-a", 3);
         let levels = |subscription: &Subscription| -> Vec<serde_json::Value> {
             live_values(subscription)
                 .unwrap_or_default()
@@ -449,6 +469,29 @@ mod tests {
         assert_eq!(
             levels(&subscription),
             [json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]})]
+        );
+    }
+
+    #[test]
+    fn the_master_shows_its_level_from_the_start() {
+        let store = Arc::new(Store::new(1));
+        let mut publish = master_level_publisher(Arc::clone(&store));
+        assert_eq!(
+            store.list(|_, _| true),
+            [("master".to_owned(), MASTER.to_owned())]
+        );
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+
+        let mut entries = full_window_of(MASTER_NODE, 0.5, 0.25);
+        entries.extend(full_window_of(3, 1.0, 1.0));
+        publish(&entries);
+
+        let values = live_values(&subscription).unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].interface, MASTER);
+        assert_eq!(
+            values[0].value,
+            json!({"peak": [0.5, 0.25], "rms": [0.5, 0.25]})
         );
     }
 

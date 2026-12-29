@@ -367,6 +367,19 @@ mod tests {
             }
         }
 
+        /// Waits until a load looks its song up for deck A, and gives its `loadId`.
+        fn looked_up(&self) -> u64 {
+            let deck = self.rig.decks.deck("deck-a").unwrap();
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Some(load_id) = deck.looked_up_load() {
+                    return load_id;
+                }
+                assert!(Instant::now() < deadline, "no song is looked up");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         /// The answers of the loads that a plugin can have, after which it is busy.
         fn load_until_busy(&self, plugin: &str, song: &str) -> Vec<AppAnswer> {
             (0..=MAX_LOADS_OF_ALL)
@@ -501,7 +514,8 @@ mod tests {
     #[test]
     fn the_window_of_a_plugin_sees_the_state_the_live_values_and_the_events_of_a_deck() {
         let studio = Studio::new();
-        let subscription = studio.modules.subscribe(PLUGIN);
+        let interfaces = [DECK_INTERFACE, NOW_PLAYING_SOURCE, REMOTE].map(str::to_owned);
+        let (subscription, _) = studio.modules.subscribe(PLUGIN, interfaces.into()).unwrap();
         let next = || {
             let update =
                 async { tokio::time::timeout(WAIT, subscription.next(Instant::now())).await };
@@ -716,11 +730,13 @@ mod tests {
             let library = studio.rig.hold_the_library();
             let mut loads = studio.load_until_busy(PLUGIN, &song);
             assert_eq!(loads.len(), MAX_LOADS);
+            // Which of the loads is looked up first is up to the runtime.
+            let looked_up = studio.looked_up();
 
             end(&studio);
 
-            let waiting = loads.split_off(1);
-            for answer in studio.wait_for(waiting) {
+            let of_looked_up = loads.remove(usize::try_from(looked_up - 1).unwrap());
+            for answer in studio.wait_for(loads) {
                 assert_eq!(answer, Err(CommandError::Unavailable));
             }
             studio.start_plugin(PLUGIN_ID, PLUGIN);
@@ -733,6 +749,7 @@ mod tests {
             assert!(studio.load(PLUGIN, &song).is_none());
 
             drop(library);
+            assert_eq!(studio.wait_for(vec![of_looked_up]), [Ok(json!(looked_up))]);
             for (load_id, answer) in (MAX_LOADS + 1..).zip(studio.wait_for(again)) {
                 assert_eq!(answer, Ok(json!(load_id)));
             }

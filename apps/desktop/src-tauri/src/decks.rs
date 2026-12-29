@@ -426,7 +426,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn wait_until_loaded(&self, instance: &str, title: &str) -> Map<String, Value> {
+        pub(crate) fn wait_until_loaded(&self, instance: &str, title: &str) -> Map<String, Value> {
             self.wait_for(instance, title, |state| {
                 state["isReady"] == true && state["currentSong"]["title"] == title
             })
@@ -440,7 +440,7 @@ pub(crate) mod tests {
             self.decks.deck(instance)?.ask(play_now)?.load_file(path)
         }
 
-        fn load_from_library(&self, song_id: &str) -> Result<(), DeckError> {
+        pub(crate) fn load_from_library(&self, song_id: &str) -> Result<(), DeckError> {
             self.decks.ask_for_library()?.load_song(song_id)
         }
 

@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 
 use flate2::Crc;
+use streamline_plugin_api::is_language;
 
 /// The files in `ui/` of an unpacked package. A file goes by the exact name that the package has
 /// for it, so a name never says where on the disk to look.
@@ -39,6 +40,18 @@ impl UiFiles {
     /// Of the package, in lowercase hex digits. Another version of the module has another one.
     pub fn package_sha256(&self) -> &str {
         &self.package_sha256
+    }
+
+    /// The languages that the module has messages in: `nl` for `messages/nl.json`.
+    pub(crate) fn message_languages(&self) -> Vec<&str> {
+        let mut languages: Vec<_> = self
+            .contents
+            .keys()
+            .filter_map(|name| name.strip_prefix("messages/")?.strip_suffix(".json"))
+            .filter(|language| is_language(language))
+            .collect();
+        languages.sort_unstable();
+        languages
     }
 
     pub(crate) fn size(&self, name: &str) -> Option<u64> {

@@ -10,6 +10,7 @@ mod end_tags;
 mod engine_format;
 mod load_error;
 mod metadata;
+mod opus;
 mod peaks;
 mod read_gate;
 mod seek_points;

@@ -1,8 +1,8 @@
 # Interfaces of the app
 
-A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. The types of their commands are WIT packages in `crates/plugin-api/wit/interfaces`, and `crates/plugin-api/src/interfaces.rs` has the fields and events. A plugin can also bring [interfaces of its own](./own-interfaces.md).
+A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. Their types are WIT files in `crates/plugin-api/wit/interfaces`: `interface commands` has the commands, and `interface state` the state and the events. [The SDK](./js-sdk.md#the-types-of-the-interfaces) has them in TypeScript. A plugin can also bring [interfaces of its own](./own-interfaces.md).
 
-Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
+Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type, except a field that is "for the app itself". Don't use one of those: it can change or go away in any version, and the SDK has no type for it.
 
 ## Using one
 
@@ -18,7 +18,7 @@ An instance is one window, and its id is the id of that window. `list` of `strea
 
 A plugin that needs an interface which this version of the app doesn't have, such as a later major version, isn't started. Its window says that this version of Streamline doesn't have it, and that a newer one may. The Deck being turned off is not that: your plugin runs then.
 
-A command names the instance that it is for. Logic calls `streamline:deck/client`, which has the instance as its first parameter. The app sends the command of a UI with `module_rpc`, in which the names of commands and arguments are in camelCase: `setVolume` with `{"volume": 1}`. An answer without a value is `null` there.
+A command names the instance that it is for. Logic calls `streamline:deck/client`, which has the instance as its first parameter. A web UI calls [`hostApi.rpc`](./ui.md#commands), in which the names of commands and arguments are in camelCase: `setVolume` with `{"volume": 1}`. An answer without a value is `null` there.
 
 There can be no Deck at all. The user can close its window, change to another layout, or turn the Deck off. Its state is then gone, and a command answers `unavailable`.
 
@@ -80,7 +80,7 @@ Two fields are live. They come at most 30 times a second, and only the latest va
 | `position` | number | Where the song is, in seconds.                                                                  |
 | `level`    | object | `{peak: [left, right], rms: [left, right]}`, linear, after the volume of the deck. 1 is 0 dBFS. |
 
-Subtract `position` from `duration` for the time that is left.
+Subtract `position` from `duration` for the time that is left. To show the `level`, use [a meter](./ui.md#meters).
 
 ### Events
 
@@ -163,6 +163,7 @@ More reasons can come, so ignore one that you don't know: the command failed, an
 | `imports`          | array            | The adds that run or wait, each `{id, state, total, done, alreadyThere, unreadable}`, in the order in which they are done. Those of the user are here too. |
 | `undoSortFolderId` | string or `null` | For the app itself.                                                                                                                                        |
 | `undoFolders`      | string or `null` | For the app itself.                                                                                                                                        |
+| `undoSongs`        | string or `null` | For the app itself.                                                                                                                                        |
 
 The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only one is `adding` at a time. The app tries the last two again at its next start. `total` is `null` until the files are counted. `alreadyThere` counts the files that were in the list before, and `unreadable` has the folders that couldn't be read. An add that is done is no longer in `imports`.
 
@@ -175,6 +176,14 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only on
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
 
 A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
+
+## streamline:master@1
+
+The mix of all decks: what every encoder and the local output get. It has one instance, `master`, which is always there. It has no commands, no events and no other state than its level.
+
+| Field   | Type   | What it is                                                                                                                                       |
+| ------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `level` | object | Live, so at most 30 times a second. `{peak: [left, right], rms: [left, right]}`, linear. 1 is 0 dBFS. To show it, use [a meter](./ui.md#meters). |
 
 ## streamline:now-playing-source@1
 

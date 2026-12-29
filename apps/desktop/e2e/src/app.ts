@@ -267,6 +267,41 @@ export const startApp = async ({
 	return { ui: started.ui, inspect: started.inspect, dataDir, stop };
 };
 
+export type AppWithoutDriver = Pick<RunningApp, 'inspect' | 'dataDir' | 'stop'>;
+
+/**
+ * Starts the app as a user does, for a test of the start itself: WebDriver waits for the page. It is
+ * back once dev-inspect listens. `meanwhile` runs from the first moment, with the data folder.
+ */
+export const startWithoutDriver = async (
+	environment: Record<string, string>,
+	meanwhile?: (dataDir: string) => Promise<void>
+): Promise<AppWithoutDriver> => {
+	const dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+	const appProcess = spawn(appPath, [], {
+		env: appEnvironment(dataDir, environment),
+		stdio: 'ignore',
+		detached: process.platform !== 'win32'
+	});
+	liveLeaders.add(appProcess);
+	const exited = new Promise((resolve) => appProcess.once('exit', resolve).once('error', resolve));
+	let inspect: DevInspect | undefined;
+	const stop = async () => {
+		inspect?.close();
+		killGroup(appProcess);
+		await exited;
+		liveLeaders.delete(appProcess);
+		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+	};
+	try {
+		[inspect] = await Promise.all([DevInspect.connect(dataDir), meanwhile?.(dataDir)]);
+	} catch (err) {
+		await stop();
+		throw err;
+	}
+	return { inspect, dataDir, stop };
+};
+
 export interface SecondLaunch {
 	/** Null when the process was killed. */
 	exitCode: number | null;

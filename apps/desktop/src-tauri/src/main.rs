@@ -21,6 +21,8 @@ mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+#[cfg(target_os = "linux")]
+mod page_start;
 mod page_watch;
 mod plugin_discovery;
 mod plugins;

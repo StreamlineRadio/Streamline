@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use crate::module_ui;
+use crate::{module_ui, page_start};
 use crate::{native_quit, navigation, window_place};
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
@@ -96,6 +96,7 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
     };
     #[cfg(target_os = "linux")]
     {
+        page_start::guard(&window)?;
         module_ui::keep_modules_in_frames(&window)?;
         module_ui::turn_off_link_hints(&window)?;
         module_ui::take_no_messages(&window)?;

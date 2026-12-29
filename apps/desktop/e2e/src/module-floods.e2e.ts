@@ -10,7 +10,7 @@ import { assertNothingWentWrong, readStats } from './health.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
-import { appProcessIds, webProcessIds } from './webprocess.ts';
+import { appProcessIds, killWebProcesses, webProcessIds } from './webprocess.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /**
@@ -573,6 +573,81 @@ describe(
 			await rig.markThePage();
 
 			await rig.flood('main', 'a loop, and nothing after it');
+			await rig.stops('flooding-1', 'hung');
+
+			assert.equal(await comesBack(rig, 'main'), HUNG);
+			rig.workIn('main');
+			assert.equal(await rig.isTheSamePage(), true);
+			await rig.isAlive(CALM_WINDOW);
+			await rig.assertThatTheDeckPlaysOn();
+		});
+	}
+);
+
+// Nothing tells which module it was, or whether it was one.
+describe(
+	'the modules in a page whose web process crashes',
+	{ skip: process.platform !== 'linux' && 'WebKitGTK only' },
+	() => {
+		let rig: Awaited<ReturnType<typeof openApp>>;
+
+		before(
+			async () => {
+				rig = await openApp({}, { outlivesPage: true });
+			},
+			{ timeout: 120_000 }
+		);
+
+		after(() => rig?.app.stop());
+
+		it('are stopped at the first crash, and the page of the app comes back', async () => {
+			const places = await rig.places();
+			await rig.markThePage();
+
+			await rig.openedLongAgo();
+			assert.equal(await killWebProcesses(rig.app.dataDir), 1);
+			await rig.stops('flooding-1', 'suspected');
+			await rig.stops('calm-1', 'suspected');
+
+			assert.match(await comesBack(rig, FLOODING_WINDOW), SUSPECTED);
+			assert.match(await rig.messageIn(CALM_WINDOW), SUSPECTED);
+			assert.deepEqual(await rig.places(), places);
+			await rig.assertThatTheDeckPlaysOn();
+			await rig.loadAgain(FLOODING_WINDOW);
+			await rig.loadAgain(CALM_WINDOW);
+		});
+
+		it('go on when another one opened right before it', async () => {
+			await rig.openedLongAgo();
+			await rig.install(LOOPING, moduleScript('flooding'));
+			await rig.isAlive(scopeOf('looping-1'));
+			await rig.markThePage();
+
+			assert.equal(await killWebProcesses(rig.app.dataDir), 1);
+			await rig.stops('looping-1', 'hung');
+
+			assert.equal(await comesBack(rig, scopeOf('looping-1')), HUNG);
+			await rig.isAlive(FLOODING_WINDOW);
+			await rig.isAlive(CALM_WINDOW);
+			await rig.assertThatTheDeckPlaysOn();
+		});
+
+		it('go on when the page of another one in a window of its own crashes', async () => {
+			const [mainId] = await webProcessIds(rig.app.dataDir);
+			await rig.markThePage();
+			await rig.app.inspect.call('pop_out_module', {
+				instanceId: 'flooding-1',
+				moduleId: FLOODING
+			});
+			rig.workIn('module-flooding-1');
+			await rig.isAlive('main');
+			await rig.markThePage();
+
+			const ids = await webProcessIds(rig.app.dataDir);
+			process.kill(
+				ids.find((id) => id !== mainId)!,
+				'SIGKILL'
+			);
 			await rig.stops('flooding-1', 'hung');
 
 			assert.equal(await comesBack(rig, 'main'), HUNG);

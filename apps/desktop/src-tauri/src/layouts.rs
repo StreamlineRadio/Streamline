@@ -258,6 +258,7 @@ mod tests {
             .manage(layouts.clone())
             .manage(defaults.clone())
             .manage(switches)
+            .manage(modules)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -505,10 +506,14 @@ mod tests {
         let lifecycle =
             module_switches::tests::lifecycle_of(&store, dir.path(), Arc::clone(&modules));
         lifecycle.installed([background_package(dir.path(), MODULE_ID, BACKGROUND)]);
+        let layouts = open_layouts(&dir, &runtime);
+        let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
+        let switches =
+            module_switches::tests::switches(&host(), &lifecycle, &dialogs, &layouts, None);
         let app = mock_builder()
-            .manage(open_layouts(&dir, &runtime))
+            .manage(layouts)
             .manage(open_defaults(&dir))
-            .manage(None::<Arc<Decks>>)
+            .manage(switches)
             .manage(lifecycle)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))

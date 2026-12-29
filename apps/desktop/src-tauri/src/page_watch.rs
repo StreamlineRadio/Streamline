@@ -664,6 +664,7 @@ mod tests {
                     .map(|(id, module_id)| ModuleWindow {
                         id: (*id).to_owned(),
                         module_id: (*module_id).to_owned(),
+                        settings_json: "{}".to_owned(),
                     })
                     .collect(),
                 popped_out: HashSet::new(),
@@ -879,6 +880,7 @@ mod tests {
         rig.windows.push(ModuleWindow {
             id: "b".to_owned(),
             module_id: CLOCK.to_owned(),
+            settings_json: "{}".to_owned(),
         });
 
         rig.silent_until_action();
@@ -925,6 +927,7 @@ mod tests {
         let window = ModuleWindow {
             id: "a".to_owned(),
             module_id: JINGLES.to_owned(),
+            settings_json: "{}".to_owned(),
         };
 
         for _ in 0..60 {
@@ -1321,6 +1324,7 @@ mod tests {
         let window = ModuleWindow {
             id: "a".to_owned(),
             module_id: JINGLES.to_owned(),
+            settings_json: "{}".to_owned(),
         };
         page_watch.tick(Seen {
             usage: usage(100 * MB),

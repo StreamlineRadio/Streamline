@@ -12,15 +12,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
-use crate::icecast::{
-    TlsHandshakes, find, head_with_authorization, host_header, in_time, open, parse_status,
-    single_line, write_and_flush,
-};
-use crate::{IcecastConfig, StreamError};
+use crate::connection::{host_header, in_time, open_socket, single_line, write_and_flush};
+use crate::icecast::{TlsHandshakes, find, head_with_authorization, open, parse_status};
+use crate::{IcecastConfig, ShoutcastConfig, StreamError};
 
 /// The least time between the starts of two requests.
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
-/// Icecast drops a request whose head is 4096 bytes or more, without an answer.
+/// Icecast and the Shoutcast DNAS drop a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
 /// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
@@ -74,20 +72,52 @@ async fn send_titles_with(
     titles: &mut watch::Receiver<StreamTags>,
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
-    let mount = &icecast_config.mount;
     keep_updated(titles, |tags| async move {
-        tracing::debug!(%mount, "updating the title on Icecast");
-        let outcome = update(icecast_config, &tags.line(), tls_handshakes).await;
-        match &outcome {
-            Ok(()) => {}
-            Err(err @ StreamError::Network(_)) => {
-                tracing::warn!(%mount, %err, "cannot update the title");
-            }
-            Err(err) => tracing::warn!(%mount, %err, "Icecast refused the title"),
-        }
-        outcome
+        let title = tags.line();
+        let updating = update(icecast_config, &title, tls_handshakes);
+        logged(&icecast_config.mount, updating).await
     })
     .await
+}
+
+/// Keeps the title that a Shoutcast server shows for the stream up to date, at the pace of
+/// [`send_titles`], with the same titles and until the same end.
+///
+/// The password of the source is in the address of the request, where Shoutcast wants it. Anybody on
+/// the way to the server can read it, and a proxy may write it to its log.
+///
+/// Any refusal but a failure of the network ends the run with its error, as in [`send_titles`]. The
+/// DNAS 2.6 only has one refusal: [`StreamError::Auth`]. To everything else it says "OK", also when
+/// it ignores the title and keeps showing the last one. It does that when no source is on the
+/// stream, and for the titles that it takes for a placeholder or a mistake: "Unknown", "Track 1",
+/// "Artist - ..." and all that start with a mark like `(`, `'`, `!`, `+` or `.`.
+pub async fn send_titles_to_shoutcast(
+    shoutcast_config: &ShoutcastConfig,
+    titles: &mut watch::Receiver<StreamTags>,
+) -> Result<(), StreamError> {
+    let stream = &shoutcast_config.label();
+    keep_updated(titles, |tags| async move {
+        let title = tags.line();
+        logged(stream, update_shoutcast(shoutcast_config, &title)).await
+    })
+    .await
+}
+
+/// Does the update, and logs it.
+async fn logged(
+    stream: &str,
+    update: impl Future<Output = Result<(), StreamError>>,
+) -> Result<(), StreamError> {
+    tracing::debug!(%stream, "updating the title");
+    let outcome = update.await;
+    match &outcome {
+        Ok(()) => {}
+        Err(err @ StreamError::Network(_)) => {
+            tracing::warn!(%stream, %err, "cannot update the title");
+        }
+        Err(err) => tracing::warn!(%stream, %err, "the server refused the title"),
+    }
+    outcome
 }
 
 /// Keeps the title in the Ogg stream of the encoder up to date with the newest value of `titles`,
@@ -164,11 +194,7 @@ async fn update(
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
     let head = request_head(icecast_config, title);
-    if head.len() >= MAX_HEAD_BYTES {
-        return Err(StreamError::Protocol(
-            "the request is too long for Icecast".to_owned(),
-        ));
-    }
+    check_length(&head)?;
     let turn = tls_handshakes.turn().await?;
     in_time(async {
         let mut socket = open(icecast_config, tls_handshakes, turn).await?;
@@ -182,6 +208,32 @@ async fn update(
         }
     })
     .await
+}
+
+async fn update_shoutcast(
+    shoutcast_config: &ShoutcastConfig,
+    title: &str,
+) -> Result<(), StreamError> {
+    let head = shoutcast_request_head(shoutcast_config, title);
+    check_length(&head)?;
+    in_time(async {
+        let mut socket = open_socket(&shoutcast_config.host, shoutcast_config.port).await?;
+        write_and_flush(&mut socket, head.as_bytes()).await?;
+        match read_response(&mut socket).await? {
+            (200..=299, _) => Ok(()),
+            (status, _) => Err(StreamError::from_status(status)),
+        }
+    })
+    .await
+}
+
+fn check_length(head: &str) -> Result<(), StreamError> {
+    if head.len() >= MAX_HEAD_BYTES {
+        return Err(StreamError::Protocol(
+            "the request is too long for the server".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The status of the response and its body, read as far as the `Content-Length` says. A status
@@ -236,7 +288,7 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
          Host: {host}\r\n",
         mount = percent_encode(&single_line(&icecast_config.mount)),
         title = percent_encode(title),
-        host = host_header(icecast_config),
+        host = host_header(&icecast_config.host, icecast_config.port),
     );
     let after_authorization = format!(
         "User-Agent: Streamline/{version}\r\n\
@@ -247,10 +299,35 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
     head_with_authorization(icecast_config, &before_authorization, &after_authorization)
 }
 
+/// The `GET` request for a Shoutcast server. Version 1 only takes it from a browser, which it tells by
+/// "Mozilla" in the `User-Agent`.
+fn shoutcast_request_head(shoutcast_config: &ShoutcastConfig, title: &str) -> Zeroizing<String> {
+    let password = Zeroizing::new(percent_encode(&shoutcast_config.password_text()));
+    let stream = shoutcast_config.stream_id.map(|id| format!("&sid={id}"));
+    let after_password = format!(
+        "{stream}&song={title} HTTP/1.0\r\n\
+         Host: {host}\r\n\
+         User-Agent: Streamline/{version} (Mozilla compatible)\r\n\
+         \r\n",
+        stream = stream.unwrap_or_default(),
+        title = percent_encode(title),
+        host = host_header(&shoutcast_config.host, shoutcast_config.port),
+        version = env!("CARGO_PKG_VERSION"),
+    );
+    Zeroizing::new(
+        [
+            "GET /admin.cgi?mode=updinfo&pass=",
+            &password,
+            &after_password,
+        ]
+        .concat(),
+    )
+}
+
 /// Everything but letters, digits and `-._~` as `%XX` per byte, so the text can't end its query
-/// value or start another one.
+/// value or start another one. The buffer never grows, so of a password no copy stays behind.
 fn percent_encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
+    let mut encoded = String::with_capacity(3 * text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             encoded.push(char::from(byte));
@@ -274,7 +351,8 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::icecast::HANDSHAKE_TIMEOUT;
+    use crate::ShoutcastFormat;
+    use crate::connection::HANDSHAKE_TIMEOUT;
     use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]
@@ -331,6 +409,32 @@ mod tests {
         let head = request_head(&icecast_config, &long);
 
         assert!(head.contains("Authorization: Basic "));
+        assert_eq!(head.capacity(), head.len());
+    }
+
+    #[test]
+    fn the_password_for_shoutcast_is_never_in_a_buffer_that_grew() {
+        let password = "\u{e9}&".repeat(1_000);
+        let shoutcast_config = ShoutcastConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 8000,
+            source_port: 8001,
+            password: SecretString::from(password.clone()),
+            stream_id: None,
+            format: ShoutcastFormat::Mp3,
+            stream_name: None,
+            genre: None,
+            url: None,
+            public_listing: false,
+            bitrate_kbps: 128,
+        };
+
+        let encoded = percent_encode(&password);
+        let head = shoutcast_request_head(&shoutcast_config, "Title");
+
+        assert_eq!(encoded.len(), 9_000);
+        assert_eq!(encoded.capacity(), 9_000);
+        assert!(head.contains(&encoded));
         assert_eq!(head.capacity(), head.len());
     }
 
@@ -648,7 +752,7 @@ mod tests {
         assert_eq!(
             outcome,
             Err(StreamError::Protocol(
-                "the request is too long for Icecast".to_owned()
+                "the request is too long for the server".to_owned()
             ))
         );
     }
@@ -715,7 +819,7 @@ mod tests {
         assert_eq!(
             refused,
             Err(StreamError::Protocol(
-                "the request is too long for Icecast".to_owned()
+                "the request is too long for the server".to_owned()
             ))
         );
         // It got as far as connecting to a port where nothing listens.

@@ -63,7 +63,8 @@ jobs:
       # The rust cache keeps ~/.cargo/bin, so this is a no-op after the first run.
       - run: cargo install tauri-driver --locked --version 2.2.0
 
-      - run: pnpm run test-servers:up
+      # The app only streams to Icecast.
+      - run: pnpm run test-servers:up icecast
 
       - run: pnpm e2e
 

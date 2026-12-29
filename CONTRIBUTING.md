@@ -114,16 +114,19 @@ The lint doesn't see text built anywhere else: `$derived.by`, `.ts` and `.svelte
 
 ### Test servers
 
-The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.
+The streaming tests use local test servers in Docker: Icecast and a Shoutcast DNAS 2.
 
 ```bash
-pnpm test-servers:up      # start them and print the URLs
-pnpm test-servers:down    # stop and remove them
+pnpm test-servers:up            # start them and print the URLs
+pnpm test-servers:up icecast    # start only this one
+pnpm test-servers:down          # stop and remove them
 ```
 
 The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
 
-In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+The DNAS is closed source, and the image we use was last built in 2021. That's why it's pinned to a digest and runs without rights, with a read-only file system and without internet. It only comes for amd64. Its settings are in `dev/shoutcast.conf`. A source can use any stream number, so give every test a number of its own.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate (`icecast()` or `shoutcast()`) and return early when it's `None`:
 
 ```rust
 let Some(icecast) = streamline_test_servers::icecast() else {

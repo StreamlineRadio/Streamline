@@ -1,0 +1,195 @@
+use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use secrecy::SecretString;
+use streamline_encode::{
+    BitrateMode, ByteReader, Codec, CodecError, Encoder, INPUT_CHANNELS, INPUT_SAMPLE_RATE,
+    Mp3Codec, PcmFormat, StreamTags,
+};
+use streamline_stream::{
+    ShoutcastConfig, ShoutcastFormat, StreamError, StreamState, StreamStatus,
+    stream_to_shoutcast_with_reconnect,
+};
+use tokio::task::JoinHandle;
+
+pub const PASSWORD: &str = "s3cret-pass-1234";
+
+/// A source for the port, with nothing filled in that can be left out.
+pub fn shoutcast_config(source_port: u16) -> ShoutcastConfig {
+    ShoutcastConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 1,
+        source_port,
+        password: SecretString::from(PASSWORD),
+        stream_id: None,
+        format: ShoutcastFormat::Mp3,
+        stream_name: None,
+        genre: None,
+        url: None,
+        public_listing: false,
+        bitrate_kbps: 128,
+    }
+}
+
+pub fn title(text: &str) -> StreamTags {
+    StreamTags {
+        title: Some(text.to_owned()),
+        artist: None,
+    }
+}
+
+pub fn mp3_codec() -> Mp3Codec {
+    let format = PcmFormat {
+        sample_rate: INPUT_SAMPLE_RATE,
+        channels: 2,
+    };
+    Mp3Codec::new(128, BitrateMode::Constant, format).unwrap()
+}
+
+/// Stands in for the AAC encoder: writes AAC frames in ADTS, whatever the input is. The frames are
+/// silence and 16 bytes each, so there are more of them than the audio needs. That makes the bitrate
+/// a normal one, and the server doesn't take long to recognize the format.
+#[derive(Default)]
+pub struct SilentAac {
+    frames: usize,
+}
+
+const AAC_FRAMES: usize = 1_024;
+/// One frame of AAC-LC silence at 44.1 kHz stereo, behind its ADTS header.
+pub const SILENT_AAC_FRAME: [u8; 16] = [
+    0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80,
+];
+
+impl Codec for SilentAac {
+    fn pcm_format(&self) -> PcmFormat {
+        PcmFormat {
+            sample_rate: 44_100,
+            channels: 2,
+        }
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        128
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.frames += pcm.len() / 2;
+        while self.frames >= AAC_FRAMES {
+            self.frames -= AAC_FRAMES;
+            out.extend_from_slice(&SILENT_AAC_FRAME.repeat(23));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+        Ok(())
+    }
+}
+
+/// An encoder that gets a tone in real time until it is dropped.
+pub struct Playing {
+    _encoder: Encoder,
+    keeps_playing: Arc<AtomicBool>,
+}
+
+impl Playing {
+    pub fn start(codec: impl Codec + 'static) -> (Self, ByteReader) {
+        let (encoder, mut writer, reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+        let keeps_playing = Arc::new(AtomicBool::new(true));
+        let playing = Arc::clone(&keeps_playing);
+        // 440 periods fit in a second, so 44 fit in a tenth of it and the tone has no seams.
+        let tone: Vec<f32> = (0..INPUT_SAMPLE_RATE / 10)
+            .flat_map(|frame| {
+                let phase = TAU * 440.0 * frame as f32 / INPUT_SAMPLE_RATE as f32;
+                [0.25 * phase.sin(); INPUT_CHANNELS]
+            })
+            .collect();
+        thread::spawn(move || {
+            while playing.load(Ordering::Acquire) {
+                writer.push(&tone);
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let playing = Self {
+            _encoder: encoder,
+            keeps_playing,
+        };
+        (playing, reader)
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.keeps_playing.store(false, Ordering::Release);
+    }
+}
+
+/// A running stream with everything it said about itself. Dropping it stops the stream.
+pub struct Stream {
+    pub task: JoinHandle<StreamError>,
+    statuses: Arc<Mutex<Vec<StreamStatus>>>,
+    _playing: Playing,
+}
+
+impl Stream {
+    pub fn start(shoutcast_config: ShoutcastConfig, codec: impl Codec + 'static) -> Self {
+        let (playing, mut reader) = Playing::start(codec);
+        let statuses = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&statuses);
+        let task = tokio::spawn(async move {
+            let on_status = move |status| {
+                recorded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(status);
+            };
+            stream_to_shoutcast_with_reconnect(&shoutcast_config, &mut reader, on_status).await
+        });
+        Self {
+            task,
+            statuses,
+            _playing: playing,
+        }
+    }
+
+    pub fn statuses(&self) -> Vec<StreamStatus> {
+        self.statuses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn states(&self) -> Vec<StreamState> {
+        self.statuses().iter().map(|status| status.state).collect()
+    }
+
+    /// Waits until the stream has said `state` for the `count`th time.
+    pub async fn until(&self, state: StreamState, count: usize) {
+        eventually(&format!("{state:?} number {count}"), || {
+            let states = self.states();
+            states.iter().filter(|seen| **seen == state).count() >= count
+        })
+        .await;
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Waits up to 15 seconds for `condition`.
+pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let wait = async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}

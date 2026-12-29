@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use secrecy::SecretString;
 use streamline_encode::StreamTags;
-use streamline_stream::{IcecastClient, IcecastConfig, StreamError, send_titles_trusting};
+use streamline_stream::{
+    IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, ShoutcastFormat, StreamError,
+    send_titles_to_shoutcast, send_titles_trusting,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -94,6 +97,22 @@ fn tls_config(port: u16) -> IcecastConfig {
     }
 }
 
+fn shoutcast_config(port: u16, source_port: u16) -> ShoutcastConfig {
+    ShoutcastConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        source_port,
+        password: SecretString::from(PASSWORD),
+        stream_id: Some(7),
+        format: ShoutcastFormat::Mp3,
+        stream_name: None,
+        genre: None,
+        url: None,
+        public_listing: false,
+        bitrate_kbps: 128,
+    }
+}
+
 #[tokio::test]
 async fn logs_never_hold_the_password() {
     let logs = Arc::new(Mutex::new(Vec::new()));
@@ -160,12 +179,38 @@ async fn logs_never_hold_the_password() {
             .is_err()
     );
 
+    for (answer, expected) in [
+        (&b"Invalid Password\r\n"[..], StreamError::Auth),
+        (b"OK2\r\nicy-caps:11\r\n\r\n", StreamError::Refused),
+    ] {
+        let source_port = serve_once(answer).await;
+        let refused = ShoutcastClient::connect(&shoutcast_config(1, source_port)).await;
+        assert_eq!(refused.err(), Some(expected));
+    }
+    for (answer, expected) in [
+        (&b"HTTP/1.1 200 OK\r\n\r\n"[..], Ok(())),
+        (b"HTTP/1.1 401 Unauthorized\r\n\r\n", Err(StreamError::Auth)),
+        (
+            b"HTTP/1.1 500 Whatever\r\n\r\n",
+            Err(StreamError::Protocol("unexpected status 500".to_owned())),
+        ),
+    ] {
+        let port = serve_once(answer).await;
+        assert_eq!(
+            send_titles_to_shoutcast(&shoutcast_config(port, 1), &mut receiver).await,
+            expected
+        );
+    }
+
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("/live"), "the client logged nothing: {logs}");
     assert!(logs.contains("updating the title"), "{logs}");
     assert!(logs.contains("refused the title"), "{logs}");
     assert!(logs.contains("tls=true"), "{logs}");
     assert!(logs.contains("TLS certificate error"), "{logs}");
+    assert!(logs.contains("connecting to Shoutcast"), "{logs}");
+    assert!(logs.contains("the server refused the stream"), "{logs}");
+    assert!(logs.contains("stream=127.0.0.1:1#7"), "{logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
 }

@@ -1,10 +1,12 @@
-//! Builds the logic of the test modules as WASM components, like a plugin author would.
+//! Builds the logic of the test modules and of the hello-module of the SDK as WASM components, like a
+//! plugin author would.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
 const TARGET: &str = "wasm32-wasip2";
+const HELLO_MODULE: &str = "../../sdk/examples/hello-module";
 
 /// The folder of each test module, with the variable that says where its component is.
 const MODULES: [(&str, &str); 6] = [
@@ -19,22 +21,24 @@ const MODULES: [(&str, &str); 6] = [
 fn main() {
     println!("cargo::rerun-if-changed=../../Cargo.lock");
     println!("cargo::rerun-if-changed=../../crates/plugin-api/wit");
+    println!("cargo::rerun-if-changed=../../sdk/rust");
     for (module, variable) in MODULES {
-        println!("cargo::rerun-if-changed={module}");
-        let component = build(module);
-        println!("cargo::rustc-env={variable}={}", component.display());
+        build(module, &format!("streamline_test_{module}"), variable);
     }
+    build(HELLO_MODULE, "hello_module", "HELLO_MODULE_WASM");
 }
 
-fn build(module: &str) -> PathBuf {
-    let folder = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(module);
+/// Puts the path of the component in the variable.
+fn build(folder: &str, library: &str, variable: &str) {
+    println!("cargo::rerun-if-changed={folder}");
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     // Not the usual one, because the cargo that runs this script holds its lock.
     let target_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     let status = Command::new(env::var_os("CARGO").unwrap())
         .args(["build", "--release", "--locked", "--target", TARGET])
         .arg("--manifest-path")
-        .arg(folder.join("Cargo.toml"))
+        .arg(manifest_dir.join(folder).join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir)
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
@@ -49,10 +53,11 @@ fn build(module: &str) -> PathBuf {
         .expect("cargo starts");
     assert!(
         status.success(),
-        "the test module {module} doesn't build. If the target {TARGET} is missing: \
+        "{library} doesn't build. If the target {TARGET} is missing: \
          rustup target add {TARGET}"
     );
-    target_dir
+    let component = target_dir
         .join(TARGET)
-        .join(format!("release/streamline_test_{module}.wasm"))
+        .join(format!("release/{library}.wasm"));
+    println!("cargo::rustc-env={variable}={}", component.display());
 }

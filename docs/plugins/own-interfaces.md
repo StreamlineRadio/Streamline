@@ -2,7 +2,7 @@
 
 A plugin can offer something that the app doesn't know, such as a playlist or a light show, and other plugins can use it. You describe the interface in your package. The host then checks everything that goes through it, so the maker of another plugin can rely on your description.
 
-`dev/test-module/playlist` is a plugin that brings an interface, and `dev/test-module/wall` is one of another maker that uses it.
+`dev/test-module/playlist` is a plugin that brings an interface, and `dev/test-module/wall` is one of another maker that uses it. The [Rust SDK](./rust-sdk.md#commands-and-state-of-your-own) makes a trait of the description.
 
 ## The name
 
@@ -69,7 +69,7 @@ interface state {
 
 The file only has interfaces. Keep the `world` that you build your logic with in another file, outside of `interfaces/`: a description with a world is refused.
 
-`streamline:host/types@1.0.0` is the host API that you built for. A later app with the same major version reads your description too. An app that is older than the version you name doesn't. Use one version of it in a file.
+Always write `streamline:host/types@1.0.0`. The package keeps that version in every 1.x of the host API, so a later app and a later SDK read your description too. Which version of the host API your plugin needs is in `hostApi` of the manifest.
 
 You can leave out what you don't have, but not everything. In JSON, names are in camelCase: `played-by` is `playedBy`. Any field may be `null`, which is also what it is before you show it.
 

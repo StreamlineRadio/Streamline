@@ -1,5 +1,6 @@
-//! The logic of six modules, for tests that need a real one. Their sources are in the folders next to
-//! this one, and the build script compiles those, so no binary is committed.
+//! The logic of modules, for tests that need a real one. The sources of six are in the folders next to
+//! this one, and the seventh is the example of the SDK. The build script compiles them, so no binary is
+//! committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
 pub const WASM: &[u8] = include_bytes!(env!("TEST_MODULE_WASM"));
@@ -42,3 +43,11 @@ pub const WALL_WASM: &[u8] = include_bytes!(env!("TEST_WALL_WASM"));
 
 /// What a package with that component has in `interfaces/`.
 pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");
+
+/// The example of the SDK, `sdk/examples/hello-module`, which plugin authors start from.
+pub const HELLO_WASM: &[u8] = include_bytes!(env!("HELLO_MODULE_WASM"));
+
+pub const HELLO_MANIFEST: &str = include_str!("../../../sdk/examples/hello-module/manifest.toml");
+
+/// What its package has in `interfaces/`.
+pub const HELLO_WIT: &str = include_str!("../../../sdk/examples/hello-module/interfaces/hello.wit");

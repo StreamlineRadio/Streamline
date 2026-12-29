@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-add-instance"
+description = "Enables the layout_add_instance command without any pre-configured scope."
+commands.allow = ["layout_add_instance"]
+
+[[permission]]
+identifier = "deny-layout-add-instance"
+description = "Denies the layout_add_instance command without any pre-configured scope."
+commands.deny = ["layout_add_instance"]

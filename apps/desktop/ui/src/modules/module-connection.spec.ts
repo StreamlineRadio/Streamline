@@ -239,6 +239,62 @@ describe('ModuleConnection', () => {
 
 			expect(sent()).toEqual(['window-1: deck-a load']);
 		});
+
+		describe('when the page of the app subscribed again, as answers can have got lost', () => {
+			const lost = (id: number) => [
+				{ kind: 'refused', id, error: { kind: 'failed', reason: expect.any(String) } }
+			];
+
+			it('that were sent are refused, and never sent twice, and the next ones go out', async () => {
+				await page.sends(
+					rpc(1, 'deck-a', 'load'),
+					rpc(2, 'deck-a', 'play'),
+					rpc(3, 'deck-b', 'stop')
+				);
+
+				page.storeConnectsAgain();
+				await settled();
+
+				expect(page.about(1)).toEqual(lost(1));
+				expect(page.about(2)).toEqual([]);
+				expect(page.about(3)).toEqual(lost(3));
+				expect(sent()).toEqual([
+					'window-1: deck-a load',
+					'window-1: deck-b stop',
+					'window-1: deck-a play'
+				]);
+				inHost[2].answer(null);
+				await settled();
+				expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
+			});
+
+			it('ignore an answer that still comes', async () => {
+				await page.sends(
+					rpc(1, 'deck-a', 'load'),
+					rpc(2, 'deck-a', 'play'),
+					rpc(3, 'deck-a', 'seek')
+				);
+				page.storeConnectsAgain();
+				await settled();
+
+				inHost[0].answer('late');
+				await settled();
+
+				expect(page.about(1)).toEqual(lost(1));
+				expect(sent()).toEqual(['window-1: deck-a load', 'window-1: deck-a play']);
+			});
+
+			it('have room for 16 again', async () => {
+				const many = Array.from({ length: 16 }, (_, i) => rpc(i + 1, `deck-${i}`, 'play'));
+				await page.sends(...many);
+
+				page.storeConnectsAgain();
+				await page.sends(rpc(17, 'deck-0', 'stop'));
+
+				expect(page.about(17)).toEqual([]);
+				expect(sent().slice(16)).toEqual(['window-1: deck-0 stop']);
+			});
+		});
 	});
 
 	describe('state', () => {
@@ -311,7 +367,33 @@ describe('ModuleConnection', () => {
 			await settled();
 
 			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(3);
-			expect(numberOf(2)).toBe(numberOf(0));
+			const update = hostSends(2, snapshot(9));
+			await settled();
+			expect(page.about(1)).toEqual([{ kind: 'updated', id: 1, update }]);
+		});
+
+		it('starts over then as well when an answer of the host got lost', async () => {
+			let refuseLate: (err: unknown) => void = () => {};
+			commands.moduleSubscribe.mockReturnValueOnce(
+				new Promise((_resolve, reject) => (refuseLate = reject))
+			);
+			await page.sends(subscribe(1));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(2);
+			// The host takes a call under an old number for another subscription, if it comes last.
+			expect(numberOf(1)).not.toBe(numberOf(0));
+
+			refuseLate({ kind: 'unavailable' });
+			hostSends(0, snapshot(3));
+			const update = hostSends(1, snapshot(9));
+			await page.sends({ id: 1, kind: 'acknowledge' });
+			expect(page.about(1)).toEqual([{ kind: 'updated', id: 1, update }]);
+			expect(commands.moduleAck).toHaveBeenCalledExactlyOnceWith(numberOf(1));
+
+			await page.sends({ id: 1, kind: 'unsubscribe' });
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledExactlyOnceWith(numberOf(1));
 		});
 
 		it('ends when the page says so, and when the module is gone', async () => {
@@ -357,6 +439,24 @@ describe('ModuleConnection', () => {
 			await page.sends(subscribe(2));
 			expect(page.about(2)).toEqual([]);
 			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(17);
+		});
+
+		it('has room for 16 again when the page of the app subscribed again', async () => {
+			const answers: (() => void)[] = [];
+			commands.moduleUnsubscribe.mockImplementation(
+				() => new Promise<void>((resolve) => answers.push(resolve))
+			);
+			const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+			await page.sends(...ids.map(subscribe));
+			await page.sends(...ids.map((id): PageRequest => ({ id, kind: 'unsubscribe' })));
+
+			page.storeConnectsAgain();
+			await page.sends(...ids.map((id) => subscribe(id + 20)));
+			expect(page.about(36)).toEqual([]);
+
+			answers.forEach((answer) => answer());
+			await page.sends(subscribe(40));
+			expect(page.about(40)).toEqual([{ kind: 'refused', id: 40, error: { kind: 'busy' } }]);
 		});
 	});
 
@@ -576,6 +676,20 @@ describe('ModuleConnection', () => {
 			]);
 			const [, { value }] = page.received as { value: ArrayBuffer }[];
 			expect([...new Uint8Array(value)]).toEqual([1, 2, 3]);
+		});
+
+		it('come again when the page of the app subscribed again, as one can have got lost', async () => {
+			const fetched = vi.fn(() => new Promise<Response>(() => {}));
+			vi.stubGlobal('fetch', fetched);
+			await page.sends(coverArt(1, 'a'), coverArt(2, 'b'));
+			fetched.mockResolvedValue(new Response(null, { status: 404 }));
+
+			page.storeConnectsAgain();
+			await settled();
+
+			const lost = { kind: 'failed', reason: expect.any(String) };
+			expect(page.about(1)).toEqual([{ kind: 'refused', id: 1, error: lost }]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
 		});
 
 		it('are 200 at most that wait', async () => {

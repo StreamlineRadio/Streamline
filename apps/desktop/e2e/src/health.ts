@@ -12,6 +12,7 @@ const COUNTERS = [
 
 export interface Stats {
 	health: Record<string, unknown>;
+	engine: Record<string, unknown>;
 	/** Goes up with every change the store publishes. */
 	storeSeq: number;
 }
@@ -19,10 +20,13 @@ export interface Stats {
 export const readStats = async (inspect: DevInspect): Promise<Stats> => {
 	const stats = await inspect.call('stats');
 	assert.ok(
-		isRecord(stats) && isRecord(stats.health) && typeof stats.storeSeq === 'number',
+		isRecord(stats) &&
+			isRecord(stats.health) &&
+			isRecord(stats.engine) &&
+			typeof stats.storeSeq === 'number',
 		JSON.stringify(stats)
 	);
-	return { health: stats.health, storeSeq: stats.storeSeq };
+	return { health: stats.health, engine: stats.engine, storeSeq: stats.storeSeq };
 };
 
 /**

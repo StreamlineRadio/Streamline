@@ -491,7 +491,21 @@ pub(crate) mod tests {
         /// The blocks that the engine was too late for. Each is silence in the tap.
         #[cfg(debug_assertions)]
         pub(crate) fn late_blocks(&self) -> u64 {
-            self.engine.stats()["lateBlocks"].as_u64().unwrap()
+            self.blocks().1
+        }
+
+        /// All blocks so far, and those that the engine was too late for.
+        #[cfg(debug_assertions)]
+        pub(crate) fn blocks(&self) -> (u64, u64) {
+            let stats = self.engine.stats();
+            let count = |name: &str| stats[name].as_u64().unwrap();
+            (count("blocks"), count("lateBlocks"))
+        }
+
+        /// The blocks for which the deck hadn't read its song in time.
+        #[cfg(all(unix, debug_assertions))]
+        pub(crate) fn underruns(&self, instance: &str) -> u64 {
+            self.decks.deck(instance).unwrap().player().underruns()
         }
 
         fn play_file(&self, instance: &str, song: &Path, name: &str) {

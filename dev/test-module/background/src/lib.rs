@@ -1,10 +1,11 @@
 #![cfg(target_family = "wasm")]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +28,9 @@ struct Background {
     started: Instant,
     settings_changes: u32,
     rings: Vec<u32>,
+    /// Files and connections that stay open.
+    open: Vec<Box<dyn Any>>,
+    listener: Option<TcpListener>,
 }
 
 impl Module for Background {
@@ -35,6 +39,8 @@ impl Module for Background {
             started: Instant::now(),
             settings_changes: 0,
             rings: Vec::new(),
+            open: Vec::new(),
+            listener: None,
         }
     }
 
@@ -125,6 +131,29 @@ impl Background {
                 return Ok(path.to_str().unwrap().to_owned());
             }
             "connect" => return talk(text).map_err(failed),
+            "keep files open" => return Ok(self.keep_open(text, |path| File::open(path))),
+            "keep ports open" => {
+                return Ok(self.keep_open(text, |address| UdpSocket::bind(address)));
+            }
+            "keep connections open" => {
+                return Ok(self.keep_open(text, |address| TcpStream::connect(address)));
+            }
+            "listen" => {
+                let listener = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
+                let address = listener.local_addr().map_err(failed)?;
+                self.listener = Some(listener);
+                return Ok(address.to_string());
+            }
+            "keep callers" => {
+                let listener = self.listener.take().unwrap();
+                let kept = self.keep_open(text, |_| listener.accept());
+                self.listener = Some(listener);
+                return Ok(kept);
+            }
+            "close everything" => {
+                self.open.clear();
+                self.listener = None;
+            }
             "take memory" => {
                 let megabytes: usize = text.parse().unwrap();
                 return Ok(vec![1_u8; megabytes << 20].len().to_string());
@@ -144,6 +173,22 @@ impl Background {
             _ => return Err(CallError::Unsupported),
         }
         Ok(String::new())
+    }
+
+    /// `text` is what to open and how often. Says how many opened, and why no more did.
+    fn keep_open<T: 'static>(
+        &mut self,
+        text: &str,
+        open: impl Fn(&str) -> io::Result<T>,
+    ) -> String {
+        let (what, times) = text.split_once('\n').unwrap();
+        for opened in 0..number(times) {
+            match open(what) {
+                Ok(it) => self.open.push(Box::new(it)),
+                Err(err) => return format!("{opened} {err:?}"),
+            }
+        }
+        times.to_owned()
     }
 
     /// `text` is the id and the milliseconds, such as `7 100`.

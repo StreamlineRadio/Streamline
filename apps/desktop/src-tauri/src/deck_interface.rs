@@ -661,18 +661,15 @@ mod tests {
     }
 
     /// The files are pipes that nobody writes to, which is like a disk that doesn't answer.
-    #[cfg(unix)]
+    #[cfg(all(unix, debug_assertions))]
     #[test]
     fn the_decks_play_on_while_plugins_wait_for_a_file_and_compute() {
+        // All that run at once, each plugin with as many as it may have.
         const FILE_CALLS: usize = 64;
+        const PLUGINS: usize = 4;
+        const DECKS: [&str; 2] = ["deck-a", "deck-b"];
         let studio = Studio::new();
-        let manifest = Manifest::parse(&format!(
-            "id = \"com.example.background\"\nname = \"Background\"\nversion = \"1.0.0\"\n\
-             author = \"Example\"\nhostApi = \"^1.2.0\"\nkind = \"window\"\n\
-             implements = [\"{BACKGROUND}\"]\n\
-             [ui]\ndefaultSize = {{ width = 300, height = 200 }}\n"
-        ));
-        let (manifest, runtime) = (manifest.unwrap(), &studio.runtime);
+        let runtime = &studio.runtime;
         let start = |command: &str, text: String, number: usize| {
             let instance = format!("background-{number}");
             let act = json!({"what": command, "text": text});
@@ -684,22 +681,28 @@ mod tests {
         };
         studio.rig.runtime.block_on(async {
             let modules = &studio.modules;
-            let module = modules.load(
-                runtime,
-                &manifest,
-                &[],
-                streamline_test_module::BACKGROUND_WASM,
-                |_| Ok(()),
-            );
-            let module = module.await.unwrap();
-            for number in 0..=FILE_CALLS {
-                let instance = format!("background-{number}");
-                let started = modules.start(runtime, &instance, &module);
-                started.await.unwrap();
+            for plugin in 0..=PLUGINS {
+                let manifest = Manifest::parse(&format!(
+                    "id = \"com.example.background-{plugin}\"\nname = \"Background\"\n\
+                     version = \"1.0.0\"\nauthor = \"Example\"\nhostApi = \"^1.2.0\"\n\
+                     kind = \"window\"\nimplements = [\"{BACKGROUND}\"]\n\
+                     [ui]\ndefaultSize = {{ width = 300, height = 200 }}\n"
+                ));
+                let wasm = streamline_test_module::BACKGROUND_WASM;
+                let manifest = manifest.unwrap();
+                let module = modules.load(runtime, &manifest, &[], wasm, |_| Ok(()));
+                let module = module.await.unwrap();
+                let first = plugin * FILE_CALLS / PLUGINS;
+                for number in first..first + FILE_CALLS / PLUGINS {
+                    let instance = format!("background-{number}");
+                    let started = modules.start(runtime, &instance, &module);
+                    started.await.unwrap();
+                }
             }
         });
         studio.rig.play_long_song("deck-a", "a");
         let pipes = tempfile::tempdir().unwrap();
+        let (blocks_before, late_before) = studio.rig.blocks();
 
         let waiting: Vec<_> = (0..FILE_CALLS)
             .map(|number| {
@@ -715,12 +718,18 @@ mod tests {
 
         // It loads and starts a song too.
         studio.rig.play_long_song("deck-b", "b");
-        for deck in ["deck-a", "deck-b"] {
+        for deck in DECKS {
             let position = |state: &Map<String, Value>| state["position"].as_f64().unwrap();
             let before = position(&studio.rig.state(deck));
             let plays_on = |state: &Map<String, Value>| position(state) > before + 1.0;
             studio.rig.wait_for(deck, "the song goes on", plays_on);
         }
         assert!(waiting.iter().all(|call| !call.is_finished()));
+        assert_eq!(runtime.waited_file_calls(), 0, "they all have a thread");
+        assert_eq!(DECKS.map(|deck| studio.rig.underruns(deck)), [0, 0]);
+        let (blocks, late) = studio.rig.blocks();
+        let (blocks, late) = (blocks - blocks_before, late - late_before);
+        // A busy computer has some too: background_pool_xruns.rs has the same margin.
+        assert!(late <= blocks / 4, "{late} late blocks of {blocks}");
     }
 }

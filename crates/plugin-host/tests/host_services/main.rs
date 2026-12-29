@@ -6,11 +6,13 @@ mod files_and_connections;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+use streamline_core::open_files::raise_open_files_limit;
 use streamline_core::store::{InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
 use streamline_db::Writer;
 use streamline_plugin_host::{
@@ -128,6 +130,8 @@ impl Rig {
         files: &[(&str, &str)],
     ) -> Self {
         log();
+        // As the app does at its start.
+        raise_open_files_limit();
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
         let interfaces = [
@@ -163,7 +167,7 @@ impl Rig {
              version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.2.0\"\n\
              implements = [\"{implements}\"]\n{more}"
         );
-        lifecycle.installed([package(&folder, &manifest, logic, files)]);
+        lifecycle.installed([package(folder.path(), &manifest, logic, files)]);
         Rig {
             module_id: module_id.to_owned(),
             store,
@@ -298,13 +302,8 @@ fn log() -> &'static Log {
     })
 }
 
-fn package(
-    folder: &TempDir,
-    manifest: &str,
-    logic: &[u8],
-    more: &[(&str, &str)],
-) -> InstalledPackage {
-    let path = folder.path().join("background.slplugin");
+fn package(folder: &Path, manifest: &str, logic: &[u8], more: &[(&str, &str)]) -> InstalledPackage {
+    let path = folder.join("background.slplugin");
     let mut zip = ZipWriter::new(File::create(&path).unwrap());
     let mut files = vec![
         ("manifest.toml", manifest.as_bytes()),
@@ -868,4 +867,33 @@ fn a_module_without_message_files_has_the_keys() {
     assert_eq!(rig.act("language", "").unwrap(), "nl");
     assert_eq!(rig.act("text", "played count=3").unwrap(), "played");
     assert_eq!(rig.log(), [""; 0]);
+}
+
+/// They share one thread, so both take the time of two.
+#[test]
+fn windows_that_compute_at_their_start_dont_stop_each_other() {
+    let logic = r#"
+        (component
+            (import "wasi:clocks/monotonic-clock@0.2.6" (instance $clock
+                (export "now" (func (result u64)))))
+            (core func $now (canon lower (func $clock "now")))
+            (core module $module
+                (import "clock" "now" (func $now (result i64)))
+                (func $start (local $until i64)
+                    (local.set $until (i64.add (call $now) (i64.const 11_000_000_000)))
+                    (loop $on (br_if $on (i64.lt_u (call $now) (local.get $until)))))
+                (start $start))
+            (core instance (instantiate $module
+                (with "clock" (instance (export "now" (func $now)))))))
+    "#;
+    let logic = wat::parse_str(logic).unwrap();
+    let kind = "kind = \"window\"\nui = { defaultSize = { width = 400, height = 300 } }\n";
+    let rig = Rig::with_logic("com.alice.starts-slowly", &logic, NOTES, kind);
+    let windows = ["window-1", "window-2"];
+
+    rig.follow(&windows.map(|id| (id, "{}")));
+
+    for id in windows {
+        rig.wait_until_it_runs(id);
+    }
 }

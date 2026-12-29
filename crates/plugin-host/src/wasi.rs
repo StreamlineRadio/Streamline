@@ -1,74 +1,183 @@
 //! What a module gets of the computer: files, connections, the time, and a log for what it prints. These
 //! are the functions of WASI 0.2, which the standard library of most languages is written for.
 //!
-//! They come from `wasmtime-wasi`, and `files.rs` has how a module finds a file. A module sees none of
-//! the environment variables, and nobody types anything for it.
+//! They come from `wasmtime-wasi`. How a module opens a file is in `files.rs`, and what the library
+//! doesn't limit about connections is in `connections.rs`. A module sees none of the environment
+//! variables, and nobody types anything for it.
 
-use std::mem;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::time::Duration;
 
 use bytes::Bytes;
+use streamline_plugin_api::ModuleId;
 use tokio::io::AsyncWrite;
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::timeout;
 use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
-use wasmtime_wasi::filesystem::Dir;
+use wasmtime_wasi::filesystem::{Descriptor, Dir};
 use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError, StreamResult};
-use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, async_trait};
 
-use crate::files;
+use crate::file_calls::{FileCalls, PluginCalls};
+use crate::files::OpenFile;
 use crate::logic::InstanceState;
 use crate::module_log::ModuleLog;
+use crate::{connections, files};
 
 /// How many bytes a module may print in one call, because nothing interrupts the host while it takes
 /// them. In WASI a call with more than the host allows ends the module, and this is the number that the
 /// functions which wait always have.
 const MAX_WRITE: usize = 4_096;
 
+/// How many files and connections all plugins can have open together, and one instance. The system has a
+/// limit too, for the whole app, and the decks and the streams need room in it.
+const OPEN: usize = 1_024;
+const OPEN_OF_ONE_INSTANCE: usize = 256;
+
+/// How much an instance can have of anything in the host, such as streams and what it waits for. One
+/// that wants more ends.
+const TABLE_ENTRIES: usize = 4_096;
+
+/// How long an instance waits until the files are closed that it is done with. One on a disk that
+/// doesn't answer never is.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
 pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     wasmtime_wasi::p2::add_to_linker_async(linker)?;
-    files::link(linker)
+    files::link(linker)?;
+    connections::link(linker)
 }
 
-/// What an instance has open.
-pub(crate) struct Wasi {
-    wasi_ctx: WasiCtx,
-    pub(crate) table: ResourceTable,
-    /// The folder that the instance starts in, see `files.rs`.
-    pub(crate) root: Dir,
-    /// Files that it is done with.
-    pub(crate) closing: Vec<AbortOnDropJoinHandle<()>>,
+/// What the instances of all modules share.
+pub(crate) struct SharedWasi {
+    /// The folder that every instance starts in, see `files.rs`.
+    root: Dir,
+    pub(crate) calls: FileCalls,
+    open: Arc<Semaphore>,
 }
 
-impl Wasi {
-    pub(crate) fn new(root: Dir, log: Arc<Mutex<ModuleLog>>) -> Self {
+impl SharedWasi {
+    /// `tasks` runs the instances, and has the threads for [`FileCalls`].
+    pub(crate) fn new(tasks: Handle) -> io::Result<Self> {
+        Ok(SharedWasi {
+            root: files::root()?,
+            calls: FileCalls::new(tasks),
+            open: Arc::new(Semaphore::new(OPEN)),
+        })
+    }
+
+    pub(crate) fn instance(&self, module: &ModuleId, log: Arc<Mutex<ModuleLog>>) -> Wasi {
         let wasi_ctx = WasiCtx::builder()
             .stdout(Printer(Arc::clone(&log)))
-            .stderr(Printer(log))
+            .stderr(Printer(Arc::clone(&log)))
             .inherit_network()
             .allow_tcp(true)
             .allow_udp(true)
             .allow_ip_name_lookup(true)
             .build();
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(TABLE_ENTRIES);
+        let calls = self.calls.of(module);
+        let root = Descriptor::Dir(self.root.clone());
+        let root = OpenFile::new(root, PathBuf::new(), None, Arc::clone(&calls));
         Wasi {
             wasi_ctx,
-            table: ResourceTable::new(),
-            root,
+            table,
+            log,
+            calls,
+            root: Arc::new(root),
+            open_of_all: Arc::clone(&self.open),
+            open: Arc::new(Semaphore::new(OPEN_OF_ONE_INSTANCE)),
+            sockets: HashMap::new(),
             closing: Vec::new(),
         }
     }
 }
 
-impl Drop for Wasi {
-    /// An instance ends on the thread of all modules, and closing a file can wait for its disk.
-    fn drop(&mut self) {
-        let table = mem::take(&mut self.table);
-        if !table.is_empty() {
-            let _ = thread::Builder::new()
-                .name("module-closes".to_owned())
-                .spawn(move || drop(table));
+/// What an instance has open.
+pub(crate) struct Wasi {
+    pub(crate) wasi_ctx: WasiCtx,
+    pub(crate) table: ResourceTable,
+    log: Arc<Mutex<ModuleLog>>,
+    pub(crate) calls: Arc<PluginCalls>,
+    pub(crate) root: Arc<OpenFile>,
+    open_of_all: Arc<Semaphore>,
+    open: Arc<Semaphore>,
+    /// The places of its sockets, by their number in the table.
+    pub(crate) sockets: HashMap<u32, OpenPlace>,
+    /// Files that it is done with.
+    pub(crate) closing: Vec<Closing>,
+}
+
+/// Counts one open file or connection for as long as it is there.
+pub(crate) struct OpenPlace {
+    _of_instance: OwnedSemaphorePermit,
+    _of_all: OwnedSemaphorePermit,
+}
+
+/// A file that closes.
+pub(crate) struct Closing {
+    path: PathBuf,
+    /// Its sender is gone when the file is closed.
+    closed: watch::Receiver<()>,
+}
+
+impl Closing {
+    pub(crate) fn new(path: PathBuf, closed: watch::Receiver<()>) -> Self {
+        Closing { path, closed }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.closed.has_changed().is_err()
+    }
+}
+
+impl Wasi {
+    pub(crate) fn warn_once(&self, warning: &'static str) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.warn_once(warning);
+    }
+
+    /// For one more file or connection. `None` when too many are open.
+    pub(crate) async fn open_place(&mut self) -> Option<OpenPlace> {
+        let is_full = |places: &Semaphore| places.available_permits() == 0;
+        if is_full(&self.open) || is_full(&self.open_of_all) {
+            // The files that the module is done with may still have theirs.
+            self.wait_for_all_closes().await;
         }
+        let one_of = |places: &Arc<Semaphore>| Arc::clone(places).try_acquire_owned().ok();
+        let place = one_of(&self.open).zip(one_of(&self.open_of_all));
+        if place.is_none() {
+            self.warn_once(
+                "a module can't open a file or a connection, because too many are open already",
+            );
+        }
+        place.map(|(of_instance, of_all)| OpenPlace {
+            _of_instance: of_instance,
+            _of_all: of_all,
+        })
+    }
+
+    /// Windows doesn't delete or rename a folder with an open file in it.
+    pub(crate) async fn wait_for_all_closes(&mut self) {
+        self.wait_for_closes(|_| true).await;
+    }
+
+    /// Waits until these files are closed, and only once for one that doesn't.
+    pub(crate) async fn wait_for_closes(&mut self, is_one: impl Fn(&Path) -> bool) {
+        let closing = self.closing.extract_if(.., |closing| is_one(&closing.path));
+        let closing: Vec<_> = closing.collect();
+        let closed = async {
+            for mut closing in closing {
+                while closing.closed.changed().await.is_ok() {}
+            }
+        };
+        let _ = timeout(CLOSE_LIMIT, closed).await;
     }
 }
 
@@ -124,41 +233,5 @@ impl OutputStream for Printer {
 
     fn flush(&mut self) -> StreamResult<()> {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    use super::*;
-
-    /// A file on a disk that doesn't answer.
-    struct HungFile(mpsc::Receiver<()>);
-
-    impl Drop for HungFile {
-        fn drop(&mut self) {
-            let _ = self.0.recv();
-        }
-    }
-
-    #[test]
-    fn the_end_of_an_instance_doesnt_wait_for_a_file_that_doesnt_close() {
-        let module = "com.alice.jingles".parse().unwrap();
-        let log = ModuleLog::new(module, "a".to_owned(), Arc::default());
-        let mut wasi = Wasi::new(files::root().unwrap(), Arc::new(Mutex::new(log)));
-        let (disk, answers) = mpsc::channel();
-        wasi.table.push(HungFile(answers)).unwrap();
-        // The test fails after this, and doesn't hang.
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(10));
-            drop(disk);
-        });
-
-        let started = Instant::now();
-        drop(wasi);
-
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

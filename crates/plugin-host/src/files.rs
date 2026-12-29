@@ -5,27 +5,33 @@
 //! it starts in, `/`, is only a sign here. The system finds the folder that a path is in, and the
 //! library does the rest in that folder.
 //!
-//! All of it that can wait for a disk is on the threads for that of the runtime.
+//! All of it that can wait for a disk is a file call (see `file_calls.rs`), and closing a file is one
+//! too.
 
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use wasmtime::component::{HasSelf, Linker, Resource};
-use wasmtime_wasi::filesystem::{Descriptor, Dir, WasiFilesystemView};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use wasmtime::component::{HasSelf, Linker, Resource, ResourceTable};
+use wasmtime_wasi::filesystem::{Descriptor, Dir, WasiFilesystemCtx, WasiFilesystemCtxView};
 use wasmtime_wasi::p2::bindings::filesystem::preopens;
 use wasmtime_wasi::p2::bindings::filesystem::types::{
     self, Advice, DescriptorFlags, DescriptorStat, DescriptorType, DirectoryEntry,
     DirectoryEntryStream, ErrorCode, HostDescriptor, HostDirectoryEntryStream, MetadataHashValue,
     NewTimestamp, OpenFlags, PathFlags,
 };
-use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult};
-use wasmtime_wasi::runtime::spawn_blocking;
-use wasmtime_wasi::{FsPerms, OpenMode};
+use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult, ReaddirIterator};
+use wasmtime_wasi::{FsPerms, OpenMode, WasiCtx};
 
+use crate::file_calls::PluginCalls;
+use crate::file_streams::{Reader, To, Writer};
 use crate::logic::InstanceState;
+use crate::wasi::{Closing, OpenPlace, Wasi};
 
 /// The current folder of a module, without its first `/`. The SDK sets it, so a path that isn't full
 /// starts with it. Without that a module would leave the `/` out, and `list.txt` would be `/list.txt`.
@@ -34,8 +40,8 @@ const NOT_A_FULL_PATH: &str = "streamline:not-a-full-path";
 /// Has the place of the files of the library.
 pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     linker.allow_shadowing(true);
-    types::add_to_linker::<_, HasSelf<InstanceState>>(linker, |state| state)?;
-    preopens::add_to_linker::<_, HasSelf<InstanceState>>(linker, |state| state)?;
+    types::add_to_linker::<_, HasSelf<Wasi>>(linker, |state| &mut state.wasi)?;
+    preopens::add_to_linker::<_, HasSelf<Wasi>>(linker, |state| &mut state.wasi)?;
     linker.allow_shadowing(false);
     Ok(())
 }
@@ -47,7 +53,107 @@ pub(crate) fn root() -> io::Result<Dir> {
 }
 
 fn folder(file: File) -> Dir {
-    Dir::new(file, FsPerms::ReadWrite, OpenMode::READ, false)
+    Dir::new(file, FsPerms::ReadWrite, OpenMode::READ, true)
+}
+
+/// The library in one file call. It does everything on the thread that it is called on.
+pub(crate) struct Library {
+    files: WasiFilesystemCtx,
+    pub(crate) table: ResourceTable,
+}
+
+impl Library {
+    pub(crate) fn new() -> Self {
+        static FILES: LazyLock<WasiFilesystemCtx> = LazyLock::new(|| {
+            let mut library = WasiCtx::builder();
+            library.allow_blocking_current_thread(true);
+            library.build().filesystem().clone()
+        });
+        Library {
+            files: FILES.clone(),
+            table: ResourceTable::new(),
+        }
+    }
+
+    pub(crate) fn view(&mut self) -> WasiFilesystemCtxView<'_> {
+        WasiFilesystemCtxView {
+            ctx: &mut self.files,
+            table: &mut self.table,
+        }
+    }
+
+    pub(crate) fn add(&mut self, file: &OpenFile) -> FsResult<Resource<Descriptor>> {
+        Ok(self.table.push(file.descriptor().clone())?)
+    }
+
+    /// Only for the thread of a file call.
+    pub(crate) fn wait_for<T>(work: impl Future<Output = T>) -> T {
+        Handle::current().block_on(work)
+    }
+
+    fn run<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut WasiFilesystemCtxView<'_>) -> FsResult<T>,
+    ) -> FsResult<T> {
+        Self::wait_for(work(&mut self.view()))
+    }
+}
+
+/// A file or a folder that a module opened. The module, its streams and the calls for the file share it,
+/// and the last one of them has it closed in a file call.
+pub(crate) struct OpenFile {
+    /// Always there until it closes.
+    open: Option<Open>,
+    path: PathBuf,
+    calls: Arc<PluginCalls>,
+}
+
+struct Open {
+    descriptor: Descriptor,
+    _place: Option<OpenPlace>,
+    /// Says that the file is closed when it is dropped, so it comes last.
+    closed: watch::Sender<()>,
+}
+
+impl OpenFile {
+    pub(crate) fn new(
+        descriptor: Descriptor,
+        path: PathBuf,
+        place: Option<OpenPlace>,
+        calls: Arc<PluginCalls>,
+    ) -> Self {
+        let open = Open {
+            descriptor,
+            _place: place,
+            closed: watch::Sender::new(()),
+        };
+        OpenFile {
+            open: Some(open),
+            path,
+            calls,
+        }
+    }
+
+    fn open(&self) -> &Open {
+        self.open.as_ref().expect("only the end takes it")
+    }
+
+    fn descriptor(&self) -> &Descriptor {
+        &self.open().descriptor
+    }
+
+    pub(crate) fn calls(&self) -> &Arc<PluginCalls> {
+        &self.calls
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        // When the app quits first, nobody closes it. This thread would wait for its disk.
+        let open = ManuallyDrop::new(self.open.take());
+        self.calls
+            .run_later(move || drop(ManuallyDrop::into_inner(open)));
+    }
 }
 
 /// Whether a function is about a link itself or about what it points to.
@@ -67,21 +173,27 @@ impl From<PathFlags> for Links {
     }
 }
 
-/// A folder that the library knows, and a path in it.
-struct Place {
-    folder: u32,
-    path: String,
-    /// The folder is only open for one call.
-    is_temporary: bool,
+/// What a function is about.
+enum Target {
+    Full(PathBuf),
+    /// In a folder that the module opened itself.
+    In(Arc<OpenFile>, String),
 }
 
-impl Place {
-    fn folder(&self) -> Resource<Descriptor> {
-        Resource::new_borrow(self.folder)
+impl Target {
+    fn path(&self) -> PathBuf {
+        match self {
+            Target::Full(path) => path.clone(),
+            Target::In(folder, path) => folder.path.join(path),
+        }
     }
 
-    fn path(&self) -> String {
-        self.path.clone()
+    /// The folder that it is in, and its name there.
+    fn find(&self, links: Links) -> FsResult<(Descriptor, String)> {
+        Ok(match self {
+            Target::Full(path) => find(path, links)?,
+            Target::In(folder, path) => (folder.descriptor().clone(), path.clone()),
+        })
     }
 }
 
@@ -105,7 +217,7 @@ fn for_windows(path: &str) -> String {
 }
 
 /// Opens the folder that a path is in, and gives its name there.
-fn find(path: &Path, links: Links) -> Result<(Dir, String), ErrorCode> {
+fn find(path: &Path, links: Links) -> Result<(Descriptor, String), ErrorCode> {
     // With a slash at the end the system says what a link points to, and not that it is one.
     let mut path = Cow::Borrowed(path.components().as_path());
     if links == Links::Followed && path.is_symlink() {
@@ -116,7 +228,8 @@ fn find(path: &Path, links: Links) -> Result<(Dir, String), ErrorCode> {
         _ => (&*path, Some(".")),
     };
     let name = name.ok_or(ErrorCode::IllegalByteSequence)?;
-    Ok((folder(open_folder(parent)?), name.to_owned()))
+    let folder = Descriptor::Dir(folder(open_folder(parent)?));
+    Ok((folder, name.to_owned()))
 }
 
 /// Also one that the user can't list, as long as they can open what is in it.
@@ -147,86 +260,153 @@ fn open_folder(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Does something that the library isn't needed for.
-async fn on_disk<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> FsResult<T> {
-    spawn_blocking(work).await.map_err(|err| match err.kind() {
+fn error_code(err: io::Error) -> ErrorCode {
+    match err.kind() {
         // The library doesn't know this one, and a module may copy the file then.
-        ErrorKind::CrossesDevices => ErrorCode::CrossDevice.into(),
+        ErrorKind::CrossesDevices => ErrorCode::CrossDevice,
         _ => err.into(),
-    })
+    }
 }
 
-impl InstanceState {
-    /// The full path that a function is about. `None` when it is about something in a folder that the
-    /// module opened itself, which the library does.
-    async fn full_path(
-        &mut self,
-        folder: &Resource<Descriptor>,
-        path: &str,
-    ) -> FsResult<Option<PathBuf>> {
-        // Windows doesn't delete a folder with a file in it that is still open.
-        while let Some(closing) = self.wasi.closing.pop() {
-            closing.await;
+impl Wasi {
+    fn filesystem(&mut self) -> WasiFilesystemCtxView<'_> {
+        WasiFilesystemCtxView {
+            ctx: self.wasi_ctx.filesystem(),
+            table: &mut self.table,
         }
-        let root = &self.wasi.root.dir;
-        match self.wasi.table.get(folder)? {
-            Descriptor::Dir(folder) if Arc::ptr_eq(&folder.dir, root) => {}
-            _ => return Ok(None),
+    }
+
+    fn add(&mut self, file: Arc<OpenFile>) -> wasmtime::Result<Resource<Descriptor>> {
+        Ok(Resource::new_own(self.table.push(file)?.rep()))
+    }
+
+    fn opened(&self, file: &Resource<Descriptor>) -> FsResult<&Arc<OpenFile>> {
+        let file = Resource::<Arc<OpenFile>>::new_borrow(file.rep());
+        Ok(self.table.get(&file)?)
+    }
+
+    fn target(&self, folder: &Resource<Descriptor>, path: String) -> FsResult<Target> {
+        let folder = self.opened(folder)?;
+        if !Arc::ptr_eq(folder, &self.root) {
+            return Ok(Target::In(Arc::clone(folder), path));
         }
-        if let Some(path) = full_path(path) {
-            return Ok(Some(path));
+        if let Some(path) = full_path(&path) {
+            return Ok(Target::Full(path));
         }
         // The error itself can't have a text.
-        self.log().warn_once(
+        self.warn_once(
             "a module opens a path that isn't full, which is an error. A full one starts with / or, \
              on Windows, with a drive or a server",
         );
         Err(ErrorCode::Invalid.into())
     }
 
-    /// Where the library finds this path. After the call, [`Self::leave`] it.
-    async fn find(
+    /// Has the library do something with an open file.
+    async fn with_file<T: Send + 'static>(
         &mut self,
-        folder: &Resource<Descriptor>,
-        path: String,
-        links: Links,
-    ) -> FsResult<Place> {
-        let Some(path) = self.full_path(folder, &path).await? else {
-            return Ok(Place {
-                folder: folder.rep(),
-                path,
-                is_temporary: false,
-            });
+        file: &Resource<Descriptor>,
+        work: impl AsyncFnOnce(&mut WasiFilesystemCtxView<'_>, Resource<Descriptor>) -> FsResult<T>
+        + Send
+        + 'static,
+    ) -> FsResult<T> {
+        let file = Arc::clone(self.opened(file)?);
+        let work = move || {
+            let mut library = Library::new();
+            let file = library.add(&file)?;
+            library.run(async |library| work(library, file).await)
         };
-        let (folder, path) = spawn_blocking(move || find(&path, links)).await?;
-        let folder = self.wasi.table.push(Descriptor::Dir(folder))?;
-        Ok(Place {
-            folder: folder.rep(),
-            path,
-            is_temporary: true,
-        })
+        self.calls.run(work).await
     }
 
-    async fn leave(&mut self, place: Place) -> FsResult<()> {
-        if place.is_temporary {
-            let folder = Resource::<Descriptor>::new_own(place.folder);
-            let folder = self.wasi.table.delete(folder)?;
-            spawn_blocking(move || drop(folder)).await;
+    /// Has the library do something in the folder that the target is in.
+    async fn in_folder<T: Send + 'static>(
+        &mut self,
+        target: Target,
+        links: Links,
+        work: impl AsyncFnOnce(
+            &mut WasiFilesystemCtxView<'_>,
+            Resource<Descriptor>,
+            String,
+        ) -> FsResult<T>
+        + Send
+        + 'static,
+    ) -> FsResult<T> {
+        let work = move || {
+            let mut library = Library::new();
+            let (folder, name) = target.find(links)?;
+            let folder = library.table.push(folder)?;
+            library.run(async |library| work(library, folder, name).await)
+        };
+        self.calls.run(work).await
+    }
+
+    /// Does something that the library is only needed for in a folder that the module opened itself.
+    async fn on_disk<T: Send + 'static>(
+        &mut self,
+        target: Target,
+        at_path: fn(PathBuf) -> io::Result<T>,
+        in_folder: impl AsyncFnOnce(
+            &mut WasiFilesystemCtxView<'_>,
+            Resource<Descriptor>,
+            String,
+        ) -> FsResult<T>
+        + Send
+        + 'static,
+    ) -> FsResult<T> {
+        match target {
+            Target::Full(path) => {
+                let done = self.calls.run(move || at_path(path)).await;
+                done.map_err(|err| error_code(err).into())
+            }
+            Target::In(..) => self.in_folder(target, Links::Kept, in_folder).await,
         }
-        Ok(())
+    }
+
+    /// The same for something that is about two paths.
+    async fn on_two(
+        &mut self,
+        old: Target,
+        new: Target,
+        at_paths: fn(PathBuf, PathBuf) -> io::Result<()>,
+        in_folders: impl AsyncFnOnce(
+            &mut WasiFilesystemCtxView<'_>,
+            Resource<Descriptor>,
+            String,
+            Resource<Descriptor>,
+            String,
+        ) -> FsResult<()>
+        + Send
+        + 'static,
+    ) -> FsResult<()> {
+        match (old, new) {
+            (Target::Full(old), Target::Full(new)) => {
+                let done = self.calls.run(move || at_paths(old, new)).await;
+                done.map_err(|err| error_code(err).into())
+            }
+            (Target::In(old, old_name), Target::In(new, new_name)) => {
+                let work = move || {
+                    let mut library = Library::new();
+                    let (old, new) = (library.add(&old)?, library.add(&new)?);
+                    library.run(async |library| {
+                        in_folders(library, old, old_name, new, new_name).await
+                    })
+                };
+                self.calls.run(work).await
+            }
+            // The standard library never asks this.
+            _ => Err(ErrorCode::Unsupported.into()),
+        }
     }
 }
 
-impl preopens::Host for InstanceState {
+impl preopens::Host for Wasi {
     fn get_directories(&mut self) -> wasmtime::Result<Vec<(Resource<Descriptor>, String)>> {
-        let root = Descriptor::Dir(self.wasi.root.clone());
-        Ok(vec![(self.wasi.table.push(root)?, "/".to_owned())])
+        let root = self.add(Arc::clone(&self.root))?;
+        Ok(vec![(root, "/".to_owned())])
     }
 }
 
-impl types::Host for InstanceState {
+impl types::Host for Wasi {
     fn convert_error_code(&mut self, err: FsError) -> wasmtime::Result<ErrorCode> {
         self.filesystem().convert_error_code(err)
     }
@@ -239,7 +419,7 @@ impl types::Host for InstanceState {
     }
 }
 
-impl HostDescriptor for InstanceState {
+impl HostDescriptor for Wasi {
     async fn open_at(
         &mut self,
         folder: Resource<Descriptor>,
@@ -248,12 +428,20 @@ impl HostDescriptor for InstanceState {
         how: OpenFlags,
         flags: DescriptorFlags,
     ) -> FsResult<Resource<Descriptor>> {
-        let place = self.find(&folder, path, links.into()).await?;
-        let mut library = self.filesystem();
-        let opened = library.open_at(place.folder(), links, place.path(), how, flags);
-        let opened = opened.await;
-        self.leave(place).await?;
-        opened
+        let target = self.target(&folder, path)?;
+        let path = target.path();
+        // What the module wrote before is there then, also on a server.
+        self.wait_for_closes(|closed| *closed == path).await;
+        // WASI has no error of its own for too many files.
+        let place = self.open_place().await.ok_or(ErrorCode::Quota)?;
+        let calls = Arc::clone(&self.calls);
+        let open = async move |library: &mut WasiFilesystemCtxView<'_>, folder, name| {
+            let opened = library.open_at(folder, links, name, how, flags).await?;
+            let opened = library.table.delete(opened)?;
+            Ok(OpenFile::new(opened, path, Some(place), calls))
+        };
+        let file = self.in_folder(target, links.into(), open).await?;
+        self.add(Arc::new(file)).map_err(FsError::trap)
     }
 
     async fn stat_at(
@@ -273,11 +461,11 @@ impl HostDescriptor for InstanceState {
                 status_change_timestamp: None,
             });
         }
-        let place = self.find(&folder, path, links.into()).await?;
-        let mut library = self.filesystem();
-        let stat = library.stat_at(place.folder(), links, place.path()).await;
-        self.leave(place).await?;
-        stat
+        let target = self.target(&folder, path)?;
+        self.in_folder(target, links.into(), async move |library, folder, name| {
+            library.stat_at(folder, links, name).await
+        })
+        .await
     }
 
     async fn metadata_hash_at(
@@ -289,12 +477,11 @@ impl HostDescriptor for InstanceState {
         if path == NOT_A_FULL_PATH {
             return Ok(MetadataHashValue { lower: 0, upper: 0 });
         }
-        let place = self.find(&folder, path, links.into()).await?;
-        let mut library = self.filesystem();
-        let hash = library.metadata_hash_at(place.folder(), links, place.path());
-        let hash = hash.await;
-        self.leave(place).await?;
-        hash
+        let target = self.target(&folder, path)?;
+        self.in_folder(target, links.into(), async move |library, folder, name| {
+            library.metadata_hash_at(folder, links, name).await
+        })
+        .await
     }
 
     async fn set_times_at(
@@ -305,12 +492,12 @@ impl HostDescriptor for InstanceState {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
-        let place = self.find(&folder, path, links.into()).await?;
-        let mut library = self.filesystem();
-        let set = library.set_times_at(place.folder(), links, place.path(), accessed, modified);
-        let set = set.await;
-        self.leave(place).await?;
-        set
+        let target = self.target(&folder, path)?;
+        self.in_folder(target, links.into(), async move |library, folder, name| {
+            let set = library.set_times_at(folder, links, name, accessed, modified);
+            set.await
+        })
+        .await
     }
 
     async fn create_directory_at(
@@ -318,10 +505,11 @@ impl HostDescriptor for InstanceState {
         folder: Resource<Descriptor>,
         path: String,
     ) -> FsResult<()> {
-        match self.full_path(&folder, &path).await? {
-            Some(path) => on_disk(|| fs::create_dir(path)).await,
-            None => self.filesystem().create_directory_at(folder, path).await,
-        }
+        let target = self.target(&folder, path)?;
+        self.on_disk(target, fs::create_dir, async |library, folder, name| {
+            library.create_directory_at(folder, name).await
+        })
+        .await
     }
 
     async fn remove_directory_at(
@@ -329,17 +517,21 @@ impl HostDescriptor for InstanceState {
         folder: Resource<Descriptor>,
         path: String,
     ) -> FsResult<()> {
-        match self.full_path(&folder, &path).await? {
-            Some(path) => on_disk(|| fs::remove_dir(path)).await,
-            None => self.filesystem().remove_directory_at(folder, path).await,
-        }
+        let target = self.target(&folder, path)?;
+        self.wait_for_all_closes().await;
+        self.on_disk(target, fs::remove_dir, async |library, folder, name| {
+            library.remove_directory_at(folder, name).await
+        })
+        .await
     }
 
     async fn unlink_file_at(&mut self, folder: Resource<Descriptor>, path: String) -> FsResult<()> {
-        match self.full_path(&folder, &path).await? {
-            Some(path) => on_disk(|| fs::remove_file(path)).await,
-            None => self.filesystem().unlink_file_at(folder, path).await,
-        }
+        let target = self.target(&folder, path)?;
+        self.wait_for_all_closes().await;
+        self.on_disk(target, fs::remove_file, async |library, folder, name| {
+            library.unlink_file_at(folder, name).await
+        })
+        .await
     }
 
     async fn rename_at(
@@ -349,19 +541,18 @@ impl HostDescriptor for InstanceState {
         new_folder: Resource<Descriptor>,
         new_path: String,
     ) -> FsResult<()> {
-        let old = self.full_path(&old_folder, &old_path).await?;
-        let new = self.full_path(&new_folder, &new_path).await?;
-        match (old, new) {
-            (Some(old), Some(new)) => on_disk(|| fs::rename(old, new)).await,
-            (None, None) => {
-                let mut library = self.filesystem();
-                library
-                    .rename_at(old_folder, old_path, new_folder, new_path)
-                    .await
-            }
-            // The standard library never asks this.
-            _ => Err(ErrorCode::Unsupported.into()),
-        }
+        let old = self.target(&old_folder, old_path)?;
+        let new = self.target(&new_folder, new_path)?;
+        self.wait_for_all_closes().await;
+        self.on_two(
+            old,
+            new,
+            fs::rename,
+            async |library, old, old_name, new, new_name| {
+                library.rename_at(old, old_name, new, new_name).await
+            },
+        )
+        .await
     }
 
     async fn link_at(
@@ -372,19 +563,17 @@ impl HostDescriptor for InstanceState {
         new_folder: Resource<Descriptor>,
         new_path: String,
     ) -> FsResult<()> {
-        let old = self.full_path(&old_folder, &old_path).await?;
-        let new = self.full_path(&new_folder, &new_path).await?;
-        match (old, new) {
-            (Some(old), Some(new)) => on_disk(|| fs::hard_link(old, new)).await,
-            (None, None) => {
-                let mut library = self.filesystem();
-                library
-                    .link_at(old_folder, links, old_path, new_folder, new_path)
-                    .await
-            }
-            // The standard library never asks this.
-            _ => Err(ErrorCode::Unsupported.into()),
-        }
+        let old = self.target(&old_folder, old_path)?;
+        let new = self.target(&new_folder, new_path)?;
+        self.on_two(
+            old,
+            new,
+            fs::hard_link,
+            async move |library, old, old_name, new, new_name| {
+                library.link_at(old, links, old_name, new, new_name).await
+            },
+        )
+        .await
     }
 
     async fn symlink_at(
@@ -393,11 +582,11 @@ impl HostDescriptor for InstanceState {
         to: String,
         path: String,
     ) -> FsResult<()> {
-        let place = self.find(&folder, path, Links::Kept).await?;
-        let mut library = self.filesystem();
-        let linked = library.symlink_at(place.folder(), to, place.path()).await;
-        self.leave(place).await?;
-        linked
+        let target = self.target(&folder, path)?;
+        self.in_folder(target, Links::Kept, async move |library, folder, name| {
+            library.symlink_at(folder, to, name).await
+        })
+        .await
     }
 
     async fn readlink_at(
@@ -408,21 +597,22 @@ impl HostDescriptor for InstanceState {
         if path == NOT_A_FULL_PATH {
             return Err(ErrorCode::Invalid.into());
         }
-        match self.full_path(&folder, &path).await? {
-            Some(path) => {
-                let to = on_disk(|| fs::read_link(path)).await?;
-                let to = to.into_os_string().into_string();
-                to.map_err(|_| ErrorCode::IllegalByteSequence.into())
-            }
-            None => self.filesystem().readlink_at(folder, path).await,
-        }
+        let target = self.target(&folder, path)?;
+        let to = self.on_disk(target, fs::read_link, async |library, folder, name| {
+            Ok(library.readlink_at(folder, name).await?.into())
+        });
+        let to = to.await?.into_os_string().into_string();
+        to.map_err(|_| ErrorCode::IllegalByteSequence.into())
     }
 
-    /// Closing a file can wait for its disk too.
-    fn drop(&mut self, descriptor: Resource<Descriptor>) -> wasmtime::Result<()> {
-        let descriptor = self.wasi.table.delete(descriptor)?;
-        let closing = spawn_blocking(move || drop(descriptor));
-        self.wasi.closing.push(closing);
+    fn drop(&mut self, file: Resource<Descriptor>) -> wasmtime::Result<()> {
+        let file = Resource::<Arc<OpenFile>>::new_own(file.rep());
+        let file = self.table.delete(file)?;
+        if !Arc::ptr_eq(&file, &self.root) {
+            self.closing.retain(|closing| !closing.is_over());
+            let closed = file.open().closed.subscribe();
+            self.closing.push(Closing::new(file.path.clone(), closed));
+        }
         Ok(())
     }
 
@@ -433,28 +623,37 @@ impl HostDescriptor for InstanceState {
         length: u64,
         advice: Advice,
     ) -> FsResult<()> {
-        let mut library = self.filesystem();
-        library.advise(file, offset, length, advice).await
+        self.with_file(&file, async move |library, file| {
+            library.advise(file, offset, length, advice).await
+        })
+        .await
     }
 
     async fn sync_data(&mut self, file: Resource<Descriptor>) -> FsResult<()> {
-        self.filesystem().sync_data(file).await
+        self.with_file(&file, async |library, file| library.sync_data(file).await)
+            .await
     }
 
     async fn sync(&mut self, file: Resource<Descriptor>) -> FsResult<()> {
-        self.filesystem().sync(file).await
+        self.with_file(&file, async |library, file| library.sync(file).await)
+            .await
     }
 
     async fn get_flags(&mut self, file: Resource<Descriptor>) -> FsResult<DescriptorFlags> {
-        self.filesystem().get_flags(file).await
+        self.with_file(&file, async |library, file| library.get_flags(file).await)
+            .await
     }
 
     async fn get_type(&mut self, file: Resource<Descriptor>) -> FsResult<DescriptorType> {
-        self.filesystem().get_type(file).await
+        self.with_file(&file, async |library, file| library.get_type(file).await)
+            .await
     }
 
     async fn set_size(&mut self, file: Resource<Descriptor>, size: u64) -> FsResult<()> {
-        self.filesystem().set_size(file, size).await
+        self.with_file(&file, async move |library, file| {
+            library.set_size(file, size).await
+        })
+        .await
     }
 
     async fn set_times(
@@ -463,7 +662,10 @@ impl HostDescriptor for InstanceState {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
-        self.filesystem().set_times(file, accessed, modified).await
+        self.with_file(&file, async move |library, file| {
+            library.set_times(file, accessed, modified).await
+        })
+        .await
     }
 
     async fn read(
@@ -472,7 +674,10 @@ impl HostDescriptor for InstanceState {
         length: u64,
         offset: u64,
     ) -> FsResult<(Vec<u8>, bool)> {
-        self.filesystem().read(file, length, offset).await
+        self.with_file(&file, async move |library, file| {
+            library.read(file, length, offset).await
+        })
+        .await
     }
 
     async fn write(
@@ -481,7 +686,10 @@ impl HostDescriptor for InstanceState {
         bytes: Vec<u8>,
         offset: u64,
     ) -> FsResult<u64> {
-        self.filesystem().write(file, bytes, offset).await
+        self.with_file(&file, async move |library, file| {
+            library.write(file, bytes, offset).await
+        })
+        .await
     }
 
     fn read_via_stream(
@@ -489,7 +697,8 @@ impl HostDescriptor for InstanceState {
         file: Resource<Descriptor>,
         offset: u64,
     ) -> FsResult<Resource<DynInputStream>> {
-        self.filesystem().read_via_stream(file, offset)
+        let reader = Reader::new(Arc::clone(self.opened(&file)?), offset)?;
+        Ok(self.table.push(Box::new(reader) as DynInputStream)?)
     }
 
     fn write_via_stream(
@@ -497,25 +706,33 @@ impl HostDescriptor for InstanceState {
         file: Resource<Descriptor>,
         offset: u64,
     ) -> FsResult<Resource<DynOutputStream>> {
-        self.filesystem().write_via_stream(file, offset)
+        let writer = Writer::new(Arc::clone(self.opened(&file)?), To::Offset(offset))?;
+        Ok(self.table.push(Box::new(writer) as DynOutputStream)?)
     }
 
     fn append_via_stream(
         &mut self,
         file: Resource<Descriptor>,
     ) -> FsResult<Resource<DynOutputStream>> {
-        self.filesystem().append_via_stream(file)
+        let writer = Writer::new(Arc::clone(self.opened(&file)?), To::End)?;
+        Ok(self.table.push(Box::new(writer) as DynOutputStream)?)
     }
 
     async fn read_directory(
         &mut self,
         folder: Resource<Descriptor>,
     ) -> FsResult<Resource<DirectoryEntryStream>> {
-        self.filesystem().read_directory(folder).await
+        let entries = self.with_file(&folder, async |library, folder| {
+            let entries = library.read_directory(folder).await?;
+            Ok::<ReaddirIterator, _>(library.table.delete(entries)?)
+        });
+        let entries = entries.await?;
+        Ok(self.table.push(entries)?)
     }
 
     async fn stat(&mut self, file: Resource<Descriptor>) -> FsResult<DescriptorStat> {
-        self.filesystem().stat(file).await
+        self.with_file(&file, async |library, file| library.stat(file).await)
+            .await
     }
 
     async fn is_same_object(
@@ -523,15 +740,24 @@ impl HostDescriptor for InstanceState {
         one: Resource<Descriptor>,
         other: Resource<Descriptor>,
     ) -> wasmtime::Result<bool> {
-        self.filesystem().is_same_object(one, other).await
+        let other = Arc::clone(self.opened(&other)?);
+        let is_same = self.with_file(&one, async move |library, one| {
+            let other = library.table.push(other.descriptor().clone())?;
+            let is_same = library.is_same_object(one, other).await;
+            is_same.map_err(FsError::trap)
+        });
+        Ok(is_same.await?)
     }
 
     async fn metadata_hash(&mut self, file: Resource<Descriptor>) -> FsResult<MetadataHashValue> {
-        self.filesystem().metadata_hash(file).await
+        self.with_file(&file, async |library, file| {
+            library.metadata_hash(file).await
+        })
+        .await
     }
 }
 
-impl HostDirectoryEntryStream for InstanceState {
+impl HostDirectoryEntryStream for Wasi {
     /// Leaves out a name that isn't valid text, which the library makes an error of.
     async fn read_directory_entry(
         &mut self,
@@ -550,6 +776,166 @@ impl HostDirectoryEntryStream for InstanceState {
 
     fn drop(&mut self, entries: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {
         HostDirectoryEntryStream::drop(&mut self.filesystem(), entries)
+    }
+}
+
+/// With a file that takes long to close: a connection with something on its way that the other side doesn't
+/// read.
+#[cfg(all(test, target_os = "linux"))]
+mod slow_close_tests {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::OwnedFd;
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use tempfile::NamedTempFile;
+    use wasmtime_wasi::p2::bindings::io::streams::HostOutputStream;
+
+    use super::*;
+    use crate::module_log::ModuleLog;
+    use crate::wasi::SharedWasi;
+
+    /// More than the most that anything here may wait for the file.
+    const SLOW: Duration = Duration::from_secs(5);
+    const AT_ONCE: Duration = Duration::from_millis(500);
+
+    /// The file closes when the other side is dropped, or after [`SLOW`].
+    fn slow_to_close() -> (File, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut file = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (other_side, _) = listener.accept().unwrap();
+        rustix::net::sockopt::set_socket_linger(&file, Some(SLOW)).unwrap();
+        file.set_nonblocking(true).unwrap();
+        // The system still takes what there is room for on the other side.
+        while file.write(&[0; 1 << 16]).is_ok() {
+            while file.write(&[0; 1 << 16]).is_ok() {}
+            thread::sleep(Duration::from_millis(20));
+        }
+        file.set_nonblocking(false).unwrap();
+        (OwnedFd::from(file).into(), other_side)
+    }
+
+    fn wasi() -> Wasi {
+        let module = "com.alice.jingles".parse().unwrap();
+        let log = ModuleLog::new(
+            "com.alice.jingles".parse().unwrap(),
+            "a".into(),
+            Arc::default(),
+        );
+        let shared = SharedWasi::new(Handle::current()).unwrap();
+        shared.instance(&module, Arc::new(Mutex::new(log)))
+    }
+
+    impl Wasi {
+        fn add_file(&mut self, file: File, path: &Path) -> Resource<Descriptor> {
+            let mode = OpenMode::READ | OpenMode::WRITE;
+            let file = wasmtime_wasi::filesystem::File::new(file, FsPerms::ReadWrite, mode, true);
+            let calls = Arc::clone(&self.calls);
+            let file = OpenFile::new(Descriptor::File(file), path.to_owned(), None, calls);
+            self.add(Arc::new(file)).unwrap()
+        }
+
+        /// The folder that it starts in, and the path as the standard library of a module gives it.
+        fn at(&mut self, path: &Path) -> (Resource<Descriptor>, String) {
+            let root = preopens::Host::get_directories(self).unwrap().remove(0).0;
+            (root, path.to_str().unwrap()[1..].to_owned())
+        }
+
+        async fn open_file(&mut self, path: &Path) -> FsResult<Resource<Descriptor>> {
+            let (root, path) = self.at(path);
+            let (how, flags) = (OpenFlags::empty(), DescriptorFlags::READ);
+            self.open_at(root, PathFlags::empty(), path, how, flags)
+                .await
+        }
+
+        async fn delete_file(&mut self, path: &Path) -> FsResult<()> {
+            let (root, path) = self.at(path);
+            self.unlink_file_at(root, path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_doesnt_close_holds_up_no_other_file() {
+        let mut wasi = wasi();
+        let (file, _other_side) = slow_to_close();
+        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        HostDescriptor::drop(&mut wasi, file).unwrap();
+        let other = NamedTempFile::new().unwrap();
+
+        let started = Instant::now();
+        wasi.open_file(other.path()).await.unwrap();
+        assert!(started.elapsed() < AT_ONCE);
+    }
+
+    /// Windows doesn't delete a folder with an open file in it, and a server may have what the module wrote
+    /// only when the file is closed.
+    #[tokio::test]
+    async fn deleting_files_and_opening_the_same_one_wait_until_a_file_is_closed() {
+        let mut wasi = wasi();
+        let path = NamedTempFile::new().unwrap().into_temp_path();
+        for deletes in [false, true] {
+            let (file, other_side) = slow_to_close();
+            let file = wasi.add_file(file, &path);
+            HostDescriptor::drop(&mut wasi, file).unwrap();
+            let started = Instant::now();
+            tokio::spawn(async {
+                tokio::time::sleep(AT_ONCE).await;
+                drop(other_side);
+            });
+
+            if deletes {
+                wasi.delete_file(&path).await.unwrap();
+            } else {
+                wasi.open_file(&path).await.unwrap();
+            }
+            assert!(started.elapsed() >= AT_ONCE);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_doesnt_close_holds_up_deleting_once_and_not_for_long() {
+        let mut wasi = wasi();
+        let (file, _other_side) = slow_to_close();
+        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        HostDescriptor::drop(&mut wasi, file).unwrap();
+        let paths = [(); 2].map(|()| NamedTempFile::new().unwrap().into_temp_path());
+
+        let started = Instant::now();
+        wasi.delete_file(&paths[0]).await.unwrap();
+        assert!(started.elapsed() < SLOW / 2);
+
+        let started = Instant::now();
+        wasi.delete_file(&paths[1]).await.unwrap();
+        assert!(started.elapsed() < AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_an_instance_doesnt_wait_for_its_files() {
+        let mut wasi = wasi();
+        let (file, _other_side) = slow_to_close();
+        wasi.add_file(file, Path::new("/dead/a.txt"));
+
+        let started = Instant::now();
+        drop(wasi);
+        assert!(started.elapsed() < AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_stream_closes_its_file_on_another_thread() {
+        let mut wasi = wasi();
+        let (file, _other_side) = slow_to_close();
+        let file = wasi.add_file(file, Path::new("/dead/a.txt"));
+        let again = Resource::new_own(file.rep());
+        let stream = wasi.append_via_stream(file).unwrap();
+        HostDescriptor::drop(&mut wasi, again).unwrap();
+
+        let started = Instant::now();
+        HostOutputStream::drop(&mut wasi.table, stream)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < AT_ONCE);
     }
 }
 

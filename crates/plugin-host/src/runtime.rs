@@ -29,13 +29,13 @@ use wasmtime::component::{
     Component, ComponentExportIndex, ComponentNamedList, Linker, Lower, TypedFunc, Val,
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
-use wasmtime_wasi::filesystem::Dir;
 
 use crate::allowance::Allowance;
 use crate::arguments::fits;
 use crate::compile_cache::CompileCache;
 use crate::compile_process::CompileProgram;
 use crate::compiler::{Attempt, Compiler};
+use crate::file_calls::FILE_CALLS;
 use crate::host_api::streamline::host::state::Message;
 use crate::log_budget::LogBudget;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
@@ -44,8 +44,8 @@ use crate::module_settings::{SETTINGS_LISTENER, SettingValues};
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 use crate::timers::{TIMER_LISTENER, Timers};
-use crate::wasi::Wasi;
-use crate::{files, module_messages, module_state};
+use crate::wasi::SharedWasi;
+use crate::{module_messages, module_state};
 
 /// How many calls can wait for one instance. When they do, the next call is refused right away
 /// and counted. Calls that wait are never dropped for it, because their callers wait too.
@@ -53,10 +53,6 @@ pub const QUEUE_CAPACITY: usize = 64;
 
 /// How long a module that computes keeps the thread before the others get a turn.
 const TICK: Duration = Duration::from_millis(10);
-
-/// How many calls of modules wait for a file at once. The next ones wait until there is room. Looking
-/// up the name of a server counts too.
-const FILE_CALLS: usize = 64;
 
 /// The most that a module hands to the host in one call: an answer, or the arguments of a host function.
 const HOST_CALL_BYTES: usize = 16 << 20;
@@ -145,8 +141,7 @@ impl Crash {
 pub struct ModuleRuntime {
     limits: Limits,
     tasks: Handle,
-    /// The folder that every instance starts in.
-    root: Dir,
+    wasi: SharedWasi,
     compiler: Compiler,
     /// Changes when the runtime shuts down.
     running: watch::Receiver<()>,
@@ -198,8 +193,8 @@ impl ModuleRuntime {
             .expect("the module-runtime thread starts");
         ModuleRuntime {
             limits,
+            wasi: SharedWasi::new(handle.clone()).expect("the system has the folder"),
             tasks: handle,
-            root: files::root().expect("the system has it"),
             compiler: Compiler::start(engine, program, cache, is_running.clone()),
             running: is_running,
             refused_calls: Arc::default(),
@@ -287,7 +282,7 @@ impl ModuleRuntime {
         let log = Arc::new(Mutex::new(log));
         let state = InstanceState {
             module: logic.module.clone(),
-            wasi: Wasi::new(self.root.clone(), Arc::clone(&log)),
+            wasi: self.wasi.instance(&logic.module, Arc::clone(&log)),
             log,
             key: key.clone(),
             limits: store_limits(self.limits.memory_bytes),
@@ -323,6 +318,11 @@ impl ModuleRuntime {
     /// How many calls were refused with [`CallError::Busy`] since the start.
     pub fn refused_calls(&self) -> u64 {
         self.refused_calls.load(Ordering::Relaxed)
+    }
+
+    /// How many calls for files waited since the start, because too many others did.
+    pub fn waited_file_calls(&self) -> u64 {
+        self.wasi.calls.waited()
     }
 
     /// Ends every instance and then the thread. Calls that run or wait get

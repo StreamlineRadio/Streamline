@@ -57,14 +57,15 @@ const SETTINGS_FIELD: &str = "settings";
 struct TimeLimits {
     /// To read its package. The largest one there can be takes a few seconds.
     read: Duration,
-    /// To start. A module that computes is stopped long before (see [`Limits`]), so this is for one
-    /// that waits in the host.
+    /// To start, which is for a module that waits in the host. One that computes may do that for 10
+    /// seconds (see [`Limits`]), and longer on the clock when others have the thread in between. So
+    /// this has room for a few of them.
     start: Duration,
 }
 
 const TIME_LIMITS: TimeLimits = TimeLimits {
     read: Duration::from_secs(30),
-    start: Duration::from_secs(10),
+    start: Duration::from_secs(30),
 };
 
 /// What a module gets from the host, on top of what every module gets.

@@ -3,8 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
-use std::path::Path;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Weak;
 
 use tokio::task::JoinHandle;
@@ -14,6 +13,9 @@ use super::*;
 type Answer = Result<String, CommandError>;
 
 const INSTANCES: [&str; 2] = ["window-1", "window-2"];
+
+/// What the app gives the modules when it quits.
+const TIME_TO_QUIT: Duration = Duration::from_secs(2);
 
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -65,6 +67,20 @@ impl Rig {
     fn end(&self, answer: JoinHandle<Answer>, limit: Duration) -> Answer {
         let answer = self.tasks.block_on(async { timeout(limit, answer).await });
         answer.expect("it hangs").unwrap()
+    }
+
+    /// Another plugin without a window, with the same logic, once it runs.
+    #[cfg(unix)]
+    fn add_headless(&self, module_id: &str) {
+        let manifest = format!(
+            "id = \"{module_id}\"\nname = {{ en = \"Other\" }}\nversion = \"1.0.0\"\n\
+             author = \"Alice\"\nhostApi = \"^1.2.0\"\nimplements = [\"{BACKGROUND}\"]\n\
+             kind = \"headless\"\n"
+        );
+        let folder = tempfile::tempdir_in(self._folder.path()).unwrap().keep();
+        self.lifecycle
+            .installed([package(&folder, &manifest, BACKGROUND_WASM, &[])]);
+        self.wait_until_it_runs(module_id);
     }
 
     /// Whether an instance answers a command that doesn't wait for anything.
@@ -543,27 +559,32 @@ impl HungFiles {
     }
 }
 
+/// How many calls of one plugin run at once.
+#[cfg(unix)]
+const OF_ONE_PLUGIN: usize = 16;
+
 #[cfg(unix)]
 #[test]
-fn so_many_file_calls_run_at_once_and_the_next_one_waits() {
-    const AT_ONCE: usize = 64;
-    let ids: Vec<_> = (0..AT_ONCE + 2).map(|id| format!("window-{id}")).collect();
+fn so_many_file_calls_of_a_plugin_run_at_once_and_the_next_one_waits() {
+    let ids: Vec<_> = (0..OF_ONE_PLUGIN + 2)
+        .map(|id| format!("window-{id}"))
+        .collect();
     let ids: Vec<_> = ids.iter().map(String::as_str).collect();
     let rig = Rig::windows("com.alice.has-slow-disks", &ids);
-    let hung = HungFiles::new(AT_ONCE);
+    let hung = HungFiles::new(OF_ONE_PLUGIN);
     let file = hung.0.path().join("a.txt");
     fs::write(&file, "a").unwrap();
     let [.., one_more, without_files] = ids[..] else {
         unreachable!()
     };
 
-    let mut waiting: Vec<_> = (0..AT_ONCE - 1)
+    let last = OF_ONE_PLUGIN - 1;
+    let mut waiting: Vec<_> = (0..last)
         .map(|number| rig.start(ids[number], "read a file", text(&hung.path(number))))
         .collect();
     // There is room for one more.
     assert_eq!(rig.act_in(one_more, "read a file", text(&file)), ok("a"));
 
-    let last = AT_ONCE - 1;
     waiting.push(rig.start(ids[last], "read a file", text(&hung.path(last))));
     // The one before takes its place in a few steps, so the first tries can come in between.
     let next = loop {
@@ -578,10 +599,55 @@ fn so_many_file_calls_run_at_once_and_the_next_one_waits() {
 
     hung.answer(0);
     assert_eq!(rig.end(next, WAIT), ok("a"));
-    (1..AT_ONCE).for_each(|number| hung.answer(number));
+    (1..OF_ONE_PLUGIN).for_each(|number| hung.answer(number));
     for answer in waiting {
         let _ = rig.end(answer, WAIT);
     }
+}
+
+/// A call that hangs goes on when its instance is gone, so it still counts then.
+#[cfg(unix)]
+#[test]
+fn a_plugin_with_a_dead_disk_leaves_the_file_calls_of_the_others() {
+    const OTHER: &str = "com.alice.other";
+    let ids: Vec<_> = (0..OF_ONE_PLUGIN)
+        .map(|id| format!("window-{id}"))
+        .collect();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    let rig = Rig::windows("com.alice.has-a-dead-disk", &ids);
+    rig.add_headless(OTHER);
+    // The system has room for 64 of them.
+    let hung = HungFiles::new(5 * OF_ONE_PLUGIN);
+    let file = hung.0.path().join("a.txt");
+    fs::write(&file, "a").unwrap();
+    let windows: Vec<_> = ids.iter().map(|id| (*id, "{}")).collect();
+
+    for round in 0..5 {
+        for (number, id) in ids.iter().enumerate() {
+            let hung = hung.path(round * OF_ONE_PLUGIN + number);
+            drop(rig.start(id, "read a file", text(&hung)));
+        }
+        thread::sleep(Duration::from_millis(200));
+        let read = rig.start(OTHER, "read a file", text(&file));
+        assert_eq!(rig.end(read, Duration::from_secs(5)), ok("a"));
+        rig.follow(&[]);
+        rig.follow(&windows);
+        ids.iter().for_each(|id| rig.wait_until_it_runs(id));
+    }
+
+    let waits = rig.start("window-0", "read a file", text(&file));
+    // It is about a file, and a name of a server is looked up in the same way.
+    let looks_up = rig.start("window-1", "connect", "localhost:1");
+    thread::sleep(Duration::from_millis(500));
+    assert!(!waits.is_finished());
+    assert!(!looks_up.is_finished());
+    let mut log = rig.log();
+    log.retain(|line| line.contains("a plugin waits with a file or"));
+    assert_eq!(log.len(), 1, "{log:?}");
+
+    hung.answer(0);
+    assert_eq!(rig.end(waits, WAIT), ok("a"));
+    assert_fails(rig.end(looks_up, WAIT), "ConnectionRefused");
 }
 
 #[cfg(unix)]
@@ -589,6 +655,14 @@ fn so_many_file_calls_run_at_once_and_the_next_one_waits() {
 fn quitting_doesnt_wait_for_a_file_that_hangs() {
     let rig = Rig::windows("com.alice.hangs", &INSTANCES);
     let hung = HungFiles::new(1);
+    let file = hung.0.path().join("a.txt");
+    fs::write(&file, "a").unwrap();
+    let kept = rig.act_in(
+        "window-2",
+        "keep files open",
+        &format!("{}\n3", text(&file)),
+    );
+    assert_eq!(kept, ok("3"));
     let waiting = rig.start("window-1", "read a file", text(&hung.path(0)));
     rig.assert_goes_on("window-2");
     thread::sleep(Duration::from_millis(200));
@@ -597,7 +671,7 @@ fn quitting_doesnt_wait_for_a_file_that_hangs() {
     let started = Instant::now();
     rig.lifecycle.shutdown();
 
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < TIME_TO_QUIT);
     assert_eq!(rig.end(waiting, WAIT), CRASHED);
     hung.answer(0);
 }
@@ -614,7 +688,99 @@ fn quitting_doesnt_wait_for_a_server_or_a_sleep() {
     let started = Instant::now();
     rig.lifecycle.shutdown();
 
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < TIME_TO_QUIT);
     assert_eq!(rig.end(waiting, WAIT), CRASHED);
     assert_eq!(rig.end(sleeping, WAIT), CRASHED);
+}
+
+const OPEN_OF_ONE_INSTANCE: usize = 256;
+
+#[test]
+fn an_instance_has_so_many_files_and_connections_open_at_most() {
+    let rig = Rig::windows("com.alice.keeps-all", &INSTANCES);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    fs::write(&file, "a").unwrap();
+    let keep = |what: &str, open: &str| {
+        let many = 2 * OPEN_OF_ONE_INSTANCE;
+        let kept = rig.act_in("window-1", what, &format!("{open}\n{many}"));
+        let kept = kept.unwrap();
+        let (kept, problem) = kept.split_once(' ').unwrap();
+        (kept.parse::<usize>().unwrap(), problem.to_owned())
+    };
+
+    // Each time, all of the ones before are closed again.
+    for (what, open, expected) in [
+        ("keep files open", text(&file), "QuotaExceeded"),
+        ("keep ports open", "127.0.0.1:0", "No file descriptors"),
+        ("keep files open", text(&file), "QuotaExceeded"),
+    ] {
+        let (kept, problem) = keep(what, open);
+        assert_eq!(kept, OPEN_OF_ONE_INSTANCE);
+        assert!(problem.contains(expected), "{problem}");
+        let (connections, problem) = keep("keep connections open", "127.0.0.1:1");
+        assert_eq!(connections, 0);
+        assert!(
+            problem.contains("No file descriptors available"),
+            "{problem}"
+        );
+        rig.act_in("window-1", "close everything", "").unwrap();
+    }
+    let read = rig.act_in("window-2", "read a file", text(&file));
+    assert_eq!(read, ok("a"));
+
+    let mut log = rig.log();
+    log.retain(|line| line.contains("too many are open already"));
+    assert_eq!(log.len(), 1, "{log:?}");
+}
+
+/// A connection counts on both sides.
+#[test]
+fn a_connection_counts_as_an_open_file() {
+    let rig = Rig::windows("com.alice.keeps-talking", &INSTANCES);
+    for _ in 0..2 {
+        let address = rig.act_in("window-1", "listen", "").unwrap();
+        // The listener is one too. Only so many can wait for it at once.
+        for _ in 0..(OPEN_OF_ONE_INSTANCE - 1) / 51 {
+            let calls = rig.start(
+                "window-2",
+                "keep connections open",
+                &format!("{address}\n51"),
+            );
+            assert_eq!(rig.act_in("window-1", "keep callers", "\n51"), ok("51"));
+            assert_eq!(rig.end(calls, WAIT), ok("51"));
+        }
+
+        let _one_more = TcpStream::connect(&address).unwrap();
+        let kept = rig.act_in("window-1", "keep callers", "\n1").unwrap();
+        assert!(kept.contains("No file descriptors available"), "{kept}");
+
+        for id in INSTANCES {
+            rig.act_in(id, "close everything", "").unwrap();
+        }
+    }
+}
+
+#[test]
+fn all_plugins_together_have_so_many_files_open_at_most() {
+    const OF_ALL: usize = 1_024;
+    let ids = ["window-1", "window-2", "window-3", "window-4", "window-5"];
+    let rig = Rig::windows("com.alice.keeps-more", &ids);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    fs::write(&file, "a").unwrap();
+    let many = format!("{}\n{}", text(&file), OPEN_OF_ONE_INSTANCE);
+
+    for id in &ids[..OF_ALL / OPEN_OF_ONE_INSTANCE] {
+        let kept = rig.act_in(id, "keep files open", &many);
+        assert_eq!(kept, ok(&OPEN_OF_ONE_INSTANCE.to_string()));
+    }
+    let kept = rig.act_in("window-5", "keep files open", &many).unwrap();
+    assert!(kept.starts_with("0 "), "{kept}");
+
+    // The end of an instance closes its files.
+    rig.follow(&[("window-5", "{}")]);
+    wait_until("they closed", || {
+        rig.act_in("window-5", "read a file", text(&file)) == ok("a")
+    });
 }

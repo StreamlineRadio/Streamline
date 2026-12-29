@@ -178,15 +178,15 @@ async fn handshake(shoutcast_config: &ShoutcastConfig) -> Result<(TcpStream, usi
 
 /// The version, the stream, the name of the user and the password. A server has one password for
 /// everybody and ignores the name, so that stays empty.
-fn credentials(shoutcast_config: &ShoutcastConfig, key: &str) -> Zeroizing<String> {
+fn credentials(shoutcast_config: &ShoutcastConfig, key: &[u8]) -> Zeroizing<String> {
     let stream_id = shoutcast_config.stream_id.unwrap_or(1);
     let before_password = format!("{VERSION}:{stream_id}::");
     let password = encrypt_to_hex(&shoutcast_config.password_text(), key);
     Zeroizing::new([before_password.as_str(), &password].concat())
 }
 
-fn parse_max_payload(answer: &str) -> Result<usize, StreamError> {
-    match answer.parse::<usize>() {
+fn parse_max_payload(answer: &[u8]) -> Result<usize, StreamError> {
+    match String::from_utf8_lossy(answer).parse::<usize>() {
         Ok(bytes) if bytes >= MIN_PAYLOAD_BYTES => Ok(bytes.min(MAX_PAYLOAD_BYTES)),
         _ => Err(StreamError::Protocol(
             "the server takes no frame of a normal size".to_owned(),
@@ -194,12 +194,13 @@ fn parse_max_payload(answer: &str) -> Result<usize, StreamError> {
     }
 }
 
-/// Sends a request, and gives what the server says after `ACK:`. A text ends with a zero.
-async fn ask(socket: &mut TcpStream, request: u16, text: &str) -> Result<String, StreamError> {
+/// Sends a request, and gives what the server says after `ACK:`. A text ends with a zero. The answer
+/// stays bytes, because a cipher key that isn't UTF-8 has to encrypt the password as it is.
+async fn ask(socket: &mut TcpStream, request: u16, text: &str) -> Result<Vec<u8>, StreamError> {
     let payload = Zeroizing::new([text.as_bytes(), b"\0"].concat());
     write_and_flush(socket, &frame(request, &payload)?).await?;
     let answer = read_answer(socket, request).await?;
-    accepted(request, &answer).map(str::to_owned)
+    accepted(request, &answer).map(<[u8]>::to_vec)
 }
 
 /// A frame is wiped after use, because one of them holds the password.
@@ -224,7 +225,7 @@ fn frame(message: u16, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, StreamError
 async fn read_answer(
     socket: &mut (impl AsyncRead + Unpin),
     request: u16,
-) -> Result<String, StreamError> {
+) -> Result<Vec<u8>, StreamError> {
     // One byte is enough to tell a server that speaks something else.
     if socket.read_u8().await.map_err(hung_up)? != SYNC_BYTE {
         return Err(not_ultravox());
@@ -240,17 +241,17 @@ async fn read_answer(
     if payload.pop() != Some(END_BYTE) {
         return Err(not_ultravox());
     }
-    let text = String::from_utf8_lossy(&payload);
-    Ok(text.trim_end_matches('\0').to_owned())
+    while payload.pop_if(|byte| *byte == 0).is_some() {}
+    Ok(payload)
 }
 
 /// The refusals are those of the DNAS 2.6. The text of the server stays out of the error, since it
 /// could send the password back.
-fn accepted(request: u16, answer: &str) -> Result<&str, StreamError> {
-    if let Some(details) = answer.strip_prefix("ACK") {
-        return Ok(details.strip_prefix(':').unwrap_or_default());
+fn accepted(request: u16, answer: &[u8]) -> Result<&[u8], StreamError> {
+    if let Some(details) = answer.strip_prefix(b"ACK") {
+        return Ok(details.strip_prefix(b":").unwrap_or_default());
     }
-    let refusal = answer.to_ascii_lowercase();
+    let refusal = String::from_utf8_lossy(answer).to_ascii_lowercase();
     Err(if !refusal.starts_with("nak") {
         not_ultravox()
     } else if refusal.contains("deny") {

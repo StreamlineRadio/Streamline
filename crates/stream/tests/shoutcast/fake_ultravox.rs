@@ -91,6 +91,29 @@ async fn asks_one_thing_at_a_time_and_encrypts_the_password() {
     assert!(!received.broken);
 }
 
+/// The first key is `clé` in Latin-1. The other one is what becomes of it when it is read as UTF-8.
+#[tokio::test]
+async fn a_key_that_is_not_utf_8_is_used_byte_for_byte() {
+    for (answer, encrypted) in [
+        (&b"ACK:cl\xE9\0"[..], "716d63f37007230b6c45c6f134ac9342"),
+        (
+            "ACK:cl\u{FFFD}\0".as_bytes(),
+            "663bfe09f02a9bea68a07933c00b323f",
+        ),
+    ] {
+        let key = Reply::Raw(frame(CIPHER_KEY, answer));
+        let server = UltravoxServer::start(vec![Some((CIPHER_KEY, key))]).await;
+        let client = UltravoxClient::connect(&ultravox_config(server.port)).await;
+        assert!(client.is_ok(), "{:?}", client.err());
+
+        assert_eq!(
+            server.received()[0].text_of(AUTHENTICATE),
+            Some(format!("2.1:1::{encrypted}")),
+            "{answer:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn describes_the_stream_and_the_station() {
     let received = accepted(|port| ShoutcastConfig {

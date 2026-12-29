@@ -13,10 +13,10 @@ const DELTA: u32 = 0x9E37_79B9;
 /// The encrypted text in hexadecimal digits, as Ultravox sends it. The key is cut or filled with
 /// zeros to 16 bytes, and the text is filled with zeros to a whole number of blocks. Every block is
 /// encrypted by itself.
-pub(crate) fn encrypt_to_hex(text: &str, key: &str) -> Zeroizing<String> {
+pub(crate) fn encrypt_to_hex(text: &str, key: &[u8]) -> Zeroizing<String> {
     let mut key_bytes = [0; KEY_BYTES];
     let used = key.len().min(KEY_BYTES);
-    key_bytes[..used].copy_from_slice(&key.as_bytes()[..used]);
+    key_bytes[..used].copy_from_slice(&key[..used]);
     let key = key_words(&key_bytes);
 
     let blocks = text.len().div_ceil(BLOCK_BYTES);
@@ -94,14 +94,14 @@ mod tests {
             ("p\u{e9}", "a-key-of-more-than-sixteen", "3bb3b8ac1f8056df"),
             ("", "foobar", ""),
         ] {
-            assert_eq!(*encrypt_to_hex(text, key), encrypted, "{text}");
+            assert_eq!(*encrypt_to_hex(text, key.as_bytes()), encrypted, "{text}");
         }
     }
 
     /// A buffer that grows leaves a copy behind that nobody wipes.
     #[test]
     fn the_encrypted_text_is_never_in_a_buffer_that_grew() {
-        let encrypted = encrypt_to_hex(&"p".repeat(1_001), "foobar");
+        let encrypted = encrypt_to_hex(&"p".repeat(1_001), b"foobar");
 
         assert_eq!(encrypted.len(), 2_016);
         assert_eq!(encrypted.capacity(), 2_016);

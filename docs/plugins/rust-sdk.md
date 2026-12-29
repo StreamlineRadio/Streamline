@@ -345,20 +345,21 @@ let length = stream.read(&mut part)?;
 - A user name and password in the address, as in `https://alice:secret@example.org/`, go to the server as `Authorization`.
 - The app doesn't unpack anything. Only when you ask for it with `Accept-Encoding` can an answer be compressed, and then you unpack it.
 - The app keeps no cookies, and every request has a connection of its own.
-- A body can be 15 MiB. A request has 100 headers at most. An answer too, and they can be 64 KiB together.
+- An address can be 64 KiB. A request has 100 headers at most, and they can be 64 KiB together. The same goes for the headers of an answer.
+- The body of a request can be 15 MiB. The requests of your plugin that are open, in all its windows, can have bodies of 32 MiB together, and those of all plugins 64 MiB. After that a request with a body fails with `QuotaExceeded`, and the log has a line about it the first time. A body counts until you read all of the answer or drop it.
 - An answer counts as an open file until you read all of it or drop it.
 
 What goes wrong is a `std::io::Error`. Its text says what it was and with which server, and has nothing else of the address, so you can show it or put it in the log:
 
 | `kind()`           | What it means                                                                                              |
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `InvalidInput`     | The request isn't right, such as an address without `https://`.                                            |
+| `InvalidInput`     | The request isn't right, such as an address without `https://`, or it is over a limit.                     |
 | `HostUnreachable`  | There is no server with that name, it refuses the connection, or there is no network.                      |
 | `PermissionDenied` | The certificate of the server isn't right, or it doesn't do HTTPS.                                         |
 | `TimedOut`         | It took too long. After a `read` you can read on.                                                          |
 | `UnexpectedEof`    | The connection broke before the end of the answer.                                                         |
 | `InvalidData`      | The answer isn't HTTP, has too many headers, or has too many redirects or one to something else than HTTP. |
-| `QuotaExceeded`    | Too many files and connections are open.                                                                   |
+| `QuotaExceeded`    | Too many files and connections are open, or the open requests have too much in their bodies.               |
 
 A certificate that you made yourself only works when the system of the user trusts it.
 

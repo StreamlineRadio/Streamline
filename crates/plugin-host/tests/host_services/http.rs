@@ -299,6 +299,8 @@ fn a_server_that_cant_be_reached_is_an_error_that_says_which() {
     rig.assert_goes_on(&rig.module_id);
 }
 
+const OVER_64_KIB: usize = (64 << 10) + 1;
+
 #[test]
 fn a_request_that_cant_be_sent_is_an_error() {
     let rig = any_module();
@@ -319,8 +321,19 @@ fn a_request_that_cant_be_sent_is_an_error() {
         ),
         (json!({ "url": "http://" }), "isn't an address: empty host"),
         (
-            json!({ "url": format!("{url}/{}", "a".repeat(70_000)) }),
-            "isn't an address",
+            json!({ "url": format!("{url}/{}", "a".repeat(OVER_64_KIB)) }),
+            "the address is over 64 KiB",
+        ),
+        (
+            json!({ "url": url, "method": "A".repeat(OVER_64_KIB) }),
+            "the method is over 64 KiB",
+        ),
+        (
+            json!({ "url": url, "headers": [
+                ["X-Song", "a".repeat(OVER_64_KIB / 2)],
+                ["X-Artist", "a".repeat(OVER_64_KIB / 2)],
+            ] }),
+            "the headers are over 64 KiB",
         ),
         (json!({ "url": url, "method": "GET it" }), "isn't a method"),
         (
@@ -848,6 +861,68 @@ fn an_answer_counts_as_an_open_file_until_its_end() {
 
     let mut log = rig.log();
     log.retain(|line| line.contains("too many are open already"));
+    assert_eq!(log.len(), 1, "{log:?}");
+}
+
+/// Every upload here is 8 MiB. A plugin has 32 MiB with all its instances, and all plugins have 64.
+#[test]
+fn an_upload_counts_until_its_connection_closes() {
+    let rig = Rig::windows("com.alice.uploads", &INSTANCES);
+    let others = ["com.bob.uploads", "com.carol.uploads"];
+    for module_id in others {
+        rig.add_headless(module_id);
+    }
+    let without_reading = |answer: String| {
+        Server::raw(move |client| {
+            client.send(&answer);
+            loop {
+                thread::park();
+            }
+        })
+    };
+    let open = without_reading("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n".to_owned());
+    let whole = without_reading(page(""));
+    let location = open.url();
+    let elsewhere = without_reading(format!(
+        "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let keep = |instance_id: &str, server: &Server, count: usize| {
+        let uploads = format!("{}\n{count}", server.url());
+        let kept = rig.act_in(instance_id, "keep uploads open", &uploads);
+        kept.unwrap()
+    };
+    let assert_only = |instance_id: &str, count: usize| {
+        let kept = keep(instance_id, &open, count + 1);
+        assert!(kept.starts_with(&format!("{count} ")), "{kept}");
+        assert!(kept.contains("kind: QuotaExceeded"), "{kept}");
+        assert!(kept.contains("32 MiB of one plugin"), "{kept}");
+    };
+
+    // The connection closes when the answer is whole, and the one after a 303 has no body.
+    assert_eq!(keep("window-1", &whole, 9), "9");
+    assert_eq!(keep("window-1", &elsewhere, 9), "9");
+
+    assert_eq!(keep("window-1", &open, 3), "3");
+    assert_only("window-2", 1);
+    assert_only("window-2", 0);
+    let good = Server::http(|_, client| client.send(&page("here")));
+    assert_eq!(
+        rig.act_in("window-2", "get a page", &good.url()),
+        ok("here")
+    );
+    assert_only(others[0], 4);
+    assert_only(others[1], 0);
+
+    rig.act_in("window-1", "close everything", "").unwrap();
+    assert_eq!(keep("window-1", &open, 3), "3");
+    rig.follow(&[("window-2", "{}")]);
+    wait_until("they closed", || {
+        rig.act_in("window-2", "close everything", "").unwrap();
+        keep("window-2", &open, 4) == "4"
+    });
+
+    let mut log = rig.log();
+    log.retain(|line| line.contains("too many bytes to send"));
     assert_eq!(log.len(), 1, "{log:?}");
 }
 

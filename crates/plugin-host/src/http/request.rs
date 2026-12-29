@@ -9,9 +9,10 @@ use http::header::{self, Entry, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri};
 use http_body_util::Full;
 use percent_encoding::percent_decode_str;
+use tokio::sync::OwnedSemaphorePermit;
 use url::{Host, Position, Url};
 
-use super::{MAX_HEADERS, failed, text};
+use super::{MAX_BYTES, MAX_HEADERS, failed, text};
 use crate::host_api::streamline::host::http::{ErrorKind, Header, HttpError, Request};
 
 const USER_AGENT: &str = concat!("Streamline/", env!("CARGO_PKG_VERSION"));
@@ -45,7 +46,9 @@ pub(super) struct Outgoing {
     url: Url,
     method: Method,
     headers: HeaderMap,
-    body: Bytes,
+    pub(super) body: Bytes,
+    /// Counts the bytes of the body.
+    pub(super) upload_places: Vec<OwnedSemaphorePermit>,
 }
 
 fn wrong(reason: impl Display) -> HttpError {
@@ -58,6 +61,19 @@ fn is_http(url: &Url) -> bool {
 
 impl Outgoing {
     pub(super) fn new(request: Request) -> Result<Self, HttpError> {
+        let headers_length = |header: &Header| header.name.len() + header.value.len();
+        for (what, length) in [
+            ("the address is", request.url.len()),
+            ("the method is", request.method.len()),
+            (
+                "the headers are",
+                request.headers.iter().map(headers_length).sum(),
+            ),
+        ] {
+            if length > MAX_BYTES {
+                return Err(wrong(format!("{what} over {} KiB", MAX_BYTES >> 10)));
+            }
+        }
         let url = match Url::parse(&request.url) {
             Ok(url) if is_http(&url) => url,
             Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
@@ -72,6 +88,7 @@ impl Outgoing {
             method,
             headers: headers(request.headers)?,
             body: request.body.into(),
+            upload_places: Vec::new(),
         };
         outgoing.take_password();
         Ok(outgoing)
@@ -163,7 +180,8 @@ impl Outgoing {
         };
         if becomes_get {
             self.method = Method::GET;
-            self.body.clear();
+            self.body = Bytes::new();
+            self.upload_places.clear();
             remove(&mut self.headers, &ABOUT_THE_BODY);
         }
         if next.origin() != self.url.origin() {

@@ -25,6 +25,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, async_trait};
 
 use crate::file_calls::{FileCalls, PluginCalls};
 use crate::files::OpenFile;
+use crate::http::UPLOADS;
 use crate::logic::InstanceState;
 use crate::module_log::ModuleLog;
 use crate::{connections, files};
@@ -61,6 +62,7 @@ pub(crate) struct SharedWasi {
     root: Dir,
     pub(crate) calls: FileCalls,
     open: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
 impl SharedWasi {
@@ -70,6 +72,7 @@ impl SharedWasi {
             root: files::root()?,
             calls: FileCalls::new(tasks),
             open: Arc::new(Semaphore::new(OPEN)),
+            uploads: Arc::new(Semaphore::new(UPLOADS)),
         })
     }
 
@@ -94,6 +97,7 @@ impl SharedWasi {
             calls,
             root: Arc::new(root),
             open_of_all: Arc::clone(&self.open),
+            uploads_of_all: Arc::clone(&self.uploads),
             open: Arc::new(Semaphore::new(OPEN_OF_ONE_INSTANCE)),
             sockets: HashMap::new(),
             closing: Vec::new(),
@@ -109,6 +113,7 @@ pub(crate) struct Wasi {
     pub(crate) calls: Arc<PluginCalls>,
     pub(crate) root: Arc<OpenFile>,
     open_of_all: Arc<Semaphore>,
+    pub(crate) uploads_of_all: Arc<Semaphore>,
     open: Arc<Semaphore>,
     /// The places of its sockets, by their number in the table.
     pub(crate) sockets: HashMap<u32, OpenPlace>,

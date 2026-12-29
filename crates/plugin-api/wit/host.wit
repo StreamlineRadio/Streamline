@@ -222,12 +222,14 @@ interface http {
 	record request {
 		/// Such as `GET`, in capitals.
 		method: string,
-		/// It starts with `https://` or `http://`. A user name and password in it go to the server in
-		/// the header `Authorization`, unless the request has one.
+		/// It starts with `https://` or `http://`, and is 64 KiB at most. A user name and password in
+		/// it go to the server in the header `Authorization`, unless the request has one.
 		url: string,
-		/// 100 at most. The app adds `Host`, `Accept` and `User-Agent` when they aren't here. It
-		/// decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
+		/// 100 at most, and 64 KiB together. The app adds `Host`, `Accept` and `User-Agent` when they
+		/// aren't here. It decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
 		headers: list<header>,
+		/// The open requests of a module can have 32 MiB together, and those of all modules 64 MiB. A
+		/// body counts until its connection closes: at the end of the answer, or when that is dropped.
 		body: list<u8>,
 		/// In milliseconds. The answer has to start within this time: looking up the server,
 		/// connecting, sending the body and the redirects are all in it. After that it is how long
@@ -249,8 +251,9 @@ interface http {
 		/// The answer isn't HTTP, its headers are over 64 KiB or more than 100, or it redirects more
 		/// than 10 times or to something else than HTTP.
 		invalid-answer,
-		/// The instance, its module or all modules have too many files and connections open.
-		too-many-open,
+		/// The instance, its module or all modules have too many files and connections open. Or the
+		/// open requests of its module or of all modules have too many bytes in their bodies.
+		no-room,
 	}
 
 	record http-error {

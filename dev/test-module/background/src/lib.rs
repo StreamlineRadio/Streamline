@@ -24,6 +24,9 @@ streamline_sdk::generate!({
     ",
 });
 
+/// The bytes of one upload that stays open.
+const UPLOAD: usize = 8 << 20;
+
 struct Background {
     started: Instant,
     settings_changes: u32,
@@ -185,6 +188,12 @@ impl Background {
                     let mut answer = http::get(url)?;
                     answer.read_to_end(&mut Vec::new())?;
                     Ok(answer)
+                }));
+            }
+            "keep uploads open" => {
+                return Ok(self.keep_open(text, |url| {
+                    let upload = http::request("POST", url).body(vec![0; UPLOAD]);
+                    upload.send()
                 }));
             }
             "close everything" => {

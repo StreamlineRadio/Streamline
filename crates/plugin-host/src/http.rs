@@ -14,6 +14,7 @@ use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,6 +24,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, lookup_host};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use url::Host;
 use wasmtime::component::{Linker, Resource, ResourceType};
@@ -41,11 +43,17 @@ const HTTP: &str = "streamline:host/http@1.0.0";
 const MAX_REDIRECTS: usize = 10;
 
 /// The most that the start of an answer may take, with all its headers, and the most that a `read`
-/// gives. hyper has about as much of an answer waiting for the module.
+/// gives. hyper has about as much of an answer waiting for the module. In a request it is the most for
+/// the address, for the method, and for all headers together.
 const MAX_BYTES: usize = 64 << 10;
 
 /// The most headers in a request, and in an answer.
 const MAX_HEADERS: usize = 100;
+
+/// How many bytes the bodies of requests can have together, of all plugins and of one plugin with all
+/// its instances. A body counts until its connection closes.
+pub(crate) const UPLOADS: usize = 64 << 20;
+pub(crate) const UPLOADS_OF_ONE_PLUGIN: usize = 32 << 20;
 
 pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     let mut http = linker.instance(HTTP)?;
@@ -125,6 +133,7 @@ impl Wasi {
             limit,
         };
         let mut outgoing = Outgoing::new(request)?;
+        self.count_upload(&mut outgoing)?;
         for _ in 0..=MAX_REDIRECTS {
             let request = outgoing.to_send()?;
             let (socket, place) = self.connect(&outgoing, deadline).await?;
@@ -145,7 +154,7 @@ impl Wasi {
                 server,
                 limit,
                 rest: Bytes::new(),
-                reading: Reading::new(open),
+                reading: Reading::new(open, outgoing.upload_places),
             };
             return Ok((head.status.as_u16(), headers.collect(), body));
         }
@@ -154,6 +163,30 @@ impl Wasi {
             ErrorKind::InvalidAnswer,
             format!("{server} sends on more than {MAX_REDIRECTS} times"),
         ))
+    }
+
+    fn count_upload(&self, outgoing: &mut Outgoing) -> Result<(), HttpError> {
+        let length = outgoing.body.len();
+        let room_in = |uploads: &Arc<Semaphore>| {
+            let length = u32::try_from(length).ok()?;
+            Arc::clone(uploads).try_acquire_many_owned(length).ok()
+        };
+        let limits = [&self.calls.uploads, &self.uploads_of_all];
+        let places: Option<_> = limits.into_iter().map(room_in).collect();
+        outgoing.upload_places = places.ok_or_else(|| {
+            self.warn_once(
+                "a module can't send a request, because the open ones have too many bytes to send",
+            );
+            let reason = format!(
+                "no room to send {length} bytes to {}: the requests that are open can have {} MiB of \
+                 one plugin and {} MiB of all plugins",
+                outgoing.server(),
+                UPLOADS_OF_ONE_PLUGIN >> 20,
+                UPLOADS >> 20
+            );
+            failed(ErrorKind::NoRoom, reason)
+        })?;
+        Ok(())
     }
 
     async fn connect(
@@ -166,7 +199,7 @@ impl Wasi {
             let reason = format!(
                 "can't connect to {server}, because too many files and connections are open"
             );
-            failed(ErrorKind::TooManyOpen, reason)
+            failed(ErrorKind::NoRoom, reason)
         })?;
         let addresses = addresses(&self.calls, outgoing, deadline).await?;
         let socket = connect_to_one(&addresses, &server, deadline).await?;
@@ -288,18 +321,25 @@ pub struct Body {
 }
 
 enum Reading {
-    Open(Box<Open>),
+    Open {
+        open: Box<Open>,
+        /// After the connection, which can still have a part of the body.
+        _upload_places: Vec<OwnedSemaphorePermit>,
+    },
     Ended,
     Failed(HttpError),
 }
 
 impl Reading {
     /// An answer without a body has no use for its connection.
-    fn new(open: Open) -> Self {
+    fn new(open: Open, upload_places: Vec<OwnedSemaphorePermit>) -> Self {
         if open.parts.is_end_stream() {
             Reading::Ended
         } else {
-            Reading::Open(Box::new(open))
+            Reading::Open {
+                open: Box::new(open),
+                _upload_places: upload_places,
+            }
         }
     }
 }
@@ -308,7 +348,7 @@ impl Body {
     async fn read(&mut self, most: usize) -> Result<Vec<u8>, HttpError> {
         while self.rest.is_empty() {
             let open = match &mut self.reading {
-                Reading::Open(open) => open,
+                Reading::Open { open, .. } => open,
                 Reading::Ended => return Ok(Vec::new()),
                 Reading::Failed(err) => return Err(err.clone()),
             };

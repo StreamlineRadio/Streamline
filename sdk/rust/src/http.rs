@@ -70,7 +70,8 @@ impl Request {
         self
     }
 
-    /// 15 MiB at most.
+    /// 15 MiB at most. The requests of your plugin that are open can have 32 MiB together, and those
+    /// of all plugins 64 MiB. A body counts until you read all of the answer or drop it.
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.sent.body = body.into();
         self
@@ -175,7 +176,7 @@ fn error(error: host::HttpError) -> io::Error {
         host::ErrorKind::TooLate => ErrorKind::TimedOut,
         host::ErrorKind::BrokenOff => ErrorKind::UnexpectedEof,
         host::ErrorKind::InvalidAnswer => ErrorKind::InvalidData,
-        host::ErrorKind::TooManyOpen => ErrorKind::QuotaExceeded,
+        host::ErrorKind::NoRoom => ErrorKind::QuotaExceeded,
     };
     io::Error::new(kind, error.reason)
 }

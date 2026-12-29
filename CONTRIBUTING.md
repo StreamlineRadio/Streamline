@@ -166,7 +166,7 @@ The plugin only drives the webview. For what is specific to Streamline (the stor
 
 `apps/desktop/e2e` holds tests that start the real debug app under [tauri-driver](https://v2.tauri.app/develop/tests/webdriver/), click through its window over WebDriver and call the dev-inspect bridge on the same run. They run in CI on Linux. macOS has no WebDriver for WKWebView. Windows needs an `msedgedriver` that matches the installed WebView2, and CI doesn't run there yet.
 
-On Linux you need `tauri-driver` (`cargo install tauri-driver --locked`), `WebKitWebDriver` (the `webkitgtk-webdriver` package on Ubuntu 26.04, `webkit2gtk-driver` on older ones, which has to match your `libwebkit2gtk-4.1`) and a display. The tests open a real window, so run them on a virtual one, not on your own screen: `xvfb-run --auto-servernum pnpm e2e`, or with a nested compositor, `kwin_wayland --virtual --xwayland --socket <name>` and `WAYLAND_DISPLAY=<name> pnpm e2e`.
+On Linux you need `tauri-driver` (`cargo install tauri-driver --locked`), `WebKitWebDriver` (the `webkitgtk-webdriver` package on Ubuntu 26.04, `webkit2gtk-driver` on older ones, which has to match your `libwebkit2gtk-4.1`) and a display. The tests open a real window, so run them on a virtual one, not on your own screen: `xvfb-run --auto-servernum pnpm e2e` (this needs `xdotool` as well), or with a nested compositor, `kwin_wayland --virtual --xwayland --socket <name>` and `WAYLAND_DISPLAY=<name> pnpm e2e`.
 
 `pnpm e2e` builds the app first (`tauri build --debug --no-bundle`, so the UI is in the binary and not loaded from the dev server) and then runs every `apps/desktop/e2e/src/*.e2e.ts`. `startApp()` gives you a fresh data folder, the window as `app.ui` and the bridge as `app.inspect`:
 

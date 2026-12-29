@@ -81,6 +81,8 @@ pub enum Event {
         /// Such as `missing`. More can come.
         reason: String,
         file: String,
+        /// `true` when a plugin asked for the load, and `false` when the user did.
+        by_module: bool,
     },
 }
 

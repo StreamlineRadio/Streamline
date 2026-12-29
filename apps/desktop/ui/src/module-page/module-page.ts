@@ -48,6 +48,8 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	);
 	window.addEventListener('focus', () => tell('used'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
+	window.addEventListener('pointerdown', () => tell('pressed'), { capture: true });
+	window.addEventListener('pointerup', () => tell('letGo'), { capture: true });
 	const { port1: port, port2: portOfHost } = new MessageChannel();
 	const entryUrl = new URL(entry, document.baseURI).href;
 	const hostApi = connectHostApi(port, (language) =>

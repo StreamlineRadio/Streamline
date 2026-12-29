@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostStore } from '../lib/store.svelte';
+import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import { ARE_YOU_THERE, type PageMessage } from '../module-page/page-message';
 import type { HostMessage } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
@@ -30,17 +31,22 @@ const propsOf = (windowId: string, moduleId = MODULE_ID) => ({
 	showToast: () => () => {}
 });
 
+const withCanvas = (props: ReturnType<typeof propsOf>) => ({
+	props,
+	context: new Map([[METER_CANVAS, new MeterCanvas()]])
+});
+
 async function renderFrame({ resizable = false } = {}) {
 	const showToast = vi.fn(() => closeToast);
 	const closeToast = vi.fn();
+	const meterCanvas = new MeterCanvas();
 	const { container, rerender, unmount } = render(ModuleFrame, {
-		...propsOf('jingles-1'),
-		showToast,
-		resizable
+		props: { ...propsOf('jingles-1'), showToast, resizable },
+		context: new Map([[METER_CANVAS, meterCanvas]])
 	});
 	await hostKnows();
 	const frame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
-	return { container, rerender, unmount, frame, showToast, closeToast };
+	return { container, rerender, unmount, frame, showToast, closeToast, meterCanvas };
 }
 
 /** The page of the module opens with a port of its own, and gives its end of that. */
@@ -96,6 +102,17 @@ describe('ModuleFrame', () => {
 		const { frame } = await renderFrame();
 
 		expect(frame.src).toBe('http://streamline-module.localhost/com.alice.jingles/');
+	});
+
+	it('has the meters of the module drawn once its page shows', async () => {
+		const { frame, meterCanvas } = await renderFrame();
+		const layOut = vi.spyOn(meterCanvas, 'layOut');
+
+		await says(frame, 'opened');
+		expect(layOut).not.toHaveBeenCalled();
+		await says(frame, 'loaded');
+
+		expect(layOut).toHaveBeenCalledOnce();
 	});
 
 	it('shows the module once it has loaded, and until then that it is loading', async () => {
@@ -173,6 +190,16 @@ describe('ModuleFrame', () => {
 		await receive(frame.contentWindow, 'loaded');
 
 		expect(isShown(frame)).toBe(false);
+	});
+
+	it('keeps showing the page when the user presses in it', async () => {
+		const { frame } = await renderFrame();
+		await says(frame, 'opened');
+		await says(frame, 'loaded');
+		await says(frame, 'pressed');
+		await says(frame, 'letGo');
+
+		expect(isShown(frame)).toBe(true);
 	});
 
 	it('has the focus like any other control once the user works in the module', async () => {
@@ -253,7 +280,8 @@ describe('ModuleFrame', () => {
 	});
 
 	describe('next to another one that opens', () => {
-		const openFrame = (windowId: string) => render(ModuleFrame, propsOf(windowId, windowId));
+		const openFrame = (windowId: string) =>
+			render(ModuleFrame, withCanvas(propsOf(windowId, windowId)));
 		const shown = () => screen.queryAllByTitle<HTMLIFrameElement>(/^module-/);
 		const titles = () => shown().map((frame) => frame.title);
 
@@ -313,7 +341,7 @@ describe('ModuleFrame', () => {
 	});
 
 	describe('when the host has to know whose turn it is', () => {
-		const open = (windowId: string) => render(ModuleFrame, propsOf(windowId));
+		const open = (windowId: string) => render(ModuleFrame, withCanvas(propsOf(windowId)));
 		const told = () => moduleOpening.mock.calls.map(([windowId]) => windowId as string | null);
 		const frames = () => screen.queryAllByTitle<HTMLIFrameElement>(MODULE_ID);
 

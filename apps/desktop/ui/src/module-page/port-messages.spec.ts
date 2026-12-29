@@ -5,6 +5,10 @@ const MEBIBYTE = 1 << 20;
 
 const SONG = 'd2cb26a4358f79c069d3542f5dfec22b';
 const AT = { x: 3, y: 4, shift: false, copy: true };
+const BOX = { x: -3.5, y: 4, width: 12, height: 80 };
+/** The browser lays nothing out past this, so a list can be this long. */
+const FARTHEST = 2 ** 25;
+const LONGEST = { x: 0, y: -FARTHEST, width: 12, height: FARTHEST };
 
 const rpc = (payload: unknown): PageRequest => ({
 	id: 1,
@@ -30,7 +34,12 @@ describe('the requests of a page', () => {
 		{ id: 5, kind: 'dropSongs', at: AT },
 		{ id: 5, kind: 'cancelSongs' },
 		{ id: 6, kind: 'takeSongs' },
-		{ id: 6, kind: 'stopTakingSongs' }
+		{ id: 6, kind: 'stopTakingSongs' },
+		{ id: 7, kind: 'showMeter', source: { instance: 'deck-1', interface: 'streamline:deck@1' } },
+		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: BOX } },
+		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: null } },
+		{ id: 7, kind: 'moveMeter', place: { box: LONGEST, shown: BOX } },
+		{ id: 7, kind: 'hideMeter' }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});
@@ -58,6 +67,17 @@ describe('the requests of a page', () => {
 		{ id: 1, kind: 'dragSongs', songIds: [SONG] },
 		{ id: 1, kind: 'dropSongs', at: { ...AT, x: null } },
 		{ id: 1, kind: 'moveSongs', at: { ...AT, shift: 1 } },
+		{ id: 1, kind: 'showMeter', source: { instance: 'deck-1' } },
+		{ id: 1, kind: 'showMeter' },
+		{ id: 1, kind: 'moveMeter', place: { box: BOX } },
+		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, width: -1 }, shown: null } },
+		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, x: Infinity }, shown: null } },
+		{ id: 1, kind: 'moveMeter', place: { box: BOX, shown: { ...BOX, y: '0' } } },
+		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, y: -1e17, height: 1e18 }, shown: BOX } },
+		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, y: 1.7e308 }, shown: BOX } },
+		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, width: FARTHEST + 1 }, shown: BOX } },
+		{ id: 1, kind: 'moveMeter', place: { box: BOX, shown: { ...BOX, x: -FARTHEST - 1 } } },
+		{ id: 1, kind: 'moveSongs', at: { ...AT, x: 1.7e308 } },
 		{ id: 1, kind: 'reboot' },
 		{ id: 'one', kind: 'acknowledge' },
 		null

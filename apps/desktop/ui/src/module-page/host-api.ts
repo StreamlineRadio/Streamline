@@ -8,6 +8,7 @@ import type {
 } from '@streamline/components';
 import type { CommandError, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
+import { Meters } from './meters';
 import { writeRequest, type HostMessage, type PageQuestion } from './port-messages';
 import { dragSongsOut } from './song-drags';
 import type { Texts } from './texts';
@@ -37,6 +38,8 @@ export function connectHostApi(
 		if (request === undefined) throw hostError({ kind: 'tooLarge' });
 		port.postMessage(request);
 	}
+
+	const meters = new Meters(send);
 
 	const ask = (question: PageQuestion) =>
 		new Promise<unknown>((resolve, reject) => {
@@ -76,13 +79,20 @@ export function connectHostApi(
 
 	const hostApi = (own: Pick<HostApi, 'instanceId' | 'language' | 'text'>): HostApi => ({
 		...own,
-		rpc: (target, interfaceName, command, payload = {}) =>
-			ask({ kind: 'rpc', instanceId: target, interface: interfaceName, command, payload }),
+		// Only the caller knows which command it is, and so which types it has.
+		rpc: ((target: string, interfaceName: string, command: string, payload: object = {}) =>
+			ask({
+				kind: 'rpc',
+				instanceId: target,
+				interface: interfaceName,
+				command,
+				payload
+			})) as HostApi['rpc'],
 		state: {
 			subscribe(interfaces, listener) {
 				const id = ++lastId;
-				send(id, { kind: 'subscribe', interfaces });
-				listeners.set(id, listener);
+				send(id, { kind: 'subscribe', interfaces: [...interfaces] });
+				listeners.set(id, listener as (message: StateMessage) => void);
 				return () => {
 					if (listeners.delete(id)) send(id, { kind: 'unsubscribe' });
 				};
@@ -108,6 +118,7 @@ export function connectHostApi(
 				}
 			};
 		},
+		showMeter: (element, source) => meters.show(++lastId, element, source),
 		async coverArt(songId, size) {
 			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
 			return jpeg && new Blob([jpeg], { type: 'image/jpeg' });
@@ -136,6 +147,8 @@ export function connectHostApi(
 				case 'refused':
 					if (listeners.delete(data.id)) {
 						console.error('hostApi.state.subscribe was refused', hostError(data.error));
+					} else if (meters.forget(data.id)) {
+						console.error('hostApi.showMeter was refused', hostError(data.error));
 					} else {
 						take(data.id)?.reject(hostError(data.error));
 					}

@@ -17,3 +17,7 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 url = "2"
+
+[dev-dependencies]
+# Reads the WIT files for the types of the SDK for JavaScript. The plugin host has it too.
+wit-parser = { version = "0.264.0", default-features = false, features = ["std"] }

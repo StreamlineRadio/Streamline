@@ -13,6 +13,8 @@
 	import type { AddableModule } from '../modules/addable-modules';
 	import { windowTitle } from '../modules/window-title';
 	import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
+	import { clipAround, movedBy, overlaps, without, withShadow } from '../meters/holes';
+	import { MeterCanvas, setMeterCanvas, type MeterHoles } from '../meters/meter-canvas';
 	import { m } from '../paraglide/messages.js';
 	import CloseWindow, { type ClosingNote } from './CloseWindow.svelte';
 	import { DialogLayer, type LayerDialog } from './dialog-layer.svelte';
@@ -65,6 +67,8 @@
 	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
 	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
+	let meterHoles = $state.raw<MeterHoles>();
+	const meterCanvas = setMeterCanvas(new MeterCanvas((holes) => (meterHoles = holes)));
 
 	/** The windows whose settings are open. */
 	const settingsOpenIn = new SvelteSet<string>();
@@ -136,6 +140,31 @@
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
 	}
+
+	const windowsOver = ({ zIndex }: ModuleInstance) =>
+		model.shown.filter((other) => other.zIndex > zIndex);
+
+	/** The canvas with the meters is below all windows, so a meter goes through those below its own. */
+	function clipBelowMeters(moduleWindow: ModuleInstance) {
+		const { x, y, width, height } = model.rectOf(moduleWindow);
+		const holes = windowsOver(moduleWindow)
+			.flatMap((other) => {
+				const holesOfOther = meterHoles?.get(other.id);
+				if (!holesOfOther) return [];
+				const { x: otherX, y: otherY } = model.rectOf(other);
+				// What another window is over doesn't show anyway.
+				const covered = windowsOver(other).map((window) => model.rectOf(window));
+				return holesOfOther.flatMap((hole) => without(movedBy(hole, otherX, otherY), covered));
+			})
+			.map((hole) => movedBy(hole, -x, -y))
+			.filter((hole) => overlaps(hole, withShadow({ width, height })));
+		return clipAround(holes, { width, height });
+	}
+
+	$effect(() => {
+		for (const moduleWindow of model.shown) void [model.rectOf(moduleWindow), moduleWindow.zIndex];
+		meterCanvas.layOut();
+	});
 
 	let workspace: HTMLElement;
 	/** Where the user asked for the menu with the modules. */
@@ -245,22 +274,29 @@
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >
+	<canvas class="pointer-events-none absolute" aria-hidden="true" {@attach meterCanvas.attach}
+	></canvas>
 	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
 		{@const title = titleOf(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
+		{@const ownMeterHoles = meterHoles?.get(moduleWindow.id)}
 		{@const { minimized } = moduleWindow}
 		{@const hiddenProblems = minimized
 			? windowToasts.problemsIn(moduleWindow.id)
 			: windowToasts.foldedIn(moduleWindow.id)}
 		<section
-			class="absolute flex flex-col rounded-lg border border-primary-700 bg-primary-900 shadow-xl data-in-focus:border-secondary-600"
+			class={[
+				'absolute flex flex-col rounded-lg border border-primary-700 shadow-xl data-in-focus:border-secondary-600',
+				!ownMeterHoles && 'bg-primary-900'
+			]}
 			style:left="{rect.x}px"
 			style:top="{rect.y}px"
 			style:width="{rect.width}px"
 			style:height="{rect.height}px"
 			style:z-index={moduleWindow.zIndex}
+			style:clip-path={clipBelowMeters(moduleWindow)}
 			aria-label={title}
 			data-window-id={moduleWindow.id}
 			data-in-focus={moduleWindow.id === focusedId ? '' : undefined}
@@ -276,6 +312,13 @@
 			})}
 			{@attach forgetWhenGone(moduleWindow.id)}
 		>
+			{#if ownMeterHoles}
+				<!-- The background of the window, which the meters of its module show through. -->
+				<div
+					class="absolute -inset-px -z-10 rounded-lg border border-transparent bg-primary-900"
+					style:clip-path={clipAround(ownMeterHoles, rect)}
+				></div>
+			{/if}
 			<WindowDialogs
 				layer={dialogLayer}
 				windowId={moduleWindow.id}

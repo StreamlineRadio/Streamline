@@ -1,0 +1,16 @@
+[package]
+name = "hello-module"
+description = "The logic of a small plugin, to start your own from."
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+streamline-sdk = { path = "../../rust" }
+
+# This crate is in the workspace of Streamline, but doesn't take its lints. Yours needs no `[lints]`.
+[lints]

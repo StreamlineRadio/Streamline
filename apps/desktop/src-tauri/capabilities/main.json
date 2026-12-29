@@ -74,6 +74,7 @@
 		"allow-module-set-enabled",
 		"allow-module-set-hidden",
 		"allow-module-load-again",
+		"allow-module-message-close",
 		"allow-module-opening",
 		"allow-open-url",
 		"allow-open-help-link",

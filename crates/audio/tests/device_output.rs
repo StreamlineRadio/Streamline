@@ -40,7 +40,7 @@ struct Tone {
 }
 
 impl Node for Tone {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         let step = std::f32::consts::TAU * TONE_HZ / SAMPLE_RATE as f32;
         for frame in 0..BLOCK_FRAMES {
             let sample = TONE_AMPLITUDE * self.phase.sin();

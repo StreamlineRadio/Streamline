@@ -39,13 +39,13 @@ jobs:
 
       - run: cargo fmt --all --check
 
-      - name: Install Tauri, ALSA, PipeWire and CMake system packages
+      - name: Install Tauri, ALSA, PipeWire, D-Bus and CMake system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
-            libpipewire-0.3-dev libspa-0.2-dev clang cmake
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev clang cmake
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -90,13 +90,13 @@ jobs:
 
       - run: rustup toolchain install --profile minimal --component clippy
 
-      - name: Install Tauri, ALSA, PipeWire and CMake system packages
+      - name: Install Tauri, ALSA, PipeWire, D-Bus and CMake system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
-            libpipewire-0.3-dev libspa-0.2-dev clang cmake
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev clang cmake
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

@@ -22,6 +22,7 @@ use streamline_core::layouts::{
 };
 use streamline_core::onair::OnAir;
 use streamline_core::quit::SHOWN_WITHIN;
+use streamline_core::window_defaults::WindowDefaults;
 use streamline_plugin_host::{ModuleLifecycle, ModuleWindow, SwitchError};
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tokio::sync::Mutex;
@@ -187,8 +188,19 @@ pub fn follow_layout(lifecycle: &Arc<ModuleLifecycle>, layouts: &Layouts) {
             .map(|instance| ModuleWindow {
                 id: instance.id,
                 module_id: instance.module_id,
+                settings_json: instance.settings_json,
             })
             .collect()
+    });
+}
+
+/// Has the modules go by what the user chose for all windows of each. Waits for the database.
+pub fn follow_defaults(lifecycle: &Arc<ModuleLifecycle>, defaults: &WindowDefaults) {
+    lifecycle.follow_defaults(|| {
+        defaults
+            .all()
+            .inspect_err(|err| tracing::warn!(%err, "can't read the settings of the modules"))
+            .ok()
     });
 }
 
@@ -234,7 +246,7 @@ pub(crate) mod tests {
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_plugin_host::{
-        LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache,
+        CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache, test_hooks,
     };
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -251,13 +263,23 @@ pub(crate) mod tests {
 
     /// The lifecycle of an app with the built-in modules and no plugins, with its data in `folder`.
     pub(crate) fn lifecycle(store: &Arc<Store>, folder: &Path) -> Arc<ModuleLifecycle> {
+        lifecycle_of(store, folder, Arc::new(Modules::new(Arc::clone(store), [])))
+    }
+
+    pub(crate) fn lifecycle_of(
+        store: &Arc<Store>,
+        folder: &Path,
+        modules: Arc<Modules>,
+    ) -> Arc<ModuleLifecycle> {
         let database = folder.join("modules.db");
         let parts = LifecycleParts {
             store: Arc::clone(store),
-            modules: Arc::new(Modules::new(Arc::clone(store), [])),
+            modules,
             uis: Arc::new(ModuleUis::default()),
             built_ins: crate::plugin_discovery::bundled(),
-            cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
+            unpack_cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
+            compile_program: test_hooks::compile_program(),
+            compile_cache: Arc::new(CompileCache::new(folder.join("compiled"))),
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
             host_functions: Arc::new(|_| Ok(())),

@@ -1,3 +1,5 @@
+import { truncate, writeFile } from 'node:fs/promises';
+
 const SAMPLE_RATE = 48_000;
 
 /** A 16-bit stereo WAV of silence: the deck plays it, and nothing else about it matters. */
@@ -17,6 +19,21 @@ export const silentWav = (seconds: number): Buffer => {
 	header.write('data', 36);
 	header.writeUInt32LE(dataBytes, 40);
 	return Buffer.concat([header, Buffer.alloc(dataBytes)]);
+};
+
+/** A WAV of `seconds` that takes little room for hours: 8-bit, mono and without a byte of audio written. */
+export const writeLongWav = async (file: string, seconds: number): Promise<void> => {
+	const sampleRate = 8_000;
+	const header = silentWav(0);
+	header.writeUInt32LE(36 + seconds * sampleRate, 4);
+	header.writeUInt16LE(1, 22);
+	header.writeUInt32LE(sampleRate, 24);
+	header.writeUInt32LE(sampleRate, 28);
+	header.writeUInt16LE(1, 32);
+	header.writeUInt16LE(8, 34);
+	header.writeUInt32LE(seconds * sampleRate, 40);
+	await writeFile(file, header);
+	await truncate(file, header.length + seconds * sampleRate);
 };
 
 const infoChunk = (id: string, text: string): Buffer => {

@@ -11,7 +11,7 @@ import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '../../../..');
-const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
+export const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
 export const appPath = path.join(
 	targetDir,
 	'debug',

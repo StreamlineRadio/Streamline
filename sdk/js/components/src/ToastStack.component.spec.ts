@@ -291,6 +291,54 @@ describe('ToastStack', () => {
 		});
 	});
 
+	describe('while its owner holds it', () => {
+		const gapOf = (text: string) => screen.getByText(text).parentElement!;
+
+		it('keeps every toast in its place, also when one closes and another opens', async () => {
+			const { rerender } = renderStack([first, second]);
+			await rerender({ hold: true });
+
+			await rerender({ toasts: [second, third] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+			expect(gapOf('first')).toHaveClass('invisible');
+			expect(gapOf('first')).toHaveProperty('inert', true);
+			expect(gapOf('second')).not.toHaveClass('invisible');
+			expect(screen.getByText('+1')).toBeInTheDocument();
+		});
+
+		it('leaves a gap for a toast closed with its X too', async () => {
+			const { container, rerender } = renderStack([first, second, third], 2);
+			await rerender({ hold: true });
+			await fireEvent.pointerOver(container.firstElementChild!);
+
+			await pressX('third');
+			await rerender({ toasts: [first, second] });
+
+			expect(shownTexts()).toEqual(['third', 'second']);
+			expect(gapOf('third')).toHaveClass('invisible');
+		});
+
+		it('keeps the gaps once every toast has closed', async () => {
+			const { rerender } = renderStack([first, second]);
+			await rerender({ hold: true });
+
+			await rerender({ toasts: [] });
+
+			expect(shownTexts()).toEqual(['second', 'first']);
+		});
+
+		it('closes up when its owner lets go', async () => {
+			const { rerender } = renderStack([first, second]);
+			await rerender({ hold: true });
+			await rerender({ toasts: [second, third] });
+
+			await rerender({ hold: false });
+
+			expect(shownTexts()).toEqual(['third', 'second']);
+		});
+	});
+
 	describe('with room for fewer toasts than are open', () => {
 		const waitingCount = () => screen.queryByText(/^\+\d+$/);
 

@@ -345,7 +345,8 @@ describe('PageSongDrags', () => {
 	/** The system says whether the button is down and where the pointer is, in physical pixels. */
 	describe('out of a page in WebView2', () => {
 		const SCALE = 1.5;
-		const holdsAt = (x: number, y = 0) => (input.pressedAt = { x: x * SCALE, y: y * SCALE });
+		const holdsAt = (x: number, isCovered = false) =>
+			(input.pressedAt = { x: x * SCALE, y: 0, isCovered });
 
 		/** The app can hear of the pointer long after it was there. The event says when that was. */
 		function hears(type: string, target: EventTarget, init: PointerEventInit = {}, at?: number) {
@@ -441,7 +442,7 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			expect(told).toEqual([]);
 
-			answers[0]({ pressedAt: { x: 110 * SCALE, y: 0 }, keys: null });
+			answers[0]({ pressedAt: { x: 110 * SCALE, y: 0, isCovered: false }, keys: null });
 			await later();
 
 			expect(told.at(-1)).toEqual({
@@ -532,7 +533,7 @@ describe('PageSongDrags', () => {
 				for (const [index, hear] of [...hearing, () => {}].entries()) {
 					if (index === heardBefore) {
 						await later(3);
-						answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+						answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
 						await later();
 						if (then === 'has let go') {
 							input.pressedAt = null;
@@ -559,10 +560,123 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			const letGoAt = performance.now() + 1;
 			await later(5);
-			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
 			await later();
 			input.pressedAt = null;
 			hears('pointerover', window, { clientX: 230 }, letGoAt);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+		});
+
+		/** What the page of a module says when the user presses or lets go in it. */
+		const says = (of: HTMLIFrameElement, event: 'pressed' | 'letGo') =>
+			window.dispatchEvent(
+				new MessageEvent('message', {
+					source: of.contentWindow,
+					data: { moduleId: 'com.alice.jingles', event }
+				})
+			);
+		let otherFrame: HTMLIFrameElement;
+
+		beforeEach(() => {
+			otherFrame = document.createElement('iframe');
+			document.body.append(otherFrame);
+		});
+
+		/**
+		 * A context menu of the page has the mouse, and so has the page itself while it scrolls along
+		 * with the pointer after a click with the middle button. The app doesn't hear that the pointer
+		 * goes on then, until the user presses elsewhere or lets go there.
+		 */
+		describe('while the page has the mouse without a press', () => {
+			const pressesAfterwards: [what: string, hearing: () => void][] = [
+				['presses on the deck', () => hears('pointerdown', deckWindow, { buttons: 1 })],
+				[
+					'comes over the deck with the button down, and presses there',
+					() => {
+						comesOver(deckWindow, 1);
+						hears('pointerdown', deckWindow, { buttons: 1 });
+					}
+				],
+				['presses in another module', () => says(otherFrame, 'pressed')],
+				[
+					'comes over another module with the button down, and presses there',
+					() => {
+						comesOver(otherFrame, 1);
+						says(otherFrame, 'pressed');
+					}
+				]
+			];
+
+			it.each(pressesAfterwards)('are refused when the user %s', async (_what, hear) => {
+				await later(500);
+				holdsAt(230);
+				hear();
+				asks(...starts());
+				await nextFrame();
+				asks({ kind: 'dropSongs', at: point(130) });
+				letsGoOnWindows(230);
+				await later(1000);
+
+				expect(told).toEqual([refused]);
+				expect(deck.drop).not.toHaveBeenCalled();
+			});
+
+			it.each(pressesAfterwards)(
+				'go nowhere when the app hears only after the system that the user %s',
+				async (_what, hear) => {
+					await later(500);
+					holdsAt(230);
+					asks(...starts());
+					await nextFrame();
+					hear();
+					asks({ kind: 'dropSongs', at: point(130) });
+					letsGoOnWindows(230);
+					await later(1000);
+
+					expect(deck.drop).not.toHaveBeenCalled();
+				}
+			);
+
+			it.each([
+				['the deck', () => hears('pointerup', deckWindow, { clientX: 230 })],
+				['another module', () => says(otherFrame, 'letGo')]
+			])('go nowhere when only the letting go is heard, by %s', async (_where, hear) => {
+				await later(500);
+				holdsAt(230);
+				asks(...starts());
+				await nextFrame();
+				asks({ kind: 'dropSongs', at: point(130) });
+				letsGoOnWindows(230);
+				hear();
+				await later(1000);
+
+				expect(deck.drop).not.toHaveBeenCalled();
+			});
+		});
+
+		it('go on when another module says late that the user let go of a drag from there to here', async () => {
+			says(otherFrame, 'letGo');
+			await dragsToDeckOnWindows();
+			letsGoOnWindows(230);
+			asks({ kind: 'dropSongs', at: point(130) });
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+		});
+
+		it('go on when the page itself says that the user presses in it', async () => {
+			holdsAt(110);
+			says(frame, 'pressed');
+			asks(...starts());
+			says(frame, 'pressed');
+			await nextFrame();
+			holdsAt(220);
+			await nextFrame();
+			says(frame, 'letGo');
+			letsGoOnWindows(230);
 			asks({ kind: 'dropSongs', at: point(130) });
 			await later();
 
@@ -588,6 +702,20 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			letsGoOnWindows(230);
 			await later();
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('go nowhere when the user lets go in an open list of the page, which hangs over the deck', async () => {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			holdsAt(220, true);
+			asks({ kind: 'moveSongs', at: point(120) });
+			await nextFrame();
+			asks({ kind: 'dropSongs', at: point(130) });
+			letsGoOnWindows(230);
+			await later(1000);
 
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
@@ -622,6 +750,49 @@ describe('PageSongDrags', () => {
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
 
+		/** The user clicks in the page, goes on to the deck and presses there, all during one question. */
+		async function pressesDuringTheQuestion() {
+			holdsAt(110);
+			asks(...starts());
+			await nextFrame();
+			let answer!: (said: DragInput) => void;
+			commands.moduleDragInput.mockImplementationOnce(
+				() => new Promise((resolve) => (answer = resolve))
+			);
+			await nextFrame();
+			const goesOnAt = performance.now();
+			await later(100);
+			holdsAt(230);
+			answer(input);
+			await later();
+			asks({ kind: 'dropSongs', at: point(130) });
+			hears('pointerover', deckWindow, { clientX: 230 }, goesOnAt);
+		}
+
+		it('do not go along with a click when the user presses elsewhere before the system answers', async () => {
+			await pressesDuringTheQuestion();
+			await later(200);
+			letsGoOnWindows(230);
+			await later(1000);
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['on the deck', () => hears('pointerdown', deckWindow, { clientX: 230, buttons: 1 })],
+			['in another module', () => says(otherFrame, 'pressed')]
+		])(
+			'do not go along with a click when the user also lets go elsewhere before the app hears of the press %s',
+			async (_where, hear) => {
+				await pressesDuringTheQuestion();
+				input.pressedAt = null;
+				hear();
+				await later(1000);
+
+				expect(deck.drop).not.toHaveBeenCalled();
+			}
+		);
+
 		it('do not go along with a click elsewhere when the answer about it comes once the pointer is over the page', async () => {
 			let answer!: (said: DragInput) => void;
 			commands.moduleDragInput.mockImplementationOnce(
@@ -631,7 +802,7 @@ describe('PageSongDrags', () => {
 			asks(...starts());
 			// The page of the app hung in between, so all of this comes in one animation frame.
 			hears('pointerover', frame, {}, performance.now() + 100);
-			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
 			await later(100);
 			hears('pointerover', deckWindow, { clientX: 230 });
 			holdsAt(230);
@@ -652,7 +823,7 @@ describe('PageSongDrags', () => {
 			);
 			await nextFrame();
 			asks({ kind: 'cancelSongs' });
-			answer({ pressedAt: { x: 230 * SCALE, y: 0 }, keys: null });
+			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
 			await nextFrame();
 			letsGoOnWindows(230);
 			asks({ kind: 'dropSongs', at: point(130) });

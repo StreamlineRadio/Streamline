@@ -1,10 +1,11 @@
-const PAGE_EVENTS = ['opened', 'loaded', 'failed', 'used', 'here'] as const;
+const PAGE_EVENTS = ['opened', 'loaded', 'failed', 'used', 'pressed', 'letGo', 'here'] as const;
 
 /**
  * What the page of a module tells the window around it: that it is there, whether the module has
- * loaded, that the user pressed in it or gave it the focus, and the answer to `ARE_YOU_THERE`. The
- * code of the module can say the same, so believe it no further than for the window that the module
- * is in.
+ * loaded, that the user pressed in it or gave it the focus, when the user presses and lets go in it,
+ * and the answer to `ARE_YOU_THERE`. The code of the module can say the same, so believe it no further
+ * than for the window that the module is in. A press also ends the drags of other modules, which is
+ * all it can do to them.
  */
 export interface PageMessage {
 	moduleId: string;

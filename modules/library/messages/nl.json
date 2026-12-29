@@ -38,11 +38,16 @@
 	"library_stop": "Stoppen",
 	"library_already_there": [
 		{
-			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"declarations": [
+				"input count",
+				"input already",
+				"input total",
+				"local countPlural = count: plural"
+			],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "{count} van de {total} nummers stond al in de lijst. Het blijft waar het staat.",
-				"countPlural=*": "{count} van de {total} nummers stonden al in de lijst. Ze blijven waar ze staan."
+				"countPlural=one": "{already} van de {total} nummers stond al in de lijst. Het blijft waar het staat.",
+				"countPlural=*": "{already} van de {total} nummers stonden al in de lijst. Ze blijven waar ze staan."
 			}
 		}
 	],

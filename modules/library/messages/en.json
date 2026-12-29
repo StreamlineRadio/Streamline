@@ -38,11 +38,16 @@
 	"library_stop": "Stop",
 	"library_already_there": [
 		{
-			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"declarations": [
+				"input count",
+				"input already",
+				"input total",
+				"local countPlural = count: plural"
+			],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "{count} of the {total} songs was already in the list. It stays where it is.",
-				"countPlural=*": "{count} of the {total} songs were already in the list. They stay where they are."
+				"countPlural=one": "{already} of the {total} songs was already in the list. It stays where it is.",
+				"countPlural=*": "{already} of the {total} songs were already in the list. They stay where they are."
 			}
 		}
 	],

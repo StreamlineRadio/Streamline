@@ -9,7 +9,8 @@ use crossbeam_utils::atomic::AtomicCell;
 
 use crate::graph::Node;
 use crate::parameter::{Parameter, ParameterHandle, RAMP_FRAMES};
-use crate::{Block, CHANNELS, SAMPLE_RATE, SILENCE};
+use crate::scheduler::DueEvent;
+use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 /// The range of the time.
 pub const SHORTEST_TIME: Duration = Duration::from_millis(1);
@@ -27,8 +28,8 @@ type Frame = [f32; CHANNELS];
 
 /// The control side of a delay. Setting it never locks. It outlives the graphs: a graph built later
 /// takes its own `Delay` from it, which goes on where the one before it stopped, with all that is
-/// still on its way out. The sound itself is not in the output: for an echo, connect the source
-/// past the delay too.
+/// still on its way out. After a graph without the delay it starts empty. The sound itself is not in
+/// the output: for an echo, connect the source past the delay too.
 pub struct DelayHandle {
     feedback: ParameterHandle,
     shared: Arc<Shared>,
@@ -85,6 +86,8 @@ fn frames_in(time: Duration) -> usize {
 
 /// What went in last, up to `LONGEST_TIME` of it, with what the feedback put with it.
 struct Line {
+    /// The engine frame of the next block, when the node stays in the graph.
+    next_block: u64,
     /// A ring, with the oldest frame at `next`.
     frames: Box<[Frame]>,
     next: usize,
@@ -100,6 +103,7 @@ struct Line {
 impl Line {
     fn new() -> Self {
         Self {
+            next_block: 0,
             // Written one by one: the kernel only hands out the memory of `vec![0.0; _]` at the
             // first write to it, which would be on the render thread.
             frames: (0..LONGEST_FRAMES)
@@ -113,10 +117,16 @@ impl Line {
         }
     }
 
-    /// Starts to go over to another time, when there is one and the fade before it has ended.
-    fn go_to(&mut self, time_frames: usize) {
+    /// Starts to go over to another time, when there is one and the fade before it has ended. After
+    /// blocks without the node, what is in the line is from before those: then it starts empty.
+    fn start_block(&mut self, first_frame: u64, time_frames: usize) {
+        if first_frame != self.next_block {
+            self.filled = 0;
+        }
+        self.next_block = first_frame + BLOCK_FRAMES as u64;
         if self.filled == 0 {
             self.time_frames = time_frames;
+            self.fade_left = 0;
         } else if self.fade_left == 0 && time_frames != self.time_frames {
             self.old_time_frames = self.time_frames;
             self.time_frames = time_frames;
@@ -173,11 +183,21 @@ pub struct Delay {
 
 impl Node for Delay {
     fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        self.process_events(0, &[], inputs, output);
+    }
+
+    fn process_events(
+        &mut self,
+        first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         let Some(mut line) = self.shared.line.take() else {
             *output = SILENCE;
             return;
         };
-        line.go_to(self.shared.time_frames.load());
+        line.start_block(first_frame, self.shared.time_frames.load());
         let [left, right] = &inputs[0];
         let [output_left, output_right] = output;
         for (frame, feedback) in self.feedback.next_block().into_iter().enumerate() {
@@ -193,11 +213,10 @@ mod tests {
     use std::f64::consts::TAU;
 
     use super::*;
-    use crate::BLOCK_FRAMES;
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, swap_channel};
     use crate::scheduler::{Timeline, timeline};
-    use crate::test_nodes::{Noise, Signal, render_frames};
+    use crate::test_nodes::{Noise, Signal, constant_graph, render_frames};
     use crate::xruns::XrunCounters;
 
     fn new_timeline() -> Timeline {
@@ -519,5 +538,41 @@ mod tests {
                 "replaced at block {replaced_at}"
             );
         }
+    }
+
+    #[test]
+    fn what_was_on_its_way_does_not_come_back_with_a_delay_that_was_out_of_the_graph() {
+        for blocks_without in [1, 40, 1_000] {
+            let delay = delay_with(Duration::from_millis(500), 0.9);
+            let mut timeline = new_timeline();
+            let mut graph = graph_from(&delay, 0, |frame| [sine(97.0, frame); 2]);
+            render_frames(&mut graph, &mut timeline, 200);
+            // In the middle of its fade.
+            delay.set_time(Duration::from_millis(100));
+            render_frames(&mut graph, &mut timeline, 1);
+
+            render_frames(&mut constant_graph(0.0), &mut timeline, blocks_without);
+            let mut graph = graph_from(&delay, 0, |frame| [if frame == 0 { 0.5 } else { 0.0 }; 2]);
+            let frames = render_frames(&mut graph, &mut timeline, 30);
+
+            let heard: Vec<_> = (0..frames.len())
+                .filter(|frame| frames[*frame] != [0.0; 2])
+                .collect();
+            assert_eq!(heard, [4_800], "{blocks_without}");
+        }
+    }
+
+    #[test]
+    fn a_new_engine_starts_with_an_empty_delay() {
+        let delay = delay_with(Duration::from_millis(500), 0.9);
+        render_frames(
+            &mut graph_from(&delay, 0, |_| [0.5; 2]),
+            &mut new_timeline(),
+            200,
+        );
+
+        let frames = through(&delay, 200, |_| [0.0; 2]);
+
+        assert!(frames.iter().all(|frame| *frame == [0.0; 2]));
     }
 }

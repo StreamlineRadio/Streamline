@@ -8,6 +8,7 @@ use crossbeam_utils::atomic::AtomicCell;
 
 use crate::graph::Node;
 use crate::parameter::{Parameter, ParameterHandle};
+use crate::scheduler::DueEvent;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 /// The range of the gain of a band.
@@ -51,7 +52,7 @@ pub struct EqHandle {
 struct Shared {
     /// The node takes them for the length of a block and puts them back, which hands them from one
     /// graph's node to the next on a swap: the render thread never runs two graphs at once.
-    filters: AtomicCell<Option<Box<[Filter; 3]>>>,
+    filters: AtomicCell<Option<Box<Filters>>>,
 }
 
 impl Default for EqHandle {
@@ -59,7 +60,10 @@ impl Default for EqHandle {
         Self {
             gains: array::from_fn(|_| ParameterHandle::new(1.0)),
             shared: Arc::new(Shared {
-                filters: AtomicCell::new(Some(Box::new(BANDS.map(Filter::new)))),
+                filters: AtomicCell::new(Some(Box::new(Filters {
+                    bands: BANDS.map(Filter::new),
+                    next_block: 0,
+                }))),
             }),
         }
     }
@@ -79,6 +83,27 @@ impl EqHandle {
             gains: array::from_fn(|band| self.gains[band].attach()),
             shared: Arc::clone(&self.shared),
         }
+    }
+}
+
+/// What the node remembers from block to block.
+struct Filters {
+    /// For each of `BANDS`.
+    bands: [Filter; 3],
+    /// The engine frame of the next block, when the node stays in the graph.
+    next_block: u64,
+}
+
+impl Filters {
+    /// After blocks without the node, what the filters remember is from before those: then they
+    /// start over.
+    fn start_block(&mut self, first_frame: u64) {
+        if first_frame != self.next_block {
+            for filter in &mut self.bands {
+                filter.memory = [[0.0; 2]; CHANNELS];
+            }
+        }
+        self.next_block = first_frame + BLOCK_FRAMES as u64;
     }
 }
 
@@ -192,10 +217,21 @@ pub struct Eq {
 
 impl Node for Eq {
     fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        self.process_events(0, &[], inputs, output);
+    }
+
+    fn process_events(
+        &mut self,
+        first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         let Some(mut filters) = self.shared.filters.take() else {
             *output = SILENCE;
             return;
         };
+        filters.start_block(first_frame);
         // A sample that is not finite would stay in the filters for good. The limiter turns it into
         // silence too.
         let mut samples = inputs[0].map(|channel| {
@@ -207,7 +243,7 @@ impl Node for Eq {
                 }
             })
         });
-        for (filter, gain) in filters.iter_mut().zip(&mut self.gains) {
+        for (filter, gain) in filters.bands.iter_mut().zip(&mut self.gains) {
             filter.process(&gain.next_block(), &mut samples);
         }
         *output = samples.map(|channel| channel.map(|sample| sample as f32));
@@ -224,7 +260,7 @@ mod tests {
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, swap_channel};
     use crate::scheduler::{Timeline, timeline};
-    use crate::test_nodes::{Noise, Signal, render_frames};
+    use crate::test_nodes::{Noise, Signal, constant_graph, render_frames};
     use crate::xruns::XrunCounters;
 
     type Frame = [f32; CHANNELS];
@@ -487,7 +523,12 @@ mod tests {
             for block in 0..400 {
                 render_frames(&mut graph, &mut timeline, 1);
                 let filters = eq.shared.filters.take().unwrap();
-                for memory in filters.iter().flat_map(|filter| filter.memory).flatten() {
+                for memory in filters
+                    .bands
+                    .iter()
+                    .flat_map(|filter| filter.memory)
+                    .flatten()
+                {
                     assert!(!memory.is_subnormal(), "block {block}: {memory:e}");
                     assert!(block < 100 || memory == 0.0, "block {block}: {memory:e}");
                 }
@@ -570,5 +611,18 @@ mod tests {
                 "replaced at block {replaced_at}"
             );
         }
+    }
+
+    #[test]
+    fn an_eq_that_was_out_of_the_graph_has_nothing_left_of_the_sound_before() {
+        let eq = eq_with([12.0, 12.0, 12.0]);
+        let mut timeline = new_timeline();
+        render_frames(&mut graph_from(&eq, 0, |_| [1.0; 2]), &mut timeline, 10);
+
+        render_frames(&mut constant_graph(0.0), &mut timeline, 1);
+        let mut graph = graph_from(&eq, 0, |_| [0.0; 2]);
+        let frames = render_frames(&mut graph, &mut timeline, 10);
+
+        assert_eq!(frames, [[0.0; 2]; 10 * BLOCK_FRAMES]);
     }
 }

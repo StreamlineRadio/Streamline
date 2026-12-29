@@ -10,6 +10,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use crate::graph::Node;
 use crate::live_key::LiveKey;
 use crate::parameter::{Parameter, ParameterHandle};
+use crate::scheduler::DueEvent;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
 /// The inputs of the node. The sound goes to the first one with `GraphBuilder::connect`, and what
@@ -125,6 +126,9 @@ struct Duck {
     /// How far the gain is on its way to the depth, from 0.0 to 1.0.
     share: f64,
     hold_left: u32,
+    /// The engine frame of the next block, when the node stays in the graph. After blocks without
+    /// it, the node starts over.
+    next_block: u64,
 }
 
 struct Settings {
@@ -167,10 +171,24 @@ impl Node for Ducker {
     }
 
     fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        self.process_events(0, &[], inputs, output);
+    }
+
+    fn process_events(
+        &mut self,
+        first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         let Some(mut duck) = self.shared.duck.take() else {
             *output = SILENCE;
             return;
         };
+        if first_frame != duck.next_block {
+            *duck = Duck::default();
+        }
+        duck.next_block = first_frame + BLOCK_FRAMES as u64;
         let depth = self.depth.next_block();
         let threshold = self.shared.threshold.load();
         let settings = Settings {
@@ -207,7 +225,7 @@ mod tests {
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, GraphError, swap_channel};
     use crate::scheduler::{Timeline, timeline};
-    use crate::test_nodes::{Constant, Gain, Noise, Signal, render_frames};
+    use crate::test_nodes::{Constant, Gain, Noise, Signal, constant_graph, render_frames};
     use crate::utility::{Bus, GainHandle};
     use crate::xruns::XrunCounters;
 
@@ -714,5 +732,20 @@ mod tests {
                 "replaced at block {replaced_at}"
             );
         }
+    }
+
+    #[test]
+    fn a_ducker_that_was_out_of_the_graph_starts_with_the_sound_up() {
+        let ducker = DuckerHandle::default();
+        let mut timeline = new_timeline();
+        let mut graph = graph_from(&ducker, 0, |_| [1.0; 2], |_| [0.5; 2]);
+        render_frames(&mut graph, &mut timeline, 10);
+        assert!(ducker.gain_reduction_db().get() < -11.0);
+
+        render_frames(&mut constant_graph(0.0), &mut timeline, 1);
+        let mut graph = graph_from(&ducker, 0, |_| [1.0; 2], |_| [0.0; 2]);
+        let frames = render_frames(&mut graph, &mut timeline, 10);
+
+        assert_eq!(frames, [[1.0; 2]; 10 * BLOCK_FRAMES]);
     }
 }

@@ -6,5 +6,6 @@
 	"jump": "Ga naar een positie",
 	"position": "Positie",
 	"go": "Ga",
-	"refused": "De deck kan dat nu niet."
+	"refused": "De deck kan dat nu niet.",
+	"level": "Niveau"
 }

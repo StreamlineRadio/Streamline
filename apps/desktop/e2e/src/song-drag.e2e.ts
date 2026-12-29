@@ -8,7 +8,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
-import { whileShiftIsHeld } from './system-keys.ts';
+import { putSystemMouseAside, whileShiftIsHeld } from './system-keys.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -170,6 +170,7 @@ describe('songs that the user drags between windows, in the real app', () => {
 				dataDir,
 				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
 			});
+			await putSystemMouseAside();
 			await waitUntil(
 				'the menu bar',
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),

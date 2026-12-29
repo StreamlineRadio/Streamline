@@ -17,7 +17,7 @@ use streamline_plugin_host::{
     MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, Modules, Package, UnpackCache,
     test_hooks,
 };
-use streamline_test_module::{HELLO_MANIFEST, HELLO_WASM, HELLO_WIT};
+use streamline_test_module::{HELLO_MANIFEST, HELLO_MESSAGES, HELLO_WASM, HELLO_WIT};
 use tempfile::TempDir;
 use tokio::time::timeout;
 use zip::write::SimpleFileOptions;
@@ -58,13 +58,17 @@ impl Drop for Rig {
 
 impl Rig {
     fn new() -> Self {
-        let rig = Self::without_the_module();
+        Self::in_language("en")
+    }
+
+    fn in_language(language: &str) -> Self {
+        let rig = Self::without_the_module(language);
         rig.lifecycle.installed([package(&rig.folder)]);
         rig.wait_until_it_runs();
         rig
     }
 
-    fn without_the_module() -> Self {
+    fn without_the_module(language: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
         let modules = Arc::new(Modules::new(Arc::clone(&store), interfaces::all()));
@@ -99,6 +103,7 @@ impl Rig {
             compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
+            language: language.to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =
@@ -201,11 +206,15 @@ fn package(folder: &TempDir) -> InstalledPackage {
     let path = folder.path().join("hello.slplugin");
     let mut zip = ZipWriter::new(File::create(&path).unwrap());
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, content) in [
+    let messages =
+        HELLO_MESSAGES.map(|(name, content)| (format!("ui/messages/{name}"), content.as_bytes()));
+    let others = [
         ("manifest.toml", HELLO_MANIFEST.as_bytes()),
         ("logic.wasm", HELLO_WASM),
         ("interfaces/hello.wit", HELLO_WIT.as_bytes()),
-    ] {
+    ]
+    .map(|(name, content)| (name.to_owned(), content));
+    for (name, content) in others.into_iter().chain(messages) {
         zip.start_file(name, stored).unwrap();
         zip.write_all(content).unwrap();
     }
@@ -239,6 +248,22 @@ fn it_answers_a_command_and_sends_an_event() {
         ),
         "{messages:?}"
     );
+}
+
+#[test]
+fn it_speaks_the_language_of_the_app() {
+    for (language, greeting) in [
+        ("nl", "Hello Alice! Tot nu toe 0 nummers gespeeld."),
+        ("de", "Hello Alice! 0 songs played so far."),
+    ] {
+        let rig = Rig::in_language(language);
+
+        assert_eq!(
+            rig.tell("greet", json!({"name": "Alice"})),
+            Ok(json!(greeting)),
+            "{language}"
+        );
+    }
 }
 
 #[test]
@@ -330,7 +355,7 @@ fn a_deck_that_cant_pause_keeps_no_other_from_it() {
 
 #[test]
 fn it_says_so_when_it_doesnt_know_the_decks_yet() {
-    let rig = Rig::without_the_module();
+    let rig = Rig::without_the_module("en");
     rig.deck_shows("deck-a", json!({"isPlaying": true}));
     rig.lifecycle.installed([package(&rig.folder)]);
 

@@ -1156,6 +1156,9 @@ pub(crate) mod tests {
     /// pause waits for the render thread and for the next 30 Hz tick, and a slow machine delays
     /// both.
     const REST: Duration = Duration::from_millis(500);
+    /// A fade that still runs when a load is ready, also on a slow machine: a test waits at most
+    /// `WAIT` for the load.
+    const FADE_OUTLASTS_A_LOAD: Duration = Duration::from_secs(15);
 
     pub(crate) fn fixture(name: &str) -> PathBuf {
         Path::new(FIXTURES).join(name)
@@ -1431,6 +1434,17 @@ pub(crate) mod tests {
                         .is_some_and(|position| position > 0.15 && position < 5.0)
             });
             assert!(self.deck.lock().loads.is_empty());
+        }
+
+        /// Fades the song out in a moment, which a fade that still runs would prevent.
+        fn assert_no_fade_runs(&self) {
+            assert_eq!(self.deck.player().faded(), 0);
+            self.deck.fade_out(Duration::from_millis(1));
+            let deadline = Instant::now() + WAIT;
+            while self.deck.player().faded() == 0 {
+                assert!(Instant::now() < deadline, "a fade still runs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn assert_stays_at_the_start(&self) {
@@ -2848,19 +2862,14 @@ pub(crate) mod tests {
     #[test]
     fn a_load_that_replaces_ends_the_fade_of_a_fading_deck_and_the_new_song_plays_on() {
         let rig = Rig::new();
-        rig.drop_file(&fixture("wav.wav"), false).unwrap();
-        rig.deck.play();
-        rig.wait_for("play", |state| state["isPlaying"] == true);
-        rig.deck.fade_out(Duration::from_millis(800));
+        rig.play_long_song_from_ten_seconds();
+        rig.deck.fade_out(FADE_OUTLASTS_A_LOAD);
 
-        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&long_song(rig.directory.path(), "new"), true)
+            .unwrap();
 
-        rig.wait_until_loaded("opus");
-        std::thread::sleep(Duration::from_millis(1_000));
-        let state = rig.state();
-        assert_eq!(state["currentSong"]["title"], "opus");
-        assert_eq!(state["isPlaying"], true);
-        assert_eq!(rig.deck.player().faded(), 0);
+        rig.assert_plays_from_its_start("new");
+        rig.assert_no_fade_runs();
     }
 
     #[test]
@@ -3046,7 +3055,7 @@ pub(crate) mod tests {
         let rig = Rig::new();
         rig.play_long_song_from_ten_seconds();
         let request = rig.deck.ask(true).unwrap();
-        rig.deck.fade_out(Duration::from_millis(800));
+        rig.deck.fade_out(FADE_OUTLASTS_A_LOAD);
         request.load_file(&fixture("opus.opus")).unwrap();
 
         rig.deck.play();
@@ -3060,15 +3069,17 @@ pub(crate) mod tests {
         let rig = Rig::new();
         rig.play_long_song_from_ten_seconds();
         let request = rig.deck.ask(true).unwrap();
-        rig.deck.fade_out(Duration::from_millis(800));
+        rig.deck.fade_out(FADE_OUTLASTS_A_LOAD);
         request.load_file(&fixture("vorbis.ogg")).unwrap();
 
-        rig.drop_file(&fixture("opus.opus"), true).unwrap();
+        rig.drop_file(&long_song(rig.directory.path(), "new"), true)
+            .unwrap();
 
-        rig.assert_plays_from_its_start("opus");
-        assert_eq!(rig.deck.player().faded(), 0);
-        std::thread::sleep(Duration::from_millis(800));
-        assert_eq!(rig.state()["currentSong"]["title"], "opus");
+        rig.assert_plays_from_its_start("new");
+        rig.assert_no_fade_runs();
+        rig.wait_for("an empty deck", |state| state["currentSong"].is_null());
+        rig.wait_past_the_next_position_publish();
+        assert_eq!(rig.state()["currentSong"], Value::Null);
     }
 
     #[test]

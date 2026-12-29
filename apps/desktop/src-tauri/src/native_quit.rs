@@ -11,13 +11,12 @@ use crate::ui_messages;
 /// Doesn't wait for the message: the answer comes through the receiver, true for Quit. Only a press
 /// of Quit gives it, and Enter, Escape and closing the message all mean Cancel.
 pub fn ask<R: Runtime>(app: &AppHandle<R>) -> oneshot::Receiver<bool> {
-    let strings = strings_for(&sys_locale::get_locales().collect::<Vec<_>>());
+    let strings = strings_for(ui_messages::language());
     system_message::show(app, None, strings)
 }
 
-/// `preferred` is the user's languages, best first.
-fn strings_for(preferred: &[String]) -> Strings {
-    let text = |key: &str| ui_messages::text(preferred, key);
+fn strings_for(language: &str) -> Strings {
+    let text = |key: &str| ui_messages::text(language, key);
     Strings {
         title: text(TITLE_KEY),
         message: text(MESSAGE_KEY),
@@ -31,14 +30,10 @@ mod tests {
     use super::*;
     use crate::ui_messages::MESSAGE_FILES;
 
-    fn languages(tags: &[&str]) -> Vec<String> {
-        tags.iter().map(|tag| (*tag).to_owned()).collect()
-    }
-
     #[test]
     fn every_locale_resolves_every_key_the_dialog_uses() {
         for (locale, _) in MESSAGE_FILES {
-            let strings = strings_for(&languages(&[locale]));
+            let strings = strings_for(locale);
 
             for text in [&strings.title, &strings.message, &strings.yes, &strings.no] {
                 assert!(!text.is_empty(), "{locale}");
@@ -49,18 +44,15 @@ mod tests {
 
     #[test]
     fn only_the_quit_button_is_the_yes_of_the_message() {
-        let strings = strings_for(&languages(&["en"]));
+        let strings = strings_for("en");
 
         assert_eq!([strings.no, strings.yes], ["Cancel", "Quit"]);
     }
 
     #[test]
     fn the_dialog_speaks_the_language_of_the_user() {
-        assert_eq!(strings_for(&languages(&["en-US"])).yes, "Quit");
-        assert_eq!(strings_for(&languages(&["nl-NL"])).yes, "Afsluiten");
-        assert_ne!(
-            strings_for(&languages(&["nl"])).message,
-            strings_for(&languages(&["en"])).message
-        );
+        assert_eq!(strings_for("en").yes, "Quit");
+        assert_eq!(strings_for("nl").yes, "Afsluiten");
+        assert_ne!(strings_for("nl").message, strings_for("en").message);
     }
 }

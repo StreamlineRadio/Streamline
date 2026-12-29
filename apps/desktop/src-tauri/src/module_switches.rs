@@ -78,8 +78,8 @@ impl ModuleSwitches {
     }
 
     /// Turns a module on or off. A Deck that plays, Encoders that are on air and a Local Output
-    /// with an open device ask first. False when the user kept the module on, or when nothing
-    /// showed the question.
+    /// with a window and an open device ask first. False when the user kept the module on, or when
+    /// nothing showed the question.
     pub async fn set_enabled(
         self: &Arc<Self>,
         module_id: String,
@@ -111,11 +111,9 @@ impl ModuleSwitches {
     async fn may_turn_off(&self, module_id: &str) -> bool {
         let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
         let would_go_silent = || {
-            self.lifecycle.is_enabled(module_id)
-                && self
-                    .audio_engine
-                    .as_ref()
-                    .is_some_and(|audio_engine| audio_engine.may_have_open_output())
+            self.audio_engine.as_ref().is_some_and(|audio_engine| {
+                audio_engine.is_output_enabled() && audio_engine.may_have_open_output()
+            })
         };
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
@@ -282,6 +280,7 @@ pub(crate) mod tests {
             compile_cache: Arc::new(CompileCache::new(folder.join("compiled"))),
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
+            language: "en".to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         };
         let modules =
@@ -484,7 +483,7 @@ pub(crate) mod tests {
         ];
         for (locale, _) in MESSAGE_FILES {
             for key in keys {
-                assert!(!ui_messages::text(&[locale.to_owned()], key).is_empty());
+                assert!(!ui_messages::text(locale, key).is_empty());
             }
         }
     }
@@ -543,10 +542,15 @@ pub(crate) mod tests {
             let lifecycle = fixture.app.state::<Arc<ModuleLifecycle>>();
             lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID)
         };
+        let window = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
         assert_eq!(off(), json!(true), "no device is open");
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
         audio_engine.open_fake_device("speakers").unwrap();
+        fixture.remove_window(&window);
+        assert_eq!(off(), json!(true), "it is silent without a window");
+        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
+        fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
 
         let kept = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, CANCEL);
         assert_eq!(kept, json!(false));

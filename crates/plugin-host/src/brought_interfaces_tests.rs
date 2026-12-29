@@ -69,6 +69,7 @@ impl Rig {
             compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
+            language: "en".to_owned(),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =

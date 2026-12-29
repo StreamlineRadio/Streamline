@@ -88,7 +88,7 @@ line.textContent = hostApi.text('added', { count: 3, folder: 'Intro' });
 
 You need `en.json`. The other languages are optional. The name of a file is the language as it is in [the manifest](./manifest.md), such as `nl` or `pt-BR`. Streamline itself is in English and Dutch now, so it only uses `en.json` and `nl.json`. When you have no file for exactly the language of Streamline, your module is in English. So `nl-BE.json` is not used for `nl`. A text that is missing in a language is in English too, and when `en.json` doesn't have it either you get the key. An empty text (`"play": ""`) counts as missing.
 
-A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped.
+A file that is broken, or larger than 1 MiB, counts as missing. Your module still loads, and the console says what is wrong with the file. What isn't a text in a file is skipped. The logic of your module [refuses a few files](./rust-sdk.md#languages) that the page can still use.
 
 Show a text with `textContent`, as above. It is not HTML, and a value can be the title of a song with a `<` in it.
 
@@ -98,7 +98,11 @@ Show a text with `textContent`, as above. It is not HTML, and a value can be the
 new Intl.NumberFormat(hostApi.language).format(1234.5);
 ```
 
-If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out. The language stays the same for as long as your page is open.
+If you have a library of your own for translations, give it `hostApi.language` and leave `ui/messages/` out.
+
+The language is that of the computer, and it stays the same until the user closes Streamline. There is no way to pick another one in Streamline yet.
+
+The logic of your module has the same language and the same texts. [In Rust](./rust-sdk.md#languages) that is `streamline_sdk::text`.
 
 ## Commands
 
@@ -126,9 +130,11 @@ When a command is refused, the promise rejects with a `HostError`. Its `kind` sa
 | `unsupported`      | The other module has an older version of the interface, without this command    |
 | `busy`             | Too many commands wait, for the other module or in this window. Try again later |
 | `circular`         | The other module waits for yours                                                |
-| `failed`           | The other module refused. `reason` is what it said                              |
+| `failed`           | The other module refused, or its answer got lost. `reason` says which           |
 
 A later version of the host API can have more kinds, also within the same major version. Treat a `kind` that you don't know as `failed`. Every error has a `message`, but only `failed` itself has a `reason`.
+
+An answer can get lost when a module hangs and the app has to step in. Every command that has no answer 5 seconds later then fails, also one that is still busy. It may have been done, or be done later, so check the state before you send it again. The app never sends a command twice.
 
 ## State
 

@@ -24,6 +24,7 @@ use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
 use crate::module_settings::SettingValues;
 use crate::module_state;
+use crate::module_texts;
 use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
@@ -185,7 +186,9 @@ impl Modules {
     /// Loads the logic of a module and connects it to the others, as far as its manifest goes.
     /// `descriptions` are the interfaces that its package brings.
     ///
-    /// `host_functions` puts in the linker what else the module gets from the host.
+    /// `host_functions` puts in the linker what else the module gets from the host. The app is in
+    /// English for the module, which has no texts: both come from the
+    /// [`ModuleLifecycle`](crate::ModuleLifecycle).
     pub async fn load(
         self: &Arc<Self>,
         runtime: &ModuleRuntime,
@@ -195,14 +198,10 @@ impl Modules {
         host_functions: impl FnOnce(&mut Linker<InstanceState>) -> wasmtime::Result<()> + Send + 'static,
     ) -> Result<Module, LoadError> {
         let attempt = Attempt::default();
-        self.try_to_load(
-            runtime,
-            manifest,
-            descriptions,
-            wasm,
-            attempt,
-            host_functions,
-        )
+        self.try_to_load(runtime, manifest, descriptions, wasm, attempt, |linker| {
+            module_texts::link(linker, Arc::default())?;
+            host_functions(linker)
+        })
         .await
     }
 

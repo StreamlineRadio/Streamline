@@ -24,7 +24,7 @@ use streamline_core::health::{EncoderCounters, Health};
 use streamline_core::logging;
 use streamline_core::onair::OnAir;
 use streamline_core::secrets::{Secrets, StreamServer, validate_password};
-use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::store::{FieldType, InterfaceSchema, PublishError, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
@@ -391,6 +391,8 @@ impl RunningEncoder {
 
 type OnStatus = Box<dyn FnMut(EncoderStatus) + Send>;
 type StartedEncoder = (Encoder, PcmWriter, ByteReader);
+/// The server of a stream, and what the user entered for this start.
+type Login = (StreamServer, Option<EnteredPassword>);
 
 impl Encoders {
     pub fn new(
@@ -505,11 +507,13 @@ impl Encoders {
     fn launch(
         self: &Arc<Self>,
         encoder_id: &str,
-        login: Option<(StreamServer, Option<EnteredPassword>)>,
+        login: Option<Login>,
         start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
         start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
     ) -> Result<(), EncoderError> {
-        let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
+        if self.audio_engine.is_none() {
+            return Err(EncoderError::NoEngine);
+        }
         let mut running = self.lock();
         if running.quitting {
             return Err(EncoderError::Quitting);
@@ -522,14 +526,45 @@ impl Encoders {
             Some(entered) => Some(entered.password.clone()),
             None => self.entered_password(encoder_id, server),
         });
-        if let Some(replaced) = self.take(&mut running, encoder_id) {
-            self.retire(encoder_id, replaced);
-        } else if running.encoders.len() >= MAX_ENCODERS as usize {
+        let replaced = self.take_quietly(&mut running, encoder_id);
+        if replaced.is_none() && running.encoders.len() >= MAX_ENCODERS as usize {
             self.toasts
                 .raise(Toast::error("encoders_too_many").param("max", MAX_ENCODERS));
             return Err(EncoderError::TooMany { max: MAX_ENCODERS });
         }
+        let replaced_status = replaced.and_then(|(replaced, status)| {
+            self.retire(encoder_id, replaced);
+            status
+        });
+        let started = self.start_run(
+            &mut running,
+            encoder_id,
+            login,
+            entered_password,
+            start_encoder,
+            start_sink,
+        );
+        // Not before the start: a restart that showed "stopped" for a moment would have a button
+        // that starts under a press that was meant to stop.
+        if started.is_err()
+            && let Some(status) = replaced_status
+        {
+            self.show_stopped(encoder_id, &status);
+        }
+        started
+    }
 
+    /// The part of `launch` once the id is free.
+    fn start_run(
+        self: &Arc<Self>,
+        running: &mut Running,
+        encoder_id: &str,
+        login: Option<Login>,
+        entered_password: Option<SecretString>,
+        start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
+        start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
+    ) -> Result<(), EncoderError> {
+        let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
         let run = running.next_run;
         running.next_run += 1;
         let counters = self.health.add_encoder(encoder_id);
@@ -577,8 +612,11 @@ impl Encoders {
                 return Err(failed(err));
             }
         };
-        self.forget(encoder_id);
-        self.publish_status(encoder_id, None, &status);
+        // Without the counts of the run before.
+        let shown = self
+            .store
+            .replace(encoder_id, STATUS_INTERFACE, status_fields(&status));
+        warn_if_not_published(encoder_id, shown);
         let current = CurrentRun {
             run,
             status,
@@ -688,27 +726,44 @@ impl Encoders {
         }
     }
 
-    /// Takes the encoder out of the running ones, which takes it off air and shows it stopped,
-    /// unless it failed. Only the current run of an id reports to `OnAir` and to the store, so a
-    /// stream that is being stopped can't put it back on air or change its status.
+    /// Takes the encoder out of the running ones, which takes it off air and shows it stopped.
     fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
+        let (taken, status) = self.take_quietly(running, encoder_id)?;
+        if let Some(status) = status {
+            self.show_stopped(encoder_id, &status);
+        }
+        Some(taken)
+    }
+
+    /// Like `take`, but it gives the status that the store still shows. Only the current run of an
+    /// id reports to `OnAir` and to the store, so a stream that is being stopped can't put it back
+    /// on air or change its status.
+    fn take_quietly(
+        &self,
+        running: &mut Running,
+        encoder_id: &str,
+    ) -> Option<(RunningEncoder, Option<EncoderStatusView>)> {
         let taken = running.encoders.remove(encoder_id)?;
         let mut runs = lock(&self.runs);
-        if let Some(CurrentRun { status, .. }) = runs.remove(encoder_id)
-            && status.state != EncoderRunState::Failed
-        {
-            let stopped = EncoderStatusView {
-                state: EncoderRunState::Stopped,
-                ..status.clone()
-            };
-            self.publish_status(encoder_id, Some(&status), &stopped);
-        }
+        let status = runs.remove(encoder_id).map(|current| current.status);
         self.on_air.set(encoder_id, false);
         drop(runs);
         if let Sink::Files(files) = &taken.sink {
             running.unfinished_files().push(Arc::clone(files));
         }
-        Some(taken)
+        Some((taken, status))
+    }
+
+    /// Unless it failed: then it goes on to show that. `status` is what the store shows.
+    fn show_stopped(&self, encoder_id: &str, status: &EncoderStatusView) {
+        if status.state == EncoderRunState::Failed {
+            return;
+        }
+        let stopped = EncoderStatusView {
+            state: EncoderRunState::Stopped,
+            ..status.clone()
+        };
+        self.publish_status(encoder_id, status, &stopped);
     }
 
     fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
@@ -728,29 +783,26 @@ impl Encoders {
         {
             let previous = current.status.clone();
             update(&mut current.status);
-            self.publish_status(encoder_id, Some(&previous), &current.status);
+            self.publish_status(encoder_id, &previous, &current.status);
         }
     }
 
-    /// Publishes the fields that differ from `previous`, or every field when there is none. A
-    /// field that didn't change would make a patch on the sequenced stream all the same.
+    /// Publishes the fields that differ from `previous`. A field that didn't change would make a
+    /// patch on the sequenced stream all the same.
     fn publish_status(
         &self,
         encoder_id: &str,
-        previous: Option<&EncoderStatusView>,
+        previous: &EncoderStatusView,
         status: &EncoderStatusView,
     ) {
+        let previous = status_fields(previous);
         let mut changes = status_fields(status);
-        if let Some(previous) = previous {
-            let previous = status_fields(previous);
-            changes.retain(|field, value| previous.get(field) != Some(value));
-            if changes.is_empty() {
-                return;
-            }
+        changes.retain(|field, value| previous.get(field) != Some(value));
+        if changes.is_empty() {
+            return;
         }
-        if let Err(err) = self.store.publish(encoder_id, STATUS_INTERFACE, changes) {
-            tracing::warn!(encoder_id, ?err, "cannot publish the encoder status");
-        }
+        let published = self.store.publish(encoder_id, STATUS_INTERFACE, changes);
+        warn_if_not_published(encoder_id, published);
     }
 
     /// Takes the status of an encoder that is gone out of the store.
@@ -908,6 +960,12 @@ fn stop_failed(encoders: &Arc<Encoders>, encoder_id: &str, run: u64, status: &En
     let encoder_id = encoder_id.to_owned();
     let runtime = encoders.runtime.clone();
     runtime.spawn_blocking(move || encoders.stop_run(&encoder_id, run));
+}
+
+fn warn_if_not_published(encoder_id: &str, published: Result<(), PublishError>) {
+    if let Err(err) = published {
+        tracing::warn!(encoder_id, ?err, "cannot publish the encoder status");
+    }
 }
 
 fn status_fields(status: &EncoderStatusView) -> Map<String, Value> {
@@ -1952,6 +2010,56 @@ mod tests {
             Value::Object(changes.clone()),
             json!({"state": "connecting", "lastError": null, "hasBeenLive": false, "bitrateKbps": 128})
         );
+    }
+
+    #[test]
+    fn a_restart_never_shows_the_encoder_stopped() {
+        let host = host();
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
+        host.start(config(port, "/live")).unwrap();
+        let subscription = host.store.subscribe(256);
+        let next_messages = || {
+            host.runtime.block_on(async {
+                tokio::time::timeout(SOURCE_TIMEOUT, encoder_messages(&subscription))
+                    .await
+                    .unwrap()
+            })
+        };
+        next_messages();
+
+        host.start(config(port, "/live")).unwrap();
+
+        let messages = next_messages();
+        let [
+            StoreMessage::Removed { .. },
+            StoreMessage::Patch { changes, .. },
+        ] = messages.as_slice()
+        else {
+            panic!("expected only the new status in place of the old one, got {messages:?}");
+        };
+        assert_eq!(changes["state"], "connecting");
+    }
+
+    #[test]
+    fn a_restart_that_fails_shows_the_encoder_stopped() {
+        let host = host();
+        let silent_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent_server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
+        host.start(config(port, "/live")).unwrap();
+
+        let failed = host.encoders.launch(
+            "main",
+            None,
+            |_| Err(io::Error::other("no thread")),
+            |_, _, _| unreachable!("there is no encoder"),
+        );
+
+        assert!(failed.is_err());
+        assert!(!host.encoders.is_running("main"));
+        assert_eq!(status(&host.store, "main")["state"], "stopped");
     }
 
     #[test]

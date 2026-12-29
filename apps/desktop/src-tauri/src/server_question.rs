@@ -97,25 +97,24 @@ impl Drop for Open<'_> {
     }
 }
 
-/// The question as a message of the system, in the language of the OS. It is only made when the
+/// The question as a message of the system, in the language of the app. It is only made when the
 /// app starts: a test gives `ServerQuestions` a stand-in, so no test shows one.
 pub struct NativeQuestion<R: Runtime>(pub AppHandle<R>);
 
 impl<R: Runtime> ServerQuestion for NativeQuestion<R> {
     fn show(&self, change: &PasswordMove) -> oneshot::Receiver<bool> {
-        let strings = strings_for(&sys_locale::get_locales().collect::<Vec<_>>(), change);
+        let strings = strings_for(ui_messages::language(), change);
         system_message::show(&self.0, Some(MAIN_WINDOW), strings)
     }
 }
 
-/// `preferred` is the user's languages, best first.
-fn strings_for(preferred: &[String], change: &PasswordMove) -> Strings {
-    let text = |key: &str| ui_messages::text(preferred, key);
+fn strings_for(language: &str, change: &PasswordMove) -> Strings {
+    let text = |key: &str| ui_messages::text(language, key);
     let mut message = fill(
         &text("password_server_message"),
         &[
-            ("old", &describe(preferred, change.from())),
-            ("new", &describe(preferred, change.to())),
+            ("old", &describe(language, change.from())),
+            ("new", &describe(language, change.to())),
         ],
     );
     if !change.to().tls {
@@ -131,7 +130,7 @@ fn strings_for(preferred: &[String], change: &PasswordMove) -> Strings {
 }
 
 /// `radio.example:8000 (with TLS)`
-fn describe(preferred: &[String], server: &StreamServer) -> String {
+fn describe(language: &str, server: &StreamServer) -> String {
     let host = safe_host(&server.host);
     let address = if host.contains(':') {
         format!("[{host}]:{}", server.port)
@@ -143,7 +142,7 @@ fn describe(preferred: &[String], server: &StreamServer) -> String {
     } else {
         "password_server_without_tls"
     };
-    fill(&ui_messages::text(preferred, key), &[("address", &address)])
+    fill(&ui_messages::text(language, key), &[("address", &address)])
 }
 
 /// The host name as plain text: what a name is made of, and the code of every other character,
@@ -268,10 +267,6 @@ mod tests {
     use super::*;
     use crate::ui_messages::MESSAGE_FILES;
 
-    fn languages(tags: &[&str]) -> Vec<String> {
-        tags.iter().map(|tag| (*tag).to_owned()).collect()
-    }
-
     fn server(host: &str, port: u16, tls: bool) -> StreamServer {
         StreamServer {
             host: host.to_owned(),
@@ -285,7 +280,7 @@ mod tests {
     }
 
     fn english(change: &PasswordMove) -> Strings {
-        strings_for(&languages(&["en"]), change)
+        strings_for("en", change)
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -476,7 +471,7 @@ mod tests {
             server("other.example", 8000, false),
         );
         for (locale, _) in MESSAGE_FILES {
-            let strings = strings_for(&languages(&[locale]), &change);
+            let strings = strings_for(locale, &change);
 
             for text in [&strings.title, &strings.message, &strings.yes, &strings.no] {
                 assert!(!text.is_empty(), "{locale}");
@@ -494,8 +489,8 @@ mod tests {
             server("other.example", 8000, false),
         );
 
-        let english = strings_for(&languages(&["en-US"]), &change);
-        let dutch = strings_for(&languages(&["nl-NL"]), &change);
+        let english = strings_for("en", &change);
+        let dutch = strings_for("nl", &change);
 
         assert_ne!(english, dutch);
         assert!(dutch.message.contains("zonder TLS"), "{}", dutch.message);

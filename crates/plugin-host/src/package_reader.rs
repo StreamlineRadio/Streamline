@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 
 use crate::lifecycle::{InstalledPackage, StopReason, failed};
+use crate::module_texts::ModuleTexts;
 use crate::{Description, Package, PackageError, UiFiles, UnpackCache};
 
 /// A read that hangs keeps its place, so this is also how many threads there can ever be.
@@ -21,6 +22,8 @@ const READS_AT_ONCE: usize = 4;
 
 pub(crate) struct PackageReader {
     cache: Arc<UnpackCache>,
+    /// Of the app, for the texts of the modules.
+    language: Arc<str>,
     places: Arc<Semaphore>,
     limit: Duration,
 }
@@ -31,13 +34,15 @@ pub(crate) struct ReadPackage {
     pub descriptions: Vec<Arc<Description>>,
     pub logic: Vec<u8>,
     pub ui_files: UiFiles,
+    pub texts: ModuleTexts,
 }
 
 impl PackageReader {
     /// `limit` is for a read and the wait for its place together.
-    pub fn new(cache: Arc<UnpackCache>, limit: Duration) -> Self {
+    pub fn new(cache: Arc<UnpackCache>, language: &str, limit: Duration) -> Self {
         PackageReader {
             cache,
+            language: language.into(),
             places: Arc::new(Semaphore::new(READS_AT_ONCE)),
             limit,
         }
@@ -47,7 +52,8 @@ impl PackageReader {
     pub async fn read(&self, installed: InstalledPackage) -> Result<ReadPackage, StopReason> {
         let module_id = installed.id.clone();
         let cache = Arc::clone(&self.cache);
-        self.run(move || read(&cache, &installed))
+        let language = Arc::clone(&self.language);
+        self.run(move || read(&cache, &installed, &language))
             .await
             .unwrap_or_else(|| {
                 tracing::warn!(module = %module_id, "the package of a module was not read in time");
@@ -85,7 +91,11 @@ impl PackageReader {
 }
 
 /// What runs comes from the bytes that were compared, whatever happens to the file after that.
-fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage, StopReason> {
+fn read(
+    cache: &UnpackCache,
+    installed: &InstalledPackage,
+    language: &str,
+) -> Result<ReadPackage, StopReason> {
     let failed = |err: PackageError| failed(&installed.id, &err);
     let package = Package::read(&installed.path).map_err(|err| match err {
         PackageError::Manifest(ManifestError::NeverTested { .. }) => {
@@ -100,11 +110,13 @@ fn read(cache: &UnpackCache, installed: &InstalledPackage) -> Result<ReadPackage
     }
     let logic = package.logic().map_err(failed)?;
     let folder = cache.unpack(&package).map_err(failed)?;
+    let ui_files = package.ui_files(&folder);
     Ok(ReadPackage {
         manifest: package.manifest().clone(),
         descriptions: package.descriptions().to_vec(),
         logic,
-        ui_files: package.ui_files(&folder),
+        texts: ModuleTexts::read(&installed.id, &ui_files, language),
+        ui_files,
     })
 }
 
@@ -117,7 +129,7 @@ mod tests {
     const LIMIT: Duration = Duration::from_millis(300);
 
     fn reader(folder: &tempfile::TempDir, limit: Duration) -> PackageReader {
-        PackageReader::new(Arc::new(UnpackCache::new(folder.path())), limit)
+        PackageReader::new(Arc::new(UnpackCache::new(folder.path())), "en", limit)
     }
 
     #[tokio::test]

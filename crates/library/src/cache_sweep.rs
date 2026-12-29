@@ -273,7 +273,7 @@ mod tests {
     use streamline_core::pool::Lane;
     use streamline_db::folder_entries;
     use streamline_db::folders::ALL_MEDIA;
-    use streamline_db::songs::SongAnalysis;
+    use streamline_db::songs::{Song, SongAnalysis};
 
     use super::*;
     use crate::testing::TestLibrary;
@@ -394,6 +394,30 @@ mod tests {
         failed: 0,
         forgotten: 0,
     };
+
+    #[test]
+    fn a_file_that_is_put_back_after_its_files_were_deleted_is_analysed_again() {
+        let setup = Setup::new();
+        let song_id = setup.add_analysed(&["a"]).remove(0);
+        let original = songs::get(&setup.test.reader, &song_id).unwrap().unwrap();
+        let changed = Song {
+            id: song_id_of(7),
+            ..original.clone()
+        };
+        let (old_id, broken) = (song_id.clone(), changed.clone());
+        setup.test.write(move |conn| {
+            songs::set_file(conn, &old_id, &broken)?;
+            songs::set_analysis_failed(conn, &broken.id).map(drop)
+        });
+
+        setup.sweep();
+        assert_eq!(setup.files_of(&song_id), 0);
+        setup
+            .test
+            .write(move |conn| songs::set_file(conn, &changed.id, &original).map(drop));
+
+        assert!(setup.needs_analysis(&song_id));
+    }
 
     #[test]
     fn the_files_of_songs_that_are_gone_are_deleted_and_the_others_stay() {

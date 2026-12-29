@@ -252,10 +252,19 @@ fn a_song_from_before_the_index_is_in_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streamline.db");
     let old = open_with(&path, |conn| migrate::migrate_up_to(conn, 11)).unwrap();
-    add_titles(
-        &old,
-        ["Yesterday", "Help!", "So What", "Blue in Green", "Naima"],
-    );
+    // `add_titles` needs the columns of today.
+    for (number, title) in ["Yesterday", "Help!", "So What", "Blue in Green", "Naima"]
+        .into_iter()
+        .enumerate()
+    {
+        old.execute(
+            "INSERT INTO songs (id, path, file_size, file_mtime, title, added_at)
+             VALUES (?1, '/m/' || ?1 || '.mp3', 1, 1, ?2, 1)",
+            [&number.to_string(), title],
+        )
+        .unwrap();
+        folder_entries::insert(&old, ALL_MEDIA, number as i64, &[&number.to_string()]).unwrap();
+    }
     drop(old);
 
     let conn = crate::open(&path).unwrap();

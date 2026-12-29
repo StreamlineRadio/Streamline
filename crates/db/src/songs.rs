@@ -29,8 +29,8 @@ pub struct Song {
     pub play_count: u32,
     /// The last check could not open the file.
     pub missing: bool,
-    /// The song id the cached peaks were made for, once the analysis pass has run. A file that
-    /// changed has a new id, so its old key no longer matches.
+    /// The song id the cached peaks were made for, once the analysis pass has run. `None` again
+    /// when the file changed: the cache drops the files of the old id.
     pub peaks_key: Option<String>,
     pub analyzed_at: Option<i64>,
     /// The song id of the file that the analysis pass could not decode. A file that changed has
@@ -79,7 +79,8 @@ pub fn song_id(path: &str, file_size: i64, file_mtime: i64) -> String {
 }
 
 /// Inserts a song, or updates the song at the same path. An update takes the new id, file
-/// and tag fields and `missing`, and keeps `added_at`, `last_played_at` and `play_count`.
+/// and tag fields and `missing`, and keeps `added_at`, `last_played_at` and `play_count`. With a
+/// new id the song forgets what the cache had of it.
 pub fn upsert(conn: &Connection, song: &Song) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO songs (
@@ -102,7 +103,9 @@ pub fn upsert(conn: &Connection, song: &Song) -> Result<(), Error> {
              channels = excluded.channels,
              bitrate_kbps = excluded.bitrate_kbps,
              codec = excluded.codec,
-             missing = excluded.missing",
+             missing = excluded.missing,
+             peaks_key = CASE WHEN id = excluded.id THEN peaks_key END,
+             artwork_key = CASE WHEN id = excluded.id THEN artwork_key END",
         named_params! {
             ":id": song.id,
             ":path": song.path,
@@ -403,7 +406,7 @@ pub fn set_file(conn: &Connection, song_id: &str, file: &Song) -> Result<FileSet
 }
 
 /// Sets the file and tag fields of the song with id `id` to those of `file`, and its dates and
-/// play count to those of `history`.
+/// play count to those of `history`. With a new id the song forgets what the cache had of it.
 fn write_file(conn: &Connection, id: &str, file: &Song, history: &Song) -> Result<(), Error> {
     conn.execute(
         "UPDATE songs SET
@@ -411,7 +414,9 @@ fn write_file(conn: &Connection, id: &str, file: &Song, history: &Song) -> Resul
              title = :title, artist = :artist, album = :album, duration_sec = :duration_sec,
              sample_rate = :sample_rate, channels = :channels, bitrate_kbps = :bitrate_kbps,
              codec = :codec, added_at = :added_at, last_played_at = :last_played_at,
-             play_count = :play_count, missing = :missing
+             play_count = :play_count, missing = :missing,
+             peaks_key = CASE WHEN id = :new_id THEN peaks_key END,
+             artwork_key = CASE WHEN id = :new_id THEN artwork_key END
          WHERE id = :id",
         named_params! {
             ":id": id,
@@ -1007,6 +1012,48 @@ mod tests {
         let changed = song("/music/a.mp3", 1024, 2);
         upsert(&conn, &changed).unwrap();
         assert!(get(&conn, &changed.id).unwrap().unwrap().needs_analysis());
+    }
+
+    type Change = fn(&Connection, &Song, &Song) -> Result<(), Error>;
+    const CHANGES: [Change; 2] = [
+        |conn, _, file| upsert(conn, file),
+        |conn, song, file| set_file(conn, &song.id, file).map(drop),
+    ];
+
+    /// The cache can have lost the files of the old id by then.
+    #[test]
+    fn a_file_that_is_put_back_after_a_change_needs_analysis_again() {
+        for change in CHANGES {
+            let (_dir, conn) = test_db();
+            let original = song("/music/a.mp3", 1024, 1);
+            upsert(&conn, &original).unwrap();
+            set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+            let changed = song("/music/a.mp3", 1024, 2);
+
+            change(&conn, &original, &changed).unwrap();
+            set_analysis_failed(&conn, &changed.id).unwrap();
+            change(&conn, &changed, &original).unwrap();
+
+            let put_back = get(&conn, &original.id).unwrap().unwrap();
+            assert!(put_back.needs_analysis());
+            assert_eq!(put_back.artwork_key, None);
+        }
+    }
+
+    #[test]
+    fn a_file_with_the_same_id_keeps_its_analysis() {
+        for change in CHANGES {
+            let (_dir, conn) = test_db();
+            let original = song("/music/a.mp3", 1024, 1);
+            upsert(&conn, &original).unwrap();
+            set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+
+            change(&conn, &original, &original).unwrap();
+
+            let kept = get(&conn, &original.id).unwrap().unwrap();
+            assert!(!kept.needs_analysis());
+            assert_eq!(kept.artwork_key, Some(original.id));
+        }
     }
 
     #[test]

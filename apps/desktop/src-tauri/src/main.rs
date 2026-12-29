@@ -687,6 +687,7 @@ mod tests {
         assert!(stats["blocks"].is_u64(), "{stats}");
         assert!(stats["lateBlocks"].is_u64(), "{stats}");
         assert!(stats["deviceBackendErrors"].is_u64(), "{stats}");
+        assert!(stats["deviceRealtimeRefusals"].is_u64(), "{stats}");
         assert_eq!(
             dropped.unwrap_err(),
             "the null backend has no output devices"

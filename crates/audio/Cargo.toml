@@ -11,8 +11,10 @@ publish.workspace = true
 [dependencies]
 # Debug builds count allocations on real-time paths instead of aborting.
 assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
-audio_thread_priority = "0.38"
-cpal = "0.18.2"
+# The version that cpal uses. Two versions can't be in one program: both export the same C functions.
+audio_thread_priority = "0.35"
+# Asks for real-time priority for the threads that call us back.
+cpal = { version = "0.18.2", features = ["realtime"] }
 crossbeam-utils = "0.8"
 rtrb = "0.4"
 serde_json = "1"
@@ -25,8 +27,11 @@ tracing = "0.1"
 # cpal tries PipeWire, then PulseAudio, then ALSA (SPK-02). The `pipewire` feature links
 # libpipewire-0.3.so.0 at load time, so the packages depend on it (#542). PulseAudio is a pure Rust
 # client that also works against PipeWire's pulse server.
+# `realtime-dbus` asks rtkit for real-time priority. It links libdbus-1.so.3, as audio_thread_priority
+# does for the render thread.
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio"] }
+cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio", "realtime-dbus"] }
+libc = "0.2"
 # The bindings cpal uses, to read the default sink from PipeWire's metadata (SPK-02).
 pipewire = { version = "0.10.1", features = ["v0_3_53"] }
 

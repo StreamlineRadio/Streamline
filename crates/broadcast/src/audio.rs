@@ -770,6 +770,7 @@ impl AudioEngine {
             "refusedEvents": stats.refused_events,
             "deviceUnderruns": stats.device_underruns,
             "deviceBackendErrors": stats.device_backend_errors,
+            "deviceRealtimeRefusals": stats.device_realtime_refusals,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,

@@ -1,7 +1,8 @@
 //! What the real-time threads count: blocks the render thread was late for, scheduled events that
 //! didn't run on their frame, device callbacks that ran dry, the backend errors the device reports,
-//! and what breaks the real-time rules. The events that the scheduler refused are here too. Counts
-//! only go up and are never reset: whoever reads them takes the difference between two reads.
+//! devices that got no real-time priority, and what breaks the real-time rules. The events that the
+//! scheduler refused are here too. Counts only go up and are never reset: whoever reads them takes
+//! the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,7 @@ struct Counts {
     refused_events: AtomicU64,
     device_underruns: AtomicU64,
     device_backend_errors: AtomicU64,
+    device_realtime_refusals: AtomicU64,
     realtime_violations: AtomicU64,
     full_collector_queues: AtomicU64,
 }
@@ -56,6 +58,14 @@ impl XrunCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Once for each device whose callbacks run at normal priority because the OS refused them
+    /// real-time priority.
+    pub(crate) fn record_device_realtime_refusal(&self) {
+        self.counts
+            .device_realtime_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// From real-time code, in debug builds: how often it allocated or freed memory.
     pub(crate) fn record_realtime_violations(&self, violations: u64) {
         self.counts
@@ -90,6 +100,10 @@ impl XrunCounters {
         self.counts.device_backend_errors.load(Ordering::Relaxed)
     }
 
+    pub fn device_realtime_refusals(&self) -> u64 {
+        self.counts.device_realtime_refusals.load(Ordering::Relaxed)
+    }
+
     pub fn realtime_violations(&self) -> u64 {
         self.counts.realtime_violations.load(Ordering::Relaxed)
     }
@@ -111,6 +125,7 @@ mod tests {
         assert_eq!(xruns.late_blocks(), 0);
         assert_eq!(xruns.device_underruns(), 0);
         assert_eq!(xruns.device_backend_errors(), 0);
+        assert_eq!(xruns.device_realtime_refusals(), 0);
         assert_eq!(xruns.realtime_violations(), 0);
         assert_eq!(xruns.full_collector_queues(), 0);
     }

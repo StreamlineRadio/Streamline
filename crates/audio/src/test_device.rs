@@ -1,6 +1,6 @@
 //! An output device for tests, without sound. It goes through cpal like a real one and calls back
-//! on a thread of its own, faster than real time. Now and then it reports an error there, as
-//! ALSA does.
+//! on a thread of its own, faster than real time. It reports errors there, as ALSA does: that it
+//! got no real-time priority, before the first callback, and now and then a backend error.
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,15 +24,24 @@ const CALLBACKS_PER_ERROR: usize = 10;
 
 /// A device with this name.
 pub fn silent_device(name: &'static str) -> cpal::Device {
-    CustomDevice::from_device(SilentDevice(name)).into()
+    silent_device_on(HostId::Custom, name)
+}
+
+/// A device that says it is on `host`. Only on `HostId::Custom` does it ask for real-time
+/// priority, and it is always refused.
+pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice { host, name }).into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SilentDevice(&'static str);
+struct SilentDevice {
+    host: HostId,
+    name: &'static str,
+}
 
 impl fmt::Display for SilentDevice {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(self.name)
     }
 }
 
@@ -42,11 +51,11 @@ impl DeviceTrait for SilentDevice {
     type Stream = SilentStream;
 
     fn description(&self) -> Result<DeviceDescription, Error> {
-        Ok(DeviceDescriptionBuilder::new(self.0).build())
+        Ok(DeviceDescriptionBuilder::new(self.name).build())
     }
 
     fn id(&self) -> Result<DeviceId, Error> {
-        Ok(DeviceId::new(HostId::Custom, self.0))
+        Ok(DeviceId::new(self.host, self.name))
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
@@ -100,6 +109,7 @@ impl DeviceTrait for SilentDevice {
     {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
+        let asks_for_realtime = self.host == HostId::Custom;
         let thread = thread::Builder::new()
             .name(DEVICE_THREAD.into())
             .spawn(move || {
@@ -108,6 +118,10 @@ impl DeviceTrait for SilentDevice {
                     callback: StreamInstant::ZERO,
                     playback: StreamInstant::ZERO,
                 });
+                if asks_for_realtime {
+                    let message = "no real-time priority for a test";
+                    error_callback(Error::with_message(ErrorKind::RealtimeDenied, message));
+                }
                 for callback in 1.. {
                     if !thread_running.load(Ordering::Relaxed) {
                         return;

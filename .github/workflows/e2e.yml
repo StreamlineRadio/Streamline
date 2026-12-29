@@ -32,13 +32,13 @@ jobs:
       - run: rustup toolchain install --profile minimal
 
       # clock-fault.e2e.ts starts a sound server of its own, from the packages pipewire and wireplumber.
-      - name: Install Tauri, ALSA, PipeWire and CMake system packages, the WebKit WebDriver, Xvfb and xdotool
+      - name: Install Tauri, ALSA, PipeWire, D-Bus and CMake system packages, the WebKit WebDriver, Xvfb and xdotool
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
-            libpipewire-0.3-dev libspa-0.2-dev clang cmake \
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev clang cmake \
             webkitgtk-webdriver xvfb xdotool locales pipewire wireplumber
 
       # The web view takes its language from the locale of the process, and falls back to English when that locale isn't

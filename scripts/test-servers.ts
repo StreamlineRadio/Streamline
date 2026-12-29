@@ -131,24 +131,28 @@ const printUrls = (services: string[]) => {
 	}
 };
 
-/** Starts the services, or all of them when none is named. Those that run keep their ports. */
+/** A server that runs keeps its port, unless the env file that knew it is gone. */
+export const choosePorts = async (running: string[], known: Ports): Promise<Ports> => ({
+	icecast: (running.includes('icecast') && known.icecast) || (await freePort()),
+	shoutcast: (running.includes('shoutcast') && known.shoutcast) || (await freePortPair())
+});
+
+/** Starts the services, or all of them when none is named. */
 const up = async (project: string, services: string[]) => {
 	const running = runningServices(project);
-	const known = knownPorts();
-	const ports: Ports = {
-		icecast: running.includes('icecast') ? known.icecast : await freePort(),
-		shoutcast: running.includes('shoutcast') ? known.shoutcast : await freePortPair()
-	};
+	const ports = await choosePorts(running, knownPorts());
 	writeFileSync(envPath, envFileContents(project, ports));
-	const upResult = compose(project, ports, ['up', '--detach', '--wait', ...services]);
+	// Those that run too: one whose port was lost has to move to its new one.
+	const named = services.length > 0 ? [...services, ...running] : [];
+	const upResult = compose(project, ports, ['up', '--detach', '--wait', ...named]);
 	if (upResult.status !== 0) process.exit(upResult.status ?? 1);
 	printUrls(runningServices(project));
 };
 
 const down = (project: string) => {
 	const downResult = compose(project, knownPorts(), ['down', '--volumes', '--remove-orphans']);
-	rmSync(envPath, { force: true });
 	if (downResult.status !== 0) process.exit(downResult.status ?? 1);
+	rmSync(envPath, { force: true });
 };
 
 const status = (project: string) => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+	choosePorts,
 	envFileContents,
 	freePort,
 	freePortPair,
@@ -48,6 +49,25 @@ describe('freePortPair', () => {
 
 	it('finds a pair on this machine', async () => {
 		assert.ok((await freePortPair()) > 0);
+	});
+});
+
+describe('choosePorts', () => {
+	it('keeps the ports of the servers that run', async () => {
+		const known = { icecast: 41234, shoutcast: 51234 };
+		assert.deepEqual(await choosePorts(['icecast', 'shoutcast'], known), known);
+	});
+
+	it('gives a server that does not run a new port', async () => {
+		const ports = await choosePorts(['icecast'], { icecast: 41234, shoutcast: 1 });
+		assert.equal(ports.icecast, 41234);
+		assert.ok(ports.shoutcast > 1);
+	});
+
+	it('gives a server that runs a new port when the env file is gone', async () => {
+		const ports = await choosePorts(['icecast', 'shoutcast'], { icecast: 0, shoutcast: 0 });
+		assert.ok(ports.icecast > 0);
+		assert.ok(ports.shoutcast > 0);
 	});
 });
 

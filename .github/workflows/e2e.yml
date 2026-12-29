@@ -65,7 +65,7 @@ jobs:
 
       - run: pnpm run test-servers:up
 
-      - run: xvfb-run --auto-servernum pnpm e2e
+      - run: pnpm e2e
 
       - name: Show the test servers
         if: failure()

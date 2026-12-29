@@ -6,6 +6,7 @@ import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { moduleScript, packModule } from './module-package.ts';
+import { dragWordWithSystemMouse, putSystemMouseAside } from './system-keys.ts';
 import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
@@ -22,6 +23,11 @@ const HOST = `${DIALOG} [data-e2e-host]`;
 const PORT = `${DIALOG} input[inputmode="numeric"]`;
 const PASSWORD = `${DIALOG} input[type="password"]`;
 const MODULE_FRAME = '[data-window-id="fields-a"] iframe';
+
+interface Place {
+	x: number;
+	y: number;
+}
 
 describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () => {
 	let app: RunningApp;
@@ -308,6 +314,76 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 		await closeDialog();
 	});
 
+	it(
+		'takes back the text that the user drags within a field in one step',
+		{
+			skip: process.env.WAYLAND_DISPLAY !== undefined
+		},
+		async () => {
+			const before = await valueOf(SEARCH);
+			await typeOver(SEARCH, 'one two');
+			const places = await app.ui.executeScript<{ word: Place; start: Place }>(
+				`const field = document.querySelector(arguments[0]);
+			const { left, top, height } = field.getBoundingClientRect();
+			const { font, paddingLeft } = getComputedStyle(field);
+			const canvasCtx = document.createElement('canvas').getContext('2d');
+			canvasCtx.font = font;
+			const widthOf = (text) => parseFloat(paddingLeft) + canvasCtx.measureText(text).width;
+			const y = top + height / 2;
+			return { word: { x: left + widthOf('one tw'), y }, start: { x: left + widthOf('') + 1, y } };`,
+				SEARCH
+			);
+			await dragWordWithSystemMouse(app.ui, places.word, places.start);
+			await waitUntil('the word at the start', async () =>
+				(await valueOf(SEARCH)).startsWith('twoone')
+			);
+			const dragged = await valueOf(SEARCH);
+			await putSystemMouseAside();
+
+			await undo();
+			await waitForValue(SEARCH, 'one two');
+			await undo();
+			await waitForValue(SEARCH, before);
+			await redo();
+			await redo();
+			await waitForValue(SEARCH, dragged);
+		}
+	);
+
+	it('takes back emptying the search with its button and with Escape', async () => {
+		const showsMatches = (expected: boolean) =>
+			waitUntil('the songs of the search', async () => {
+				const text = await app.ui.text(LIBRARY);
+				return text.includes('No songs match this search.') === expected;
+			});
+		const clickItsButton = async () => {
+			const place = await app.ui.executeScript<Place>(
+				`const { right, top, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+				return { x: right - 12, y: top + height / 2 };`,
+				SEARCH
+			);
+			await app.ui.clickAt(place);
+		};
+		for (const empty of [clickItsButton, () => app.ui.press(KEYS.escape)]) {
+			await typeOver(SEARCH, 'maple');
+			await showsMatches(true);
+			await empty();
+			await waitForValue(SEARCH, '');
+			await showsMatches(false);
+
+			await undo();
+			await waitForValue(SEARCH, 'maple');
+			await showsMatches(true);
+			await redo();
+			await waitForValue(SEARCH, '');
+			await showsMatches(false);
+			await undo();
+			await waitForValue(SEARCH, 'maple');
+			await undo();
+			assert.notEqual(await valueOf(SEARCH), 'maple');
+		}
+	});
+
 	it('works on a keyboard without Latin letters', async () => {
 		await typeOver(SEARCH, 'larch');
 
@@ -382,6 +458,19 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 		await staysAt(SEARCH, 'fir');
 	});
 
+	it('takes back a number that the user changed with an arrow key', async () => {
+		await app.ui.switchToFrame(MODULE_FRAME);
+		await app.ui.click('#number');
+		await app.ui.press('5');
+		await app.ui.press(KEYS.up);
+		await waitForValue('#number', '6');
+
+		await undo();
+		await waitForValue('#number', '5');
+		await undo();
+		await waitForValue('#number', '');
+	});
+
 	it('tells a module of the text as if the user had typed it', async () => {
 		await app.ui.switchToFrame(MODULE_FRAME);
 		await app.ui.executeScript(
@@ -409,6 +498,54 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 			['input', 'historyUndo', ''],
 			['change', '', '']
 		]);
+	});
+
+	it('tells a module once of the text of an undo, whatever the user types after it', async () => {
+		await app.ui.switchToFrame(MODULE_FRAME);
+		for (const [field, leave] of [
+			['#text', KEYS.tab],
+			['#text', KEYS.enter],
+			['#area', KEYS.tab]
+		] as const) {
+			const changes = () => app.ui.executeScript<string[]>('return window.changes;');
+			await app.ui.executeScript(
+				`const field = document.querySelector(arguments[0]);
+				field.value = '';
+				window.changes = [];
+				field.onchange = () => window.changes.push(field.value);
+				return null;`,
+				field
+			);
+			await app.ui.click(field);
+			await app.ui.press('1');
+			await app.ui.press(leave);
+			await app.ui.click(field);
+			await app.ui.press(KEYS.ctrl, 'a');
+			await app.ui.press('2');
+			await app.ui.press(leave);
+			await app.ui.click(field);
+			assert.deepEqual(await changes(), ['1', '2']);
+
+			// Back at the text of the undo: the webview sees no change then.
+			await undo();
+			await app.ui.press(KEYS.end);
+			await app.ui.press('3');
+			await app.ui.press(KEYS.backspace);
+			await waitForValue(field, '1');
+			await app.ui.press(leave);
+			await app.ui.press(KEYS.tab);
+			assert.deepEqual(await changes(), ['1', '2', '1']);
+
+			// Another text, for which it sends the change itself.
+			await app.ui.click(field);
+			await undo();
+			await waitForValue(field, '13');
+			await app.ui.press(KEYS.end);
+			await app.ui.press('4');
+			await app.ui.press(leave);
+			await app.ui.press(KEYS.tab);
+			assert.deepEqual(await changes(), ['1', '2', '1', '134']);
+		}
 	});
 
 	it('leaves an element with contenteditable to the module', async () => {

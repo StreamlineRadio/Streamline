@@ -230,6 +230,48 @@ describe('undoInTextFields, on Linux', () => {
 			}
 		);
 
+		it('are one for text that is dragged within the field', () => {
+			type(field, 'one two');
+			field.setSelectionRange(4, 7);
+
+			// In the order of WebKitGTK, which sends `input` when the text is in its new place.
+			send(field, 'deleteByDrag', 'beforeinput');
+			field.setRangeText('', 4, 7, 'end');
+			send(field, 'insertFromDrop', 'beforeinput');
+			field.setRangeText('two ', 0, 0, 'select');
+			send(field, 'deleteByDrag');
+			send(field, 'insertFromDrop');
+
+			undo(field);
+			expect(field).toHaveValue('one two');
+			expect([field.selectionStart, field.selectionEnd]).toEqual([4, 7]);
+			undo(field);
+			expect(field).toHaveValue('');
+			redo(field);
+			redo(field);
+			expect(field).toHaveValue('two one ');
+			redo(field);
+			expect(field).toHaveValue('two one ');
+		});
+
+		it('are one in each field for text that is dragged from one to the other', () => {
+			const other = add('input');
+			type(field, 'one');
+			type(other, 'two');
+			field.select();
+			send(field, 'deleteByDrag', 'beforeinput');
+			field.value = '';
+			send(other, 'insertFromDrop', 'beforeinput');
+			other.value = 'twoone';
+			send(field, 'deleteByDrag');
+			send(other, 'insertFromDrop');
+			field.value = 'filled';
+			edit(field, 'three', 'insertFromDrop');
+
+			expect(textsBack(field)).toEqual(['filled']);
+			expect(textsBack(other)).toEqual(['two', '']);
+		});
+
 		it('are a new one after an undo, also right after it', () => {
 			type(field, 'one');
 			backspace(field);
@@ -360,11 +402,22 @@ describe('undoInTextFields, on Linux', () => {
 		expect(field).toHaveValue('again');
 	});
 
+	it('forgets them too when text of another program is dropped in what the app filled', () => {
+		type(field, 'one');
+		press(field, 'F2', {});
+		field.value = 'filled';
+
+		edit(field, 'two', 'insertFromDrop');
+
+		expect(textsBack(field)).toEqual(['filled']);
+	});
+
 	it.each([
-		['the button of a search field emptied it', '', new Event('input', { bubbles: true })],
+		['the page emptied it and says so', '', new Event('input', { bubbles: true })],
 		['the page filled it and says so', 'two', new InputEvent('input', { bubbles: true })]
 	])('forgets them too when %s', (_, text, event) => {
 		type(field, 'one');
+		press(field, 'F2', {});
 		field.value = text;
 		field.dispatchEvent(event);
 
@@ -488,6 +541,20 @@ describe('undoInTextFields, on Linux', () => {
 			expect(changed).toHaveBeenCalledTimes(2);
 		});
 
+		it('gets the change too when the user typed after the undo and took that out again', () => {
+			const changed = vi.fn();
+			field.addEventListener('change', changed);
+			type(field, 'one');
+			undo(field);
+			type(field, 'x');
+			backspace(field);
+
+			add('input').focus();
+
+			expect(changed).toHaveBeenCalledTimes(1);
+		});
+
+		// The webview sends that one itself, for a text that isn't the one of the undo.
 		it.each([
 			['the user types after it', () => type(field, 'two')],
 			['the app fills the field after it', () => (field.value = 'filled')]

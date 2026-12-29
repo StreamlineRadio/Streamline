@@ -21,13 +21,15 @@ interface History {
 	undone: Step[];
 	/** What the field holds as long as only the user changes it. */
 	text: string;
-	/** What it held when the change that comes in started. */
+	/** What it held before the change that is going on. */
 	before?: Content;
+	/** The user drags text out of the field. */
+	isDragging?: boolean;
 	/** What the last change was and when, for the next one to go on with. */
 	kind: string;
 	time: number;
-	/** The text is from the history, and for that the webview sends no `change`. */
-	unsaved: boolean;
+	/** The text that the last undo or redo put there. The webview sends no `change` for that one. */
+	unsaved?: string;
 }
 
 /** Of one field. The last step always stays, whatever its size. */
@@ -53,7 +55,7 @@ function commandOf(event: KeyboardEvent): Command | undefined {
 }
 
 /** Changes of the same kind can be one step. One without a kind, such as a paste or a drop, never is. */
-function kindOf({ inputType, isComposing }: InputEvent): string {
+function kindOf({ inputType = '', isComposing }: Partial<InputEvent>): string {
 	if (isComposing || inputType.includes('Composition')) return 'composing';
 	if (inputType === 'insertText' || inputType === 'insertLineBreak') return 'typing';
 	return /^delete(?!By)/.test(inputType) ? 'deleting' : '';
@@ -70,7 +72,7 @@ const contentOf = (field: Field): Content => ({
 function historyOf(field: Field): History {
 	let history = histories.get(field);
 	if (history?.text !== field.value) {
-		history = { steps: [], undone: [], text: field.value, kind: '', time: 0, unsaved: false };
+		history = { steps: [], undone: [], text: field.value, kind: '', time: 0 };
 		histories.set(field, history);
 	}
 	return history;
@@ -79,7 +81,7 @@ function historyOf(field: Field): History {
 const sizeOf = (steps: Step[]) =>
 	steps.reduce((size, { before, after }) => size + before.text.length + after.text.length, 0);
 
-function addChange(field: Field, event: InputEvent) {
+function addChange(field: Field, event: Event) {
 	const history = histories.get(field);
 	const before = history?.before;
 	const after = contentOf(field);
@@ -98,7 +100,7 @@ function addChange(field: Field, event: InputEvent) {
 		steps.shift();
 	}
 	const time = event.timeStamp;
-	Object.assign(history, { undone: [], text: after.text, kind, time, unsaved: false });
+	Object.assign(history, { undone: [], text: after.text, before: undefined, kind, time });
 }
 
 function run(command: Command, field: Field) {
@@ -115,12 +117,13 @@ function run(command: Command, field: Field) {
 	// With the setter of the webview: React puts one of its own on the element, and misses this then.
 	Reflect.set(Object.getPrototypeOf(field), 'value', text, field);
 	if (start !== null) field.setSelectionRange(start, end, direction ?? undefined);
-	Object.assign(history, { text: field.value, kind: '', unsaved: true });
+	Object.assign(history, { text: field.value, kind: '', unsaved: field.value });
 	field.dispatchEvent(new InputEvent('input', init));
 }
 
 function sendChange(field: Field) {
-	if (historyOf(field).unsaved) field.dispatchEvent(new Event('change', { bubbles: true }));
+	const { unsaved } = historyOf(field);
+	if (unsaved === field.value) field.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 /**
@@ -144,13 +147,23 @@ export function undoInTextFields(): void {
 			{ capture: true }
 		);
 
-	listen('beforeinput', (field) => {
-		historyOf(field).before = contentOf(field);
+	const start = (field: Field, isDragging = false) =>
+		Object.assign(historyOf(field), { before: contentOf(field), isDragging });
+
+	listen('beforeinput', (field, { inputType }) => {
+		const history = histories.get(field);
+		// The other half of a drag within the field. No `input` came yet, and the text is gone from its
+		// old place already.
+		if (inputType === 'insertFromDrop' && history?.before && history.isDragging) return;
+		start(field, inputType === 'deleteByDrag');
 	});
+	// The button and the Escape that empty a search field send no `beforeinput`, and an `input` without
+	// a type. Such an `input` can also come from the page, after it filled the field.
+	listen('pointerdown', (field) => start(field));
+	listen('keydown', (field) => start(field));
 	listen('input', (field, event) => {
-		// Without a type it is from the page, or from the button that empties a search field.
 		const { inputType } = event as InputEvent;
-		if (inputType && !inputType.startsWith('history')) addChange(field, event as InputEvent);
+		if (inputType ? !inputType.startsWith('history') : event.isTrusted) addChange(field, event);
 	});
 	listen('compositionend', (field) => {
 		const history = histories.get(field);
@@ -167,7 +180,7 @@ export function undoInTextFields(): void {
 		if (command) setTimeout(() => event.defaultPrevented || run(command, field));
 	});
 	listen('change', (field) => {
-		historyOf(field).unsaved = false;
+		historyOf(field).unsaved = undefined;
 	});
 	listen('blur', (field) => {
 		// Still the active element: the window lost the focus, not the field.

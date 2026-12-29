@@ -1,8 +1,8 @@
 # Interfaces of the app
 
-A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. The types of their commands are WIT packages in `crates/plugin-api/wit/interfaces`, and `crates/plugin-api/src/interfaces.rs` has the fields and events. A plugin can also bring [interfaces of its own](./own-interfaces.md). In Rust, the [SDK](./rust-sdk.md) has all of this in types.
+A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. Their types are WIT files in `crates/plugin-api/wit/interfaces`: `interface commands` has the commands, and `interface state` the state and the events. [The SDK](./js-sdk.md#the-types-of-the-interfaces) has them in TypeScript. A plugin can also bring [interfaces of its own](./own-interfaces.md). In Rust, the [SDK](./rust-sdk.md) has all of this in types.
 
-Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type.
+Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type, except a field that is "for the app itself". Don't use one of those: it can change or go away in any version, and the SDK has no type for it.
 
 ## Using one
 
@@ -80,7 +80,7 @@ Two fields are live. They come at most 30 times a second, and only the latest va
 | `position` | number | Where the song is, in seconds.                                                                  |
 | `level`    | object | `{peak: [left, right], rms: [left, right]}`, linear, after the volume of the deck. 1 is 0 dBFS. |
 
-Subtract `position` from `duration` for the time that is left.
+Subtract `position` from `duration` for the time that is left. To show the `level`, use [a meter](./ui.md#meters).
 
 ### Events
 
@@ -176,6 +176,14 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only on
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
 
 A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
+
+## streamline:master@1
+
+The mix of all decks: what every encoder and the local output get. It has one instance, `master`, which is always there. It has no commands, no events and no other state than its level.
+
+| Field   | Type   | What it is                                                                                                                                       |
+| ------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `level` | object | Live, so at most 30 times a second. `{peak: [left, right], rms: [left, right]}`, linear. 1 is 0 dBFS. To show it, use [a meter](./ui.md#meters). |
 
 ## streamline:now-playing-source@1
 

@@ -1,9 +1,9 @@
 # ADR 0005: how the web UI of a module is isolated (UIH-01)
 
-- Status: accepted. The Windows and macOS findings are from source and docs, not measured (see Not measured)
+- Status: accepted. On Windows and macOS only dragging songs is measured. The other findings there are from source and docs (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages) and #302 (dragging songs), which are built, #864 (meters), #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
 
 ## Context
 
@@ -147,27 +147,77 @@ This is what WebKitGTK does (2026-12-26, with a real X11 pointer and through Web
 
 So the page passes the pointer on, and the app trusts little of it. Take a hostile module that may read the library:
 
-- It can't start a drag by itself. Without `:active` on its frame, the drag is refused (`denied`).
+- It can't start a drag by itself. Without a press of the user in its frame, the drag is refused (`denied`).
 - It can't turn a click into a drop. The pointer has to be outside of the frame while the button is still down, and the app has to hear the pointer over the same window as the page says.
 - It can say that the songs are over another window than they are. That window then shows that it takes them until the user lets go, and nothing drops there.
-- It can say that Shift is held when it isn't, and so replace the song that a deck plays. So a key only counts when the event of the app has it too. When the user lets go of Shift before that event, a deck that plays refuses the songs. One case stays, on Linux: the last key that the user pressed was Shift, and the pointer keeps still after the drop. Then the event of the app has Shift as well (see above), and the word of the module is all there is.
+- It can say that Shift is held when it isn't, and so replace the song that a deck plays. So a key only counts when the system says so too, as soon as the app sees that the button is up. When the user lets go of Shift in the same moment as the button, it can be too late, and then a deck that plays refuses the songs.
+- Under Wayland the system can't tell which keys are held. There a key counts when the event of the app has it too, and one case stays: the last key that the user pressed was Shift, and the pointer keeps still after the drop. Then the event of the app has Shift as well (see above), and the word of the module is all there is.
 - It can't say where songs come from. `fromHere` in what a module hears comes from the app.
 - It hears nothing about songs of others, except while they are over its own window: where they are in its own coordinates, and at the drop their ids. For that its manifest has to require `streamline:library@1`.
 - The browser itself tells it where the pointer is until the user lets go, also outside of the frame. That is so for every press in a frame, and we can't stop it. The app never tells.
 - It can send as many moves as it likes. The app looks at one for each frame that it draws.
 
-I also ran the debug app on the runners of GitHub (2026-12-26), with a mouse and keys that a program moves through the system: `CGEvent` on macOS 26, and `SendInput` on Windows Server 2025 with WebView2 158.
+WKWebView on macOS does what WebKitGTK does. WebView2 on Windows does not:
 
-- WKWebView does what WebKitGTK does. Every drag out of a module worked: to a deck, to another module and within its own window. The app heard the pointer again after 0.2 seconds, and the keys were right each time, also after Shift was let go.
-- WebView2 never shows the app `:active` on the frame. So on Windows every drag out of a module is refused (`denied`), also one within its own window. Drags from the Library to a deck and into a module work.
-- In WebView2 `:hover` also stays true until the user lets go, wherever the pointer is. So with only a check for the press in place of `:active`, the app would never see the pointer outside, and every drag out would end after a second without a word.
-- After the user lets go, WebView2 tells the app at once where the pointer is, with the right keys.
+- It never shows the app `:active` on the frame.
+- `:hover` stays on the frame that the user pressed in until the user lets go, wherever the pointer is. There is one exception. When the pointer goes over another frame in the same moment as the press, that one gets `:hover`, and the app hears the pointer come over it with the button down. I saw it at 0 ms after the press, and no longer at 5 ms.
+- After the user lets go, it tells the app at once where the pointer is, with the right keys.
+- The app hears `pointerover` and `pointerout` of the frame itself, with the buttons in them. That includes the pointer leaving the window. When a drag ended outside of the window, the app only hears of the pointer again at its second move in the window. A pointer that jumps back into the frame in one move, as a program can do, gets its next drag refused.
+- An open list of a `<select>`, a date picker and a context menu are windows of their own, which can hang over a deck or another module. The app hears nothing when the pointer goes from the frame into one of those. For the app it is still over the frame. Only for the suggestions of a `<datalist>` it hears that the pointer left the frame.
+- An open context menu has the mouse for as long as it is open, also outside of the menu. So the app hears nothing when the pointer goes from the frame to a deck. The menu of the app itself (Alt+Space) does the same. The press that closes the menu does arrive where the pointer is: in the page of the app, or in the page of another module. An open list or date picker doesn't do this. The app hears where the pointer goes outside of those.
+- After a click with the middle button in a page that can scroll, the page scrolls along with the pointer until the next press. In that time the app hears nothing of the pointer. When the next press is on a deck, the app doesn't hear that one either, only that the user lets go. In another module it looks the same.
 
-So Windows needs a check of its own before songs can be dragged out of a module there. The page of the app can't do it: I found nothing in WebView2 that tells such a drag from a pointer that only leaves the frame. The host has to ask the system whether the button is down and where the pointer is, for as long as a drag goes on. That is not built. The host could also ask for the keys then, and that would end the case of Shift that stays on Linux.
+So on Windows the page of the app can't tell a drag from a click, and it asks the system (`modules/frame-press.ts`). The command `module_drag_input` says where the pointer is in the window for as long as the main mouse button is down for a press in that window, and which of Shift, Ctrl and Alt are held (`system_input.rs`). The user presses in a frame when the button is down, and that frame is what the pointer was over when the button was last up. `:hover` can't say that, because a quick drag can take it off the frame before the message of the page arrives. The pointer is outside when the element at its place is not that frame. The app asks at most once for each frame that it draws, and only from when a module says that the user presses in it until the user lets go.
 
-Both checks also depend on what a webview does later on. If `:active` works but `:hover` stays true, every drag out of a module ends after a second and nobody hears why. If `:hover` stays false, nothing keeps a module from turning a click into a drop, because the pointer then always counts as outside.
+The answer of the system can overtake what the app hears of the pointer. The app mostly hears of an event within 17 ms, but I also saw 37 ms. Say that the pointer rests on a hostile frame, and the user goes on to a deck and presses there. Then the answer can say that the button is down before the app hears that the pointer left the frame. So the app goes by the time in each event (`timeStamp`), and not by when it hears of it:
 
-One thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
+- The pointer has to have come over the frame before the app asked the system.
+- After a press in the frame, the first event without a button is the one where the user lets go. When the app hears of one from before it knew that the button was down, the user pressed elsewhere, and the drag ends.
+- That event can also be from between the question and the answer. Then the user let go before the answer, or the user let go, went on and pressed elsewhere, all before the answer. So after that event the app asks the system once more. When the button is down again, the drag ends. When the user has let go again by then, only the event of that second press can end it. When it was in another module, the page of that module has to say so in time (see below).
+
+That holds in whatever order the answer and the events come in. When the user presses within about 40 ms after the pointer came over the frame, the app may not know yet that it is there, and then it refuses the drag. Only a program is that quick. The clock of WebKitGTK's events is not that of the page (half a second apart here), so these checks are only for WebView2.
+
+A click on an option in an open list is no press in the frame, but it looks like one: the button is down, and for the app the pointer never left the frame. So the system also says whose press it is (#870). Windows gives the mouse to the window where the user presses, until the user lets go. For a press in a page that is the webview, which is a part of the window of the app. For a press in a list or a menu it is that list or menu, and then the command says that nobody presses.
+
+The user can also press on the `<select>` itself, and let go in the list. That is a press in the frame, and the webview keeps the mouse. So the system also says whether another window covers the place of the pointer. Then the pointer is not over what the app has there, and nothing drops.
+
+The press that closes a context menu, or that ends the scrolling after a click with the middle button, is a press in the window of the app again. But for the app the pointer is still over the frame that it was in before. So a press or a letting go anywhere else ends what a module says about a press in its frame (`doneElsewhere` in `modules/frame-press.ts`). The app hears that itself when it is in its own page. For another module the script of the host says it from the page of that module (`pressed` and `letGo` in `module-page/page-message.ts`). That script listens before the code of the module runs, so the module can't keep it quiet. A module can also say it when it isn't so. Then the drag of another module ends, and it can't do more than that.
+
+On Linux and macOS the checks with `:active` and `:hover` stay, and only the keys at the drop come from the command.
+
+A module gains nothing by it:
+
+- The page of a module can't call the command. Tauri refuses it for every page that isn't of the app.
+- The page of the app never passes an answer on.
+- A pop-out can only ask for its own window, and for a module that may not read the library the command refuses.
+
+A finger or a pen is no mouse button for Windows, so a drag out of a module with one is still refused there.
+
+I measured this on 2026-12-26 in the debug app, with a mouse and keys that a program moves through the system: XTEST on X11, and on the runners of GitHub `CGEvent` on macOS 26 and `SendInput` on Windows Server 2025 with WebView2 158. On Windows also with the page at 80%, and on a screen at 150%.
+
+- Songs go from a module to a deck, to another module and to another place in its own window. In a window that popped out they only go to another place in it. A click never drops anything.
+- Shift, Ctrl and Alt count when the user holds them. Shift still counts when the user lets go of it 20 ms after the button. At 0 ms it was missed at least once on each of the three.
+- A hostile module said all the time that the user pressed in it. It was refused while the pointer was only over it, and while the user dragged over it from another module, from the Library or from another program. On Windows I also had the pointer go over it 0 to 20 ms after a press in another module, 45 times. A click in it gave it no drop either.
+- On Windows the pointer also rested on the hostile module, and then the user went on and pressed on a deck, in another module or in another program, 0 to 30 ms after the pointer got there. The module got nothing in 435 tries. Before the checks on the time, its songs dropped in 10 of 330.
+- A quick drag still works there. Of 84 drags from a module to a deck in 40 to 120 ms, and 35 that left the window of the module 0 to 10 ms after the press, all arrived.
+- An open list of a `<select>` hung over a deck and over another module on Windows, and the user clicked on an option while the hostile module said all the time that the user pressed in it. The same with a context menu, and with a date picker over the deck. A song of that module dropped in all 24 tries of each. It also did when the user pressed on an option and let go on the deck beside the list, and when the user pressed on the `<select>`, let go in the list and then went on to the deck. With the checks of #870 nothing dropped in 360 tries, also not over the background or with a `<datalist>`. I didn't try this on Linux and macOS.
+- The user also pressed outside of what was open, on the deck or in the other module, while the hostile module said all the time that the user pressed in it. 24 tries each, or 48 where it says so. Before `doneElsewhere` its song dropped in these cases:
+  - With a context menu open: in 24 tries on the deck, and in none in the other module. In 8 when the user went on to the deck right after the press in the other module.
+  - While the page scrolled along with the pointer: in 24 on the deck and in 24 in the other module. In 8 when the user went on to the deck after that, and in all 48 of both when the user went on at once.
+  - With the menu of the app itself open: in 1 on the deck and in none in the other module.
+  - With a list or a date picker open, after Escape closed a menu, or after a press on the title bar: in none.
+- With `doneElsewhere` nothing dropped in any of those cases.
+- The app hung on Windows for 150 to 400 ms while the user clicked in the hostile module, went on and pressed on the deck or in another module. Nothing dropped in 96 tries, and also not in 96 tries before the app asked the system once more. So I only saw that case in a test.
+- For #870 I did 300 more drags of 40 and 60 ms on Windows, before it and three times with it. 295 arrived before it, and 295, 296 and 295 with it. In the 21 drags of 40 ms of the series above I once missed 2 with it, and another time 1. All of these misses took 40 ms and only left the window of the module in the last 15 ms, so the app never got an answer with the pointer outside. Only a program is that quick.
+
+These checks depend on what a webview does later on. On Linux and macOS, if `:active` works but `:hover` stays true, every drag out of a module ends after a second and nobody hears why. If `:hover` stays false, nothing keeps a module from turning a click into a drop, because the pointer then always counts as outside. On Windows, if the app no longer hears the pointer come over a frame, every drag out of a module is refused. If it no longer hears the pointer leave, a module can take a press elsewhere for its own. If WebView2 no longer takes the mouse for a press in a page, every drag out of a module is refused as well.
+
+Two limits stay on Windows:
+
+- When a press in one module closes the context menu of another, the first can't drag songs yet. It can once the pointer has left it and come back. That was so before `doneElsewhere` as well: 0 of 10 drags arrived with the press that closed the menu, and 0 of 10 after a click that closed it.
+- When the user ends the scrolling with a press on a deck or on another module, that window can show until the user lets go that it takes the songs of a hostile module. Nothing drops.
+
+One more thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
 
 ### The page gets the theme and the language before `mount`
 
@@ -277,10 +327,39 @@ On Windows and macOS this is from the docs and the source. The watch never blame
 
 - A module has no `localStorage`, no IndexedDB and no cookies. It keeps its data through hostApi, where the host can limit it and remove it.
 - The app hears no keys, clicks or focus from inside a frame. The script of the host has to pass on what the app needs. For the hotkeys (#328, #331) that takes a `MessagePort` that the module can't get at, and a check of `isTrusted`. Without those a module could press a hotkey by itself. The port of hostApi can't be the one for that, because a module can send a port of its own in its place. The messages that are there now only change how the window of that module looks, so it gains nothing by sending them.
-- The meters stay on one canvas per window that the host owns (ADR 0004). A module says where its meters are (#864).
-- Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. On Windows they can only go into a frame, not out of it. A window that popped out can only drag within itself.
+- The meters are on one canvas per window that the host owns (ADR 0004), and a module only says where they are (#864). See The meters of a module.
+- Songs can be dragged between a frame and the rest of the page, but not to or from another window of the system. On Windows songs only come out of a frame with a mouse, not with a finger or a pen. A window that popped out can only drag within itself.
 - `<input type="file">` works. The module gets the contents of what the user picks, and not the path.
 - Taking a module out of `ModuleUis` stops new requests only. A frame that is open goes on with what it has, so the app closes it: `ModuleWindow.svelte` only has a frame while the instance of its window runs, and the host closes the pop-out windows of a module that is turned off or hidden.
+
+## The meters of a module
+
+The host draws them, and a module can't get at the canvas. There were two places for that canvas:
+
+1. Over the pages. It is simple, but then the meters are on top of everything: the menus and dialogs of the module, the messages of the app, and the windows in front. The host would have to know all of those and leave them out.
+2. Under the pages. The page of a module has no background of its own, so a canvas behind it shows through, and what the module draws is in front without anyone doing something for it.
+
+I took the second one. The window of a module has a background, so the host leaves a hole in that at each meter, and in the windows behind it. The canvas has the color of the window there, and the meter. The code is in `apps/desktop/ui/src/meters/`, and `WindowManager.svelte` has the holes.
+
+- The page tells its meters and their places over the port of hostApi. An `IntersectionObserver` gives the place and the part of it that shows, also in a list that scrolls. That costs 1 to 2 % of a core for 8 pages.
+- The host subscribes to the interface for the page, with the same call as `hostApi.state.subscribe`. So Rust says whether the module may read it, and the meters stop with the module.
+- The host refuses a number past 2^25 pixels, which is where browsers stop laying out. With larger ones a drawing loop never ended, and that hung the window. It also clips each meter to the frame of its page. A page can have 32 meters, and together they can't cover more pixels than the page has. A hostile page can draw a meter anywhere in its own window, and nowhere else.
+- The meters are drawn at most 30 times a second, and only when one changed by more than 0.1 dB, moved, or has a peak marker that falls. The one exception is a window that the user moves: its meters go along with every frame.
+- An element with a background hides the meter in it. The SDK warns about that in the console.
+
+Measured with WebKitGTK 2.52.6 in a headless KWin, a debug build with DMABUF off (the default). There were 8 module windows, each with a meter of 40 by 150 pixels of a deck that plays. The CPU is in % of one core, and each number is the median of 5 runs of 5 seconds:
+
+| What draws the meters         | 1280x800, webview | 1280x800, app | 3800x1400, webview | 3800x1400, app |
+| ----------------------------- | ----------------- | ------------- | ------------------ | -------------- |
+| No meters                     | 11.8              | 23.8          | 14.0               | 45.8           |
+| HTML in each page             | 27.6              | 35.4          | 35.8               | 71.8           |
+| A canvas in each page         | 25.2              | 35.0          | 30.8               | 68.8           |
+| The canvas of the host        | 27.0              | 33.6          | 33.4               | 66.6           |
+| The same, with a silent meter | 16.6              | 31.0          | 19.6               | 53.8           |
+
+- On Linux it makes no real difference who draws. The reason for one canvas is macOS (ADR 0004), and I couldn't measure that again.
+- 95 % of the animation frames of the app came within 16 to 17 ms at 1280x800 in every case. At 3800x1400 that was 24 ms with the canvas of the host, 17 ms without meters and 16 ms with HTML. Drawing 8 meters takes 1 ms.
+- The webview copies the whole canvas for each frame. At first the canvas had the size of the window, and at 3800x1400 the webview then used 39.2 % (one run). Now it is as large as the box around the meters. Clearing all of it for each frame cost far more: 33 % instead of 8 % in a first test. So only the meters that changed are drawn again.
 
 ## Known limits
 
@@ -291,9 +370,9 @@ On Windows and macOS this is from the docs and the source. The watch never blame
 
 ## Not measured
 
-`module-ui.e2e.ts` runs a hostile module in the real app on Linux, docked and popped out. We can't run that on Windows and macOS yet. Check these on a real machine before modules of others can be installed there:
+`module-ui.e2e.ts` runs a hostile module in the real app on Linux, docked and popped out. We can't run that on Windows and macOS yet. Dragging songs is the only part that I measured there. Check these on a real machine before modules of others can be installed there:
 
-- WebView2: a call through `__TAURI_INTERNALS__` in the frame is refused, also when Tauri falls back to `postMessage`.
+- WebView2: a call through `__TAURI_INTERNALS__` in the frame is refused, also when Tauri falls back to `postMessage`. I only tried two commands there: `settings_set` changed nothing, and `module_drag_input` got no answer in 5 seconds.
 - WebView2: messages from a frame, with and without files, don't reach the listeners of the app.
 - WebView2: `preconnect` and `dns-prefetch`. I found no switch for them.
 - WebView2: WebRTC. Our policy doesn't stop it. WebKitGTK here has no WebRTC. Chrome 152 has a [`Connection-Allowlist`](https://developer.chrome.com/blog/connection-allowlist-announcement) header that blocks WebRTC by default, so try that first.

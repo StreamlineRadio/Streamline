@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import type { HostStore } from '../lib/store.svelte';
+	import { getMeterCanvas } from '../meters/meter-canvas';
 	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
 	import { ModuleConnection } from './module-connection';
@@ -33,6 +34,7 @@
 		resizable?: boolean;
 	} = $props();
 
+	const meterCanvas = getMeterCanvas();
 	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
@@ -54,7 +56,14 @@
 		if (run === null || ownId === null) return;
 		connection = untrack(
 			() =>
-				new ModuleConnection({ windowId, instanceId: ownId, store, showToast, frame: () => frame })
+				new ModuleConnection({
+					windowId,
+					instanceId: ownId,
+					store,
+					showToast,
+					meterCanvas,
+					frame: () => frame
+				})
 		);
 		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
@@ -76,6 +85,11 @@
 		);
 	});
 
+	// The meters show once their page does.
+	$effect(() => {
+		if (progress === 'loaded') meterCanvas.layOut();
+	});
+
 	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
 		question.answered();
@@ -93,7 +107,7 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
-		} else if (data.event !== 'here') {
+		} else if (data.event === 'loaded' || data.event === 'failed') {
 			progress = data.event;
 		}
 	}

@@ -1,5 +1,6 @@
 //! The interfaces that the app has for modules. `docs/plugins/interfaces.md` says what every
-//! command, field and event means, and the types of the commands are in `wit/interfaces`.
+//! command, field and event means, and their types are in `wit/interfaces`. A test compares those
+//! with what is here.
 //!
 //! Within a major version they only grow: a command keeps its parameters and its result, a field
 //! keeps its type, and none of them goes away.
@@ -14,12 +15,17 @@ pub const NOW_PLAYING_SOURCE: &str = "streamline:now-playing-source@1";
 pub const LIBRARY: &str = "streamline:library@1";
 /// The one instance of [`LIBRARY`].
 pub const LIBRARY_INSTANCE: &str = "library";
+/// The mix of everything that plays, which goes to the listeners.
+pub const MASTER: &str = "streamline:master@1";
+/// The one instance of [`MASTER`].
+pub const MASTER_INSTANCE: &str = "master";
 
-pub fn all() -> [(InterfaceId, InterfaceSchema); 3] {
+pub fn all() -> [(InterfaceId, InterfaceSchema); 4] {
     [
         (DECK, deck()),
         (NOW_PLAYING_SOURCE, now_playing_source()),
         (LIBRARY, library()),
+        (MASTER, master()),
     ]
     .map(|(name, schema)| {
         (
@@ -82,4 +88,8 @@ pub fn library() -> InterfaceSchema {
         .field("undoSongs", FieldType::String)
         .field("imports", FieldType::Json)
         .event("listsChanged")
+}
+
+pub fn master() -> InterfaceSchema {
+    InterfaceSchema::new().live_field("level", FieldType::Json)
 }

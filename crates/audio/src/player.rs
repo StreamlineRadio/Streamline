@@ -435,9 +435,10 @@ impl Run<'_> {
             return;
         }
         let before = self.deck.position();
-        // The middle of a song would click, and its first sound stays as it is in the file.
-        if self.starts && before > 0 {
-            self.deck.fade_in_next();
+        // The middle of a song would click, and its first sound stays as it is in the file. That
+        // also ends a fade-in left over from a switch right before the rest.
+        if self.starts {
+            self.deck.set_fade_in(before > 0);
         }
         let samples = &mut self.scratch[..CHANNELS * frames.len()];
         let read = if self.ramps_down {

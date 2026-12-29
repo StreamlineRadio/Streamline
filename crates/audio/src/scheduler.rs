@@ -1393,10 +1393,12 @@ mod tests {
     }
 
     /// Renders the song that plays until the deck switches to other audio: the old one fades out in
-    /// the last of these blocks, and the deck queues the new one a moment later.
-    fn render_until_switched(show: &mut Show) {
+    /// the last of these blocks, and the deck queues the new one a moment later. `before_each_block`
+    /// gets the player.
+    fn render_until_switched(show: &mut Show, before_each_block: impl Fn(&PlayerHandle)) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            before_each_block(&show.players[0]);
             let before = position_of(&show.players[0]);
             show.render(1);
             if !(before..=before + BLOCK).contains(&position_of(&show.players[0])) {
@@ -1433,7 +1435,7 @@ mod tests {
                     show.players[0].play();
                     show.render(4);
                     switch(&show, &next_song);
-                    render_until_switched(&mut show);
+                    render_until_switched(&mut show, |_| {});
 
                     cut(&mut show);
                     show.render(1);
@@ -1462,6 +1464,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A fade-out ends in the block in which the deck switches to the start of a song, and `start`
+    /// comes before a block without the player.
+    fn assert_starts_sharp_after_a_fade_that_ends_in_a_switch(start: impl Fn(&mut Show)) {
+        let directory = tempfile::tempdir().unwrap();
+        // Longer than the blocks that render until the switch.
+        let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
+        let next_song = ramp_song(directory.path(), 4_000);
+        let switches: [fn(&Deck, &Path); 2] = [
+            |deck, _| deck.seek(Duration::ZERO, SeekMode::Exact),
+            |deck, next_song| {
+                deck.load(next_song);
+            },
+        ];
+        for switch in switches {
+            let mut show = Show::new(&[&song], None);
+            show.players[0].play();
+            show.render(4);
+            switch(&show.decks[0], &next_song);
+            render_until_switched(&mut show, |player| {
+                player.play_fading_out(length_of(BLOCK));
+            });
+            assert!(!show.players[0].is_playing());
+            // The new audio is all there by now.
+            show.decks[0]
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let position = position_of(&show.players[0]);
+
+            start(&mut show);
+            let [left, _] = show.render(2);
+
+            // The deck can have had the new audio in the block of the switch already.
+            if position == 0 {
+                assert_samples(&left, silence_then_ramp(0));
+            } else {
+                assert_samples(&left, silence_then_goes_on(0, position));
+            }
+            assert_eq!(show.late_events(), 0);
+        }
+    }
+
+    #[test]
+    fn a_planned_start_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| {
+            let next_frame = show.scheduler.next_frame();
+            show.play_at(0, next_frame);
+        });
+    }
+
+    #[test]
+    fn a_play_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| show.players[0].play());
     }
 
     #[test]

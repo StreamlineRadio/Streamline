@@ -188,7 +188,7 @@ pub struct DeckOutput {
     shared: Arc<Shared>,
     flushes_seen: u64,
     position: u64,
-    /// Frames still to fade in, after a switch while playing or a `fade_in_next`.
+    /// Frames still to fade in, after a switch while playing or a `set_fade_in`.
     fade_in_left: usize,
 }
 
@@ -411,10 +411,10 @@ impl DeckOutput {
         self.fade_in_left = 0;
     }
 
-    /// Fades the next frames that it has in over 5 ms, like after a switch while playing. For a song
-    /// that goes on after a pause, which clicks otherwise.
-    pub fn fade_in_next(&mut self) {
-        self.fade_in_left = FADE_FRAMES;
+    /// Whether the next frames that it has fade in over 5 ms, like after a switch while playing. For
+    /// a song that goes on after a pause, which clicks otherwise.
+    pub fn set_fade_in(&mut self, fades_in: bool) {
+        self.fade_in_left = if fades_in { FADE_FRAMES } else { 0 };
     }
 
     /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; the caller fills
@@ -1980,7 +1980,7 @@ mod tests {
             fade_in_left: 0,
         };
         let mut samples = [0.0; 2 * 300];
-        output.fade_in_next();
+        output.set_fade_in(true);
         assert_eq!(output.read(&mut samples), 0);
 
         for _ in 0..2 * 300 {

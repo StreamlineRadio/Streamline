@@ -2,9 +2,9 @@
 //! about the file: its peaks, its loudness, its cue points and, for an MP3, its seek points.
 //!
 //! The pass reads the file through the [`ReadGate`], so it waits while a deck loads or seeks, and
-//! it doesn't resample: it works at the sample rate of the file. The loudness and the cue points
-//! are those of the two channels that a deck plays: a mono song is in both of them, and of a
-//! surround song only the front left and right are.
+//! it doesn't resample: it works at the sample rate of the file. The peaks, the loudness and the
+//! cue points are those of the two channels that a deck plays: a mono song is in both of them, and
+//! of a surround song only the front left and right are.
 
 use std::fs;
 use std::io;
@@ -123,9 +123,9 @@ fn decode(
             .map_err(|err| AnalysisError::Failed(packet_error(err)))?;
         let Some(packet) = packet else { break };
         frames += (packet.samples.len() / packet.channels) as u64;
-        peaks.push(packet.samples, packet.channels);
         stereo.clear();
         append_stereo(packet.samples, packet.channels, &mut stereo);
+        peaks.push(&stereo);
         loudness.push(&stereo);
         cue_points.push(&stereo);
         if let Some((offset, header)) = packet.location {
@@ -456,6 +456,52 @@ mod tests {
 
         assert_eq!(surround.loudness, analyze_tone(&[-28.0, -28.0]).loudness);
         assert!((surround.loudness.integrated_lufs.unwrap() + 28.0).abs() < 0.1);
+    }
+
+    /// The loudest peak of the song.
+    fn loudest_peak(analysis: &Analysis) -> i16 {
+        analysis.peaks.level(0).iter().copied().max().unwrap()
+    }
+
+    #[test]
+    fn the_peaks_of_a_surround_song_are_those_of_the_front_pair_that_a_deck_plays() {
+        for channels in 3..=8 {
+            let mut levels = [0.0; 8];
+            levels[..2].copy_from_slice(&[-20.0, -10.0]);
+
+            let surround = analyze_tone(&levels[..channels]);
+
+            let front_pair = analyze_tone(&[-20.0, -10.0]);
+            assert_eq!(surround.peaks, front_pair.peaks, "{channels} channels");
+        }
+    }
+
+    /// Each format has an order of its own for the channels.
+    #[test]
+    fn a_surround_song_with_sound_only_outside_the_front_pair_has_peaks_of_0() {
+        for name in [
+            "silent-front-3.0.ogg",
+            "silent-front-5.1.ogg",
+            "silent-front-7.1.ogg",
+            "silent-front-4.0.flac",
+            "silent-front-5.1.flac",
+            "silent-front-5.1.opus",
+        ] {
+            let analysis = analyze_fixture(&format!("surround/{name}"));
+
+            assert_eq!(loudest_peak(&analysis), 0, "{name}");
+            assert_eq!(analysis.peaks.level(2).len(), 32, "{name}");
+            assert_eq!(analysis.loudness.integrated_lufs, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_peaks_of_a_mono_song_are_those_of_the_same_song_in_both_channels() {
+        let mono = analyze_tone(&[-20.0]);
+
+        assert_eq!(mono.peaks, analyze_tone(&[-20.0, -20.0]).peaks);
+        // A tenth of full scale.
+        assert_eq!(loudest_peak(&mono), 3_277);
     }
 
     #[test]

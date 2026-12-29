@@ -1,9 +1,9 @@
 //! Waveform peaks at three resolutions, made while the analysis pass decodes a song.
 //!
-//! A peak is the loudest sample over all channels in a stretch of the song, as a non-negative
-//! `i16` (the Electron waveform worker's rule, ported as-is). The stretches are fixed lengths of
-//! time, so every song has the same zoom levels whatever its length, and the UI picks the level
-//! that is nearest to its width.
+//! A peak is the loudest sample over the two channels that a deck plays in a stretch of the song, as
+//! a non-negative `i16`. The Electron waveform worker took it over all channels, which is the same
+//! for a song with one or two. The stretches are fixed lengths of time, so every song has the same
+//! zoom levels whatever its length, and the UI picks the level that is nearest to its width.
 
 /// Peaks per second at each level. Level 0 is the overview, level 2 the most detailed.
 ///
@@ -58,13 +58,10 @@ impl PeaksBuilder {
         }
     }
 
-    /// Takes interleaved samples with `channels` channels.
-    pub fn push(&mut self, samples: &[f32], channels: usize) {
-        for frame in samples.chunks_exact(channels) {
-            let frame_peak = frame
-                .iter()
-                .fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()));
-            self.loudest = self.loudest.max(frame_peak);
+    /// Takes interleaved stereo.
+    pub fn push(&mut self, stereo: &[f32]) {
+        for [left, right] in stereo.as_chunks::<2>().0 {
+            self.loudest = self.loudest.max(left.abs()).max(right.abs());
             self.frames_in_peak = true;
             self.progress += u64::from(MOST_DETAILED);
             while self.progress >= u64::from(self.sample_rate) {
@@ -100,10 +97,13 @@ impl PeaksBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_format::append_stereo;
 
     fn peaks_of(sample_rate: u32, channels: usize, samples: &[f32]) -> Peaks {
+        let mut stereo = Vec::new();
+        append_stereo(samples, channels, &mut stereo);
         let mut builder = PeaksBuilder::new(sample_rate);
-        builder.push(samples, channels);
+        builder.push(&stereo);
         builder.finish()
     }
 
@@ -178,7 +178,7 @@ mod tests {
 
         let mut builder = PeaksBuilder::new(44_100);
         for packet in samples.chunks(2 * 1_152) {
-            builder.push(packet, 2);
+            builder.push(packet);
         }
 
         assert_eq!(builder.finish(), whole);

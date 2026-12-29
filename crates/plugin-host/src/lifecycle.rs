@@ -159,7 +159,7 @@ pub enum ModuleStatus {
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
     Crashed,
-    /// It took too long or computed too much, or its start never ended.
+    /// It computed for too long, or its start never ended.
     Hung,
     /// The package is not the one that was installed.
     Changed,
@@ -1650,7 +1650,7 @@ fn requires(manifest: &Manifest) -> Vec<InterfaceId> {
 
 fn why(crash: &Crash) -> StopReason {
     match crash {
-        Crash::OutOfTime | Crash::OutOfFuel => StopReason::Hung,
+        Crash::OutOfTime => StopReason::Hung,
         Crash::Trapped(_) => StopReason::Crashed,
     }
 }

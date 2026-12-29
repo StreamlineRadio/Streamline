@@ -1629,7 +1629,7 @@ export type SettingsForm_Serialize = {
 };
 
 export type StopReason = "crashed" | 
-/**  It took too long or computed too much, or its start never ended. */
+/**  It computed for too long, or its start never ended. */
 "hung" | 
 /**  The package is not the one that was installed. */
 "changed" | 

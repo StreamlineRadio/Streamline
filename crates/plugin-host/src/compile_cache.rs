@@ -314,7 +314,7 @@ mod tests {
     fn code_for_other_settings_or_of_another_wasmtime_has_another_key() {
         let key_with = |change: fn(&mut Config)| {
             let mut config = Config::new();
-            config.epoch_interruption(true).consume_fuel(true);
+            config.epoch_interruption(true);
             change(&mut config);
             let engine = Engine::new(&config).unwrap();
             CodeKey::new(&engine, b"a", CompileLimits::default())
@@ -324,8 +324,8 @@ mod tests {
 
         assert_eq!(ours, key("a"));
         assert_ne!(ours.code, key("b").code);
-        let without_fuel: fn(&mut Config) = |config| {
-            config.consume_fuel(false);
+        let with_fuel: fn(&mut Config) = |config| {
+            config.consume_fuel(true);
         };
         let without_simd: fn(&mut Config) = |config| {
             config.wasm_simd(false).wasm_relaxed_simd(false);
@@ -334,7 +334,7 @@ mod tests {
             let version = wasmtime::ModuleVersionStrategy::Custom("52.0.2".to_owned());
             config.module_version(version).unwrap();
         };
-        for change in [without_fuel, without_simd, newer] {
+        for change in [with_fuel, without_simd, newer] {
             assert_ne!(ours.code, key_with(change).code);
         }
     }

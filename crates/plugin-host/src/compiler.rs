@@ -272,6 +272,7 @@ mod tests {
     use tokio::runtime::Runtime;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
+    use wasmtime::Config;
 
     use crate::compile_process::CompileLimits;
     use crate::compile_process::test_hooks::compile_program;
@@ -410,6 +411,31 @@ mod tests {
 
         test.wait(load).unwrap().unwrap();
         assert!(runs("--holds-up"), "it was over already");
+    }
+
+    /// It counted its instructions, and nothing says any more how many a call may use.
+    #[test]
+    fn code_of_an_older_app_with_other_settings_is_replaced() {
+        let test = Test::new();
+        let mut config = Config::new();
+        config.epoch_interruption(true).consume_fuel(true);
+        let older = Engine::new(&config).unwrap();
+        let module = "com.alice.jingles".parse().unwrap();
+        let older_key = CodeKey::new(&older, WASM, CompileLimits::default());
+        let older_code = Saved::Code(older.precompile_component(WASM).unwrap());
+        test.cache().save(&module, &older_key, &older_code).unwrap();
+        let load = |program: CompileProgram| {
+            let app = test.start(program);
+            let load = test.load(&app, module.as_str(), WASM, Attempt::default());
+            test.wait(load).unwrap().map(|_| ())
+        };
+
+        let without_compiling = load(CompileProgram::app_at("/no/such/program"));
+        assert!(without_compiling.is_err(), "it runs the older code");
+        load(compile_program()).unwrap();
+
+        assert_eq!(test.cache().read(&module, &older_key), None);
+        load(CompileProgram::app_at("/no/such/program")).unwrap();
     }
 
     #[test]

@@ -3994,6 +3994,27 @@ describe('Library in the compact view', () => {
 			expect(icon).toHaveAccessibleName(MISSING);
 		});
 
+		it('draws the icon again each time that the state of a song changes in its row', async () => {
+			const view = renderLibrary({ first: [help, soWhat] });
+			const button = await row(/Help!/);
+			const states: [Partial<LibraryItem>, string | undefined][] = [
+				[{ unplayable: true }, 'file-circle-xmark'],
+				[{ missing: true }, 'circle-exclamation'],
+				[{ unplayable: true }, 'file-circle-xmark'],
+				[{}, undefined],
+				[{ missing: true }, 'circle-exclamation'],
+				[{}, undefined]
+			];
+
+			for (const [index, [state, icon]] of states.entries()) {
+				vi.mocked(view.host.page).mockResolvedValue(pageAt(0, 2, [{ ...help, ...state }, soWhat]));
+				await refreshList(view, index + 2);
+
+				expect(await row(/Help!/), 'the row stays').toBe(button);
+				expect(button.querySelector<SVGElement>('[role="img"] svg')?.dataset.icon).toBe(icon);
+			}
+		});
+
 		it('has the same menu as any other song, and still goes to the deck on a double click', async () => {
 			const { host } = renderLibrary({
 				first: [help, item(1, { title: 'Damaged', unplayable: true })]

@@ -1169,7 +1169,10 @@
 								</span>
 								{#if mark}
 									<span role="img" aria-label={mark.text} title={mark.text} class={MARK}>
-										<FontAwesomeIcon icon={mark.icon} />
+										<!-- svelte-fontawesome reads `icon` once, so a new icon needs a new component. -->
+										{#key mark.icon}
+											<FontAwesomeIcon icon={mark.icon} />
+										{/key}
 									</span>
 								{/if}
 								{#if item.durationSec != null}

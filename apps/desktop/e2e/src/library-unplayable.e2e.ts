@@ -14,6 +14,11 @@ const FIXTURES = path.resolve(import.meta.dirname, '../../../../fixtures/audio')
 const FLAC_START_BYTES = 42;
 const CANT_PLAY = "Streamline can't play this file.";
 const MISSING = "This file can't be found or read.";
+/** The icon that each mark is drawn with. */
+const ICONS: Record<string, string> = {
+	[CANT_PLAY]: 'file-circle-xmark',
+	[MISSING]: 'circle-exclamation'
+};
 /** Longer than a row, so the mark lies over it. */
 const LONG_TITLE = 'A song with a title that goes on for longer than any row of the Library';
 
@@ -59,6 +64,8 @@ type Place = { x: number; y: number; width: number; height: number };
 interface Row {
 	/** The text of its icon. */
 	mark: string | null;
+	/** The icon that is drawn. */
+	icon: string | null;
 	tooltip: string;
 	isDimmed: boolean;
 	/** Of the row, its title, its artist and its length. */
@@ -97,6 +104,7 @@ describe('songs that Streamline cannot play, in the app', () => {
 				[...document.querySelectorAll('[data-window-id="' + windowId + '"] li button[data-song-row]')]
 					.map((row) => [row.title.split('/').at(-1).split('.')[0], {
 						mark: row.querySelector('[role="img"]')?.getAttribute('aria-label') ?? null,
+						icon: row.querySelector('[role="img"] svg')?.getAttribute('data-icon') ?? null,
 						tooltip: row.title,
 						isDimmed: row.querySelector('.opacity-50') !== null,
 						places: [row, ...row.querySelectorAll('.truncate, .tabular-nums')].map(place)
@@ -105,8 +113,14 @@ describe('songs that Streamline cannot play, in the app', () => {
 			WINDOWS.map(({ id }) => id)
 		);
 
-	const waitForMarks = (marks: Record<string, string | null>, timeoutMs?: number) =>
-		waitUntil(
+	const assertIcons = (shown: Record<string, Row>[]) => {
+		for (const [name, { mark, icon }] of shown.flatMap((songs) => Object.entries(songs))) {
+			assert.equal(icon, mark === null ? null : ICONS[mark], `the icon of ${name}: ${mark}`);
+		}
+	};
+
+	const waitForMarks = async (marks: Record<string, string | null>, timeoutMs?: number) => {
+		const marked = await waitUntil(
 			`the marks ${JSON.stringify(marks)}`,
 			async () => {
 				const shown = await rows();
@@ -116,6 +130,19 @@ describe('songs that Streamline cannot play, in the app', () => {
 				return isRight && shown;
 			},
 			timeoutMs
+		);
+		assertIcons(marked);
+		return marked;
+	};
+
+	const search = (text: string) =>
+		app.ui.executeScript(
+			`const search = document.querySelector('[data-window-id="' + arguments[0] + '"] input[type="search"]');
+			search.value = arguments[1];
+			search.dispatchEvent(new Event('input', { bubbles: true }));
+			return null;`,
+			WINDOWS[0].id,
+			text
 		);
 
 	const placesIn = (shown: Record<string, Row>[], ...names: string[]) =>
@@ -220,5 +247,24 @@ describe('songs that Streamline cannot play, in the app', () => {
 		const repaired = await waitForMarks({ damaged: null });
 		assert.deepEqual(placesIn(repaired, 'damaged', 'plays'), placesIn(before, 'damaged', 'plays'));
 		for (const songs of repaired) assert.equal(songs.damaged.isDimmed, false);
+	});
+
+	it('draws the icon of the song that a search puts in the row', async () => {
+		for (const [name, mark] of [
+			['fixture', CANT_PLAY],
+			['gone', MISSING],
+			['fixture', CANT_PLAY],
+			['plays', null],
+			['gone', MISSING]
+		] as const) {
+			await search(name);
+			const songs = await waitUntil(`only ${name}`, async () => {
+				const [found] = await rows();
+				return Object.keys(found).join() === name && found;
+			});
+
+			assert.equal(songs[name].mark, mark);
+			assertIcons([songs]);
+		}
 	});
 });

@@ -21,6 +21,12 @@ Every window has a page of its own, in a frame without access to the app or the 
 
 `hostApi.instanceId` is the instance behind the window. It is the target of a command for your own logic, and the source of your own state. For most modules it is the id of the window. All windows of a singleton have the same instance.
 
+## Text fields
+
+In an `input` and a `textarea` Ctrl+Z (Cmd+Z on a Mac) takes back what the user typed, cut or pasted, and your page gets an `input` event for it like for typing. Call `preventDefault` on the `keydown` to do something else with the key. When your code sets the text of a field, the user can't go back to before that.
+
+On Linux an element with `contenteditable` gets no undo from Streamline or from the webview, so an editor made of one has to bring its own.
+
 ## Colors
 
 Your page has the colors of Streamline as CSS variables, from before `mount` is called. The page itself has no background, so you see that of the window.

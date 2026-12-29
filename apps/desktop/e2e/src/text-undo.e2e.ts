@@ -18,6 +18,7 @@ const SEARCH = `${LIBRARY} input[type="search"]`;
 const DIALOG = '[role="dialog"]';
 const FOLDER_NAME = `${DIALOG} input`;
 const ENCODER_NAME = `${DIALOG} input[type="text"]`;
+const HOST = `${DIALOG} [data-e2e-host]`;
 const PORT = `${DIALOG} input[inputmode="numeric"]`;
 const PASSWORD = `${DIALOG} input[type="password"]`;
 const MODULE_FRAME = '[data-window-id="fields-a"] iframe';
@@ -73,6 +74,15 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 			app.ui.executeScript<boolean>('return document.querySelector(arguments[0]) !== null;', field)
 		);
 		await dialogsArePlaced(app.ui);
+	};
+
+	const openEncoder = async () => {
+		await openDialog('Add encoder', ENCODER_NAME);
+		await app.ui.executeScript(
+			`document.querySelectorAll(arguments[0])[1].dataset.e2eHost = '';
+			return null;`,
+			ENCODER_NAME
+		);
 	};
 
 	const closeDialog = async () => {
@@ -209,7 +219,7 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 	});
 
 	it('works in the dialog of an encoder, and shows no password', async () => {
-		await openDialog('Add encoder', ENCODER_NAME);
+		await openEncoder();
 		for (const field of [ENCODER_NAME, PORT, PASSWORD]) {
 			const before = await valueOf(field);
 			await typeOver(field, '8010');
@@ -224,29 +234,96 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 		await closeDialog();
 	});
 
-	it('leaves the text of other windows alone', async () => {
+	it('gives every field its own steps, also after typing in another one', async () => {
 		const before = await valueOf(SEARCH);
 		await typeOver(SEARCH, 'cedar');
-		await openDialog('Add encoder', ENCODER_NAME);
+		await openEncoder();
 		await typeOver(ENCODER_NAME, 'Main');
+		await typeOver(HOST, 'example');
 
+		await app.ui.click(ENCODER_NAME);
 		await undo();
 		await waitForValue(ENCODER_NAME, '');
 		await undo();
 		await undo();
-		await staysAt(SEARCH, 'cedar');
+		assert.equal(await valueOf(HOST), 'example');
+		await app.ui.click(HOST);
+		await undo();
+		await waitForValue(HOST, '');
+		await redo();
+		await waitForValue(HOST, 'example');
+		await app.ui.click(ENCODER_NAME);
 		await redo();
 		await waitForValue(ENCODER_NAME, 'Main');
 		await closeDialog();
 
-		// What was typed in the dialog is no step here, though it came later.
+		assert.equal(await valueOf(SEARCH), 'cedar');
 		await app.ui.click(SEARCH);
 		await undo();
 		await waitForValue(SEARCH, before);
 	});
 
+	it('never makes a text that was not there', async () => {
+		await openEncoder();
+		await typeOver(ENCODER_NAME, 'birch');
+		await typeOver(HOST, 'x');
+		await typeOver(ENCODER_NAME, 'yew');
+		await app.ui.click(HOST);
+		await app.ui.press('y');
+
+		for (let press = 1; press <= 3; press++) await undo();
+		await waitForValue(HOST, '');
+		await app.ui.click(ENCODER_NAME);
+		await undo();
+		await waitForValue(ENCODER_NAME, 'birch');
+		await undo();
+		await waitForValue(ENCODER_NAME, '');
+		await redo();
+		await waitForValue(ENCODER_NAME, 'birch');
+		await redo();
+		await waitForValue(ENCODER_NAME, 'yew');
+
+		await closeDialog();
+	});
+
+	it('makes a step of typing in a row, of what is taken out and after the caret has moved', async () => {
+		await openEncoder();
+		await typeOver(ENCODER_NAME, 'Main');
+		await app.ui.press(KEYS.backspace);
+		await app.ui.press(KEYS.backspace);
+		await app.ui.press(KEYS.home);
+		await app.ui.press('x');
+		await waitForValue(ENCODER_NAME, 'xMa');
+
+		await undo();
+		await waitForValue(ENCODER_NAME, 'Ma');
+		await undo();
+		await waitForValue(ENCODER_NAME, 'Main');
+		await app.ui.press('s');
+		await waitForValue(ENCODER_NAME, 'Mains');
+		await undo();
+		await undo();
+		await waitForValue(ENCODER_NAME, '');
+
+		await closeDialog();
+	});
+
+	it('works on a keyboard without Latin letters', async () => {
+		await typeOver(SEARCH, 'larch');
+
+		await app.ui.executeScript(
+			`document.querySelector(arguments[0]).dispatchEvent(new KeyboardEvent('keydown', {
+				key: 'я', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true, composed: true
+			}));
+			return null;`,
+			SEARCH
+		);
+
+		await waitUntil('the last text', async () => (await valueOf(SEARCH)) !== 'larch');
+	});
+
 	it('leaves a field alone that the app has filled since', async () => {
-		await openDialog('Add encoder', ENCODER_NAME);
+		await openEncoder();
 		await typeOver(PORT, '08020');
 		await app.ui.press(KEYS.tab);
 		await waitForValue(PORT, '8020');
@@ -287,7 +364,7 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 	it('works in the page of a module, and leaves the app and its fields alone', async () => {
 		await typeOver(SEARCH, 'fir');
 		await app.ui.switchToFrame(MODULE_FRAME);
-		for (const field of ['#text', '#number', '#password', '#area', '#rich']) {
+		for (const field of ['#text', '#number', '#password', '#area']) {
 			await app.ui.click(field);
 			for (const digit of '12') await app.ui.press(digit);
 			await waitForValue(field, '12');
@@ -303,5 +380,49 @@ describe('Ctrl+Z in a text field', { skip: process.platform !== 'linux' }, () =>
 
 		await app.ui.switchToFrame(null);
 		await staysAt(SEARCH, 'fir');
+	});
+
+	it('tells a module of the text as if the user had typed it', async () => {
+		await app.ui.switchToFrame(MODULE_FRAME);
+		await app.ui.executeScript(
+			`window.heard = [];
+			for (const type of ['input', 'change']) {
+				document.querySelector('#text').addEventListener(type, (event) =>
+					window.heard.push([type, event.inputType ?? '', event.target.value]));
+			}
+			return null;`
+		);
+		await app.ui.click('#text');
+		await app.ui.press('7');
+		await app.ui.press(KEYS.enter);
+		await undo();
+		await waitForValue('#text', '');
+		await app.ui.press(KEYS.tab);
+
+		await waitUntil(
+			'the change',
+			async () => (await app.ui.executeScript<unknown[]>('return window.heard;')).length === 4
+		);
+		assert.deepEqual(await app.ui.executeScript('return window.heard;'), [
+			['input', 'insertText', '7'],
+			['change', '', '7'],
+			['input', 'historyUndo', ''],
+			['change', '', '']
+		]);
+	});
+
+	it('leaves an element with contenteditable to the module', async () => {
+		await app.ui.switchToFrame(MODULE_FRAME);
+		await app.ui.click('#rich');
+		for (const digit of '34') await app.ui.press(digit);
+		await app.ui.executeScript(
+			`document.querySelector('#rich').textContent = 'filled';
+			return null;`
+		);
+
+		await undo();
+		await redo();
+
+		await staysAt('#rich', 'filled');
 	});
 });

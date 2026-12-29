@@ -66,7 +66,9 @@ describe('isSelectAllKey', () => {
 	it.each([
 		['Ctrl+A', { key: 'a', ctrlKey: true }],
 		['Ctrl+A with Caps Lock on', { key: 'A', ctrlKey: true }],
-		['Cmd+A', { key: 'a', metaKey: true }]
+		['Cmd+A', { key: 'a', metaKey: true }],
+		['Ctrl+A on a Russian keyboard', { key: 'ф', code: 'KeyA', ctrlKey: true }],
+		['Ctrl+A on an AZERTY keyboard', { key: 'a', code: 'KeyQ', ctrlKey: true }]
 	])('takes %s', (_name, init) => {
 		expect(isSelectAllKey(new KeyboardEvent('keydown', init))).toBe(true);
 	});
@@ -76,7 +78,8 @@ describe('isSelectAllKey', () => {
 		['Ctrl+Z', { key: 'z', ctrlKey: true }],
 		['Ctrl+Shift+A', { key: 'A', ctrlKey: true, shiftKey: true }],
 		['Ctrl+Alt+A', { key: 'a', ctrlKey: true, altKey: true }],
-		['Alt+A', { key: 'a', altKey: true }]
+		['Alt+A', { key: 'a', altKey: true }],
+		['Ctrl+Q on an AZERTY keyboard', { key: 'q', code: 'KeyA', ctrlKey: true }]
 	])('leaves %s alone', (_name, init) => {
 		expect(isSelectAllKey(new KeyboardEvent('keydown', init))).toBe(false);
 	});

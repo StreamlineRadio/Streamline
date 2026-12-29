@@ -1,121 +1,176 @@
-import { isTextField } from './key-capture';
+import { isTextField, letterOf } from './key-capture';
 
-type Command = 'undo' | 'redo';
+type Field = HTMLInputElement | HTMLTextAreaElement;
+type Command = 'historyUndo' | 'historyRedo';
 
-/** Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y. */
-function commandOf(event: KeyboardEvent): Command | undefined {
-	if (!event.ctrlKey || event.altKey || event.metaKey) return undefined;
-	const key = event.key.toLowerCase();
-	if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
-	return key === 'y' && !event.shiftKey ? 'redo' : undefined;
+/** A text and its selection, which is null for a type of field that has none, such as a number. */
+interface Content {
+	text: string;
+	start: number | null;
+	end: number | null;
+	direction: 'forward' | 'backward' | 'none' | null;
 }
 
+interface Step {
+	before: Content;
+	after: Content;
+}
+
+interface History {
+	steps: Step[];
+	undone: Step[];
+	/** What the field holds as long as only the user changes it. */
+	text: string;
+	/** What it held when the change that comes in started. */
+	before?: Content;
+	/** What the last change was and when, for the next one to go on with. */
+	kind: string;
+	time: number;
+	/** The text is from the history, and for that the webview sends no `change`. */
+	unsaved: boolean;
+}
+
+/** Of one field. The last step always stays, whatever its size. */
+const MAX_STEPS = 100;
+const MAX_CHARACTERS = 1_000_000;
+/** Typing after a longer pause is a new step. */
+const PAUSE_MS = 1_000;
+
+const histories = new WeakMap<Field, History>();
+
 /** Not `event.target`: for a field in the shadow tree of a web component that is the element around it. */
-const fieldOf = (event: Event) => event.composedPath()[0];
+function fieldOf(event: Event): Field | undefined {
+	const [target] = event.composedPath();
+	const isField = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+	return isField && isTextField(target) ? target : undefined;
+}
 
-const textOf = (field: EventTarget) =>
-	field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement ? field.value : '';
+function commandOf(event: KeyboardEvent): Command | undefined {
+	if (!event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return undefined;
+	const letter = letterOf(event);
+	if (letter === 'z') return event.shiftKey ? 'historyRedo' : 'historyUndo';
+	return letter === 'y' && !event.shiftKey ? 'historyRedo' : undefined;
+}
 
-/** `document.hasFocus()` is also true while the focus is in a frame of the page. */
-const isUserElsewhere = () =>
-	!document.hasFocus() || document.activeElement instanceof HTMLIFrameElement;
+/** Changes of the same kind can be one step. One without a kind, such as a paste or a drop, never is. */
+function kindOf({ inputType, isComposing }: InputEvent): string {
+	if (isComposing || inputType.includes('Composition')) return 'composing';
+	if (inputType === 'insertText' || inputType === 'insertLineBreak') return 'typing';
+	return /^delete(?!By)/.test(inputType) ? 'deleting' : '';
+}
+
+const contentOf = (field: Field): Content => ({
+	text: field.value,
+	start: field.selectionStart,
+	end: field.selectionEnd,
+	direction: field.selectionDirection
+});
+
+/** A new one when the app or the module has filled the field: the steps are of an older text. */
+function historyOf(field: Field): History {
+	let history = histories.get(field);
+	if (history?.text !== field.value) {
+		history = { steps: [], undone: [], text: field.value, kind: '', time: 0, unsaved: false };
+		histories.set(field, history);
+	}
+	return history;
+}
+
+const sizeOf = (steps: Step[]) =>
+	steps.reduce((size, { before, after }) => size + before.text.length + after.text.length, 0);
+
+function addChange(field: Field, event: InputEvent) {
+	const history = histories.get(field);
+	const before = history?.before;
+	const after = contentOf(field);
+	if (!history || !before || before.text === after.text) return;
+	const { steps } = history;
+	const last = steps.at(-1);
+	const kind = kindOf(event);
+	const goesOn =
+		kind === 'composing' ||
+		(event.timeStamp - history.time < PAUSE_MS &&
+			before.start === last?.after.start &&
+			before.end === last?.after.end);
+	if (last && kind !== '' && kind === history.kind && goesOn) last.after = after;
+	else steps.push({ before, after });
+	while (steps.length > MAX_STEPS || (steps.length > 1 && sizeOf(steps) > MAX_CHARACTERS)) {
+		steps.shift();
+	}
+	const time = event.timeStamp;
+	Object.assign(history, { undone: [], text: after.text, kind, time, unsaved: false });
+}
+
+function run(command: Command, field: Field) {
+	const history = historyOf(field);
+	const [from, to] =
+		command === 'historyUndo' ? [history.steps, history.undone] : [history.undone, history.steps];
+	const step = from.at(-1);
+	if (!step || field.readOnly || field.disabled) return;
+	const init = { inputType: command, bubbles: true, composed: true };
+	if (!field.dispatchEvent(new InputEvent('beforeinput', { ...init, cancelable: true }))) return;
+	from.pop();
+	to.push(step);
+	const { text, start, end, direction } = command === 'historyUndo' ? step.before : step.after;
+	// With the setter of the webview: React puts one of its own on the element, and misses this then.
+	Reflect.set(Object.getPrototypeOf(field), 'value', text, field);
+	if (start !== null) field.setSelectionRange(start, end, direction ?? undefined);
+	Object.assign(history, { text: field.value, kind: '', unsaved: true });
+	field.dispatchEvent(new InputEvent('input', init));
+}
+
+function sendChange(field: Field) {
+	if (historyOf(field).unsaved) field.dispatchEvent(new Event('change', { bubbles: true }));
+}
 
 /**
  * Lets Ctrl+Z take back what the user typed, cut or pasted in a text field, and Ctrl+Shift+Z or
- * Ctrl+Y bring it back. Only for WebKitGTK: it has the commands and no keys for them, and the other
- * webviews have both.
- *
- * WebKitGTK keeps one list of changes for all the fields of the window and of the modules in it. A
- * change that a page refuses goes to the other side of that list and does nothing to the text. So
- * the changes of other fields are refused until one of the field with the focus comes up. Every
- * page needs this, for the changes in its own fields.
+ * Ctrl+Y bring it back. Only for WebKitGTK, which has no keys for it. The list of changes that it
+ * has itself is one for all the fields of the window, and can't take back the change of one field
+ * when a later one was in another. So every field has steps of its own here, which go with it.
  */
 export function undoInTextFields(): void {
 	if (!/linux/i.test(navigator.userAgent)) return;
-	/** The text of each field after the last change by the user. With another text, the app has filled it since. */
-	const texts = new WeakMap<EventTarget, string>();
-	/** The fields of the changes that can come back, the last one taken back at the end. */
-	let undone: EventTarget[] = [];
-	/** The field that a change is asked for. Null refuses all of them, and undefined is for a command from the page itself. */
-	let asked: EventTarget | null | undefined;
-	let isDone = false;
+	const listen = <K extends keyof WindowEventMap>(
+		type: K,
+		listener: (field: Field, event: WindowEventMap[K]) => void
+	) =>
+		window.addEventListener(
+			type,
+			(event) => {
+				const field = fieldOf(event);
+				if (field) listener(field, event);
+			},
+			{ capture: true }
+		);
 
-	/** Runs the command once for `field`. False when the list has nothing more. */
-	function run(command: Command, field: EventTarget | null): boolean {
-		asked = field;
-		const hasRun = document.execCommand(command);
-		asked = undefined;
-		return hasRun;
-	}
-
-	function undo(field: EventTarget) {
-		const undoneBefore = undone;
-		let refused = 0;
-		isDone = false;
-		while (!isDone && run('undo', field)) refused++;
-		if (isDone) return;
-		// Nothing of this field: the changes of the others go back in the list.
-		while (refused-- > 0) run('redo', null);
-		undone = undoneBefore;
-	}
-
-	function redo(field: EventTarget) {
-		if (undone.at(-1) !== field) return;
-		isDone = false;
-		// It can be a change that was taken back in another page.
-		if (run('redo', field) && !isDone) run('undo', null);
-	}
-
-	/** Takes everything from before out of reach. The webview would put parts of the old text in the new one. */
-	function forgetWhenFilled(field: EventTarget) {
-		if (!texts.has(field) || texts.get(field) === textOf(field)) return;
-		while (run('undo', null));
-		undone = [];
-		texts.delete(field);
-	}
-
-	window.addEventListener(
-		'beforeinput',
-		(event) => {
-			const field = fieldOf(event);
-			if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') {
-				forgetWhenFilled(field);
-				undone = [];
-				return;
-			}
-			if (asked === undefined ? isUserElsewhere() : field !== asked) {
-				event.preventDefault();
-				undone = [];
-				return;
-			}
-			isDone = true;
-			if (event.inputType === 'historyUndo') undone.push(field);
-			else undone.pop();
-		},
-		{ capture: true }
-	);
-	window.addEventListener(
-		'input',
-		(event) => {
-			// The button that empties a search field sends one too, without a type and a change to undo.
-			if ((event as InputEvent).inputType) texts.set(fieldOf(event), textOf(fieldOf(event)));
-		},
-		{ capture: true }
-	);
-	window.addEventListener(
-		'keydown',
-		(event) => {
-			const command = commandOf(event);
-			const field = fieldOf(event);
-			if (!command || !isTextField(field)) return;
-			// After all listeners, as with the keys of the webview itself, so a page can keep the key.
-			setTimeout(() => {
-				if (event.defaultPrevented) return;
-				forgetWhenFilled(field);
-				if (command === 'undo') undo(field);
-				else redo(field);
-			});
-		},
-		{ capture: true }
-	);
+	listen('beforeinput', (field) => {
+		historyOf(field).before = contentOf(field);
+	});
+	listen('input', (field, event) => {
+		// Without a type it is from the page, or from the button that empties a search field.
+		const { inputType } = event as InputEvent;
+		if (inputType && !inputType.startsWith('history')) addChange(field, event as InputEvent);
+	});
+	listen('compositionend', (field) => {
+		const history = histories.get(field);
+		if (!history) return;
+		history.kind = '';
+		const last = history.steps.at(-1);
+		// The user stopped it halfway.
+		if (last && last.before.text === last.after.text) history.steps.pop();
+	});
+	listen('keydown', (field, event) => {
+		if (event.key === 'Enter' && field instanceof HTMLInputElement) sendChange(field);
+		const command = commandOf(event);
+		// After all listeners, as with the keys of the webview itself, so a page can keep the key.
+		if (command) setTimeout(() => event.defaultPrevented || run(command, field));
+	});
+	listen('change', (field) => {
+		historyOf(field).unsaved = false;
+	});
+	listen('blur', (field) => {
+		// Still the active element: the window lost the focus, not the field.
+		if (field !== document.activeElement) sendChange(field);
+	});
 }

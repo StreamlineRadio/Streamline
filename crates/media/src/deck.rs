@@ -188,7 +188,7 @@ pub struct DeckOutput {
     shared: Arc<Shared>,
     flushes_seen: u64,
     position: u64,
-    /// Frames of new audio still to fade in after a switch while playing.
+    /// Frames still to fade in, after a switch while playing or a `set_fade_in`.
     fade_in_left: usize,
 }
 
@@ -409,6 +409,12 @@ impl DeckOutput {
             self.flush(flush);
         }
         self.fade_in_left = 0;
+    }
+
+    /// Whether the next frames that it has fade in over 5 ms, like after a switch while playing. For
+    /// a song that goes on after a pause, which clicks otherwise.
+    pub fn set_fade_in(&mut self, fades_in: bool) {
+        self.fade_in_left = if fades_in { FADE_FRAMES } else { 0 };
     }
 
     /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; the caller fills
@@ -1961,6 +1967,33 @@ mod tests {
         let position = output.position() as usize;
         let read = output.read(&mut block[..2 * (256 - position)]);
         assert_eq!(block[..2 * read], start[2 * position..]);
+    }
+
+    #[test]
+    fn a_fade_in_starts_at_the_first_frame_there_is_and_goes_on_in_the_next_read() {
+        let (mut audio, ring) = RingBuffer::new(2 * 300);
+        let mut output = DeckOutput {
+            ring,
+            shared: Arc::default(),
+            flushes_seen: 0,
+            position: 1_000,
+            fade_in_left: 0,
+        };
+        let mut samples = [0.0; 2 * 300];
+        output.set_fade_in(true);
+        assert_eq!(output.read(&mut samples), 0);
+
+        for _ in 0..2 * 300 {
+            audio.push(1.0).unwrap();
+        }
+        let (first, rest) = samples.split_at_mut(2 * 100);
+        assert_eq!((output.read(first), output.read(rest)), (100, 200));
+
+        for (index, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let gain = (index + 1).min(FADE_FRAMES) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [gain; 2], "frame {index}");
+        }
+        assert_eq!(output.position(), 1_300);
     }
 
     #[test]

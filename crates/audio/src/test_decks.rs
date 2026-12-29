@@ -39,6 +39,11 @@ pub fn ramp_block(first_frame: u64) -> Block {
     block
 }
 
+/// The gain of the frame `index` frames into a song that goes on after a rest: it comes in over 5 ms.
+pub fn soft_start_gain(index: usize) -> f32 {
+    ((index + 1) as f32 / 240.0).min(1.0)
+}
+
 /// Writes a 48 kHz stereo 16-bit song of `frames` frames that decodes to `ramp_block`s exactly.
 pub fn ramp_song(directory: &Path, frames: u32) -> PathBuf {
     let path = directory.join(format!("ramp-{frames}.wav"));

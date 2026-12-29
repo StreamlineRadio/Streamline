@@ -1,0 +1,123 @@
+name: FFmpeg
+
+# The FFmpeg that Streamline ships to encode AAC, see tools/ffmpeg/README.md. The branch ruleset requires none of these
+# jobs, so a pull request that doesn't touch it never waits for them.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/ffmpeg/**'
+      - '.github/workflows/ffmpeg.yml'
+  pull_request:
+    paths:
+      - 'tools/ffmpeg/**'
+      - '.github/workflows/ffmpeg.yml'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# In a workflow that calls this one, github.workflow is the name of the caller. Without a name of its own this group
+# would then be the group of the caller, which GitHub sees as a deadlock.
+concurrency:
+  group: ffmpeg-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: FFmpeg (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu that the program has to run on. The build itself runs in a Debian 12 container.
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: windows
+            runner: ubuntu-24.04
+          - platform: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: ffmpeg
+          key: ffmpeg-${{ matrix.platform }}-${{ hashFiles('tools/ffmpeg/build.sh', 'tools/ffmpeg/compile.sh', 'tools/ffmpeg/Dockerfile', 'tools/ffmpeg/third-party.txt', 'tools/ffmpeg/ffmpeg-devel.asc') }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: tools/ffmpeg/build.sh ${{ matrix.platform }} ffmpeg
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      # On macOS this also runs the Intel program, through Rosetta. The Windows program is checked in a job of its own.
+      - name: Check the license, the encoding and the delay
+        if: matrix.platform != 'windows'
+        run: |
+          for checksum in ffmpeg/*.sha256; do
+            echo "== ${checksum%.sha256}"
+            node tools/ffmpeg/check.ts "${checksum%.sha256}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: streamline-ffmpeg-${{ matrix.platform }}
+          path: ffmpeg/
+          if-no-files-found: error
+
+  windows:
+    name: FFmpeg (check on Windows)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: streamline-ffmpeg-windows
+          path: ffmpeg
+
+      - run: sha256sum --check ./*.sha256
+        working-directory: ffmpeg
+
+      - name: Check the license, the encoding and the delay
+        run: node tools/ffmpeg/check.ts ffmpeg/streamline-ffmpeg-x86_64-pc-windows-msvc.exe
+
+  # What the LGPL asks us to offer next to the programs, and a real build for each thing that the build has to refuse.
+  source:
+    name: FFmpeg (source and refusals)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: tools/ffmpeg/build.sh source ffmpeg
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: streamline-ffmpeg-source
+          path: ffmpeg/
+          if-no-files-found: error
+
+      - run: tools/ffmpeg/compile.test.sh "$RUNNER_TEMP/ffmpeg-test"

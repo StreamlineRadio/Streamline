@@ -418,17 +418,19 @@ mod tests {
                     "{from} to {to} ms, {frame}: {step}"
                 );
             }
-            for frame in changed_at..frames.len() {
-                let expected = |milliseconds: u64| samples(frame - milliseconds as usize * 48);
-                if frame >= changed_at + 480 {
-                    assert_eq!(frames[frame], expected(to), "{from} to {to} ms");
-                } else {
-                    let progress = (frame - changed_at + 1) as f32 / 480.0;
-                    for channel in 0..CHANNELS {
-                        let faded = expected(from)[channel] * (1.0 - progress)
-                            + expected(to)[channel] * progress;
-                        assert!((frames[frame][channel] - faded).abs() < 1e-6, "{frame}");
-                    }
+            for (index, heard) in frames[changed_at..].iter().enumerate() {
+                let went_in = |milliseconds: u64| {
+                    let frame = changed_at + index - milliseconds as usize * 48;
+                    samples(frame)
+                };
+                if index >= 480 {
+                    assert_eq!(*heard, went_in(to), "{from} to {to} ms");
+                    continue;
+                }
+                let progress = (index + 1) as f32 / 480.0;
+                for ((heard, old), new) in heard.iter().zip(went_in(from)).zip(went_in(to)) {
+                    let faded = old * (1.0 - progress) + new * progress;
+                    assert!((heard - faded).abs() < 1e-6, "{from} to {to} ms, {index}");
                 }
             }
         }

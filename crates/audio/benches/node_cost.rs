@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
+use streamline_audio::delay::{DelayHandle, MOST_FEEDBACK};
+use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
+use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
 use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
@@ -160,6 +163,22 @@ fn main() {
     for agc in &gated_agcs[1..] {
         agc.set_gate_db(-20.0);
     }
+    let duckers: Vec<DuckerHandle> = (0..NODES).map(|_| DuckerHandle::default()).collect();
+    let ducker_chain = |has_source: bool| {
+        let mut voice = None;
+        chain(|builder, index| {
+            let node = builder.add(duckers[index as usize].node());
+            if has_source {
+                let voice = *voice.get_or_insert_with(|| builder.add(Noise::new()));
+                builder.connect_sidechain(voice, node, SIDECHAIN);
+            }
+            node
+        })
+    };
+    let eqs: Vec<EqHandle> = (0..NODES).map(|_| EqHandle::default()).collect();
+    let eq_chain = || chain(|builder, index| builder.add(eqs[index as usize].node()));
+    let delays: Vec<DelayHandle> = (0..NODES).map(|_| DelayHandle::default()).collect();
+    let delay_chain = || chain(|builder, index| builder.add(delays[index as usize].node()));
     let key = LiveKey::new(0.0);
     let cases = [
         (
@@ -211,6 +230,35 @@ fn main() {
             block_time(agc_chain(&agcs_on_the_move), |block| {
                 for agc in &agcs_on_the_move {
                     agc.set_target_db(if block % 2 == 0 { -24.0 } else { -12.0 });
+                }
+            }),
+        ),
+        (
+            "ducker without a source",
+            timeline_block_time(ducker_chain(false), |_, _| {}),
+        ),
+        (
+            "ducker that hears noise",
+            timeline_block_time(ducker_chain(true), |_, _| {}),
+        ),
+        ("eq at rest", timeline_block_time(eq_chain(), |_, _| {})),
+        (
+            "eq, all bands always in a ramp",
+            timeline_block_time(eq_chain(), |_, block| {
+                for eq in &eqs {
+                    for band in [Band::Low, Band::Mid, Band::High] {
+                        eq.set_gain_db(band, if block % 2 == 0 { -0.1 } else { 0.0 });
+                    }
+                }
+            }),
+        ),
+        ("delay", timeline_block_time(delay_chain(), |_, _| {})),
+        (
+            "delay with feedback, always in a fade to a new time",
+            timeline_block_time(delay_chain(), |_, block| {
+                for delay in &delays {
+                    delay.set_feedback(MOST_FEEDBACK);
+                    delay.set_time(Duration::from_millis(250 + u64::from(block % 2)));
                 }
             }),
         ),

@@ -10,7 +10,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use crate::graph::Node;
 use crate::live_key::LiveKey;
 use crate::parameter::{Parameter, ParameterHandle};
-use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
+use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
 /// The inputs of the node. The sound goes to the first one with `GraphBuilder::connect`, and what
 /// it listens to goes to the other one with `GraphBuilder::connect_sidechain`.
@@ -203,6 +203,7 @@ impl Node for Ducker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CHANNELS;
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, GraphError, swap_channel};
     use crate::scheduler::{Timeline, timeline};

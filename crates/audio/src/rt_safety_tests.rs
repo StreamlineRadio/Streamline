@@ -18,7 +18,10 @@ use crate::block_ring::block_ring;
 use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
 use crate::collector::uncollected;
 use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
+use crate::delay::DelayHandle;
+use crate::ducker::{DuckerHandle, SIDECHAIN};
 use crate::engine::{Clock, Engine};
+use crate::eq::{Band, EqHandle};
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
 use crate::levels::level_ring;
@@ -307,6 +310,63 @@ fn an_agc_does_not_allocate_also_when_it_changes_and_goes_on_in_a_new_graph() {
         0
     );
     assert!((gain_db.get() + 24.0).abs() < 0.1, "{}", gain_db.get());
+}
+
+#[test]
+fn a_ducker_an_eq_and_a_delay_do_not_allocate_also_when_they_change_and_go_on_in_a_new_graph() {
+    let (ducker, eq, delay) = (
+        DuckerHandle::default(),
+        EqHandle::default(),
+        DelayHandle::default(),
+    );
+    let voice = GainHandle::default();
+    let effects_graph = || {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.5));
+        let voice_node = builder.add(voice.node());
+        let ducker_node = builder.add(ducker.node());
+        let eq_node = builder.add(eq.node());
+        let output_node = builder.add(delay.node());
+        builder.connect(source, voice_node);
+        builder.connect(source, ducker_node);
+        builder.connect_sidechain(voice_node, ducker_node, SIDECHAIN);
+        builder.connect(ducker_node, eq_node);
+        builder.connect(eq_node, output_node);
+        builder.compile(output_node).unwrap()
+    };
+    let mut current = Box::new(effects_graph());
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(effects_graph());
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    let gain_reduction_db = ducker.gain_reduction_db();
+
+    assert_eq!(
+        allocations_in(|| {
+            for _ in 0..100 {
+                timeline.render(&mut current);
+            }
+            assert!((gain_reduction_db.get() + 12.0).abs() < 0.1);
+            voice.set_gain_db(f32::NEG_INFINITY);
+            ducker.set_threshold_db(-20.0);
+            ducker.set_depth_db(-6.0);
+            ducker.set_attack(Duration::from_millis(50));
+            ducker.set_hold(Duration::from_millis(100));
+            ducker.set_release(Duration::from_millis(100));
+            for band in [Band::Low, Band::Mid, Band::High] {
+                eq.set_gain_db(band, 6.0);
+            }
+            delay.set_time(Duration::from_secs(2));
+            delay.set_feedback(0.9);
+            timeline.render(&mut current);
+            receiver.swap_in(&mut current);
+            for _ in 0..500 {
+                timeline.render(&mut current);
+            }
+        }),
+        0
+    );
+    assert_eq!(gain_reduction_db.get(), 0.0);
+    assert!(current.output()[0][0] > 0.5);
 }
 
 #[test]

@@ -48,7 +48,7 @@ pub struct UndoneSongs {
     /// The lists that songs were taken out of: the one they had moved to, or those they were added
     /// to.
     pub left_folder_ids: Vec<String>,
-    /// How many songs of an add stay, because a module added them too.
+    /// How many songs of an add stay, because another add has them too.
     pub staying_songs: usize,
     /// The names of the folders that an add made and that stay, because something else was added to
     /// them.
@@ -159,8 +159,8 @@ impl Library {
     /// when it still runs. The songs that it brought leave the library, as
     /// [`Library::remove_from_library`] does it, and a song that was there before only leaves the folder
     /// that the add put it in. The folders that the add made go too. What a module added too stays, and
-    /// so does a folder that something else is in by now. When this fails halfway, the rest can still be
-    /// undone.
+    /// so does what a later add of the user has too that still runs, and a folder that something else is
+    /// in by now. When this fails halfway, the rest can still be undone.
     pub fn undo_songs(&self) -> Result<UndoneSongs, Error> {
         let mut changes = self.shared.changes();
         if let Some(add) = changes.add_undo.clone() {

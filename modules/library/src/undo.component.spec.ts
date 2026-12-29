@@ -59,8 +59,8 @@ describe('"Undo" of the last change to the songs of a list', () => {
 	});
 
 	it.each<[string, Partial<UndoneSongs>, string[]]>([
-		['one song', { stayingSongs: 1 }, ['1 song stays, because a module added it too.']],
-		['songs', { stayingSongs: 1200 }, ['1,200 songs stay, because a module added them too.']],
+		['one song', { stayingSongs: 1 }, ['1 song stays, because it was added again.']],
+		['songs', { stayingSongs: 1200 }, ['1,200 songs stay, because they were added again.']],
 		[
 			'a folder',
 			{ stayingFolders: ['Show'] },
@@ -70,7 +70,7 @@ describe('"Undo" of the last change to the songs of a list', () => {
 			'songs and folders',
 			{ stayingSongs: 2, stayingFolders: ['Show', 'Live', 'Old', 'New', 'News'] },
 			[
-				'2 songs stay, because a module added them too.',
+				'2 songs stay, because they were added again.',
 				'Show, Live, Old and 2 more stay, because something else was added to them.'
 			]
 		]

@@ -1014,11 +1014,11 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
             }
         }
         let destination = destinations.list_for(file)?;
-        if import.by_module {
+        if in_library {
             let folder_id = destination
                 .as_ref()
                 .map_or(ALL_MEDIA, |list| &list.folder_id);
-            undoable_adds::note_wanted(conn, folder_id, &file.song_id)?;
+            undoable_adds::note_wanted(conn, import.id, folder_id, &file.song_id)?;
         }
         match destination {
             Some(Destination {

@@ -1093,7 +1093,7 @@ export type LibraryUndoneSongs = {
 	 *  to.
 	 */
 	leftFolderIds: string[],
-	/**  How many songs of an add stay, because a module added them too. */
+	/**  How many songs of an add stay, because another add has them too. */
 	stayingSongs: number,
 	/**
 	 *  The names of the folders that an add made and that stay, because something else was added to

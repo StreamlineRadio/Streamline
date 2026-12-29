@@ -126,7 +126,7 @@ pub struct LibraryUndoneSongs {
     /// The lists that songs were taken out of: the one they had moved to, or those they were added
     /// to.
     left_folder_ids: Vec<String>,
-    /// How many songs of an add stay, because a module added them too.
+    /// How many songs of an add stay, because another add has them too.
     staying_songs: u32,
     /// The names of the folders that an add made and that stay, because something else was added to
     /// them.

@@ -206,8 +206,8 @@
 			"declarations": ["input count", "input total", "local countPlural = count: plural"],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "1 song stays, because a module added it too.",
-				"countPlural=*": "{total} songs stay, because a module added them too."
+				"countPlural=one": "1 song stays, because it was added again.",
+				"countPlural=*": "{total} songs stay, because they were added again."
 			}
 		}
 	],

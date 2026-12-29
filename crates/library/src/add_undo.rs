@@ -44,6 +44,7 @@ impl Library {
     ) -> Result<UndoneSongs, Error> {
         let import_id = undo.import_id;
         let was_running = self.shared.change_in(changes, move |conn| {
+            undoable_adds::forget_ended(conn, import_id)?;
             Ok(Changed::lists(
                 pending_imports::delete(conn, import_id)?,
                 Vec::new(),
@@ -125,7 +126,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
 
     use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
     use serde_json::{Value, json};
@@ -633,6 +635,127 @@ mod tests {
         assert_eq!(test.paths_of(ALL_MEDIA), Vec::<String>::new());
     }
 
+    /// Holds up the next add after its first batch, until the sender is dropped.
+    struct HeldAdd {
+        first_batch_queued: mpsc::Receiver<()>,
+        _release: mpsc::Sender<()>,
+    }
+
+    fn hold_after_first_batch(test: &TestLibrary) -> HeldAdd {
+        let (queued, first_batch_queued) = mpsc::channel();
+        let (release, wait_for_release) = mpsc::channel::<()>();
+        let looked_up = AtomicUsize::new(0);
+        test.library
+            .shared
+            .reader()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "songs",
+                        column_name: "file_mtime",
+                    }
+                ) && looked_up.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    queued.send(()).unwrap();
+                    let _ = wait_for_release.recv();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        HeldAdd {
+            first_batch_queued,
+            _release: release,
+        }
+    }
+
+    #[test]
+    fn songs_that_an_add_of_the_user_found_there_stay_while_it_still_runs() {
+        let test = TestLibrary::new();
+        let batch: Vec<String> = (0..ONE_BATCH)
+            .map(|number| test.create(&format!("a/{number:04}.mp3"), b"audio"))
+            .collect();
+        let others = create_files(&test, &["b.mp3", "c.mp3"]);
+        import(&test, ALL_MEDIA, &["a", "c.mp3"]);
+        // This one is over and brought nothing, so it doesn't count.
+        import(&test, ALL_MEDIA, &["c.mp3"]);
+        let held = hold_after_first_batch(&test);
+        let subscription = test.subscribe();
+        test.library
+            .import(test.request(ALL_MEDIA, &["a", "b.mp3"]))
+            .unwrap();
+        held.first_batch_queued.recv().unwrap();
+        test.write(|_| Ok(()));
+        assert_eq!(undoable(&test), json!("import"));
+
+        let undone = test.library.undo_songs().unwrap();
+
+        assert_eq!(undone.staying_songs, ONE_BATCH as usize);
+        assert_eq!(test.paths_of(ALL_MEDIA), batch);
+        assert_nothing_to_undo(&test);
+        drop(held);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(
+            test.paths_of(ALL_MEDIA),
+            [&batch[..], &others[..1]].concat()
+        );
+        undo_all(&test);
+        assert_eq!(test.paths_of(ALL_MEDIA), batch);
+    }
+
+    #[test]
+    fn songs_that_an_add_found_there_stay_when_it_ends_just_before_the_undo() {
+        let test = TestLibrary::new();
+        let files = create_files(&test, &["a.mp3", "b.mp3"]);
+        import(&test, ALL_MEDIA, &["a.mp3"]);
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        test.library
+            .import(test.request(ALL_MEDIA, &["a.mp3", "b.mp3"]))
+            .unwrap();
+        // The undo has its turn before the library counts what the add wrote.
+        let mut changes = test.library.shared.changes();
+        drop(busy);
+        while !pending_imports::list(&test.reader).unwrap().is_empty() {
+            thread::yield_now();
+        }
+
+        let undo = changes.add_undo.clone().unwrap();
+        let undone = test.library.undo_add(&mut changes, &undo).unwrap();
+
+        drop(changes);
+        test.wait_until_imports_done(&subscription);
+        assert_eq!(undone.staying_songs, 1);
+        assert_eq!(test.paths_of(ALL_MEDIA), files);
+        undo_all(&test);
+        assert_eq!(test.paths_of(ALL_MEDIA), files[..1]);
+    }
+
+    #[test]
+    fn an_add_that_begins_while_a_large_undo_runs_has_all_its_songs_after_it() {
+        let test = TestLibrary::new();
+        for number in 0..TOO_MANY_FOR_ONE_WRITE {
+            test.create(&format!("many/{number:04}.mp3"), b"audio");
+        }
+        import(&test, ALL_MEDIA, &["many"]);
+        let busy = test.read_gate.deck_busy();
+        let subscription = test.subscribe();
+        test.library
+            .import(test.request(ALL_MEDIA, &["many"]))
+            .unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| test.library.undo_songs().unwrap());
+            while test.library.shared.changes.try_lock().is_ok() {
+                thread::yield_now();
+            }
+            drop(busy);
+        });
+        test.wait_until_imports_done(&subscription);
+
+        assert_eq!(test.paths_of(ALL_MEDIA).len(), TOO_MANY_FOR_ONE_WRITE);
+    }
+
     #[test]
     fn an_add_of_a_module_is_never_offered_and_leaves_the_undo_alone() {
         let test = TestLibrary::new();
@@ -803,6 +926,23 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_a_module_added_too_stays_when_another_one_was_located_at_its_file() {
+        let test = TestLibrary::new();
+        create_files(&test, &["a.mp3", "b.mp3"]);
+        import(&test, ALL_MEDIA, &["a.mp3", "b.mp3"]);
+        import_by_module(&test, ALL_MEDIA, &["b.mp3"]);
+        let a = test.song(&test.path("a.mp3")).unwrap().id;
+        fs::remove_file(test.path("a.mp3")).unwrap();
+
+        test.library.locate(&a, &test.path("b.mp3")).unwrap();
+        assert_eq!(test.paths_of(ALL_MEDIA), [test.path("b.mp3")]);
+        let undone = test.library.undo_songs().unwrap();
+
+        assert_eq!(undone.staying_songs, 1);
+        assert_eq!(test.paths_of(ALL_MEDIA), [test.path("b.mp3")]);
+    }
+
+    #[test]
     fn songs_leave_the_folder_that_theirs_merged_into() {
         let test = TestLibrary::new();
         create_files(&test, &["Show/a.mp3", "Show/Live/b.mp3", "Later/c.mp3"]);
@@ -829,6 +969,22 @@ mod tests {
         undo_all(&test);
 
         assert_eq!(tree(&test), ["Old"]);
+    }
+
+    #[test]
+    fn a_song_that_a_module_added_too_stays_in_the_folder_that_theirs_merged_into() {
+        let test = TestLibrary::new();
+        create_files(&test, &["Show/a.mp3", "Show/b.mp3"]);
+        let old = create_folder(&test, None, "Old");
+        import_folders(&test, ALL_MEDIA, &["Show"]);
+        let show = folder_id(&test, "Show");
+        import_by_module(&test, &show, &["Show/a.mp3"]);
+
+        test.library.rename_folder(&show, "Old", Merge).unwrap();
+        let undone = test.library.undo_songs().unwrap();
+
+        assert_eq!(undone.staying_songs, 1);
+        assert_eq!(test.paths_of(&old), [test.path("Show/a.mp3")]);
     }
 
     #[test]

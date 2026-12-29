@@ -206,8 +206,8 @@
 			"declarations": ["input count", "input total", "local countPlural = count: plural"],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "1 nummer blijft staan, want een module heeft het ook toegevoegd.",
-				"countPlural=*": "{total} nummers blijven staan, want een module heeft ze ook toegevoegd."
+				"countPlural=one": "1 nummer blijft staan, want het is nog een keer toegevoegd.",
+				"countPlural=*": "{total} nummers blijven staan, want ze zijn nog een keer toegevoegd."
 			}
 		}
 	],

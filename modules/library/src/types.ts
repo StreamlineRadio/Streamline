@@ -111,7 +111,7 @@ export interface UndoneSongs {
 	missing: number;
 	/** The lists that songs were taken out of: the one they had moved to, or those they were added to. */
 	leftFolderIds: string[];
-	/** How many songs of an add stay, because a module added them too. */
+	/** How many songs of an add stay, because another add has them too. */
 	stayingSongs: number;
 	/** The names of the folders that an add made and that stay, because something else was added to them. */
 	stayingFolders: string[];

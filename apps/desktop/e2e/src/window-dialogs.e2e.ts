@@ -423,7 +423,8 @@ describe('a dialog of a module window, in the real app', () => {
 		assert.ok(Math.abs(dragged.x - (start.x + 500)) <= 2, `from ${start.x} to ${dragged.x}`);
 		const overLibrary = { x: dragged.x + dragged.width / 2, y: dragged.y + 80 };
 		const library = await placeOf('[data-window-id="library"]');
-		await app.ui.clickAt({ x: library.x + library.width - 40, y: library.y + library.height - 20 });
+		// Below the songs: under the list is "Undo", which would take them out again.
+		await app.ui.clickAt({ x: library.x + library.width - 40, y: library.y + library.height - 60 });
 		assert.equal(await hasFocus(ENCODER_DIALOG), false);
 		assert.equal(await showsAt(ENCODER_DIALOG, overLibrary), true);
 

@@ -20,7 +20,9 @@ workspace = true
 [dependencies]
 audioadapter-buffers = "5.2.0"
 ebur128 = "0.1.11"
-lofty = "0.26"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Without compressed ID3v2 frames.
+lofty = { version = "0.26", default-features = false }
 rtrb = "0.4.1"
 rubato = "5.1"
 streamline-core = { path = "../core" }
@@ -63,5 +65,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.
 assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+flate2 = "1"
 http = "1"
 peak_alloc = "0.3"

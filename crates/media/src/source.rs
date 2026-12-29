@@ -5,8 +5,9 @@ use std::time::Duration;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
-use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::probe::{Hint, Probe};
 use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
@@ -19,6 +20,9 @@ use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 use crate::end_tags::without_end_tags;
 use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
+use crate::skipped_tag::SkippedTag;
+use crate::tag_pictures::without_pictures;
+use crate::vorbis_header::has_normal_codebooks;
 use crate::{LoadError, SeekMode};
 
 /// Packets in a row that may fail to decode before the rest of the file counts as corrupt. A
@@ -222,6 +226,10 @@ impl Source {
             (0, 0)
         };
         let output_gain = opus_header.as_ref().map_or(1.0, |header| header.gain);
+        let headers = codec_params.extra_data.as_deref().unwrap_or_default();
+        if codec_params.codec == CODEC_ID_VORBIS && !has_normal_codebooks(headers) {
+            return Err(LoadError::Corrupt);
+        }
         let decoder = codecs()
             .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
             .map_err(packet_error)?;
@@ -596,6 +604,17 @@ fn codecs() -> &'static CodecRegistry {
     &CODECS
 }
 
+/// Symphonia's readers, which pass over ID3v2 tags.
+fn formats() -> &'static Probe {
+    static FORMATS: LazyLock<Probe> = LazyLock::new(|| {
+        let mut probe = Probe::new();
+        probe.register_metadata_at_tier::<SkippedTag<'_>>(Tier::Preferred);
+        symphonia::default::register_enabled_formats(&mut probe);
+        probe
+    });
+    &FORMATS
+}
+
 fn probe(
     stream: MediaSourceStream<'static>,
     extension: Option<&str>,
@@ -604,7 +623,7 @@ fn probe(
     if let Some(extension) = extension {
         hint.with_extension(extension);
     }
-    symphonia::default::get_probe()
+    formats()
         .probe(
             &hint,
             stream,
@@ -614,8 +633,8 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream, with a check that it has bytes. A FLAC file ends where a tag at its end
-/// starts.
+/// A file's media stream without the pictures in its tags, with a check that it has bytes. A FLAC
+/// file ends where a tag at its end starts.
 fn start_reading(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
@@ -629,6 +648,7 @@ fn start_reading(
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
         media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
     }
+    media = without_pictures(media).map_err(|err| LoadError::Io(err.kind()))?;
     let read_error = ReadError::default();
     let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     let mut start = Vec::new();
@@ -792,6 +812,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_seek_that_the_bytes_of_the_file_ask_for_in_vain_is_not_a_read_error() {
+        let read_error = ReadError::default();
+        let mut media = read_error.watch(Box::new(Cursor::new(vec![0; 10])));
+
+        assert!(media.seek(SeekFrom::Current(-1)).is_err());
+
+        assert_eq!(read_error.first(), None);
+    }
 
     /// More packets than any of the 3 s fixtures has, even with the damage in them.
     const MAX_PACKETS: usize = 100_000;

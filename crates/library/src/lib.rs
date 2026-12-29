@@ -16,6 +16,7 @@ use streamline_plugin_api::interfaces;
 use tokio::sync::oneshot;
 
 mod analyzer;
+mod cover_turns;
 mod entries;
 mod files;
 mod folder_undo;
@@ -831,6 +832,7 @@ mod testing {
                 peaks_key: None,
                 analyzed_at: None,
                 analysis_failed_key: None,
+                artwork_key: None,
             };
             self.write(move |conn| songs::upsert(conn, &song));
         }

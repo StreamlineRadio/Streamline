@@ -3057,7 +3057,6 @@ checksum = "2250c05c4266e8c4cae84aa40a4cb278d6b87f9929e2eefea18277a66115fb95"
 dependencies = [
  "byteorder",
  "data-encoding",
- "flate2",
  "lofty_attr",
  "log",
  "ogg_pager",
@@ -5610,7 +5609,9 @@ dependencies = [
  "assert_no_alloc",
  "audioadapter-buffers",
  "ebur128",
+ "flate2",
  "http",
+ "image",
  "libc",
  "lofty",
  "peak_alloc",

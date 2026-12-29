@@ -1,5 +1,5 @@
-//! Builds the logic of the test modules and of the hello-module of the SDK as WASM components, like a
-//! plugin author would.
+//! Builds the logic of the test modules and of the examples of the SDK as WASM components, like a plugin
+//! author would.
 
 use std::env;
 use std::path::PathBuf;
@@ -7,6 +7,7 @@ use std::process::Command;
 
 const TARGET: &str = "wasm32-wasip2";
 const HELLO_MODULE: &str = "../../sdk/examples/hello-module";
+const SONG_LIST: &str = "../../sdk/examples/song-list";
 
 /// The folder of each test module, with the variable that says where its component is.
 const MODULES: [(&str, &str); 7] = [
@@ -27,6 +28,7 @@ fn main() {
         build(module, &format!("streamline_test_{module}"), variable);
     }
     build(HELLO_MODULE, "hello_module", "HELLO_MODULE_WASM");
+    build(SONG_LIST, "song_list", "SONG_LIST_WASM");
 }
 
 /// Puts the path of the component in the variable.

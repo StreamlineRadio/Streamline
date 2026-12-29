@@ -3,6 +3,7 @@
 //! The text is a field of the line, in quotes and with its line breaks and quotes written out. So
 //! whatever is in there, it can't look like the line of another module or like one of the app.
 
+use std::fmt::Display;
 use std::mem;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use crate::allowance::Allowance;
 use crate::host_api::streamline::host::log::Level;
 use crate::log_budget::LogBudget;
 use crate::logic::InstanceState;
+use crate::one_line::one_line;
 
 const LOG: &str = "streamline:host/log@1.0.0";
 
@@ -73,9 +75,18 @@ impl ModuleLog {
     /// Says what the module does wrong. Only the first time, because the limits on what it says
     /// itself don't count here, and it can go wrong as often as it likes.
     pub(crate) fn warn_once(&mut self, warning: &'static str) {
+        self.warn(warning, None);
+    }
+
+    /// The same for something that isn't up to the module.
+    pub(crate) fn warn_once_because(&mut self, warning: &'static str, reason: impl Display) {
+        self.warn(warning, Some(one_line(reason)));
+    }
+
+    fn warn(&mut self, warning: &'static str, reason: Option<String>) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);
-            tracing::warn!(module = %self.module, instance = self.instance, "{warning}");
+            tracing::warn!(module = %self.module, instance = self.instance, reason, "{warning}");
         }
     }
 

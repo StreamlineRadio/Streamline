@@ -5213,6 +5213,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "song-list"
+version = "1.0.0"
+dependencies = [
+ "streamline-sdk",
+]
+
+[[package]]
 name = "soup3"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5540,6 +5547,7 @@ dependencies = [
  "streamline-core",
  "streamline-plugin-api",
  "streamline-plugin-host",
+ "streamline-test-module",
  "tempfile",
  "tokio",
  "zip",
@@ -5552,6 +5560,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cpu-time",
+ "dirs",
  "flate2",
  "http",
  "http-body-util",

@@ -308,6 +308,13 @@ Requests over HTTP and HTTPS are in host API 1.2 too (#948), as `streamline:host
 - An error has a kind and a text. The text has the name and the port of the server and never the rest of the address, because a module puts it in the log and an address can have a password or a key in it.
 - This adds 0.5 MB to the stripped app on Linux.
 
+The folders of the user and of a plugin itself are in host API 1.2 as well (#949), as `streamline:host/folders`.
+
+- A module sees no environment, so it can't know where the home folder is. WASI has a list of folders that a module may use, but no way to say which one has the music. So it is an interface of ours, with a function for each folder. Another folder can be a new function later.
+- The host gives a path as the system writes it, and the SDK makes a `/` of every `\` on Windows. `std` in a module only splits at `/`. What the app itself gives, such as the path of a song, stays as it is, because a page shows that to the user.
+- The own folder is `plugin-data/<id>` in the data folder of the app. An id can only be one name of a folder. The host makes the folder when the module asks for it, in a file call. A link in its place could point to the folder of another plugin, so that is deleted and a real folder comes there.
+- The transaction that removes a plugin also writes down that its folder has to go. After that the installer deletes it, and only then forgets about it. The app can crash in between, and Windows keeps a folder with an open file in it. So the next start tries what is still written down. Installing the same plugin tries it too, and fails when the old folder can't go. Otherwise the new one would find what the user wanted to be gone, or lose its own files at a later start.
+
 ## Consequences
 
 - PKG-03 (macOS entitlements): on macOS x64 wasmtime needs no JIT entitlement under the hardened runtime. Apple Silicon is not measured, because no `macos-latest` runner picked the probe up in two tries. Until it is, plan for `com.apple.security.cs.allow-unsigned-executable-memory` on arm64, since wasmtime doesn't use `MAP_JIT`, and run `macos-hardened-runtime.sh` on an arm64 Mac before PKG-03 lands. If `allow-jit` or no entitlement turns out to be enough there, use that instead. Running modules on Pulley avoids the entitlement entirely, at 13 to 51 times slower compute.

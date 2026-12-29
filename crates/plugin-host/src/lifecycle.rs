@@ -30,6 +30,7 @@ use wasmtime::component::Linker;
 
 use crate::compiler::{Attempt, Line, Place};
 use crate::description::broken_interfaces;
+use crate::folders::DeleteError;
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -38,9 +39,9 @@ use crate::runtime::Ended;
 use crate::settings_form::SettingsForm;
 use crate::switches::{self, Switch};
 use crate::{
-    Bundled, CallError, CompileCache, CompileProgram, Crash, Description, InstanceState, Limits,
-    LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles, UnpackCache,
-    module_texts,
+    Bundled, CallError, CompileCache, CompileProgram, Crash, Description, Folders, InstanceState,
+    Limits, LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles, UnpackCache,
+    folders, module_texts,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
@@ -265,6 +266,8 @@ pub struct LifecycleParts {
     pub db_writer: Arc<Writer>,
     /// The language of the app, such as `nl`, for as long as it runs.
     pub language: String,
+    /// What the modules get when they ask for a folder.
+    pub folders: Arc<Folders>,
     pub host_functions: Arc<HostFunctions>,
 }
 
@@ -630,8 +633,9 @@ impl ModuleLifecycle {
     }
 
     /// Stops a plugin, which isn't installed any more, and forgets what it stored unless `keeps_data`
-    /// says to keep it. Its windows stay where they are and say that it isn't installed. Waits for the
-    /// database, and changes nothing when that fails.
+    /// says to keep it. [`delete_own_folder`](Self::delete_own_folder) is for its own folder after that. Its
+    /// windows stay where they are and say that it isn't installed. Waits for the database, and changes
+    /// nothing when that fails.
     pub(crate) fn remove(
         self: &Arc<Self>,
         module_id: &str,
@@ -653,6 +657,7 @@ impl ModuleLifecycle {
                 module_storage::remove_all(conn, &id)?;
                 module_instances::forget_settings(conn, &id)?;
                 window_defaults::forget(conn, &id)?;
+                folders::delete_later(conn, &id)?;
             }
             Ok(())
         });
@@ -666,6 +671,14 @@ impl ModuleLifecycle {
         drop(state);
         self.forget_the_code_of_gone_plugins();
         Ok(())
+    }
+
+    /// Deletes the own folder of a plugin that was removed with what it stored. Waits for the disk and
+    /// the database.
+    pub(crate) fn delete_own_folder(&self, module_id: &ModuleId) -> Result<(), DeleteError> {
+        self.parts
+            .folders
+            .delete_own(module_id, &self.parts.db_writer)
     }
 
     /// Whether the package with this SHA-256 is that of a plugin.
@@ -1275,6 +1288,7 @@ impl ModuleLifecycle {
             texts,
         } = self.reader.read(package).await?;
         self.remember_name(module_id.as_str(), manifest.name.by_language());
+        let folders = Arc::clone(&self.parts.folders);
         let host_functions = Arc::clone(&self.parts.host_functions);
         // On a busy computer a module can take too long that is fine at another moment. Nothing
         // shows that one without a window isn't there, so nobody would ask for it.
@@ -1294,6 +1308,7 @@ impl ModuleLifecycle {
                 attempt,
                 move |linker| {
                     module_texts::link(linker, Arc::new(texts))?;
+                    folders::link(linker, folders)?;
                     host_functions(linker)
                 },
             )
@@ -1737,6 +1752,7 @@ mod tests {
                 tasks: tasks.handle().clone(),
                 db_writer: Arc::new(writer),
                 language: "en".to_owned(),
+                folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
                 host_functions: peer_gate(&gate, &at_gate, waits_at_start),
             };
             let conn = streamline_db::open(&database).unwrap();

@@ -18,6 +18,7 @@ use streamline_plugin_api::ModuleId;
 use tempfile::TempPath;
 
 use crate::discovery::EXTENSION;
+use crate::folders::{self, DeleteError};
 use crate::lifecycle::{InstalledPackage, RemoveError, UpdateError};
 use crate::names::Name;
 use crate::unpack_cache::{entries_of, rename};
@@ -63,6 +64,15 @@ impl From<PackageError> for InstallError {
         match err {
             PackageError::Unpack(err) => InstallError::Save(err),
             err => InstallError::Package(err),
+        }
+    }
+}
+
+impl From<DeleteError> for InstallError {
+    fn from(err: DeleteError) -> Self {
+        match err {
+            DeleteError::Database(err) => InstallError::Database(err),
+            DeleteError::Folder { .. } => InstallError::Save(io::Error::other(err)),
         }
     }
 }
@@ -175,6 +185,11 @@ impl Installer {
     pub fn install(&self, package: &Package, source: PluginSource) -> Result<(), InstallError> {
         let _changing = lock(&self.changing);
         let replaced = self.compare(package)?.map(|(row, _)| row);
+        let module_id = &package.manifest().id;
+        if self.folders_to_delete()?.contains(module_id) {
+            // Or it would find what the user wanted to be gone.
+            self.lifecycle.delete_own_folder(module_id)?;
+        }
         let outcome = self.put_in_place(package, source, replaced);
         // The copy of the version that is gone, or this one when it isn't installed.
         self.try_to_remove_unused();
@@ -226,8 +241,8 @@ impl Installer {
             })
     }
 
-    /// Removes a plugin, and what it stored unless `keeps_data` says to keep that. A window of it says
-    /// that it isn't installed, until it is again.
+    /// Removes a plugin, and what it stored and its own folder unless `keeps_data` says to keep those. A
+    /// window of it says that it isn't installed, until it is again.
     pub fn remove(&self, module_id: &str, keeps_data: bool) -> Result<(), RemoveError> {
         let _changing = lock(&self.changing);
         self.lifecycle.remove(module_id, keeps_data)?;
@@ -250,6 +265,11 @@ impl Installer {
     }
 
     fn remove_what_nobody_uses(&self) -> Result<(), InstallError> {
+        for module_id in self.folders_to_delete()? {
+            if let Err(err) = self.lifecycle.delete_own_folder(&module_id) {
+                tracing::warn!(%module_id, %err, "the folder of a plugin that was removed is still there");
+            }
+        }
         let rows = plugins::list(&lock(&self.database))?;
         for entry in entries_of(&self.folder).map_err(InstallError::Save)? {
             let entry = entry.map_err(InstallError::Save)?;
@@ -264,6 +284,11 @@ impl Installer {
         self.unpack_cache
             .keep_only(|sha256| self.lifecycle.uses(sha256))
             .map_err(InstallError::Save)
+    }
+
+    /// Lets go of the database, because deleting a folder can take long.
+    fn folders_to_delete(&self) -> Result<Vec<ModuleId>, streamline_db::Error> {
+        folders::to_delete(&lock(&self.database))
     }
 
     /// The copy goes away again when it is dropped before it has its own name.
@@ -332,8 +357,8 @@ mod tests {
     use super::*;
     use crate::test_package::{file, package, stored_file};
     use crate::{
-        Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, ModuleWindow, Modules,
-        test_hooks,
+        Bundled, CompileCache, Folders, LifecycleParts, MODULE_INTERFACE, ModuleUis, ModuleWindow,
+        Modules, test_hooks,
     };
 
     const LOGGER: &str = "com.alice.logger";
@@ -386,6 +411,7 @@ mod tests {
                     tasks: tasks.handle().clone(),
                     db_writer: Arc::new(writer),
                     language: "en".to_owned(),
+                    folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
                     host_functions: Arc::new(|_| Ok(())),
                 },
                 &conn,
@@ -478,6 +504,28 @@ mod tests {
             };
             let names = found.map(|entry| entry.unwrap().file_name().into_string().unwrap());
             names.collect()
+        }
+
+        /// A file in the own folder of a plugin.
+        fn own_file(&self, id: &str) -> PathBuf {
+            self.folder
+                .path()
+                .join("plugin-data")
+                .join(id)
+                .join("a.txt")
+        }
+
+        /// As a plugin does with `folders::own()`.
+        fn write_own_file(&self, id: &str, text: &str) {
+            let file = self.own_file(id);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+
+        /// The folders in the database that have to go.
+        fn folders_to_delete(&self) -> Vec<String> {
+            let rows = settings::list_with_prefix(&self.database(), "moduleFolderToDelete.");
+            rows.unwrap().into_iter().map(|(key, _)| key).collect()
         }
 
         fn rows(&self) -> Vec<Plugin> {
@@ -997,8 +1045,176 @@ mod tests {
     }
 
     #[test]
+    fn the_own_folder_of_a_plugin_stays_after_an_update() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.write_own_file(LOGGER, "kept");
+
+        rig.install(plugin(LOGGER, "2.0.0", STARTS)).unwrap();
+        assert_eq!(fs::read_to_string(rig.own_file(LOGGER)).unwrap(), "kept");
+        let refused = rig.install(plugin(LOGGER, "3.0.0", TRAPS_AT_START));
+        assert!(refused.is_err());
+
+        let rig = rig.restart();
+        rig.installer.remove_unused().unwrap();
+        assert_eq!(fs::read_to_string(rig.own_file(LOGGER)).unwrap(), "kept");
+    }
+
+    #[test]
+    fn the_own_folder_of_a_removed_plugin_is_kept_or_goes_as_the_user_chose() {
+        for keeps_data in [true, false] {
+            let rig = Rig::new();
+            rig.install(logger()).unwrap();
+            // The start of the other id is the whole id of this one.
+            let other = format!("{LOGGER}-too");
+            rig.write_own_file(LOGGER, "of the logger");
+            rig.write_own_file(&other, "of another plugin");
+
+            rig.installer.remove(LOGGER, keeps_data).unwrap();
+
+            let assert_is_right = |rig: &Rig| {
+                let folder = rig.own_file(LOGGER);
+                assert_eq!(folder.parent().unwrap().exists(), keeps_data);
+                assert!(rig.own_file(&other).exists());
+                assert_eq!(rig.folders_to_delete(), [""; 0]);
+            };
+            assert_is_right(&rig);
+            let rig = rig.restart();
+            rig.installer.remove_unused().unwrap();
+            assert_is_right(&rig);
+            rig.install(logger()).unwrap();
+            assert_is_right(&rig);
+        }
+    }
+
+    /// Somebody else has a file open on Windows, or made one that only they can delete.
+    #[cfg(unix)]
+    #[test]
+    fn an_own_folder_that_cannot_be_deleted_goes_at_a_later_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.write_own_file(LOGGER, "a");
+        let folder = rig.own_file(LOGGER).parent().unwrap().to_owned();
+        let set_rights = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+        set_rights(0o500).unwrap();
+
+        rig.installer.remove(LOGGER, false).unwrap();
+        assert_eq!(rig.rows(), []);
+        let rig = rig.restart();
+        rig.installer.remove_unused().unwrap();
+        assert!(folder.exists());
+
+        // The new one would find what the user wanted to be gone.
+        let refused = rig.install(logger());
+        let Err(InstallError::Save(problem)) = &refused else {
+            panic!("{refused:?}");
+        };
+        let problem = problem.to_string();
+        assert!(problem.contains(folder.to_str().unwrap()), "{problem}");
+        assert_eq!((rig.rows(), rig.copies()), (vec![], vec![]));
+
+        set_rights(0o700).unwrap();
+        let rig = rig.restart();
+        rig.installer.remove_unused().unwrap();
+        assert!(!folder.exists());
+        assert_eq!(rig.folders_to_delete(), [""; 0]);
+        rig.install(logger()).unwrap();
+    }
+
+    #[test]
+    fn a_crash_after_a_removal_leaves_no_folder_for_the_plugin_that_comes_back() {
+        for comes_back_first in [true, false] {
+            let rig = Rig::new();
+            rig.install(logger()).unwrap();
+            rig.write_own_file(LOGGER, "old");
+            // Without the installer the rest of the removal doesn't happen.
+            rig.lifecycle.remove(LOGGER, false).unwrap();
+            assert!(rig.own_file(LOGGER).exists());
+
+            let rig = rig.restart();
+            if !comes_back_first {
+                rig.installer.remove_unused().unwrap();
+            }
+            rig.install(logger()).unwrap();
+            assert!(!rig.own_file(LOGGER).exists());
+
+            rig.write_own_file(LOGGER, "new");
+            let rig = rig.restart();
+            rig.installer.remove_unused().unwrap();
+            assert_eq!(fs::read_to_string(rig.own_file(LOGGER)).unwrap(), "new");
+        }
+    }
+
+    #[test]
+    fn a_removal_never_follows_a_link_out_of_the_own_folder() {
+        for is_the_folder_itself in [true, false] {
+            let rig = Rig::new();
+            rig.install(logger()).unwrap();
+            let of_the_user = rig.folder.path().join("Music");
+            fs::create_dir(&of_the_user).unwrap();
+            fs::write(of_the_user.join("a.mp3"), "of the user").unwrap();
+            rig.write_own_file(LOGGER, "a");
+            let own_folder = rig.own_file(LOGGER).parent().unwrap().to_owned();
+            let link = if is_the_folder_itself {
+                fs::remove_dir_all(&own_folder).unwrap();
+                own_folder.clone()
+            } else {
+                own_folder.join("music")
+            };
+            link_to_folder(&of_the_user, &link);
+            assert!(link.join("a.mp3").exists());
+
+            rig.installer.remove(LOGGER, false).unwrap();
+
+            assert!(own_folder.symlink_metadata().is_err());
+            assert!(of_the_user.join("a.mp3").exists());
+        }
+    }
+
+    /// One that works for every user of Windows.
+    #[cfg(windows)]
+    fn link_to_folder(folder: &std::path::Path, link: &std::path::Path) {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "mklink", "/J"]).args([link, folder]);
+        assert!(command.output().unwrap().status.success());
+    }
+
+    #[cfg(unix)]
+    fn link_to_folder(folder: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(folder, link).unwrap();
+    }
+
+    /// As when a virus scanner looks at it. The files of the plugin itself close this late too.
+    #[cfg(windows)]
+    #[test]
+    fn an_own_folder_with_an_open_file_goes_once_the_file_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.write_own_file(LOGGER, "a");
+        let nobody_else = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(rig.own_file(LOGGER))
+            .unwrap();
+        let closing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(nobody_else);
+        });
+
+        rig.installer.remove(LOGGER, false).unwrap();
+
+        assert!(!rig.own_file(LOGGER).parent().unwrap().exists());
+        closing.join().unwrap();
+    }
+
+    #[test]
     fn a_removal_that_cannot_be_recorded_leaves_the_plugin_as_it_was() {
         let rig = Rig::new();
+        rig.write_own_file(LOGGER, "kept");
         rig.lifecycle.follow(|| vec![window("window-1")]);
         rig.install(window_plugin("1.0.0", STARTS)).unwrap();
         rig.install(plugin("com.alice.other", "1.0.0", STARTS))
@@ -1012,6 +1228,8 @@ mod tests {
         assert_eq!((rig.rows(), rig.copies().len()), before);
         assert_eq!(rig.can_run(LOGGER), Ok(()));
         assert_eq!(rig.state("window-1")["stopReason"], Value::Null);
+        rig.installer.remove_unused().unwrap();
+        assert!(rig.own_file(LOGGER).exists());
     }
 
     #[test]

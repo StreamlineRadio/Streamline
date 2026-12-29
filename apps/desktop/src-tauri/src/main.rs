@@ -83,8 +83,9 @@ use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
-    CompileCache, CompileProgram, InstalledPackage, Installer, LifecycleParts, ModuleLifecycle,
-    ModuleUis, Modules, PluginSource, UnpackCache, compile_if_asked, is_package_file, ui_protocol,
+    CompileCache, CompileProgram, Folders, InstalledPackage, Installer, LifecycleParts,
+    ModuleLifecycle, ModuleUis, Modules, PluginSource, UnpackCache, compile_if_asked,
+    is_package_file, ui_protocol,
 };
 use tauri::Manager;
 
@@ -209,6 +210,7 @@ fn main() {
             tasks: runtime.handle().clone(),
             db_writer: Arc::clone(&db_writer),
             language: ui_messages::language().to_owned(),
+            folders: Arc::new(Folders::of_the_system(paths.plugin_data())),
             host_functions: Arc::new(|_| Ok(())),
         },
         &streamline_db::open(&paths.db()).expect("the database opens"),

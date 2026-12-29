@@ -6,9 +6,10 @@
 //! variables, and nobody types anything for it.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -145,8 +146,15 @@ impl Closing {
 
 impl Wasi {
     pub(crate) fn warn_once(&self, warning: &'static str) {
-        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        log.warn_once(warning);
+        self.log().warn_once(warning);
+    }
+
+    pub(crate) fn warn_once_because(&self, warning: &'static str, reason: impl Display) {
+        self.log().warn_once_because(warning, reason);
+    }
+
+    fn log(&self) -> MutexGuard<'_, ModuleLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// For one more file or connection. `None` when too many are open.

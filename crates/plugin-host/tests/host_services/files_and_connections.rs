@@ -17,12 +17,12 @@ const INSTANCES: [&str; 2] = ["window-1", "window-2"];
 /// What the app gives the modules when it quits.
 pub const TIME_TO_QUIT: Duration = Duration::from_secs(2);
 
-fn text(path: &Path) -> &str {
+pub fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
 /// As the docs say to write a path of Windows, for what looks at its parts.
-fn with_slashes(path: &Path) -> String {
+pub fn with_slashes(path: &Path) -> String {
     let path = text(path);
     let server = if path.starts_with(r"\\") { r"\\" } else { "" };
     server.to_owned() + &path[server.len()..].replace('\\', "/")
@@ -71,12 +71,8 @@ impl Rig {
 
     /// Another plugin without a window, with the same logic, once it runs.
     pub fn add_headless(&self, module_id: &str) {
-        let manifest = format!(
-            "id = \"{module_id}\"\nname = {{ en = \"Other\" }}\nversion = \"1.0.0\"\n\
-             author = \"Alice\"\nhostApi = \"^1.2.0\"\nimplements = [\"{BACKGROUND}\"]\n\
-             kind = \"headless\"\n"
-        );
-        let folder = tempfile::tempdir_in(self._folder.path()).unwrap().keep();
+        let manifest = manifest(module_id, BACKGROUND, "kind = \"headless\"\n");
+        let folder = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
         self.lifecycle
             .installed([package(&folder, &manifest, BACKGROUND_WASM, &[])]);
         self.wait_until_it_runs(module_id);
@@ -152,14 +148,14 @@ fn a_file_that_is_larger_than_a_call_may_hand_over_goes_in_parts() {
 
 /// One that works for every user of Windows. The others need a right that not everybody has.
 #[cfg(windows)]
-fn link_to_folder(folder: &Path, link: &Path) {
+pub fn link_to_folder(folder: &Path, link: &Path) {
     let mut command = std::process::Command::new("cmd");
     command.args(["/C", "mklink", "/J"]).args([link, folder]);
     assert!(command.output().unwrap().status.success());
 }
 
 #[cfg(unix)]
-fn link_to_folder(folder: &Path, link: &Path) {
+pub fn link_to_folder(folder: &Path, link: &Path) {
     std::os::unix::fs::symlink(folder, link).unwrap();
 }
 
@@ -423,10 +419,12 @@ fn a_module_reaches_every_drive_and_network_folder() {
     assert!(plugged_in.unwrap().success());
     let read = [r"\a.txt", "/a.txt"].map(|file| rig.act("read a file", &format!("{drive}{file}")));
     let list = rig.act("list a folder", &format!(r"{drive}\"));
+    // Above it is only the name of the drive.
+    let next_to_it = rig.act("list the folder of a file", &format!(r"{drive}\a.txt"));
     let unplugged = Command::new("subst").args([&drive, "/D"]).status();
     assert!(unplugged.unwrap().success());
     assert_eq!(read, [ok("a"), ok("a")]);
-    assert_eq!(list, ok("a.txt"));
+    assert_eq!([list, next_to_it], [ok("a.txt"), ok("a.txt")]);
 
     // Every Windows shares its drives with its own administrators, which the tests in CI are.
     let (drive, rest) = text(folder.path()).split_once(':').unwrap();
@@ -436,6 +434,10 @@ fn a_module_reaches_every_drive_and_network_folder() {
         let network = with_slashes(Path::new(&network));
         assert!(network.starts_with(r"\\localhost/"), "{network}");
         assert_eq!(rig.act("read a file", &network), ok("a"));
+        let whole_share = format!(r"\\localhost\{drive}$\a.txt");
+        let list = rig.act("list the folder of a file", &whole_share).unwrap();
+        let first_folder = rest.split('\\').nth(1).unwrap();
+        assert!(list.contains(&format!("{first_folder}/")), "{list}");
     } else {
         assert!(std::env::var_os("CI").is_none(), "no {network}");
     }

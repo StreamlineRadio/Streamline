@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use exports::test::background::commands;
 use serde_json::{Map, Value, json};
 use streamline_sdk::messages::{self, Kind};
-use streamline_sdk::{CallError, Module, http, instance_id, language, log, settings, text, timers};
+use streamline_sdk::{
+    CallError, Module, folders, http, instance_id, language, log, settings, text, timers,
+};
 
 streamline_sdk::generate!({
     path: ["wit/background.wit"],
@@ -135,6 +137,20 @@ impl Background {
             "real path" => {
                 let path = fs::canonicalize(text).map_err(failed)?;
                 return Ok(path.to_str().unwrap().to_owned());
+            }
+            "own folder" => return Ok(folders::own().into_os_string().into_string().unwrap()),
+            "folder of the user" => return Ok(folder_of_the_user(text)),
+            "write in its own folder" => {
+                let (name, content) = text.split_once('\n').unwrap();
+                fs::write(folders::own().join(name), content).map_err(failed)?;
+            }
+            "make a typed folder" => {
+                fs::create_dir_all(folders::path_from(text)).map_err(failed)?;
+            }
+            "list the folder of a file" => {
+                let file = folders::path_from(text);
+                let folder = file.parent().unwrap().to_str().unwrap();
+                return list_a_folder(folder).map_err(failed);
             }
             "connect" => return talk(text).map_err(failed),
             "keep files open" => return Ok(self.keep_open(text, |path| File::open(path))),
@@ -280,6 +296,19 @@ fn list_a_folder(path: &str) -> io::Result<String> {
     }
     names.sort();
     Ok(names.join(", "))
+}
+
+fn folder_of_the_user(name: &str) -> String {
+    let folder = match name {
+        "home" => folders::home(),
+        "music" => folders::music(),
+        "documents" => folders::documents(),
+        "downloads" => folders::downloads(),
+        _ => panic!("the user has no folder {name}"),
+    };
+    folder.map_or("nothing".to_owned(), |folder| {
+        folder.into_os_string().into_string().unwrap()
+    })
 }
 
 /// Says hello to a server and gives the line that it answers.

@@ -1842,11 +1842,16 @@ mod tests {
         let music = app.music(&["Help"]);
 
         let (folders, skipped_folders) = checked_paths(vec![music.join(""), music.join(".")]);
-        let (songs, skipped_songs) = checked_paths(vec![music.join(".").join("Help.mp3")]);
+        let song = music.join("Help.mp3");
+        let song = song.to_str().unwrap();
+        // On Windows a plugin writes a path like this.
+        let with_slashes = song.replace(std::path::MAIN_SEPARATOR, "/");
+        let (songs, skipped_songs) =
+            checked_paths(vec![music.join(".").join("Help.mp3"), with_slashes.into()]);
 
         assert!(skipped_folders.is_empty() && skipped_songs.is_empty());
         assert_eq!(folders, [music.to_str().unwrap(); 2]);
-        assert_eq!(songs, [music.join("Help.mp3").to_str().unwrap()]);
+        assert_eq!(songs, [song; 2]);
     }
 
     #[test]

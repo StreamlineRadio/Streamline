@@ -198,8 +198,8 @@ pub(crate) mod tests {
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_plugin_host::{
-        CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules,
-        UnpackCache, test_hooks,
+        CompileCache, Folders, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleUis,
+        Modules, UnpackCache, test_hooks,
     };
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -240,6 +240,7 @@ pub(crate) mod tests {
             tasks: tauri::async_runtime::handle().inner().clone(),
             db_writer: Arc::new(Writer::spawn(streamline_db::open(&database).unwrap())),
             language: "en".to_owned(),
+            folders: Arc::new(Folders::new(folder.join("plugin-data"), |_| None)),
             host_functions: Arc::new(|_| Ok(())),
         };
         let modules =

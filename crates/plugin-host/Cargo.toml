@@ -16,6 +16,7 @@ test-hooks = []
 [dependencies]
 base64 = "0.23"
 bytes = "1"
+dirs = "7"
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

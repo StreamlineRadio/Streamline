@@ -68,6 +68,11 @@ impl AppPaths {
         self.plugins().join("drop-in")
     }
 
+    /// The folder that every plugin has for itself, by its id.
+    pub fn plugin_data(&self) -> PathBuf {
+        self.root.join("plugin-data")
+    }
+
     pub fn plugin_unpack_cache(&self) -> PathBuf {
         self.cache().join("plugins")
     }
@@ -150,6 +155,7 @@ mod tests {
         assert_eq!(paths.db(), Path::new("/data/streamline.db"));
         assert_eq!(paths.plugins(), Path::new("/data/plugins"));
         assert_eq!(paths.plugin_drop_in(), Path::new("/data/plugins/drop-in"));
+        assert_eq!(paths.plugin_data(), Path::new("/data/plugin-data"));
         assert_eq!(
             paths.plugin_unpack_cache(),
             Path::new("/data/cache/plugins")

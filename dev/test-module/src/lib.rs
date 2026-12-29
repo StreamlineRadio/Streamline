@@ -1,5 +1,5 @@
 //! The logic of modules, for tests that need a real one. The sources of seven are in the folders next to
-//! this one, and the eighth is the example of the SDK. The build script compiles them, so no binary is
+//! this one, and the other two are examples of the SDK. The build script compiles them, so no binary is
 //! committed.
 
 /// A WASM component that exports [`COMMANDS`] and imports [`GATE`].
@@ -67,5 +67,22 @@ pub const HELLO_MESSAGES: [(&str, &str); 2] = [
     (
         "nl.json",
         include_str!("../../../sdk/examples/hello-module/ui/messages/nl.json"),
+    ),
+];
+
+/// The example of the SDK without an interface, `sdk/examples/song-list`.
+pub const SONG_LIST_WASM: &[u8] = include_bytes!(env!("SONG_LIST_WASM"));
+
+pub const SONG_LIST_MANIFEST: &str = include_str!("../../../sdk/examples/song-list/manifest.toml");
+
+/// The files that its package has in `ui/messages/`.
+pub const SONG_LIST_MESSAGES: [(&str, &str); 2] = [
+    (
+        "en.json",
+        include_str!("../../../sdk/examples/song-list/ui/messages/en.json"),
+    ),
+    (
+        "nl.json",
+        include_str!("../../../sdk/examples/song-list/ui/messages/nl.json"),
     ),
 ];

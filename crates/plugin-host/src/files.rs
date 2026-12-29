@@ -209,11 +209,13 @@ fn full_path(path: &str) -> Option<PathBuf> {
 }
 
 /// What is a full path for Windows isn't one for the standard library of a module, so it can have the
-/// current folder in front of it.
+/// current folder in front of it. The folder above `C:/a.mp3` is `C:` there, which for Windows isn't the
+/// drive but the current folder on it.
 fn for_windows(path: &str) -> String {
     let short = path.strip_prefix(NOT_A_FULL_PATH);
     let path = short.map_or(path, |path| path.trim_start_matches('/'));
-    path.replace('/', r"\")
+    let is_drive = path.len() == 2 && path.ends_with(':');
+    path.replace('/', r"\") + if is_drive { r"\" } else { "" }
 }
 
 /// Opens the folder that a path is in, and gives its name there.
@@ -296,7 +298,8 @@ impl Wasi {
         // The error itself can't have a text.
         self.warn_once(
             "a module opens a path that isn't full, which is an error. A full one starts with / or, \
-             on Windows, with a drive or a server",
+             on Windows, with a drive or a server. For files of its own a module has a folder: \
+             folders::own() of the SDK gives its path",
         );
         Err(ErrorCode::Invalid.into())
     }
@@ -961,13 +964,13 @@ mod tests {
 
         assert_eq!(
             folders_above("C:/Users/alice/music"),
-            [r"C:\Users\alice", r"C:\Users", "C:"]
+            [r"C:\Users\alice", r"C:\Users", r"C:\"]
         );
         assert_eq!(
             folders_above(r"\\server/music/2026/december"),
             [r"\\server\music\2026", r"\\server\music", r"\\server"]
         );
-        // This is why the docs say to write a path with slashes.
+        // This is why the SDK gives a path with slashes.
         assert!(folders_above(r"C:\Users\alice\music").is_empty());
         assert_eq!(folders_above(r"C:\Users\alice/music"), [r"C:\Users\alice"]);
     }

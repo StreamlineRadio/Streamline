@@ -1,8 +1,11 @@
 //! What the host gives a module for itself: the log, its settings, the time, timers, messages, files,
-//! connections and requests. With the real module in `dev/test-module/background`, from its package on.
+//! folders, connections and requests. With the real module in `dev/test-module/background`, from its
+//! package on.
 
 mod files_and_connections;
+mod folders;
 mod http;
+mod song_list;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -17,9 +20,9 @@ use streamline_core::open_files::raise_open_files_limit;
 use streamline_core::store::{InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
 use streamline_db::Writer;
 use streamline_plugin_host::{
-    Bundled, CommandError, CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
-    MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, ModuleWindow, Modules, Package,
-    UnpackCache, test_hooks,
+    Bundled, CommandError, CompileCache, Folders, InstalledPackage, LifecycleParts,
+    MODULE_INTERFACE, MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, ModuleWindow, Modules,
+    Package, UnpackCache, test_hooks,
 };
 use streamline_test_module::BACKGROUND_WASM;
 use tempfile::TempDir;
@@ -65,7 +68,7 @@ struct Rig {
     modules: Arc<Modules>,
     lifecycle: Arc<ModuleLifecycle>,
     tasks: tokio::runtime::Runtime,
-    _folder: TempDir,
+    folder: TempDir,
 }
 
 impl Drop for Rig {
@@ -130,6 +133,20 @@ impl Rig {
         language: &str,
         files: &[(&str, &str)],
     ) -> Self {
+        let rig = Self::without_plugins(module_id, language, no_folders);
+        let manifest = manifest(module_id, implements, more);
+        rig.lifecycle
+            .installed([package(rig.folder.path(), &manifest, logic, files)]);
+        rig
+    }
+
+    /// The app before the module is there. `folders` makes what the modules get of the folder of the
+    /// test.
+    fn without_plugins(
+        module_id: &str,
+        language: &str,
+        folders: impl FnOnce(&Path) -> Folders,
+    ) -> Self {
         log();
         // As the app does at its start.
         raise_open_files_limit();
@@ -159,23 +176,18 @@ impl Rig {
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             language: language.to_owned(),
+            folders: Arc::new(folders(folder.path())),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =
             ModuleLifecycle::new(parts, &streamline_db::open(&database).unwrap()).unwrap();
-        let manifest = format!(
-            "id = \"{module_id}\"\nname = {{ en = \"Background\", nl = \"Achtergrond\" }}\n\
-             version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.2.0\"\n\
-             implements = [\"{implements}\"]\n{more}"
-        );
-        lifecycle.installed([package(folder.path(), &manifest, logic, files)]);
         Rig {
             module_id: module_id.to_owned(),
             store,
             modules,
             lifecycle,
             tasks,
-            _folder: folder,
+            folder,
         }
     }
 
@@ -265,6 +277,19 @@ impl Rig {
         lines.retain(|line| line.contains("a module says"));
         lines
     }
+}
+
+/// For the tests that are about something else.
+fn no_folders(folder: &Path) -> Folders {
+    Folders::new(folder.join("plugin-data"), |_| None)
+}
+
+fn manifest(module_id: &str, implements: &str, more: &str) -> String {
+    format!(
+        "id = \"{module_id}\"\nname = {{ en = \"Background\", nl = \"Achtergrond\" }}\n\
+         version = \"1.0.0\"\nauthor = \"Alice\"\nhostApi = \"^1.2.0\"\n\
+         implements = [\"{implements}\"]\n{more}"
+    )
 }
 
 fn wait_until(what: &str, condition: impl Fn() -> bool) {

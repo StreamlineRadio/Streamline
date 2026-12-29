@@ -2,7 +2,7 @@
 
 `streamline-sdk` is the crate to write the logic of a plugin with. It has the calls of the host in Rust types, and the commands and the state of the [interfaces of the app](./interfaces.md).
 
-[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this crate. `sdk/examples/hello-module` is an example without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this crate. `sdk/examples/hello-module` is an example without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch. `sdk/examples/song-list` is a shorter one that reads and writes files.
 
 ## Building
 
@@ -251,27 +251,15 @@ You choose the id. `timers::once` rings once and `timers::cancel` stops one. Set
 `std::fs` and `std::net` work as in every other program. Your logic can open, change and delete what the user can:
 
 ```rust
-let text = std::fs::read_to_string("/home/alice/requests.txt")?;
+let text = std::fs::read_to_string(folders::own().join("requests.txt"))?;
 let server = std::net::TcpStream::connect("192.168.1.20:1234")?;
 ```
 
-Always use the full path of a file. There is no current folder, so `list.txt` fails with `InvalidInput`, and the log says why.
+Always use the full path of a file, such as one that begins with [a folder that you ask for](#folders). There is no current folder, so `list.txt` fails with `InvalidInput`, and the log says why. Without this SDK it doesn't fail on Linux and macOS: `list.txt` is `/list.txt` there.
 
 - On Linux and macOS a full path starts with `/`. A link opens what it points to, also when that is on another disk.
 - On Windows `C:\Users\alice\a.mp3` and `C:/Users/alice/a.mp3` both open, on every drive. A network folder starts with two backslashes: `\\server\music` or `\\server/music`.
 - `read_dir` leaves out a name that isn't valid text.
-
-The `Path` of your logic only splits at `/`, also on Windows. `C:\Music\a.mp3` is one name to it: `file_name` gives all of it and `parent` gives an empty path. `create_dir_all` can't find the folders above a new one either, so it fails with `NotFound` when one of them isn't there. A path that the user typed can have a `\` in it, and so can the `path` of a song. Change it before you use one of these functions:
-
-```rust
-/// `C:\Music\a.mp3` becomes `C:/Music/a.mp3`, and `\\server\music` becomes `\\server/music`.
-fn with_slashes(path: &str) -> String {
-    let server = if path.starts_with(r"\\") { r"\\" } else { "" };
-    server.to_owned() + &path[server.len()..].replace('\\', "/")
-}
-```
-
-Leave a path that starts with `/` as it is. On Linux and macOS a name can have a `\` in it. `is_absolute` is `false` for every path of Windows.
 
 What goes wrong is a `std::io::Error`, and your plugin goes on. A file that isn't there is `NotFound`. One without the rights is `PermissionDenied`, and so is one that another program uses on Windows. When the disk is full, a write fails with "I/O error", and the error doesn't say that it was the disk.
 
@@ -289,11 +277,12 @@ loop {
 }
 ```
 
-To replace a file, write a new one next to it and rename that. When the app stops halfway, the old one is still whole:
+Your logic stops at once when the user quits, turns your plugin off or closes the window, also in the middle of a file. So to replace a file, write a new one next to it and rename that. The old one is whole until then:
 
 ```rust
-std::fs::write("/home/alice/requests.new", text)?;
-std::fs::rename("/home/alice/requests.new", "/home/alice/requests.txt")?;
+let folder = folders::own();
+std::fs::write(folder.join("requests.new"), text)?;
+std::fs::rename(folder.join("requests.new"), folder.join("requests.txt"))?;
 ```
 
 A network disk or a server can take long to answer. Only your instance waits for it, but its other commands, messages and timers wait too. So keep it short:
@@ -304,6 +293,53 @@ A network disk or a server can take long to answer. Only your instance waits for
 - An instance can have 256 files and connections open, a plugin with all its windows 512, and all plugins together 1,024. After that opening a file fails with `QuotaExceeded`, and a connection with "No file descriptors available". The log has a line about it the first time. A `File` or `TcpStream` closes when you drop it.
 
 `std::net` has no encryption. For HTTPS there is a call of the host.
+
+## Folders
+
+`folders` says where things are on the computer of the user:
+
+```rust
+use streamline_sdk::folders;
+
+std::fs::write(folders::own().join("seen.json"), seen)?;
+if let Some(documents) = folders::documents() {
+    std::fs::write(documents.join("songs.txt"), songs)?;
+}
+```
+
+| Call          | What it gives                                               |
+| ------------- | ----------------------------------------------------------- |
+| `own()`       | The folder of your plugin itself                            |
+| `home()`      | The home folder, such as `/home/alice` or `C:/Users/alice`  |
+| `music()`     | Where the user has music, also when that is on another disk |
+| `documents()` | Where the user has documents                                |
+| `downloads()` | Where the browser puts what the user downloads              |
+
+`own` is for what your plugin remembers, such as a cache or a list that is too large for a setting. The app makes the folder when you ask for it. No other plugin has the same one, but all windows of yours do, so two of them can write the same file at the same time.
+
+It stays when the user updates your plugin or goes back to an older version. When they remove your plugin they choose whether to keep its settings and what it stored, and this folder goes with those. If the app can't make the folder, what you write there fails, and the log says why.
+
+The other four are `None` when the system has no such folder, or when it isn't there. A Linux server without a desktop often only has a home folder. They are also `None` when the path isn't valid text, and then the log has a line about it.
+
+macOS can ask the user whether Streamline may use a folder, such as the documents or another disk. Your call waits for the answer. After a "no" it fails with `PermissionDenied`.
+
+`sdk/examples/song-list` writes the songs in the music folder to a file in the documents. It also finds those on another disk that the music folder has a link to.
+
+### Paths on Windows
+
+The `Path` of your logic only splits at `/`, also on Windows. `C:\Music\a.mp3` is one name to it: `file_name` gives all of it and `parent` gives an empty path. `create_dir_all` can't find the folders above a new one either, so it fails with `NotFound` when one of them isn't there.
+
+The folders above have a `/` on every system, so all of this works with them. For a song there is `file()`, and for any other text `folders::path_from`:
+
+```rust
+let lyrics = song.file().with_extension("txt");
+let recordings = folders::path_from(&self.settings.folder).join("2026");
+std::fs::create_dir_all(&recordings)?;
+```
+
+`path_from` makes `C:/Music/a.mp3` of `C:\Music\a.mp3`, and `\\server/music` of `\\server\music`. A path that starts with `/` stays as it is, because on Linux and macOS a name can have a `\` in it. The commands of the library take a path in either way.
+
+`is_absolute` is `false` for every path of Windows.
 
 ## Pages and streams from a server
 
@@ -428,13 +464,13 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections and `http` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders` and `http` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
 Your logic runs on WASI 0.2. These work differently there:
 
-- `std::env::vars` is empty, so there is no `HOME` either.
+- `std::env::vars` is empty, so there is no `HOME` either. [`folders`](#folders) has the home folder.
 - `std::env::temp_dir` panics.
 - `std::thread::spawn` panics, and `thread::Builder` gives an error.
 - `std::process::exit` ends the instance like a crash.

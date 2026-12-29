@@ -120,6 +120,26 @@ describe('what a module does with hostApi, in the real app', () => {
 			command
 		);
 
+	/** Holds the next answer back until the page has subscribed again, as if the command took that long. */
+	const delayAnswerTo = (command: string) =>
+		run(
+			`const [command] = arguments;
+			const send = window.fetch;
+			let subscribed;
+			const subscribesAgain = new Promise((resolve) => (subscribed = resolve));
+			window.fetch = async (...request) => {
+				const answer = await send(...request);
+				if (String(request[0]).endsWith('/store_subscribe')) setTimeout(subscribed, 500);
+				if (!String(request[0]).endsWith('/' + command)) return answer;
+				window.dispatchEvent(new Event('host-updates-lost'));
+				await subscribesAgain;
+				window.fetch = send;
+				return answer;
+			};
+			return null;`,
+			command
+		);
+
 	const deckIn = async (windowId: string) => (await shownIn(windowId)).decks['deck-1'] ?? {};
 	const toastsIn = (windowId: string) =>
 		run<string[]>(
@@ -235,6 +255,12 @@ describe('what a module does with hostApi, in the real app', () => {
 			const tooLarge = { song: 'x'.repeat(2 ** 20) };
 			assert.deepEqual(await rpc(windowId, 'load', tooLarge), refused('tooLarge'));
 			assert.deepEqual((await shownIn(windowId)).errors, ['unknownInterface']);
+		});
+
+		it('gets the answer to a command that takes longer than the page needs to subscribe again', async () => {
+			await delayAnswerTo('module_rpc');
+
+			assert.deepEqual(await rpc(windowId, 'seek', { seconds: 13 }), { value: null });
 		});
 
 		it('hears that the answer to a command got lost, and the next one is done', async () => {

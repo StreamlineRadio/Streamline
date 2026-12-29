@@ -28,6 +28,8 @@ const MOST_COVERS = 200;
 const MOST_SUBSCRIPTIONS = 16;
 const MOST_TOASTS = 20;
 const LONGEST_TOAST = 1000;
+/** How long a command can still get its answer after answers may have got lost. */
+const LATE_ANSWER_MS = 5000;
 
 type RequestOf<Kind extends PageRequest['kind']> = Extract<PageRequest, { kind: Kind }>;
 
@@ -81,11 +83,12 @@ export class ModuleConnection {
 
 	/**
 	 * The page of the app missed something, and its host ended all subscriptions in it. Answers can
-	 * have got lost as well (page_watch.rs), so nothing here waits for one from before.
+	 * have got lost as well (page_watch.rs), so nothing here waits for long for one from before.
 	 */
 	#startOver() {
-		this.#commands.refuseSent();
-		this.#covers.refuseSent();
+		const sentCommands = this.#commands.sent();
+		setTimeout(() => this.#commands.refuse(sentCommands), LATE_ANSWER_MS);
+		this.#covers.refuse(this.#covers.sent());
 		this.#ending.clear();
 		for (const subscription of this.#subscriptions.values()) subscription.startOver();
 	}
@@ -221,6 +224,12 @@ export class ModuleConnection {
 	}
 }
 
+interface Waiting<Request> {
+	request: Request;
+	tell: Tell;
+	isSent: boolean;
+}
+
 /**
  * Answers requests one at a time per target, in the order in which they came. Two commands that the
  * webview sends at once can arrive in either order.
@@ -229,7 +238,7 @@ class RequestQueue<Request extends PageRequest> {
 	readonly #most: number;
 	readonly #targetOf: (request: Request) => string;
 	readonly #answerTo: (request: Request) => Promise<unknown>;
-	#waiting: { request: Request; tell: Tell; isSent: boolean }[] = [];
+	#waiting: Waiting<Request>[] = [];
 
 	constructor(
 		most: number,
@@ -254,14 +263,19 @@ class RequestQueue<Request extends PageRequest> {
 		this.#waiting = this.#waiting.filter(({ isSent }) => isSent);
 	}
 
+	/** Those that wait for their answer. */
+	sent(): Waiting<Request>[] {
+		return this.#waiting.filter(({ isSent }) => isSent);
+	}
+
 	/**
-	 * For when their answers can have got lost. They are not sent again, as that could do a command
-	 * twice, and an answer that still comes is ignored.
+	 * Refuses the ones that still have no answer, because it can have got lost. They are not sent
+	 * again, as that could do a command twice, and an answer that still comes is ignored.
 	 */
-	refuseSent() {
-		const sent = this.#waiting.filter(({ isSent }) => isSent);
-		this.#waiting = this.#waiting.filter(({ isSent }) => !isSent);
-		for (const { request, tell } of sent) {
+	refuse(requests: Waiting<Request>[]) {
+		const lost = requests.filter((request) => this.#waiting.includes(request));
+		this.#waiting = this.#waiting.filter((waiting) => !lost.includes(waiting));
+		for (const { request, tell } of lost) {
 			tell({ kind: 'refused', id: request.id, error: ANSWER_LOST });
 			void this.#sendNext(this.#targetOf(request));
 		}
@@ -317,9 +331,12 @@ class StateSubscription {
 
 	/**
 	 * For when the host ended it, and the answer to the last call can have got lost. With a new number,
-	 * a call that only now arrives there doesn't end or replace it.
+	 * a call that only now arrives there doesn't end or replace it. When that call starts the old one
+	 * again, it ends once its answer is here. If that answer gets lost too, this page starts over
+	 * again, and the host ends them all.
 	 */
 	startOver() {
+		void this.stop();
 		this.#number = ++lastSubscription;
 		this.#lastCall = Promise.resolve();
 		this.start();
@@ -361,9 +378,10 @@ class StateSubscription {
 
 	/** Resolves once the host has heard it. */
 	stop(): Promise<unknown> {
+		const number = this.#number;
 		this.#channel = undefined;
 		this.#lastCall = this.#lastCall
-			.then(() => commands.moduleUnsubscribe(this.#number))
+			.then(() => commands.moduleUnsubscribe(number))
 			.catch((err) => console.warn('the state of a module does not stop', err));
 		return this.#lastCall;
 	}

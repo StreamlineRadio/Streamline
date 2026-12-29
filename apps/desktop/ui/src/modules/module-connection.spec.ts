@@ -244,8 +244,36 @@ describe('ModuleConnection', () => {
 			const lost = (id: number) => [
 				{ kind: 'refused', id, error: { kind: 'failed', reason: expect.any(String) } }
 			];
+			const waits = async (ms: number) => {
+				await vi.advanceTimersByTimeAsync(ms);
+				await settled();
+			};
 
-			it('that were sent are refused, and never sent twice, and the next ones go out', async () => {
+			beforeEach(() => {
+				vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+			});
+
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+
+			it('still give the answer of one that was only slow, and the next one waits for it', async () => {
+				await page.sends(rpc(1, 'deck-a', 'load'), rpc(2, 'deck-a', 'play'));
+
+				page.storeConnectsAgain();
+				await waits(4000);
+				expect(page.about(1)).toEqual([]);
+				expect(sent()).toEqual(['window-1: deck-a load']);
+				inHost[0].answer('done');
+				await settled();
+				expect(sent().slice(1)).toEqual(['window-1: deck-a play']);
+				await waits(5000);
+
+				expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: 'done' }]);
+				expect(page.about(2)).toEqual([]);
+			});
+
+			it('that have no answer after 5 seconds are refused, and never sent twice, and the next ones go out', async () => {
 				await page.sends(
 					rpc(1, 'deck-a', 'load'),
 					rpc(2, 'deck-a', 'play'),
@@ -253,7 +281,7 @@ describe('ModuleConnection', () => {
 				);
 
 				page.storeConnectsAgain();
-				await settled();
+				await waits(5000);
 
 				expect(page.about(1)).toEqual(lost(1));
 				expect(page.about(2)).toEqual([]);
@@ -268,14 +296,14 @@ describe('ModuleConnection', () => {
 				expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
 			});
 
-			it('ignore an answer that still comes', async () => {
+			it('ignore an answer that comes after that', async () => {
 				await page.sends(
 					rpc(1, 'deck-a', 'load'),
 					rpc(2, 'deck-a', 'play'),
 					rpc(3, 'deck-a', 'seek')
 				);
 				page.storeConnectsAgain();
-				await settled();
+				await waits(5000);
 
 				inHost[0].answer('late');
 				await settled();
@@ -284,11 +312,12 @@ describe('ModuleConnection', () => {
 				expect(sent()).toEqual(['window-1: deck-a load', 'window-1: deck-a play']);
 			});
 
-			it('have room for 16 again', async () => {
+			it('have room for 16 again after that', async () => {
 				const many = Array.from({ length: 16 }, (_, i) => rpc(i + 1, `deck-${i}`, 'play'));
 				await page.sends(...many);
 
 				page.storeConnectsAgain();
+				await waits(5000);
 				await page.sends(rpc(17, 'deck-0', 'stop'));
 
 				expect(page.about(17)).toEqual([]);
@@ -393,7 +422,27 @@ describe('ModuleConnection', () => {
 			expect(commands.moduleAck).toHaveBeenCalledExactlyOnceWith(numberOf(1));
 
 			await page.sends({ id: 1, kind: 'unsubscribe' });
-			expect(commands.moduleUnsubscribe).toHaveBeenCalledExactlyOnceWith(numberOf(1));
+			expect(commands.moduleUnsubscribe).toHaveBeenLastCalledWith(numberOf(1));
+		});
+
+		it('leaves none behind when the host only started it after the page of the app subscribed again', async () => {
+			let hostStartsIt: () => void = () => {};
+			commands.moduleSubscribe.mockReturnValueOnce(
+				new Promise<void>((resolve) => (hostStartsIt = resolve))
+			);
+			await page.sends(subscribe(1));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleUnsubscribe).not.toHaveBeenCalled();
+			hostStartsIt();
+			await settled();
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledExactlyOnceWith(numberOf(0));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleUnsubscribe).toHaveBeenLastCalledWith(numberOf(1));
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(3);
 		});
 
 		it('ends when the page says so, and when the module is gone', async () => {

@@ -1,0 +1,13 @@
+id = "com.example.hello-window"
+name = "Hello window"
+version = "1.0.0"
+author = "Example"
+hostApi = "^1.0.0"
+kind = "window"
+
+[ui]
+defaultSize = { width = 360, height = 240 }
+
+[[requires]]
+interface = "streamline:deck@1"
+access = "control"

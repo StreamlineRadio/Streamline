@@ -9,12 +9,12 @@ import { Listener, mountIsLive, type Icecast } from './icecast.ts';
 import { waitUntil } from './wait.ts';
 
 const BITRATE_KBPS = 128;
-const BYTES_PER_SECOND = BITRATE_KBPS * 125;
+export const BYTES_PER_SECOND = BITRATE_KBPS * 125;
 const SHELL_TIMEOUT_MS = 30_000;
 const LIVE_TIMEOUT_MS = 20_000;
 const SAMPLE_INTERVAL_MS = 1_000;
 /** A listener of a 128 kbps stream gets a chunk every few tens of milliseconds. */
-const MAX_GAP_MS = 1_000;
+export const MAX_GAP_MS = 1_000;
 /** How far the bytes of a watch may be off the bitrate times the time, as a share of it. */
 const RATE_TOLERANCE = 0.2;
 
@@ -112,18 +112,17 @@ export interface StreamingRun {
 }
 
 /**
- * Starts the app on the null backend and, once `beforeStream` has run, an encoder that streams to
- * `mount`, and listens to the mount when it is live.
+ * Starts the app, on the null backend unless `environment` says otherwise, and, once `beforeStream`
+ * has run, an encoder that streams to `mount`, and listens to the mount when it is live.
  */
 export const startStreaming = async (
 	icecast: Icecast,
 	mount: string,
-	beforeStream: (app: RunningApp) => Promise<unknown> = async () => {}
+	beforeStream: (app: RunningApp) => Promise<unknown> = async () => {},
+	environment: Record<string, string> = { STREAMLINE_AUDIO_BACKEND: 'null' }
 ): Promise<StreamingRun> => {
 	// Debug logs, the most the app writes, so that a password that leaks into one shows.
-	const app = await startApp({
-		environment: { STREAMLINE_AUDIO_BACKEND: 'null', RUST_LOG: 'debug' }
-	});
+	const app = await startApp({ environment: { ...environment, RUST_LOG: 'debug' } });
 	let probe: DevInspect | undefined;
 	let listener: Listener | undefined;
 	try {

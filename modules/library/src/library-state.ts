@@ -9,14 +9,19 @@ export const LIBRARY_INSTANCE = 'library';
 /** A sort of the folders of a level, or the move of one folder. */
 export type FolderChange = 'sort' | 'move';
 
+/** Songs that got another place in their list, went to another list, or were added to or removed from a folder. */
+export type SongChange = 'order' | 'move' | 'add' | 'remove';
+
 export type LibraryState = {
 	/** Changes whenever a list may hold other items than before. */
 	revision: number;
 	imports: ImportProgress[];
 	/** The list whose last sort can be undone, if there is one. */
 	undoSortFolderId: string | null;
-	/** The last change of the folders that can be undone. This and `undoSortFolderId` are never both set. */
+	/** The last change of the folders that can be undone. */
 	undoFolders: FolderChange | null;
+	/** The last change to the songs of a list that can be undone. At most one of these three is set. */
+	undoSongs: SongChange | null;
 	/** The folder tree without All media. `undefined` until the host has published the library. */
 	folders: FolderNode[] | undefined;
 };
@@ -29,6 +34,8 @@ const STATES: readonly unknown[] = [
 	'diskMissing',
 	'failed'
 ] satisfies ImportState[];
+
+const SONG_CHANGES: readonly unknown[] = ['order', 'move', 'add', 'remove'] satisfies SongChange[];
 
 const count = (value: unknown) => (typeof value === 'number' ? value : 0);
 
@@ -66,6 +73,7 @@ export function readLibrary(state: Fields | undefined): LibraryState {
 		undoSortFolderId: typeof state?.undoSortFolderId === 'string' ? state.undoSortFolderId : null,
 		undoFolders:
 			state?.undoFolders === 'sort' || state?.undoFolders === 'move' ? state.undoFolders : null,
+		undoSongs: SONG_CHANGES.includes(state?.undoSongs) ? (state?.undoSongs as SongChange) : null,
 		folders: state ? readFolders(state.folders) : undefined,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};

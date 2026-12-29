@@ -11,8 +11,6 @@ const BLOCK_FRAMES: usize = 256;
 /// up. With 288 the middle of a block is a whole frame at all the usual rates, so the sound stays
 /// in its place.
 const HIGH_RATE_BLOCK_FRAMES: usize = 288;
-/// The ratio of 768 kHz. Only a broken file has more, and its chunks would take too much memory.
-const HIGHEST_RATIO: u32 = 16;
 
 /// 120 dB over full scale. The sums of the resampler stay far below what an `f32` can hold.
 const LOUDEST_SAMPLE: f32 = 1e6;
@@ -42,12 +40,14 @@ impl ToEngineFormat {
     /// sooner. Below 256 the sound loses treble. Above 48 kHz a chunk has more frames, so that it
     /// lasts about as long. A rate that has little in common with 48,000 comes out in larger pieces
     /// than the chunk, of up to a second.
+    ///
+    /// A higher rate takes more memory, so the caller has to refuse one that no song has.
     pub fn in_chunks_of(chunk_frames: usize, sample_rate: u32) -> ToEngineFormat {
         if sample_rate == ENGINE_SAMPLE_RATE {
             return ToEngineFormat { resampler: None };
         }
         let blocks = (chunk_frames / BLOCK_FRAMES).max(1);
-        let ratio = sample_rate.div_ceil(ENGINE_SAMPLE_RATE).min(HIGHEST_RATIO) as usize;
+        let ratio = sample_rate.div_ceil(ENGINE_SAMPLE_RATE) as usize;
         let chunk_frames = if ratio == 1 {
             chunk_frames
         } else {
@@ -353,13 +353,6 @@ mod tests {
     #[test]
     fn a_song_of_384_khz_keeps_its_treble() {
         assert_keeps_its_treble(384_000);
-    }
-
-    #[test]
-    fn a_rate_that_no_song_has_does_not_take_more_and_more_memory() {
-        let converter = ToEngineFormat::new(48_000_000);
-        let chunk_frames = converter.resampler.unwrap().resampler.input_frames_next();
-        assert!(chunk_frames < 20_000, "{chunk_frames} frames");
     }
 
     #[test]

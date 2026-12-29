@@ -79,13 +79,20 @@ export function connectHostApi(
 
 	const hostApi = (own: Pick<HostApi, 'instanceId' | 'language' | 'text'>): HostApi => ({
 		...own,
-		rpc: (target, interfaceName, command, payload = {}) =>
-			ask({ kind: 'rpc', instanceId: target, interface: interfaceName, command, payload }),
+		// Only the caller knows which command it is, and so which types it has.
+		rpc: ((target: string, interfaceName: string, command: string, payload: object = {}) =>
+			ask({
+				kind: 'rpc',
+				instanceId: target,
+				interface: interfaceName,
+				command,
+				payload
+			})) as HostApi['rpc'],
 		state: {
 			subscribe(interfaces, listener) {
 				const id = ++lastId;
-				send(id, { kind: 'subscribe', interfaces });
-				listeners.set(id, listener);
+				send(id, { kind: 'subscribe', interfaces: [...interfaces] });
+				listeners.set(id, listener as (message: StateMessage) => void);
 				return () => {
 					if (listeners.delete(id)) send(id, { kind: 'unsubscribe' });
 				};

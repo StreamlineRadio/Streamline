@@ -545,16 +545,12 @@ mod tests {
             analyze(&path, &Arc::new(ReadGate::new()), || false)
         };
 
-        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav"] {
+        // A FLAC file is read without the footer.
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
             let result = analyze_with_footer(name);
 
             assert_eq!(result, Ok(analyze_fixture(name)), "{name}");
         }
-        // Symphonia takes the footer for a part of the last FLAC frame, and drops that frame.
-        assert_eq!(
-            analyze_with_footer("flac.flac"),
-            Err(AnalysisError::Failed(LoadError::Truncated))
-        );
     }
 
     /// A file on a drive that fails the seeks a file in memory refuses with `kind`.
@@ -587,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_seek_that_the_drive_fails_fails_the_pass_even_when_the_decoder_goes_on() {
-        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav"] {
             let media = FailingSeek {
                 inner: Cursor::new(with_an_ape_footer_too_long(name)),
                 kind: io::ErrorKind::ConnectionReset,

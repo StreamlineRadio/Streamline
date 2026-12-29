@@ -2,6 +2,8 @@
 //! of it.
 
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::ops::Range;
 
 use symphonia::core::io::MediaSource;
 
@@ -48,6 +50,64 @@ impl<Media: MediaSource> Seek for BrokenFile<Media> {
 }
 
 impl<Media: MediaSource> MediaSource for BrokenFile<Media> {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.media.byte_len()
+    }
+}
+
+/// Media on a drive that can't read the bytes of `bad`, the first `failures` times it is asked.
+#[cfg(test)]
+pub(crate) struct BadSpot<Media> {
+    media: Media,
+    bad: Range<u64>,
+    failures: usize,
+    position: u64,
+}
+
+#[cfg(test)]
+impl<Media: MediaSource> BadSpot<Media> {
+    pub(crate) fn new(media: Media, bad: Range<u64>, failures: usize) -> Self {
+        Self {
+            media,
+            bad,
+            failures,
+            position: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<Media: MediaSource> Read for BadSpot<Media> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut length = buffer.len();
+        if self.failures > 0 && self.position < self.bad.end {
+            // A read gets what comes before the spot, and fails once it starts in it.
+            if self.position >= self.bad.start {
+                self.failures -= 1;
+                return Err(io::Error::other("a bad spot"));
+            }
+            length = length.min((self.bad.start - self.position) as usize);
+        }
+        let read = self.media.read(&mut buffer[..length])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+impl<Media: MediaSource> Seek for BadSpot<Media> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.position = self.media.seek(to)?;
+        Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+impl<Media: MediaSource> MediaSource for BadSpot<Media> {
     fn is_seekable(&self) -> bool {
         true
     }

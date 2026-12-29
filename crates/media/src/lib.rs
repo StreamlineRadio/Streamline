@@ -6,6 +6,7 @@ mod broken_file;
 #[cfg(windows)]
 mod cancel_calls;
 mod deck;
+mod end_tags;
 mod engine_format;
 mod load_error;
 mod metadata;

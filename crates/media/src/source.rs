@@ -16,6 +16,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 
+use crate::end_tags::without_end_tags;
 use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::{LoadError, SeekMode};
@@ -156,7 +157,7 @@ pub(crate) struct Packet<'a> {
 
 impl Source {
     pub fn open(media: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media)?;
+        let (stream, read_error) = start_reading(media, extension)?;
         let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
         Source::from_format(format)
     }
@@ -167,7 +168,7 @@ impl Source {
         media: Box<dyn MediaSource>,
         extension: Option<&str>,
     ) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media)?;
+        let (stream, read_error) = start_reading(media, extension)?;
         let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
         let is_mp3 = format
             .default_track(TrackType::Audio)
@@ -606,12 +607,20 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream, with a check that it has bytes.
+/// A file's media stream, with a check that it has bytes. A FLAC file ends where a tag at its end
+/// starts.
 fn start_reading(
     media: Box<dyn MediaSource>,
+    extension: Option<&str>,
 ) -> Result<(MediaSourceStream<'static>, ReadError), LoadError> {
     if media.byte_len() == Some(0) {
         return Err(LoadError::Empty);
+    }
+    let mut media = media;
+    // Before the load notes the errors, so one that the check gets over is never the reason of
+    // another failure. The analysis pass watches `media` further out, and does fail on it.
+    if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
+        media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
     }
     let read_error = ReadError::default();
     let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());

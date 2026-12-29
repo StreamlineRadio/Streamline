@@ -693,7 +693,7 @@ mod tests {
     }
 
     impl Node for Count {
-        fn process(&mut self, _input: &Block, output: &mut Block) {
+        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
             for index in 0..BLOCK_FRAMES {
                 self.frame += 1;
                 for channel in output.iter_mut() {

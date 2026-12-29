@@ -10,7 +10,7 @@ use streamline_media::DeckOutput;
 
 use crate::clock::ClockState;
 use crate::graph::Node;
-use crate::parameter::{Parameter, ParameterHandle, parameter};
+use crate::parameter::{Parameter, ParameterHandle};
 use crate::playhead::Playhead;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
@@ -75,6 +75,7 @@ pub(crate) struct PlayerState {
 pub struct PlayerHandle {
     state: Arc<PlayerState>,
     volume: ParameterHandle,
+    fade_return: ParameterHandle,
 }
 
 impl PlayerHandle {
@@ -103,6 +104,7 @@ impl PlayerHandle {
                 closed: AtomicBool::new(false),
             }),
             volume: ParameterHandle::new(1.0),
+            fade_return: ParameterHandle::new(1.0),
         }
     }
 
@@ -111,7 +113,7 @@ impl PlayerHandle {
         Player {
             state: Arc::clone(&self.state),
             volume: self.volume.attach(),
-            fade_return: parameter(1.0).1,
+            fade_return: self.fade_return.attach(),
             scratch: [0.0; CHANNELS * BLOCK_FRAMES],
         }
     }
@@ -227,7 +229,7 @@ pub struct Player {
 }
 
 impl Node for Player {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         if self.state.closed.load(Ordering::Relaxed) {
             *output = SILENCE;
             return;
@@ -763,6 +765,29 @@ mod tests {
     #[test]
     fn cancelling_a_fade_ramps_the_song_back_to_full_volume_without_a_pause() {
         assert_the_gain_ramps_back(PlayerHandle::cancel_fade);
+    }
+
+    #[test]
+    fn the_way_back_from_a_cancelled_fade_goes_on_where_it_was_in_a_new_graph() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, old_graph) = loaded(&ramp_song(directory.path(), 6_000));
+        let mut graph = Box::new(old_graph);
+        player.play();
+        player.fade_out(Duration::from_secs_f64(
+            4.0 * BLOCK_FRAMES as f64 / f64::from(crate::SAMPLE_RATE),
+        ));
+        render(&mut graph, 2);
+        player.cancel_fade();
+        graph.render();
+
+        let (mut sender, mut receiver) = swap_channel(uncollected());
+        sender.send(player_graph(&player));
+        receiver.swap_in(&mut graph);
+        graph.render();
+
+        let gain = 0.25 + 0.75 * (BLOCK_FRAMES + 1) as f32 / 480.0;
+        let expected = ramp_sample(3 * BLOCK_FRAMES as u64) * gain;
+        assert!((graph.output()[0][0] - expected).abs() < 1e-5);
     }
 
     #[test]

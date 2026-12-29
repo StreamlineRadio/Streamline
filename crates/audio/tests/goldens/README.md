@@ -2,13 +2,16 @@
 
 Reference renders for `tests/engine_goldens.rs`. Each file is a short 32-bit float stereo WAV at 48 kHz, written by `Rendered::write_wav`, with the samples starting after the 58-byte header.
 
-| file                        | graph                                                                                          |
-| --------------------------- | ---------------------------------------------------------------------------------------------- |
-| `bus_sum.wav`               | fan-in and fan-out into a bus node, with unequal channels                                      |
-| `master_level_and_mute.wav` | a tone under the ceiling through the master bus, while its level drops and it is muted         |
-| `limiter_hot_tone.wav`      | a quiet tone, a hot one for 30 ms, then quiet again: attack, hold and the start of the release |
-| `limiter_transients.wav`    | spikes of both polarities over a quiet tone, one just over the ceiling, two close together     |
-| `master_bus_mix.wav`        | three sources in one mix, with the master level and mute changing                              |
+| file                          | graph                                                                                          |
+| ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| `bus_sum.wav`                 | fan-in and fan-out into a bus node, with unequal channels                                      |
+| `master_level_and_mute.wav`   | a tone under the ceiling through the master bus, while its level drops and it is muted         |
+| `limiter_hot_tone.wav`        | a quiet tone, a hot one for 30 ms, then quiet again: attack, hold and the start of the release |
+| `limiter_transients.wav`      | spikes of both polarities over a quiet tone, one just over the ceiling, two close together     |
+| `master_bus_mix.wav`          | three sources in one mix, with the master level and mute changing                              |
+| `gain_steps.wav`              | a tone through a gain node: down 12 dB, to silence, then up 6 dB                               |
+| `gain_change_during_ramp.wav` | the same tone, while the gain turns around twice in the middle of a ramp                       |
+| `utility_bus.wav`             | three tones, each through a gain node, into a bus with a meter behind it                       |
 
 The sources are generated in the test, never decoded, so a render does not depend on a deck's read-ahead.
 

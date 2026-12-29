@@ -12,9 +12,20 @@ use crate::tap::{TapHandle, TapWriter};
 use crate::{Block, SILENCE};
 
 /// A processing step in the graph. `process` runs on the render thread.
+///
+/// What the control side sets goes in through a `Parameter`, and what the node shows while it
+/// renders comes out through a `LiveKey`. The other ends are in a handle that makes the node, and
+/// outlives the graphs: see `GainHandle`.
 pub trait Node: Send {
-    /// `input` is the sum of every edge into this node, or silence when there are none.
-    fn process(&mut self, input: &Block, output: &mut Block);
+    /// How many inputs the node has, always the same number. They stay apart, so a node can listen
+    /// to one without passing it on.
+    fn input_count(&self) -> usize {
+        1
+    }
+
+    /// `inputs` has a block for each input: the sum of every edge into it, or silence when there
+    /// are none.
+    fn process(&mut self, inputs: &[Block], output: &mut Block);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +34,8 @@ pub struct NodeId(usize);
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphError {
     Cycle,
+    /// An edge goes to an input past the last one of its node.
+    UnknownInput,
     RepeatedTapHandle,
     /// Two nodes have the same stable id, or a node has `MASTER_NODE`: the output node's level
     /// is already `MASTER_NODE`.
@@ -31,12 +44,19 @@ pub enum GraphError {
     StableIdOnOutputNode,
 }
 
+struct Edge {
+    from: usize,
+    to: usize,
+    /// Which input of `to`.
+    input: usize,
+}
+
 #[derive(Default)]
 pub struct GraphBuilder {
     nodes: Vec<Box<dyn Node>>,
     /// For each node, the id its level goes out under. Parallel to `nodes`.
     stable_ids: Vec<Option<u32>>,
-    edges: Vec<(NodeId, NodeId)>,
+    edges: Vec<Edge>,
     taps: Vec<(NodeId, TapWriter)>,
 }
 
@@ -61,8 +81,18 @@ impl GraphBuilder {
         node_id
     }
 
+    /// Connects `from` to the first input of `to`.
     pub fn connect(&mut self, from: NodeId, to: NodeId) {
-        self.edges.push((from, to));
+        self.connect_to_input(from, to, 0);
+    }
+
+    /// Connects `from` to an input of `to`, counted from 0 up to its `Node::input_count`.
+    pub fn connect_to_input(&mut self, from: NodeId, to: NodeId, input: usize) {
+        self.edges.push(Edge {
+            from: from.0,
+            to: to.0,
+            input,
+        });
     }
 
     /// Copies the output of `node` into `tap` every time the graph renders. The copy is read
@@ -75,8 +105,11 @@ impl GraphBuilder {
     pub fn compile(self, output_node: NodeId) -> Result<Graph, GraphError> {
         let node_count = self.nodes.len();
         let mut incoming_edges = vec![0usize; node_count];
-        for (_, to) in &self.edges {
-            incoming_edges[to.0] += 1;
+        for edge in &self.edges {
+            if edge.input >= self.nodes[edge.to].input_count() {
+                return Err(GraphError::UnknownInput);
+            }
+            incoming_edges[edge.to] += 1;
         }
         let mut ready: Vec<usize> = (0..node_count)
             .filter(|&node| incoming_edges[node] == 0)
@@ -84,12 +117,10 @@ impl GraphBuilder {
         let mut order = Vec::with_capacity(node_count);
         while let Some(node) = ready.pop() {
             order.push(node);
-            for (from, to) in &self.edges {
-                if from.0 == node {
-                    incoming_edges[to.0] -= 1;
-                    if incoming_edges[to.0] == 0 {
-                        ready.push(to.0);
-                    }
+            for edge in self.edges.iter().filter(|edge| edge.from == node) {
+                incoming_edges[edge.to] -= 1;
+                if incoming_edges[edge.to] == 0 {
+                    ready.push(edge.to);
                 }
             }
         }
@@ -114,11 +145,15 @@ impl GraphBuilder {
             .map(|&node| {
                 self.edges
                     .iter()
-                    .filter(|(_, to)| to.0 == node)
-                    .map(|(from, _)| position[from.0])
+                    .filter(|edge| edge.to == node)
+                    .map(|edge| Source {
+                        input: edge.input,
+                        node: position[edge.from],
+                    })
                     .collect()
             })
             .collect();
+        let most_inputs = self.nodes.iter().map(|node| node.input_count()).max();
         if self.stable_ids[output_node.0].is_some() {
             return Err(GraphError::StableIdOnOutputNode);
         }
@@ -152,7 +187,7 @@ impl GraphBuilder {
             nodes: ordered_nodes.into_iter().map(|(_, boxed)| boxed).collect(),
             sources,
             outputs: vec![SILENCE; node_count],
-            input: Box::new(SILENCE),
+            inputs: vec![SILENCE; most_inputs.unwrap_or_default()],
             output_index: position[output_node.0],
             levels,
             level_sources,
@@ -172,16 +207,24 @@ impl GraphBuilder {
 pub struct Graph {
     /// In render order: every node comes after its inputs.
     nodes: Vec<Box<dyn Node>>,
-    /// For each node, the render-order indexes of the nodes feeding it.
-    sources: Vec<Vec<usize>>,
+    /// For each node, what feeds it.
+    sources: Vec<Vec<Source>>,
     outputs: Vec<Block>,
-    input: Box<Block>,
+    /// The inputs of the node that renders: room for those of the node with the most.
+    inputs: Vec<Block>,
     output_index: usize,
     /// What the last render measured of the output of the output node and of each metered node.
     levels: Vec<LevelEntry>,
     /// For each of `levels`, the render-order index of the node it measures.
     level_sources: Vec<usize>,
     taps: Vec<TapPoint>,
+}
+
+struct Source {
+    /// Which input of the node it feeds.
+    input: usize,
+    /// The render-order index of the node it comes from.
+    node: usize,
 }
 
 struct TapPoint {
@@ -193,10 +236,12 @@ struct TapPoint {
 impl Graph {
     pub fn render(&mut self) {
         for index in 0..self.nodes.len() {
-            *self.input = SILENCE;
-            for &source in &self.sources[index] {
-                for (input_channel, source_channel) in
-                    self.input.iter_mut().zip(&self.outputs[source])
+            let inputs = &mut self.inputs[..self.nodes[index].input_count()];
+            inputs.fill(SILENCE);
+            for source in &self.sources[index] {
+                for (input_channel, source_channel) in inputs[source.input]
+                    .iter_mut()
+                    .zip(&self.outputs[source.node])
                 {
                     for (input_sample, source_sample) in
                         input_channel.iter_mut().zip(source_channel)
@@ -205,7 +250,7 @@ impl Graph {
                     }
                 }
             }
-            self.nodes[index].process(&self.input, &mut self.outputs[index]);
+            self.nodes[index].process(inputs, &mut self.outputs[index]);
         }
         for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
             entry.level = BlockLevel::of(&self.outputs[source]);
@@ -290,6 +335,7 @@ mod tests {
     use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
     use crate::xruns::XrunCounters;
+    use crate::{BLOCK_FRAMES, CHANNELS};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -465,6 +511,84 @@ mod tests {
         let block = rendered(builder.compile(output_node).unwrap());
 
         assert_eq!(block, SILENCE);
+    }
+
+    /// Two inputs, `[dry, detected]`: the dry one passes on the left, the other one on the right.
+    struct TwoInputs;
+
+    impl TwoInputs {
+        const DETECTED: usize = 1;
+    }
+
+    impl Node for TwoInputs {
+        fn input_count(&self) -> usize {
+            2
+        }
+
+        fn process(&mut self, inputs: &[Block], output: &mut Block) {
+            let [dry, detected] = inputs else {
+                unreachable!("the graph gives one block per input");
+            };
+            *output = [dry[0], detected[1]];
+        }
+    }
+
+    fn left_and_right(block: &Block) -> [f32; CHANNELS] {
+        assert_eq!(*block, block.map(|channel| [channel[0]; BLOCK_FRAMES]));
+        block.map(|channel| channel[0])
+    }
+
+    #[test]
+    fn each_input_of_a_node_gets_the_sum_of_its_own_edges() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let quarter = builder.add(Constant(0.25));
+        let half = builder.add(Constant(0.5));
+        builder.connect(quarter, output_node);
+        builder.connect(half, output_node);
+        builder.connect_to_input(quarter, output_node, TwoInputs::DETECTED);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(left_and_right(&block), [0.75, 0.25]);
+    }
+
+    #[test]
+    fn an_input_without_edges_is_silent_also_after_a_node_with_a_louder_one() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let before = builder.add(TwoInputs);
+        let source = builder.add(Constant(0.5));
+        builder.connect_to_input(source, before, TwoInputs::DETECTED);
+        builder.connect(before, output_node);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(left_and_right(&block), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_edge_to_an_input_that_the_node_does_not_have_is_rejected() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let source = builder.add(Constant(0.5));
+        builder.connect_to_input(source, output_node, 2);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::UnknownInput)
+        );
+    }
+
+    #[test]
+    fn a_cycle_through_a_second_input_is_rejected() {
+        let mut builder = GraphBuilder::new();
+        let first = builder.add(Gain(1.0));
+        let second = builder.add(TwoInputs);
+        builder.connect(second, first);
+        builder.connect_to_input(first, second, TwoInputs::DETECTED);
+
+        assert_eq!(builder.compile(second).err(), Some(GraphError::Cycle));
     }
 
     #[test]

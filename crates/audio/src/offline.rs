@@ -164,9 +164,10 @@ mod tests {
     struct Opposite;
 
     impl Node for Opposite {
-        fn process(&mut self, input: &Block, output: &mut Block) {
-            output[0] = input[0];
-            output[1] = input[0].map(|sample| -sample);
+        fn process(&mut self, inputs: &[Block], output: &mut Block) {
+            let left = inputs[0][0];
+            output[0] = left;
+            output[1] = left.map(|sample| -sample);
         }
     }
 

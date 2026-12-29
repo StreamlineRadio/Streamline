@@ -38,5 +38,9 @@ streamline-encode = { path = "../encode" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 
+[[bench]]
+name = "node_cost"
+harness = false
+
 [lints]
 workspace = true

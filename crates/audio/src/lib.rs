@@ -14,6 +14,7 @@ pub mod fan_out;
 pub mod graph;
 pub mod levels;
 pub mod limiter;
+pub mod live_key;
 pub mod master;
 pub mod meters;
 pub mod offline;
@@ -34,6 +35,7 @@ mod test_decks;
 mod test_device;
 #[cfg(test)]
 mod test_nodes;
+pub mod utility;
 pub mod xruns;
 
 #[cfg(all(test, debug_assertions))]

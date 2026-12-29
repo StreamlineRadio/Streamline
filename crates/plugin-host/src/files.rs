@@ -14,6 +14,7 @@ use std::io::{self, ErrorKind};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::vec;
 
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -25,7 +26,7 @@ use wasmtime_wasi::p2::bindings::filesystem::types::{
     DirectoryEntryStream, ErrorCode, HostDescriptor, HostDirectoryEntryStream, MetadataHashValue,
     NewTimestamp, OpenFlags, PathFlags,
 };
-use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult, ReaddirIterator};
+use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult};
 use wasmtime_wasi::{FsPerms, OpenMode, WasiCtx};
 
 use crate::file_calls::PluginCalls;
@@ -210,12 +211,16 @@ fn full_path(path: &str) -> Option<PathBuf> {
 
 /// What is a full path for Windows isn't one for the standard library of a module, so it can have the
 /// current folder in front of it. The folder above `C:/a.mp3` is `C:` there, which for Windows isn't the
-/// drive but the current folder on it.
+/// drive but the current folder on it. The folder above `//server/music/a.mp3` is `//server/music`, and
+/// not every call of Windows takes the name of a share without a `\` after it.
 fn for_windows(path: &str) -> String {
     let short = path.strip_prefix(NOT_A_FULL_PATH);
     let path = short.map_or(path, |path| path.trim_start_matches('/'));
+    let path = path.replace('/', r"\");
     let is_drive = path.len() == 2 && path.ends_with(':');
-    path.replace('/', r"\") + if is_drive { r"\" } else { "" }
+    let share = path.strip_prefix(r"\\").and_then(|it| it.split_once('\\'));
+    let is_share = share.is_some_and(|(_, share)| !share.is_empty() && !share.contains('\\'));
+    path + if is_drive || is_share { r"\" } else { "" }
 }
 
 /// Opens the folder that a path is in, and gives its name there.
@@ -262,6 +267,43 @@ fn open_folder(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// What a module still has to read of a folder.
+type Entries = vec::IntoIter<DirectoryEntry>;
+
+/// Not by the library, which can't list a folder on a network on Windows (see `Wasi::target`). Leaves
+/// out a name that isn't valid text, because a module can't use it.
+fn list(folder: &Path) -> io::Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string() {
+            let type_ = entry.file_type().map_or(DescriptorType::Unknown, type_of);
+            entries.push(DirectoryEntry { type_, name });
+        }
+    }
+    Ok(entries)
+}
+
+fn type_of(file: fs::FileType) -> DescriptorType {
+    if file.is_dir() {
+        DescriptorType::Directory
+    } else if file.is_symlink() {
+        DescriptorType::SymbolicLink
+    } else if file.is_file() {
+        DescriptorType::RegularFile
+    } else {
+        DescriptorType::Unknown
+    }
+}
+
+/// Also a link to a folder, which Windows only deletes as a folder. What it points to stays.
+fn remove_file(path: PathBuf) -> io::Result<()> {
+    match fs::remove_file(&path) {
+        Err(_) if cfg!(windows) && path.is_symlink() => fs::remove_dir(path),
+        done => done,
+    }
+}
+
 fn error_code(err: io::Error) -> ErrorCode {
     match err.kind() {
         // The library doesn't know this one, and a module may copy the file then.
@@ -290,6 +332,11 @@ impl Wasi {
     fn target(&self, folder: &Resource<Descriptor>, path: String) -> FsResult<Target> {
         let folder = self.opened(folder)?;
         if !Arc::ptr_eq(folder, &self.root) {
+            // The library asks Windows for the path of the folder then. For one on a network it makes
+            // `UNC\server\music` of that, which is nowhere.
+            if cfg!(windows) {
+                return Ok(Target::Full(folder.path.join(path)));
+            }
             return Ok(Target::In(Arc::clone(folder), path));
         }
         if let Some(path) = full_path(&path) {
@@ -531,7 +578,7 @@ impl HostDescriptor for Wasi {
     async fn unlink_file_at(&mut self, folder: Resource<Descriptor>, path: String) -> FsResult<()> {
         let target = self.target(&folder, path)?;
         self.wait_for_all_closes().await;
-        self.on_disk(target, fs::remove_file, async |library, folder, name| {
+        self.on_disk(target, remove_file, async |library, folder, name| {
             library.unlink_file_at(folder, name).await
         })
         .await
@@ -725,12 +772,11 @@ impl HostDescriptor for Wasi {
         &mut self,
         folder: Resource<Descriptor>,
     ) -> FsResult<Resource<DirectoryEntryStream>> {
-        let entries = self.with_file(&folder, async |library, folder| {
-            let entries = library.read_directory(folder).await?;
-            Ok::<ReaddirIterator, _>(library.table.delete(entries)?)
-        });
-        let entries = entries.await?;
-        Ok(self.table.push(entries)?)
+        let folder = Arc::clone(self.opened(&folder)?);
+        let entries = self.calls.run(move || list(&folder.path)).await;
+        let entries = entries.map_err(error_code)?;
+        let entries = self.table.push(entries.into_iter())?;
+        Ok(Resource::new_own(entries.rep()))
     }
 
     async fn stat(&mut self, file: Resource<Descriptor>) -> FsResult<DescriptorStat> {
@@ -761,24 +807,18 @@ impl HostDescriptor for Wasi {
 }
 
 impl HostDirectoryEntryStream for Wasi {
-    /// Leaves out a name that isn't valid text, which the library makes an error of.
     async fn read_directory_entry(
         &mut self,
         entries: Resource<DirectoryEntryStream>,
     ) -> FsResult<Option<DirectoryEntry>> {
-        loop {
-            let entries = Resource::new_borrow(entries.rep());
-            let entry = self.filesystem().read_directory_entry(entries).await;
-            let is_not_text =
-                |err: &FsError| matches!(err.downcast_ref(), Some(ErrorCode::IllegalByteSequence));
-            if !entry.as_ref().is_err_and(is_not_text) {
-                return entry;
-            }
-        }
+        let entries = Resource::<Entries>::new_borrow(entries.rep());
+        Ok(self.table.get_mut(&entries)?.next())
     }
 
     fn drop(&mut self, entries: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {
-        HostDirectoryEntryStream::drop(&mut self.filesystem(), entries)
+        let entries = Resource::<Entries>::new_own(entries.rep());
+        self.table.delete(entries)?;
+        Ok(())
     }
 }
 
@@ -844,6 +884,25 @@ mod slow_close_tests {
             let (root, path) = self.at(path);
             self.unlink_file_at(root, path).await
         }
+
+        async fn waits_for_a_close(&mut self, deletes: bool) -> bool {
+            let path = NamedTempFile::new().unwrap().into_temp_path();
+            let (file, other_side) = slow_to_close();
+            let file = self.add_file(file, &path).await;
+            HostDescriptor::drop(self, file).unwrap();
+            let started = Instant::now();
+            tokio::spawn(async {
+                tokio::time::sleep(AT_ONCE).await;
+                drop(other_side);
+            });
+
+            if deletes {
+                self.delete_file(&path).await.unwrap();
+            } else {
+                self.open_file(&path).await.unwrap();
+            }
+            started.elapsed() >= AT_ONCE
+        }
     }
 
     #[tokio::test]
@@ -864,23 +923,14 @@ mod slow_close_tests {
     #[tokio::test]
     async fn deleting_files_and_opening_the_same_one_wait_until_a_file_is_closed() {
         let mut wasi = Wasi::of_a_test();
-        let path = NamedTempFile::new().unwrap().into_temp_path();
         for deletes in [false, true] {
-            let (file, other_side) = slow_to_close();
-            let file = wasi.add_file(file, &path).await;
-            HostDescriptor::drop(&mut wasi, file).unwrap();
-            let started = Instant::now();
-            tokio::spawn(async {
-                tokio::time::sleep(AT_ONCE).await;
-                drop(other_side);
-            });
-
-            if deletes {
-                wasi.delete_file(&path).await.unwrap();
-            } else {
-                wasi.open_file(&path).await.unwrap();
+            // A process that another test starts just then has a copy of the file until it runs, and this
+            // one closes at once.
+            let mut tries = 1;
+            while !wasi.waits_for_a_close(deletes).await {
+                tries += 1;
+                assert!(tries <= 4, "deletes: {deletes}");
             }
-            assert!(started.elapsed() >= AT_ONCE);
         }
     }
 
@@ -968,10 +1018,29 @@ mod tests {
         );
         assert_eq!(
             folders_above(r"\\server/music/2026/december"),
-            [r"\\server\music\2026", r"\\server\music", r"\\server"]
+            [r"\\server\music\2026", r"\\server\music\", r"\\server"]
         );
+        assert_eq!(folders_above(r"\\server\music/a.mp3"), [r"\\server\music\"]);
         // This is why the SDK gives a path with slashes.
         assert!(folders_above(r"C:\Users\alice\music").is_empty());
         assert_eq!(folders_above(r"C:\Users\alice/music"), [r"C:\Users\alice"]);
+    }
+
+    #[test]
+    fn the_top_of_a_drive_or_share_ends_with_a_backslash() {
+        for path in [
+            r"\\server\music",
+            r"\\server/music",
+            r"\\server\music\",
+            "//server/music/",
+        ] {
+            assert_eq!(for_windows(path), r"\\server\music\", "{path}");
+        }
+        for path in ["C:", "C:/", r"C:\"] {
+            assert_eq!(for_windows(path), r"C:\", "{path}");
+        }
+        for path in [r"\\server\music\2026", r"C:\music", "music"] {
+            assert_eq!(for_windows(path), path);
+        }
     }
 }

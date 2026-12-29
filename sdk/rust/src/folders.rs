@@ -65,6 +65,9 @@ pub fn path_from(text: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// A plugin splits a path like Linux does, also on Windows. The tests of the app do this in a plugin
+    /// there.
+    #[cfg(not(windows))]
     #[test]
     fn a_path_of_windows_can_be_split() {
         for (text, parent, name) in [

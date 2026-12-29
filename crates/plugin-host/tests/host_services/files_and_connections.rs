@@ -433,13 +433,46 @@ fn a_module_reaches_every_drive_and_network_folder() {
         let network = with_slashes(Path::new(&network));
         assert!(network.starts_with(r"\\localhost/"), "{network}");
         assert_eq!(rig.act("read a file", &network), ok("a"));
-        let whole_share = format!(r"\\localhost\{drive}$\a.txt");
-        let list = rig.act("list the folder of a file", &whole_share).unwrap();
-        let first_folder = rest.split('\\').nth(1).unwrap();
-        assert!(list.contains(&format!("{first_folder}/")), "{list}");
+        assert_uses_network_folder(&rig, folder.path(), &format!(r"\\localhost\{drive}$"));
     } else {
         assert!(std::env::var_os("CI").is_none(), "no {network}");
     }
+}
+
+/// `share` has the whole drive of the folder, which has only `a.txt` in it.
+#[cfg(windows)]
+fn assert_uses_network_folder(rig: &Rig, folder: &Path, share: &str) {
+    let path = Path::new(&text(folder)[2..]);
+    let first_folder = path.iter().nth(1).unwrap().to_str().unwrap();
+    let list = |folder: &str| rig.act("list a folder", folder);
+    let network = format!("{share}{}", text(path));
+
+    // All answers, because it takes a computer with Windows to see one.
+    let shares = [share.to_owned(), with_slashes(Path::new(share))];
+    let shares = shares.map(|share| (list(&share), rig.act("describe", &share)));
+    let above_a_file = rig.act("list the folder of a file", &format!(r"{share}\a.txt"));
+    let folders = [list(&network), list(&with_slashes(Path::new(&network)))];
+    let deeper = format!("{}/2026/december", with_slashes(Path::new(&network)));
+    let made = rig.act("make a folder", &deeper);
+    let written = rig.act("write a file", &format!("{deeper}/b.txt\nb"));
+    let deleted = rig.act("delete a folder", deeper.strip_suffix("/december").unwrap());
+    let answers =
+        format!("{shares:?} {above_a_file:?} {folders:?} {made:?} {written:?} {deleted:?}");
+
+    let has_folder = |list: &Answer| {
+        let folder = format!("{first_folder}/");
+        list.as_ref().is_ok_and(|list| list.contains(&folder))
+    };
+    for (list, description) in &shares {
+        assert!(has_folder(list), "{answers}");
+        let is_folder = |it: &String| it.starts_with("folder ");
+        assert!(description.as_ref().is_ok_and(is_folder), "{answers}");
+    }
+    assert!(has_folder(&above_a_file), "{answers}");
+    assert_eq!(folders, [ok("a.txt"), ok("a.txt")], "{answers}");
+    let changed = [made, written, deleted];
+    assert_eq!(changed, [ok(""), ok(""), ok("")], "{answers}");
+    assert!(folder.join("a.txt").exists());
 }
 
 /// Answers every line of whoever connects with the same line.

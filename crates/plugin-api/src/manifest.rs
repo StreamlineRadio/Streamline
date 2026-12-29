@@ -1464,7 +1464,9 @@ kind = "sidechain"
                 &["ports", &format!("unknown variant `{kind}`"), "`sidechain`"],
             );
         }
-        for name in ["", "1", "in a", "in#a", "in?free", ".in", "in.", "in..a", "é"] {
+        for name in [
+            "", "1", "in a", "in#a", "in?free", ".in", "in.", "in..a", "é",
+        ] {
             assert_refused(
                 &format!("{WINDOW}{}", port(name, "input")),
                 &["ports", &format!("{name:?} is not the name of a port")],
@@ -1668,7 +1670,10 @@ kind = "sidechain"
         let err = refused(">=1.0");
         assert!(matches!(err, ManifestError::NeverTested { .. }), "{err:?}");
         let message = err.to_string();
-        for part in ["never tested with host API 2.0.0", "unknown field `actions`"] {
+        for part in [
+            "never tested with host API 2.0.0",
+            "unknown field `actions`",
+        ] {
             assert!(message.contains(part), "no {part:?} in: {message}");
         }
 

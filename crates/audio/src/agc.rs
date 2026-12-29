@@ -271,23 +271,7 @@ mod tests {
     use super::*;
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, swap_channel};
-
-    /// The samples of both channels in a frame, for `frame` counted from 0.
-    struct Signal<F> {
-        samples: F,
-        frame: usize,
-    }
-
-    impl<F: Fn(usize) -> [f32; CHANNELS] + Send> Node for Signal<F> {
-        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
-            for index in 0..BLOCK_FRAMES {
-                for (channel, sample) in output.iter_mut().zip((self.samples)(self.frame)) {
-                    channel[index] = sample;
-                }
-                self.frame += 1;
-            }
-        }
-    }
+    use crate::test_nodes::{Noise, Signal};
 
     fn graph_of(
         agc: &AgcHandle,
@@ -316,15 +300,6 @@ mod tests {
 
     fn amplitude(level_db: f64) -> f64 {
         10.0_f64.powf(level_db / 20.0)
-    }
-
-    struct Noise(u32);
-
-    impl Noise {
-        fn next(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            self.0 as f32 / u32::MAX as f32 * 2.0 - 1.0
-        }
     }
 
     #[test]

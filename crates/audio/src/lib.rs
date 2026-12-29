@@ -11,6 +11,7 @@ pub mod clock;
 mod collector;
 pub mod crossfader;
 pub mod device;
+pub mod ducker;
 pub mod engine;
 pub mod fan_out;
 pub mod graph;

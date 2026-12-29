@@ -17,7 +17,7 @@ use crate::icecast::{TlsHandshakes, find, head_with_authorization, open, parse_s
 use crate::{IcecastConfig, ShoutcastConfig, StreamError};
 
 /// The least time between the starts of two requests.
-const MIN_INTERVAL: Duration = Duration::from_secs(3);
+pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// Icecast and the Shoutcast DNAS drop a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
 /// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
@@ -95,7 +95,7 @@ pub async fn send_titles_to_shoutcast(
     shoutcast_config: &ShoutcastConfig,
     titles: &mut watch::Receiver<StreamTags>,
 ) -> Result<(), StreamError> {
-    let stream = &shoutcast_config.label();
+    let stream = &shoutcast_config.label(shoutcast_config.source_port);
     keep_updated(titles, |tags| async move {
         let title = tags.line();
         logged(stream, update_shoutcast(shoutcast_config, &title)).await

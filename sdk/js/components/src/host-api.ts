@@ -1,0 +1,138 @@
+import type { ShowToast } from './module-toast.js';
+
+export { followState } from './follow-state.js';
+export type { ModuleToast, ShowToast } from './module-toast.js';
+
+/**
+ * What the `index.js` of a module exports. Streamline calls it once for every window of the module,
+ * with an empty element that fills the window. The window says that it is loading until this is
+ * done, so a promise keeps it waiting.
+ */
+export type Mount = (element: HTMLElement, hostApi: HostApi) => void | Promise<void>;
+
+/** What a module can do from its web UI. It is the same in Streamline and in a window of its own. */
+export interface HostApi {
+	/**
+	 * The instance behind this window: the target of a command for the logic of the module itself, and
+	 * the source of its own state. All windows of a singleton have the same one.
+	 */
+	readonly instanceId: string;
+	/**
+	 * The language of the app, such as `nl`. It stays the same for as long as the page is open.
+	 */
+	readonly language: string;
+	/**
+	 * A text of the module in the language of the app, from `ui/messages/<language>.json`. When that
+	 * doesn't have it, it is the one from `en.json`, and otherwise the key. Each `{name}` in the text
+	 * becomes the value with that name.
+	 */
+	text(key: string, values?: Record<string, string | number>): string;
+	/**
+	 * Sends a command to an instance. The names of the command and of the arguments in the payload are
+	 * in camelCase. Commands to one instance are done one at a time, in the order in which they were
+	 * sent. Rejects with a `HostError`. When the page of the app hung, the answer can get lost. That is
+	 * a `failed` too, and then the command may have been done.
+	 */
+	rpc(
+		instanceId: string,
+		interfaceName: string,
+		command: string,
+		payload?: object
+	): Promise<unknown>;
+	readonly state: {
+		/**
+		 * Follows the state of every instance with one of these interfaces: a snapshot, and then every
+		 * change. Returns the function that stops it.
+		 */
+		subscribe(interfaces: string[], listener: (message: StateMessage) => void): () => void;
+	};
+	/** Shows a message in this window, and returns the function that closes it. */
+	readonly showToast: ShowToast;
+	/**
+	 * Lets the user drag songs out of an element, such as a list, onto another window: a deck, or a
+	 * module that takes them. `songsAt` gets what the user pressed, once the drag begins, and gives the
+	 * ids of the songs that go along. Without any there is no drag. Returns the function that stops it.
+	 *
+	 * The manifest has to require `streamline:library@1`, with `read` or `control`.
+	 */
+	dragSongs(element: HTMLElement, songsAt: (pressed: Element) => string[]): () => void;
+	/**
+	 * Follows the songs that the user drags over this window, also those that come from it. Returns the
+	 * function that stops it. The manifest has to require `streamline:library@1`, with `read` or
+	 * `control`.
+	 */
+	takeSongs(listener: (drag: SongDrag) => void): () => void;
+	/** The cover of a song, as a JPEG of at most this many pixels wide and high. `null` without one. */
+	coverArt(songId: string, size: CoverSize): Promise<Blob | null>;
+}
+
+export type CoverSize = 64 | 256;
+
+/**
+ * Songs that the user drags over the window. The window only gets to know which ones when the user
+ * lets go of them there. `fromHere` is true when they come from this window itself, so for a list
+ * that means "move". It is false for songs of another window, also of the same module.
+ *
+ * A later 1.x version of the host API can have more kinds. Ignore one that you don't know.
+ */
+export type SongDrag =
+	| ({ kind: 'over'; fromHere: boolean } & SongDragPoint)
+	/** They are no longer over the window. This also comes right before `dropped`. */
+	| { kind: 'left' }
+	/** In the order in which they were dragged. The same song can be in it twice. */
+	| ({ kind: 'dropped'; songIds: string[]; fromHere: boolean } & SongDragPoint);
+
+/** Where the pointer is in the page, as `clientX` and `clientY` of an event, and what is held with it. */
+export interface SongDragPoint {
+	x: number;
+	y: number;
+	/** On a deck this means "play this now". */
+	shift: boolean;
+	/** Ctrl, or Option on a Mac: add the songs here, and leave them where they were too. */
+	copy: boolean;
+}
+
+export interface StateSource {
+	instance: string;
+	interface: string;
+}
+
+/**
+ * A later 1.x version of the host API can have more kinds. Ignore one that you don't know: check for
+ * the kinds that you use, and not for "anything else".
+ */
+export type StateMessage =
+	/** All there is. It takes the place of everything that came before. Events may be lost. */
+	| { kind: 'snapshot'; entries: (StateSource & { state: Record<string, unknown> })[] }
+	/** The fields that changed. A new source starts with one, which may be empty. */
+	| (StateSource & { kind: 'patch'; changes: Record<string, unknown> })
+	/** The latest value of live fields, at most 30 times a second. */
+	| (StateSource & { kind: 'live'; changes: Record<string, unknown> })
+	/** The source is gone. */
+	| (StateSource & { kind: 'removed' })
+	| (StateSource & { kind: 'event'; event: string; payload: unknown });
+
+/** Why Streamline or another module refused something. */
+export interface HostError extends Error {
+	/**
+	 * A later 1.x version of the host API can have more kinds, so this is any text. Treat one that you
+	 * don't know as `failed`.
+	 */
+	kind: HostErrorKind | (string & {});
+	/** Only of `failed`: what the other module said. */
+	reason?: string;
+}
+
+/** The kinds of this version. */
+export type HostErrorKind =
+	| 'unknownInterface'
+	| 'unknownVersion'
+	| 'unknownCommand'
+	| 'wrongPayload'
+	| 'tooLarge'
+	| 'denied'
+	| 'unavailable'
+	| 'unsupported'
+	| 'busy'
+	| 'circular'
+	| 'failed';

@@ -4,13 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::json;
 use streamline_core::store::Store;
 use streamline_plugin_host::Modules;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{Config, Csp, CspDirectiveSources};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Context, Manager, WebviewWindowBuilder};
+use tauri::{App, Context, Manager, WebviewWindow, WebviewWindowBuilder};
+
+use crate::module_switches;
+use crate::state::StoreSubscriptions;
 
 fn app() -> App<MockRuntime> {
     mock_builder()
@@ -44,8 +48,17 @@ fn invoke_in(
     let webview = WebviewWindowBuilder::new(app, window_label, Default::default())
         .build()
         .expect("mock webview builds");
+    send_from(&webview, url, command, body)
+}
+
+fn send_from(
+    webview: &WebviewWindow<MockRuntime>,
+    url: &str,
+    command: &str,
+    body: InvokeBody,
+) -> Result<InvokeResponseBody, serde_json::Value> {
     get_ipc_response(
-        &webview,
+        webview,
         InvokeRequest {
             cmd: command.into(),
             callback: CallbackFn(0),
@@ -155,6 +168,9 @@ fn popout_window_cannot_reach_the_layouts() {
         "layout_load",
         "layout_active",
         "layout_save",
+        "layout_add_instance",
+        "layout_remove_instance",
+        "layout_rename_instance",
         "layout_update_instance",
         "layout_export",
         "layout_import",
@@ -169,9 +185,10 @@ fn popout_window_cannot_reach_the_layouts() {
     }
 }
 
-const DECK_COMMANDS: [&str; 9] = [
+const DECK_COMMANDS: [&str; 10] = [
     "deck_load",
     "deck_load_file",
+    "deck_load_song",
     "deck_play",
     "deck_pause",
     "deck_stop",
@@ -231,9 +248,11 @@ fn only_the_main_window_reaches_the_library() {
         "library_stop_import",
         "library_entry_ids",
         "library_move",
+        "library_move_by_keys",
         "library_sort",
         "library_shuffle",
         "library_undo_sort",
+        "library_undo_songs",
         "library_remove",
         "library_check_add",
         "library_add_to",
@@ -248,6 +267,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_locate",
         "library_delete_from_device",
         "library_copy",
+        "library_song_ids",
     ] {
         // The mock app has no library, so the command itself fails, but the ACL lets it in.
         let refused = invoke_from("main", command).expect_err(command);
@@ -283,38 +303,61 @@ fn only_the_main_window_answers_dialogs() {
     }
 }
 
-/// What a command from the UI of `sender_id` comes to, in an app without modules.
-fn module_rpc_from(window_label: &str, sender_id: &str) -> serde_json::Value {
+/// What these commands for the UI in the window `window_id` come to, in an app without plugins.
+fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 3] {
+    let data_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::new(1));
     let app = app();
-    app.manage(Arc::new(Modules::new(Arc::new(Store::new(1)), [])));
-    let body = serde_json::json!({
-        "senderId": sender_id,
+    app.manage(Arc::new(Modules::new(Arc::clone(&store), [])));
+    app.manage(module_switches::tests::lifecycle(&store, data_dir.path()));
+    app.manage(StoreSubscriptions::default());
+    let rpc = json!({
+        "windowId": window_id,
         "instanceId": "deck-2",
         "interface": "test:notes@1",
         "method": "count",
         "payload": {},
     });
-    let origin = crate::ipc::WEBVIEW_ORIGIN;
-    invoke_in(&app, window_label, origin, "module_rpc", body.into())
-        .expect_err("no module is running")
+    let subscribe = json!({
+        "windowId": window_id,
+        "subscription": 1,
+        "interfaces": [],
+        "onUpdate": "__CHANNEL__:1",
+    });
+    let drag = json!({ "windowId": window_id });
+    let webview = WebviewWindowBuilder::new(&app, webview_label, Default::default())
+        .build()
+        .expect("mock webview builds");
+    [
+        ("module_rpc", rpc),
+        ("module_subscribe", subscribe),
+        ("module_may_drag_songs", drag),
+    ]
+    .map(|(command, body)| {
+        send_from(&webview, crate::ipc::WEBVIEW_ORIGIN, command, body.into())
+            .expect_err("no module is running")
+    })
 }
 
 #[test]
-fn popout_window_sends_commands_only_for_its_own_instance() {
-    let own = module_rpc_from("module-deck-1", "deck-1");
-    assert_eq!(own["kind"], "unavailable", "{own}");
+fn popout_window_asks_only_for_its_own_module() {
+    for own in ask_for("module-deck-1", "deck-1") {
+        assert_eq!(own["kind"], "unavailable", "{own}");
+    }
 
     for other in ["deck-2", "module-deck-1", ""] {
-        let denied = module_rpc_from("module-deck-1", other);
-        assert_eq!(denied["kind"], "denied", "{denied}");
+        for denied in ask_for("module-deck-1", other) {
+            assert_eq!(denied["kind"], "denied", "{denied}");
+        }
     }
 }
 
 #[test]
-fn main_window_sends_commands_for_every_instance_in_it() {
-    for sender_id in ["deck-1", "deck-2"] {
-        let answer = module_rpc_from("main", sender_id);
-        assert_eq!(answer["kind"], "unavailable", "{answer}");
+fn main_window_asks_for_every_module_in_it() {
+    for window_id in ["deck-1", "deck-2"] {
+        for answer in ask_for("main", window_id) {
+            assert_eq!(answer["kind"], "unavailable", "{answer}");
+        }
     }
 }
 

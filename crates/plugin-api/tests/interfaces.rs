@@ -208,6 +208,7 @@ fn the_library_shows_this_state() {
             ("revision", FieldType::Number),
             ("undoSortFolderId", FieldType::String),
             ("undoFolders", FieldType::String),
+            ("undoSongs", FieldType::String),
             ("imports", FieldType::Json),
         ],
     );

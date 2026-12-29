@@ -45,6 +45,16 @@ export function failureText(failure: EncoderFailure, afterOutage = false): strin
 			return m.encoders_failure_no_password();
 		case 'codec':
 			return m.encoders_failure_codec();
+		case 'fileMissing':
+			return m.encoders_failure_file_missing();
+		case 'fileNotWritable':
+			return m.encoders_failure_file_not_writable();
+		case 'diskFull':
+			return m.encoders_failure_disk_full();
+		case 'fileTooLarge':
+			return m.encoders_failure_file_too_large();
+		case 'fileFailed':
+			return m.encoders_failure_file_failed();
 	}
 }
 

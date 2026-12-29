@@ -1,10 +1,13 @@
-//! Sends the now-playing title to Icecast with the `updinfo` admin request, which changes the
-//! title of a mount that has a source.
+//! Sends the now-playing title to the listeners. For MP3 that goes to Icecast with the `updinfo`
+//! admin request, which changes the title of a mount that has a source. Icecast refuses that for
+//! Ogg, where the title is in the stream itself.
 
 use std::fmt::Write as _;
+use std::future;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
+use streamline_encode::{Encoder, StreamTags};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -19,21 +22,21 @@ use crate::{IcecastConfig, StreamError};
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// Icecast drops a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
-/// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
-/// the rest of a head of a typical size.
-const MAX_TITLE_CHARS: usize = 256;
 /// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 /// What Icecast answers, with status 200, to a mount that can't take a title, like an Ogg stream.
 const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 
 /// Keeps the title that Icecast shows for the mount up to date with the newest value of `titles`,
-/// until the sender of `titles` is gone. The title that is there when it starts goes out first.
+/// until the sender of `titles` is gone. The title that is there when it starts goes out first, as
+/// the one line of [`StreamTags::line`].
 ///
 /// At most one request goes out every 3 seconds. A title that arrives sooner waits for its turn,
 /// and a newer one takes its place. A title without text, once control characters and the space
 /// around it are gone, is not sent: the server keeps showing the title it has. Titles are cut to
 /// 256 characters.
+///
+/// It is for MP3. [`send_titles_in_stream`] does the same for Ogg.
 ///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
 /// mount. A request that fails on the network is tried again in its turn, unless the sender of
@@ -45,7 +48,7 @@ const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 /// until it hears one.
 pub async fn send_titles(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
 ) -> Result<(), StreamError> {
     send_titles_with(icecast_config, titles, &TlsHandshakes::trusting(&[])).await
 }
@@ -55,7 +58,7 @@ pub async fn send_titles(
 #[cfg(feature = "test-roots")]
 pub async fn send_titles_trusting(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
     extra_roots: &[Vec<u8>],
 ) -> Result<(), StreamError> {
     send_titles_with(
@@ -68,24 +71,56 @@ pub async fn send_titles_trusting(
 
 async fn send_titles_with(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
-    keep_updated(&icecast_config.mount, titles, |title| async move {
-        update(icecast_config, &title, tls_handshakes).await
+    let mount = &icecast_config.mount;
+    keep_updated(titles, |tags| async move {
+        tracing::debug!(%mount, "updating the title on Icecast");
+        let outcome = update(icecast_config, &tags.line(), tls_handshakes).await;
+        match &outcome {
+            Ok(()) => {}
+            Err(err @ StreamError::Network(_)) => {
+                tracing::warn!(%mount, %err, "cannot update the title");
+            }
+            Err(err) => tracing::warn!(%mount, %err, "Icecast refused the title"),
+        }
+        outcome
     })
     .await
 }
 
-/// The loop of [`send_titles`], with the request as a parameter so the tests can run it without a
-/// network.
+/// Keeps the title in the Ogg stream of the encoder up to date with the newest value of `titles`,
+/// until the sender of `titles` is gone. It takes the same titles as [`send_titles`], and at the
+/// same pace.
+///
+/// Another title starts a new logical stream at the audio that is encoded next, so a listener
+/// gets it with that audio. The same title again starts nothing. `docs/ogg-titles.md` lists the
+/// players that stop at a new stream.
+///
+/// Run it for as long as the encoder runs, also while there is no connection: the title is part of
+/// the audio that goes out later.
+pub async fn send_titles_in_stream(encoder: &Encoder, titles: &mut watch::Receiver<StreamTags>) {
+    let mut current = None;
+    keep_updated(titles, |tags| {
+        if current.as_ref() != Some(&tags) {
+            tracing::debug!("starting an Ogg stream for the title");
+            encoder.start_stream(tags.clone());
+            current = Some(tags);
+        }
+        future::ready(Ok(()))
+    })
+    .await
+    .expect("the encoder refuses no title");
+}
+
+/// The loop of [`send_titles`] and [`send_titles_in_stream`], with the request as a parameter.
 async fn keep_updated<Request, Response>(
-    mount: &str,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
     mut request: Request,
 ) -> Result<(), StreamError>
 where
-    Request: FnMut(String) -> Response,
+    Request: FnMut(StreamTags) -> Response,
     Response: Future<Output = Result<(), StreamError>>,
 {
     let mut last_request: Option<Instant> = None;
@@ -103,28 +138,22 @@ where
         if failed && titles.has_changed().is_err() {
             return Ok(());
         }
-        let title = song(&titles.borrow_and_update());
+        let tags = titles.borrow_and_update().clone();
         first = false;
         failed = false;
-        if title.is_empty() {
+        if tags.line().is_empty() {
             continue;
         }
         last_request = Some(Instant::now());
-        tracing::debug!(%mount, "updating the title on Icecast");
-        let outcome = request(title).await;
-        match outcome {
+        match request(tags).await {
             Ok(()) => {}
-            Err(err @ StreamError::Network(_)) => {
-                tracing::warn!(%mount, %err, "cannot update the title");
+            Err(StreamError::Network(_)) => {
                 if titles.has_changed().is_err() {
                     return Ok(());
                 }
                 failed = true;
             }
-            Err(err) => {
-                tracing::warn!(%mount, %err, "Icecast refused the title");
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -218,15 +247,6 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
     head_with_authorization(icecast_config, &before_authorization, &after_authorization)
 }
 
-/// The title as it is sent: no control characters, no space around it, at most 256 characters.
-fn song(title: &str) -> String {
-    single_line(title)
-        .trim()
-        .chars()
-        .take(MAX_TITLE_CHARS)
-        .collect()
-}
-
 /// Everything but letters, digits and `-._~` as `%XX` per byte, so the text can't end its query
 /// value or start another one.
 fn percent_encode(text: &str) -> String {
@@ -244,9 +264,11 @@ fn percent_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::iter;
     use std::sync::{Arc, Mutex};
 
     use secrecy::SecretString;
+    use streamline_encode::{OpusCodec, PcmFormat};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::advance;
@@ -263,17 +285,11 @@ mod tests {
         assert_eq!(percent_encode(""), "");
     }
 
-    #[test]
-    fn the_song_has_no_control_characters_or_surrounding_space() {
-        assert_eq!(song(" \tArtist - Title\r\n"), "Artist - Title");
-        assert_eq!(song("A\u{0}B\u{7f}C\u{85}D"), "ABCD");
-        assert_eq!(song("  \r\n"), "");
-    }
-
-    #[test]
-    fn the_song_is_cut_at_256_characters() {
-        assert_eq!(song(&"é".repeat(300)), "é".repeat(256));
-        assert_eq!(song(&"a".repeat(256)), "a".repeat(256));
+    fn title(text: &str) -> StreamTags {
+        StreamTags {
+            title: Some(text.to_owned()),
+            artist: None,
+        }
     }
 
     fn icecast_config(mount: &str, password: &str) -> IcecastConfig {
@@ -302,7 +318,7 @@ mod tests {
     fn the_longest_request_head_fits_the_limit_of_icecast() {
         let icecast_config = icecast_config("/a-mount-of-a-typical-length.mp3", "typical-password");
 
-        let head = request_head(&icecast_config, &song(&"\u{1F3B5}".repeat(1_000)));
+        let head = request_head(&icecast_config, &title(&"\u{1F3B5}".repeat(1_000)).line());
 
         assert!(head.len() < 4096, "{}", head.len());
     }
@@ -335,17 +351,17 @@ mod tests {
         first_title: &str,
         replies: Vec<Reply>,
     ) -> (
-        watch::Sender<String>,
+        watch::Sender<StreamTags>,
         Requests,
         JoinHandle<Result<(), StreamError>>,
     ) {
-        let (titles, mut receiver) = watch::channel(first_title.to_owned());
+        let (titles, mut receiver) = watch::channel(title(first_title));
         let requests = Requests::default();
         let recorded = Arc::clone(&requests);
         let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
         let running = tokio::spawn(async move {
-            keep_updated("/live", &mut receiver, |title| {
-                recorded.lock().unwrap().push((Instant::now(), title));
+            keep_updated(&mut receiver, |tags| {
+                recorded.lock().unwrap().push((Instant::now(), tags.line()));
                 let reply = replies.lock().unwrap().pop_front().unwrap_or(Reply::Accept);
                 async move {
                     match reply {
@@ -394,14 +410,45 @@ mod tests {
         let (titles, requests, _running) = run("", vec![]);
 
         wait(10.0).await;
-        titles.send(" \r\n".to_owned()).unwrap();
+        titles.send(title(" \r\n")).unwrap();
         wait(10.0).await;
         assert!(titles_in(&requests).is_empty());
 
-        titles.send("Title".to_owned()).unwrap();
+        titles.send(title("Title")).unwrap();
         wait(0.1).await;
 
         assert_eq!(titles_in(&requests), ["Title"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_another_title_starts_an_ogg_stream() {
+        let format = PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let codec = OpusCodec::new(96, format, StreamTags::default()).unwrap();
+        let (encoder, mut writer, mut reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+        let (titles, mut receiver) = watch::channel(title("One"));
+        let mut ogg = Vec::new();
+
+        let changes = async {
+            for text in ["One", "One", " ", "Two"] {
+                titles.send(title(text)).unwrap();
+                wait(3.0).await;
+                writer.push(&[0.0; 2 * 4_800]);
+                ogg.extend(iter::repeat_with(|| reader.pop()).find_map(|chunk| chunk));
+            }
+        };
+        tokio::select! {
+            () = send_titles_in_stream(&encoder, &mut receiver) => panic!("it ended"),
+            () = changes => {}
+        }
+
+        drop(encoder);
+        ogg.extend(iter::from_fn(|| reader.pop()));
+        let ogg = String::from_utf8_lossy(&ogg.concat()).into_owned();
+        assert_eq!(ogg.matches("OpusHead").count(), 2);
+        assert!(ogg.find("TITLE=One") < ogg.find("TITLE=Two"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -410,7 +457,7 @@ mod tests {
         wait(10.0).await;
 
         let changed_at = Instant::now();
-        titles.send("Late".to_owned()).unwrap();
+        titles.send(title("Late")).unwrap();
         wait(0.1).await;
 
         let requests = requests.lock().unwrap();
@@ -424,8 +471,8 @@ mod tests {
         wait(0.5).await;
         assert_eq!(titles_in(&requests), ["one"]);
 
-        for title in ["two", "three", "four"] {
-            titles.send(title.to_owned()).unwrap();
+        for text in ["two", "three", "four"] {
+            titles.send(title(text)).unwrap();
             wait(0.5).await;
         }
         wait(1.0).await;
@@ -447,7 +494,7 @@ mod tests {
         wait(10.0).await;
 
         let changed_at = Instant::now();
-        titles.send("two".to_owned()).unwrap();
+        titles.send(title("two")).unwrap();
         wait(0.1).await;
 
         let requests = requests.lock().unwrap();
@@ -459,9 +506,9 @@ mod tests {
     async fn a_long_run_of_changes_never_beats_one_request_per_three_seconds() {
         let (titles, requests, _running) = run("0", vec![]);
 
-        for title in 1..=100 {
+        for number in 1..=100 {
             wait(0.25).await;
-            titles.send(title.to_string()).unwrap();
+            titles.send(title(&number.to_string())).unwrap();
         }
         wait(5.0).await;
 
@@ -498,7 +545,7 @@ mod tests {
         );
         wait(1.0).await;
 
-        titles.send("new".to_owned()).unwrap();
+        titles.send(title("new")).unwrap();
         wait(5.0).await;
 
         assert_eq!(titles_in(&requests), ["old", "new"]);
@@ -548,7 +595,7 @@ mod tests {
         let (titles, requests, running) = run("one", vec![]);
         wait(0.5).await;
 
-        titles.send("two".to_owned()).unwrap();
+        titles.send(title("two")).unwrap();
         drop(titles);
 
         assert_eq!(running.await.unwrap(), Ok(()));
@@ -711,11 +758,11 @@ mod tests {
     fn run_checked(
         server: &Server,
     ) -> (
-        watch::Sender<String>,
+        watch::Sender<StreamTags>,
         Checks,
         JoinHandle<Result<(), StreamError>>,
     ) {
-        let (titles, mut receiver) = watch::channel("Title".to_owned());
+        let (titles, mut receiver) = watch::channel(title("Title"));
         let (verifier, checks) = WaitingVerifier::new();
         let icecast_config = server.icecast_config.clone();
         let running = tokio::spawn(async move {

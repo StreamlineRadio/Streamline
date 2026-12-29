@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -871,6 +872,7 @@ describe('the messages in the deck window', () => {
 		);
 
 	const dismissTheMessage = async () => {
+		await toastsAreInPlace(app.ui);
 		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
 		await waitForNoToast();
 	};
@@ -955,8 +957,7 @@ describe('the messages in the deck window', () => {
 			await loadFile(empty, false);
 			await waitForToast(/empty\.mp3/);
 			assert.deepEqual(await deckPlaces(), before, 'while the failed load shows');
-			await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
-			await waitForNoToast();
+			await dismissTheMessage();
 			assert.deepEqual(await deckPlaces(), before, 'after the failed load');
 
 			await refuseADrop();
@@ -1152,8 +1153,7 @@ describe('the messages in the deck window', () => {
 		);
 		assert.deepEqual(message, { cutOff: false, expanded: 'true' });
 		assert.deepEqual(await deckPlaces(), before);
-		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
-		await waitForNoToast();
+		await dismissTheMessage();
 		await pause();
 	});
 
@@ -1184,6 +1184,7 @@ describe('the messages in the deck window', () => {
 		const offTheMessages = await middleOf('input[aria-label="Volume"]');
 		await dropBroken([empty, emptyTwo, emptyThree], onTheDeck);
 		await waitUntil('the third message to be counted', async () => (await waitingCount()) === '+1');
+		await toastsAreInPlace(app.ui);
 		const onTheX = await middleOf(`${TOAST} button[aria-label="Dismiss"]`);
 		/** Whether the countdown under the pointer holds, as it does on a hover. */
 		const holdsUnderThePointer = () =>

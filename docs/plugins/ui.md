@@ -126,9 +126,11 @@ When a command is refused, the promise rejects with a `HostError`. Its `kind` sa
 | `unsupported`      | The other module has an older version of the interface, without this command    |
 | `busy`             | Too many commands wait, for the other module or in this window. Try again later |
 | `circular`         | The other module waits for yours                                                |
-| `failed`           | The other module refused. `reason` is what it said                              |
+| `failed`           | The other module refused, or its answer got lost. `reason` says which           |
 
 A later version of the host API can have more kinds, also within the same major version. Treat a `kind` that you don't know as `failed`. Every error has a `message`, but only `failed` itself has a `reason`.
+
+An answer can get lost when a module hangs and the app has to step in. Every command that has no answer 5 seconds later then fails, also one that is still busy. It may have been done, or be done later, so check the state before you send it again. The app never sends a command twice.
 
 ## State
 

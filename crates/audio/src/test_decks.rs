@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -41,8 +42,17 @@ pub fn ramp_block(first_frame: u64) -> Block {
 /// Writes a 48 kHz stereo 16-bit song of `frames` frames that decodes to `ramp_block`s exactly.
 pub fn ramp_song(directory: &Path, frames: u32) -> PathBuf {
     let path = directory.join(format!("ramp-{frames}.wav"));
-    let data_bytes = frames * 4;
-    let mut file = BufWriter::new(File::create(&path).unwrap());
+    write_song(&path, 0..frames, |frame| {
+        let value = (frame % RAMP_FRAMES + 1) as i16;
+        [value, -value]
+    });
+    path
+}
+
+/// Writes a 48 kHz stereo 16-bit song with `sample_pair` of each of `frames`.
+pub fn write_song(path: &Path, frames: Range<u32>, sample_pair: impl Fn(u32) -> [i16; 2]) {
+    let data_bytes = frames.len() as u32 * 4;
+    let mut file = BufWriter::new(File::create(path).unwrap());
     file.write_all(b"RIFF").unwrap();
     file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
     file.write_all(b"WAVEfmt ").unwrap();
@@ -55,13 +65,10 @@ pub fn ramp_song(directory: &Path, frames: u32) -> PathBuf {
     file.write_all(&16_u16.to_le_bytes()).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&data_bytes.to_le_bytes()).unwrap();
-    for frame in 0..frames {
-        let value = (frame % RAMP_FRAMES + 1) as i16;
+    for value in frames.flat_map(sample_pair) {
         file.write_all(&value.to_le_bytes()).unwrap();
-        file.write_all(&(-value).to_le_bytes()).unwrap();
     }
     file.flush().unwrap();
-    path
 }
 
 pub fn new_deck() -> (Deck, streamline_media::DeckOutput) {

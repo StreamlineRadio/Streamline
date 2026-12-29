@@ -1,6 +1,7 @@
-//! What the real-time threads count: blocks the render thread was late for, device callbacks that
-//! ran dry, the backend errors the device reports, and what breaks the real-time rules. Counts only
-//! go up and are never reset: whoever reads them takes the difference between two reads.
+//! What the real-time threads count: blocks the render thread was late for, scheduled events that
+//! didn't run on their frame, device callbacks that ran dry, the backend errors the device reports,
+//! and what breaks the real-time rules. The events that the scheduler refused are here too. Counts
+//! only go up and are never reset: whoever reads them takes the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Default)]
 struct Counts {
     late_blocks: AtomicU64,
+    late_events: AtomicU64,
+    refused_events: AtomicU64,
     device_underruns: AtomicU64,
     device_backend_errors: AtomicU64,
     realtime_violations: AtomicU64,
@@ -25,6 +28,18 @@ impl XrunCounters {
     /// From the render thread, once for each block that came due before it got to it.
     pub fn record_late_block(&self) {
         self.counts.late_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From the render thread, once for each scheduled event that didn't run on its own frame.
+    pub(crate) fn record_late_events(&self, late_events: u64) {
+        self.counts
+            .late_events
+            .fetch_add(late_events, Ordering::Relaxed);
+    }
+
+    /// From the control side, once for each event that the scheduler had no room for.
+    pub(crate) fn record_refused_event(&self) {
+        self.counts.refused_events.fetch_add(1, Ordering::Relaxed);
     }
 
     /// From a device callback, once for each callback that had to play silence because the output
@@ -57,6 +72,14 @@ impl XrunCounters {
 
     pub fn late_blocks(&self) -> u64 {
         self.counts.late_blocks.load(Ordering::Relaxed)
+    }
+
+    pub fn late_events(&self) -> u64 {
+        self.counts.late_events.load(Ordering::Relaxed)
+    }
+
+    pub fn refused_events(&self) -> u64 {
+        self.counts.refused_events.load(Ordering::Relaxed)
     }
 
     pub fn device_underruns(&self) -> u64 {

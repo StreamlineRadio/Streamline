@@ -152,6 +152,7 @@ impl Parameter {
     pub fn ramp_from(&mut self, value: f32) {
         self.take_over();
         self.ramp = Ramp::between(value, self.ramp.end);
+        self.shared.keep(self.ramp);
     }
 
     /// Before its first block, goes on with the ramp of the render side that rendered last.

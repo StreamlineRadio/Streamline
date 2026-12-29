@@ -4,6 +4,7 @@ import { isRecord, type DevInspect } from './dev-inspect.ts';
 /** The health fields that count audio that went wrong. */
 const COUNTERS = [
 	'lateBlocks',
+	'lateEvents',
 	'deviceUnderruns',
 	'encoderDropoutsPcm',
 	'encoderDropoutsNet',

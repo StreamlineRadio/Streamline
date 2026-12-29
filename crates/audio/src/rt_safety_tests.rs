@@ -26,6 +26,7 @@ use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
 use crate::player::PlayerHandle;
 use crate::realtime::build_output_stream;
+use crate::scheduler::{QUEUE_CAPACITY, timeline};
 use crate::sink::OutputSink;
 use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
@@ -175,9 +176,9 @@ fn the_utility_nodes_do_not_allocate_also_when_a_ramp_goes_on_in_a_new_graph() {
 }
 
 #[test]
-fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp() {
-    let mut crossfader = CrossfaderHandle::default();
-    let crossfader_graph = |crossfader: &CrossfaderHandle| {
+fn a_crossfader_does_not_allocate_also_when_it_is_changed_and_goes_on_in_a_new_graph() {
+    let crossfader = CrossfaderHandle::default();
+    let crossfader_graph = || {
         let mut builder = GraphBuilder::new();
         let input_a = builder.add(Constant(0.5));
         let input_b = builder.add(Constant(0.25));
@@ -186,9 +187,9 @@ fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp
         builder.connect_to_input(input_b, output_node, INPUT_B);
         builder.compile(output_node).unwrap()
     };
-    let mut current = Box::new(crossfader_graph(&crossfader));
+    let mut current = Box::new(crossfader_graph());
     let (mut sender, mut receiver) = swap_channel(uncollected());
-    sender.send(crossfader_graph(&crossfader));
+    sender.send(crossfader_graph());
 
     assert_eq!(
         allocations_in(|| {
@@ -197,9 +198,7 @@ fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp
                 crossfader.set_curve(curve);
                 crossfader.set_position(-1.0);
                 current.render();
-                let next_frame = crossfader.frames_rendered();
-                crossfader.ramp_at(next_frame + 9, 1.0, Duration::from_millis(10));
-                crossfader.ramp_at(next_frame + 10, 1.0, Duration::from_millis(10));
+                crossfader.set_position(1.0);
                 current.render();
                 receiver.swap_in(&mut current);
                 for _ in 0..3 {
@@ -210,6 +209,62 @@ fn a_crossfader_does_not_allocate_also_when_the_render_thread_schedules_the_ramp
         0
     );
     assert_eq!(*current.output(), [[0.25; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn planned_events_do_not_allocate_also_when_the_queue_is_full_and_a_new_graph_takes_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let (deck, output) = new_deck();
+    let player = PlayerHandle::new(output);
+    let crossfader = CrossfaderHandle::default();
+    let planned_graph = || {
+        let mut builder = GraphBuilder::new();
+        let input_a = builder.add(player.node());
+        let output_node = builder.add(crossfader.node());
+        builder.connect_to_input(input_a, output_node, INPUT_A);
+        builder.compile(output_node).unwrap()
+    };
+    let mut current = Box::new(planned_graph());
+    deck.load(ramp_song(directory.path(), 4_000));
+    render_until_loaded(&deck, &mut current);
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(planned_graph());
+    let xruns = XrunCounters::default();
+    let (mut scheduler, mut timeline) = timeline(&xruns);
+
+    assert_eq!(
+        allocations_in(|| {
+            timeline.render(&mut current);
+            for block in 0..12 {
+                let next_frame = scheduler.next_frame();
+                let mut last = None;
+                for event in 0..QUEUE_CAPACITY as u64 {
+                    // Backwards, so there is something to sort. The first ones are late.
+                    let frame = next_frame + 200 - 4 * event;
+                    let fade = Duration::from_millis(event % 2);
+                    last = Some(match event % 3 {
+                        0 => scheduler.play_at(&player, frame),
+                        1 => scheduler.stop_at(&player, frame, fade),
+                        _ => scheduler.ramp_at(&crossfader, frame, 1.0 - event as f32 / 32.0, fade),
+                    });
+                }
+                assert!(scheduler.play_at(&player, next_frame).is_err());
+                assert!(scheduler.cancel(last.unwrap().unwrap()));
+                if block == 6 {
+                    receiver.swap_in(&mut current);
+                }
+                timeline.render(&mut current);
+            }
+            // Without a song, and one for a player that no graph has any more.
+            deck.unload();
+            timeline.render(&mut current);
+            scheduler.play_at(&player, 0).unwrap();
+            timeline.render(&mut current);
+        }),
+        0
+    );
+    assert!(xruns.late_events() > 0);
+    assert!(player.faded() > 0);
 }
 
 #[test]
@@ -792,6 +847,7 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     let (freed, freed_on) = mpsc::channel();
     let mut studio = Studio::new(freed);
     let stats = studio.engine.stats_handle();
+    let mut scheduler = studio.engine.scheduler().unwrap();
     for _ in 0..3 {
         studio.add_playing_deck(&song);
     }
@@ -815,6 +871,15 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
         player.fade_out(Duration::from_millis(5));
         studio.wait_for_the_next_blocks();
         player.play();
+        studio.wait_for_the_next_blocks();
+        let next_frame = scheduler.next_frame();
+        for (frame, fade) in [(next_frame + 300, 5), (next_frame + 700, 0)] {
+            let fade = Duration::from_millis(fade);
+            scheduler.stop_at(player, frame, fade).unwrap();
+            scheduler.play_at(player, frame + 200).unwrap();
+        }
+        let cancelled = scheduler.play_at(player, next_frame + 1_000).unwrap();
+        scheduler.cancel(cancelled);
         studio.wait_for_the_next_blocks();
         player.stop();
         deck.unload();

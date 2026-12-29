@@ -1,5 +1,6 @@
 //! What a node costs the render thread per block. Every case renders a chain of the same node, and
-//! the time over a chain without it is divided over its nodes:
+//! the time over a chain without it is divided over its nodes. The last cases are what a timeline
+//! adds to a block of the whole graph, over 64 of them:
 //! `cargo bench -p streamline-audio --bench node_cost`
 
 use std::hint::black_box;
@@ -9,7 +10,9 @@ use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
+use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
+use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
 const NODES: usize = 64;
@@ -63,13 +66,60 @@ fn chain(mut add: impl FnMut(&mut GraphBuilder, u32) -> NodeId) -> Graph {
 
 /// The median time of a block, with `before_block` run before each one.
 fn block_time(mut graph: Graph, mut before_block: impl FnMut(u32)) -> Duration {
+    median_time(|block| {
+        before_block(block);
+        graph.render();
+        black_box(graph.output());
+    })
+}
+
+/// What a timeline with `waiting_events` adds to a block. Without a number, that of a graph alone.
+fn timeline_time(waiting_events: Option<usize>) -> Duration {
+    let crossfader = CrossfaderHandle::default();
+    let mut timelines: Vec<_> = (0..NODES)
+        .map(|_| {
+            let mut builder = GraphBuilder::new();
+            let output_node = builder.add(Bus);
+            let graph = builder.compile(output_node).unwrap();
+            let (mut scheduler, timeline) = timeline(&XrunCounters::default());
+            for _ in 0..waiting_events.unwrap_or_default() {
+                scheduler
+                    .ramp_at(&crossfader, u64::MAX, 1.0, Duration::ZERO)
+                    .unwrap();
+            }
+            (graph, timeline, scheduler)
+        })
+        .collect();
+    median_time(|_| {
+        for (graph, timeline, _) in &mut timelines {
+            match waiting_events {
+                Some(_) => timeline.render(graph),
+                None => graph.render(),
+            }
+            black_box(graph.output());
+        }
+    })
+}
+
+/// Like `block_time`, on a timeline that `before_block` schedules events on.
+fn timeline_block_time(
+    mut graph: Graph,
+    mut before_block: impl FnMut(&mut Scheduler, u32),
+) -> Duration {
+    let (mut scheduler, mut timeline) = timeline(&XrunCounters::default());
+    median_time(|block| {
+        before_block(&mut scheduler, block);
+        timeline.render(&mut graph);
+        black_box(graph.output());
+    })
+}
+
+fn median_time(mut render_block: impl FnMut(u32)) -> Duration {
     let mut rounds: Vec<Duration> = (0..ROUNDS)
         .map(|_| {
             let started = Instant::now();
             for block in 0..BLOCKS_PER_ROUND {
-                before_block(block);
-                graph.render();
-                black_box(graph.output());
+                render_block(block);
             }
             started.elapsed() / BLOCKS_PER_ROUND
         })
@@ -88,7 +138,7 @@ fn main() {
     };
     let gains: Vec<GainHandle> = (0..NODES).map(|_| GainHandle::default()).collect();
     let gain_chain = || chain(|builder, index| builder.add(gains[index as usize].node()));
-    let mut crossfaders: Vec<CrossfaderHandle> =
+    let crossfaders: Vec<CrossfaderHandle> =
         (0..NODES).map(|_| CrossfaderHandle::default()).collect();
     let crossfader_chain = |crossfaders: &[CrossfaderHandle]| {
         let mut noise = None;
@@ -140,11 +190,14 @@ fn main() {
         ),
         (
             "crossfader, always in a scheduled linear ramp",
-            block_time(crossfader_chain(&crossfaders), |block| {
-                for crossfader in &mut crossfaders {
+            timeline_block_time(crossfader_chain(&crossfaders), |scheduler, block| {
+                let next_frame = scheduler.next_frame();
+                for crossfader in &crossfaders {
                     crossfader.set_curve(Curve::Linear);
                     let position = if block % 2 == 0 { -0.1 } else { 0.1 };
-                    crossfader.ramp_at(0, position, Duration::from_millis(10));
+                    scheduler
+                        .ramp_at(crossfader, next_frame, position, Duration::from_millis(10))
+                        .unwrap();
                 }
             }),
         ),
@@ -166,9 +219,21 @@ fn main() {
             block_time(chain(|builder, _| builder.add(Shows(key.clone()))), |_| {}),
         ),
     ];
+    let graphs_alone = timeline_time(None);
+    let timeline_cases = [
+        ("timeline without events", timeline_time(Some(0))),
+        ("timeline with 3 waiting events", timeline_time(Some(3))),
+        (
+            "timeline with a full queue of waiting events",
+            timeline_time(Some(QUEUE_CAPACITY)),
+        ),
+    ];
+    let node_costs = cases.map(|(name, time)| (name, time.saturating_sub(empty)));
+    let timeline_costs =
+        timeline_cases.map(|(name, time)| (name, time.saturating_sub(graphs_alone)));
     let block_nanos = BLOCK_FRAMES as f64 / f64::from(SAMPLE_RATE) * 1e9;
-    for (name, time) in cases {
-        let nanos = time.saturating_sub(empty).as_nanos() as f64 / NODES as f64;
+    for (name, cost) in node_costs.into_iter().chain(timeline_costs) {
+        let nanos = cost.as_nanos() as f64 / NODES as f64;
         println!(
             "{name}: {nanos:.0} ns per block, {:.4}% of the time a block has",
             nanos / block_nanos * 100.0

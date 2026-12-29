@@ -8,6 +8,9 @@ use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag};
 
+use crate::changed_file::ChangedFile;
+use crate::id3v2::{WithoutChapters, without_compressed_frames};
+
 /// Tags and audio properties of one file, shaped like the `songs` columns.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Metadata {
@@ -62,16 +65,26 @@ pub(crate) fn metadata_of(path: &Path, file: io::Result<impl Read + Seek>) -> Me
     }
 }
 
-fn read_file(path: &Path, file: impl Read + Seek) -> Option<(TaggedFile, Option<&'static str>)> {
-    let options = ParseOptions::new()
-        .parsing_mode(ParsingMode::Relaxed)
-        .read_cover_art(false);
-    let file = BufReader::new(file);
+/// Finds out what kind of file it is, by its bytes and else by its name, to read its tags with
+/// `options`. Compressed ID3v2 frames and chapters are left out.
+pub(crate) fn probe<File: Read + Seek>(
+    path: &Path,
+    file: File,
+    options: ParseOptions,
+) -> io::Result<Probe<BufReader<WithoutChapters<ChangedFile<File>>>>> {
+    let file = BufReader::new(WithoutChapters::new(without_compressed_frames(file)?));
     let probe = match FileType::from_path(path) {
         Some(file_type) => Probe::with_file_type(file, file_type),
         None => Probe::new(file),
     };
-    let probe = probe.options(options).guess_file_type().ok()?;
+    probe.options(options).guess_file_type()
+}
+
+fn read_file(path: &Path, file: impl Read + Seek) -> Option<(TaggedFile, Option<&'static str>)> {
+    let options = ParseOptions::new()
+        .parsing_mode(ParsingMode::Relaxed)
+        .read_cover_art(false);
+    let probe = probe(path, file, options).ok()?;
     let codec = match probe.file_type() {
         Some(FileType::Mp4) => {
             let mp4 = Mp4File::read_from(&mut probe.into_inner(), options).ok()?;

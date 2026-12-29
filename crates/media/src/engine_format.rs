@@ -109,7 +109,8 @@ impl Resampling {
     }
 }
 
-fn append_stereo(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+/// Appends the two channels that a deck plays of interleaved samples with `channels` channels.
+pub(crate) fn append_stereo(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
     match channels {
         2 => out.extend_from_slice(samples),
         1 => out.extend(samples.iter().flat_map(|value| [*value, *value])),

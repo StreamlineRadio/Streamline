@@ -1,24 +1,43 @@
 //! Decoding and media analysis.
 
 mod analysis;
+#[cfg(any(test, feature = "test-hooks"))]
+mod broken_file;
+mod cache_file;
 #[cfg(windows)]
 mod cancel_calls;
+mod changed_file;
+mod cover_art;
+mod cue_points;
 mod deck;
+mod end_tags;
 mod engine_format;
+mod gated_file;
+mod id3v2;
 mod load_error;
+mod loudness;
 mod metadata;
 mod opus;
 mod peaks;
 mod read_gate;
 mod seek_points;
+mod skipped_tag;
 mod song_file;
 mod source;
+mod tag_pictures;
 #[cfg(test)]
 mod test_files;
+mod thumbnails;
+mod vorbis_header;
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub use analysis::analyze_broken_file;
 pub use analysis::{Analysis, AnalysisError, analyze, read_seek_points};
+pub use cover_art::{CoverArt, CoverArtError, CoverPicture, read_cover_picture};
+pub use cue_points::CuePoints;
 pub use deck::{Clock, Deck, DeckEvent, DeckOutput, READY_FRAMES, SeekMode};
 pub use load_error::LoadError;
+pub use loudness::Loudness;
 pub use metadata::{Metadata, read_metadata};
 pub use peaks::{PEAK_LEVELS, Peaks};
 pub use read_gate::{DeckBusy, ReadGate};

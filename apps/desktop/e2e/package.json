@@ -8,7 +8,7 @@
 		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle && pnpm build-modules && pnpm build-examples",
 		"build-modules": "cargo build --locked --release --target wasm32-wasip2 --package streamline-test-background",
 		"build-examples": "pnpm --filter hello-window build",
-		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
+		"e2e": "pnpm build-app && node --import ./src/own-display.ts --test --test-timeout=60000 \"src/*.e2e.ts\"",
 		"check": "tsc --noEmit",
 		"lint": "prettier --check . && eslint .",
 		"lint:fix": "prettier --write . && eslint --fix ."

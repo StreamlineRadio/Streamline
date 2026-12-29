@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # It has to be the version that cpal uses, see crates/audio/Cargo.toml.
+      - dependency-name: audio_thread_priority
     groups:
       minor-and-patch:
         update-types:

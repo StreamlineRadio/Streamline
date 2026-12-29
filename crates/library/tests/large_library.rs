@@ -89,19 +89,26 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     }
 
     let search_limit = Duration::from_millis(300);
+    let indexed_search_limit = Duration::from_millis(20);
     let some = timed(
         "search, count and first page, some matches",
-        search_limit,
+        indexed_search_limit,
         || library.page(&query("4242", 0)).unwrap(),
     );
     println!("  ({} matches)", some.total);
     assert!(some.total > 0 && some.total < SIZE);
     let none = timed(
         "search, count and first page, no match",
-        search_limit,
+        indexed_search_limit,
         || library.page(&query("nothing", 0)).unwrap(),
     );
     assert_eq!(none.total, 0);
+    let too_short_for_the_index = timed(
+        "search, count and first page, two characters without a match",
+        search_limit,
+        || library.page(&query("zq", 0)).unwrap(),
+    );
+    assert_eq!(too_short_for_the_index.total, 0);
     let every = timed(
         "search, count and first page, every item",
         search_limit,

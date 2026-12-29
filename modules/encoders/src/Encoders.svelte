@@ -10,7 +10,8 @@
 		faTrashCan,
 		faTriangleExclamation
 	} from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, MasterLevel, Modal, type ShowToast } from '@streamline/components';
+	import { IconButton, Modal, type ShowToast } from '@streamline/components';
+	import { MasterLevel } from '@streamline/components/internal';
 	import EncoderModal from './EncoderModal.svelte';
 	import type { EncodersState } from './encoders-state.svelte';
 	import { droppedSeconds, formatBytes, formatDuration, formatSeconds } from './format';
@@ -158,7 +159,7 @@
 		<IconButton icon={faPlus} title={m.encoders_add()} size="sm" onclick={() => (editing = null)} />
 	</div>
 
-	<ul class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2">
+	<ul class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2" data-encoder-list>
 		{#each encodersState.encoders as encoder (encoder.encoderId)}
 			{@const status = host.status(encoder.encoderId)}
 			{@const active = isActive(status)}
@@ -316,7 +317,7 @@
 				type="button"
 				onclick={() => confirmDelete(encoder)}
 				disabled={active}
-				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors enabled:hover:bg-danger-600 disabled:cursor-not-allowed disabled:opacity-50"
+				class="rounded border border-danger-500 bg-danger-700 px-4 py-1.5 text-xs font-bold tracking-[0.18em] text-primary-50 uppercase transition-colors enabled:hover:bg-danger-600 disabled:cursor-no-drop disabled:opacity-50"
 			>
 				{m.encoders_delete()}
 			</button>

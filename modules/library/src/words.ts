@@ -252,6 +252,13 @@ export function folderErrorToast(err: unknown, fallback: string): Said {
 	}
 }
 
+/** Why "Undo" left the songs of a list where they are. */
+export function undoSongsErrorToast(err: unknown): Said {
+	return kindOf(err) === 'folderGone'
+		? warning(m.library_undo_songs_folder_gone())
+		: changeErrorToast(err, m.library_undo_songs_failed());
+}
+
 /** The name a taken folder name can be changed to, if the host said one. */
 export function freeName(err: unknown): string | undefined {
 	if (kindOf(err) !== 'folderNameTaken') return undefined;

@@ -776,13 +776,15 @@ mod tests {
         }
 
         /// Puts songs in All media with these titles, whose files aren't there. Returns their ids.
+        /// Their paths have no part of the temporary folder: a search looks in the path too, and in
+        /// about 1 of 300,000 runs the random name of that folder has a word like `blue` in it.
         fn seed(&self, titles: impl IntoIterator<Item = String>) -> Vec<String> {
             let songs: Vec<Song> = titles
                 .into_iter()
                 .enumerate()
                 .map(|(number, title)| {
-                    let path = self.music.join(format!("seeded-{number}.mp3"));
-                    song(&spelling(&path), &title)
+                    let path = format!("/not-there/seeded-{number}.mp3");
+                    song(&spelling(Path::new(&path)), &title)
                 })
                 .collect();
             let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
@@ -974,6 +976,7 @@ mod tests {
         shop.library.add_entries(&pop, 0, &song_ids[1..]).unwrap();
         let found = |folder_id: &str, text: &str| {
             let page = shop.logic("readList", query(folder_id, text, 0)).unwrap();
+            println!("{text:?} in {folder_id} gives {page}");
             let titles: Vec<String> = titles(&page).into_iter().map(str::to_owned).collect();
             assert_eq!(page["total"], titles.len());
             titles

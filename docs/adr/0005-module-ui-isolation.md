@@ -1,6 +1,6 @@
 # ADR 0005: how the web UI of a module is isolated (UIH-01)
 
-- Status: accepted. On Windows and macOS only dragging songs is measured. The other findings there are from source and docs (see Not measured)
+- Status: accepted. On Windows and macOS only drags are measured, of songs, and of files and links (#833). The other findings there are from source and docs (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
 - Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
@@ -370,14 +370,14 @@ Measured with WebKitGTK 2.52.6 in a headless KWin, a debug build with DMABUF off
 
 ## Not measured
 
-`module-ui.e2e.ts` runs a hostile module in the real app on Linux, docked and popped out. We can't run that on Windows and macOS yet. Dragging songs is the only part that I measured there. Check these on a real machine before modules of others can be installed there:
+`module-ui.e2e.ts` runs a hostile module in the real app on Linux, docked and popped out. We can't run that on Windows and macOS yet. Drags are the only part that I measured there. Check these on a real machine before modules of others can be installed there:
 
 - WebView2: a call through `__TAURI_INTERNALS__` in the frame is refused, also when Tauri falls back to `postMessage`. I only tried two commands there: `settings_set` changed nothing, and `module_drag_input` got no answer in 5 seconds.
-- WebView2: messages from a frame, with and without files, don't reach the listeners of the app.
+- WebView2: messages from a frame without files don't reach the listeners of the app. With a file they don't (#833).
 - WebView2: `preconnect` and `dns-prefetch`. I found no switch for them.
 - WebView2: WebRTC. Our policy doesn't stop it. WebKitGTK here has no WebRTC. Chrome 152 has a [`Connection-Allowlist`](https://developer.chrome.com/blog/connection-allowlist-announcement) header that blocks WebRTC by default, so try that first.
-- WebView2: whether a frame can take the focus from a text field of the app, and what a file or a link does that is dropped on a frame.
-- WebView2 and WKWebView: a link from a module that is dropped on the app, and on the module itself.
+- WebView2: whether a frame can take the focus from a text field of the app, and what a link does that is dropped on a frame. A module gets the contents of a file that is dropped on it, and not the path (#833).
+- WebView2 and WKWebView: a web link from a module that is dropped on the app, and on the module itself. An address that a module puts in a drag does nothing when it is dropped on the app (#833).
 - WebView2 and WKWebView: what a flood does there, and whether the app stops it.
 - WebView2: whether a frame of a module has a process of its own, and the page of the app goes on while it hangs.
 - WebView2: that F5, Ctrl+P, Ctrl+F and the zoom keys do nothing in a module that has the focus, and copy, paste and undo do.

@@ -315,7 +315,7 @@ fn only_the_main_window_answers_dialogs() {
 }
 
 /// What these commands for the UI in the window `window_id` come to, in an app without plugins.
-fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 4] {
+fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 5] {
     let data_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::new(1));
     let app = app();
@@ -336,6 +336,7 @@ fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 4] {
         "onUpdate": "__CHANNEL__:1",
     });
     let drag = json!({ "windowId": window_id });
+    let song = json!({ "windowId": window_id, "songId": "song-1" });
     let webview = WebviewWindowBuilder::new(&app, webview_label, Default::default())
         .build()
         .expect("mock webview builds");
@@ -344,6 +345,7 @@ fn ask_for(webview_label: &str, window_id: &str) -> [serde_json::Value; 4] {
         ("module_subscribe", subscribe),
         ("module_may_drag_songs", drag.clone()),
         ("module_drag_input", drag),
+        ("module_song_title", song),
     ]
     .map(|(command, body)| {
         send_from(&webview, crate::ipc::WEBVIEW_ORIGIN, command, body.into())
@@ -374,14 +376,15 @@ fn main_window_asks_for_every_module_in_it() {
 }
 
 #[test]
-fn only_a_page_of_the_app_asks_about_the_pointer_and_the_keys() {
-    let from_elsewhere = ["main", "module-deck-1"].into_iter().flat_map(|window| {
-        ["https://example.com", "about:srcdoc"]
-            .map(|url| invoke_from_url(window, url, "module_drag_input"))
-    });
-    for answer in from_elsewhere.chain([invoke_from("injected", "module_drag_input")]) {
-        let denied = answer.expect_err("the system was asked");
-        assert!(denied.to_string().contains("not allowed"), "{denied}");
+fn only_a_page_of_the_app_asks_about_a_drag() {
+    for command in ["module_drag_input", "module_song_title"] {
+        let from_elsewhere = ["main", "module-deck-1"].into_iter().flat_map(|window| {
+            ["https://example.com", "about:srcdoc"].map(|url| invoke_from_url(window, url, command))
+        });
+        for answer in from_elsewhere.chain([invoke_from("injected", command)]) {
+            let denied = answer.expect_err("it got an answer");
+            assert!(denied.to_string().contains("not allowed"), "{denied}");
+        }
     }
 }
 

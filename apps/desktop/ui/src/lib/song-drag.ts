@@ -1,4 +1,5 @@
 import { elementUnderToasts } from '@streamline/components/internal';
+import { songDragLabel } from './song-drag-label.svelte';
 
 /** Where the pointer is in the window of the app, in CSS pixels, and what is held with it. */
 export interface DragPoint {
@@ -47,25 +48,39 @@ export class SongDrag {
 	readonly #songIds: () => Promise<string[]>;
 	readonly #source: Element | null;
 	#hovered: SongTarget | undefined;
+	#label: string | undefined;
+	/** Where the songs are, until they are let go. */
+	#at: DragPoint | undefined;
 
 	/**
-	 * Only a drop that a window takes asks for the ids of the songs. `source` is the element that the
+	 * Only a drop that a window takes asks for the ids of the songs. `label` is what goes along with
+	 * the pointer (`labelOfSongs`). When it rejects there is none. `source` is the element that the
 	 * window they come from takes songs with, when it takes any.
 	 */
-	constructor(songIds: () => Promise<string[]>, source: Element | null = null) {
+	constructor(
+		songIds: () => Promise<string[]>,
+		label: string | Promise<string>,
+		source: Element | null = null
+	) {
 		this.#songIds = songIds;
 		this.#source = source;
+		Promise.resolve(label).then(
+			(text) => {
+				this.#label = text;
+				this.#showLabel();
+			},
+			() => {}
+		);
 	}
 
 	move(at: DragPoint) {
-		const target = songTargetAt(at.x, at.y);
-		if (target !== this.#hovered) this.cancel();
-		this.#hovered = target;
-		target?.hover(this.#over(target, at));
+		this.#at = at;
+		this.#showLabel();
+		this.#hover(at);
 	}
 
 	async drop(at: DragPoint) {
-		this.move(at);
+		this.#hover(at);
 		const target = this.#hovered;
 		this.cancel();
 		if (!target) return;
@@ -74,6 +89,25 @@ export class SongDrag {
 	}
 
 	cancel() {
+		this.#at = undefined;
+		songDragLabel.hide();
+		this.#leave();
+	}
+
+	#showLabel() {
+		if (this.#at && this.#label) {
+			songDragLabel.show({ text: this.#label, x: this.#at.x, y: this.#at.y });
+		}
+	}
+
+	#hover(at: DragPoint) {
+		const target = songTargetAt(at.x, at.y);
+		if (target !== this.#hovered) this.#leave();
+		this.#hovered = target;
+		target?.hover(this.#over(target, at));
+	}
+
+	#leave() {
 		this.#hovered?.hover(null);
 		this.#hovered = undefined;
 	}

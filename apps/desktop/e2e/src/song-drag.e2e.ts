@@ -129,6 +129,18 @@ describe('songs that the user drags between windows, in the real app', () => {
 			index
 		);
 
+	/** The label at the pointer, with where it is. */
+	const label = () =>
+		run<{ text: string; left: number; top: number; right: number; bottom: number } | null>(
+			`const shown = document.querySelector('[data-song-drag-label]');
+			if (!shown) return null;
+			const { left, top, right, bottom } = shown.getBoundingClientRect();
+			return { text: shown.textContent.trim(), left, top, right, bottom };`
+		);
+	const waitForLabel = (text: string) =>
+		waitUntil(`the label ${text}`, async () => (await label())?.text === text);
+	const assertNoLabel = async () => assert.equal(await label(), null);
+
 	const isMarked = () =>
 		run<boolean>(`return document.querySelector('[data-takes-songs]') !== null;`);
 	const deckToasts = () =>
@@ -260,11 +272,13 @@ describe('songs that the user drags between windows, in the real app', () => {
 				async beforeLettingGo() {
 					await waitUntil('the mark on the deck', isMarked);
 					assert.equal(await deckPlaces(), before);
+					assert.equal((await label())?.text, 'one');
 				}
 			});
 
 			await waitForDeck('one');
 			assert.equal(await isMarked(), false);
+			await assertNoLabel();
 			assert.equal((await deckState()).isPlaying, false);
 		});
 
@@ -272,7 +286,9 @@ describe('songs that the user drags between windows, in the real app', () => {
 			await app.ui.clickAt(await songRow('two'));
 			await app.ui.clickAt(await songRow('three'), { modifiers: ['shift'] });
 
-			await app.ui.drag(await songRow('two'), await inWindow('deck-1'));
+			await app.ui.drag(await songRow('two'), await inWindow('deck-1'), {
+				beforeLettingGo: () => waitForLabel('2 songs')
+			});
 
 			await waitForDeck('three');
 			assert.deepEqual(await deckToasts(), []);
@@ -283,14 +299,73 @@ describe('songs that the user drags between windows, in the real app', () => {
 				await app.ui.drag(await songRow('one'), await inWindow('deck-1'), {
 					async beforeLettingGo() {
 						await waitUntil('the mark on the deck', isMarked);
+						assert.notEqual(await label(), null);
 						await app.ui.press(KEYS.escape);
 						await waitUntil('no mark', async () => !(await isMarked()));
+						await assertNoLabel();
 					}
 				});
 			}));
 
 		it('does nothing when they are let go beside a window', () =>
-			assertNothingLoads(async () => app.ui.drag(await songRow('one'), { x: 640, y: 700 })));
+			assertNothingLoads(async () => {
+				await app.ui.drag(
+					await songRow('one'),
+					{ x: 640, y: 700 },
+					{
+						beforeLettingGo: () => waitForLabel('one')
+					}
+				);
+				await assertNoLabel();
+			}));
+
+		it('has a label beside the pointer that catches nothing, and stays in the window at its edges', async () => {
+			const { width, height } = await run<{ width: number; height: number }>(
+				'return { width: innerWidth, height: innerHeight };'
+			);
+			const corner = { x: width - 2, y: height - 2 };
+			const places: [Point, (shown: NonNullable<Awaited<ReturnType<typeof label>>>) => boolean][] =
+				[
+					[{ x: 640, y: 480 }, ({ left, top }) => left > 640 && top > 480],
+					[corner, ({ right, bottom }) => right < corner.x && bottom < corner.y]
+				];
+			for (const [place, isBeside] of places) {
+				await app.ui.drag(await songRow('one'), place, {
+					async beforeLettingGo() {
+						await waitForLabel('one');
+						const shown = (await label())!;
+						assert.ok(isBeside(shown), JSON.stringify({ place, shown }));
+						const under = await run<boolean>(
+							`const { x, y } = arguments[0];
+							return document.elementsFromPoint(x, y).some((element) => element.closest('[data-song-drag-label]'));`,
+							{ x: shown.left + 5, y: shown.top + 5 }
+						);
+						assert.equal(under, false);
+						const scrolls = await run<boolean>(
+							`const { scrollWidth, scrollHeight } = document.documentElement;
+							return scrollWidth > innerWidth || scrollHeight > innerHeight;`
+						);
+						assert.equal(scrolls, false);
+					}
+				});
+				await assertNoLabel();
+			}
+		});
+
+		it('has the label inside the Library too, with the line where the songs would go', async () => {
+			const [from, to] = [await songRow('one'), await songRow('four')];
+			await app.ui.drag(from, to, {
+				async beforeLettingGo() {
+					await waitForLabel('one');
+					assert.equal(
+						await run(`return document.querySelector('[data-drop-line]') !== null;`),
+						true
+					);
+					await app.ui.press(KEYS.escape);
+					await assertNoLabel();
+				}
+			});
+		});
 
 		it('is refused by a playing deck, as a file is, also over the message about it', async () => {
 			await deckCommand('deck_play');
@@ -342,11 +417,14 @@ describe('songs that the user drags between windows, in the real app', () => {
 
 		it('goes from one queue to the other, which shows it on the way', async () => {
 			await app.ui.drag(await queueRow('queue-1', 1), await inWindow('queue-2'), {
-				beforeLettingGo: () =>
-					waitUntil('the other queue to hear of it', async () =>
+				async beforeLettingGo() {
+					await waitUntil('the other queue to hear of it', async () =>
 						(await shownIn('queue-2')).heard.includes('over')
-					)
+					);
+					await waitForLabel('two');
+				}
 			});
+			await waitUntil('no label', async () => (await label()) === null);
 
 			await waitForQueue('queue-2', 'two');
 			await waitForQueue('queue-1', 'three', 'two');
@@ -405,16 +483,37 @@ describe('songs that the user drags between windows, in the real app', () => {
 				await app.ui.drag(await queueRow('queue-1', 0), await inWindow('deck-1'), {
 					async beforeLettingGo() {
 						await waitUntil('the mark on the deck', isMarked);
+						assert.notEqual(await label(), null);
 						await app.ui.press(KEYS.escape);
 						await waitUntil('no mark', async () => !(await isMarked()));
+						await assertNoLabel();
 					}
 				});
 			}));
 
 		it('does nothing when they are let go beside a window', () =>
-			assertNothingLoads(async () =>
-				app.ui.drag(await queueRow('queue-1', 0), { x: 640, y: 700 })
-			));
+			assertNothingLoads(async () => {
+				await app.ui.drag(
+					await queueRow('queue-1', 0),
+					{ x: 640, y: 700 },
+					{
+						beforeLettingGo: () => waitForLabel('three')
+					}
+				);
+				await waitUntil('no label', async () => (await label()) === null);
+			}));
+
+		it('has a label with how many songs it is when the module drags several', async () => {
+			await tellModule('queue-1', { dragAll: true });
+			await app.ui.drag(
+				await queueRow('queue-1', 0),
+				{ x: 640, y: 700 },
+				{
+					beforeLettingGo: () => waitForLabel('4 songs')
+				}
+			);
+			await tellModule('queue-1', { dragAll: false });
+		});
 
 		it('refuses a drag that the page only pretends', () =>
 			assertNothingLoads(async () => {
@@ -454,9 +553,12 @@ describe('songs that the user drags between windows, in the real app', () => {
 				await tellModule('queue-2', { add: songIds.one });
 				await waitForQueue('queue-2', 'one');
 
-				await app.ui.drag(await queueRow('queue-2', 0), await inWindow('queue-2'));
+				await app.ui.drag(await queueRow('queue-2', 0), await inWindow('queue-2'), {
+					beforeLettingGo: () => waitForLabel('one')
+				});
 
 				await waitForQueue('queue-2', 'one', 'one');
+				await assertNoLabel();
 				assert.deepEqual((await shownIn('queue-2')).errors, []);
 			} finally {
 				await app.ui.switchToWindow(mainWindow);
@@ -473,6 +575,7 @@ describe('songs that the user drags between windows, in the real app', () => {
 							args: { moduleId: QUEUE, enabled: false }
 						});
 						await waitUntil('no mark', async () => !(await isMarked()));
+						await assertNoLabel();
 					}
 				});
 			}));

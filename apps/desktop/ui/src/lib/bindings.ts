@@ -328,6 +328,12 @@ export const commands = {
 	 */
 	moduleDragInput: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<DragInput_Serialize>("module_drag_input", { windowId }, options),
 	/**
+	 * The title of a song that the user drags out of the UI in the window `window_id`, for the label at
+	 * the pointer. None for one that isn't in the library. The page of the module itself is never told.
+	 * Refused when that module may not drag songs.
+	 */
+	moduleSongTitle: (windowId: string, songId: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("module_song_title", { windowId, songId }, options),
+	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
 	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
 	 * are on air asks first.

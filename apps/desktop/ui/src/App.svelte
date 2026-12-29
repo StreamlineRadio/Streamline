@@ -17,6 +17,7 @@
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
+	import SongDragLabel from './lib/SongDragLabel.svelte';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
@@ -209,3 +210,4 @@
 <ModuleMessages messagesByModule={moduleMessages} />
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />
+<SongDragLabel />

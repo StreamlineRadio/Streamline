@@ -711,7 +711,7 @@ describe('DeckWindow', () => {
 			const { container } = render(DeckWindow, { deckId: 'deck-a', store, showToast });
 			await tick();
 			onTheDeck(container);
-			return new SongDrag(async () => songIds);
+			return new SongDrag(async () => songIds, 'Yesterday');
 		}
 
 		it('load the first one, by the rules of a file', async () => {

@@ -2,6 +2,7 @@ import type { SongDragPoint } from '@streamline/components';
 import { elementUnderToasts } from '@streamline/components/internal';
 import { commands, type CommandError, type HeldKeys } from '../lib/bindings';
 import { SongDrag, addSongTarget, songTargetAt, type SongsOver } from '../lib/song-drag';
+import { labelOfSongs } from '../lib/song-drag-label.svelte';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { FramePresses, POINTER_NEWS, doneElsewhere } from './frame-press';
 
@@ -78,7 +79,19 @@ export class PageSongDrags {
 			press.end();
 			refuse(err);
 		});
-		press.start(() => allowed.then(() => songIds), at);
+		const label = allowed.then(() => this.#labelOf(songIds));
+		press.start(() => allowed.then(() => songIds), label, at);
+	}
+
+	/** The page only says which songs they are, so it can't put any text of its own in the app. */
+	async #labelOf(songIds: string[]): Promise<string> {
+		if (songIds.length > 1) return labelOfSongs(songIds.length);
+		try {
+			return labelOfSongs(1, await commands.moduleSongTitle(this.#host.windowId, songIds[0]));
+		} catch (err) {
+			console.warn('cannot read the title of a dragged song', err);
+			return labelOfSongs(1);
+		}
 	}
 
 	async #takeSongs(tell: (message: HostMessage) => void, refuse: Refuse) {
@@ -130,6 +143,8 @@ class PagePress {
 	#droppedAt: SongDragPoint | undefined;
 	/** The app saw that the button is up. */
 	#isLetGo = false;
+	/** Whether the app has had the focus since the press, which can be what gives it. */
+	#hadFocus = false;
 	/** Whether the pointer was outside of the page the last time that the button was down. */
 	#isOutside = false;
 	/** Where the app heard of the pointer again, and what is held with it. */
@@ -171,8 +186,8 @@ class PagePress {
 		return !this.isOver && !this.#drag;
 	}
 
-	start(songIds: () => Promise<string[]>, at: SongDragPoint) {
-		this.#drag = new SongDrag(songIds, this.#frame.parentElement);
+	start(songIds: () => Promise<string[]>, label: Promise<string>, at: SongDragPoint) {
+		this.#drag = new SongDrag(songIds, label, this.#frame.parentElement);
 		this.#movedTo ??= inApp(this.#frame, at);
 	}
 
@@ -204,9 +219,17 @@ class PagePress {
 		this.#isOutside = pointer === 'outside';
 		requestAnimationFrame(() => {
 			if (this.isOver) return;
+			if (this.#lostFocus()) return this.end();
 			this.#showMove();
 			this.#watch();
 		});
+	}
+
+	/** To another app, where Escape goes too then. */
+	#lostFocus(): boolean {
+		const hasFocus = document.hasFocus();
+		this.#hadFocus ||= hasFocus;
+		return this.#hadFocus && !hasFocus;
 	}
 
 	#showMove() {

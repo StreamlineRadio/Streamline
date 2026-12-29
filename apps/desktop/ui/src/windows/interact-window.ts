@@ -15,6 +15,41 @@ function holdsBypassKey({ ctrlKey, metaKey }: { ctrlKey: boolean; metaKey: boole
 	return ctrlKey || metaKey;
 }
 
+/**
+ * Leaves the selected text as it is while the user holds a window. The browser would select the text
+ * that the pointer goes over, such as the title in a deck, also from a place without text. And it
+ * drops a selection when the press takes the focus out of the window that the text is in.
+ *
+ * interact.js keeps the browser from neither, and only starts once the pointer moved, which can be
+ * too late.
+ */
+function keepSelection({ interaction }: { interaction: { prepared: { name: string | null } } }) {
+	const selection = getSelection()!;
+	const selected = selection.isCollapsed ? undefined : selection.getRangeAt(0).cloneRange();
+	// Only known after this press is handled.
+	const holdsWindow = () => interaction.prepared.name !== null;
+
+	const press = new AbortController();
+	const listening = { capture: true, signal: press.signal };
+	window.addEventListener(
+		'selectstart',
+		(event) => {
+			if (holdsWindow()) event.preventDefault();
+		},
+		listening
+	);
+	window.addEventListener(
+		'selectionchange',
+		() => {
+			if (selected && selection.rangeCount === 0 && holdsWindow()) selection.addRange(selected);
+		},
+		listening
+	);
+	for (const type of ['pointerup', 'pointercancel', 'pointerdown']) {
+		window.addEventListener(type, () => press.abort(), listening);
+	}
+}
+
 export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement> {
 	return (element) => {
 		// The workspace, and the place the window had when the gesture began. A window that sticks out
@@ -76,7 +111,8 @@ export function interactWindow(gestures: WindowGestures): Attachment<HTMLElement
 						),
 					end
 				}
-			});
+			})
+			.on('down', keepSelection);
 		return () => interactable.unset();
 	};
 }

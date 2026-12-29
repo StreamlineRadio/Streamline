@@ -211,7 +211,7 @@ const stop = hostApi.dragSongs(list, (pressed) => {
 });
 ```
 
-`dragSongs(element, songsAt)` follows the pointer from where the user presses in `element`. After 4 pixels it calls `songsAt` with the element that was pressed. Return the ids of the songs that go along, in their order. Without any there is no drag, and a press in a text field never starts one. Streamline does the rest: a deck shows that it takes the songs, Escape cancels, and the click at the end of a drag doesn't get to your list. A deck loads the first song only.
+`dragSongs(element, songsAt)` follows the pointer from where the user presses in `element`. After 4 pixels it calls `songsAt` with the element that was pressed. Return the ids of the songs that go along, in their order. Without any there is no drag, and a press in a text field never starts one. Streamline does the rest: a label at the pointer says which song it is or how many there are, a deck shows that it takes the songs, Escape cancels, and the click at the end of a drag doesn't get to your list. A deck loads the first song only.
 
 And this takes the songs that the user drops on your window:
 

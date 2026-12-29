@@ -17,6 +17,9 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	const heard: string[] = [];
 	let lastDrop: object | null = null;
 	let isOver = false;
+	let dragsAll = false;
+
+	const songIdsIn = () => [...list.querySelectorAll('li')].map((row) => row.dataset.songId!);
 
 	function add(songId: string) {
 		const row = document.createElement('li');
@@ -35,7 +38,8 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	});
 	hostApi.dragSongs(list, (pressed) => {
 		const row = pressed.closest<HTMLElement>('[data-song-id]');
-		return row ? [row.dataset.songId!] : [];
+		if (!row) return [];
+		return dragsAll ? songIdsIn() : [row.dataset.songId!];
 	});
 
 	/** What a page can do without the user: events that look like a press, and a drag to `x`, `y`. */
@@ -49,12 +53,12 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 	window.addEventListener('message', ({ data }) => {
 		if (data?.pretendTo) pretendToDrag(data.pretendTo.x, data.pretendTo.y);
 		if (data?.add) add(data.add);
+		if (data?.dragAll !== undefined) dragsAll = data.dragAll;
 		if (data?.lieAboutShift)
 			Object.defineProperty(MouseEvent.prototype, 'shiftKey', { value: true });
 	});
 
 	setInterval(() => {
-		const songIds = [...list.querySelectorAll('li')].map((row) => row.dataset.songId);
-		parent.postMessage({ shown: { songIds, heard, lastDrop, errors } }, '*');
+		parent.postMessage({ shown: { songIds: songIdsIn(), heard, lastDrop, errors } }, '*');
 	}, 50);
 }

@@ -1,5 +1,7 @@
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SongDrag, addSongTarget, type DragPoint } from './song-drag';
+import { labelOfSongs, songDragLabel } from './song-drag-label.svelte';
 
 const at = (x: number, y = 0): DragPoint => ({ x, y, shift: false, copy: false });
 const over = (x: number, fromHere = false) => ({ ...at(x), fromHere });
@@ -16,7 +18,7 @@ function takingSongs(element: Element) {
 	return { ...target, stop };
 }
 
-const dragOf = (...songIds: string[]) => new SongDrag(async () => songIds);
+const dragOf = (...songIds: string[]) => new SongDrag(async () => songIds, 'Yesterday');
 
 describe('SongDrag', () => {
 	beforeEach(() => {
@@ -54,7 +56,7 @@ describe('SongDrag', () => {
 
 	it('tells only the window that the songs come from that they do', async () => {
 		const [queue, other] = [takingSongs(windows[0]), takingSongs(windows[1])];
-		const drag = new SongDrag(async () => ['a'], windows[0]);
+		const drag = new SongDrag(async () => ['a'], 'Yesterday', windows[0]);
 
 		drag.move(at(110));
 		drag.move(at(10));
@@ -68,7 +70,7 @@ describe('SongDrag', () => {
 	it('drops nothing over a window that takes no songs, and nobody is asked for them', async () => {
 		const deck = takingSongs(windows[0]);
 		const songIds = vi.fn(async () => ['a']);
-		const drag = new SongDrag(songIds);
+		const drag = new SongDrag(songIds, 'Yesterday');
 
 		drag.move(at(10));
 		await drag.drop(at(210));
@@ -112,7 +114,7 @@ describe('SongDrag', () => {
 
 	it('says so when the songs can not be looked up', async () => {
 		takingSongs(windows[0]);
-		const drag = new SongDrag(() => Promise.reject(new Error('no disk')));
+		const drag = new SongDrag(() => Promise.reject(new Error('no disk')), 'Yesterday');
 
 		await expect(drag.drop(at(10))).rejects.toThrow('no disk');
 	});
@@ -126,5 +128,85 @@ describe('SongDrag', () => {
 		dragOf('a').move(at(10));
 
 		expect(deck.hover).toHaveBeenCalledOnce();
+	});
+
+	describe('the label at the pointer', () => {
+		const shown = () => songDragLabel.current;
+
+		it('is there from the first move, also over nothing and from one window to the next', async () => {
+			takingSongs(windows[1]);
+			const drag = dragOf('a');
+			drag.move(at(10, 5));
+			await tick();
+			expect(shown()).toEqual({ text: 'Yesterday', x: 10, y: 5 });
+
+			for (const x of [110, 120, 210]) {
+				drag.move(at(x));
+				expect(shown()).toEqual({ text: 'Yesterday', x, y: 0 });
+			}
+			drag.cancel();
+		});
+
+		it('comes where the songs are by the time that the title is known', async () => {
+			let answer: (title: string) => void;
+			const title = new Promise<string>((resolve) => (answer = resolve));
+			const drag = new SongDrag(async () => ['a'], title);
+			drag.move(at(10));
+			await tick();
+			expect(shown()).toBeNull();
+
+			drag.move(at(20));
+			answer!('Help');
+			await tick();
+
+			expect(shown()).toEqual({ text: 'Help', x: 20, y: 0 });
+			drag.cancel();
+		});
+
+		it('does not come any more when the title is known after the drag', async () => {
+			let answer: (title: string) => void;
+			const title = new Promise<string>((resolve) => (answer = resolve));
+			const drag = new SongDrag(async () => ['a'], title);
+			drag.move(at(10));
+
+			drag.cancel();
+			answer!('Help');
+			await tick();
+
+			expect(shown()).toBeNull();
+		});
+
+		it('goes as soon as the songs are let go, also when they still have to be looked up', async () => {
+			takingSongs(windows[0]);
+			const drag = new SongDrag(() => new Promise(() => {}), 'Yesterday');
+			drag.move(at(10));
+			await tick();
+
+			void drag.drop(at(10));
+
+			expect(shown()).toBeNull();
+		});
+
+		it('is not there when the songs may not be dragged', async () => {
+			const drag = new SongDrag(async () => ['a'], Promise.reject({ kind: 'denied' }));
+
+			drag.move(at(10));
+			await tick();
+
+			expect(shown()).toBeNull();
+			drag.cancel();
+		});
+	});
+});
+
+describe('labelOfSongs', () => {
+	it.each([
+		[1, 'Yesterday', 'Yesterday'],
+		[2, 'Yesterday', '2 songs'],
+		[1, null, '1 song'],
+		[1, '  ', '1 song'],
+		[12_000, undefined, '12,000 songs']
+	])('says for %i with the title %j: %s', (count, title, text) => {
+		expect(labelOfSongs(count, title)).toBe(text);
 	});
 });

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-song-title"
+description = "Enables the module_song_title command without any pre-configured scope."
+commands.allow = ["module_song_title"]
+
+[[permission]]
+identifier = "deny-module-song-title"
+description = "Denies the module_song_title command without any pre-configured scope."
+commands.deny = ["module_song_title"]

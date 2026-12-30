@@ -156,7 +156,7 @@ pub(crate) fn connect(
     for edge in &routing.edges {
         connector.connections.add(edge.clone());
     }
-    connector.user_sends_monitor_to_master = connector.connections.leads_to(&MONITOR, &MASTER);
+    connector.user_sends_monitor_to_master = connector.connections.is_heard_in(&MONITOR, &MASTER);
     let is_unknown = |node: &NodeId| {
         let mut modules = modules.iter();
         modules.any(|module| module.node == *node && module.ports.is_none())
@@ -517,8 +517,9 @@ impl Connector<'_> {
             return Err(WaitingReason::Loop);
         }
         if !self.user_sends_monitor_to_master
-            && self.connections.leads_to(&MONITOR, &edge.from.node)
-            && self.connections.leads_to(&edge.to.node, &MASTER)
+            && edge.target_kind == TargetKind::Input
+            && self.connections.is_heard_in(&MONITOR, &edge.from.node)
+            && self.connections.is_heard_in(&edge.to.node, &MASTER)
         {
             return Err(WaitingReason::MonitorToMaster);
         }
@@ -546,12 +547,16 @@ fn is_called(port: &str, name: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
+type NextNodes = HashMap<NodeId, HashSet<NodeId>>;
+
 #[derive(Default)]
 struct Connections {
     edges: Vec<Edge>,
     ends: HashSet<(Endpoint, Endpoint)>,
     /// The nodes right after each.
-    after: HashMap<NodeId, HashSet<NodeId>>,
+    after: NextNodes,
+    /// Those that its sound goes into. A sidechain only listens.
+    heard_after: NextNodes,
     /// The inputs that something goes into, and the outputs that go to a module. An output is free for
     /// a module as long as only the app itself has it.
     in_use: HashSet<Endpoint>,
@@ -562,30 +567,41 @@ impl Connections {
         self.ends.contains(&(edge.from.clone(), edge.to.clone()))
     }
 
+    /// A node with a sidechain can only play after what it listens to, so that counts too.
     fn makes_loop(&self, edge: &Edge) -> bool {
-        self.leads_to(&edge.to.node, &edge.from.node)
+        is_after(&self.after, &edge.to.node, &edge.from.node)
     }
 
-    /// Whether what goes into the node gets to the target, or the node is the target. Everything that
-    /// goes into a node counts as coming out of it again.
-    fn leads_to(&self, node: &NodeId, target: &NodeId) -> bool {
-        comes_after(vec![node], target, |node| {
-            self.after.get(node).into_iter().flatten().collect()
-        })
+    /// As [`leads_to`](crate::routing::leads_to), without going over all connections.
+    fn is_heard_in(&self, node: &NodeId, target: &NodeId) -> bool {
+        is_after(&self.heard_after, node, target)
     }
 
     fn add(&mut self, edge: Edge) {
         if !self.ends.insert((edge.from.clone(), edge.to.clone())) {
             return;
         }
-        let after = self.after.entry(edge.from.node.clone()).or_default();
-        after.insert(edge.to.node.clone());
+        let add_to = |next_nodes: &mut NextNodes| {
+            let after = next_nodes.entry(edge.from.node.clone()).or_default();
+            after.insert(edge.to.node.clone());
+        };
+        add_to(&mut self.after);
+        if edge.target_kind == TargetKind::Input {
+            add_to(&mut self.heard_after);
+        }
         self.in_use.insert(edge.to.clone());
         if matches!(edge.to.node, NodeId::Module(_)) {
             self.in_use.insert(edge.from.clone());
         }
         self.edges.push(edge);
     }
+}
+
+/// Whether the target is the node, or comes after it.
+fn is_after(next_nodes: &NextNodes, node: &NodeId, target: &NodeId) -> bool {
+    comes_after(vec![node], target, |node| {
+        next_nodes.get(node).into_iter().flatten().collect()
+    })
 }
 
 #[cfg(test)]
@@ -649,12 +665,19 @@ mod tests {
             self.plugins.installed.insert(module_id.to_owned());
         }
 
+        /// Into a sidechain when the name of the port says so.
         fn by_hand(&mut self, from: &str, to: &str) {
+            let to = port(to, IN);
+            let target_kind = if is_called(&to.port, "sc") {
+                TargetKind::Sidechain
+            } else {
+                TargetKind::Input
+            };
             self.routing.edges.push(Edge {
                 from: port(from, OUT),
-                to: port(to, IN),
+                to,
                 origin: Origin::Manual,
-                target_kind: TargetKind::Input,
+                target_kind,
             });
         }
 
@@ -1353,6 +1376,64 @@ mod tests {
         assert_eq!(studio.waiting(), [""; 0]);
     }
 
+    const DUCKER: &str = "com.alice.ducker";
+
+    #[test]
+    fn a_sidechain_by_hand_does_not_let_the_app_take_the_monitor_to_the_master() {
+        let ports = "name = \"sc\"; type = \"sidechain\"\n".to_owned() + PLAIN_IN + PLAIN_OUT;
+        let windows = [("ducker", DUCKER), ("tap", TAP), ("jingles", JINGLES)];
+        let mut studio = with_a_tap(&windows).with(DUCKER, &ports);
+        studio.take_over("host:monitor", "ducker#sc");
+        studio.take_over("ducker", "host:master");
+
+        studio.assert_connected(&[
+            "host:monitor → ducker#sc",
+            "ducker → host:master",
+            "host:monitor → tap",
+            "jingles → host:monitor",
+        ]);
+        assert_eq!(
+            studio.waiting(),
+            ["tap: host:master MonitorToMaster", "tap: host:monitor Loop"]
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_only_listens_to_the_monitor_may_play_on_the_master() {
+        let sidechain =
+            |target: &str| format!("name = \"sc\"; type = \"sidechain\"; connect = \"{target}\"\n");
+        let to_master = out("\"host:master\"");
+        for ports in [
+            sidechain("host:monitor") + &to_master,
+            to_master.clone() + &sidechain("host:monitor"),
+        ] {
+            let mut studio =
+                with_a_tap(&[("ducker", DUCKER), ("jingles", JINGLES)]).with(DUCKER, &ports);
+            studio.settle();
+            let mut connected = connections(&studio.routing);
+            connected.sort();
+            assert_eq!(
+                connected,
+                [
+                    "ducker → host:master",
+                    "host:monitor → ducker#sc",
+                    "jingles → host:monitor",
+                ]
+            );
+            assert_eq!(studio.waiting(), [""; 0]);
+        }
+
+        // Also when the monitor gets to the sidechain through another plugin.
+        let mut studio = Studio::new(&[("tap", TAP), ("ducker", DUCKER)])
+            .with(TAP, &(HEARS_THE_MONITOR.to_owned() + &out("\"none\"")))
+            .with(DUCKER, &(sidechain(TAP) + &to_master));
+        studio.assert_connected(&[
+            "host:monitor → tap",
+            "tap → ducker#sc",
+            "ducker → host:master",
+        ]);
+    }
+
     #[test]
     fn a_module_that_nobody_knows_does_not_keep_the_monitor_on_the_master_either() {
         let edges = ["host:monitor → tap", "tap → host:master", "other → tap"];
@@ -1486,7 +1567,52 @@ mod tests {
             studio.routing.manual_ports.contains(&edge.from)
                 || studio.routing.manual_ports.contains(&edge.to)
         });
+        connect_some_by_hand(&mut studio, dice);
         studio
+    }
+
+    /// As the user would in some layouts: from one window to another, or a window between the monitor
+    /// and the master.
+    fn connect_some_by_hand(studio: &mut Studio, dice: &mut Dice) {
+        if dice.below(2) == 0 {
+            return;
+        }
+        let mut by_hand = Vec::new();
+        let mut earlier_output = "host:monitor".to_owned();
+        for window in &studio.windows {
+            let plugin = studio.plugins.read.get(&window.module_id);
+            let ports = plugin.iter().flat_map(|plugin| &plugin.ports);
+            let (outputs, inputs): (Vec<_>, Vec<_>) = ports
+                .map(|port| (format!("{}#{}", window.id, port.name), port.kind))
+                .partition(|(_, kind)| *kind == PortKind::Output);
+            if outputs.is_empty() || inputs.is_empty() || dice.below(2) == 0 {
+                continue;
+            }
+            let (input, output) = (&dice.pick(&inputs).0, &dice.pick(&outputs).0);
+            let source = *dice.pick(&["host:monitor", &earlier_output]);
+            by_hand.push((source.to_owned(), input.clone()));
+            by_hand.push((output.clone(), "host:master".to_owned()));
+            earlier_output.clone_from(output);
+        }
+        for (from, to) in by_hand {
+            let before = studio.routing.clone();
+            studio.take_over(&from, &to);
+            // The app refuses a loop of the user too.
+            if studio.routing.check().is_err() {
+                studio.routing = before;
+            }
+        }
+    }
+
+    /// The user connected the monitor to the master over a sidechain, and in no other way.
+    fn only_a_sidechain_hears_the_monitor(by_hand: &Routing) -> bool {
+        let mut as_inputs = by_hand.edges.clone();
+        for edge in &mut as_inputs {
+            edge.target_kind = TargetKind::Input;
+        }
+        let [with_sidechains, without] =
+            [&as_inputs, &by_hand.edges].map(|edges| edges.iter().collect::<Vec<_>>());
+        monitor_leads_to_master(&with_sidechains) && !monitor_leads_to_master(&without)
     }
 
     fn all_ports(studio: &Studio) -> Vec<Endpoint> {
@@ -1502,8 +1628,10 @@ mod tests {
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
         let mut count = 0;
         let mut kept_off_the_master = 0;
+        let mut only_listening = 0;
         for round in 0..400 {
             let mut at_once = random_studio(&mut dice);
+            only_listening += usize::from(only_a_sidechain_hears_the_monitor(&at_once.routing));
             let by_hand = at_once.routing.clone();
             let ports = at_once.settle();
             count += ports
@@ -1556,9 +1684,10 @@ mod tests {
         }
         assert!(count > 1_000, "{count} ports had a connection");
         assert!(
-            kept_off_the_master > 25,
+            kept_off_the_master > 15,
             "{kept_off_the_master} ports waited"
         );
+        assert!(only_listening > 10, "{only_listening} layouts by hand");
     }
 
     #[test]

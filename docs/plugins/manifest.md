@@ -149,7 +149,7 @@ What happens when a target isn't there:
 
 A target also counts as not there when the user connected that port of the other module by hand, or when the connection would make a loop.
 
-The app never connects the monitor to the master, also not through your module. An output that names nothing goes to `host:monitor`, so a module that listens there and plays on `host:master` would put it on the stream. Of the connections on such a path the last one waits. The order is that of the windows in the layout, and then that of the ports in the manifest. Only the user can make the whole path, by hand. For a module with these two ports it is the output that waits:
+The app never connects the monitor to the master, also not through your module. An output that names nothing goes to `host:monitor`, so a module that listens there and plays on `host:master` would put it on the stream. Of the connections on such a path the last one waits. The order is that of the windows in the layout, and then that of the ports in the manifest. Only the user can make the whole path, by hand. A sidechain isn't part of such a path, because nothing of it is in what your module puts out. For a module with these two ports it is the output that waits:
 
 ```toml
 [[ports]]

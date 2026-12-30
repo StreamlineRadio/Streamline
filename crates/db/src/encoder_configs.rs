@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::Error;
+use crate::routing::Port;
 
 /// A row of the `encoder_configs` table. Network fields are only set for stream outputs,
 /// and `path_template` and `rotate_every_minutes` only for file outputs. The password is
@@ -17,6 +18,8 @@ pub struct EncoderConfig {
     pub bitrate_kbps: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    /// The output that it hears.
+    pub input: Port,
     pub host: Option<String>,
     pub port: Option<u16>,
     /// Whether the server speaks TLS (`https`). Off for the configs saved before the column existed.
@@ -60,13 +63,15 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<EncoderConfig>, Error> 
 pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO encoder_configs (
-             id, name, type, format, bitrate_kbps, sample_rate, channels, host, port, tls, mount,
-             username, password_ref, public_listing, stream_name, description, genre, url,
-             path_template, rotate_every_minutes, auto_start, last_started_at
+             id, name, type, format, bitrate_kbps, sample_rate, channels, input_node, input_port,
+             host, port, tls, mount, username, password_ref, public_listing, stream_name,
+             description, genre, url, path_template, rotate_every_minutes, auto_start,
+             last_started_at
          ) VALUES (
-             :id, :name, :type, :format, :bitrate_kbps, :sample_rate, :channels, :host, :port,
-             :tls, :mount, :username, :password_ref, :public_listing, :stream_name, :description,
-             :genre, :url, :path_template, :rotate_every_minutes, :auto_start, :last_started_at
+             :id, :name, :type, :format, :bitrate_kbps, :sample_rate, :channels, :input_node,
+             :input_port, :host, :port, :tls, :mount, :username, :password_ref, :public_listing,
+             :stream_name, :description, :genre, :url, :path_template, :rotate_every_minutes,
+             :auto_start, :last_started_at
          )
          ON CONFLICT (id) DO UPDATE SET
              name = excluded.name,
@@ -75,6 +80,8 @@ pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
              bitrate_kbps = excluded.bitrate_kbps,
              sample_rate = excluded.sample_rate,
              channels = excluded.channels,
+             input_node = excluded.input_node,
+             input_port = excluded.input_port,
              host = excluded.host,
              port = excluded.port,
              tls = excluded.tls,
@@ -98,6 +105,8 @@ pub fn save(conn: &Connection, config: &EncoderConfig) -> Result<(), Error> {
             ":bitrate_kbps": config.bitrate_kbps,
             ":sample_rate": config.sample_rate,
             ":channels": config.channels,
+            ":input_node": config.input.node,
+            ":input_port": config.input.port,
             ":host": config.host,
             ":port": config.port,
             ":tls": config.tls,
@@ -133,6 +142,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EncoderConfig> {
         bitrate_kbps: row.get("bitrate_kbps")?,
         sample_rate: row.get("sample_rate")?,
         channels: row.get("channels")?,
+        input: Port {
+            node: row.get("input_node")?,
+            port: row.get("input_port")?,
+        },
         host: row.get("host")?,
         port: row.get("port")?,
         tls: row.get("tls")?,
@@ -165,6 +178,10 @@ mod tests {
             bitrate_kbps: 192,
             sample_rate: 44_100,
             channels: 2,
+            input: Port {
+                node: "bus:talk".to_string(),
+                port: "out".to_string(),
+            },
             host: Some("localhost".to_string()),
             port: Some(8100),
             tls: true,
@@ -192,6 +209,10 @@ mod tests {
             bitrate_kbps: 128,
             sample_rate: 48_000,
             channels: 2,
+            input: Port {
+                node: "window-1".to_string(),
+                port: "wet".to_string(),
+            },
             host: None,
             port: None,
             tls: false,

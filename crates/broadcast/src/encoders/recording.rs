@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use streamline_core::routing::{Endpoint, port_row};
 use streamline_core::toasts::Toast;
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
@@ -16,7 +17,8 @@ use streamline_stream::{FileError, FileOutput, FileStatus};
 use tokio::runtime::Handle;
 
 use super::{
-    EncoderError, EncoderFailure, EncoderRunState, Encoders, MAX_ENCODERS, Sink, check, failed,
+    EncoderError, EncoderFailure, EncoderRunState, Encoders, MAX_ENCODERS, Sink, StartingEncoder,
+    check, encoder_input, failed,
 };
 
 const MEGABYTE: u64 = 1024 * 1024;
@@ -25,6 +27,10 @@ const MEGABYTE: u64 = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingConfig {
     pub encoder_id: String,
+    /// What the messages for the user call it.
+    pub name: String,
+    /// The output that it hears, as in [`super::StreamConfig`].
+    pub input: Endpoint,
     pub format: RecordingFormat,
     /// FLAC doesn't use it.
     pub bitrate_kbps: u32,
@@ -90,7 +96,9 @@ impl RecordingConfig {
             .into_iter()
             .find(|format| format.name() == row.format)?;
         Some(Self {
+            input: encoder_input(&row),
             encoder_id: row.id,
+            name: row.name,
             format,
             bitrate_kbps: row.bitrate_kbps,
             sample_rate: row.sample_rate,
@@ -102,15 +110,16 @@ impl RecordingConfig {
     }
 
     /// The row in the `encoder_configs` table.
-    pub fn row(&self, name: String) -> EncoderConfig {
+    pub fn row(&self) -> EncoderConfig {
         EncoderConfig {
             id: self.encoder_id.clone(),
-            name,
+            name: self.name.clone(),
             kind: "file".to_owned(),
             format: self.format.name().to_owned(),
             bitrate_kbps: self.bitrate_kbps,
             sample_rate: self.sample_rate,
             channels: self.channels,
+            input: port_row(&self.input),
             host: None,
             port: None,
             tls: false,
@@ -206,15 +215,20 @@ impl Encoders {
         config: RecordingConfig,
         start_output: impl FnOnce(ByteReader, OnFile) -> io::Result<FileOutput>,
     ) -> Result<(), EncoderError> {
-        check(&config.row(String::new()))?;
+        check(&config.row())?;
         if self.lock().unfinished_files().len() >= MAX_ENCODERS as usize {
             return Err(failed("too many recordings still wait for a disk"));
         }
         let encoder_id = config.encoder_id.clone();
         let encoders = Arc::downgrade(self);
         let codec_maker = config.codec_maker(self.aac_program.clone(), self.runtime.clone());
+        let starting = StartingEncoder {
+            encoder_id: config.encoder_id.clone(),
+            name: config.name.clone(),
+            input: config.input.clone(),
+        };
         self.launch(
-            &config.encoder_id,
+            starting,
             None,
             |on_status| Encoder::start_files(codec_maker, config.rotation(), on_status),
             |run, reader, _| {
@@ -282,6 +296,7 @@ mod tests {
     use std::time::Instant;
 
     use serde_json::{Value, json};
+    use streamline_core::routing::OUT;
     use streamline_stream::{Disk, OutputFile};
     use streamline_test_ffmpeg::{Fake, fake_frames};
     use tempfile::TempDir;
@@ -298,6 +313,8 @@ mod tests {
     fn recording(folder: &Path, format: RecordingFormat) -> RecordingConfig {
         RecordingConfig {
             encoder_id: "recording".to_owned(),
+            name: "Recording".to_owned(),
+            input: Endpoint::master(),
             format,
             bitrate_kbps: 128,
             sample_rate: 48_000,
@@ -767,20 +784,24 @@ mod tests {
     fn a_recording_comes_back_from_its_row() {
         for format in RecordingFormat::ALL {
             let config = RecordingConfig {
+                input: "node:gain"
+                    .parse()
+                    .map(|node| Endpoint::new(node, OUT))
+                    .unwrap(),
                 rotate_every_minutes: Some(60),
                 ..recording(Path::new("/recordings"), format)
             };
 
-            let row = config.row("Show".to_owned());
+            let row = config.row();
 
-            assert_eq!(row.name, "Show");
+            assert_eq!(row.name, "Recording");
             assert_eq!(RecordingConfig::from_row(row), Some(config));
         }
     }
 
     #[test]
     fn a_row_that_is_no_recording_or_has_no_encoder_is_none() {
-        let row = recording(Path::new("/recordings"), RecordingFormat::Mp3).row(String::new());
+        let row = recording(Path::new("/recordings"), RecordingFormat::Mp3).row();
 
         for (kind, format) in [("icecast", "mp3"), ("file", "wma")] {
             let row = EncoderConfig {

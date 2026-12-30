@@ -12,7 +12,7 @@ use streamline_audio::limiter::LOOKAHEAD_FRAMES;
 use streamline_audio::master::MasterHandle;
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::scheduler::{Timeline, timeline};
-use streamline_audio::tap::tap_ring;
+use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 use streamline_core::autoconnect::{PluginPort, PluginPorts, Plugins};
@@ -23,12 +23,13 @@ use streamline_core::routing::{
 };
 use streamline_media::{Deck, DeckEvent, ReadGate};
 use streamline_plugin_api::{Connect, PortKind};
+use tokio::sync::watch;
 
 use crate::audio::EnginePlayer;
 use crate::audio::tests::song;
 use crate::microphone::EngineMicrophone;
 use crate::test_host::{deck_routing, default_routing, routing_with};
-use crate::wiring::{PlayingDevice, Wiring};
+use crate::wiring::{Heard, PlayingDevice, Wiring};
 
 const FADE_FRAMES: usize = SAMPLE_RATE as usize / 100;
 /// The blocks that play between two changes: more than a fade takes.
@@ -443,13 +444,11 @@ fn a_connection_that_goes_fades_out_and_the_sound_on_the_other_one_changes_no_bi
 #[test]
 fn an_encoder_gets_what_is_on_the_master_and_not_what_is_on_the_monitor() {
     let mut studio = Studio::new();
-    let (tap, mut reader) = tap_ring(4 * BLOCKS);
-    studio.wiring.add_tap(1, tap);
+    let mut encoder = studio.encoder(1, "host:master");
     let deck = studio.playing_deck("a");
-    let mut encoder = || -> Vec<Block> { std::iter::from_fn(|| reader.pop()).collect() };
 
     studio.change(&[&deck], &routing(vec![], &[("a", "host:monitor")]));
-    let heard_alone = encoder();
+    let heard_alone = encoder.blocks();
     assert_eq!(heard_alone.len(), 2 * BLOCKS);
     assert!(heard_alone.iter().all(|block| *block == SILENCE));
     assert_eq!(
@@ -458,10 +457,11 @@ fn an_encoder_gets_what_is_on_the_master_and_not_what_is_on_the_monitor() {
     );
 
     studio.change(&[&deck], &routing(vec![], &[("a", "host:master")]));
-    encoder();
+    encoder.blocks();
     studio.playback.play();
     assert!(
-        encoder()
+        encoder
+            .blocks()
             .iter()
             .all(|block| *block == [[LEVEL; BLOCK_FRAMES]; 2])
     );
@@ -1353,5 +1353,501 @@ fn the_monitor_forgets_what_a_dj_heard_of_a_microphone_while_the_engine_stalls()
         studio.listen();
 
         assert_silent(&studio.playback.stream);
+    }
+}
+
+/// An encoder that runs.
+struct RunningEncoder {
+    tap_id: u64,
+    reader: TapReader,
+    heard: watch::Receiver<Heard>,
+}
+
+impl RunningEncoder {
+    /// What it got since the last time.
+    fn blocks(&mut self) -> Vec<Block> {
+        std::iter::from_fn(|| self.reader.pop()).collect()
+    }
+
+    #[track_caller]
+    fn assert_hears(&self, node: &str) {
+        assert_eq!(*self.heard.borrow(), Heard::chosen(port_of(node)));
+    }
+
+    #[track_caller]
+    fn assert_fell_back(&self) {
+        let heard = self.heard.borrow();
+        assert_eq!(heard.input, Endpoint::master());
+        assert!(heard.has_fallen_back);
+    }
+}
+
+fn port_of(node: &str) -> Endpoint {
+    Endpoint::new(node.parse().unwrap(), OUT)
+}
+
+impl Studio {
+    fn encoder(&mut self, tap_id: u64, node: &str) -> RunningEncoder {
+        self.encoder_on(tap_id, port_of(node))
+    }
+
+    fn encoder_on(&mut self, tap_id: u64, port: Endpoint) -> RunningEncoder {
+        let (tap, reader) = tap_ring(200 * BLOCKS);
+        let heard = self.wiring.add_tap(tap_id, tap, port);
+        self.playback.current = self.wiring.graph();
+        RunningEncoder {
+            tap_id,
+            reader,
+            heard,
+        }
+    }
+}
+
+/// Two decks. "a" is on the master, and "b" is in "talk" at half the level and nowhere else.
+fn on_air_and_talk() -> Routing {
+    let edges = [
+        ("a", "host:master"),
+        ("b", "node:half"),
+        ("node:half", "bus:talk"),
+    ];
+    Routing {
+        buses: vec!["talk".parse().unwrap()],
+        ..routing(vec![gain("half", Some(-6.0))], &edges)
+    }
+}
+
+/// The level of "talk" in that.
+fn talk_level() -> f32 {
+    LEVEL * 10_f32.powf(-6.0 / 20.0)
+}
+
+/// Checks that the encoder went from one level to the other over 10 ms or a bit more, without a step
+/// or a gap.
+#[track_caller]
+fn assert_goes_over(blocks: &[Block], start: f32, end: f32) {
+    let levels = samples(blocks, 0);
+    let largest_step = 1.01 * (end - start).abs() / FADE_FRAMES as f32 + 1e-6;
+    assert!((levels[0] - start).abs() <= largest_step, "{}", levels[0]);
+    assert!((levels.last().unwrap() - end).abs() < 1e-5);
+    assert!(steepest(blocks) <= largest_step, "{}", steepest(blocks));
+    let between = start.min(end) - 1e-5..=start.max(end) + 1e-5;
+    let outside = levels.iter().position(|level| !between.contains(level));
+    assert_eq!(outside, None, "{:?}", outside.map(|frame| levels[frame]));
+}
+
+#[test]
+fn an_encoder_hears_its_own_input_from_its_first_block_and_the_others_hear_the_master() {
+    let mut studio = Studio::new();
+    let decks = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let decks = [&decks[0], &decks[1]];
+    studio.change(&decks, &on_air_and_talk());
+    studio.listen();
+
+    let inputs = ["host:master", "bus:talk", "node:half", "b", "a"];
+    let mut encoders: Vec<RunningEncoder> = (1..)
+        .zip(inputs)
+        .map(|(tap_id, input)| studio.encoder(tap_id, input))
+        .collect();
+    studio.listen();
+
+    let levels = [LEVEL, talk_level(), talk_level(), LEVEL, LEVEL];
+    for ((encoder, input), level) in encoders.iter_mut().zip(inputs).zip(levels) {
+        encoder.assert_hears(input);
+        let heard = encoder.blocks();
+        assert_eq!(heard.len(), studio.playback.stream.len());
+        if input == "host:master" {
+            assert!(heard == studio.playback.stream);
+            continue;
+        }
+        // The limiter of the encoder is as late as that of the master.
+        let expected = |frame| if frame < LOOKAHEAD_FRAMES { 0.0 } else { level };
+        for (frame, sample) in samples(&heard, 1).into_iter().enumerate() {
+            assert!((sample - expected(frame)).abs() < 1e-5, "{input}: {sample}");
+        }
+    }
+    assert_stays(&studio.playback.stream, LEVEL);
+}
+
+#[test]
+fn an_encoder_gets_another_input_while_it_runs_without_a_click_or_a_gap() {
+    let mut studio = Studio::new();
+    let decks = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let decks = [&decks[0], &decks[1]];
+    let routing = on_air_and_talk();
+    studio.change(&decks, &routing);
+    studio.listen();
+    let mut encoder = studio.encoder(1, "host:master");
+    let mut other = studio.encoder(2, "host:master");
+    studio.listen();
+    encoder.blocks();
+    other.blocks();
+
+    let mut before = LEVEL;
+    for (input, level) in [
+        ("bus:talk", talk_level()),
+        ("a", LEVEL),
+        ("node:half", talk_level()),
+        ("host:master", LEVEL),
+        ("node:half", talk_level()),
+        ("bus:talk", talk_level()),
+        ("host:master", LEVEL),
+    ] {
+        studio.wiring.choose_input(encoder.tap_id, port_of(input));
+        studio.change(&decks, &routing);
+
+        encoder.assert_hears(input);
+        let heard = encoder.blocks();
+        assert_eq!(heard.len(), studio.playback.stream.len(), "{input}");
+        assert_goes_over(&heard, before, level);
+        // Nobody else notices.
+        assert_stays(&studio.playback.stream, LEVEL);
+        assert!(other.blocks() == studio.playback.stream);
+        before = level;
+    }
+
+    // It is back on the tap of the master, bit for bit.
+    studio.listen();
+    assert!(encoder.blocks() == studio.playback.stream);
+}
+
+#[test]
+fn an_encoder_that_goes_to_another_place_in_the_same_sound_stays_as_loud_all_the_time() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let edges = [
+        ("a", "host:master"),
+        ("a", "bus:talk"),
+        ("bus:talk", "node:same"),
+    ];
+    let routing = Routing {
+        buses: vec!["talk".parse().unwrap()],
+        ..routing(vec![gain("same", Some(0.0))], &edges)
+    };
+    studio.change(&[&deck], &routing);
+    studio.listen();
+    let mut encoder = studio.encoder(1, "host:master");
+    studio.listen();
+
+    for input in [
+        "bus:talk",
+        "node:same",
+        "a",
+        "host:master",
+        "a",
+        "host:master",
+    ] {
+        studio.wiring.choose_input(1, port_of(input));
+        studio.change(&[&deck], &routing);
+        assert_stays(&encoder.blocks(), LEVEL);
+    }
+}
+
+#[test]
+fn an_encoder_hears_the_master_while_its_own_input_is_not_there() {
+    let mut studio = Studio::new();
+    let both = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let both = [&both[0], &both[1]];
+    let all = on_air_and_talk();
+    let without = routing(vec![], &[("a", "host:master")]);
+    for (tap_id, input) in (1..).zip(["bus:talk", "node:half"]) {
+        studio.change(&both, &all);
+        studio.listen();
+        let mut encoder = studio.encoder(tap_id, input);
+        studio.listen();
+        encoder.blocks();
+        for _ in 0..2 {
+            studio.change(&both, &without);
+            encoder.assert_fell_back();
+            assert_goes_over(&encoder.blocks(), talk_level(), LEVEL);
+            studio.listen();
+            assert!(encoder.blocks() == studio.playback.stream);
+
+            studio.change(&both, &all);
+            encoder.assert_hears(input);
+            assert_goes_over(&encoder.blocks(), LEVEL, talk_level());
+        }
+    }
+}
+
+#[test]
+fn an_encoder_hears_the_master_while_the_deck_or_microphone_that_it_hears_is_not_there() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let gone = studio.playing_deck("b");
+    let microphone = studio.microphone("mic");
+    microphone.set_talking(true);
+    studio.microphones = vec![Arc::clone(&microphone)];
+    let on_air = routing(
+        vec![gain("half", Some(-6.0))],
+        &[("a", "node:half"), ("node:half", "host:master")],
+    );
+    studio.change(&[&deck, &gone], &on_air);
+    studio.listen();
+    let mut of_deck = studio.encoder(1, "b");
+    let mut of_microphone = studio.encoder(2, "mic");
+    studio.listen();
+    let _ = (of_deck.blocks(), of_microphone.blocks());
+
+    studio.microphones.clear();
+    studio.change(&[&deck], &on_air);
+
+    of_deck.assert_fell_back();
+    of_microphone.assert_fell_back();
+    // The deck goes silent by itself, twice as fast as the master comes.
+    let heard = of_deck.blocks();
+    assert!(steepest(&heard) <= 3.0 * LEVEL / FADE_FRAMES as f32);
+    assert!((samples(&heard, 0).last().unwrap() - talk_level()).abs() < 1e-5);
+    assert_goes_over(&of_microphone.blocks(), LEVEL, talk_level());
+
+    let back = studio.playing_deck("b");
+    studio.microphones = vec![microphone];
+    studio.change(&[&deck, &back], &on_air);
+
+    of_deck.assert_hears("b");
+    of_microphone.assert_hears("mic");
+    studio.listen();
+    let _ = (of_deck.blocks(), of_microphone.blocks());
+    studio.listen();
+    assert_stays(&of_deck.blocks(), LEVEL);
+    assert_stays(&of_microphone.blocks(), LEVEL);
+}
+
+/// Another layout can have another node under the same id.
+#[test]
+fn an_encoder_gets_silence_and_not_the_master_while_its_node_becomes_another_kind() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let with = |node| Routing {
+        edges: vec![edge("a", "node:own")],
+        ..routing(vec![node], &[])
+    };
+    studio.change(&[&deck], &with(gain("own", Some(0.0))));
+    studio.listen();
+    let mut encoder = studio.encoder(1, "node:own");
+    studio.listen();
+    encoder.blocks();
+
+    studio.change(&[&deck], &with(ducker("own")));
+
+    encoder.assert_hears("node:own");
+    let heard = encoder.blocks();
+    assert_goes_over(&heard[..BLOCKS], LEVEL, 0.0);
+    assert_goes_over(&heard[BLOCKS..], 0.0, LEVEL);
+}
+
+/// A start waits for nothing, so what isn't ready yet comes with the next change.
+#[test]
+fn an_encoder_that_comes_or_goes_while_another_change_waits_gets_its_input_with_the_next_one() {
+    let mut studio = Studio::new();
+    let decks = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let decks = [&decks[0], &decks[1]];
+    let all = on_air_and_talk();
+    studio.change(&decks, &all);
+    let mut goes = studio.encoder(1, "bus:talk");
+    goes.assert_hears("bus:talk");
+
+    let mut comes = None;
+    let mut fewer = all.clone();
+    fewer.edges.remove(0);
+    studio.change_while(&decks, &fewer, |wiring, playback| {
+        wiring.remove_tap(1);
+        let (tap, reader) = tap_ring(100 * BLOCKS);
+        let heard = wiring.add_tap(2, tap, port_of("bus:talk"));
+        playback.take(wiring.graph());
+        comes = Some(RunningEncoder {
+            tap_id: 2,
+            reader,
+            heard,
+        });
+    });
+
+    let mut comes = comes.unwrap();
+    comes.assert_hears("host:master");
+    assert_silent(&comes.blocks());
+    goes.blocks();
+    studio.change(&decks, &fewer);
+    comes.assert_hears("bus:talk");
+    assert_goes_over(&comes.blocks(), 0.0, talk_level());
+    assert!(goes.blocks().is_empty());
+
+    // And one that goes while the change waits for something that has to leave before its input.
+    let mut nodes = fewer.clone();
+    nodes.nodes = vec![ducker("half")];
+    studio.wiring.choose_input(2, port_of("node:half"));
+    studio.change_while(&decks, &nodes, |wiring, _| wiring.remove_tap(2));
+    assert_eq!(studio.wiring.tap_ids(), [0; 0]);
+}
+
+/// The ways from a microphone to `node:end`, over which its DJ hears it.
+fn ways_to_an_end() -> [Vec<Edge>; 4] {
+    [
+        vec![from_self_monitor("mic", "node:end")],
+        vec![
+            from_self_monitor("mic", "node:gain"),
+            edge("node:gain", "node:end"),
+        ],
+        vec![
+            from_self_monitor("mic", "bus:voice"),
+            edge("bus:voice", "node:gain"),
+            edge("node:gain", "node:end"),
+        ],
+        vec![
+            from_self_monitor("mic", "host:monitor"),
+            edge("host:monitor", "node:end"),
+        ],
+    ]
+}
+
+#[test]
+fn what_a_dj_hears_of_a_microphone_never_gets_to_an_encoder() {
+    for edges in ways_to_an_end() {
+        let mut studio = Studio::new();
+        let mic = studio.microphone("mic");
+        mic.set_self_monitor(true);
+        studio.microphones = vec![mic];
+        let mut routing = Routing {
+            nodes: vec![gain("gain", Some(0.0)), gain("end", Some(0.0))],
+            buses: vec!["voice".parse().unwrap()],
+            edges,
+            ..Routing::default()
+        };
+        routing.edges.push(edge("node:end", SPEAKERS));
+        let mut encoder = studio.encoder(1, "host:master");
+        studio.change(&[], &routing);
+        studio.listen();
+        assert_stays(&studio.playback.outputs, LEVEL);
+
+        // It starts to listen there, stays there, and the DJ doesn't hear it that way any more.
+        studio.wiring.choose_input(1, port_of("node:end"));
+        studio.change(&[], &routing);
+        encoder.assert_hears("node:end");
+        studio.listen();
+        assert_silent(&encoder.blocks());
+        assert_silent(&studio.playback.outputs);
+        // An encoder that starts there gets nothing of it either.
+        let mut other = studio.encoder(2, "node:end");
+        studio.change(&[], &routing);
+        studio.listen();
+        assert_silent(&other.blocks());
+
+        // It goes on for the DJ once nobody streams it.
+        for tap_id in [1, 2] {
+            studio.wiring.choose_input(tap_id, port_of("host:master"));
+        }
+        studio.change(&[], &routing);
+        studio.listen();
+        assert_stays(&studio.playback.outputs, LEVEL);
+        assert_silent(&encoder.blocks());
+        assert_silent(&other.blocks());
+
+        // One that starts while the DJ hears it waits for the next change.
+        let mut late = studio.encoder(3, "node:end");
+        late.assert_hears("host:master");
+        studio.listen();
+        studio.change(&[], &routing);
+        late.assert_hears("node:end");
+        studio.listen();
+        assert_silent(&late.blocks());
+        assert_silent(&studio.playback.stream);
+    }
+}
+
+#[test]
+fn an_encoder_never_hears_the_port_that_is_for_the_dj_alone() {
+    let mut studio = Studio::new();
+    let mic = studio.microphone("mic");
+    mic.set_self_monitor(true);
+    studio.microphones = vec![mic];
+    let routing = default_routing([
+        ("mic", MICROPHONE_MODULE_ID),
+        (SPEAKERS, LOCAL_OUTPUT_MODULE_ID),
+    ]);
+    studio.change(&[], &routing);
+
+    let mut encoder = studio.encoder_on(1, from_self_monitor("mic", SPEAKERS).from);
+    studio.change(&[], &routing);
+    studio.listen();
+
+    encoder.assert_fell_back();
+    assert_stays(&studio.playback.outputs, LEVEL);
+    assert_silent(&encoder.blocks());
+}
+
+#[test]
+fn a_delay_forgets_what_a_dj_heard_of_a_microphone_before_an_encoder_hears_it() {
+    let to_speakers = ("node:first", SPEAKERS);
+    let chain = [
+        ("node:first", "node:eq"),
+        ("node:eq", "bus:echo"),
+        ("bus:echo", "node:second"),
+        ("node:second", SPEAKERS),
+    ];
+    for (edges, input) in [
+        (&[to_speakers][..], "node:first"),
+        (&chain, "node:first"),
+        (&chain, "node:eq"),
+        (&chain, "bus:echo"),
+        (&chain, "node:second"),
+    ] {
+        // It chooses the delay while the microphone goes into it, and after that.
+        for is_gone in [false, true] {
+            let mut studio = studio_with_full_delays(edges);
+            let mut routing = with_delays(edges);
+            if is_gone {
+                studio.change(&[], &routing);
+                assert!(studio.dj_hears_something());
+            } else {
+                routing.edges.push(from_self_monitor("mic", "node:first"));
+            }
+            let mut running = studio.encoder(1, "host:master");
+            let mut starts = studio.encoder(2, input);
+            starts.assert_hears("host:master");
+            studio.wiring.choose_input(1, port_of(input));
+            studio.change(&[], &routing);
+            studio.play_for_a_while();
+            for encoder in [&mut running, &mut starts] {
+                encoder.assert_hears(input);
+                assert_silent(&encoder.blocks());
+            }
+        }
+    }
+}
+
+/// The engine plays nothing during the change, so what leaves never fades out.
+#[test]
+fn an_encoder_gets_nothing_of_what_a_dj_heard_of_a_microphone_while_the_engine_stalls() {
+    for edges in ways_to_an_end() {
+        let mut studio = Studio::new();
+        let mic = studio.microphone("mic");
+        mic.set_self_monitor(true);
+        studio.microphones = vec![mic];
+        let mut routing = Routing {
+            nodes: vec![gain("gain", Some(0.0)), gain("end", Some(0.0))],
+            buses: vec!["voice".parse().unwrap()],
+            edges,
+            ..Routing::default()
+        };
+        routing.edges.push(edge("node:end", SPEAKERS));
+        studio.change(&[], &routing);
+        studio.listen();
+        assert_stays(&studio.playback.outputs, LEVEL);
+        let mut encoder = studio.encoder(1, "node:end");
+
+        let Studio {
+            wiring,
+            microphones,
+            playback,
+            ..
+        } = &mut studio;
+        let current = &mut playback.current;
+        let change = wiring.change(&[], microphones, &routing, || 0, |graph| *current = graph);
+        let change = change.expect("the microphone leaves");
+        while !wiring.finish(&change, || 0, |graph| *current = graph) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        studio.listen();
+
+        encoder.assert_hears("node:end");
+        assert_silent(&encoder.blocks());
     }
 }

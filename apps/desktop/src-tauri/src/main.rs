@@ -176,11 +176,6 @@ fn main() {
         .expect("the secrets setting loads"),
     );
 
-    let encoder_configs = Arc::new(EncoderConfigs::new(
-        Arc::clone(&db_writer),
-        streamline_db::open(&paths.db()).expect("the database opens"),
-    ));
-
     let store = Arc::new(Store::new(store_epoch()));
     let settings = Arc::new(
         Settings::open(
@@ -233,7 +228,7 @@ fn main() {
     let read_gate = Arc::new(ReadGate::new());
     let library = Arc::new(Library::new(
         streamline_db::open(&paths.db()).expect("the database opens"),
-        db_writer,
+        Arc::clone(&db_writer),
         Arc::clone(&store),
         background_pool.clone(),
         Arc::clone(&read_gate),
@@ -302,6 +297,12 @@ fn main() {
         "library changes of modules",
         move || library_desk.close(),
     );
+    let encoder_configs = Arc::new(EncoderConfigs::new(
+        db_writer,
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        layouts.clone(),
+        decks.clone(),
+    ));
     let titles = now_playing::follow(&lifecycle, &store, layouts.clone(), runtime.handle());
     let encoders = start_encoders(
         &lifecycle,

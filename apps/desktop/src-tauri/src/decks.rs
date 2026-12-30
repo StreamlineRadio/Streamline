@@ -756,7 +756,7 @@ pub(crate) mod tests {
 
         assert_eq!(rig.decks.deck("deck-a").err(), Some(DeckError::NoDeck));
         assert_eq!(rig.load_from_library("song").err(), Some(DeckError::NoDeck));
-        assert!(rig.engine.add_tap(0).is_ok());
+        assert!(rig.engine.add_master_tap(0).is_ok());
     }
 
     #[test]
@@ -816,7 +816,7 @@ pub(crate) mod tests {
         wav[44..].fill(0x10);
         std::fs::write(&song, wav).unwrap();
         rig.drop_file("deck-a", &song, true).unwrap();
-        let mut encoder = rig.engine.add_tap(1).unwrap();
+        let mut encoder = rig.engine.add_master_tap(1).unwrap();
         let mut wait_for_the_master = |what: &str, is_there: fn(&Block) -> bool| {
             let deadline = Instant::now() + WAIT;
             while !encoder.pop().as_ref().is_some_and(is_there) {

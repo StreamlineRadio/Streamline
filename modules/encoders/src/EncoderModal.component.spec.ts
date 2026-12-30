@@ -273,6 +273,20 @@ describe('EncoderModal', () => {
 		expect(host.storePassword).not.toHaveBeenCalled();
 	});
 
+	it('keeps the input of an encoder, and leaves the one of a new encoder to the host', async () => {
+		const input = { node: 'bus:talk', port: 'out' };
+		for (const encoder of [savedEncoder({ input }), undefined]) {
+			const { host } = fakeHost();
+			const { getByText, unmount } = render(EncoderModal, { host, encoder, onClose: vi.fn() });
+
+			await fireEvent.click(getByText('Save'));
+
+			await waitFor(() => expect(host.save).toHaveBeenCalledOnce());
+			expect(host.save.mock.calls[0][0].input).toEqual(encoder?.input);
+			unmount();
+		}
+	});
+
 	it('says the password is asked at the start when the encoder has none stored', async () => {
 		const { host } = fakeHost();
 		host.passwordServer.mockResolvedValue(null);

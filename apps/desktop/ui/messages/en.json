@@ -43,6 +43,7 @@
 	"audio_engine_failed": "Streamline runs without audio: the audio engine didn't start.",
 	"output_device_missing": "{device} is gone, so nothing plays on it. The streams keep going. Pick another device in its Local Output.",
 	"encoders_too_many": "Streamline runs at most {max} encoders. Stop one to start another.",
+	"encoder_input_missing": "The input of {name} isn't there, so it gets the Master now. It goes back to its own input once that is there again.",
 	"recording_stopped_missing": "The recording stopped: Streamline can't find the folder or the file {file}.",
 	"recording_stopped_not_writable": "The recording stopped: Streamline isn't allowed to write to {file}.",
 	"recording_stopped_disk_full": "The recording stopped: the disk is full. {file} has everything up to then.",

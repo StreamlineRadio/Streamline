@@ -225,5 +225,5 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 - a command that makes a package (#362)
 - installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
-- a level for each encoder (#343). They all send the master, which has one
+- a level for each encoder (#343). They send the master unless the user picks another input, and the master has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can

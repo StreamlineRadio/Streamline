@@ -71,6 +71,7 @@ mod tests {
     use streamline_core::health::Health;
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::onair::OnAir;
+    use streamline_core::routing::{Endpoint, Routing};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -78,6 +79,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
 
     use super::*;
+    use crate::encoder_configs::tests::saved_encoders;
     use crate::server_question::ServerQuestions;
     use crate::server_question::fake::FakeQuestion;
 
@@ -117,10 +119,7 @@ mod tests {
 
         /// Sends a command, and waits for the answer.
         fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
-            let configs = EncoderConfigs::new(
-                Arc::clone(&self.db_writer),
-                streamline_db::open(&self.db_path).unwrap(),
-            );
+            let configs = saved_encoders(&self.db_writer, &self.db_path);
             let app = mock_builder()
                 .manage(Arc::new(configs))
                 .manage(Arc::clone(&self.encoders))
@@ -170,12 +169,16 @@ mod tests {
     /// Saves the encoder `main` as the webview does. Without `changes` it streams to `port` of the
     /// host.
     fn save_encoder(host: &Host, changes: Value) {
+        try_to_save_encoder(host, changes).unwrap();
+    }
+
+    fn try_to_save_encoder(host: &Host, changes: Value) -> Result<Value, Value> {
         let mut encoder = serde_json::to_value(config(host.port, "/live")).unwrap();
         encoder["name"] = json!("Main");
         for (field, value) in changes.as_object().unwrap() {
             encoder[field] = value.clone();
         }
-        invoke(host, "encoder_save", json!({ "encoder": encoder })).unwrap();
+        invoke(host, "encoder_save", json!({ "encoder": encoder }))
     }
 
     fn start(host: &Host) -> Result<Value, Value> {
@@ -212,6 +215,40 @@ mod tests {
         save_encoder(&host, json!({ "mount": "/other", "username": "source" }));
         assert_eq!(start(&host), Ok(json!(true)));
         assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    #[test]
+    fn saving_another_input_changes_what_a_running_encoder_hears_and_its_stream_goes_on() {
+        let host = host();
+        let with_talk = Routing {
+            buses: vec!["talk".parse().unwrap()],
+            ..Routing::default()
+        };
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.set_players(Vec::new(), &with_talk);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        assert_eq!(start(&host), Ok(json!(true)));
+        let mut source = host.next_source();
+        let input = json!({ "node": "bus:talk", "port": "out" });
+
+        save_encoder(&host, json!({ "input": input }));
+
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        while status(&host.store, "main")["input"] != input {
+            assert!(Instant::now() < deadline, "the encoder has its old input");
+            thread::sleep(Duration::from_millis(10));
+        }
+        source.read(1_000);
+        assert!(host.no_source_within(Duration::from_millis(100)));
+
+        let monitor = json!({ "node": "host:monitor", "port": "out" });
+        let refused = try_to_save_encoder(&host, json!({ "input": monitor }));
+        assert_eq!(
+            refused.unwrap_err()["fields"],
+            json!([{"field": "input", "error": {"kind": "notForAir"}}])
+        );
+        assert_eq!(status(&host.store, "main")["input"], input);
     }
 
     #[test]
@@ -365,7 +402,7 @@ mod tests {
 
     /// The dialogs can't save a recording yet, so it goes straight into the table.
     fn save_recording(host: &Host, config: &RecordingConfig) {
-        let row = config.row("Recording".to_owned());
+        let row = config.row();
         let saved = host
             .db_writer
             .write(move |conn| streamline_db::encoder_configs::save(conn, &row));
@@ -374,6 +411,8 @@ mod tests {
 
     fn recording(folder: &Path) -> RecordingConfig {
         RecordingConfig {
+            name: "Recording".to_owned(),
+            input: Endpoint::master(),
             encoder_id: "recording".to_owned(),
             format: RecordingFormat::Flac,
             bitrate_kbps: 128,
@@ -530,7 +569,7 @@ mod tests {
             Some(EncoderError::Quitting)
         );
         assert_eq!(
-            audio_engine.add_tap(99).err().unwrap(),
+            audio_engine.add_master_tap(99).err().unwrap(),
             "the audio engine has stopped"
         );
     }

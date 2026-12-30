@@ -22,7 +22,8 @@ export const commands = {
 	encoderList: (options?: InvokeOptions) => __TAURI_INVOKE<SavedEncoder_Serialize[]>("encoder_list", undefined, options),
 	/**
 	 * Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
-	 * of the one with the same id. A running encoder isn't touched: the webview starts it again.
+	 * of the one with the same id. A running encoder takes its new input at once, and its stream goes on.
+	 * For anything else the webview starts it again.
 	 * 
 	 * This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
 	 * stored password of this encoder for the server it is saved with, the password moves to that
@@ -656,7 +657,11 @@ export type EncoderFailure =
 /**  What the app checks on top of `validate_config`. */
 export type EncoderFieldError = 
 /**  1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health. */
-{ kind: "invalidEncoderId" } | { kind: "missingName" };
+{ kind: "invalidEncoderId" } | { kind: "missingName" } | 
+/**  Not an output that an encoder can hear. */
+{ kind: "invalidInput" } | 
+/**  It has sound that is for the DJ alone: the monitor, and a microphone before push-to-talk. */
+{ kind: "notForAir" };
 
 export type EncoderRunState = 
 /**  The first connection is being made, or the first file. */
@@ -714,6 +719,13 @@ export type EncoderStatusView_Deserialize = {
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
+	/**  The output that it hears now. */
+	input: Endpoint,
+	/**
+	 *  Whether that is the master because the output that the user chose isn't there. The encoder goes
+	 *  back to it by itself.
+	 */
+	hasFallenBack: boolean,
 };
 
 /**
@@ -747,6 +759,13 @@ export type EncoderStatusView_Serialize = {
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
+	/**  The output that it hears now. */
+	input: Endpoint,
+	/**
+	 *  Whether that is the master because the output that the user chose isn't there. The encoder goes
+	 *  back to it by itself.
+	 */
+	hasFallenBack: boolean,
 };
 
 /**  A port of a node. */
@@ -1643,6 +1662,11 @@ export type StreamConfig_Deserialize = {
 	sampleRate: number,
 	/**  1 or 2. */
 	channels: number,
+	/**
+	 *  The output that it hears: of the master, a bus, a node or a module. The master when it is left
+	 *  out, and while that output isn't in the active layout.
+	 */
+	input?: Endpoint,
 	host: string,
 	port: number,
 	/**
@@ -1668,6 +1692,11 @@ export type StreamConfig_Serialize = {
 	sampleRate: number,
 	/**  1 or 2. */
 	channels: number,
+	/**
+	 *  The output that it hears: of the master, a bus, a node or a module. The master when it is left
+	 *  out, and while that output isn't in the active layout.
+	 */
+	input: Endpoint,
 	host: string,
 	port: number,
 	/**
@@ -1790,8 +1819,11 @@ export type WaitingReason =
 "taken" | 
 /**  The sound would go round. */
 "loop" | 
-/**  The monitor would go to the master. Only the user does that. */
-"monitorToMaster";
+/**
+ *  The monitor would get on air: to the master, or to what an encoder hears. Only the user does
+ *  that.
+ */
+"monitorOnAir";
 
 export type WaitingTarget = {
 	/**  As the manifest has it, such as `com.alice.mixer`. */

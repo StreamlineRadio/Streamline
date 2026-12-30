@@ -1,8 +1,9 @@
 //! The app's audio engine: the players into the master and the monitor on the render thread, and what
 //! goes to the devices of the Local Outputs, as the routing of the layout says (see `wiring` and
 //! `outputs`). One of those is the engine's clock, unless the user picked another one (see
-//! `clock`). Players and connections come and go while it runs. Encoders read taps on the master's
-//! out. While there is no clock, the engine runs on the timer and the encoders go on.
+//! `clock`). Players and connections come and go while it runs. Encoders read taps, on the master's out
+//! or on what the user chose for them. While there is no clock, the engine runs on the timer and the
+//! encoders go on.
 
 use std::io;
 use std::ops::Deref;
@@ -30,17 +31,18 @@ use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::device_names::DeviceNames;
 use streamline_core::health::Health;
-use streamline_core::routing::Routing;
+use streamline_core::routing::{Endpoint, Routing};
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use crate::clock::ClockPicker;
 use crate::microphone::EngineMicrophone;
 use crate::microphones::{EngineInputs, FindInput, Microphones};
 use crate::outputs::{Devices, EngineOutputs, Outputs};
-use crate::wiring::{Unfinished, Wiring};
+use crate::wiring::{Heard, Unfinished, Wiring};
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -61,8 +63,8 @@ pub struct AudioEngine {
     next_node: Arc<AtomicU32>,
     outputs: Arc<Outputs>,
     microphones: Arc<Microphones>,
-    /// Held for a whole change of the players, also while that waits for the engine. `parts` goes
-    /// under it.
+    /// Held for a whole change of the players or of what an encoder hears, also while that waits for the
+    /// engine. `parts` goes under it.
     changing_players: Mutex<()>,
     parts: SharedParts,
 }
@@ -349,10 +351,47 @@ impl AudioEngine {
     /// for three blocks or so, and for 300 ms at most when the engine stalls. Only another change of the
     /// players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
-        let changing = self.changing_players.lock();
-        let _changing = changing.unwrap_or_else(PoisonError::into_inner);
+        let _changing = self.lock_changes();
         let microphones = self.microphones.sources();
-        let Some(change) = self.start_change(&players, &microphones, routing) else {
+        self.change(&players, &microphones, routing);
+    }
+
+    /// What the encoder on this tap hears from now on: a port of a node that isn't the monitor. When
+    /// that isn't there it hears the master until it is. It fades over, and blocks like `set_players`.
+    pub fn set_tap_input(&self, tap_id: u64, input: Endpoint) {
+        self.change_again(|wiring| wiring.choose_input(tap_id, input));
+    }
+
+    /// Has every encoder hear what `add_tap` got for it. That blocks like `set_players`.
+    pub fn connect_taps(&self) {
+        self.change_again(|_| {});
+    }
+
+    /// Plays the same after `prepare`.
+    fn change_again(&self, prepare: impl FnOnce(&mut Wiring)) {
+        let _changing = self.lock_changes();
+        let playing = self.lock().as_mut().map(|parts| {
+            prepare(&mut parts.wiring);
+            parts.wiring.playing()
+        });
+        if let Some((players, microphones, routing)) = playing {
+            self.change(&players, &microphones, &routing);
+        }
+    }
+
+    fn lock_changes(&self) -> MutexGuard<'_, ()> {
+        let changing = self.changing_players.lock();
+        changing.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Goes under `changing_players`.
+    fn change(
+        &self,
+        players: &[EnginePlayer],
+        microphones: &[Arc<EngineMicrophone>],
+        routing: &Routing,
+    ) {
+        let Some(change) = self.start_change(players, microphones, routing) else {
             return;
         };
         loop {
@@ -410,14 +449,28 @@ impl AudioEngine {
         })
     }
 
-    /// A new tap on the out. `remove_tap(tap_id)` removes it, and no other.
-    pub fn add_tap(&self, tap_id: u64) -> Result<TapReader, String> {
+    /// A new tap for an encoder that hears `input`, as in `set_tap_input`. It waits for nothing: when
+    /// that input can't be there at once, the encoder hears the master until `connect_taps` or
+    /// `set_players`. The receiver always has what it hears. `remove_tap(tap_id)` removes the tap, and
+    /// no other.
+    pub fn add_tap(
+        &self,
+        tap_id: u64,
+        input: Endpoint,
+    ) -> Result<(TapReader, watch::Receiver<Heard>), String> {
         let mut parts = self.lock();
         let parts = parts.as_mut().ok_or(STOPPED)?;
         let (tap, reader) = tap_ring(ENCODER_TAP_BLOCKS);
-        parts.wiring.add_tap(tap_id, tap);
+        let heard = parts.wiring.add_tap(tap_id, tap, input);
         parts.send_graph();
-        Ok(reader)
+        Ok((reader, heard))
+    }
+
+    /// A tap for an encoder that hears the master.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn add_master_tap(&self, tap_id: u64) -> Result<TapReader, String> {
+        let tap = self.add_tap(tap_id, Endpoint::master());
+        tap.map(|(reader, _)| reader)
     }
 
     pub fn remove_tap(&self, tap_id: u64) {
@@ -553,6 +606,7 @@ pub(crate) mod tests {
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_audio::{Block, SILENCE};
     use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
+    use streamline_core::routing::OUT;
     use streamline_core::settings::{SettingKey, SettingValue};
     use streamline_core::store::{FieldType, InterfaceSchema, StoreEntry, StoreMessage};
     use streamline_core::toasts;
@@ -650,7 +704,7 @@ pub(crate) mod tests {
             let audio_engine = start_on(&host, Ok(backend)).unwrap();
 
             wait_until("blocks", || blocks(&audio_engine) > 10);
-            let mut tap = audio_engine.add_tap(0).unwrap();
+            let mut tap = audio_engine.add_master_tap(0).unwrap();
             wait_until("a block on the tap", || tap.pop().is_some());
             assert_eq!(open_toasts(&host.store), json!([]));
         }
@@ -748,7 +802,7 @@ pub(crate) mod tests {
     fn real_device_a_new_host_reopens_the_output_on_it_and_the_engine_goes_on() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Device)).unwrap();
-        let mut tap = audio_engine.add_tap(0).unwrap();
+        let mut tap = audio_engine.add_master_tap(0).unwrap();
         audio_engine.outputs.follow(one_window(), true);
 
         for (chosen, prefix) in [
@@ -816,8 +870,8 @@ pub(crate) mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
 
-        let mut tap = audio_engine.add_tap(0).unwrap();
-        let mut other_tap = audio_engine.add_tap(1).unwrap();
+        let mut tap = audio_engine.add_master_tap(0).unwrap();
+        let mut other_tap = audio_engine.add_master_tap(1).unwrap();
         wait_until("a block on the tap", || tap.pop().is_some());
         audio_engine.remove_tap(0);
         let after_removal = rendered_blocks(&audio_engine);
@@ -841,7 +895,7 @@ pub(crate) mod tests {
         // With many more taps, a render thread short of CPU time never catches up in a debug build:
         // every late block costs a copy into each tap.
         let mut taps: Vec<_> = (0..10)
-            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+            .map(|tap_id| audio_engine.add_master_tap(tap_id).unwrap())
             .collect();
 
         for tap in &mut taps {
@@ -948,11 +1002,11 @@ pub(crate) mod tests {
 
         // Eight starts and a restart of the first encoder, all while the engine takes no graph.
         let mut taps: Vec<_> = (0..8)
-            .map(|tap_id| audio_engine.add_tap(tap_id).unwrap())
+            .map(|tap_id| audio_engine.add_master_tap(tap_id).unwrap())
             .collect();
         audio_engine.remove_tap(0);
         let mut removed_tap = taps.remove(0);
-        taps.push(audio_engine.add_tap(8).unwrap());
+        taps.push(audio_engine.add_master_tap(8).unwrap());
         stall.asked.store(false, Ordering::Relaxed);
 
         for tap in &mut taps {
@@ -966,7 +1020,7 @@ pub(crate) mod tests {
     fn an_engine_without_players_runs_and_its_out_is_silent() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
-        let mut tap = audio_engine.add_tap(0).unwrap();
+        let mut tap = audio_engine.add_master_tap(0).unwrap();
 
         for _ in 0..10 {
             let mut block = None;
@@ -1070,7 +1124,7 @@ pub(crate) mod tests {
     impl Recording {
         fn on(audio_engine: &AudioEngine) -> Self {
             Self {
-                tap: audio_engine.add_tap(0).unwrap(),
+                tap: audio_engine.add_master_tap(0).unwrap(),
                 blocks: Vec::new(),
             }
         }
@@ -1232,6 +1286,37 @@ pub(crate) mod tests {
         assert_eq!(audio_engine.tap_ids(), [0]);
     }
 
+    /// Both ways the limiter is as late, so the encoder gets the next frame each time.
+    #[test]
+    fn an_encoder_that_gets_another_input_misses_no_frame() {
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player) =
+            playing_player(&audio_engine, "a", &ramp_on_the_left(directory.path()));
+        play(&audio_engine, &[&player]);
+        let mut recording = Recording::on(&audio_engine);
+        recording.wait_for_blocks(10);
+
+        let own = Endpoint::new("a".parse().unwrap(), OUT);
+        for input in [own.clone(), Endpoint::master(), own] {
+            audio_engine.set_tap_input(0, input);
+            recording.wait_for_blocks(10);
+        }
+
+        let heard = recording.channel(0);
+        // The deck still fades in on the master at the start.
+        let settled = first_sound(&heard) + 2 * FADE_FRAMES as usize;
+        for pair in heard[settled..].windows(2) {
+            let step = (pair[1] - pair[0]) * 32_768.0;
+            let starts_over = 1.0 - RAMP_FRAMES as f32;
+            assert!(
+                (step - 1.0).abs() < 0.01 || (step - starts_over).abs() < 0.01,
+                "{step}"
+            );
+        }
+    }
+
     #[test]
     fn a_player_that_leaves_while_the_engine_stalls_is_gone_soon_and_publishes_no_position() {
         let host = host();
@@ -1307,7 +1392,7 @@ pub(crate) mod tests {
             }
             assert!(audio_engine.outputs.check(Instant::now()));
             assert!(audio_engine.outputs.may_play());
-            let _tap = audio_engine.add_tap(0).unwrap();
+            let _tap = audio_engine.add_master_tap(0).unwrap();
 
             assert!(!change.is_finished(), "they waited for the engine");
             assert_eq!(kept, 0.5);
@@ -1352,7 +1437,7 @@ pub(crate) mod tests {
 
         devices.hang(AudioHost::PipeWire, true);
         audio_engine.outputs.follow(one_window(), true);
-        let _tap = audio_engine.add_tap(0).unwrap();
+        let _tap = audio_engine.add_master_tap(0).unwrap();
 
         wait_until("the old graph to go", || freed.load(Ordering::Relaxed));
         assert!(audio_engine.outputs.may_play(), "the device still opens");
@@ -1399,7 +1484,10 @@ pub(crate) mod tests {
 
         drop(running_engine);
 
-        assert_eq!(audio_engine.add_tap(0).err(), Some(STOPPED.to_owned()));
+        assert_eq!(
+            audio_engine.add_master_tap(0).err(),
+            Some(STOPPED.to_owned())
+        );
     }
 
     #[test]
@@ -1414,7 +1502,10 @@ pub(crate) mod tests {
 
         assert!(failed_test.join().is_err());
         let audio_engine: Arc<AudioEngine> = held.recv().unwrap();
-        assert_eq!(audio_engine.add_tap(0).err(), Some(STOPPED.to_owned()));
+        assert_eq!(
+            audio_engine.add_master_tap(0).err(),
+            Some(STOPPED.to_owned())
+        );
     }
 
     #[test]
@@ -1428,7 +1519,7 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(50));
 
         assert_eq!(blocks(&audio_engine), stopped_at);
-        assert_eq!(audio_engine.add_tap(0).err().unwrap(), STOPPED);
+        assert_eq!(audio_engine.add_master_tap(0).err().unwrap(), STOPPED);
         play(&audio_engine, &[&player]);
         assert!(audio_engine.lock().is_none());
     }

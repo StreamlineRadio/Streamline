@@ -1,7 +1,8 @@
 package streamline:master@1.0.0;
 
-/// The mix that every encoder gets. What this computer plays is another mix, the monitor. It has one
-/// instance, `master`, which is always there, and no commands and no events.
+/// The mix that an encoder gets, unless the user picks another input for it. What this computer plays
+/// is another mix, the monitor. It has one instance, `master`, which is always there, and no commands
+/// and no events.
 interface state {
 	/// Of the left and the right channel, linear. 1 is 0 dBFS.
 	record level {

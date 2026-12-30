@@ -43,6 +43,7 @@
 	"audio_engine_failed": "Streamline draait zonder audio: de audio-engine is niet gestart.",
 	"output_device_missing": "{device} is weg, dus daarop speelt niets af. De streams gaan door. Kies een ander apparaat in die Lokale uitvoer.",
 	"encoders_too_many": "Streamline draait hooguit {max} encoders. Stop er een om een andere te starten.",
+	"encoder_input_missing": "De invoer van {name} is er niet, dus die krijgt nu de Master. Zodra de eigen invoer er weer is, gaat de encoder daarnaar terug.",
 	"recording_stopped_missing": "De opname is gestopt: Streamline kan de map of het bestand {file} niet vinden.",
 	"recording_stopped_not_writable": "De opname is gestopt: Streamline mag niet schrijven naar {file}.",
 	"recording_stopped_disk_full": "De opname is gestopt: de schijf is vol. Alles tot dat moment staat in {file}.",

@@ -162,6 +162,11 @@ impl Endpoint {
             port: port.into(),
         }
     }
+
+    /// What is on air.
+    pub fn master() -> Self {
+        Self::new(NodeId::Host(HostNode::Master), OUT)
+    }
 }
 
 /// A connection, from an output to an input. What goes into one input is added up, and an output
@@ -347,8 +352,14 @@ impl Routing {
     /// Brings the connections in line with these windows. Those of a node that is gone go, and so
     /// do those of a port that a built-in module doesn't have. Every port of a module that the user
     /// didn't connect gets the ones that it asks for, and those ports come back. The result is the
-    /// same in whatever order the windows, the nodes and the plugins came.
-    pub fn settle(&mut self, windows: &[ModuleInstance], plugins: &Plugins) -> Vec<AutomaticPort> {
+    /// same in whatever order the windows, the nodes and the plugins came. `encoder_inputs` are the
+    /// nodes that an encoder hears: the app never takes the monitor there, nor to the master.
+    pub fn settle(
+        &mut self,
+        windows: &[ModuleInstance],
+        plugins: &Plugins,
+        encoder_inputs: &[NodeId],
+    ) -> Vec<AutomaticPort> {
         keep_first_ones(&mut self.buses);
         keep_first_ones(&mut self.manual_ports);
         let mut edges = std::mem::take(&mut self.edges);
@@ -371,7 +382,7 @@ impl Routing {
         let mut seen = HashSet::new();
         by_hand.retain(|edge| seen.insert((edge.from.clone(), edge.to.clone())));
         self.edges = by_hand;
-        let (edges, ports) = autoconnect::connect(self, &by_app, windows, plugins);
+        let (edges, ports) = autoconnect::connect(self, &by_app, windows, plugins, encoder_inputs);
         self.edges = edges;
         ports
     }
@@ -699,18 +710,20 @@ pub(crate) fn comes_after<'a, T: Eq + std::hash::Hash>(
     false
 }
 
-fn port_row(port: &Endpoint) -> stored::Port {
+/// As the database has it.
+pub fn port_row(port: &Endpoint) -> stored::Port {
     stored::Port {
         node: port.node.to_string(),
         port: port.port.clone(),
     }
 }
 
-fn read_port(row: stored::Port) -> Option<Endpoint> {
+/// `None` for a node that can't be read.
+pub fn read_port(row: stored::Port) -> Option<Endpoint> {
     match row.node.parse() {
         Ok(node) => Some(Endpoint::new(node, row.port)),
         Err(err) => {
-            tracing::warn!(%err, "a stored connection can't be read");
+            tracing::warn!(%err, "a stored port can't be read");
             None
         }
     }
@@ -840,7 +853,7 @@ mod tests {
     }
 
     fn settled(mut routing: Routing, windows: &[ModuleInstance]) -> Routing {
-        routing.settle(windows, &Plugins::default());
+        routing.settle(windows, &Plugins::default(), &[]);
         routing
     }
 
@@ -885,7 +898,7 @@ mod tests {
 
         let both_at_once = settled(Routing::default(), &[a.clone(), b.clone()]);
         let mut one_by_one = settled(Routing::default(), std::slice::from_ref(&b));
-        one_by_one.settle(&[b, a], &Plugins::default());
+        one_by_one.settle(&[b, a], &Plugins::default(), &[]);
 
         assert_eq!(sorted(&one_by_one), sorted(&both_at_once));
     }
@@ -1119,7 +1132,7 @@ mod tests {
             manual_ports: vec![port("a"), port("closed"), port("node:quiet")],
         };
 
-        routing.settle(&windows, &Plugins::default());
+        routing.settle(&windows, &Plugins::default(), &[]);
         assert_eq!(
             routing.edges,
             [
@@ -1131,12 +1144,12 @@ mod tests {
         assert_eq!(routing.manual_ports, [port("a"), port("node:quiet")]);
 
         routing.nodes.clear();
-        routing.settle(&windows, &Plugins::default());
+        routing.settle(&windows, &Plugins::default(), &[]);
         assert_eq!(routing.edges, [manual("bus:cue", "host:monitor")]);
         assert_eq!(routing.manual_ports, [port("a")]);
 
         routing.buses.clear();
-        routing.settle(&[], &Plugins::default());
+        routing.settle(&[], &Plugins::default(), &[]);
         assert_eq!(routing, Routing::default());
     }
 
@@ -1151,10 +1164,14 @@ mod tests {
             ..Routing::default()
         };
 
-        routing.settle(&[window("mixer", "com.alice.mixer")], &Plugins::default());
+        routing.settle(
+            &[window("mixer", "com.alice.mixer")],
+            &Plugins::default(),
+            &[],
+        );
         assert_eq!(routing.edges, edges);
 
-        routing.settle(&[], &Plugins::default());
+        routing.settle(&[], &Plugins::default(), &[]);
         assert_eq!(routing.edges, edges[..1]);
     }
 

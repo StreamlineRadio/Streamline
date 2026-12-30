@@ -21,6 +21,7 @@ use crate::collector::uncollected;
 use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use crate::delay::DelayHandle;
 use crate::ducker::{DuckerHandle, SIDECHAIN};
+use crate::encoder_input::{EncoderInputHandle, MASTER, OWN};
 use crate::engine::{Clock, Engine};
 use crate::eq::{Band, EqHandle};
 use crate::fade::FadeHandle;
@@ -216,6 +217,41 @@ fn the_utility_nodes_do_not_allocate_also_when_a_ramp_goes_on_in_a_new_graph() {
             receiver.swap_in(&mut current);
             current.render();
             gain.set_gain_db(f32::NEG_INFINITY);
+            for _ in 0..3 {
+                current.render();
+            }
+        }),
+        0
+    );
+    assert_eq!(*current.output(), [[0.5; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn the_input_of_an_encoder_does_not_allocate_also_when_it_turns_around_in_a_new_graph() {
+    let encoder = EncoderInputHandle::from_master();
+    let input_graph = |has_own: bool| {
+        let mut builder = GraphBuilder::new();
+        let master = builder.add(Constant(0.5));
+        let own = builder.add(Constant(0.25));
+        let input = builder.add(if has_own {
+            encoder.to_own()
+        } else {
+            encoder.to_master()
+        });
+        builder.connect_to_input(master, input, MASTER);
+        builder.connect_to_input(own, input, OWN);
+        builder.compile(input).unwrap()
+    };
+    let mut current = Box::new(input_graph(true));
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(input_graph(false));
+
+    assert_eq!(
+        allocations_in(|| {
+            // The first block fills the limiter, and the fade starts in the second.
+            current.render();
+            current.render();
+            receiver.swap_in(&mut current);
             for _ in 0..3 {
                 current.render();
             }

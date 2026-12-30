@@ -42,7 +42,7 @@ impl Codec for FakeCodec {
 
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.fail {
-            return Err(CodecError("broken codec".into()));
+            return Err(CodecError::Failed("broken codec".into()));
         }
         assert!(!self.panic, "codec bug");
         thread::sleep(self.delay);
@@ -108,24 +108,26 @@ fn a_slow_sink_drops_the_oldest_bytes_and_counts_dropouts_net() {
     assert!(status.dropouts.net > 0);
     assert!(kept <= 30_000);
     assert_eq!(kept + status.dropouts.net, status.bytes);
-    assert_eq!(status.buffered_seconds, kept as f64 / 1_000.0);
+    let kept_seconds = kept as f64 / f64::from(INPUT_SAMPLE_RATE);
+    assert!((status.buffered_seconds - kept_seconds).abs() < 0.000_1);
 }
 
 #[test]
-fn starting_over_drops_the_oldest_bytes_without_counting_dropouts_net() {
+fn starting_over_drops_the_oldest_audio_without_counting_dropouts_net() {
     let (encoder, mut writer, mut reader, statuses) = start(FakeCodec::new(128));
     push_seconds(&mut writer, 1.5);
     drop(encoder);
 
-    let trimmed = reader.start_over(30_000);
+    let trimmed = reader.start_over(Duration::from_secs(1));
 
     let status = last_status(&statuses);
     let mut kept = 0;
     while let Some(chunk) = reader.pop() {
         kept += chunk.len();
     }
-    assert!(trimmed > 0);
-    assert!(kept <= 30_000);
+    // The fake codec writes 48,000 bytes a second, and the ring holds whole chunks of up to 4,096.
+    assert!(kept <= 48_000, "{kept}");
+    assert!(kept > 48_000 - 4_096, "{kept}");
     assert_eq!(kept + trimmed, status.bytes as usize);
     assert_eq!(status.dropouts.net, 0);
 }
@@ -191,7 +193,10 @@ fn a_codec_error_fails_the_encoder() {
         .iter()
         .find(|(_, status)| status.state == EncoderState::Failed)
         .unwrap();
-    assert_eq!(status.last_error, Some(CodecError("broken codec".into())));
+    assert_eq!(
+        status.last_error,
+        Some(CodecError::Failed("broken codec".into()))
+    );
 
     // The input never blocks, even with the encoder thread gone.
     push_seconds(&mut writer, 3.0);
@@ -213,7 +218,7 @@ fn a_codec_panic_fails_the_encoder() {
         .expect("the status stays Running after a codec panic");
     assert_eq!(
         status.last_error,
-        Some(CodecError("panicked: codec bug".into()))
+        Some(CodecError::Failed("panicked: codec bug".into()))
     );
     drop(encoder);
 }

@@ -13,7 +13,13 @@ on:
       - 'tools/ffmpeg/**'
       - '.github/workflows/ffmpeg.yml'
   workflow_dispatch:
+  # The tests of the Rust workflow run with these programs, and with `only-programs` it waits for nothing else.
   workflow_call:
+    inputs:
+      only-programs:
+        description: Only build the programs for Linux and Windows, without checking them.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +61,7 @@ jobs:
 
       # On macOS this also runs the Intel program, through Rosetta. The Windows program is checked in a job of its own.
       - name: Check the license, the encoding and the delay
-        if: matrix.platform != 'windows'
+        if: matrix.platform != 'windows' && !inputs.only-programs
         run: |
           for checksum in ffmpeg/*.sha256; do
             echo "== ${checksum%.sha256}"
@@ -71,6 +77,7 @@ jobs:
   # A job of its own, because the Mac runners can take long to come free and the check on Windows doesn't need this one.
   macos:
     name: FFmpeg (${{ matrix.platform }})
+    if: ${{ !inputs.only-programs }}
     strategy:
       matrix:
         platform: [macos]
@@ -80,6 +87,7 @@ jobs:
 
   windows:
     name: FFmpeg (check on Windows)
+    if: ${{ !inputs.only-programs }}
     needs: build
     runs-on: windows-latest
     timeout-minutes: 10
@@ -109,6 +117,7 @@ jobs:
   # What the LGPL asks us to offer next to the programs, and a real build for each thing that the build has to refuse.
   source:
     name: FFmpeg (source and refusals)
+    if: ${{ !inputs.only-programs }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

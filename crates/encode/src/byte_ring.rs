@@ -2,11 +2,15 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// The output of one call to a codec.
 #[derive(Default)]
 pub(crate) struct Chunk {
     pub(crate) bytes: Vec<u8>,
+    /// The audio that went into the codec for it. The bytes don't tell: at the same bitrate,
+    /// silence takes far fewer of them than music in some formats.
+    pub(crate) audio: Duration,
     /// The headers of the logical stream that the chunk starts in the middle of, see
     /// [`Codec::stream_headers`](crate::Codec::stream_headers).
     pub(crate) starts_in: Option<Arc<[u8]>>,
@@ -36,7 +40,16 @@ pub(crate) struct ByteRing {
 struct Chunks {
     queue: VecDeque<Chunk>,
     len: usize,
+    audio: Duration,
     dropped: u64,
+}
+
+impl Chunks {
+    fn take(&mut self, chunk: Chunk) -> Chunk {
+        self.len -= chunk.bytes.len();
+        self.audio -= chunk.audio;
+        chunk
+    }
 }
 
 impl ByteRing {
@@ -52,12 +65,12 @@ impl ByteRing {
     pub(crate) fn push(&self, chunk: Chunk) {
         let mut chunks = self.lock();
         chunks.len += chunk.bytes.len();
+        chunks.audio += chunk.audio;
         chunks.queue.push_back(chunk);
         while chunks.len > self.capacity
             && let Some(oldest) = chunks.queue.pop_front()
         {
-            chunks.len -= oldest.bytes.len();
-            chunks.dropped += oldest.bytes.len() as u64;
+            chunks.dropped += chunks.take(oldest).bytes.len() as u64;
         }
     }
 
@@ -65,8 +78,7 @@ impl ByteRing {
     pub(crate) fn pop(&self, file: u64) -> Option<Chunk> {
         let mut chunks = self.lock();
         let chunk = chunks.queue.pop_front_if(|chunk| chunk.file == file)?;
-        chunks.len -= chunk.bytes.len();
-        Some(chunk)
+        Some(chunks.take(chunk))
     }
 
     /// The file that the oldest chunk is in.
@@ -74,21 +86,22 @@ impl ByteRing {
         self.lock().queue.front().map(|chunk| chunk.file)
     }
 
-    /// Drops the oldest chunks until at most `keep` bytes are left, and returns how many bytes
+    /// Drops the oldest chunks until at most `keep` of audio is left, and returns how many bytes
     /// that was. They don't count as dropped: the caller knows why it let them go.
-    pub(crate) fn trim_to(&self, keep: usize) -> usize {
+    pub(crate) fn trim_to(&self, keep: Duration) -> usize {
         let mut chunks = self.lock();
         let before = chunks.len;
-        while chunks.len > keep
+        while chunks.audio > keep
             && let Some(oldest) = chunks.queue.pop_front()
         {
-            chunks.len -= oldest.bytes.len();
+            chunks.take(oldest);
         }
         before - chunks.len
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.lock().len
+    /// The audio that waits in the ring.
+    pub(crate) fn audio(&self) -> Duration {
+        self.lock().audio
     }
 
     /// Bytes dropped because the ring was full.
@@ -105,9 +118,13 @@ impl ByteRing {
 mod tests {
     use super::*;
 
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// A chunk with a second of audio.
     fn push(ring: &ByteRing, bytes: Vec<u8>) {
         ring.push(Chunk {
             bytes,
+            audio: SECOND,
             ..Chunk::default()
         });
     }
@@ -122,11 +139,10 @@ mod tests {
         push(&ring, vec![1, 2]);
         push(&ring, vec![3, 4, 5]);
 
-        assert_eq!(ring.len(), 5);
         assert_eq!(pop(&ring), Some(vec![1, 2]));
         assert_eq!(pop(&ring), Some(vec![3, 4, 5]));
         assert_eq!(pop(&ring), None);
-        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.audio(), Duration::ZERO);
         assert_eq!(ring.dropped(), 0);
     }
 
@@ -138,7 +154,7 @@ mod tests {
         push(&ring, vec![5, 6]);
 
         assert_eq!(ring.dropped(), 2);
-        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.audio(), 2 * SECOND);
         assert_eq!(pop(&ring), Some(vec![3, 4]));
         assert_eq!(pop(&ring), Some(vec![5, 6]));
     }
@@ -156,25 +172,25 @@ mod tests {
         assert_eq!(ring.oldest_file(), Some(0));
         assert_eq!(pop(&ring), Some(vec![1]));
         assert_eq!(pop(&ring), None);
-        assert_eq!(ring.len(), 1);
         assert_eq!(ring.oldest_file(), Some(1));
         assert_eq!(ring.pop(1).map(|chunk| chunk.bytes), Some(vec![2]));
         assert_eq!(ring.oldest_file(), None);
     }
 
+    /// Silence can take a fraction of the bytes that music takes.
     #[test]
-    fn trimming_drops_the_oldest_whole_chunks_without_counting_them_as_dropped() {
+    fn trimming_keeps_the_newest_audio_however_many_bytes_it_takes() {
         let ring = ByteRing::new(100);
-        push(&ring, vec![1, 2]);
-        push(&ring, vec![3, 4]);
-        push(&ring, vec![5, 6]);
+        push(&ring, vec![1; 40]);
+        push(&ring, vec![2]);
+        push(&ring, vec![3]);
 
-        assert_eq!(ring.trim_to(5), 2);
+        assert_eq!(ring.trim_to(2 * SECOND + SECOND / 2), 40);
 
-        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.audio(), 2 * SECOND);
         assert_eq!(ring.dropped(), 0);
-        assert_eq!(pop(&ring), Some(vec![3, 4]));
-        assert_eq!(pop(&ring), Some(vec![5, 6]));
+        assert_eq!(pop(&ring), Some(vec![2]));
+        assert_eq!(pop(&ring), Some(vec![3]));
     }
 
     #[test]
@@ -182,9 +198,9 @@ mod tests {
         let ring = ByteRing::new(100);
         push(&ring, vec![1, 2, 3]);
 
-        assert_eq!(ring.trim_to(3), 0);
-        assert_eq!(ring.trim_to(10), 0);
+        assert_eq!(ring.trim_to(SECOND), 0);
+        assert_eq!(ring.trim_to(10 * SECOND), 0);
 
-        assert_eq!(ring.len(), 3);
+        assert_eq!(pop(&ring), Some(vec![1, 2, 3]));
     }
 }

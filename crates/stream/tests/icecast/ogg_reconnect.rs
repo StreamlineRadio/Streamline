@@ -12,7 +12,7 @@ use crate::ogg::{
     BITRATE_KBPS, FORMAT, Listener, Program, assert_no_page_is_missing, assert_plays_on,
     ogg_config, pages, streams, titles,
 };
-use crate::relay::Relay;
+use crate::relay::{OGG_PAGE, Relay};
 use crate::support::title;
 
 /// Listeners join every 50 ms until the task is aborted, so some join right when the source is
@@ -49,7 +49,7 @@ async fn every_connection_starts_a_new_stream(name: &str, codec: Box<dyn Codec>)
     };
     let _turn = SOURCES.lock().await;
     let mount = mount(name);
-    let relay = Relay::start(icecast.port).await;
+    let relay = Relay::start(icecast.port, OGG_PAGE).await;
     let icecast_config = IcecastConfig {
         port: relay.port,
         ..ogg_config(&icecast, &mount)

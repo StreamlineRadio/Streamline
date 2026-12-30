@@ -34,7 +34,7 @@ const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 /// around it are gone, is not sent: the server keeps showing the title it has. Titles are cut to
 /// 256 characters.
 ///
-/// It is for MP3. [`send_titles_in_stream`] does the same for Ogg.
+/// It is for MP3 and AAC. [`send_titles_in_stream`] does the same for Ogg.
 ///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
 /// mount. A request that fails on the network is tried again in its turn, unless the sender of

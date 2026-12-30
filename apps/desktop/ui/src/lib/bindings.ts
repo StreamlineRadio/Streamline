@@ -630,6 +630,12 @@ export type EncoderFailure =
 "noPassword" | 
 /**  The encoder failed. */
 "codec" | 
+/**  The program that encodes AAC isn't there. */
+"aacMissing" | 
+/**  The system doesn't let the program that encodes AAC start. A virus scanner can do that. */
+"aacBlocked" | 
+/**  The program that encodes AAC stopped or hung, time after time. */
+"aacFailed" | 
 /**  The folder of the recording isn't there, or its file was deleted. */
 "fileMissing" | 
 /**  There is no permission to write the recording there. */
@@ -688,7 +694,7 @@ export type EncoderStatusView_Deserialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners?: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -719,7 +725,7 @@ export type EncoderStatusView_Serialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -1483,10 +1489,10 @@ export type StoreUpdate = {
 	live: LiveValue[],
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Deserialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1511,7 +1517,7 @@ export type StreamConfig_Deserialize = {
 	url?: string | null,
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Serialize = {
 	encoderId: string,
 	bitrateKbps: number,

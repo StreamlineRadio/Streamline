@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::aac::AacError;
 use crate::byte_ring::{ByteRing, Chunk, FileEnd};
 use crate::convert::{Converter, PcmFormat};
 use crate::ogg_pages;
@@ -33,6 +34,13 @@ pub trait Codec: Send {
     /// The PCM the codec takes. The encoder resamples and downmixes the engine's 48 kHz stereo to
     /// it before every call to [`Codec::encode`].
     fn pcm_format(&self) -> PcmFormat;
+
+    /// Whether the codec takes audio now. The encoder asks before it takes any from the PCM ring.
+    /// While the answer is no the audio waits there, and the ring drops the oldest when it is full.
+    /// At a stop nobody asks.
+    fn takes_audio(&mut self) -> Result<bool, CodecError> {
+        Ok(true)
+    }
 
     /// The configured bitrate, or the highest one for a codec that has none to configure. Sizes the
     /// byte ring and shows in the status.
@@ -67,12 +75,31 @@ pub trait Codec: Send {
     fn final_header(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// What went wrong so far without stopping the codec. Nothing, for the codecs that run in this
+    /// process.
+    fn setbacks(&self) -> Setbacks {
+        Setbacks::default()
+    }
 }
 
-/// A codec failure. It stops the encoder.
+/// A codec failure. It stops the encoder, unless the codec got over it, see [`Setbacks`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("codec error: {0}")]
-pub struct CodecError(pub String);
+pub enum CodecError {
+    #[error("codec error: {0}")]
+    Failed(String),
+    #[error(transparent)]
+    Aac(#[from] AacError),
+}
+
+/// What a codec got over, like a crash of the program that it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Setbacks {
+    /// Audio that the codec took and that never came out, in frames of its [`PcmFormat`].
+    pub lost_frames: u64,
+    /// The last thing that went wrong.
+    pub last_error: Option<CodecError>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderState {
@@ -84,7 +111,8 @@ pub enum EncoderState {
 /// Audio the encoder lost because a ring was full.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dropouts {
-    /// Input frames dropped from the PCM ring: the encoder thread fell behind.
+    /// Input frames dropped from the PCM ring because the encoder thread fell behind, and those
+    /// that the codec lost, see [`Setbacks`].
     pub pcm: u64,
     /// Encoded bytes dropped from the byte ring: the sink fell behind.
     pub net: u64,
@@ -95,7 +123,8 @@ pub struct EncoderStatus {
     pub state: EncoderState,
     /// Encoded bytes, including any that were dropped later.
     pub bytes: u64,
-    /// Input frames encoded, divided by the input sample rate.
+    /// Input frames encoded, divided by the input sample rate. Never counted from the bytes: with
+    /// silence, some formats take only a few percent of their bitrate.
     pub seconds_encoded: f64,
     pub bitrate_kbps: u32,
     /// As last reported by the sink.
@@ -107,6 +136,7 @@ pub struct EncoderStatus {
     /// Audio waiting in both rings. The up to about 170 ms the converter holds back for
     /// resampling is not counted.
     pub buffered_seconds: f64,
+    /// Why the encoder failed. While it runs, what the codec last got over.
     pub last_error: Option<CodecError>,
 }
 
@@ -201,6 +231,8 @@ impl Encoder {
             next_files,
             file: File::default(),
             frames: 0,
+            unheard_samples: 0,
+            setbacks: Setbacks::default(),
             bytes: 0,
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -231,6 +263,12 @@ impl Encoder {
     pub fn start_stream(&self, tags: StreamTags) {
         *lock(&self.next_tags) = Some(tags);
     }
+
+    /// Tells the encoder to encode what is in its ring and then end, without waiting for that. A
+    /// drop does both.
+    pub fn begin_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 fn lock(next_tags: &NextTags) -> MutexGuard<'_, Option<StreamTags>> {
@@ -239,7 +277,7 @@ fn lock(next_tags: &NextTags) -> MutexGuard<'_, Option<StreamTags>> {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.begin_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -321,13 +359,13 @@ impl ByteReader {
     }
 
     /// For a sink that starts from nothing, like a new connection. Drops the oldest chunks until at
-    /// most `keep_bytes` are left, and returns how many bytes that was. Unlike an overflow of the
+    /// most `keep` of audio is left, and returns how many bytes that was. Unlike an overflow of the
     /// ring, this isn't counted in [`Dropouts::net`]: the caller owns the reason, like a gap while
     /// the stream was down.
-    pub fn start_over(&mut self, keep_bytes: usize) -> usize {
+    pub fn start_over(&mut self, keep: Duration) -> usize {
         self.sink_is_in = None;
         self.sink_bytes = 0;
-        self.output.bytes.trim_to(keep_bytes)
+        self.output.bytes.trim_to(keep)
     }
 
     /// What a file writer puts over the first bytes of the file when it is complete: a header of
@@ -394,6 +432,10 @@ struct Worker {
     next_files: Option<NextFiles>,
     file: File,
     frames: u64,
+    /// Samples that the codec got since its last output.
+    unheard_samples: usize,
+    /// Of the codecs of the files before this one.
+    setbacks: Setbacks,
     bytes: u64,
 }
 
@@ -419,7 +461,7 @@ impl Worker {
             self.encode_until_stopped(stop, &mut on_status)
         }))
         .unwrap_or_else(|payload| {
-            Err(CodecError(format!(
+            Err(CodecError::Failed(format!(
                 "panicked: {}",
                 panic_message(&*payload)
             )))
@@ -442,7 +484,11 @@ impl Worker {
             if stop.load(Ordering::Acquire) {
                 return self.drain_and_finish(&mut pcm);
             }
-            let count = self.input.pop(&mut pcm);
+            let count = if self.codec.takes_audio()? {
+                self.input.pop(&mut pcm)
+            } else {
+                0
+            };
             if count == 0 {
                 thread::sleep(IDLE_POLL);
             } else {
@@ -479,6 +525,7 @@ impl Worker {
             let mut bytes = Vec::new();
             let starts_in = self.codec.stream_headers();
             self.codec.encode(pcm, &mut bytes)?;
+            self.unheard_samples += pcm.len();
             self.push(bytes, starts_in, false);
             self.file.samples += pcm.len() as u64;
             rest = later;
@@ -507,6 +554,7 @@ impl Worker {
 
     fn start_next_file(&mut self) -> Result<(), CodecError> {
         self.finish_file()?;
+        self.setbacks = self.all_setbacks();
         if let Some(next_files) = &mut self.next_files {
             self.codec = (next_files.make_codec)()?;
         }
@@ -556,8 +604,12 @@ impl Worker {
             bytes: self.file.bytes,
         });
         if !bytes.is_empty() || file_end.is_some() {
+            let format = self.codec.pcm_format();
+            let samples_per_second = (format.sample_rate as usize * format.channels) as f64;
+            let samples = mem::take(&mut self.unheard_samples);
             self.output.bytes.push(Chunk {
                 bytes,
+                audio: Duration::from_secs_f64(samples as f64 / samples_per_second),
                 starts_in,
                 ends_in: self.codec.stream_headers(),
                 file: self.file.index,
@@ -566,25 +618,36 @@ impl Worker {
         }
     }
 
+    fn all_setbacks(&self) -> Setbacks {
+        let of_this_file = self.codec.setbacks();
+        Setbacks {
+            lost_frames: self.setbacks.lost_frames + of_this_file.lost_frames,
+            last_error: of_this_file
+                .last_error
+                .or_else(|| self.setbacks.last_error.clone()),
+        }
+    }
+
     fn status(&self, state: EncoderState, last_error: Option<CodecError>) -> EncoderStatus {
         let sample_rate = f64::from(INPUT_SAMPLE_RATE);
-        let bitrate_kbps = self.codec.bitrate_kbps();
         let pcm_seconds = (self.input.len() / INPUT_CHANNELS) as f64 / sample_rate;
-        let byte_seconds = self.output.bytes.len() as f64 / f64::from(bitrate_kbps * 125);
+        let setbacks = self.all_setbacks();
+        let lost_frames = setbacks.lost_frames * u64::from(INPUT_SAMPLE_RATE)
+            / u64::from(self.codec.pcm_format().sample_rate);
         let listeners = self.output.listeners.load(Ordering::Relaxed);
         EncoderStatus {
             state,
             bytes: self.bytes,
-            seconds_encoded: self.frames as f64 / sample_rate,
-            bitrate_kbps,
+            seconds_encoded: self.frames.saturating_sub(lost_frames) as f64 / sample_rate,
+            bitrate_kbps: self.codec.bitrate_kbps(),
             listeners: (listeners != LISTENERS_UNKNOWN).then_some(listeners),
             dropouts: Dropouts {
-                pcm: self.input.dropped() / INPUT_CHANNELS as u64,
+                pcm: self.input.dropped() / INPUT_CHANNELS as u64 + lost_frames,
                 net: self.output.bytes.dropped(),
             },
             buffering_events: self.output.buffering_events.load(Ordering::Relaxed),
-            buffered_seconds: pcm_seconds + byte_seconds,
-            last_error,
+            buffered_seconds: pcm_seconds + self.output.bytes.audio().as_secs_f64(),
+            last_error: last_error.or(setbacks.last_error),
         }
     }
 }

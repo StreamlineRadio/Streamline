@@ -1,5 +1,5 @@
 //! The encoders the app runs. Each reads a tap on the engine's out and encodes it on its own
-//! thread. It streams MP3 to an Icecast server, or records to files (see [`recording`]). A start
+//! thread. It streams MP3 or AAC to an Icecast server, or records to files (see [`recording`]). A start
 //! carries the whole config: the app starts no encoder by itself. The password isn't in it, and
 //! only goes to the server it was saved or entered for. The status of each encoder is in the
 //! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
@@ -28,11 +28,12 @@ use streamline_core::store::{FieldType, InterfaceSchema, PublishError, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus,
-    Mp3Codec, PcmFormat, PcmWriter, validate_config,
+    AAC_CONTENT_TYPE, AacCodec, AacError, AacProgram, BitrateMode, ByteReader, Codec, CodecError,
+    ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec, PcmFormat, PcmWriter,
+    validate_config,
 };
 use streamline_stream::{
-    FileOutput, IcecastConfig, StreamError, StreamState, stream_with_reconnect,
+    FileOutput, IcecastConfig, StreamError, StreamState, StreamStatus, stream_with_reconnect,
 };
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -56,11 +57,14 @@ const FILES_WAIT: Duration = Duration::from_secs(2);
 
 pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
 
-/// An MP3 stream to an Icecast server.
+/// A stream to an Icecast server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub encoder_id: String,
+    /// The webview has no choice yet, so what it sends is MP3.
+    #[serde(skip)]
+    pub format: StreamFormat,
     pub bitrate_kbps: u32,
     pub sample_rate: u32,
     /// 1 or 2.
@@ -88,6 +92,37 @@ impl StreamConfig {
             host: self.host.clone(),
             port: self.port,
             tls: self.tls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamFormat {
+    #[default]
+    Mp3,
+    Aac,
+}
+
+impl StreamFormat {
+    /// `None` when the encoders can't stream it.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Mp3, Self::Aac]
+            .into_iter()
+            .find(|format| format.name() == name)
+    }
+
+    /// As the `encoder_configs` table has it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Aac => "aac",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp3 => "audio/mpeg",
+            Self::Aac => AAC_CONTENT_TYPE,
         }
     }
 }
@@ -173,7 +208,7 @@ pub struct EncoderStatusView {
     pub bitrate_kbps: u32,
     /// None until the stream reports a count.
     pub listeners: Option<u32>,
-    /// Input frames at 48 kHz that never reached the encoder.
+    /// Input frames at 48 kHz that never reached the encoder, or that it lost.
     #[specta(type = Number)]
     pub dropouts_pcm: u64,
     /// Encoded bytes the stream fell too far behind to send, or the disk to write.
@@ -216,6 +251,12 @@ pub enum EncoderFailure {
     NoPassword,
     /// The encoder failed.
     Codec,
+    /// The program that encodes AAC isn't there.
+    AacMissing,
+    /// The system doesn't let the program that encodes AAC start. A virus scanner can do that.
+    AacBlocked,
+    /// The program that encodes AAC stopped or hung, time after time.
+    AacFailed,
     /// The folder of the recording isn't there, or its file was deleted.
     FileMissing,
     /// There is no permission to write the recording there.
@@ -256,6 +297,17 @@ impl From<&StreamError> for EncoderFailure {
     }
 }
 
+impl From<&CodecError> for EncoderFailure {
+    fn from(error: &CodecError) -> Self {
+        match error {
+            CodecError::Failed(_) => Self::Codec,
+            CodecError::Aac(AacError::Missing(_)) => Self::AacMissing,
+            CodecError::Aac(AacError::Blocked(_)) => Self::AacBlocked,
+            CodecError::Aac(AacError::Ended(_) | AacError::Hung) => Self::AacFailed,
+        }
+    }
+}
+
 impl EncoderStatusView {
     fn starting(bitrate_kbps: u32) -> Self {
         Self {
@@ -281,8 +333,19 @@ impl EncoderStatusView {
         self.dropouts_net = status.dropouts.net;
         self.buffered_seconds = status.buffered_seconds;
         if status.state == EncoderState::Failed {
-            self.fail(EncoderFailure::Codec);
+            let error = status.last_error.as_ref();
+            self.fail(error.map_or(EncoderFailure::Codec, EncoderFailure::from));
         }
+    }
+
+    fn record_stream(&mut self, status: &StreamStatus, has_been_live: bool) {
+        // The encoder itself failed and is about to be stopped. The user has to see why.
+        if self.state == EncoderRunState::Failed {
+            return;
+        }
+        self.state = status.state.into();
+        self.last_error = status.last_error.as_ref().map(EncoderFailure::from);
+        self.has_been_live = has_been_live;
     }
 
     fn fail(&mut self, failure: EncoderFailure) {
@@ -327,6 +390,7 @@ pub struct Encoders {
     on_air: Arc<OnAir>,
     store: Arc<Store>,
     runtime: Handle,
+    aac_program: AacProgram,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
     running: Mutex<Running>,
@@ -415,10 +479,19 @@ impl Encoders {
             on_air,
             store,
             runtime,
+            aac_program: AacProgram::bundled(),
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
             running: Mutex::default(),
             runs: Mutex::default(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_aac_program(self, aac_program: AacProgram) -> Self {
+        Self {
+            aac_program,
+            ..self
         }
     }
 
@@ -455,9 +528,17 @@ impl Encoders {
             sample_rate: config.sample_rate,
             channels: usize::from(config.channels),
         };
-        let codec =
-            Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
-        self.start_with(config, entered, Box::new(codec))
+        let bitrate_kbps = config.bitrate_kbps;
+        let codec: Box<dyn Codec> = match config.format {
+            StreamFormat::Mp3 => Box::new(
+                Mp3Codec::new(bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?,
+            ),
+            StreamFormat::Aac => {
+                let (program, runtime) = (self.aac_program.clone(), self.runtime.clone());
+                Box::new(AacCodec::new(bitrate_kbps, format, program, runtime).map_err(failed)?)
+            }
+        };
+        self.start_with(config, entered, codec)
     }
 
     /// Starts like `start`, and waits until the stream has its password: without one the answer is
@@ -684,6 +765,11 @@ impl Encoders {
                 })
                 .collect()
         };
+        // All of them end at the same time, so the slow ones don't add up.
+        for (_, encoder) in &stopped {
+            encoder.pump.abort();
+            encoder.encoder.begin_stop();
+        }
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
         }
@@ -888,9 +974,7 @@ impl Encoders {
             has_been_live |= status.state == StreamState::Live;
             self.report_on_air(encoder_id, run, is_on_air(status.state, has_been_live));
             self.report(encoder_id, run, |view| {
-                view.state = status.state.into();
-                view.last_error = status.last_error.as_ref().map(EncoderFailure::from);
-                view.has_been_live = has_been_live;
+                view.record_stream(&status, has_been_live);
                 if view.last_error == Some(EncoderFailure::Auth) {
                     self.secrets.forget_refused(&password_ref(encoder_id));
                 }
@@ -1018,7 +1102,7 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
             .clone()
             .unwrap_or_else(|| DEFAULT_USERNAME.to_owned()),
         password,
-        content_type: "audio/mpeg".to_owned(),
+        content_type: config.format.content_type().to_owned(),
         stream_name: config.stream_name.clone(),
         description: config.description.clone(),
         genre: config.genre.clone(),
@@ -1047,7 +1131,7 @@ pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
         id: config.encoder_id.clone(),
         name,
         kind: "icecast".to_owned(),
-        format: "mp3".to_owned(),
+        format: config.format.name().to_owned(),
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
@@ -1128,12 +1212,12 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::{Store, StoreMessage, Subscription};
-    use streamline_encode::CodecError;
+    use streamline_test_ffmpeg::Fake;
 
     use super::*;
     use crate::test_host::{
         HACKME_HEADER, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
-        host_with_keychain, open_toasts, server, snapshot, status,
+        host_with_aac, host_with_keychain, open_toasts, server, snapshot, status,
     };
 
     /// A keychain that shows its unlock prompt until the test drops the sender.
@@ -1170,7 +1254,7 @@ mod tests {
         }
 
         fn encode(&mut self, _pcm: &[f32], _out: &mut Vec<u8>) -> Result<(), CodecError> {
-            Err(CodecError("the test codec fails".to_owned()))
+            Err(CodecError::Failed("the test codec fails".to_owned()))
         }
 
         fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -1378,6 +1462,85 @@ mod tests {
         assert_eq!(first_frame[1] & 0xFE, 0xFA);
         assert!(host.encoders.is_running("main"));
         assert!(host.on_air.is_on_air());
+    }
+
+    #[test]
+    fn an_aac_stream_says_what_it_is_and_starts_with_a_whole_frame() {
+        let ffmpeg = Fake::new(&["encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
+
+        let aac = StreamConfig {
+            format: StreamFormat::Aac,
+            ..config(port, "/live")
+        };
+        host.start(aac).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+
+        assert!(
+            source.head.contains("Content-Type: audio/aac\r\n"),
+            "{}",
+            source.head
+        );
+        // The number of the first frame is 0.
+        assert_eq!(
+            source.read(11),
+            [0xFF, 0xF1, 0x50, 0x80, 0x2E, 0x7F, 0xFC, 0, 0, 0, 0]
+        );
+        // The password goes to the server and nowhere else.
+        let start = format!("{:?}", ffmpeg.starts());
+        assert!(!start.contains("hackme"), "{start}");
+    }
+
+    #[test]
+    fn an_aac_encoder_without_its_program_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = host_with_aac(AacProgram::at(folder.path().join("streamline-ffmpeg")));
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
+
+        let aac = StreamConfig {
+            format: StreamFormat::Aac,
+            ..config(port, "/live")
+        };
+        host.start(aac).unwrap();
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        let status = status(&host.store, "main");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["lastError"], "aacMissing");
+    }
+
+    #[test]
+    fn a_stream_that_goes_live_does_not_hide_why_its_encoder_failed() {
+        let live = StreamStatus {
+            state: StreamState::Live,
+            last_error: None,
+            gap_bytes: 0,
+        };
+        let mut view = EncoderStatusView::starting(128);
+        view.fail(EncoderFailure::AacMissing);
+
+        view.record_stream(&live, true);
+
+        assert_eq!(view.state, EncoderRunState::Failed);
+        assert_eq!(view.last_error, Some(EncoderFailure::AacMissing));
+    }
+
+    #[test]
+    fn every_problem_with_the_aac_program_has_its_failure() {
+        for (error, failure) in [
+            (
+                AacError::Missing("ffmpeg".into()),
+                EncoderFailure::AacMissing,
+            ),
+            (AacError::Blocked(String::new()), EncoderFailure::AacBlocked),
+            (AacError::Ended(String::new()), EncoderFailure::AacFailed),
+            (AacError::Hung, EncoderFailure::AacFailed),
+        ] {
+            assert_eq!(EncoderFailure::from(&CodecError::Aac(error)), failure);
+        }
     }
 
     #[test]
@@ -2074,6 +2237,7 @@ mod tests {
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
 
         let status = status(&host.store, "main");
+        eprintln!("DBG {status}");
         assert_eq!(status["state"], "failed");
         assert_eq!(status["lastError"], "auth");
     }

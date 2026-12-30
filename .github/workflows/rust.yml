@@ -21,14 +21,24 @@ env:
 # end of this file that needs the parts of its platform and fails unless every one succeeded, so a part that fails or is
 # skipped can't leave the required check green. Don't give a job any of these two names.
 jobs:
+  # The program that encodes AAC, for the tests. It comes out of a cache unless its build changed.
+  ffmpeg:
+    name: Rust (FFmpeg)
+    uses: ./.github/workflows/ffmpeg.yml
+    with:
+      only-programs: true
+
   # Swatinem/rust-cache puts the job id in the cache key, so renaming the job or changing its id starts a new cache.
   linux:
     name: Rust (Linux, tests)
+    needs: ffmpeg
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       # Streaming tests fail instead of skipping when the test servers are down.
       STREAMLINE_TEST_SERVERS: required
+      # And the AAC tests when its program is missing.
+      STREAMLINE_FFMPEG: required
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,6 +73,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - run: pnpm run test-servers:up
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: streamline-ffmpeg-linux
+          path: target/ffmpeg
+
+      # An artifact doesn't keep the right to run.
+      - run: chmod +x target/ffmpeg/streamline-ffmpeg-*-linux-gnu
 
       - run: cargo test --workspace --locked --no-fail-fast
 
@@ -129,8 +147,11 @@ jobs:
   # servers are Linux containers, so the streaming tests skip here.
   windows:
     name: Rust (Windows, tests)
+    needs: ffmpeg
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      STREAMLINE_FFMPEG: required
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,6 +164,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo build --workspace --locked
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: streamline-ffmpeg-windows
+          path: target/ffmpeg
 
       - run: cargo test --workspace --locked --no-fail-fast
 

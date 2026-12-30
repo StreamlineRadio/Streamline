@@ -29,6 +29,10 @@ gh run list --workflow ffmpeg.yml --branch main
 gh run download <run id> --name streamline-ffmpeg-windows --dir target/ffmpeg
 ```
 
+The app takes the program that is next to it, under the name `streamline-ffmpeg`. A debug build that has none there takes the one in `target/ffmpeg`. It never takes one from the PATH.
+
+The tests of the AAC encoder that need the real program skip when it isn't in `target/ffmpeg`. With `STREAMLINE_FFMPEG=required` they fail instead, and CI sets that on Linux and Windows.
+
 ## What comes out
 
 | Artifact of the workflow    | Files                                                                                                                                            |

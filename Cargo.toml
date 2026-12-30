@@ -3,6 +3,7 @@ resolver = "3"
 members = [
 	"apps/desktop/src-tauri",
 	"crates/*",
+	"dev/test-ffmpeg",
 	"dev/test-module",
 	"dev/test-module/background",
 	"dev/test-module/guest",

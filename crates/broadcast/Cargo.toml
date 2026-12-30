@@ -31,6 +31,7 @@ tracing = "0.1"
 [dev-dependencies]
 streamline-media = { path = "../media" }
 streamline-stream = { path = "../stream", features = ["test-disk"] }
+streamline-test-ffmpeg = { path = "../../dev/test-ffmpeg" }
 streamline-test-servers = { path = "../../dev/test-servers" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

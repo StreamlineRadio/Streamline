@@ -21,13 +21,15 @@ use streamline_core::store::{Store, StoreMessage};
 use streamline_core::toasts::{self, Toasts};
 use streamline_db::Writer;
 use streamline_db::secrets::StoredSecret;
+use streamline_encode::AacProgram;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::audio::{self, RunningEngine};
 use crate::encoders::{
-    EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, password_ref,
+    EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, StreamFormat,
+    password_ref,
 };
 
 /// The user `source` with the password `hackme`.
@@ -124,6 +126,15 @@ pub fn host_with(with_engine: bool) -> Host {
 }
 
 pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Host {
+    new_host(with_engine, keychain, AacProgram::bundled())
+}
+
+/// With this program to encode AAC.
+pub fn host_with_aac(aac_program: AacProgram) -> Host {
+    new_host(true, Box::new(LockedKeychain), aac_program)
+}
+
+fn new_host(with_engine: bool, keychain: Box<dyn Keychain>, aac_program: AacProgram) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("streamline.db");
     let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
@@ -143,7 +154,7 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         .build()
         .unwrap();
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
-    let encoders = Arc::new(Encoders::new(
+    let encoders = Encoders::new(
         audio_engine.as_deref().cloned(),
         Arc::clone(&secrets),
         Arc::new(Health::new(Arc::clone(&store))),
@@ -151,7 +162,8 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         Arc::clone(&on_air),
         Arc::clone(&store),
         runtime.handle().clone(),
-    ));
+    );
+    let encoders = Arc::new(encoders.with_aac_program(aac_program));
     let (port, sources) = fake_icecast_for(usize::MAX, "HTTP/1.1 100 Continue");
     Host {
         audio_engine,
@@ -305,6 +317,7 @@ pub fn entered(port: u16, password: &str, remember: bool) -> EnteredPassword {
 pub fn config(port: u16, mount: &str) -> StreamConfig {
     StreamConfig {
         encoder_id: "main".to_owned(),
+        format: StreamFormat::Mp3,
         bitrate_kbps: 128,
         sample_rate: 44_100,
         channels: 2,

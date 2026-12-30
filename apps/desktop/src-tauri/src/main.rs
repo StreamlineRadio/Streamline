@@ -59,6 +59,7 @@ use streamline_broadcast::encoders::Encoders;
 use streamline_broadcast::now_playing;
 #[cfg(debug_assertions)]
 use streamline_broadcast::slow_sink::SlowSink;
+use streamline_core::device_names::DeviceNames;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::health::Health;
 use streamline_core::launch::LaunchRequests;
@@ -189,6 +190,10 @@ fn main() {
         )
         .expect("the settings load"),
     );
+    let device_names = Arc::new(DeviceNames::open(
+        Arc::clone(&db_writer),
+        &streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
@@ -239,6 +244,7 @@ fn main() {
         &store,
         &toasts,
         &health,
+        device_names,
     );
     let device_watch = Arc::new(DeviceWatch::start(
         Backend::from_env().unwrap_or(Backend::Null),

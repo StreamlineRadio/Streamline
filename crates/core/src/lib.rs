@@ -2,6 +2,7 @@
 //! instance.
 
 pub mod autoconnect;
+pub mod device_names;
 pub mod dialogs;
 pub mod health;
 pub mod launch;

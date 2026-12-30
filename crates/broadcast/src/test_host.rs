@@ -49,6 +49,7 @@ pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
         store,
         toasts,
         &Health::new(Arc::clone(store)),
+        Arc::default(),
     )
     .expect("the null backend always starts")
 }

@@ -54,11 +54,16 @@ pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
 
 /// The routing of a layout with a Deck window for each of these ids, as the app makes it.
 pub fn deck_routing<'a>(window_ids: impl IntoIterator<Item = &'a str>) -> Routing {
-    let windows: Vec<ModuleInstance> = window_ids
+    default_routing(window_ids.into_iter().map(|id| (id, DECK_MODULE_ID)))
+}
+
+/// The routing of a layout with these windows, as the app makes it. Each is an id with the module.
+pub fn default_routing<'a>(windows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Routing {
+    let windows: Vec<ModuleInstance> = windows
         .into_iter()
-        .map(|window_id| ModuleInstance {
+        .map(|(window_id, module_id)| ModuleInstance {
             id: window_id.to_owned(),
-            module_id: DECK_MODULE_ID.to_owned(),
+            module_id: module_id.to_owned(),
             title: String::new(),
             x: 0.0,
             y: 0.0,

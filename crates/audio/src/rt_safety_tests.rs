@@ -30,7 +30,7 @@ use crate::input_port::InputPort;
 use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
-use crate::parameter::parameter;
+use crate::parameter::{ParameterHandle, parameter};
 use crate::pipe::{OutputFormat, Pipes};
 use crate::player::PlayerHandle;
 use crate::realtime::build_output_stream;
@@ -1114,6 +1114,9 @@ impl Studio {
         }
         let input = builder.add(self.input.node());
         builder.connect(input, bus.input);
+        for sink in [&self.sink, &self.follower] {
+            builder.send(bus.output, sink.number(), &ParameterHandle::new(1.0), true);
+        }
         if let Some(tap) = tap {
             builder.tap(bus.output, tap);
         }

@@ -197,7 +197,7 @@ mod tests {
         fn render(&mut self, blocks: usize) {
             for _ in 0..blocks {
                 self.graph.render();
-                self.feed.push(self.graph.output());
+                self.feed.play(self.graph.output());
             }
         }
 

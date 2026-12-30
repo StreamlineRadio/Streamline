@@ -1,6 +1,7 @@
 //! The buses of the host: nodes of the graph that a connection can go to by name, see `HostNode`.
-//! The encoders read the master, and the output sinks play the monitor. What goes to one of them is
-//! not in the other. A named bus only adds up what goes into it, for other nodes and for encoders.
+//! The encoders read the master, and the Local Outputs play the monitor unless the user connects
+//! them to something else. What goes to one of them is not in the other. A named bus only adds up
+//! what goes into it, for other nodes and for encoders.
 
 pub use streamline_plugin_api::MAX_NAMED_BUSES;
 use streamline_plugin_api::{BusName, HostNode};
@@ -74,7 +75,6 @@ impl Buses {
     pub fn add_to(&self, builder: &mut GraphBuilder) -> BusNodes {
         let master = add_master_bus(builder, &self.master);
         let monitor = add_master_bus(builder, &self.monitor);
-        builder.set_monitor(monitor.output);
         let named = self.named.iter();
         BusNodes {
             master,
@@ -123,6 +123,7 @@ mod tests {
     use super::*;
     use crate::collector::uncollected;
     use crate::graph::{Graph, GraphError, swap_channel};
+    use crate::parameter::ParameterHandle;
     use crate::test_nodes::{Constant, Gain, Sine, filled, peak};
     use crate::{BLOCK_FRAMES, Block, SILENCE};
 
@@ -140,11 +141,12 @@ mod tests {
         buses
     }
 
-    /// A graph in which `connect` connects what plays.
+    /// A graph in which `connect` connects what plays. The first output sink plays the monitor.
     fn graph_of(buses: &Buses, connect: impl FnOnce(&mut GraphBuilder, &BusNodes)) -> Graph {
         let mut builder = GraphBuilder::new();
         let nodes = buses.add_to(&mut builder);
         connect(&mut builder, &nodes);
+        builder.send(nodes.monitor.output, 0, &ParameterHandle::new(1.0), true);
         builder.compile(nodes.master.output).unwrap()
     }
 
@@ -174,12 +176,18 @@ mod tests {
 
     type Rendered = Vec<Block>;
 
+    fn monitor_of(graph: &mut Graph) -> Block {
+        let mut monitor = SILENCE;
+        graph.mix_for(0, &mut monitor);
+        monitor
+    }
+
     /// What the encoders and the output sinks get of `TEST_BLOCKS` blocks.
     fn render(graph: &mut Graph) -> (Rendered, Rendered) {
         (0..TEST_BLOCKS)
             .map(|_| {
                 graph.render();
-                (*graph.output(), *graph.monitor())
+                (*graph.output(), monitor_of(graph))
             })
             .unzip()
     }
@@ -394,7 +402,7 @@ mod tests {
                 receiver.swap_in(&mut current);
                 current.render();
                 stream.push(*current.output());
-                outputs.push(*current.monitor());
+                outputs.push(monitor_of(&mut current));
             }
 
             let expected = through_the_master_alone((frequency, gain, 0));

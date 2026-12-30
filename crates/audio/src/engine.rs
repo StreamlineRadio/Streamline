@@ -18,7 +18,7 @@ use crate::realtime::RealtimeThread;
 use crate::scheduler::{Scheduler, Timeline, timeline};
 use crate::sink::{OutputSinks, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
-use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
+use crate::{BLOCK_FRAMES, SAMPLE_RATE, SILENCE};
 
 /// How many output devices can play at a time. The render thread looks at each of their sinks in
 /// every block, also when nothing is open on it.
@@ -189,7 +189,9 @@ impl Engine {
             (0..MAX_OUTPUT_SINKS).map(|_| retire_queue(&xruns)).unzip();
         let collector = Collector::start(retired_sinks.into_iter().chain([retired_graphs]))?;
         let (graphs, receiver) = swap_channel(graph_queue);
-        let (sinks, sink_feeds): (Vec<_>, Vec<_>) = sink_queues.into_iter().map(sink_link).unzip();
+        let sinks = sink_queues.into_iter().enumerate();
+        let sinks = sinks.map(|(number, retired)| sink_link(number, retired));
+        let (sinks, sink_feeds): (Vec<_>, Vec<_>) = sinks.unzip();
         let sink_counters = sinks.iter().map(SinkControl::counters).collect();
         let (scheduler, timeline) = timeline(&xruns);
         let pace = clock.pace();
@@ -230,8 +232,8 @@ impl Engine {
         })
     }
 
-    /// The local outputs: `MAX_OUTPUT_SINKS` sinks, each of which plays the monitor of the graph on a
-    /// device.
+    /// The local outputs: `MAX_OUTPUT_SINKS` sinks, each of which plays on a device what the graph
+    /// sends to it.
     pub fn output_sinks(&self) -> OutputSinks {
         self.sinks.clone()
     }
@@ -295,7 +297,7 @@ impl<C: Clock> Render<C> {
         for _ in 1..due {
             self.xruns.record_late_block();
             self.graph.tap_silence();
-            self.deliver(SILENCE, SILENCE);
+            self.deliver(true);
             self.pace.pass_late_block();
         }
         if due == 0 {
@@ -308,7 +310,7 @@ impl<C: Clock> Render<C> {
         self.stats
             .render_nanos
             .fetch_add(render_nanos, Ordering::Relaxed);
-        self.deliver(*self.graph.output(), *self.graph.monitor());
+        self.deliver(false);
         for &entry in self.graph.levels() {
             if self.levels.push(entry) {
                 self.stats
@@ -318,13 +320,21 @@ impl<C: Clock> Render<C> {
         }
     }
 
-    /// `out` goes to the output ring, and `monitor` to the devices.
-    fn deliver(&mut self, out: Block, monitor: Block) {
-        if self.output.as_mut().is_some_and(|output| output.push(&out)) {
+    /// Hands on the block that has just been rendered, or silence for one that was late.
+    fn deliver(&mut self, is_late: bool) {
+        let graph = &mut self.graph;
+        let out = if is_late { &SILENCE } else { graph.output() };
+        if self.output.as_mut().is_some_and(|output| output.push(out)) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
-        for sink in &mut self.sinks {
-            sink.push(&monitor);
+        for (number, sink) in self.sinks.iter_mut().enumerate() {
+            sink.push(|mix| {
+                if is_late {
+                    *mix = SILENCE;
+                    return false;
+                }
+                graph.mix_for(number, mix)
+            });
         }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }
@@ -333,6 +343,7 @@ impl<C: Clock> Render<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Block;
     use crate::block_ring::{BlockReader, block_ring};
     use crate::clock::{ClockSource, ClockState, EngineClock, LastCallback};
     use crate::crossfader::CrossfaderHandle;

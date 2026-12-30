@@ -17,7 +17,7 @@ use streamline_db::module_instances::ModuleInstance;
 use streamline_db::routing as stored;
 use streamline_plugin_api::{MAX_NAMED_BUSES, PortKind};
 
-use crate::layouts::DECK_MODULE_ID;
+use crate::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
 use crate::node_ranges::{self as ranges, in_ms};
 use crate::store::{FieldType, InterfaceSchema, Store};
 
@@ -44,7 +44,7 @@ pub const SIDECHAIN: &str = "sidechain";
 pub struct BuiltInPort {
     pub name: &'static str,
     pub kind: PortKind,
-    /// Where the app connects it to.
+    /// What the app connects it to.
     connects_to: &'static [HostNode],
 }
 
@@ -55,10 +55,18 @@ const DECK_PORTS: &[BuiltInPort] = &[BuiltInPort {
     connects_to: &[HostNode::Master, HostNode::Monitor],
 }];
 
+/// The sound of a Local Output leaves the app, so nothing comes out of it for another node.
+const LOCAL_OUTPUT_PORTS: &[BuiltInPort] = &[BuiltInPort {
+    name: IN,
+    kind: PortKind::Input,
+    connects_to: &[HostNode::Monitor],
+}];
+
 /// Empty for a module that isn't built in.
 pub fn built_in_ports(module_id: &str) -> &'static [BuiltInPort] {
     match module_id {
         DECK_MODULE_ID => DECK_PORTS,
+        LOCAL_OUTPUT_MODULE_ID => LOCAL_OUTPUT_PORTS,
         _ => &[],
     }
 }
@@ -314,9 +322,10 @@ fn in_order(nodes: &[NodeId]) -> String {
 }
 
 impl Routing {
-    /// Brings the connections in line with these windows. Those of a node that is gone go, and
-    /// every port of a built-in module that the user didn't connect gets the ones that the app
-    /// makes. The result is the same in whatever order the windows and nodes came.
+    /// Brings the connections in line with these windows. Those of a node that is gone go, and so
+    /// do those of a port that a built-in module doesn't have. Every port of a built-in module that
+    /// the user didn't connect gets the ones that the app makes. The result is the same in whatever
+    /// order the windows and nodes came.
     pub fn settle(&mut self, windows: &[ModuleInstance]) {
         keep_first_ones(&mut self.buses);
         keep_first_ones(&mut self.manual_ports);
@@ -324,19 +333,35 @@ impl Routing {
         edges.retain(|edge| edge.origin == Origin::Manual);
         for window in windows {
             for port in built_in_ports(&window.module_id) {
-                let from = Endpoint::new(NodeId::Module(window.id.clone()), port.name);
-                if !self.manual_ports.contains(&from) {
-                    edges.extend(port.connects_to.iter().map(|node| Edge {
-                        from: from.clone(),
-                        to: Endpoint::new(NodeId::Host(node.clone()), IN),
-                        origin: Origin::Auto,
-                        target_kind: TargetKind::Input,
+                let own_port = Endpoint::new(NodeId::Module(window.id.clone()), port.name);
+                if !self.manual_ports.contains(&own_port) {
+                    edges.extend(port.connects_to.iter().map(|node| {
+                        let of_host = |port| Endpoint::new(NodeId::Host(node.clone()), port);
+                        let (from, to) = match port.kind {
+                            PortKind::Output => (own_port.clone(), of_host(IN)),
+                            PortKind::Input | PortKind::Sidechain => {
+                                (of_host(OUT), own_port.clone())
+                            }
+                        };
+                        Edge {
+                            from,
+                            to,
+                            origin: Origin::Auto,
+                            target_kind: TargetKind::Input,
+                        }
                     }));
                 }
             }
         }
         edges.retain(|edge| {
-            self.has_place(&edge.from.node, windows) && self.has_place(&edge.to.node, windows)
+            let input = match edge.target_kind {
+                TargetKind::Input => PortKind::Input,
+                TargetKind::Sidechain => PortKind::Sidechain,
+            };
+            self.has_place(&edge.from.node, windows)
+                && self.has_place(&edge.to.node, windows)
+                && may_have_port(&edge.from, PortKind::Output, windows)
+                && may_have_port(&edge.to, input, windows)
         });
         let mut seen = HashSet::new();
         edges.retain(|edge| seen.insert((edge.from.clone(), edge.to.clone())));
@@ -412,6 +437,27 @@ impl Routing {
         port.port == OUT && self.has_node(&port.node)
     }
 
+    /// What goes into the `IN` of each module: the ports that are connected to it. A Local Output of
+    /// the layout is always there, also with nothing on it.
+    pub fn module_inputs(&self) -> Vec<(&str, Vec<&Endpoint>)> {
+        let by_hand = self.manual_ports.iter().map(|port| (port, None));
+        let connected = self.edges.iter().map(|edge| (&edge.to, Some(&edge.from)));
+        let mut inputs: Vec<(&str, Vec<&Endpoint>)> = Vec::new();
+        for (to, from) in by_hand.chain(connected) {
+            let NodeId::Module(module) = &to.node else {
+                continue;
+            };
+            if to.port != IN {
+                continue;
+            }
+            match inputs.iter_mut().find(|(other, _)| other == module) {
+                Some((_, connected)) => connected.extend(from),
+                None => inputs.push((module, from.into_iter().collect())),
+            }
+        }
+        inputs
+    }
+
     /// Replaces the ids of windows, for a copy of the layout.
     pub(crate) fn replace_window_ids(&mut self, new_id: impl Fn(&str) -> Option<String>) {
         let ends = self.edges.iter_mut();
@@ -456,7 +502,8 @@ impl Routing {
     }
 
     /// What this version can't read is left out, with a warning. A module that nobody would hear
-    /// without it is connected again, and never gets on the stream by that.
+    /// without it is connected again, and never gets on the stream by that. A Local Output that would
+    /// go silent without it plays the monitor again.
     pub(crate) fn from_rows(rows: stored::Routing) -> Routing {
         let mut routing = Routing::default();
         for node in rows.nodes {
@@ -467,24 +514,29 @@ impl Routing {
             }
         }
         let mut cut_off = Vec::new();
+        let mut unfed = Vec::new();
+        let read_end = |port, routing: &Routing| {
+            read_port(port).filter(|port| {
+                matches!(port.node, NodeId::Module(_)) || routing.has_node(&port.node)
+            })
+        };
         for edge in rows.edges.clone() {
-            let Some(from) = read_port(edge.from) else {
-                continue;
-            };
-            let to = read_port(edge.to);
-            match to.filter(|to| matches!(to.node, NodeId::Module(_)) || routing.has_node(&to.node))
-            {
-                Some(to) => routing.edges.push(Edge {
+            match (read_end(edge.from, &routing), read_end(edge.to, &routing)) {
+                (Some(from), Some(to)) => routing.edges.push(Edge {
                     from,
                     to,
                     origin: edge.origin,
                     target_kind: edge.target_kind,
                 }),
-                None => cut_off.push(from),
+                (Some(from), None) => cut_off.push(from),
+                (None, Some(to)) => unfed.push(to),
+                (None, None) => {}
             }
         }
         let manual_ports = rows.manual_ports.into_iter();
         routing.manual_ports = manual_ports.filter_map(read_port).collect();
+        unfed.retain(|port| routing.edges.iter().all(|edge| edge.to != *port));
+        routing.manual_ports.retain(|port| !unfed.contains(port));
         let mut of_modules = Vec::new();
         while let Some(port) = cut_off.pop() {
             cut_off.extend(routing.cut_off_before(&port.node));
@@ -636,6 +688,16 @@ fn read_port(row: stored::Port) -> Option<Endpoint> {
     }
 }
 
+/// False for a port that the module doesn't have. Only the ports of the built-in modules are known
+/// here.
+fn may_have_port(port: &Endpoint, kind: PortKind, windows: &[ModuleInstance]) -> bool {
+    let is_node = |window: &&ModuleInstance| NodeId::Module(window.id.clone()) == port.node;
+    let window = windows.iter().find(is_node);
+    let ports = window.map_or(&[][..], |window| built_in_ports(&window.module_id));
+    let is_port = |own: &BuiltInPort| own.name == port.port && own.kind == kind;
+    ports.is_empty() || ports.iter().any(is_port)
+}
+
 fn keep_first_ones<T: Clone + Eq + std::hash::Hash>(items: &mut Vec<T>) {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(item.clone()));
@@ -768,7 +830,6 @@ mod tests {
         let windows = [
             window("library", LIBRARY_MODULE_ID),
             window("a", DECK_MODULE_ID),
-            window("speakers", LOCAL_OUTPUT_MODULE_ID),
             window("b", DECK_MODULE_ID),
             window("mixer", "com.alice.mixer"),
         ];
@@ -825,6 +886,115 @@ mod tests {
             ]
         );
         assert_eq!(routing.manual_ports, [port("a"), port("b")]);
+    }
+
+    #[test]
+    fn every_local_output_plays_the_monitor_until_the_user_connects_it() {
+        let windows = [
+            window("phones", LOCAL_OUTPUT_MODULE_ID),
+            window("a", DECK_MODULE_ID),
+            window("booth", LOCAL_OUTPUT_MODULE_ID),
+            window("off", LOCAL_OUTPUT_MODULE_ID),
+        ];
+        let routing = Routing {
+            buses: vec!["cue".parse().unwrap()],
+            edges: vec![manual("bus:cue", "phones"), manual("a", "phones")],
+            manual_ports: vec![port("phones#in"), port("off#in")],
+            ..Routing::default()
+        };
+
+        let routing = settled(routing, &windows);
+
+        assert_eq!(
+            routing.edges,
+            [
+                manual("bus:cue", "phones"),
+                manual("a", "phones"),
+                auto("a", "host:master"),
+                auto("a", "host:monitor"),
+                auto("host:monitor", "booth"),
+            ]
+        );
+        assert_eq!(settled(routing.clone(), &windows), routing);
+        assert_eq!(routing.check(), Ok(()));
+        let mut inputs = routing.module_inputs();
+        inputs.sort_by_key(|(module, _)| *module);
+        assert_eq!(
+            inputs,
+            [
+                ("booth", vec![&port("host:monitor")]),
+                ("off", vec![]),
+                ("phones", vec![&port("bus:cue"), &port("a")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_comes_out_of_a_local_output_and_nothing_goes_into_a_deck() {
+        let windows = [
+            window("a", DECK_MODULE_ID),
+            window("phones", LOCAL_OUTPUT_MODULE_ID),
+            window("mixer", "com.alice.mixer"),
+        ];
+        let listens = Edge {
+            target_kind: TargetKind::Sidechain,
+            ..manual("a", "phones")
+        };
+        let routing = Routing {
+            edges: vec![
+                manual("phones", "host:master"),
+                manual("phones#in", "host:master"),
+                manual("phones", "phones"),
+                manual("host:monitor", "a"),
+                manual("host:monitor", "a#out"),
+                manual("a", "phones#phones"),
+                listens,
+                manual("mixer#voice", "phones"),
+            ],
+            manual_ports: vec![port("a"), port("phones#in")],
+            ..Routing::default()
+        };
+
+        let routing = settled(routing, &windows);
+
+        assert_eq!(routing.edges, [manual("mixer#voice", "phones")]);
+    }
+
+    #[test]
+    fn a_local_output_plays_the_monitor_again_when_all_that_went_into_it_is_lost() {
+        let load = |stored: &[(&str, &str)]| {
+            let mut rows = Routing {
+                nodes: vec![gain("x"), gain("lost")],
+                edges: stored.iter().map(|(from, to)| manual(from, to)).collect(),
+                manual_ports: vec![port("phones#in")],
+                ..Routing::default()
+            }
+            .rows();
+            rows.nodes[1].kind = "reverb".to_owned();
+            for edge in &mut rows.edges {
+                edge.from.node = edge.from.node.replace("node:odd", "tape:1");
+            }
+            settled(
+                Routing::from_rows(rows),
+                &[window("phones", LOCAL_OUTPUT_MODULE_ID)],
+            )
+        };
+        let the_monitor = [auto("host:monitor", "phones")];
+
+        let lost = load(&[("node:lost", "phones")]);
+        assert_eq!(lost.edges, the_monitor);
+        assert_eq!(lost.manual_ports, []);
+
+        let not_a_node = load(&[("node:odd", "phones"), ("node:lost", "phones")]);
+        assert_eq!(not_a_node.edges, the_monitor);
+
+        let partly = load(&[("node:lost", "phones"), ("node:x", "phones")]);
+        assert_eq!(partly.edges, [manual("node:x", "phones")]);
+        assert_eq!(partly.manual_ports, [port("phones#in")]);
+
+        let silent = load(&[]);
+        assert_eq!(silent.edges, []);
+        assert_eq!(silent.manual_ports, [port("phones#in")]);
     }
 
     #[test]

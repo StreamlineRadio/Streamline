@@ -1,6 +1,6 @@
-//! What a Local Output window shows (OUT-01): the device that it plays the monitor on, whether that
-//! is there, and its volume. Each window has an instance of `streamline:local-output@1`, under its
-//! own id. `outputs` has the devices themselves.
+//! What a Local Output window shows (OUT-01): the device that it plays on, whether that is there, and
+//! its volume. Each window has an instance of `streamline:local-output@1`, under its own id. `outputs`
+//! has the devices themselves.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError, Weak};

@@ -38,11 +38,15 @@ pub async fn output_set_volume(
     volume: f64,
 ) -> Result<(), OutputError> {
     let audio_engine = engine(&audio_engine)?;
-    audio_engine
-        .outputs()
-        .set_volume(&window_id, volume, |volume| {
-            layouts.keep_setting(&window_id, OutputSettings::VOLUME, volume.into());
-        })
+    let layouts = layouts.inner().clone();
+    blocking(move || {
+        audio_engine
+            .outputs()
+            .set_volume(&window_id, volume, |volume| {
+                layouts.keep_setting(&window_id, OutputSettings::VOLUME, volume.into());
+            })
+    })
+    .await
 }
 
 fn engine(
@@ -51,7 +55,7 @@ fn engine(
     audio_engine.inner().clone().ok_or(OutputError::NoEngine)
 }
 
-/// Opening a device waits on the audio host.
+/// Opening a device waits on the audio host, and a new volume on the engine while the players change.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await

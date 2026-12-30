@@ -2612,6 +2612,53 @@ mod tests {
     }
 
     #[test]
+    fn a_local_output_from_before_plays_the_monitor_and_what_the_user_makes_of_it_is_kept() {
+        let fixture = running();
+        let mut before = layout("main", true);
+        before.instances = ["main", "booth", "spare"]
+            .map(|window| instance(window, LOCAL_OUTPUT_MODULE_ID, ""))
+            .into();
+        fixture.write_as_it_is(&before);
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let mut active = layouts.active().unwrap();
+        assert_eq!(
+            connections(&active),
+            [
+                "host:monitor → main",
+                "host:monitor → booth",
+                "host:monitor → spare",
+            ]
+        );
+
+        let input = |window: &str| Endpoint::new(NodeId::Module(window.to_owned()), routing::IN);
+        active.routing.edges = vec![Edge {
+            from: Endpoint::new(NodeId::Host(HostNode::Master), routing::OUT),
+            to: input("booth"),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        }];
+        active.routing.manual_ports = vec![input("booth"), input("spare")];
+        layouts.save(active).unwrap();
+        drop(layouts);
+
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let by_hand = ["host:master → booth", "host:monitor → main"];
+        assert_eq!(connections(&layouts.active().unwrap()), by_hand);
+        let copy = Layout::import(&layouts.export("main").unwrap()).unwrap();
+        let [main, booth, spare] = [0, 1, 2].map(|index| copy.instances[index].id.as_str());
+        let mut edges = connections(&copy);
+        edges.sort();
+        assert_eq!(
+            edges,
+            [
+                format!("host:master → {booth}"),
+                format!("host:monitor → {main}"),
+            ]
+        );
+        assert!(copy.routing.manual_ports.contains(&input(spare)));
+    }
+
+    #[test]
     fn a_layout_with_a_loop_is_refused_and_the_one_that_plays_stays() {
         let fixture = running();
         let layouts = fixture.open(SAVE_DEBOUNCE);

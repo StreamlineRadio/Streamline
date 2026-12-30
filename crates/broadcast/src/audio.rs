@@ -1,6 +1,6 @@
-//! The app's audio engine: the players into the master and the monitor on the render thread, as the
-//! routing of the layout says (see `wiring`). The devices of the Local Outputs play the monitor
-//! (see `outputs`). One of those is the engine's clock, unless the user picked another one (see
+//! The app's audio engine: the players into the master and the monitor on the render thread, and what
+//! goes to the devices of the Local Outputs, as the routing of the layout says (see `wiring` and
+//! `outputs`). One of those is the engine's clock, unless the user picked another one (see
 //! `clock`). Players and connections come and go while it runs. Encoders read taps on the master's
 //! out. While there is no clock, the engine runs on the timer and the encoders go on.
 
@@ -23,6 +23,7 @@ use streamline_audio::meters::{
 };
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
+use streamline_audio::sink::OutputSinks;
 use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
@@ -33,7 +34,7 @@ use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
-use crate::outputs::{Devices, Outputs};
+use crate::outputs::{Devices, EngineOutputs, Outputs};
 use crate::wiring::Wiring;
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
@@ -52,8 +53,12 @@ pub struct AudioEngine {
     /// The stable id of the next node with a meter.
     next_node: AtomicU32,
     outputs: Arc<Outputs>,
-    parts: Mutex<Option<Parts>>,
+    parts: SharedParts,
 }
+
+/// `None` once the engine has stopped. The Local Outputs have it too, and take it while they hold their
+/// desk, so who has this lock never asks them for something that takes that one.
+type SharedParts = Arc<Mutex<Option<Parts>>>;
 
 /// The engine as `start` returns it. Dropping it stops the engine, also while others still hold the
 /// `Arc`. A test can't leave its engine running that way, not even when it fails: a mock Tauri app
@@ -230,20 +235,31 @@ impl AudioEngine {
         let clock_choice = engine_clock.choice();
         let engine = Engine::start_without_output_ring(wiring.graph(), engine_clock, levels)?;
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
+        let stats = engine.stats_handle();
         let sinks = engine.output_sinks();
-        let outputs = Outputs::new(backend, devices, host, sinks, clock_picker, store, toasts);
+        let parts = Arc::new(Mutex::new(Some(Parts {
+            engine,
+            _fan_out: fan_out,
+            publishers,
+            wiring,
+        })));
+        let engine_outputs = outputs_of(sinks, &parts);
+        let outputs = Outputs::new(
+            backend,
+            devices,
+            host,
+            engine_outputs,
+            clock_picker,
+            store,
+            toasts,
+        );
         tracing::info!(?backend, "the audio engine runs");
         Ok(Self {
             store: Arc::clone(store),
-            stats: engine.stats_handle(),
+            stats,
             next_node: AtomicU32::new(1),
             outputs,
-            parts: Mutex::new(Some(Parts {
-                engine,
-                _fan_out: fan_out,
-                publishers,
-                wiring,
-            })),
+            parts,
         })
     }
 
@@ -267,9 +283,10 @@ impl AudioEngine {
         }
     }
 
-    /// Plays these players and no others, each once in the list, connected as `routing` says. What
-    /// stays plays on. What leaves goes silent first, and a player that left never plays again.
-    /// That blocks for two blocks or so, and for 300 ms at most when the engine stalls.
+    /// Plays these players and no others, each once in the list, connected as `routing` says. The
+    /// Local Outputs go by that routing too, from now on. What stays plays on. What leaves goes silent
+    /// first, and a player that left never plays again. That blocks for two blocks or so, and for
+    /// 300 ms at most when the engine stalls.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
@@ -374,7 +391,25 @@ impl AudioEngine {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Parts>> {
-        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_parts(&self.parts)
+    }
+}
+
+fn lock_parts(parts: &SharedParts) -> MutexGuard<'_, Option<Parts>> {
+    parts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the Local Outputs get of an engine with these parts.
+fn outputs_of(sinks: OutputSinks, parts: &SharedParts) -> EngineOutputs {
+    let parts = Arc::clone(parts);
+    let play = move |devices| {
+        if let Some(Parts { engine, wiring, .. }) = lock_parts(&parts).as_mut() {
+            wiring.set_devices(devices, |graph| engine.send_graph(graph));
+        }
+    };
+    EngineOutputs {
+        sinks,
+        play: Box::new(play),
     }
 }
 
@@ -419,6 +454,7 @@ pub(crate) mod tests {
     use streamline_audio::graph::Node;
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_audio::{Block, SILENCE};
+    use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
     use streamline_core::settings::{SettingKey, SettingValue};
     use streamline_core::store::{FieldType, InterfaceSchema, StoreEntry, StoreMessage};
     use streamline_core::toasts;
@@ -432,7 +468,9 @@ pub(crate) mod tests {
     use crate::outputs::{OutputLayout, OutputSettings, OutputWindow};
     #[cfg(debug_assertions)]
     use crate::test_devices::TestDevices;
-    use crate::test_host::{deck_routing, snapshot_entry};
+    use crate::test_host::{default_routing, snapshot_entry};
+
+    const OUTPUT_WINDOW: &str = "window-1";
 
     struct Host {
         store: Arc<Store>,
@@ -749,26 +787,29 @@ pub(crate) mod tests {
         let engine = Engine::start_without_output_ring(wiring.graph(), clock, levels).unwrap();
         let timer = ClockState::new();
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
+        let stats = engine.stats_handle();
+        let sinks = engine.output_sinks();
+        let parts = Arc::new(Mutex::new(Some(Parts {
+            engine,
+            _fan_out: fan_out,
+            publishers,
+            wiring,
+        })));
         let outputs = Outputs::new(
             Backend::Null,
             Box::new(Backend::Null),
             AudioHost::Auto,
-            engine.output_sinks(),
+            outputs_of(sinks, &parts),
             ClockPicker::new(Arc::clone(&host.store), choice, timer),
             &host.store,
             Arc::clone(&host.toasts),
         );
         RunningEngine(Arc::new(AudioEngine {
             store: Arc::clone(&host.store),
-            stats: engine.stats_handle(),
+            stats,
             next_node: AtomicU32::new(1),
             outputs,
-            parts: Mutex::new(Some(Parts {
-                engine,
-                _fan_out: fan_out,
-                publishers,
-                wiring,
-            })),
+            parts,
         }))
     }
 
@@ -885,10 +926,11 @@ pub(crate) mod tests {
         (deck, player)
     }
 
-    /// Plays these as the decks of a layout.
+    /// Plays these as the decks of a layout, which has the window of `one_window` too.
     fn play(audio_engine: &AudioEngine, players: &[&EnginePlayer]) {
-        let windows = players.iter().map(|player| player.instance.as_str());
-        let routing = deck_routing(windows);
+        let decks = players.iter().map(|player| player.instance.as_str());
+        let windows = decks.map(|deck| (deck, DECK_MODULE_ID));
+        let routing = default_routing(windows.chain([(OUTPUT_WINDOW, LOCAL_OUTPUT_MODULE_ID)]));
         audio_engine.set_players(players.iter().copied().cloned().collect(), &routing);
     }
 
@@ -1158,7 +1200,7 @@ pub(crate) mod tests {
         Some(OutputLayout {
             id: "main".to_owned(),
             windows: vec![OutputWindow {
-                id: "window-1".to_owned(),
+                id: OUTPUT_WINDOW.to_owned(),
                 settings: OutputSettings::default(),
             }],
         })

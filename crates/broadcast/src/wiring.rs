@@ -1,19 +1,26 @@
-//! What the engine plays: the players, the nodes between them and the buses, and what connects
-//! them. It goes by the routing of the layout, and builds the graphs for it, off the real-time
-//! threads.
+//! What the engine plays: the players, the nodes between them and the buses, the devices, and what
+//! connects them. It goes by the routing of the layout, and builds the graphs for it, off the
+//! real-time threads.
 //!
 //! No connection comes or goes with a click. What goes is still in a first graph, in which it fades
 //! out while what comes fades in. The next graph is without it.
+//!
+//! A Local Output is no node of the graph. What goes into it goes to the sink of its device, at its
+//! volume. When several Local Outputs on one device play the same, that goes there once, at the sum
+//! of their volumes.
 
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{mem, thread};
 
 use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
 use streamline_audio::ducker;
 use streamline_audio::fade::FadeHandle;
 use streamline_audio::graph::{self, Graph, GraphBuilder};
+use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::tap::TapHandle;
-use streamline_core::routing::{Edge, HostNode, NodeId, OUT, Routing, TargetKind, find_loop};
+use streamline_core::routing::{
+    Edge, Endpoint, HostNode, NodeId, OUT, Routing, TargetKind, find_loop,
+};
 
 use crate::audio::EnginePlayer;
 use crate::utility_nodes::UtilityControl;
@@ -30,6 +37,26 @@ pub(crate) struct Wiring {
     players: Vec<EnginePlayer>,
     connections: Vec<Connection>,
     taps: Vec<(u64, TapHandle)>,
+    /// What goes into each Local Output, by its window.
+    outputs: Vec<(String, Vec<Endpoint>)>,
+    devices: Vec<PlayingDevice>,
+    sends: Vec<Send>,
+}
+
+/// An open device, and the Local Outputs that play on it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlayingDevice {
+    /// The number of its `OutputSink`.
+    pub(crate) sink: usize,
+    /// Their windows, each with its volume.
+    pub(crate) windows: Vec<(String, f32)>,
+}
+
+/// What a device plays of one port. One that nothing asks for any more is silent.
+struct Send {
+    sink: usize,
+    from: Endpoint,
+    gain: ParameterHandle,
 }
 
 /// A connection of which both ends are there.
@@ -52,7 +79,7 @@ struct Wanted<'a> {
 
 impl<'a> Wanted<'a> {
     fn new(players: &'a [EnginePlayer], routing: &'a Routing, replaced: Vec<NodeId>) -> Self {
-        let plays = |edge: &Edge| players.iter().any(|player| player.is_start_of(edge));
+        let plays = |edge: &Edge| players.iter().any(|player| player.has_output(&edge.from));
         let edges = routing.edges.iter().filter(|edge| {
             routing.input_kind(&edge.to) == Some(edge.target_kind)
                 && (routing.has_output(&edge.from) || plays(edge))
@@ -78,6 +105,11 @@ impl<'a> Wanted<'a> {
         self.routing.has_node(node) && !self.replaced.contains(node)
     }
 
+    /// Whether what comes out of the port stays.
+    fn keeps_output(&self, port: &Endpoint) -> bool {
+        self.keeps(&port.node) || self.players.iter().any(|player| player.has_output(port))
+    }
+
     fn has_connection(&self, connection: &Connection) -> bool {
         let edge = &connection.edge;
         self.edges.iter().any(|it| connection.joins_as(it))
@@ -87,9 +119,8 @@ impl<'a> Wanted<'a> {
 }
 
 impl EnginePlayer {
-    fn is_start_of(&self, edge: &Edge) -> bool {
-        edge.from.port == OUT
-            && matches!(&edge.from.node, NodeId::Module(window) if *window == self.instance)
+    fn has_output(&self, port: &Endpoint) -> bool {
+        port.port == OUT && matches!(&port.node, NodeId::Module(window) if *window == self.instance)
     }
 }
 
@@ -108,6 +139,9 @@ impl Wiring {
             players: Vec::new(),
             connections: Vec::new(),
             taps: Vec::new(),
+            outputs: Vec::new(),
+            devices: Vec::new(),
+            sends: Vec::new(),
         }
     }
 
@@ -130,19 +164,99 @@ impl Wiring {
     ) {
         let replaced = self.set_params(routing);
         let wanted = Wanted::new(players, routing, replaced);
+        self.connect_outputs(routing);
         let has_to_lose = self.has_to_lose(&wanted);
         let is_at_once = !has_to_lose || self.fits_next_to(&wanted);
-        let is_added = is_at_once && self.add(&wanted, &next_stable_id);
+        let mut is_added = is_at_once && self.add(&wanted, &next_stable_id);
+        is_added |= self.play_outputs(|port| wanted.keeps_output(port));
         if has_to_lose {
             self.silence_what_leaves(&wanted, &mut send);
             self.remove_what_leaves(&wanted);
         }
         if !is_at_once {
             self.add(&wanted, &next_stable_id);
+            self.play_outputs(|_| true);
         }
         if is_added || has_to_lose {
             send(self.graph());
         }
+    }
+
+    /// Plays the Local Outputs on these devices and on no others. `send` gets a graph for it when
+    /// there has to be a new one. It waits for nothing.
+    pub(crate) fn set_devices(&mut self, devices: Vec<PlayingDevice>, send: impl FnOnce(Graph)) {
+        self.devices = devices;
+        let count = self.sends.len();
+        // Nobody hears a device that has closed.
+        self.sends
+            .retain(|it| self.devices.iter().any(|device| device.sink == it.sink));
+        let has_closed = self.sends.len() < count;
+        if self.play_outputs(|_| true) || has_closed {
+            send(self.graph());
+        }
+    }
+
+    /// Takes what goes into the Local Outputs from the routing. One that isn't in it keeps what it
+    /// had while it plays: after a switch to another layout, the devices of the old one play on until
+    /// the Local Outputs of the new one have theirs.
+    fn connect_outputs(&mut self, routing: &Routing) {
+        let inputs = routing.module_inputs().into_iter();
+        let outputs = inputs.map(|(window, from)| {
+            let from: Vec<Endpoint> = from.into_iter().cloned().collect();
+            (window.to_owned(), from)
+        });
+        let mut before = mem::replace(&mut self.outputs, outputs.collect());
+        before.retain(|(window, _)| {
+            let mut playing = self.devices.iter().flat_map(|device| &device.windows);
+            self.outputs.iter().all(|(other, _)| other != window)
+                && playing.any(|(other, _)| other == window)
+        });
+        self.outputs.append(&mut before);
+    }
+
+    /// Has every device play what goes into its Local Outputs, from the ports that are here and that
+    /// `stays` has. The rest goes silent. Returns whether there has to be a new graph for it.
+    fn play_outputs(&mut self, stays: impl Fn(&Endpoint) -> bool) -> bool {
+        let mut wanted: Vec<(usize, &Endpoint, f32)> = Vec::new();
+        for device in &self.devices {
+            for (window, volume) in &device.windows {
+                let output = self.outputs.iter().find(|(other, _)| other == window);
+                let from = output.into_iter().flat_map(|(_, from)| from);
+                for port in from.filter(|port| self.has_output(port) && stays(port)) {
+                    let mut others = wanted.iter_mut();
+                    match others.find(|(sink, other, _)| (*sink, *other) == (device.sink, port)) {
+                        Some((_, _, sum)) => *sum += volume,
+                        None => wanted.push((device.sink, port, *volume)),
+                    }
+                }
+            }
+        }
+        for send in &self.sends {
+            let mut wanted = wanted.iter();
+            let gain = wanted.find(|(sink, from, _)| (*sink, *from) == (send.sink, &send.from));
+            send.gain.set(gain.map_or(0.0, |(_, _, gain)| *gain));
+        }
+        wanted.retain(|(sink, from, _)| {
+            let mut sends = self.sends.iter();
+            !sends.any(|send| (send.sink, &send.from) == (*sink, *from))
+        });
+        let added: Vec<Send> = wanted
+            .into_iter()
+            .map(|(sink, from, gain)| Send {
+                sink,
+                from: from.clone(),
+                gain: ParameterHandle::fading_in(gain),
+            })
+            .collect();
+        let is_added = !added.is_empty();
+        self.sends.extend(added);
+        is_added
+    }
+
+    /// Whether the port is one that sound comes out of here.
+    fn has_output(&self, port: &Endpoint) -> bool {
+        port.port == OUT && self.has_node(&port.node)
+            || self.players.iter().any(|player| player.has_output(port))
     }
 
     /// Sets the nodes that stay to their new params. Returns those that are another kind of node
@@ -253,7 +367,7 @@ impl Wiring {
             // as what comes out of that node fades out.
             connection.fades_out = !wanted.has_connection(connection)
                 && wanted.keeps(&edge.to.node)
-                && !leaving.iter().any(|player| player.is_start_of(edge));
+                && !leaving.iter().any(|player| player.has_output(&edge.from));
         }
         let graph = self.graph();
         let fades = graph.fades();
@@ -267,6 +381,7 @@ impl Wiring {
 
     fn remove_what_leaves(&mut self, wanted: &Wanted<'_>) {
         self.connections.retain(|it| wanted.has_connection(it));
+        self.sends.retain(|it| wanted.keeps_output(&it.from));
         self.players.retain(|it| wanted.has_player(it));
         self.utilities.retain(|(id, _)| wanted.keeps_utility(id));
         for name in self.buses.named().to_vec() {
@@ -307,16 +422,17 @@ impl Wiring {
             let index = self.utilities.iter().position(|(other, _)| other == id)?;
             Some(utilities[index])
         };
+        let output = |port: &Endpoint| match &port.node {
+            NodeId::Host(node) => buses.output(node),
+            NodeId::Utility(id) => utility(id),
+            NodeId::Module(_) => {
+                let index = self.players.iter().position(|it| it.has_output(port));
+                index.map(|index| players[index])
+            }
+        };
         for connection in &self.connections {
             let edge = &connection.edge;
-            let from = match &edge.from.node {
-                NodeId::Host(node) => buses.output(node),
-                NodeId::Utility(id) => utility(id),
-                NodeId::Module(_) => {
-                    let index = self.players.iter().position(|it| it.is_start_of(edge));
-                    index.map(|index| players[index])
-                }
-            };
+            let from = output(&edge.from);
             let to = match &edge.to.node {
                 NodeId::Host(node) => buses.input(node),
                 NodeId::Utility(id) => utility(id),
@@ -332,6 +448,14 @@ impl Wiring {
             } else {
                 builder.fade_in(edge, &connection.fade);
             }
+        }
+        for send in &self.sends {
+            let from = output(&send.from).expect("what a device plays is there");
+            let has_limiter = matches!(
+                send.from.node,
+                NodeId::Host(HostNode::Master | HostNode::Monitor)
+            );
+            builder.send(from, send.sink, &send.gain, has_limiter);
         }
         for (_, tap) in &self.taps {
             builder.tap(buses.master.output, tap);

@@ -275,6 +275,8 @@ pub(crate) mod tests {
     use serde_json::{Map, Value, json};
     use streamline_audio::{Block, SILENCE};
     use streamline_broadcast::audio::RunningEngine;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::TestDevices;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::routing::{Endpoint, NodeId, OUT, Routing};
@@ -297,7 +299,7 @@ pub(crate) mod tests {
         pub(crate) runtime: tokio::runtime::Runtime,
         pub(crate) store: Arc<Store>,
         pub(crate) layouts: Layouts,
-        engine: RunningEngine,
+        pub(crate) engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
         subscription: Subscription,
     }
@@ -311,6 +313,23 @@ pub(crate) mod tests {
         fn with_new_deck(
             new_deck: impl Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync + 'static,
         ) -> Self {
+            Self::with_engine(null_engine, new_deck)
+        }
+
+        /// The Local Outputs of its engine play on these devices.
+        #[cfg(debug_assertions)]
+        pub(crate) fn on(devices: &TestDevices) -> Self {
+            let read_gate = Arc::new(ReadGate::new());
+            Self::with_engine(
+                |store, toasts| devices.engine(store, toasts),
+                move || Deck::new(Arc::clone(&read_gate)),
+            )
+        }
+
+        fn with_engine(
+            start_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> RunningEngine,
+            new_deck: impl Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync + 'static,
+        ) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let database = directory.path().join("streamline.db");
             let writer = Arc::new(Writer::spawn(streamline_db::open(&database).unwrap()));
@@ -319,7 +338,13 @@ pub(crate) mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            Self::open(directory, database, writer, runtime, new_deck)
+            Self::open(
+                directory,
+                (database, writer),
+                runtime,
+                start_engine,
+                new_deck,
+            )
         }
 
         /// Decks on the database of another app. Nothing drives their runtime, so they never look
@@ -332,18 +357,18 @@ pub(crate) mod tests {
                 .unwrap();
             Self::open(
                 tempfile::tempdir().unwrap(),
-                database.to_path_buf(),
-                writer,
+                (database.to_path_buf(), writer),
                 runtime,
+                null_engine,
                 move || Deck::new(Arc::clone(&read_gate)),
             )
         }
 
         fn open(
             directory: tempfile::TempDir,
-            database: PathBuf,
-            writer: Arc<Writer>,
+            (database, writer): (PathBuf, Arc<Writer>),
             runtime: tokio::runtime::Runtime,
+            start_engine: impl FnOnce(&Arc<Store>, &Arc<Toasts>) -> RunningEngine,
             new_deck: impl Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync + 'static,
         ) -> Self {
             let store = Arc::new(Store::new(1));
@@ -355,7 +380,7 @@ pub(crate) mod tests {
                 SAVE_DEBOUNCE,
             )
             .unwrap();
-            let engine = null_engine(&store, &toasts);
+            let engine = start_engine(&store, &toasts);
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),
                 toasts,
@@ -445,7 +470,12 @@ pub(crate) mod tests {
             self.state(instance)["position"].as_f64().unwrap()
         }
 
-        fn drop_file(&self, instance: &str, path: &Path, play_now: bool) -> Result<(), DeckError> {
+        pub(crate) fn drop_file(
+            &self,
+            instance: &str,
+            path: &Path,
+            play_now: bool,
+        ) -> Result<(), DeckError> {
             self.decks.deck(instance)?.ask(play_now)?.load_file(path)
         }
 

@@ -61,7 +61,7 @@ A few files of FFmpeg have terms of their own that ask to be repeated, and so do
 
 ### The workflow
 
-`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. The ruleset doesn't require it, so it can't hold up another pull request. The programs are in a cache, with a key of the files that they are built from. Linux takes a minute, and Windows, the check on Windows and the refusals are done within three. macOS has a job of its own that nothing waits for, because a Mac runner can take long to come free. Once GitHub had none at all for 15 minutes and stopped the job.
+`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. The ruleset doesn't require it, so it can't hold up another pull request. The programs are in a cache, with a key of the files that they are built from. Linux takes a minute, macOS two, and Windows with its check and the refusals are done within three. macOS has a job of its own that nothing waits for, because a Mac runner can take long to come free. Once GitHub had none at all for 15 minutes and stopped the job.
 
 ## Measurements
 
@@ -76,7 +76,7 @@ Linux, a laptop with an Intel Core i7 of the 13th generation. The music is two o
 | 192 kbps | 56 to 66        | 69 to 79  |
 
 - It uses 6 MB of memory.
-- On the runners of GitHub it goes at 37 to 46 times real time on Linux and at 26 to 37 times on Windows, with generated sound. The first bytes come after 84 to 87 ms there.
+- On the runners of GitHub it goes at 37 to 46 times real time on Linux, at 26 to 37 times on Windows and at 77 to 97 times on Apple silicon, with generated sound. The program for Intel Macs goes at 46 to 53 times there, through Rosetta. The first bytes come after 82 to 89 ms on all of them.
 - With sound that comes in at the pace of a broadcast, the first bytes come after 81 to 88 ms. After that the encoder is 52 ms behind on average and 95 ms at most. It holds nothing back: each frame of 21 ms is written on its own.
 - `-aac_coder twoloop`, the default of older releases, takes 2.6 times as long as the default of 9.1.
 
@@ -84,6 +84,9 @@ Linux, a laptop with an Intel Core i7 of the 13th generation. The music is two o
 | ---------------------------------------------- | ------- |
 | `streamline-ffmpeg-x86_64-unknown-linux-gnu`   | 2.1 MB  |
 | `streamline-ffmpeg-x86_64-pc-windows-msvc.exe` | 2.1 MB  |
+| `streamline-ffmpeg-aarch64-apple-darwin`       | 2.0 MB  |
+| `streamline-ffmpeg-x86_64-apple-darwin`        | 1.9 MB  |
+| `streamline-ffmpeg-universal-apple-darwin`     | 3.9 MB  |
 | `streamline-ffmpeg-9.1-source.tar.gz`          | 12.6 MB |
 
 ### Sound

@@ -329,6 +329,16 @@ describe('the level of the master in the real app', () => {
 		});
 	});
 
+	it('loses its tooltip when the mouse leaves, also after a click', async () => {
+		const level = await middleOf('[data-slot="master-level"]');
+		const isShown = () => run<boolean>(`return document.querySelector('${LOUDNESS}') !== null;`);
+
+		await app.ui.clickAt(level);
+		await waitUntil('the tooltip under the mouse', isShown);
+		await app.ui.movePointer({ x: level.x, y: level.y - 200 });
+		await waitUntil('the tooltip to go', async () => !(await isShown()));
+	});
+
 	it('has a mark at the highest level in the Encoders window, and none in the status bar', async () => {
 		await waitUntil('the marks', async () => {
 			const places = await marks('[data-window-id="encoders-1"] [role="meter"]');

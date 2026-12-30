@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LiveValue, StoreMessage, StoreUpdate } from './bindings';
@@ -346,7 +346,8 @@ describe('HostStatusBar', () => {
 			await hostSends([
 				snapshot([{ instance: 'master', interface: 'streamline:master@1', state: { loudness } }])
 			]);
-			await fireEvent.focus(screen.getByRole('button', { name: 'Master loudness' }));
+			screen.getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
 			expect(screen.getByRole('tooltip')).toHaveTextContent('-6.0 dBTP');
 
 			await hostSendsLive([

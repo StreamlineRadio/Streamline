@@ -63,8 +63,9 @@
 	const loudnessId = `${tooltipId}-loudness`;
 
 	let isOnLevel = $state(false);
-	let hasFocusOnLevel = $state(false);
-	const showsLoudness = $derived(isOnLevel || hasFocusOnLevel);
+	/** A click gives the level the focus too, and the tooltip has to go with the mouse then. */
+	let hasKeyboardFocus = $state(false);
+	const showsLoudness = $derived(isOnLevel || hasKeyboardFocus);
 
 	let time = $state(formatTime(new Date()));
 
@@ -155,8 +156,9 @@
 				class="absolute inset-x-0 -inset-y-1.5 rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
 				onpointerenter={() => (isOnLevel = true)}
 				onpointerleave={() => (isOnLevel = false)}
-				onfocus={() => (hasFocusOnLevel = true)}
-				onblur={() => (hasFocusOnLevel = false)}
+				onfocus={({ currentTarget }) =>
+					(hasKeyboardFocus = currentTarget.matches(':focus-visible'))}
+				onblur={() => (hasKeyboardFocus = false)}
 			></button>
 			{#if showsLoudness}
 				<LoudnessTooltip id={loudnessId} loudness={masterLoudness} />
@@ -170,14 +172,14 @@
 					type="button"
 					aria-label={m.status_bar_warning()}
 					aria-describedby={tooltipId}
-					class="rounded-sm text-warning-400 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+					class="peer rounded-sm text-warning-400 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
 				>
 					<FontAwesomeIcon icon={faTriangleExclamation} />
 				</button>
 				<div
 					role="tooltip"
 					id={tooltipId}
-					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left whitespace-normal text-primary-100 shadow-lg group-focus-within:visible group-hover:visible"
+					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left whitespace-normal text-primary-100 shadow-lg group-hover:visible peer-focus-visible:visible"
 				>
 					<p class="font-semibold text-warning-400">{m.status_bar_warning()}</p>
 					{#if problems.length > 0}

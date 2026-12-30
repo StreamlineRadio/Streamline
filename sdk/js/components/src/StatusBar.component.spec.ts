@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import StatusBar from './StatusBar.svelte';
 
 describe('StatusBar', () => {
@@ -316,7 +317,7 @@ describe('StatusBar', () => {
 				.getAllByRole('definition')
 				.map((value) => value.textContent);
 
-		it('shows in a tooltip while the mouse is on the level, or the focus', async () => {
+		it('shows in a tooltip while the mouse is on the level, or the focus of the keyboard', async () => {
 			const { getByRole, queryByRole } = render(StatusBar, {
 				version: '',
 				masterLoudness: LOUDNESS
@@ -334,15 +335,30 @@ describe('StatusBar', () => {
 			await vi.advanceTimersByTimeAsync(20);
 			expect(vi.getTimerCount()).toBe(timersWithoutTooltip);
 
-			await fireEvent.focus(level);
+			level.focus();
+			await tick();
 			expect(getByRole('tooltip')).toHaveTextContent('Momentary (0.4 s)');
-			await fireEvent.blur(level);
+			level.blur();
+			await tick();
+			expect(queryByRole('tooltip')).toBeNull();
+		});
+
+		it('does not show for the focus that a click gives', async () => {
+			const { getByRole, queryByRole } = render(StatusBar, { version: '' });
+			const level = getByRole('button', { name: 'Master loudness' });
+			vi.spyOn(level, 'matches').mockImplementation((selector) => selector !== ':focus-visible');
+
+			level.focus();
+			await tick();
+
+			expect(level).toHaveFocus();
 			expect(queryByRole('tooltip')).toBeNull();
 		});
 
 		it('has a dash for what there is no loudness of', async () => {
 			const { getByRole, rerender } = render(StatusBar, { version: '' });
-			await fireEvent.focus(getByRole('button', { name: 'Master loudness' }));
+			getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
 			expect(rows(getByRole('tooltip'))).toEqual(['–', '–', '–']);
 
 			await rerender({
@@ -357,7 +373,8 @@ describe('StatusBar', () => {
 				version: '',
 				masterLoudness: LOUDNESS
 			});
-			await fireEvent.focus(getByRole('button', { name: 'Master loudness' }));
+			getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
 
 			await rerender({
 				masterLoudness: { truePeak: [0.1, 0.1], momentaryLufs: -30, shortTermLufs: -30 }

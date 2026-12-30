@@ -2,7 +2,7 @@
 //! It skips and fails as in [`crate::local_shoutcast`], and has stream numbers of its own.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use streamline_encode::StreamTags;
@@ -16,7 +16,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::local_shoutcast::{listen, request, source_config, stat, wait_for_stat};
-use crate::support::{SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title};
+use crate::support::{
+    SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title, word_of_this_run,
+};
 use crate::ultravox_server::{MP3, TITLE, frames_in};
 
 /// The stream that `dev/shoutcast.conf` limits to 64 kbps for Ultravox.
@@ -27,13 +29,6 @@ fn tags(artist: &str, title: &str) -> StreamTags {
         title: Some(title.to_owned()),
         artist: Some(artist.to_owned()),
     }
-}
-
-/// A word that no run before this one had in its titles. The server keeps the last sound and titles of a
-/// stream after its source is gone, and a new listener gets those first.
-fn word_of_this_run() -> String {
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    format!("run{}", since_epoch.as_millis())
 }
 
 /// A listener that keeps all it hears until it is dropped.
@@ -155,8 +150,11 @@ async fn listeners_hear_aac() {
         ..source_config(&shoutcast, Some(122))
     };
 
-    let _stream = Stream::start_ultravox(shoutcast_config, SilentAac::default(), one_title(""));
+    let title = format!("Someone - {}", word_of_this_run());
+    let titles = one_title(&title);
+    let _stream = Stream::start_ultravox(shoutcast_config, SilentAac::default(), titles);
 
+    wait_for_stat(&shoutcast, 122, "SONGTITLE", &title).await;
     wait_for_stat(&shoutcast, 122, "SAMPLERATE", "44100").await;
     let (head, audio) = listen(&shoutcast, 122, 8_000).await;
     assert!(head.contains("content-type:audio/aacp"), "{head}");

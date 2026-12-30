@@ -1,19 +1,23 @@
-//! Sends the now-playing title to the listeners. For MP3 that goes to Icecast with the `updinfo`
-//! admin request, which changes the title of a mount that has a source. Icecast refuses that for
-//! Ogg, where the title is in the stream itself.
+//! Sends the now-playing title to the listeners. For MP3 and AAC that goes to Icecast with the
+//! `updinfo` admin request, which changes the title of a mount that has a source. Icecast refuses
+//! that for Ogg, where the title is in the stream itself. Shoutcast 1 has a request of its own, and
+//! over Ultravox [`crate::UltravoxClient`] sends the titles between the audio.
+//!
+//! The functions of `reconnect.rs` do all of this for a stream.
 
 use std::fmt::Write as _;
 use std::future;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
-use streamline_encode::{Encoder, StreamTags};
+use streamline_encode::{StreamStarter, StreamTags};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::connection::{host_header, in_time, open_socket, single_line, write_and_flush};
 use crate::icecast::{TlsHandshakes, find, head_with_authorization, open, parse_status};
+use crate::reconnect::{BACKOFF_MAX, ExponentialBackoff};
 use crate::{IcecastConfig, ShoutcastConfig, StreamError};
 
 /// The least time between the starts of two requests.
@@ -34,16 +38,20 @@ const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 /// around it are gone, is not sent: the server keeps showing the title it has. Titles are cut to
 /// 256 characters.
 ///
+/// The title that the server has already is not sent either, also when it only differs in what is
+/// taken out.
+///
 /// It is for MP3 and AAC. [`send_titles_in_stream`] does the same for Ogg.
 ///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
-/// mount. A request that fails on the network is tried again in its turn, unless the sender of
-/// `titles` is gone by then, which ends the run without another request. Any other refusal ends the run with its
-/// error, since asking again won't change the answer: [`StreamError::Auth`],
-/// [`StreamError::Forbidden`], [`StreamError::MountNotFound`] when no source is on the mount, and
-/// [`StreamError::Protocol`] for a mount that takes no titles or a request too long for Icecast.
+/// mount. [`StreamError::Auth`], [`StreamError::Forbidden`] and [`StreamError::Certificate`] end the
+/// run, since asking again won't change the answer. A request that fails on the network is tried
+/// again in its turn. After any other answer the next one waits 3, 6, 12, 24 and then 30 seconds:
+/// a proxy can lose the server for a moment, and a mount can come later than its source. Once the
+/// sender of `titles` is gone, nothing is tried again.
+///
 /// A source that connects again has to start a new run, because the server shows no title for it
-/// until it hears one.
+/// until it hears one. [`crate::stream_with_reconnect`] does that.
 pub async fn send_titles(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<StreamTags>,
@@ -67,7 +75,7 @@ pub async fn send_titles_trusting(
     .await
 }
 
-async fn send_titles_with(
+pub(crate) async fn send_titles_with(
     icecast_config: &IcecastConfig,
     titles: &mut watch::Receiver<StreamTags>,
     tls_handshakes: &TlsHandshakes<'_>,
@@ -86,9 +94,8 @@ async fn send_titles_with(
 /// The password of the source is in the address of the request, where Shoutcast wants it. Anybody on
 /// the way to the server can read it, and a proxy may write it to its log.
 ///
-/// Any refusal but a failure of the network ends the run with its error, as in [`send_titles`]. The
-/// DNAS 2.6 only has one refusal: [`StreamError::Auth`]. To everything else it says "OK", also when
-/// it ignores the title and keeps showing the last one. It does that when no source is on the
+/// The DNAS 2.6 only has one refusal: [`StreamError::Auth`]. To everything else it says "OK", also
+/// when it ignores the title and keeps showing the last one. It does that when no source is on the
 /// stream, and for the titles that it takes for a placeholder or a mistake: "Unknown", "Track 1",
 /// "Artist - ..." and all that start with a mark like `(`, `'`, `!`, `+` or `.`.
 pub async fn send_titles_to_shoutcast(
@@ -112,7 +119,7 @@ async fn logged(
     let outcome = update.await;
     match &outcome {
         Ok(()) => {}
-        Err(err @ StreamError::Network(_)) => {
+        Err(err @ (StreamError::Network(_) | StreamError::Tls(_))) => {
             tracing::warn!(%stream, %err, "cannot update the title");
         }
         Err(err) => tracing::warn!(%stream, %err, "the server refused the title"),
@@ -125,19 +132,17 @@ async fn logged(
 /// same pace.
 ///
 /// Another title starts a new logical stream at the audio that is encoded next, so a listener
-/// gets it with that audio. The same title again starts nothing. `docs/ogg-titles.md` lists the
-/// players that stop at a new stream.
+/// gets it with that audio. `docs/ogg-titles.md` lists the players that stop at a new stream.
 ///
 /// Run it for as long as the encoder runs, also while there is no connection: the title is part of
 /// the audio that goes out later.
-pub async fn send_titles_in_stream(encoder: &Encoder, titles: &mut watch::Receiver<StreamTags>) {
-    let mut current = None;
+pub(crate) async fn send_titles_in_stream(
+    stream_starter: &StreamStarter,
+    titles: &mut watch::Receiver<StreamTags>,
+) {
     keep_updated(titles, |tags| {
-        if current.as_ref() != Some(&tags) {
-            tracing::debug!("starting an Ogg stream for the title");
-            encoder.start_stream(tags.clone());
-            current = Some(tags);
-        }
+        tracing::debug!("starting an Ogg stream for the title");
+        stream_starter.start_stream(tags);
         future::ready(Ok(()))
     })
     .await
@@ -153,37 +158,48 @@ where
     Request: FnMut(StreamTags) -> Response,
     Response: Future<Output = Result<(), StreamError>>,
 {
-    let mut last_request: Option<Instant> = None;
+    let mut next_request_at = Instant::now();
+    let mut backoff = ExponentialBackoff::new(MIN_INTERVAL, BACKOFF_MAX);
+    // The title that the server has, unless the last request failed: then it can have either one.
+    let mut current = None;
     // The title that is there goes out first.
     let mut first = true;
-    // The last request failed on the network, and its title has to go out again.
+    // The last request failed, and its title has to go out again.
     let mut failed = false;
     loop {
         if !(first || failed) && titles.changed().await.is_err() {
             return Ok(());
         }
-        if let Some(last_request) = last_request {
-            sleep_until(last_request + MIN_INTERVAL).await;
-        }
+        sleep_until(next_request_at).await;
         if failed && titles.has_changed().is_err() {
             return Ok(());
         }
-        let tags = titles.borrow_and_update().clone();
+        let tags = titles.borrow_and_update().cleaned();
         first = false;
         failed = false;
-        if tags.line().is_empty() {
+        if tags == StreamTags::default() || current.as_ref() == Some(&tags) {
             continue;
         }
-        last_request = Some(Instant::now());
-        match request(tags).await {
-            Ok(()) => {}
-            Err(StreamError::Network(_)) => {
+        let requested_at = Instant::now();
+        next_request_at = requested_at + MIN_INTERVAL;
+        match request(tags.clone()).await {
+            Ok(()) => {
+                current = Some(tags);
+                backoff.reset();
+            }
+            Err(
+                err @ (StreamError::Auth | StreamError::Forbidden | StreamError::Certificate(_)),
+            ) => return Err(err),
+            Err(err) => {
                 if titles.has_changed().is_err() {
                     return Ok(());
                 }
+                if !matches!(err, StreamError::Network(_)) {
+                    next_request_at = requested_at + backoff.next_delay();
+                }
+                current = None;
                 failed = true;
             }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -345,7 +361,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use secrecy::SecretString;
-    use streamline_encode::{OpusCodec, PcmFormat};
+    use streamline_encode::{Encoder, OpusCodec, PcmFormat};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::advance;
@@ -532,11 +548,12 @@ mod tests {
         };
         let codec = OpusCodec::new(96, format, StreamTags::default()).unwrap();
         let (encoder, mut writer, mut reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+        let stream_starter = reader.stream_starter();
         let (titles, mut receiver) = watch::channel(title("One"));
         let mut ogg = Vec::new();
 
         let changes = async {
-            for text in ["One", "One", " ", "Two"] {
+            for text in ["One", "One", " One\n", " ", "Two"] {
                 titles.send(title(text)).unwrap();
                 wait(3.0).await;
                 writer.push(&[0.0; 2 * 4_800]);
@@ -544,7 +561,7 @@ mod tests {
             }
         };
         tokio::select! {
-            () = send_titles_in_stream(&encoder, &mut receiver) => panic!("it ended"),
+            () = send_titles_in_stream(&stream_starter, &mut receiver) => panic!("it ended"),
             () = changes => {}
         }
 
@@ -667,13 +684,90 @@ mod tests {
         assert!(!running.is_finished());
     }
 
+    /// Another answer can come from a proxy that has no server behind it for a moment, or from a
+    /// certificate check that broke down.
     #[tokio::test(start_paused = true)]
-    async fn any_other_error_ends_the_run_and_is_not_tried_again() {
+    async fn a_refusal_that_can_pass_is_tried_again_after_a_longer_wait_each_time() {
+        for err in [
+            StreamError::Tls("task 7 panicked".to_owned()),
+            StreamError::MountNotFound,
+            StreamError::ServerFull,
+            StreamError::Protocol("unexpected status 502".to_owned()),
+        ] {
+            let (titles, requests, running) = run("Title", vec![Reply::Fail(err); 6]);
+            wait(95.0).await;
+            let seconds: Vec<_> = {
+                let requests = requests.lock().unwrap();
+                requests
+                    .windows(2)
+                    .map(|pair| (pair[1].0 - pair[0].0).as_secs())
+                    .collect()
+            };
+            assert_eq!(seconds, [3, 6, 12, 24, 30]);
+
+            titles.send(title("Next")).unwrap();
+            wait(30.0).await;
+            assert_eq!(titles_in(&requests).last().unwrap(), "Next");
+            assert!(!running.is_finished());
+
+            let changed_at = Instant::now();
+            wait(3.0).await;
+            titles.send(title("After that")).unwrap();
+            wait(0.1).await;
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.last().unwrap().1, "After that");
+            assert_eq!(
+                requests.last().unwrap().0,
+                changed_at + Duration::from_secs(3)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_title_that_the_server_has_does_not_go_out_again() {
+        let (titles, requests, _running) = run("One", vec![]);
+        wait(5.0).await;
+
+        for text in [" One\n", "One", ""] {
+            titles.send(title(text)).unwrap();
+            wait(5.0).await;
+        }
+        let with_empty_artist = StreamTags {
+            artist: Some(" ".to_owned()),
+            ..title("One")
+        };
+        titles.send(with_empty_artist).unwrap();
+        wait(5.0).await;
+        assert_eq!(titles_in(&requests), ["One"]);
+
+        titles.send(title("Two")).unwrap();
+        wait(5.0).await;
+        titles.send(title("One")).unwrap();
+        wait(5.0).await;
+        assert_eq!(titles_in(&requests), ["One", "Two", "One"]);
+    }
+
+    /// The server can have the title of a request whose answer got lost.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_request_that_failed_the_title_from_before_goes_out_again() {
+        let lost = Reply::Fail(StreamError::Network("hung up".to_owned()));
+        let (titles, requests, _running) = run("One", vec![Reply::Accept, lost]);
+        wait(5.0).await;
+
+        titles.send(title("Two")).unwrap();
+        wait(1.0).await;
+        titles.send(title("One")).unwrap();
+        wait(5.0).await;
+
+        assert_eq!(titles_in(&requests), ["One", "Two", "One"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_stays_ends_the_run_and_is_not_tried_again() {
         for err in [
             StreamError::Auth,
             StreamError::Forbidden,
-            StreamError::MountNotFound,
-            StreamError::Protocol("unexpected status 500".to_owned()),
+            StreamError::Certificate("expired".to_owned()),
         ] {
             let (_titles, requests, running) = run("Title", vec![Reply::Fail(err.clone())]);
 

@@ -1,20 +1,22 @@
-//! Keeps a stream up. A refused or dropped connection is retried with a backoff, and the encoder
-//! keeps running meanwhile.
+//! Keeps a stream up, with its titles. A refused or dropped connection is retried with a backoff,
+//! and the encoder keeps running meanwhile.
 
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
-use streamline_encode::{ByteReader, StreamTags};
+use streamline_encode::{ByteReader, OGG_CONTENT_TYPE, StreamTags};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::connection::Connection;
 use crate::icecast::TlsHandshakes;
+use crate::metadata::{send_titles_in_stream, send_titles_to_shoutcast, send_titles_with};
 use crate::{
     IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, StreamError, UltravoxClient,
 };
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A connection that lasted this long was healthy, so the next drop starts the backoff over.
 const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 /// How much audio goes out at once when the stream connects. Older audio is skipped.
@@ -22,14 +24,14 @@ const BURST: Duration = Duration::from_secs(2);
 
 /// The delay before each retry: 1, 2, 4 ... seconds, up to a maximum. Ported as-is from
 /// `reconnect.ts` of the Electron app, `electron-final` tag.
-struct ExponentialBackoff {
+pub(crate) struct ExponentialBackoff {
     attempt: u32,
     base: Duration,
     max_delay: Duration,
 }
 
 impl ExponentialBackoff {
-    fn new(base: Duration, max_delay: Duration) -> Self {
+    pub(crate) fn new(base: Duration, max_delay: Duration) -> Self {
         Self {
             attempt: 0,
             base,
@@ -37,7 +39,7 @@ impl ExponentialBackoff {
         }
     }
 
-    fn next_delay(&mut self) -> Duration {
+    pub(crate) fn next_delay(&mut self) -> Duration {
         let delay = self
             .base
             .saturating_mul(2_u32.saturating_pow(self.attempt))
@@ -46,7 +48,7 @@ impl ExponentialBackoff {
         delay
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.attempt = 0;
     }
 }
@@ -93,15 +95,23 @@ pub struct StreamStatus {
 /// that never returns keeps the stream down. Dropping the future and calling this again starts a
 /// new check at once.
 ///
+/// Listeners see the newest value of `titles`. For Ogg it is in the stream, as `docs/ogg-titles.md`
+/// says. For the other formats it goes to the server as [`crate::send_titles`] does, from the start
+/// of every connection, since the server shows no title until it hears one. A title that the server
+/// refuses, or never answers, holds up neither the sound nor the connection. Pass a channel without
+/// a title for a stream that sends none.
+///
 /// `on_status` runs on every change, inside this future, so it mustn't block.
 pub async fn stream_with_reconnect(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
 ) -> StreamError {
     stream_with(
         icecast_config,
         reader,
+        titles,
         on_status,
         &TlsHandshakes::trusting(&[]),
     )
@@ -114,12 +124,14 @@ pub async fn stream_with_reconnect(
 pub async fn stream_with_reconnect_trusting(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
     extra_roots: &[Vec<u8>],
 ) -> StreamError {
     stream_with(
         icecast_config,
         reader,
+        titles,
         on_status,
         &TlsHandshakes::trusting(extra_roots),
     )
@@ -127,16 +139,23 @@ pub async fn stream_with_reconnect_trusting(
 }
 
 /// [`stream_with_reconnect`] for a Shoutcast server, with the same rules. There is no certificate to
-/// check, so [`StreamError::Certificate`] doesn't happen.
+/// check, so [`StreamError::Certificate`] doesn't happen. The titles go out as
+/// [`send_titles_to_shoutcast`] says.
 pub async fn stream_to_shoutcast_with_reconnect(
     shoutcast_config: &ShoutcastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
 ) -> StreamError {
     let connect = || async {
-        ShoutcastClient::connect(shoutcast_config)
-            .await
-            .map(|client| client.connection)
+        let client = ShoutcastClient::connect(shoutcast_config).await?;
+        let mut titles = titles.clone();
+        Ok(SourceWithTitles {
+            connection: client.connection,
+            titles: Box::pin(async move {
+                send_titles_to_shoutcast(shoutcast_config, &mut titles).await
+            }),
+        })
     };
     let stream = shoutcast_config.label(shoutcast_config.source_port);
     keep_connected(&stream, connect, reader, on_status).await
@@ -177,6 +196,29 @@ impl Source for Connection {
     }
 }
 
+/// A source whose titles go to the server in requests of their own.
+struct SourceWithTitles<'a> {
+    connection: Connection,
+    /// It ends when the server takes no titles from this source. The log says why.
+    titles: Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>,
+}
+
+impl Source for SourceWithTitles<'_> {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        next_to(&mut self.titles, self.connection.send_from(reader)).await
+    }
+}
+
+/// Runs `titles` for as long as `streaming` takes. The end of the titles doesn't end the stream.
+async fn next_to(titles: impl Future, streaming: impl Future<Output = StreamError>) -> StreamError {
+    let mut streaming = pin!(streaming);
+    tokio::select! {
+        failure = &mut streaming => return failure,
+        _ = titles => {}
+    }
+    streaming.await
+}
+
 struct UltravoxSource {
     client: UltravoxClient,
     titles: watch::Receiver<StreamTags>,
@@ -191,15 +233,37 @@ impl Source for UltravoxSource {
 async fn stream_with(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> StreamError {
+    let stream = &icecast_config.mount;
+    if icecast_config.content_type == OGG_CONTENT_TYPE {
+        let connect = || async {
+            IcecastClient::connect_with(icecast_config, tls_handshakes)
+                .await
+                .map(|client| client.connection)
+        };
+        // Also while there is no connection: the title belongs to the sound that goes out later.
+        let stream_starter = reader.stream_starter();
+        return next_to(
+            send_titles_in_stream(&stream_starter, &mut titles.clone()),
+            keep_connected(stream, connect, reader, on_status),
+        )
+        .await;
+    }
+    let title_handshakes = &tls_handshakes.of_the_titles();
     let connect = || async {
-        IcecastClient::connect_with(icecast_config, tls_handshakes)
-            .await
-            .map(|client| client.connection)
+        let client = IcecastClient::connect_with(icecast_config, tls_handshakes).await?;
+        let mut titles = titles.clone();
+        Ok(SourceWithTitles {
+            connection: client.connection,
+            titles: Box::pin(async move {
+                send_titles_with(icecast_config, &mut titles, title_handshakes).await
+            }),
+        })
     };
-    keep_connected(&icecast_config.mount, connect, reader, on_status).await
+    keep_connected(stream, connect, reader, on_status).await
 }
 
 /// The loop of [`stream_with_reconnect`], for any protocol. The log calls the stream `stream`.
@@ -338,7 +402,15 @@ mod tests {
             let task = tokio::spawn(async move {
                 let on_status = |status| recorded.lock().unwrap().push(status);
                 let tls_handshakes = TlsHandshakes::checked_by(verifier);
-                stream_with(&icecast_config, &mut reader, on_status, &tls_handshakes).await
+                let titles = watch::channel(StreamTags::default()).1;
+                stream_with(
+                    &icecast_config,
+                    &mut reader,
+                    &titles,
+                    on_status,
+                    &tls_handshakes,
+                )
+                .await
             });
             Self {
                 _encoder: encoder,

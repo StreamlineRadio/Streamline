@@ -218,8 +218,8 @@ async fn logs_never_hold_the_password() {
         (&b"HTTP/1.1 200 OK\r\n\r\n"[..], Ok(())),
         (b"HTTP/1.1 401 Unauthorized\r\n\r\n", Err(StreamError::Auth)),
         (
-            b"HTTP/1.1 500 Whatever\r\n\r\n",
-            Err(StreamError::Protocol("unexpected status 500".to_owned())),
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            Err(StreamError::Forbidden),
         ),
     ] {
         let port = serve_once(answer).await;
@@ -240,6 +240,7 @@ async fn logs_never_hold_the_password() {
     assert!(logs.contains("stream=127.0.0.1:1#7"), "{logs}");
     assert!(logs.contains("over Ultravox"), "{logs}");
     assert!(logs.contains("refused message 0x1001"), "{logs}");
+    assert!(!logs.contains("Artist"), "a title: {logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
     assert!(!logs.contains(ENCRYPTED_PASSWORD), "{logs}");

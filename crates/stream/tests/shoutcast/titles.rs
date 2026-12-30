@@ -147,18 +147,10 @@ async fn no_character_can_end_the_password_or_the_title() {
 }
 
 #[tokio::test]
-async fn a_refusal_ends_the_run_with_its_error() {
+async fn a_refused_login_ends_the_run_with_its_error() {
     for (answer, expected) in [
         ("HTTP/1.1 401 Unauthorized\r\n\r\n", StreamError::Auth),
         ("HTTP/1.1 403 Forbidden\r\n\r\n", StreamError::Forbidden),
-        (
-            "HTTP/1.1 302 Found\r\n\r\n",
-            StreamError::Protocol("unexpected status 302".to_owned()),
-        ),
-        (
-            "ICY 200 OK\r\n\r\n",
-            StreamError::Protocol("the response is not HTTP".to_owned()),
-        ),
     ] {
         let server = AdminServer::start(answer).await;
 
@@ -166,6 +158,27 @@ async fn a_refusal_ends_the_run_with_its_error() {
 
         assert_eq!(sending.await.unwrap(), Err(expected), "{answer:?}");
         assert_eq!(server.requests().len(), 1, "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn any_other_answer_is_tried_again_three_seconds_later() {
+    let mut runs = Vec::new();
+    for answer in ["HTTP/1.1 302 Found\r\n\r\n", "ICY 200 OK\r\n\r\n"] {
+        let server = AdminServer::start(answer).await;
+        let sending = send(admin_config(server.port), "Title");
+        runs.push((answer, server, sending));
+    }
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (answer, server, _) in &runs {
+        assert_eq!(server.requests().len(), 1, "{answer:?}");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    for (answer, server, (_titles, sending)) in &runs {
+        assert_eq!(server.requests().len(), 2, "{answer:?}");
+        assert!(!sending.is_finished(), "{answer:?}");
     }
 }
 
@@ -198,9 +211,8 @@ async fn a_request_that_is_too_long_never_goes_out() {
 
     let (_titles, sending) = send(shoutcast_config, "Title");
 
-    let error = sending.await.unwrap().unwrap_err();
-    assert!(matches!(error, StreamError::Protocol(_)), "{error:?}");
-    assert!(!error.to_string().contains(&long_password));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!sending.is_finished());
     assert!(server.requests().is_empty());
 }
 

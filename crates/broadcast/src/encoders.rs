@@ -30,13 +30,13 @@ use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
     AAC_CONTENT_TYPE, AacCodec, AacError, AacProgram, BitrateMode, ByteReader, Codec, CodecError,
     ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec, PcmFormat, PcmWriter,
-    validate_config,
+    StreamTags, validate_config,
 };
 use streamline_stream::{
     FileOutput, IcecastConfig, StreamError, StreamState, StreamStatus, stream_with_reconnect,
 };
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -396,6 +396,8 @@ pub struct Encoders {
     toasts: Arc<Toasts>,
     on_air: Arc<OnAir>,
     store: Arc<Store>,
+    /// What every stream tells its listeners. See [`crate::now_playing`].
+    titles: watch::Receiver<StreamTags>,
     runtime: Handle,
     aac_program: AacProgram,
     #[cfg(debug_assertions)]
@@ -503,6 +505,7 @@ impl Encoders {
             toasts,
             on_air,
             store,
+            titles: watch::channel(StreamTags::default()).1,
             runtime,
             aac_program: AacProgram::bundled(),
             #[cfg(debug_assertions)]
@@ -510,6 +513,11 @@ impl Encoders {
             running: Mutex::default(),
             runs: Mutex::default(),
         }
+    }
+
+    /// With titles for the listeners of every stream, which has none otherwise.
+    pub fn with_titles(self, titles: watch::Receiver<StreamTags>) -> Self {
+        Self { titles, ..self }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -998,7 +1006,7 @@ impl Encoders {
             Err(err) => return format!("the slow sink relay did not start: {err}"),
         };
         let mut has_been_live = false;
-        stream_with_reconnect(&icecast_config, bytes, |status| {
+        stream_with_reconnect(&icecast_config, bytes, &self.titles, |status| {
             has_been_live |= status.state == StreamState::Live;
             self.report_on_air(encoder_id, run, is_on_air(status.state, has_been_live));
             self.report(encoder_id, run, |current| {
@@ -2003,6 +2011,48 @@ mod tests {
             host.start_and_wait(second, None),
             Err(json!({"kind": "noPassword"}))
         );
+    }
+
+    #[test]
+    fn every_stream_sends_the_titles_until_it_stops() {
+        let host = host();
+        let title = |text: &str| StreamTags {
+            title: Some(text.to_owned()),
+            artist: Some("Artist".to_owned()),
+        };
+        let start = |encoder_id: &str, mount: &str| {
+            let stream = StreamConfig {
+                encoder_id: encoder_id.to_owned(),
+                ..config(host.port, mount)
+            };
+            host.begin(stream, Some("hackme")).unwrap();
+            assert!(host.next_head().contains(mount));
+        };
+        start("main", "/live");
+        host.titles.send(title("First")).unwrap();
+        assert!(
+            host.next_head()
+                .contains("mount=%2Flive&song=Artist%20-%20First&")
+        );
+
+        start("second", "/second");
+        assert!(
+            host.next_head()
+                .contains("mount=%2Fsecond&song=Artist%20-%20First&")
+        );
+        host.titles.send(title("Next")).unwrap();
+        let mut heads = [host.next_head(), host.next_head()];
+        heads.sort();
+        assert!(heads[0].contains("mount=%2Flive&song=Artist%20-%20Next&"));
+        assert!(heads[1].contains("mount=%2Fsecond&song=Artist%20-%20Next&"));
+
+        host.encoders.stop("main");
+        host.titles.send(title("Last")).unwrap();
+        assert!(
+            host.next_head()
+                .contains("mount=%2Fsecond&song=Artist%20-%20Last&")
+        );
+        assert!(host.no_source_within(Duration::from_secs(1)));
     }
 
     #[test]

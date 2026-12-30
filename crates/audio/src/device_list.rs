@@ -20,9 +20,7 @@ use crate::device::{
 };
 #[cfg(target_os = "linux")]
 use crate::device::{default_node_id, is_card, is_default_card};
-#[cfg(target_os = "linux")]
-use crate::open_devices::OPEN_DEVICES;
-use crate::open_devices::PluggedDevice;
+use crate::open_devices::{OPEN_DEVICES, PluggedDevice};
 #[cfg(target_os = "linux")]
 use crate::pipewire_devices::PipewireDevices;
 #[cfg(target_os = "linux")]
@@ -98,13 +96,14 @@ impl HostDevices {
         let earlier = open.as_ref().and_then(|open| {
             let in_use = open.host.id();
             let is_fallback = first_available(self.chosen, &available) != Some(in_use);
-            if !self.retry.is_due(is_fallback, Instant::now()) {
-                return None;
-            }
             // Never the one in use again: cpal leaves its connection to PulseAudio open for good.
             let earlier = hosts_to_try(self.chosen)
-                .iter()
-                .take_while(|host_id| **host_id != in_use);
+                .split(|host_id| *host_id == in_use)
+                .next()?;
+            let opened = OPEN_DEVICES.last_opened_on(earlier);
+            if !self.retry.is_due(is_fallback, opened, Instant::now()) {
+                return None;
+            }
             OpenHost::first_of(earlier, &available)
         });
         if earlier.is_none() && open.as_mut().is_some_and(OpenHost::is_unchanged) {
@@ -132,7 +131,8 @@ pub(crate) struct PulseStreams(Option<PulseServer>);
 #[cfg(target_os = "linux")]
 impl PulseStreams {
     pub(crate) fn lose_gone(&mut self) {
-        if !OPEN_DEVICES.any_on(HostId::PulseAudio) {
+        let is_used = OPEN_DEVICES.last_opened_on(&[HostId::PulseAudio]).is_some();
+        if !is_used {
             self.0 = None;
             return;
         }
@@ -155,21 +155,24 @@ impl PulseStreams {
 /// or never have audio, such as a PipeWire that only does video, next to PulseAudio.
 #[derive(Default)]
 struct Retry {
-    at: Option<Instant>,
+    tried: Option<Instant>,
     pause: Duration,
 }
 
 impl Retry {
-    fn is_due(&mut self, is_fallback: bool, now: Instant) -> bool {
+    /// `opened` is when the app last opened a device on one of those hosts. After that a try
+    /// doesn't wait: the list and what plays belong on the same host.
+    fn is_due(&mut self, is_fallback: bool, opened: Option<Instant>, now: Instant) -> bool {
         if !is_fallback {
             *self = Self::default();
             return false;
         }
-        if self.at.is_some_and(|at| now < at) {
+        let is_waiting = self.tried.is_some_and(|tried| now < tried + self.pause);
+        if is_waiting && opened <= self.tried {
             return false;
         }
         self.pause = (self.pause * 2).clamp(FIRST_RETRY, MAX_RETRY);
-        self.at = Some(now + self.pause);
+        self.tried = Some(now);
         true
     }
 }
@@ -541,7 +544,7 @@ mod tests {
         let tries = |retry: &mut Retry, looks: u64| {
             (0..looks)
                 .map(|look| look * 2)
-                .filter(|seconds| retry.is_due(true, start + Duration::from_secs(*seconds)))
+                .filter(|seconds| retry.is_due(true, None, start + Duration::from_secs(*seconds)))
                 .collect::<Vec<_>>()
         };
         let mut retry = Retry::default();
@@ -549,8 +552,24 @@ mod tests {
         assert_eq!(tries(&mut retry, 100), [0, 2, 6, 14, 30, 62, 122, 182]);
 
         // It opened, and later it is gone again.
-        assert!(!retry.is_due(false, start));
+        assert!(!retry.is_due(false, None, start));
         assert_eq!(tries(&mut retry, 5), [0, 2, 6]);
+    }
+
+    #[test]
+    fn a_host_gets_its_chance_at_the_next_look_once_the_app_opened_a_device_there() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut retry = Retry::default();
+        for seconds in [0, 2, 6] {
+            assert!(retry.is_due(true, None, at(seconds)));
+        }
+
+        assert!(!retry.is_due(true, None, at(8)));
+        assert!(retry.is_due(true, Some(at(9)), at(10)));
+        // It didn't open for the list, so the device that is still open there is no news any more.
+        assert!(!retry.is_due(true, Some(at(9)), at(12)));
+        assert!(retry.is_due(true, Some(at(13)), at(14)));
     }
 
     #[test]

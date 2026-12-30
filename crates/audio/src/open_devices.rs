@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
-use cpal::DeviceId;
-#[cfg(target_os = "linux")]
-use cpal::HostId;
+use cpal::{DeviceId, HostId};
 
 use crate::clock::ClockState;
 use crate::device::DeviceError;
@@ -109,13 +107,14 @@ impl OpenDevices {
         }
     }
 
-    /// Whether the app has a device of this host open.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn any_on(&self, host: HostId) -> bool {
+    /// When the app opened a device of one of these hosts, the last one that is still open.
+    pub(crate) fn last_opened_on(&self, hosts: &[HostId]) -> Option<Instant> {
         self.lock()
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|open| open.device.id.host() == host)
+            .filter(|open| hosts.contains(&open.device.id.host()))
+            .map(|open| open.since)
+            .max()
     }
 
     /// Tells the streams that their device is gone, going by what its host answered when it was
@@ -392,17 +391,21 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_host_counts_while_a_stream_is_on_it() {
+    fn a_host_counts_from_when_the_last_device_opened_on_it_until_its_stream_is_gone() {
         let open = OpenDevices::new();
         let host = cpal::ALL_HOSTS[0];
-        assert!(!open.any_on(host));
+        assert_eq!(open.last_opened_on(&[host]), None);
 
-        let playing = stream(&open, &device("speakers"), Direction::Output);
-        assert!(open.any_on(host));
-        assert!(!open.any_on(HostId::Alsa));
+        let speakers = stream(&open, &device("speakers"), Direction::Output);
+        let between = Instant::now();
+        let headphones = stream(&open, &device("headphones"), Direction::Output);
+        assert!(open.last_opened_on(&[HostId::Alsa, host]) >= Some(between));
+        assert_eq!(open.last_opened_on(&[HostId::Alsa]), None);
 
-        drop(playing);
-        assert!(!open.any_on(host));
+        drop(headphones);
+        assert!(open.last_opened_on(&[host]) < Some(between));
+        drop(speakers);
+        assert_eq!(open.last_opened_on(&[host]), None);
     }
 
     #[test]

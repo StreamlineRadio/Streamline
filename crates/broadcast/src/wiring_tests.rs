@@ -107,7 +107,7 @@ impl Playback {
 
 impl Studio {
     fn new() -> Self {
-        let wiring = Wiring::new(buses());
+        let mut wiring = Wiring::new(buses());
         let mut studio = Self {
             directory: tempfile::tempdir().unwrap(),
             next_id: Cell::new(100),
@@ -169,6 +169,16 @@ impl Studio {
     /// Plays these decks as `routing` says. The recordings start over, so they have what the change
     /// did.
     fn change(&mut self, decks: &[&TestDeck], routing: &Routing) {
+        self.change_while(decks, routing, |_, _| {});
+    }
+
+    /// `meanwhile` comes in between, once what leaves has faded out.
+    fn change_while(
+        &mut self,
+        decks: &[&TestDeck],
+        routing: &Routing,
+        meanwhile: impl FnOnce(&mut Wiring, &mut Playback),
+    ) {
         let players: Vec<EnginePlayer> = decks.iter().map(|deck| deck.player.clone()).collect();
         self.playback.start_over();
         let mut routing = routing.clone();
@@ -176,14 +186,17 @@ impl Studio {
             routing.edges.push(edge("host:monitor", SPEAKERS));
         }
         assert_eq!(routing.check(), Ok(()));
-        let next_id = &self.next_id;
-        self.wiring.change(
-            &players,
-            &routing,
-            || next_id.replace(next_id.get() + 1),
-            |graph| self.playback.take(graph),
-        );
-        self.playback.play();
+        let Self {
+            wiring, playback, ..
+        } = self;
+        let next_id = || self.next_id.replace(self.next_id.get() + 1);
+        let change = wiring.change(&players, &routing, next_id, |graph| playback.take(graph));
+        if let Some(change) = change {
+            meanwhile(wiring, playback);
+            let is_over = wiring.finish(&change, next_id, |graph| playback.take(graph));
+            assert!(is_over, "what leaves isn't silent yet");
+        }
+        playback.play();
     }
 
     /// Plays the Local Outputs on these devices. The recordings start over.
@@ -773,27 +786,68 @@ fn what_goes_into_a_local_output_and_out_of_it_fades_and_the_stream_changes_no_b
     assert_stays(&studio.playback.stream, LEVEL);
 }
 
+/// The deck `a` on the monitor, which goes to the Local Output through this node with the id `x`.
+fn monitor_through(node: UtilityNode) -> Routing {
+    let mut routing = deck_routing(["a"]);
+    routing.nodes = vec![node];
+    routing.edges.push(edge("host:monitor", "node:x"));
+    routing.edges.push(edge("node:x", SPEAKERS));
+    routing
+}
+
+#[test]
+fn a_volume_that_changes_while_a_node_leaves_never_brings_that_back() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
+
+    // It becomes another kind of node, so the one that leaves has the id of the one that comes.
+    let next = monitor_through(ducker("x"));
+    studio.change_while(&[&deck], &next, |wiring, playback| {
+        let quieter = vec![device(0, &[(SPEAKERS, 0.5)])];
+        wiring.set_devices(quieter, |graph| playback.take(graph));
+        playback.play();
+    });
+
+    assert!(steepest(&studio.playback.outputs) < 0.001, "a click");
+    assert_stays(&studio.playback.stream, LEVEL);
+    studio.listen();
+    assert_stays(&studio.playback.outputs, 0.5 * LEVEL);
+}
+
+#[test]
+fn what_leaves_is_there_until_the_newest_graph_has_faded_it_out() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &with_a_cue(&[("a", SPEAKERS)]));
+    let (wiring, playback) = (&mut studio.wiring, &mut studio.playback);
+    let players = [deck.player.clone()];
+    let routing = deck_routing(["a"]);
+
+    let change = wiring.change(&players, &routing, || 0, |graph| playback.take(graph));
+    let change = change.expect("the bus leaves");
+    // As for an encoder that starts.
+    let newest = wiring.graph();
+
+    assert!(!wiring.finish(&change, || 0, |_| panic!("it is too early")));
+    playback.take(newest);
+    assert!(wiring.finish(&change, || 0, |graph| playback.take(graph)));
+}
+
 #[test]
 fn a_node_before_a_local_output_comes_and_goes_without_a_change_in_loudness() {
     let mut studio = Studio::new();
     let deck = studio.playing_deck("a");
-    let through = |node: UtilityNode| {
-        let mut routing = deck_routing(["a"]);
-        routing.nodes = vec![node];
-        routing.edges.push(edge("host:monitor", "node:x"));
-        routing.edges.push(edge("node:x", SPEAKERS));
-        routing
-    };
     studio.change(&[&deck], &deck_routing(["a"]));
 
-    studio.change(&[&deck], &through(gain("x", Some(0.0))));
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
     assert_stays(&studio.playback.outputs, LEVEL);
     studio.change(&[&deck], &deck_routing(["a"]));
     assert_stays(&studio.playback.outputs, LEVEL);
 
     // One that becomes another kind of node leaves first.
-    studio.change(&[&deck], &through(gain("x", Some(0.0))));
-    studio.change(&[&deck], &through(ducker("x")));
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
+    studio.change(&[&deck], &monitor_through(ducker("x")));
     assert!(steepest(&studio.playback.outputs) < 0.001, "a click");
     assert_eq!(
         studio.playback.outputs.last(),

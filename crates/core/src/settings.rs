@@ -38,8 +38,10 @@ const BUFFER_FRAMES: RangeInclusive<i32> = 64..=1024;
 const DEFAULT_BUFFER_FRAMES: i32 = 256;
 /// For `audio.clock` and `audio.outputDevice`, which hold device ids.
 const MAX_DEVICE_ID_LENGTH: usize = 256;
-/// The clock follows the Local Output device, and the timer takes over without one.
-const DEFAULT_CLOCK: &str = "auto";
+/// `audio.clock`: the engine follows the device of the Local Output, and the timer without one.
+pub const AUTOMATIC_CLOCK: &str = "auto";
+/// `audio.clock`: the engine follows no device.
+pub const TIMER_CLOCK: &str = "timer";
 /// Linear gain, at most 0 dB.
 const OUTPUT_VOLUME: RangeInclusive<f64> = 0.0..=1.0;
 
@@ -221,7 +223,7 @@ impl SettingKey {
     /// What the key is until it is set. `None` for the answer the user has not given yet.
     fn default_value(self) -> Option<SettingValue> {
         match self {
-            SettingKey::AudioClock => Some(SettingValue::Text(DEFAULT_CLOCK.to_owned())),
+            SettingKey::AudioClock => Some(SettingValue::Text(AUTOMATIC_CLOCK.to_owned())),
             SettingKey::AudioBufferFrames => Some(SettingValue::Integer(DEFAULT_BUFFER_FRAMES)),
             SettingKey::AudioHost => {
                 Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
@@ -395,6 +397,14 @@ impl Settings {
         match self.get(SettingKey::AudioHost)? {
             Some(SettingValue::Text(host)) => Ok(host.parse().expect("a checked audio host")),
             other => unreachable!("audio.host is text with a default, not {other:?}"),
+        }
+    }
+
+    /// The `audio.clock` setting: `AUTOMATIC_CLOCK`, `TIMER_CLOCK` or the id of a device.
+    pub fn audio_clock(&self) -> Result<String, SettingsError> {
+        match self.get(SettingKey::AudioClock)? {
+            Some(SettingValue::Text(clock)) => Ok(clock),
+            other => unreachable!("audio.clock is text with a default, not {other:?}"),
         }
     }
 
@@ -798,6 +808,20 @@ mod tests {
             settings.get(SettingKey::AudioBufferFrames).unwrap(),
             Some(SettingValue::Integer(256))
         );
+    }
+
+    #[test]
+    fn the_clock_is_automatic_until_one_is_picked() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.settings.audio_clock().unwrap(), AUTOMATIC_CLOCK);
+
+        for clock in [TIMER_CLOCK, "alsa:usb-0"] {
+            fixture
+                .settings
+                .set(SettingKey::AudioClock, text(clock))
+                .unwrap();
+            assert_eq!(fixture.settings.audio_clock().unwrap(), clock);
+        }
     }
 
     #[test]

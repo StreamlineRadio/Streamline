@@ -122,6 +122,7 @@ struct InputCallback {
     clock: Arc<ClockState>,
     live: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
+    xruns: XrunCounters,
 }
 
 impl InputCallback {
@@ -134,6 +135,7 @@ impl InputCallback {
         if !self.live.load(Ordering::Acquire) || self.clock.is_gone() {
             return;
         }
+        self.clock.begin_callback();
         let mut dropped_frames = 0;
         for frame in input.chunks_exact(self.channels) {
             let dropped = self.ring.push_with(|slot| {
@@ -143,8 +145,11 @@ impl InputCallback {
             });
             dropped_frames += u64::from(dropped);
         }
-        self.dropped_frames
-            .fetch_add(dropped_frames, Ordering::Relaxed);
+        if dropped_frames > 0 {
+            self.dropped_frames
+                .fetch_add(dropped_frames, Ordering::Relaxed);
+            self.xruns.record_device_overrun();
+        }
 
         let before = self.engine_frames();
         self.recorded_frames += (input.len() / self.channels) as u64;
@@ -192,10 +197,56 @@ impl InputReader {
         frames
     }
 
+    /// Lets go of the oldest frames.
+    pub(crate) fn skip(&mut self, frames: usize) {
+        let frames = frames.min(self.queued_frames());
+        self.ring.skip_to(self.ring.read_index() + frames as u64);
+    }
+
     /// The frames that wait here.
     pub fn queued_frames(&self) -> usize {
         self.ring.queued() as usize
     }
+}
+
+/// The callback of a device that a test runs by hand, on `clock`.
+#[cfg(test)]
+pub(crate) struct ManualInput(InputCallback);
+
+#[cfg(test)]
+impl ManualInput {
+    pub(crate) fn new(
+        clock: &Arc<ClockState>,
+        channels: usize,
+        sample_rate: u32,
+    ) -> (Self, InputReader) {
+        let ring = Ring::new(ring_frames(sample_rate), channels);
+        let callback = InputCallback {
+            ring: Arc::clone(&ring),
+            channels,
+            sample_rate: sample_rate.into(),
+            recorded_frames: 0,
+            clock: Arc::clone(clock),
+            live: Arc::new(AtomicBool::new(true)),
+            dropped_frames: Arc::default(),
+            xruns: XrunCounters::default(),
+        };
+        let reader = InputReader {
+            ring,
+            channels,
+            sample_rate,
+        };
+        (Self(callback), reader)
+    }
+
+    pub(crate) fn run(&mut self, input: &[f32]) {
+        self.0.run(input);
+    }
+}
+
+/// As much time as an output's ring has.
+fn ring_frames(sample_rate: SampleRate) -> usize {
+    RING_FRAMES * sample_rate.div_ceil(SAMPLE_RATE) as usize
 }
 
 fn open_stream(
@@ -289,7 +340,7 @@ impl DeviceInput {
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let ((stream, ring), buffer_size) =
             build_with_fallback(buffer_attempts(*config.buffer_size()), |buffer_size| {
-                let ring = Ring::new(RING_FRAMES, channels);
+                let ring = Ring::new(ring_frames(config.sample_rate()), channels);
                 let callback = InputCallback {
                     ring: Arc::clone(&ring),
                     channels,
@@ -298,16 +349,20 @@ impl DeviceInput {
                     clock: Arc::clone(&clock),
                     live: Arc::clone(&live),
                     dropped_frames: Arc::clone(&dropped_frames),
+                    xruns: xruns.clone(),
                 };
                 let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
                 Ok((stream, ring))
             })
             .map_err(open_error)?;
 
+        let device_name = device_id.as_ref().map_or_else(String::new, |id| {
+            device_name(id, device.description().ok().as_ref())
+        });
         clock.attach();
         live.store(true, Ordering::Release);
         if let Some(open) = &open {
-            OPEN_DEVICES.start(open);
+            OPEN_DEVICES.start(open, &device_name);
         }
         let input = Self {
             stream,
@@ -315,9 +370,7 @@ impl DeviceInput {
             live,
             clock,
             dropped_frames,
-            device_name: device_id.as_ref().map_or_else(String::new, |id| {
-                device_name(id, device.description().ok().as_ref())
-            }),
+            device_name,
             device_id: device_id.map_or_else(String::new, |id| id.to_string()),
             buffer_frames: match buffer_size {
                 BufferSize::Fixed(frames) => Some(frames),
@@ -495,6 +548,7 @@ mod tests {
                 clock: Arc::clone(&clock),
                 live: Arc::new(AtomicBool::new(true)),
                 dropped_frames: Arc::clone(&dropped_frames),
+                xruns: XrunCounters::default(),
             },
             reader: InputReader {
                 ring,

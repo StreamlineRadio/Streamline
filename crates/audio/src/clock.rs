@@ -1,15 +1,22 @@
-//! Clock sources for the render thread: the clock device while it calls back, a timer
+//! Clock sources for the render thread: the chosen clock device while it calls back, a timer
 //! otherwise. The timer is also the null backend.
+//!
+//! Every device that is open has a `ClockState` of its own, and any of them can be the clock:
+//! `ClockChoice` says which. What the clock tells everyone who has to keep up with it is in
+//! `EnginePace`.
 
 use std::hint;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crossbeam_utils::atomic::AtomicCell;
+
 use crate::engine::Clock;
+pub use crate::open_devices::{ClockDevice, clock_devices};
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
 /// The timer sleeps until this close to a deadline, then spins.
@@ -23,27 +30,68 @@ const START_GRACE: Duration = Duration::from_millis(3000);
 /// `WATCHDOG_CALLBACKS` of its own callback periods when those are longer.
 const WATCHDOG: Duration = Duration::from_millis(100);
 const WATCHDOG_CALLBACKS: u64 = 3;
+/// How many callbacks it takes to forget most of one that was larger than the others. PulseAudio
+/// asks for its whole buffer in the first one.
+const BURST_CALLBACKS: u64 = 512;
+
+/// The time that all devices and the engine count from, so they can be compared.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+pub(crate) fn now_nanos() -> u64 {
+    EPOCH.elapsed().as_nanos() as u64
+}
 
 fn frames_to_nanos(frames: u64) -> u64 {
     (u128::from(frames) * 1_000_000_000 / u128::from(SAMPLE_RATE)) as u64
 }
 
-fn block_duration() -> Duration {
-    Duration::from_nanos(frames_to_nanos(BLOCK_FRAMES as u64))
+fn nanos_to_frames(nanos: i64) -> f64 {
+    nanos as f64 * f64::from(SAMPLE_RATE) / 1e9
 }
+
+const BLOCK_NANOS: i64 = BLOCK_FRAMES as i64 * 1_000_000_000 / SAMPLE_RATE as i64;
 
 /// Paces blocks against the system clock: a sleep, then a spin for the last stretch.
 pub struct TimerClock {
-    start: Instant,
+    /// When block 0 is due. Without it, at the first look.
+    start_nanos: Option<u64>,
     blocks: u64,
 }
 
 impl TimerClock {
     pub fn new() -> Self {
+        // The first look at the time makes the epoch, which is not for the render thread to do.
+        LazyLock::force(&EPOCH);
         Self {
-            start: Instant::now(),
+            start_nanos: None,
             blocks: 0,
         }
+    }
+
+    fn starting_at(start_nanos: u64) -> Self {
+        Self {
+            start_nanos: Some(start_nanos),
+            blocks: 0,
+        }
+    }
+
+    /// When the next block is due. The first one is at the first look, not at construction: a new
+    /// render thread spends a while asking for RT priority first.
+    fn next_due(&mut self, now: u64) -> u64 {
+        // Block n is due at start + n blocks, so block 0 is due at once.
+        *self.start_nanos.get_or_insert(now) + frames_to_nanos(self.blocks * BLOCK_FRAMES as u64)
+    }
+
+    /// Takes the blocks that are due, once the next one is.
+    fn take_due(&mut self, now: u64) -> u32 {
+        let start_nanos = self.start_nanos.unwrap_or(now);
+        let elapsed_frames =
+            u128::from(now - start_nanos) * u128::from(SAMPLE_RATE) / 1_000_000_000;
+        // A block that is due only just can round down to the one before it.
+        let due_blocks = (elapsed_frames as u64 / BLOCK_FRAMES as u64).max(self.blocks) + 1;
+        let due = due_blocks - self.blocks;
+        self.blocks = due_blocks;
+        due as u32
     }
 }
 
@@ -55,27 +103,19 @@ impl Default for TimerClock {
 
 impl Clock for TimerClock {
     fn wait(&mut self) -> u32 {
-        // The first block is due at the first wait, not at construction: a new render thread
-        // spends a while asking for RT priority first.
-        if self.blocks == 0 {
-            self.start = Instant::now();
-        }
-        let deadline =
-            self.start + Duration::from_nanos(frames_to_nanos(self.blocks * BLOCK_FRAMES as u64));
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining > SPIN {
-            thread::sleep(remaining - SPIN);
-        }
-        while Instant::now() < deadline {
-            hint::spin_loop();
-        }
-        // Block n is due at start + n blocks, so block 0 is due at once.
-        let elapsed_frames =
-            self.start.elapsed().as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
-        let due_blocks = elapsed_frames as u64 / BLOCK_FRAMES as u64 + 1;
-        let due = due_blocks - self.blocks;
-        self.blocks = due_blocks;
-        due as u32
+        let due = self.next_due(now_nanos());
+        wait_until(due);
+        self.take_due(now_nanos())
+    }
+}
+
+fn wait_until(deadline_nanos: u64) {
+    let remaining = Duration::from_nanos(deadline_nanos.saturating_sub(now_nanos()));
+    if remaining > SPIN {
+        thread::sleep(remaining - SPIN);
+    }
+    while now_nanos() < deadline_nanos {
+        hint::spin_loop();
     }
 }
 
@@ -85,12 +125,38 @@ pub enum ClockSource {
     Device,
 }
 
-/// Shared between the clock device's callbacks, the engine clock and whoever shows the state.
+/// The last callback of a device, for whoever keeps up with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LastCallback {
+    pub(crate) at_nanos: u64,
+    /// All frames since the device attached, with those of this callback.
+    pub(crate) frames: u64,
+    /// The most frames that the device takes or brings at once.
+    pub(crate) burst_frames: u64,
+}
+
+impl LastCallback {
+    /// How far the engine gets ahead of this device when it is the clock. When the bursts aren't whole
+    /// blocks, a part of a block waits for the next burst, so that one is up to a block late.
+    fn engine_burst_frames(&self) -> i64 {
+        let is_whole = self.burst_frames.is_multiple_of(BLOCK_FRAMES as u64);
+        (self.burst_frames + if is_whole { 0 } else { BLOCK_FRAMES as u64 }) as i64
+    }
+}
+
+/// Shared between the callbacks of a device, the engine clock and whoever shows the state. Every
+/// open device has one.
 pub struct ClockState {
-    epoch: Instant,
     /// Set by tests that move time by hand, so the watchdog never depends on the scheduler.
     #[cfg(test)]
-    manual_nanos: OnceLock<AtomicU64>,
+    manual_nanos: OnceLock<Arc<AtomicU64>>,
+    /// Whether this is the device that the engine clock is on or waits for. Only the render thread
+    /// sets it.
+    is_chosen: AtomicBool,
+    /// Whether the render thread plays on this device while another clock paces the engine.
+    is_following: AtomicBool,
+    /// Goes up at the start and at the end of a callback, so it is odd during one.
+    callback_sequence: AtomicU64,
     /// Goes up on every attach, so the engine clock notices a new device.
     generation: AtomicU64,
     attached: AtomicBool,
@@ -106,17 +172,24 @@ pub struct ClockState {
     frames: AtomicU64,
     output_latency_nanos: AtomicU64,
     queued_frames: AtomicU64,
-    /// Since `epoch`. Set at attach too, for the start grace.
+    /// The frames that the device wanted and that weren't there.
+    missed_frames: AtomicU64,
+    /// Since `EPOCH`. Set at attach too, for the start grace.
     last_callback_nanos: AtomicU64,
     last_callback_frames: AtomicU64,
+    /// `LastCallback::burst_frames`, times `BURST_CALLBACKS`.
+    burst: AtomicU64,
 }
 
 impl ClockState {
     pub fn new() -> Arc<Self> {
+        LazyLock::force(&EPOCH);
         Arc::new(Self {
-            epoch: Instant::now(),
             #[cfg(test)]
             manual_nanos: OnceLock::new(),
+            is_chosen: AtomicBool::new(false),
+            is_following: AtomicBool::new(false),
+            callback_sequence: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             attached: AtomicBool::new(false),
             lost: AtomicBool::new(false),
@@ -126,8 +199,10 @@ impl ClockState {
             frames: AtomicU64::new(0),
             output_latency_nanos: AtomicU64::new(0),
             queued_frames: AtomicU64::new(0),
+            missed_frames: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
+            burst: AtomicU64::new(0),
         })
     }
 
@@ -136,10 +211,11 @@ impl ClockState {
         if let Some(manual_nanos) = self.manual_nanos.get() {
             return manual_nanos.load(Ordering::Relaxed);
         }
-        self.epoch.elapsed().as_nanos() as u64
+        now_nanos()
     }
 
-    /// Call before a clock device starts. The engine moves to it at its first callback.
+    /// Call before a device starts. When it is the chosen clock, the engine moves to it at its first
+    /// callback.
     ///
     /// The output latency starts at 0 and stays unknown until the device has played 100 ms. A
     /// device that attaches while a song plays leaves the playhead ahead by the latency until
@@ -149,6 +225,7 @@ impl ClockState {
         self.output_latency_nanos.store(0, Ordering::Relaxed);
         self.queued_frames.store(0, Ordering::Relaxed);
         self.last_callback_frames.store(0, Ordering::Relaxed);
+        self.burst.store(0, Ordering::Relaxed);
         self.last_callback_nanos
             .store(self.now_nanos(), Ordering::Relaxed);
         self.lost.store(false, Ordering::Release);
@@ -163,11 +240,33 @@ impl ClockState {
         self.attached.store(false, Ordering::Release);
     }
 
+    /// From the device callback, before it takes sound from its ring or puts any in, so that
+    /// `last_callback` never sees half of a callback. `advance` ends it. Lock-free and
+    /// allocation-free.
+    pub(crate) fn begin_callback(&self) {
+        let sequence = self.callback_sequence.load(Ordering::Relaxed);
+        self.callback_sequence
+            .store(sequence | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    /// From an output's callback: the frames that weren't in the ring. Lock-free and
+    /// allocation-free.
+    pub(crate) fn miss(&self, frames: u64) {
+        self.missed_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// Goes up when the device wanted sound that wasn't there.
+    pub(crate) fn missed_frames(&self) -> u64 {
+        self.missed_frames.load(Ordering::Relaxed)
+    }
+
     /// From the device callback, after it consumed `frames`. Lock-free and allocation-free.
     ///
     /// A callback after the watchdog gave up on the device brings it back, as if it had attached
     /// again: the engine follows it for the frames it takes from here on.
     pub fn advance(&self, frames: u32) {
+        self.begin_callback();
         let resumed = self.stalled.load(Ordering::Acquire);
         if resumed {
             self.frames.store(0, Ordering::Relaxed);
@@ -176,11 +275,34 @@ impl ClockState {
             .store(self.now_nanos(), Ordering::Relaxed);
         self.last_callback_frames
             .store(u64::from(frames), Ordering::Release);
+        let burst = self.burst.load(Ordering::Relaxed);
+        self.burst.store(
+            (burst - burst / BURST_CALLBACKS).max(u64::from(frames) * BURST_CALLBACKS),
+            Ordering::Relaxed,
+        );
         self.frames.fetch_add(u64::from(frames), Ordering::Release);
         if resumed {
             self.generation.fetch_add(1, Ordering::Release);
             self.stalled.store(false, Ordering::Release);
         }
+        // Even again: `begin_callback` made it odd.
+        self.callback_sequence.fetch_add(1, Ordering::Release);
+    }
+
+    /// The last callback, with what `look` reads about the device's ring at the same moment.
+    /// `None` when a callback runs right now, and before the first one. Never waits.
+    pub(crate) fn last_callback<T>(&self, look: impl FnOnce() -> T) -> Option<(LastCallback, T)> {
+        let sequence = self.callback_sequence.load(Ordering::Acquire);
+        let last = LastCallback {
+            at_nanos: self.last_callback_nanos.load(Ordering::Relaxed),
+            frames: self.frames.load(Ordering::Relaxed),
+            burst_frames: self.burst.load(Ordering::Relaxed) / BURST_CALLBACKS,
+        };
+        let seen = look();
+        fence(Ordering::Acquire);
+        let is_whole = sequence.is_multiple_of(2)
+            && self.callback_sequence.load(Ordering::Relaxed) == sequence;
+        (is_whole && last.frames > 0).then_some((last, seen))
     }
 
     /// From the device callback: how long after the callback the audio it hands over is heard,
@@ -191,32 +313,41 @@ impl ClockState {
         self.output_latency_nanos.store(nanos, Ordering::Relaxed);
     }
 
-    /// The latency between the engine and the speakers: what the clock device reported, and zero
-    /// on the timer, where nothing is played.
+    /// The latency between the engine and the speakers: what the device reported, and zero while
+    /// nothing is played on it.
     pub fn output_latency(&self) -> Duration {
-        match self.source() {
-            ClockSource::Device => {
-                Duration::from_nanos(self.output_latency_nanos.load(Ordering::Relaxed))
-            }
-            ClockSource::Timer => Duration::ZERO,
+        if self.is_played_on() {
+            Duration::from_nanos(self.output_latency_nanos.load(Ordering::Relaxed))
+        } else {
+            Duration::ZERO
         }
     }
 
-    /// From the render thread, right after it pushed a block into the clock device's ring: the
-    /// frames the ring holds. Lock-free and allocation-free.
+    /// From the render thread: whether it plays on this device while another clock paces the engine.
+    pub(crate) fn set_following(&self, is_following: bool) {
+        self.is_following.store(is_following, Ordering::Release);
+    }
+
+    fn is_played_on(&self) -> bool {
+        self.source() == ClockSource::Device || self.is_following.load(Ordering::Acquire)
+    }
+
+    /// From the render thread, right after it pushed a block into the device's ring: the frames on
+    /// their way through the ring. Lock-free and allocation-free.
     pub fn set_queued_frames(&self, frames: usize) {
         self.queued_frames.store(frames as u64, Ordering::Relaxed);
     }
 
-    /// The frames rendered for the clock device that it has not taken yet, as of the last block
-    /// the engine pushed. What the device took since is not subtracted, so this reads up to one
+    /// The frames rendered for the device that it has not taken yet, as of the last block the
+    /// engine pushed. What the device took since is not subtracted, so this reads up to one
     /// callback high. The frames the device took are on their way to the speakers for
-    /// `output_latency`, which is where the host's own buffer is. Zero on the timer, where
-    /// nothing is played.
+    /// `output_latency`, which is where the host's own buffer is. Zero while nothing is played on
+    /// the device.
     pub fn queued_frames(&self) -> u64 {
-        match self.source() {
-            ClockSource::Device => self.queued_frames.load(Ordering::Relaxed),
-            ClockSource::Timer => 0,
+        if self.is_played_on() {
+            self.queued_frames.load(Ordering::Relaxed)
+        } else {
+            0
         }
     }
 
@@ -246,6 +377,15 @@ impl ClockState {
     /// after this one. Generations start at 0, and the first attach makes it 1.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether this is the clock that was chosen, also while the timer stands in for it.
+    pub(crate) fn is_chosen(&self) -> bool {
+        self.is_chosen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_chosen(&self, is_chosen: bool) {
+        self.is_chosen.store(is_chosen, Ordering::Release);
     }
 
     /// Whether the engine follows a device that attached after `generation`.
@@ -289,8 +429,13 @@ impl ClockState {
 impl ClockState {
     /// A state whose time stands still until `tick`, so no test depends on the scheduler.
     pub(crate) fn manual() -> Arc<Self> {
+        Self::on_time(&Arc::default())
+    }
+
+    /// A state in the time that a simulation keeps in `nanos`.
+    pub(crate) fn on_time(nanos: &Arc<AtomicU64>) -> Arc<Self> {
         let state = Self::new();
-        state.manual_nanos.set(AtomicU64::new(0)).unwrap();
+        state.manual_nanos.set(Arc::clone(nanos)).unwrap();
         state
     }
 
@@ -300,28 +445,116 @@ impl ClockState {
     }
 }
 
+/// How the engine keeps time, for whoever has to keep up with it: the followers.
+///
+/// Devices take their sound in bursts, and the engine renders in bursts when it follows one. The
+/// followers must not see that as drift. So each block has the time at which it would be due if the
+/// clock took its sound evenly, and a follower compares that with the last callback of its device.
+#[derive(Default)]
+pub struct EnginePace {
+    /// The clock that was chosen last, until the render thread takes it.
+    next: AtomicCell<Option<Arc<ClockState>>>,
+    /// Since `EPOCH`, for the block that is rendered now.
+    due_nanos: AtomicI64,
+    burst_frames: AtomicU64,
+}
+
+impl EnginePace {
+    /// The frames that a device with this last callback takes or brings from then until the block
+    /// that is rendered now is due. It is below zero for a block that was due before the callback.
+    pub(crate) fn frames_since(&self, last: &LastCallback) -> f64 {
+        nanos_to_frames(self.due_nanos.load(Ordering::Relaxed) - last.at_nanos as i64)
+    }
+
+    /// The most frames that the engine renders at once.
+    pub(crate) fn burst_frames(&self) -> u64 {
+        self.burst_frames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, due_nanos: i64, burst_frames: u64) {
+        self.due_nanos.store(due_nanos, Ordering::Relaxed);
+        self.burst_frames.store(burst_frames, Ordering::Relaxed);
+    }
+}
+
+/// Chooses the engine's clock. It never waits for the render thread, which changes over at its next
+/// block.
+pub struct ClockChoice {
+    pace: Arc<EnginePace>,
+    chosen: Arc<ClockState>,
+    /// Every clock that the render thread can still have. So what that thread lets go of is never the
+    /// last one there is, which would be freed there.
+    kept: Vec<Arc<ClockState>>,
+}
+
+impl ClockChoice {
+    pub(crate) fn new(pace: Arc<EnginePace>, chosen: Arc<ClockState>) -> Self {
+        Self {
+            pace,
+            kept: vec![Arc::clone(&chosen)],
+            chosen,
+        }
+    }
+
+    /// The engine follows the device of this state from now on, whenever it is there. The timer paces
+    /// the engine while it isn't, and always for a state that no device ever attaches to.
+    pub fn choose(&mut self, clock: &Arc<ClockState>) {
+        if Arc::ptr_eq(&self.chosen, clock) {
+            return;
+        }
+        self.chosen = Arc::clone(clock);
+        self.kept.retain(|kept| Arc::strong_count(kept) > 1);
+        self.kept.push(Arc::clone(clock));
+        self.pace.next.store(Some(Arc::clone(clock)));
+    }
+
+    pub fn chosen(&self) -> &Arc<ClockState> {
+        &self.chosen
+    }
+}
+
+/// What `EngineClock` found.
+pub(crate) enum Step {
+    Due(u32),
+    /// The timer's next block comes at this time.
+    At(u64),
+    /// The device hasn't taken a whole block yet.
+    OnDevice,
+}
+
 /// The engine's clock: follows the clock device in `state`, and falls back to the timer at
 /// the next block boundary when there is none or it is lost.
 pub struct EngineClock {
     state: Arc<ClockState>,
+    pace: Arc<EnginePace>,
     timer: TimerClock,
     on_device: bool,
     generation: u64,
-    device_blocks: u64,
-    /// How often `wait_on_device` slept because no block was due, so a test can tell a wait
-    /// from a block that was due without timing it.
+    /// The frames of the device that are behind the next block. It is below zero when the engine
+    /// moved to a device that was a little behind it.
+    device_frames: i64,
+    /// Whether the device played already when it became the clock.
+    was_running: bool,
+    /// When the next block would be due if this clock took its sound evenly.
+    next_due_nanos: i64,
+    /// How often `wait` slept because the device had no block due, so a test can tell a wait from a
+    /// block that was due without timing it.
     #[cfg(test)]
     device_poll_sleeps: u32,
 }
 
 impl EngineClock {
     pub fn new(state: Arc<ClockState>) -> Self {
+        state.set_chosen(true);
         Self {
             state,
+            pace: Arc::default(),
             timer: TimerClock::new(),
             on_device: false,
             generation: 0,
-            device_blocks: 0,
+            device_frames: 0,
+            was_running: false,
+            next_due_nanos: 0,
             #[cfg(test)]
             device_poll_sleeps: 0,
         }
@@ -336,63 +569,148 @@ impl EngineClock {
         self.state.on_device.store(on_device, Ordering::Release);
     }
 
-    fn device_blocks_consumed(&self) -> u64 {
-        self.state.frames.load(Ordering::Acquire) / BLOCK_FRAMES as u64
+    /// Takes the clock that was chosen, if another one was.
+    fn take_choice(&mut self, now: u64) {
+        let Some(next) = self.pace.next.take() else {
+            return;
+        };
+        if self.on_device {
+            if self.state.device_alive() {
+                // The device goes on without being the clock. When it takes a lot at once, its ring
+                // is empty at every callback, so a block comes early to keep it playing.
+                self.leave_device(now, 1 - BLOCK_NANOS);
+            } else {
+                self.leave_device(now, 0);
+            }
+        }
+        self.state.set_chosen(false);
+        next.set_chosen(true);
+        self.state = next;
+        self.generation = self.state.generation();
+        self.was_running = self.state.frames_consumed() > 0;
     }
 
-    fn wait_on_device(&mut self) -> Option<u32> {
-        let started = Instant::now();
-        loop {
-            // A closed device plays nothing more, so what it took is not replaced.
-            if !self.state.attached.load(Ordering::Acquire) {
-                return None;
-            }
-            if self.device_blocks_consumed() > self.device_blocks {
-                self.device_blocks += 1;
-                return Some(1);
-            }
-            if !self.state.device_alive() {
-                return None;
-            }
-            if started.elapsed() >= block_duration() {
-                return Some(0);
-            }
-            #[cfg(test)]
-            {
-                self.device_poll_sleeps += 1;
-            }
-            thread::sleep(DEVICE_POLL);
+    /// The timer goes on. A device takes sound before it is played, so the engine is ahead of a
+    /// device that still plays, and the timer lets it wait for that. After a loss the next block
+    /// comes right away. `earliest` is from `now`, and a block that is early comes that much earlier.
+    fn leave_device(&mut self, now: u64, earliest: i64) {
+        let until_due = self.next_due_nanos - self.state.now_nanos() as i64;
+        let start_nanos = now as i64 + (until_due + earliest).max(earliest);
+        self.set_on_device(false);
+        self.timer = TimerClock::starting_at(start_nanos.max(0) as u64);
+    }
+
+    /// Moves to the device when it plays.
+    fn join_device(&mut self) {
+        if !self.state.device_alive() || self.state.frames_consumed() == 0 {
+            return;
         }
+        // The blocks the engine rendered on the timer never reached a device that has just started,
+        // so it replaces every frame the device took since it attached.
+        self.device_frames = 0;
+        if self.was_running {
+            // One that played already got them all: the next block stays due when it was, or gets
+            // earlier by a part of a block, so that whole blocks are due at every callback.
+            let Some((last, ())) = self.state.last_callback(|| ()) else {
+                return;
+            };
+            let until_due = nanos_to_frames(self.next_due_nanos - last.at_nanos as i64) as i64;
+            let whole_blocks = until_due - until_due.rem_euclid(BLOCK_FRAMES as i64);
+            self.device_frames = last.frames as i64 - last.engine_burst_frames() + whole_blocks;
+        }
+        self.set_on_device(true);
+    }
+
+    /// The next block of the device, or `None` when the device is lost or closed.
+    fn step_on_device(&mut self) -> Option<Step> {
+        // A closed device plays nothing more, so what it took is not replaced.
+        if !self.state.attached.load(Ordering::Acquire) {
+            return None;
+        }
+        let behind = self.state.frames_consumed() as i64 - self.device_frames;
+        if behind >= BLOCK_FRAMES as i64 {
+            if let Some((last, ())) = self.state.last_callback(|| ()) {
+                let burst_frames = last.engine_burst_frames();
+                let ahead = self.device_frames - last.frames as i64 + burst_frames;
+                self.next_due_nanos =
+                    last.at_nanos as i64 + ahead * 1_000_000_000 / i64::from(SAMPLE_RATE);
+                self.pace.set(self.next_due_nanos, burst_frames as u64);
+            } else {
+                self.pace.set(self.next_due_nanos, self.pace.burst_frames());
+            }
+            self.device_frames += BLOCK_FRAMES as i64;
+            self.next_due_nanos += BLOCK_NANOS;
+            return Some(Step::Due(1));
+        }
+        self.state.device_alive().then_some(Step::OnDevice)
+    }
+
+    /// What there is to do at `now`. Never waits.
+    pub(crate) fn step(&mut self, now: u64) -> Step {
+        self.take_choice(now);
+        let generation = self.state.generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.was_running = false;
+            if self.on_device {
+                self.leave_device(now, 0);
+            }
+        }
+        if !self.on_device {
+            self.next_due_nanos = self.timer.next_due(now) as i64;
+            self.join_device();
+        }
+        if self.on_device {
+            if let Some(step) = self.step_on_device() {
+                return step;
+            }
+            self.leave_device(now, 0);
+        }
+        let due_nanos = self.timer.next_due(now);
+        if now < due_nanos {
+            return Step::At(due_nanos);
+        }
+        let due = self.timer.take_due(now);
+        let last_due_nanos = self.timer.next_due(now) as i64 - BLOCK_NANOS;
+        self.pace.set(last_due_nanos, BLOCK_FRAMES as u64);
+        Step::Due(due)
     }
 }
 
 impl Clock for EngineClock {
     fn wait(&mut self) -> u32 {
-        let generation = self.state.generation.load(Ordering::Acquire);
-        if generation != self.generation {
-            self.generation = generation;
-            if self.on_device {
-                self.set_on_device(false);
-                self.timer = TimerClock::new();
-            }
-        }
-        if self.on_device {
-            match self.wait_on_device() {
-                Some(due) => return due,
-                None => {
-                    // Lost or detached: the next block comes from a fresh timer, right away.
-                    self.set_on_device(false);
-                    self.timer = TimerClock::new();
+        let started = now_nanos();
+        let latest = started + frames_to_nanos(BLOCK_FRAMES as u64);
+        loop {
+            let now = now_nanos();
+            match self.step(now) {
+                Step::Due(blocks) => return blocks,
+                Step::At(due_nanos) if due_nanos > latest => {
+                    wait_until(latest);
+                    return 0;
+                }
+                Step::At(due_nanos) => wait_until(due_nanos),
+                Step::OnDevice if now >= latest => return 0,
+                Step::OnDevice => {
+                    #[cfg(test)]
+                    {
+                        self.device_poll_sleeps += 1;
+                    }
+                    thread::sleep(DEVICE_POLL);
                 }
             }
-        } else if self.state.device_alive() && self.device_blocks_consumed() > 0 {
-            // The blocks the engine rendered on the timer never reached the device, so it
-            // replaces every frame the device took since it attached.
-            self.device_blocks = 0;
-            self.set_on_device(true);
-            return self.wait();
         }
-        self.timer.wait()
+    }
+
+    fn pace(&self) -> Arc<EnginePace> {
+        Arc::clone(&self.pace)
+    }
+}
+
+impl EngineClock {
+    /// The control side of this clock.
+    pub fn choice(&self) -> ClockChoice {
+        ClockChoice::new(self.pace(), Arc::clone(&self.state))
     }
 }
 
@@ -454,10 +772,13 @@ mod tests {
         let mut clock = TimerClock::new();
         assert_eq!(clock.wait(), 1);
 
+        let start_nanos = clock.start_nanos.unwrap();
+        let elapsed_blocks = || blocks_in(Duration::from_nanos(now_nanos() - start_nanos));
+
         thread::sleep(BLOCK * 3 + BLOCK / 2);
-        let earliest = blocks_in(clock.start.elapsed());
+        let earliest = elapsed_blocks();
         let due = u64::from(clock.wait());
-        let latest = blocks_in(clock.start.elapsed());
+        let latest = elapsed_blocks();
 
         assert!(earliest >= 3, "slept through only {earliest} blocks");
         assert!(

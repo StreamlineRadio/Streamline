@@ -5,6 +5,7 @@ const frame = (totals: Record<string, number> = {}) => ({
 	cpuPercent: 3,
 	lateBlocks: 0,
 	deviceUnderruns: 0,
+	deviceOverruns: 0,
 	encoderDropoutsPcm: 0,
 	encoderDropoutsNet: 0,
 	bufferingEvents: 0,
@@ -55,6 +56,7 @@ describe('RecentProblems', () => {
 				bufferingEvents: 5,
 				encoderDropoutsNet: 4,
 				encoderDropoutsPcm: 3,
+				deviceOverruns: 6,
 				deviceUnderruns: 2,
 				lateBlocks: 1
 			}),
@@ -64,6 +66,7 @@ describe('RecentProblems', () => {
 		expect(problems.list().map((problem) => problem.kind)).toEqual([
 			'lateBlocks',
 			'deviceUnderruns',
+			'deviceOverruns',
 			'encoderDropoutsPcm',
 			'encoderDropoutsNet',
 			'bufferingEvents'

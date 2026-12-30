@@ -189,6 +189,7 @@ describe('StatusBar', () => {
 				problems: [
 					{ kind: 'lateBlocks', count: 1 },
 					{ kind: 'deviceUnderruns', count: 2 },
+					{ kind: 'deviceOverruns', count: 3 },
 					{ kind: 'encoderDropoutsPcm', count: 4800 },
 					{ kind: 'encoderDropoutsNet', count: 1200 },
 					{ kind: 'bufferingEvents', count: 1 }
@@ -200,7 +201,8 @@ describe('StatusBar', () => {
 				.map((line) => line.textContent);
 			expect(lines).toEqual([
 				'1 late audio block',
-				'2 output underruns',
+				'2 audio device underruns',
+				'3 audio device overruns',
 				'4800 audio frames dropped by an encoder',
 				'1200 bytes dropped on the way to a server',
 				'1 stream outage that skipped audio'

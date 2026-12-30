@@ -41,6 +41,7 @@ const healthFrame = (changes: Record<string, unknown> = {}) => ({
 	lateBlocks: 0,
 	lateEvents: 0,
 	deviceUnderruns: 0,
+	deviceOverruns: 0,
 	encoderDropoutsPcm: 0,
 	encoderDropoutsNet: 0,
 	bufferingEvents: 0,
@@ -228,7 +229,7 @@ describe('HostStatusBar', () => {
 			expect(screen.getByRole('button', { name: WARNING })).toBeInTheDocument();
 			const tooltip = screen.getByRole('tooltip');
 			expect(within(tooltip).getByText('3 late audio blocks')).toBeInTheDocument();
-			expect(within(tooltip).getByText('1 output underrun')).toBeInTheDocument();
+			expect(within(tooltip).getByText('1 audio device underrun')).toBeInTheDocument();
 		});
 
 		it('says only that something went wrong for a warning from before it saw any frame', async () => {

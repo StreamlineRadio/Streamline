@@ -39,3 +39,7 @@ undocumented_unsafe_blocks = "warn"
 # The analysis pass of a debug build spends most of its time in here.
 [profile.dev.package.ebur128]
 opt-level = 3
+
+# The resampler of every device that isn't the clock.
+[profile.dev.package.rubato]
+opt-level = 3

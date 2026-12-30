@@ -5450,6 +5450,7 @@ version = "0.0.1"
 dependencies = [
  "assert_no_alloc",
  "audio_thread_priority",
+ "audioadapter-buffers",
  "cpal",
  "crossbeam-utils",
  "libc",
@@ -5458,6 +5459,7 @@ dependencies = [
  "pipewire",
  "pulseaudio",
  "rtrb",
+ "rubato",
  "serde_json",
  "streamline-core",
  "streamline-db",

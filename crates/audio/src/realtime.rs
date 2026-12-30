@@ -47,12 +47,12 @@ pub(crate) fn checked<T>(xruns: &XrunCounters, work: impl FnOnce() -> T) -> T {
 /// How often this thread allocated or freed memory in `assert_no_alloc`. The binary has to have
 /// `assert_no_alloc::AllocDisabler` as its global allocator, or it stays 0.
 #[cfg(debug_assertions)]
-fn violations() -> u32 {
+pub(crate) fn violations() -> u32 {
     assert_no_alloc::violation_count()
 }
 
 #[cfg(not(debug_assertions))]
-fn violations() -> u32 {
+pub(crate) fn violations() -> u32 {
     0
 }
 

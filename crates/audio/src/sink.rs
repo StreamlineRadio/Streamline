@@ -1,7 +1,8 @@
-//! The output sink: plays the engine's out on the output device. The render thread pushes every
-//! block it delivers into the ring of the open device while the device is the clock, at the
-//! sink's own volume, and the device callback copies it out (see `device`). In Inc 1 there is one
-//! sink, and its device is the clock. `Engine::output_sink` hands out the control side.
+//! The output sinks: each plays the engine's out on an output device. The render thread pushes every
+//! block it delivers into the ring of the open device, at the sink's own volume, and the device
+//! callback copies it out (see `device`). The device that is the engine's clock gets the blocks as
+//! they are, and only while the engine follows it. The others go through a resampler that keeps them
+//! in step (see `follow`). `Engine::output_sink` hands out the control side.
 
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,11 +12,12 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
 
 use crate::backend::Backend;
-use crate::clock::ClockState;
+use crate::clock::{ClockState, EnginePace};
 use crate::collector::RetireQueue;
 use crate::device::{
     DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
 };
+use crate::follow::OutputFollower;
 use crate::parameter::{Parameter, ParameterHandle, parameter};
 use crate::xruns::XrunCounters;
 use crate::{Block, SILENCE};
@@ -36,6 +38,7 @@ pub enum SinkError {
 /// The ring of the open device, and the clock that says when to feed it.
 pub(crate) struct SinkWriter {
     writer: DeviceWriter,
+    follower: OutputFollower,
     clock: Arc<ClockState>,
     /// The clock generation when the ring was installed: it belongs to the device that attaches
     /// after that.
@@ -44,12 +47,42 @@ pub(crate) struct SinkWriter {
 
 impl SinkWriter {
     /// A writer for the ring of the device that attaches next.
-    fn new(writer: DeviceWriter, clock: &Arc<ClockState>) -> Self {
+    pub(crate) fn new(
+        writer: DeviceWriter,
+        clock: &Arc<ClockState>,
+        pace: &Arc<EnginePace>,
+    ) -> Self {
         Self {
             writer,
+            follower: OutputFollower::new(pace),
             clock: Arc::clone(clock),
             installed_generation: clock.generation(),
         }
+    }
+
+    /// Plays a block, if the device is ready for it. True when sound was thrown away.
+    ///
+    /// The clock device gets nothing while the timer stands in for it: that gets the engine ahead of
+    /// it, and the blocks would only pile up as latency.
+    fn push(&mut self, block: &Block) -> bool {
+        let is_the_clock = self
+            .clock
+            .follows_device_attached_after(self.installed_generation);
+        let is_follower = self.follower.resamples() || !self.clock.is_chosen();
+        let is_there =
+            self.clock.generation() > self.installed_generation && self.clock.device_alive();
+        let dropped = if is_the_clock && !self.follower.resamples() {
+            self.follower.pass(block, &mut self.writer, &self.clock)
+        } else if is_follower && is_there {
+            self.follower.push(block, &mut self.writer, &self.clock)
+        } else {
+            self.clock.set_following(false);
+            return false;
+        };
+        self.clock
+            .set_queued_frames(self.writer.queued_frames() + self.follower.held_frames());
+        self.clock.set_following(is_follower);
+        dropped
     }
 }
 
@@ -58,9 +91,8 @@ impl SinkWriter {
     /// A writer for the ring of the first device the clock attached, as if installed before it.
     fn for_first_device(writer: DeviceWriter, clock: &Arc<ClockState>) -> Self {
         Self {
-            writer,
-            clock: Arc::clone(clock),
             installed_generation: 0,
+            ..Self::new(writer, clock, &Arc::default())
         }
     }
 }
@@ -183,30 +215,23 @@ pub(crate) fn sink_link(retired: RetireQueue) -> (SinkControl, SinkFeed) {
 }
 
 impl SinkFeed {
-    /// Plays a block on the open device, if there is one and the engine follows it as the clock:
-    /// it attached after its ring was installed. So a block the engine still owed the device
-    /// before never reaches the ring of the next one. The engine only gets ahead of the device
-    /// while the clock is the timer, and blocks pushed then would only pile up as latency. A block
-    /// the ring has no room for is dropped and counted. The clock gets the frames the ring holds,
-    /// for the playhead. The device gets the block at the sink's volume; the encoders never see
-    /// it.
+    /// Plays a block on the open device, if there is one and it attached after its ring was
+    /// installed. So a block the engine still owed the device before never reaches the ring of the
+    /// next one. A block the ring has no room for is dropped and counted. The clock gets the frames
+    /// the ring holds, for the playhead. The device gets the block at the sink's volume; the encoders
+    /// never see it.
     pub(crate) fn push(&mut self, block: &Block) {
         self.adopt_pending();
         let gains = self.volume.next_block();
-        if let Some(sink) = &mut self.current
-            && sink
-                .clock
-                .follows_device_attached_after(sink.installed_generation)
-        {
+        if let Some(sink) = &mut self.current {
             for (scaled_channel, channel) in self.scaled.iter_mut().zip(block) {
                 for ((scaled, sample), gain) in scaled_channel.iter_mut().zip(channel).zip(&gains) {
                     *scaled = sample * gain;
                 }
             }
-            if sink.writer.push(&self.scaled) {
+            if sink.push(&self.scaled) {
                 self.counters.dropped_blocks.fetch_add(1, Ordering::Relaxed);
             }
-            sink.clock.set_queued_frames(sink.writer.queued_frames());
         }
     }
 
@@ -219,6 +244,7 @@ impl SinkFeed {
         if let Ok(next) = self.writers.pop()
             && let Some(previous) = mem::replace(&mut self.current, next)
         {
+            previous.clock.set_following(false);
             self.retired.retire(previous);
         }
     }
@@ -253,32 +279,45 @@ impl SinkControl {
     }
 
     /// Queues a writer for the render thread, or `None` to stop feeding.
-    fn send(&mut self, writer: Option<SinkWriter>) {
+    pub(crate) fn send(&mut self, writer: Option<SinkWriter>) {
         // Can't fail after `ready`: this is the only producer.
         let _ = self.writers.push(writer.map(Box::new));
     }
 }
 
-/// The local output. Opens the output device that plays the engine's out, and while it is open
-/// the device is the engine's clock. On the null backend it has no device to open.
+/// A local output. Opens the output device that plays the engine's out. The device keeps the engine
+/// going when its clock is the chosen one, and follows the engine otherwise. On the null backend it
+/// has no device to open.
 pub struct OutputSink {
     device: DeviceOutput,
     clock: Arc<ClockState>,
-    control: SinkControl,
+    pace: Arc<EnginePace>,
+    /// The engine has it too, and gives it to another sink once this one is gone.
+    control: Arc<Mutex<SinkControl>>,
 }
 
 impl OutputSink {
     pub(crate) fn new(
         backend: Backend,
         clock: Arc<ClockState>,
+        pace: Arc<EnginePace>,
         xruns: XrunCounters,
-        control: SinkControl,
+        control: Arc<Mutex<SinkControl>>,
     ) -> Self {
-        Self {
+        let sink = Self {
             device: DeviceOutput::new(backend, Arc::clone(&clock), xruns),
             clock,
+            pace,
             control,
-        }
+        };
+        // Not that of the sink that had the control before.
+        sink.volume().set(1.0);
+        sink.volume().silence(false);
+        sink
+    }
+
+    fn control(&self) -> MutexGuard<'_, SinkControl> {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Plays the engine's out on the device with this id, from `list_devices`, or on the
@@ -291,7 +330,7 @@ impl OutputSink {
         device_id: Option<&str>,
     ) -> Result<Option<HostFallback>, SinkError> {
         // A sink whose engine stopped never asks the host.
-        self.control.ready()?;
+        self.control().ready()?;
         self.open_found(find_output(self.device.backend(), host, device_id)?)
     }
 
@@ -302,7 +341,7 @@ impl OutputSink {
     /// closed first: a card that is back can't open while its dead stream holds it (ALSA's
     /// EBUSY).
     pub fn open_found(&mut self, found: FoundOutput) -> Result<Option<HostFallback>, SinkError> {
-        self.control.ready()?;
+        self.control().ready()?;
         if self.clock.is_gone() {
             self.device.close();
         }
@@ -317,21 +356,22 @@ impl OutputSink {
     }
 
     fn install(&mut self, writer: DeviceWriter) {
-        self.control
-            .send(Some(SinkWriter::new(writer, &self.clock)));
+        let writer = SinkWriter::new(writer, &self.clock, &self.pace);
+        self.control().send(Some(writer));
     }
 
     /// Closes the device. The engine goes on with the timer as its clock.
     pub fn close(&mut self) {
         self.device.close();
-        if self.control.ready().is_ok() {
-            self.control.send(None);
+        let mut control = self.control();
+        if control.ready().is_ok() {
+            control.send(None);
         }
     }
 
     /// The volume of what the device plays, which every device the sink opens gets.
     pub fn volume(&self) -> OutputVolume {
-        self.control.volume.clone()
+        self.control().volume.clone()
     }
 
     /// The buffer size the host accepted, or `None` when it runs on the host default.
@@ -368,7 +408,7 @@ mod tests {
     use crate::clock::{ClockSource, EngineClock};
     use crate::collector::{retire_queue, uncollected};
     use crate::device::device_ring;
-    use crate::engine::{Clock, Engine};
+    use crate::engine::{Clock, Engine, MAX_OUTPUT_SINKS};
     use crate::graph::{Graph, GraphBuilder, Node};
     use crate::levels::level_ring;
     use crate::master::{MasterHandle, add_master_bus};
@@ -623,7 +663,11 @@ mod tests {
         // ...but before it pushes that block, the sink moves to another device, as `open` does.
         state.detach();
         let (second_writer, mut second_ring) = device_ring(0);
-        control.send(Some(SinkWriter::new(second_writer, &state)));
+        control.send(Some(SinkWriter::new(
+            second_writer,
+            &state,
+            &Arc::default(),
+        )));
         state.attach();
         feed.push(&filled(2.0));
 
@@ -1024,16 +1068,20 @@ mod tests {
     }
 
     #[test]
-    fn the_sink_can_be_taken_once() {
+    fn there_are_as_many_sinks_as_devices_can_play_and_a_dropped_one_can_be_taken_again() {
         let state = ClockState::new();
         let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
 
-        assert!(
-            engine
-                .output_sink(Backend::Null, Arc::clone(&state))
-                .is_some()
-        );
-        assert!(engine.output_sink(Backend::Null, state).is_none());
+        let mut take = || engine.output_sink(Backend::Null, Arc::clone(&state));
+        let mut sinks: Vec<_> = (0..MAX_OUTPUT_SINKS).map(|_| take().unwrap()).collect();
+        assert!(take().is_none());
+
+        let dropped = sinks.pop().unwrap();
+        dropped.volume().set(0.5);
+        dropped.volume().silence(true);
+        drop(dropped);
+        let volume = take().unwrap().volume();
+        assert_eq!((volume.get(), volume.is_silenced()), (1.0, false));
     }
 
     #[test]

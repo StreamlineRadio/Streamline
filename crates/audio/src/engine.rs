@@ -1,8 +1,8 @@
 //! The render thread: renders the graph one block ahead of the clock, on preallocated memory.
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,15 +10,20 @@ use streamline_core::health::EngineReading;
 
 use crate::backend::Backend;
 use crate::block_ring::BlockWriter;
-use crate::clock::ClockState;
+use crate::clock::{ClockState, EnginePace};
 use crate::collector::{Collector, retire_queue};
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
+use crate::input_port::InputPort;
 use crate::levels::LevelWriter;
 use crate::realtime::RealtimeThread;
 use crate::scheduler::{Scheduler, Timeline, timeline};
 use crate::sink::{OutputSink, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
+
+/// How many output devices can play at a time. The render thread looks at each of their sinks in
+/// every block, also when nothing is open on it.
+pub const MAX_OUTPUT_SINKS: usize = 8;
 
 const RENDER_THREAD: &str = "streamline-render";
 /// The render thread sleeps this long every block, even when it is late. On Linux, rtkit only
@@ -31,6 +36,11 @@ pub trait Clock: Send + 'static {
     /// Waits for the next block to come due, for about one block at most. Returns how many
     /// blocks are due: 0 when nothing is due yet, more than 1 when the render thread is late.
     fn wait(&mut self) -> u32;
+
+    /// What the devices that don't pace the engine keep up with. Only `EngineClock` has any.
+    fn pace(&self) -> Arc<EnginePace> {
+        Arc::default()
+    }
 }
 
 /// Counters the render thread updates and health reads.
@@ -55,8 +65,10 @@ pub struct StatsSnapshot {
     /// Events that the scheduler refused because its queue was full. They never run.
     pub refused_events: u64,
     /// Device callbacks that played silence because the output ring had no block for them, and
-    /// xruns the device reported.
+    /// xruns the device reported. Also the times that an input device had nothing to give.
     pub device_underruns: u64,
+    /// Times that sound of an input device was thrown away because too much of it was waiting.
+    pub device_overruns: u64,
     /// `BackendError`s the output device reported while its stream was live. The ALSA plugins send
     /// dozens of them, so this is not an underrun count. Errors from a stream that isn't live yet
     /// are dropped.
@@ -66,8 +78,8 @@ pub struct StatsSnapshot {
     pub device_realtime_refusals: u64,
     /// Oldest blocks the output ring dropped because the consumer fell behind.
     pub dropped_blocks: u64,
-    /// Newest blocks the output device's ring dropped because it had no room: the device
-    /// callback fell behind. They were never played.
+    /// Newest blocks that an output device's ring dropped because it had no room, or because too
+    /// much was waiting in it: the device callback fell behind. They were never played, or faded out.
     pub sink_dropped_blocks: u64,
     /// Oldest levels the fan-out feed dropped because the fan-out thread fell behind.
     pub fan_out_dropped_levels: u64,
@@ -92,6 +104,7 @@ impl From<StatsSnapshot> for EngineReading {
             late_blocks: stats.late_blocks,
             late_events: stats.late_events,
             device_underruns: stats.device_underruns,
+            device_overruns: stats.device_overruns + stats.sink_dropped_blocks,
         }
     }
 }
@@ -101,7 +114,7 @@ impl From<StatsSnapshot> for EngineReading {
 pub struct StatsHandle {
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
-    sink: Arc<SinkCounters>,
+    sinks: Arc<[Arc<SinkCounters>]>,
 }
 
 impl StatsHandle {
@@ -112,10 +125,11 @@ impl StatsHandle {
             late_events: self.xruns.late_events(),
             refused_events: self.xruns.refused_events(),
             device_underruns: self.xruns.device_underruns(),
+            device_overruns: self.xruns.device_overruns(),
             device_backend_errors: self.xruns.device_backend_errors(),
             device_realtime_refusals: self.xruns.device_realtime_refusals(),
             dropped_blocks: self.stats.dropped_blocks.load(Ordering::Relaxed),
-            sink_dropped_blocks: self.sink.dropped_blocks(),
+            sink_dropped_blocks: self.sinks.iter().map(|sink| sink.dropped_blocks()).sum(),
             fan_out_dropped_levels: self.stats.fan_out_dropped_levels.load(Ordering::Relaxed),
             render_nanos: self.stats.render_nanos.load(Ordering::Relaxed),
             realtime_priority: self.stats.realtime_priority.load(Ordering::Relaxed),
@@ -132,8 +146,10 @@ pub struct Engine {
     scheduler: Option<Scheduler>,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
-    sink: Option<SinkControl>,
-    sink_counters: Arc<SinkCounters>,
+    pace: Arc<EnginePace>,
+    /// The ones that nobody else holds are free.
+    sinks: Vec<Arc<Mutex<SinkControl>>>,
+    sink_counters: Arc<[Arc<SinkCounters>]>,
     /// Dropped in this order: nothing goes to the collector once the render thread has stopped.
     _render_thread: RealtimeThread,
     _collector: Collector,
@@ -171,19 +187,21 @@ impl Engine {
         let stats = Arc::new(EngineStats::default());
         let xruns = XrunCounters::default();
         let (graph_queue, retired_graphs) = retire_queue(&xruns);
-        let (sink_queue, retired_sinks) = retire_queue(&xruns);
-        let collector = Collector::start([retired_graphs, retired_sinks])?;
+        let (sink_queues, retired_sinks): (Vec<_>, Vec<_>) =
+            (0..MAX_OUTPUT_SINKS).map(|_| retire_queue(&xruns)).unzip();
+        let collector = Collector::start(retired_sinks.into_iter().chain([retired_graphs]))?;
         let (graphs, receiver) = swap_channel(graph_queue);
-        let (sink, sink_feed) = sink_link(sink_queue);
-        let sink_counters = sink.counters();
+        let (sinks, sink_feeds): (Vec<_>, Vec<_>) = sink_queues.into_iter().map(sink_link).unzip();
+        let sink_counters = sinks.iter().map(SinkControl::counters).collect();
         let (scheduler, timeline) = timeline(&xruns);
+        let pace = clock.pace();
         let render = Render {
             clock,
             graph: Box::new(graph),
             graphs: receiver,
             timeline,
             output,
-            sink: sink_feed,
+            sinks: sink_feeds,
             levels,
             stats: stats.clone(),
             xruns: xruns.clone(),
@@ -205,20 +223,32 @@ impl Engine {
             scheduler: Some(scheduler),
             stats,
             xruns,
-            sink: Some(sink),
+            pace,
+            sinks: sinks
+                .into_iter()
+                .map(|sink| Arc::new(Mutex::new(sink)))
+                .collect(),
             sink_counters,
             _render_thread: render_thread,
             _collector: collector,
         })
     }
 
-    /// The local output: plays the engine's out on an output device that becomes the engine's
-    /// clock. `backend` and `clock` are the ones the engine's clock came from, `Backend::clock`
-    /// and the state it was given: on the null backend the sink opens no device. There is one
-    /// sink, so this returns `None` the second time.
+    /// A local output: plays the engine's out on an output device. `backend` is the one the engine's
+    /// clock came from: on the null backend the sink opens no device. `clock` is for this sink alone.
+    /// The device paces the engine when that is the chosen clock, as the state is that the engine
+    /// started with, and keeps up with it otherwise. `None` when there are `MAX_OUTPUT_SINKS`. One
+    /// that is dropped makes room for another.
     pub fn output_sink(&mut self, backend: Backend, clock: Arc<ClockState>) -> Option<OutputSink> {
-        let control = self.sink.take()?;
-        Some(OutputSink::new(backend, clock, self.xruns(), control))
+        let is_free = |sink: &&Arc<Mutex<SinkControl>>| Arc::strong_count(sink) == 1;
+        let control = Arc::clone(self.sinks.iter().find(is_free)?);
+        let pace = Arc::clone(&self.pace);
+        Some(OutputSink::new(backend, clock, pace, self.xruns(), control))
+    }
+
+    /// An input: records from a device, as a source in the graph. There can be any number of them.
+    pub fn input(&self) -> InputPort {
+        InputPort::new(Arc::clone(&self.pace), self.xruns())
     }
 
     /// Starts and stops players and ramps crossfaders on an exact frame of this engine. There is one
@@ -248,7 +278,7 @@ impl Engine {
         StatsHandle {
             stats: Arc::clone(&self.stats),
             xruns: self.xruns.clone(),
-            sink: Arc::clone(&self.sink_counters),
+            sinks: Arc::clone(&self.sink_counters),
         }
     }
 }
@@ -260,7 +290,7 @@ struct Render<C> {
     graphs: GraphReceiver,
     timeline: Timeline,
     output: Option<BlockWriter>,
-    sink: SinkFeed,
+    sinks: Vec<SinkFeed>,
     levels: LevelWriter,
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
@@ -304,7 +334,9 @@ impl<C: Clock> Render<C> {
         {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
-        self.sink.push(&block);
+        for sink in &mut self.sinks {
+            sink.push(&block);
+        }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -578,13 +610,15 @@ mod tests {
     }
 
     #[test]
-    fn health_reads_audio_time_from_the_blocks_passed() {
+    fn health_reads_the_audio_time_and_everything_that_went_wrong() {
         let stats = StatsSnapshot {
             blocks: 375,
             render_nanos: 7,
             late_blocks: 2,
             late_events: 3,
             device_underruns: 1,
+            device_overruns: 4,
+            sink_dropped_blocks: 5,
             ..StatsSnapshot::default()
         };
 
@@ -596,6 +630,7 @@ mod tests {
                 late_blocks: 2,
                 late_events: 3,
                 device_underruns: 1,
+                device_overruns: 9,
             }
         );
     }

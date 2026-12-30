@@ -1,19 +1,19 @@
 //! Health: how hard the process works and whether anything went wrong, published once a second
 //! as the `streamline:health@1` store interface.
 //!
-//! Other threads keep the counters health reads: the engine's late blocks and device underruns,
-//! the encoders' dropouts, the stream outages that skipped audio and the jobs the background pool
-//! refused. They only go up and never reset, so a sample takes the difference between two reads,
-//! and the real-time threads only ever do relaxed atomic adds. Health runs on a tokio task and
-//! never calls into them.
+//! Other threads keep the counters health reads: the engine's late blocks, device underruns and
+//! overruns, the encoders' dropouts, the stream outages that skipped audio and the jobs the
+//! background pool refused. They only go up and never reset, so a sample takes the difference
+//! between two reads, and the real-time threads only ever do relaxed atomic adds. Health runs on a
+//! tokio task and never calls into them.
 //!
 //! The CPU figure is the CPU time of the whole process, every thread of it, as a share of what
 //! all its logical cores could have done.
 //!
-//! The warning flag is up while the last 60 seconds hold a late block, a device underrun, a
-//! dropout or a stream outage that skipped audio. A busy CPU alone does not raise it: when load
-//! costs audio, one of those counters says so. A refused background job does not raise it either:
-//! its caller retries or reports it, and no audio is lost.
+//! The warning flag is up while the last 60 seconds hold a late block, a device underrun or
+//! overrun, a dropout or a stream outage that skipped audio. A busy CPU alone does not raise it:
+//! when load costs audio, one of those counters says so. A refused background job does not raise it
+//! either: its caller retries or reports it, and no audio is lost.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,9 +61,13 @@ pub struct HealthFrame {
     /// frame they were planned for.
     #[specta(type = Number)]
     pub late_events: u64,
-    /// Device callbacks that played silence because the output ring had no block for them.
+    /// Device callbacks that played silence because the output ring had no block for them, and times
+    /// that an input device had no sound ready.
     #[specta(type = Number)]
     pub device_underruns: u64,
+    /// Times that sound for or from a device was thrown away, because too much of it was waiting.
+    #[specta(type = Number)]
+    pub device_overruns: u64,
     /// Input frames the encoders dropped because they fell behind.
     #[specta(type = Number)]
     pub encoder_dropouts_pcm: u64,
@@ -98,6 +102,7 @@ pub struct EngineReading {
     pub late_blocks: u64,
     pub late_events: u64,
     pub device_underruns: u64,
+    pub device_overruns: u64,
 }
 
 /// What an encoder keeps up to date for health: its status callback records the totals it
@@ -146,6 +151,7 @@ struct Incidents {
     late_blocks: u64,
     late_events: u64,
     device_underruns: u64,
+    device_overruns: u64,
     dropouts_pcm: u64,
     dropouts_net: u64,
     buffering_events: u64,
@@ -222,6 +228,9 @@ impl HealthInner {
         self.incidents.device_underruns += reading
             .device_underruns
             .saturating_sub(previous.device_underruns);
+        self.incidents.device_overruns += reading
+            .device_overruns
+            .saturating_sub(previous.device_overruns);
         *previous = reading;
         render_load
     }
@@ -270,6 +279,7 @@ impl Health {
             "lateBlocks",
             "lateEvents",
             "deviceUnderruns",
+            "deviceOverruns",
             "encoderDropoutsPcm",
             "encoderDropoutsNet",
             "bufferingEvents",
@@ -373,6 +383,7 @@ impl Health {
             late_blocks,
             late_events,
             device_underruns,
+            device_overruns,
             dropouts_pcm,
             dropouts_net,
             buffering_events,
@@ -383,6 +394,7 @@ impl Health {
             late_blocks,
             late_events,
             device_underruns,
+            device_overruns,
             encoder_dropouts_pcm: dropouts_pcm,
             encoder_dropouts_net: dropouts_net,
             buffering_events,
@@ -432,6 +444,7 @@ mod tests {
         late_blocks: AtomicU64,
         late_events: AtomicU64,
         device_underruns: AtomicU64,
+        device_overruns: AtomicU64,
     }
 
     impl FakeEngine {
@@ -442,6 +455,7 @@ mod tests {
                 late_blocks: self.late_blocks.load(Ordering::Relaxed),
                 late_events: self.late_events.load(Ordering::Relaxed),
                 device_underruns: self.device_underruns.load(Ordering::Relaxed),
+                device_overruns: self.device_overruns.load(Ordering::Relaxed),
             }
         }
     }
@@ -564,6 +578,18 @@ mod tests {
 
         assert_eq!(frame.late_blocks, 3);
         assert_eq!(frame.device_underruns, 1);
+        assert!(frame.warning);
+    }
+
+    #[test]
+    fn a_device_overrun_is_counted_and_raises_the_warning() {
+        let (health, engine) = health_with_engine();
+        assert!(!health.sample(SECOND).warning);
+
+        engine.device_overruns.store(2, Ordering::Relaxed);
+        let frame = health.sample(SECOND);
+
+        assert_eq!(frame.device_overruns, 2);
         assert!(frame.warning);
     }
 

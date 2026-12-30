@@ -15,7 +15,7 @@ use streamline_media::{Deck, DeckEvent, SeekMode};
 use crate::agc::AgcHandle;
 use crate::backend::Backend;
 use crate::block_ring::block_ring;
-use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
+use crate::clock::{ClockChoice, ClockSource, ClockState, EngineClock, TimerClock};
 use crate::collector::uncollected;
 use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use crate::delay::DelayHandle;
@@ -24,6 +24,7 @@ use crate::engine::{Clock, Engine};
 use crate::eq::{Band, EqHandle};
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
+use crate::input_port::InputPort;
 use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
@@ -37,7 +38,7 @@ use crate::tap::{TapHandle, tap_ring};
 use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
 #[cfg(target_os = "linux")]
 use crate::test_device::silent_device_on;
-use crate::test_device::{DEVICE_THREAD, silent_device};
+use crate::test_device::{DEVICE_THREAD, microphone, silent_device};
 use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
 use crate::utility::{Bus, GainHandle, add_meter};
 use crate::xruns::XrunCounters;
@@ -987,6 +988,10 @@ struct Studio {
     engine: Engine,
     sink: OutputSink,
     clock: Arc<ClockState>,
+    choice: ClockChoice,
+    /// Devices that follow the clock.
+    follower: OutputSink,
+    input: InputPort,
     master: MasterHandle,
     decks: Vec<(u32, Deck, PlayerHandle)>,
     added_decks: u32,
@@ -997,19 +1002,24 @@ impl Studio {
     fn new(freed: Sender<String>) -> Self {
         let clock = ClockState::new();
         let (levels, _meters_side) = level_ring(1);
-        let mut engine = Engine::start_without_output_ring(
-            constant_graph(0.0),
-            Backend::Device.clock(Arc::clone(&clock)),
-            levels,
-        )
-        .unwrap();
+        let engine_clock = Backend::Device.clock(Arc::clone(&clock));
+        let choice = engine_clock.choice();
+        let mut engine =
+            Engine::start_without_output_ring(constant_graph(0.0), engine_clock, levels).unwrap();
         let sink = engine
             .output_sink(Backend::Device, Arc::clone(&clock))
             .unwrap();
+        let follower = engine
+            .output_sink(Backend::Device, ClockState::new())
+            .unwrap();
+        let input = engine.input();
         Self {
             engine,
             sink,
             clock,
+            choice,
+            follower,
+            input,
             master: MasterHandle::default(),
             decks: Vec::new(),
             added_decks: 0,
@@ -1025,6 +1035,8 @@ impl Studio {
             let node = builder.add_metered(*stable_id, player.node());
             builder.connect(node, bus.input);
         }
+        let input = builder.add(self.input.node());
+        builder.connect(input, bus.input);
         if let Some(tap) = tap {
             builder.tap(bus.output, tap);
         }
@@ -1037,9 +1049,10 @@ impl Studio {
     }
 
     fn wait_for_the_device(&self) {
+        let clock = self.choice.chosen();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while self.clock.source() != ClockSource::Device
-            || self.clock.frames_consumed() < 4 * BLOCK_FRAMES as u64
+        while clock.source() != ClockSource::Device
+            || clock.frames_consumed() < 4 * BLOCK_FRAMES as u64
         {
             assert!(Instant::now() < deadline, "the engine never followed it");
             thread::sleep(Duration::from_millis(1));
@@ -1095,6 +1108,20 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     for name in ["first", "second", "third", "fourth", "fifth", "sixth"] {
         studio.sink.open_found(silent_device(name).into()).unwrap();
         studio.wait_for_the_device();
+        studio
+            .follower
+            .open_found(silent_device("follower").into())
+            .unwrap();
+        studio
+            .input
+            .open(microphone("microphone", 2, 44_100).into())
+            .unwrap();
+        studio.wait_for_the_next_blocks();
+        studio.choice.choose(studio.input.clock());
+        studio.wait_for_the_device();
+        studio.wait_for_the_next_blocks();
+        studio.choice.choose(&studio.clock);
+        studio.wait_for_the_device();
         studio.remove_playing_deck();
         studio.add_playing_deck(&song);
 
@@ -1134,13 +1161,18 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     studio.wait_for_the_device();
     drop(studio.engine);
     drop(studio.sink);
+    drop(studio.follower);
+    drop(studio.input);
 
     let stats = stats.snapshot();
     assert_eq!(stats.realtime_violations, 0);
+    // The devices are faster than real time, and more so than the clock.
+    assert!(stats.device_underruns > 0);
     assert_eq!(stats.full_collector_queues, 0);
     assert!(stats.device_backend_errors > 0, "no error callback ran");
-    // Each of the seven devices was refused before its stream was live.
-    assert_eq!(stats.device_realtime_refusals, 7);
+    // Each of the devices was refused before its stream was live: seven that were the clock from the
+    // start, six that followed and six microphones.
+    assert_eq!(stats.device_realtime_refusals, 19);
     drop(studio.freed);
     let threads: Vec<String> = freed_on.iter().collect();
     assert!(threads.len() > 20, "{threads:?}");

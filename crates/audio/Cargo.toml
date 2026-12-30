@@ -11,12 +11,16 @@ publish.workspace = true
 [dependencies]
 # Debug builds count allocations on real-time paths instead of aborting.
 assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+# Hands blocks to the resampler.
+audioadapter-buffers = "5.2.0"
 # The version that cpal uses. Two versions can't be in one program: both export the same C functions.
 audio_thread_priority = "0.35"
 # Asks for real-time priority for the threads that call us back.
 cpal = { version = "0.18.2", features = ["realtime"] }
 crossbeam-utils = "0.8"
 rtrb = "0.4"
+# Follows a device that runs faster or slower than the engine (ADR 0009).
+rubato = "5.1"
 serde_json = "1"
 streamline-core = { path = "../core" }
 streamline-media = { path = "../media" }

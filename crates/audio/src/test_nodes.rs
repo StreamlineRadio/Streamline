@@ -169,3 +169,48 @@ pub fn freed_on_graph(freed_on: Sender<String>) -> Graph {
     let output_node = builder.add(FreedOn(freed_on));
     builder.compile(output_node).unwrap()
 }
+
+/// A sine that was found in a sound, and what else there is.
+pub struct Tone {
+    pub amplitude: f64,
+    /// All that isn't the sine, below the sine.
+    pub rest_db: f64,
+}
+
+impl Tone {
+    /// Fits a sine of `frequency` with the least squares.
+    pub fn find(samples: &[f32], frequency: f64) -> Self {
+        let wave = |index: usize| {
+            let turns = frequency * index as f64 / f64::from(crate::SAMPLE_RATE);
+            (std::f64::consts::TAU * turns).sin_cos()
+        };
+        let [
+            mut sin_sin,
+            mut sin_cos,
+            mut cos_cos,
+            mut sin_sum,
+            mut cos_sum,
+        ] = [0.0; 5];
+        for (index, sample) in samples.iter().enumerate() {
+            let ((sin, cos), sample) = (wave(index), f64::from(*sample));
+            sin_sin += sin * sin;
+            sin_cos += sin * cos;
+            cos_cos += cos * cos;
+            sin_sum += sample * sin;
+            cos_sum += sample * cos;
+        }
+        let determinant = sin_sin * cos_cos - sin_cos * sin_cos;
+        let sin_part = (sin_sum * cos_cos - cos_sum * sin_cos) / determinant;
+        let cos_part = (cos_sum * sin_sin - sin_sum * sin_cos) / determinant;
+        let rest = samples.iter().enumerate().map(|(index, sample)| {
+            let (sin, cos) = wave(index);
+            (f64::from(*sample) - sin_part * sin - cos_part * cos).powi(2)
+        });
+        let rest_power = rest.sum::<f64>() / samples.len() as f64;
+        let amplitude = sin_part.hypot(cos_part);
+        Self {
+            amplitude,
+            rest_db: 10.0 * (rest_power / (amplitude * amplitude / 2.0)).log10(),
+        }
+    }
+}

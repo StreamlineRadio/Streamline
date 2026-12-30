@@ -402,6 +402,24 @@ impl DeviceWriter {
         false
     }
 
+    /// Appends interleaved samples. Without room for all of them it drops them, and this returns
+    /// true.
+    pub(crate) fn push_samples(&mut self, samples: &[f32]) -> bool {
+        let Ok(chunk) = self.ring.write_chunk_uninit(samples.len()) else {
+            return true;
+        };
+        chunk.fill_from_iter(samples.iter().copied());
+        false
+    }
+
+    /// Appends silence, as far as there is room.
+    pub(crate) fn push_silence(&mut self, frames: usize) {
+        let samples = (CHANNELS * frames).min(self.ring.slots());
+        if let Ok(silence) = self.ring.write_chunk(samples) {
+            silence.commit_all();
+        }
+    }
+
     /// The frames in the ring that the device hasn't taken yet.
     pub fn queued_frames(&self) -> usize {
         (self.ring.buffer().capacity() - self.ring.slots()) / CHANNELS
@@ -448,10 +466,12 @@ impl OutputCallback {
             return;
         }
         let frames = output.len() / self.channels;
+        self.clock.begin_callback();
         let copied_frames = self.copy_from_ring(output);
         // The one place a ring underrun is detected: the rest of this callback is silence.
         if copied_frames < frames {
             self.xruns.record_device_underrun();
+            self.clock.miss((frames - copied_frames) as u64);
         }
         self.clock.advance(frames as u32);
     }
@@ -501,6 +521,34 @@ pub(crate) fn report_stream_error(
         ErrorKind::Xrun => xruns.record_device_underrun(),
         ErrorKind::BackendError => xruns.record_device_backend_error(),
         _ => {}
+    }
+}
+
+/// The callback of a stereo device that a test runs by hand, on `clock`.
+#[cfg(test)]
+pub(crate) struct ManualOutput(OutputCallback);
+
+#[cfg(test)]
+impl ManualOutput {
+    pub(crate) fn new(clock: &Arc<ClockState>, xruns: &XrunCounters) -> (Self, DeviceWriter) {
+        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        let callback = OutputCallback {
+            ring,
+            channels: CHANNELS,
+            clock: Arc::clone(clock),
+            xruns: xruns.clone(),
+            live: Arc::new(AtomicBool::new(true)),
+            latency: LatencyFilter::new(),
+        };
+        (Self(callback), writer)
+    }
+
+    pub(crate) fn run(&mut self, output: &mut [f32]) {
+        self.0.fill(output);
+    }
+
+    pub(crate) fn queued_frames(&self) -> usize {
+        self.0.ring.slots() / CHANNELS
     }
 }
 
@@ -674,7 +722,7 @@ impl DeviceOutput {
         self.clock.attach();
         prepared.open_stream.live.store(true, Ordering::Release);
         if let Some(open) = &prepared.open_stream.open {
-            OPEN_DEVICES.start(open);
+            OPEN_DEVICES.start(open, &prepared.device_name);
         }
         self.buffer_frames = prepared.buffer_frames;
         tracing::info!(

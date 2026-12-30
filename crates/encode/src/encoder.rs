@@ -167,8 +167,20 @@ type NextTags = Arc<Mutex<Option<StreamTags>>>;
 /// PCM ring, flushes the codec and sends a last status.
 pub struct Encoder {
     stop: Arc<AtomicBool>,
-    next_tags: NextTags,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Has an encoder start logical streams. See [`ByteReader::stream_starter`].
+#[derive(Clone)]
+pub struct StreamStarter(NextTags);
+
+impl StreamStarter {
+    /// Starts a new logical stream with `tags`, see [`Codec::start_stream`]. It starts with the
+    /// audio that the encoder thread takes from the ring next. Of the tags that come before that,
+    /// the newest count.
+    pub fn start_stream(&self, tags: StreamTags) {
+        *lock(&self.0) = Some(tags);
+    }
 }
 
 impl Encoder {
@@ -247,11 +259,11 @@ impl Encoder {
             .spawn(move || worker.run(&thread_stop, on_status))?;
         let encoder = Encoder {
             stop,
-            next_tags,
             thread: Some(thread),
         };
         let reader = ByteReader {
             output,
+            stream_starter: StreamStarter(next_tags),
             file: 0,
             file_end: None,
             sink_is_in: None,
@@ -260,13 +272,6 @@ impl Encoder {
             streams_renumbered: 0,
         };
         Ok((encoder, writer, reader))
-    }
-
-    /// Starts a new logical stream with `tags`, see [`Codec::start_stream`]. It starts with the
-    /// audio that the encoder thread takes from the ring next. Of the tags that come before that,
-    /// the newest count.
-    pub fn start_stream(&self, tags: StreamTags) {
-        *lock(&self.next_tags) = Some(tags);
     }
 
     /// Tells the encoder to encode what is in its ring and then end, without waiting for that. A
@@ -292,6 +297,7 @@ impl Drop for Encoder {
 /// The output of an encoder, for the stream task or file writer.
 pub struct ByteReader {
     output: Arc<Output>,
+    stream_starter: StreamStarter,
     /// The file that the sink is at.
     file: u64,
     /// The end of that file, once the sink has its last chunk.
@@ -306,6 +312,11 @@ pub struct ByteReader {
 }
 
 impl ByteReader {
+    /// Has the encoder of this output start logical streams, also while a sink has the reader.
+    pub fn stream_starter(&self) -> StreamStarter {
+        self.stream_starter.clone()
+    }
+
     /// The oldest chunk of encoded bytes, if any. The chunks of the next file wait for
     /// [`ByteReader::next_file`].
     ///

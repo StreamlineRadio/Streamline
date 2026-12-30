@@ -13,4 +13,5 @@ mod ogg_titles;
 mod ports;
 mod relay;
 mod support;
+mod titles;
 mod tls;

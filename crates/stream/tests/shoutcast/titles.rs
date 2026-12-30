@@ -1,7 +1,7 @@
 //! The title updates against a server that answers every request the same way.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use streamline_encode::StreamTags;
@@ -147,18 +147,10 @@ async fn no_character_can_end_the_password_or_the_title() {
 }
 
 #[tokio::test]
-async fn a_refusal_ends_the_run_with_its_error() {
+async fn a_refused_login_ends_the_run_with_its_error() {
     for (answer, expected) in [
         ("HTTP/1.1 401 Unauthorized\r\n\r\n", StreamError::Auth),
         ("HTTP/1.1 403 Forbidden\r\n\r\n", StreamError::Forbidden),
-        (
-            "HTTP/1.1 302 Found\r\n\r\n",
-            StreamError::Protocol("unexpected status 302".to_owned()),
-        ),
-        (
-            "ICY 200 OK\r\n\r\n",
-            StreamError::Protocol("the response is not HTTP".to_owned()),
-        ),
     ] {
         let server = AdminServer::start(answer).await;
 
@@ -167,6 +159,26 @@ async fn a_refusal_ends_the_run_with_its_error() {
         assert_eq!(sending.await.unwrap(), Err(expected), "{answer:?}");
         assert_eq!(server.requests().len(), 1, "{answer:?}");
     }
+}
+
+#[tokio::test]
+async fn any_other_answer_is_tried_again_three_seconds_later() {
+    let is_tried_again = |answer| async move {
+        let server = AdminServer::start(answer).await;
+        // From before the first request, so a slow machine can only make the wait longer.
+        let started = Instant::now();
+
+        let (_titles, sending) = send(admin_config(server.port), "Title");
+
+        eventually("another try", || server.requests().len() >= 2).await;
+        let wait = started.elapsed();
+        assert!(wait >= Duration::from_secs(3), "{answer:?}: {wait:?}");
+        assert!(!sending.is_finished(), "{answer:?}");
+    };
+    tokio::join!(
+        is_tried_again("HTTP/1.1 302 Found\r\n\r\n"),
+        is_tried_again("ICY 200 OK\r\n\r\n")
+    );
 }
 
 #[tokio::test]
@@ -198,9 +210,8 @@ async fn a_request_that_is_too_long_never_goes_out() {
 
     let (_titles, sending) = send(shoutcast_config, "Title");
 
-    let error = sending.await.unwrap().unwrap_err();
-    assert!(matches!(error, StreamError::Protocol(_)), "{error:?}");
-    assert!(!error.to_string().contains(&long_password));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!sending.is_finished());
     assert!(server.requests().is_empty());
 }
 

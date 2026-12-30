@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
 	choosePorts,
@@ -89,5 +93,22 @@ describe('env file', () => {
 
 	it('ignores blank lines and comments', () => {
 		assert.deepEqual(parseEnvFile('# note\n\nA=1\n'), { A: '1' });
+	});
+});
+
+describe('test-servers.ts', () => {
+	it('also runs through a link', () => {
+		const folder = mkdtempSync(path.join(tmpdir(), 'test-servers-'));
+		try {
+			const link = path.join(folder, 'link');
+			symlinkSync(import.meta.dirname, link, 'junction');
+			const { status, stderr } = spawnSync(process.execPath, [path.join(link, 'test-servers.ts')], {
+				encoding: 'utf8'
+			});
+			assert.match(stderr, /^Usage:/);
+			assert.equal(status, 2);
+		} finally {
+			rmSync(folder, { recursive: true });
+		}
 	});
 });

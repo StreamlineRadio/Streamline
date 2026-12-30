@@ -3,5 +3,6 @@ modules/
 sdk/*
 !sdk/examples/
 scripts/
+tools/ffmpeg/
 target/
 pnpm-lock.yaml

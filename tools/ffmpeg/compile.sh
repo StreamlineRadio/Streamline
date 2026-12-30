@@ -100,8 +100,10 @@ compiled_files() {
 
 # Each file says what its license is. This doesn't depend on what FFmpeg's configure says.
 check_compiled_licenses() {
-	local gpl_files
-	gpl_files="$(compiled_files | while read -r file; do
+	local files gpl_files
+	files="$(compiled_files)"
+	[ -n "$files" ] || fail "can't read which files were compiled"
+	gpl_files="$(echo "$files" | while read -r file; do
 		if grep -q 'General Public' "$file" && ! grep -q 'Lesser' "$file"; then echo "$file"; fi
 	done)"
 	[ -z "$gpl_files" ] || fail "license refused: these files are under the GPL: $gpl_files"
@@ -133,9 +135,10 @@ check_libraries() {
 	done
 }
 
-# Some files have terms of their own, which ask to be repeated with the program: the comments that hold them.
+# Some files have terms of their own, which ask to be repeated with the program. This takes the names of files and prints
+# the comments that hold such terms.
 other_licenses() {
-	compiled_files | xargs grep -liE 'permission is hereby|permission is granted|permission to use|redistribution and use' |
+	xargs grep -liE 'permission is hereby|permission is granted|permission to use|redistribution and use' |
 		while read -r file; do
 			printf '\n%s\n' "$file"
 			awk '
@@ -193,7 +196,9 @@ third_party_text() {
 		sed -n 's/^#define CC_IDENT "\(.*\)"$/Compiler: \1/p' "$build_dir/config.h"
 	done
 	printf '\n\n%s\n' "The terms of the files of FFmpeg that have terms of their own:"
-	(cd "$1" && other_licenses)
+	for build_dir in "$@"; do
+		(cd "$build_dir" && compiled_files)
+	done | sort -u | (cd "$1" && other_licenses)
 	if [ "$platform" = windows ]; then
 		printf '\n\n%s\n\n' "The terms of the mingw-w64 runtime, of which this program has parts:"
 		cat /usr/share/doc/mingw-w64-x86-64-dev/copyright

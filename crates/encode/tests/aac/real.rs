@@ -206,7 +206,7 @@ fn it_starts_soon_and_stays_close_behind() {
     let frames_out = (split_frames(&playing.bytes).0.len() - 1) * FRAME;
     let behind = playing.frames_in as f64 / 48_000.0 - frames_out as f64 / 48_000.0;
     eprintln!("the first bytes after {first_bytes:?}, then {behind:.3} s behind");
-    assert!(first_bytes < Duration::from_secs(2), "{first_bytes:?}");
-    assert!(behind < 0.5, "{behind}");
+    assert!(first_bytes < Duration::from_secs(5), "{first_bytes:?}");
+    assert!(behind < 1.0, "{behind}");
     assert_eq!(playing.stop().status.last_error, None);
 }

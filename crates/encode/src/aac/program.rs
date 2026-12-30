@@ -142,8 +142,9 @@ mod tests {
         channels: 2,
     };
 
+    #[cfg(debug_assertions)]
     #[test]
-    fn the_program_is_next_to_the_app_or_in_the_repo() {
+    fn a_debug_build_takes_the_program_that_is_built_in_the_repo() {
         let path = AacProgram::bundled().0;
         let name = path.file_name().unwrap().to_str().unwrap();
 
@@ -176,7 +177,10 @@ mod tests {
         assert_eq!(error, AacError::Missing(path.clone()));
         let text = error.to_string();
         assert!(text.contains(path.to_str().unwrap()), "{text}");
-        assert!(text.contains("tools/ffmpeg/build.sh"), "{text}");
+        assert_eq!(
+            text.contains("tools/ffmpeg/build.sh"),
+            cfg!(debug_assertions)
+        );
     }
 
     #[test]

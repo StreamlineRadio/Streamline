@@ -281,9 +281,14 @@ impl Host {
         self.next_head()
     }
 
+    /// The next source on `port`.
+    pub fn next_source(&self) -> Source {
+        self.sources.recv_timeout(SOURCE_TIMEOUT).unwrap()
+    }
+
     /// The request head of the next source on `port`.
     pub fn next_head(&self) -> String {
-        let source = self.sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        let source = self.next_source();
         let head = source.head.clone();
         self.connected.borrow_mut().push(source);
         head

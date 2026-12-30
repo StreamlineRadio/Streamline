@@ -79,11 +79,12 @@ impl Playing {
     }
 
     pub fn read(&mut self) {
-        self.bytes
-            .extend(iter::from_fn(|| self.reader.pop()).flatten());
+        // First, so the bytes that it tells about are there.
         if let Some(status) = self.statuses.try_iter().last() {
             self.status = Some(status);
         }
+        self.bytes
+            .extend(iter::from_fn(|| self.reader.pop()).flatten());
     }
 
     #[track_caller]

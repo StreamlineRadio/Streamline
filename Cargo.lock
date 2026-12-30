@@ -5583,6 +5583,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "vorbis_rs",
  "windows-sys 0.61.2",
 ]

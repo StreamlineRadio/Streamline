@@ -92,18 +92,22 @@ pub enum CodecError {
     Aac(#[from] AacError),
 }
 
-/// What a codec got over, like a crash of the program that it runs.
+/// What a codec got over or tries to get over, like a crash of the program that it runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Setbacks {
     /// Audio that the codec took and that never came out, in frames of its [`PcmFormat`].
     pub lost_frames: u64,
     /// The last thing that went wrong.
     pub last_error: Option<CodecError>,
+    /// Whether no output came since then.
+    pub is_recovering: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderState {
     Running,
+    /// It runs, but no output came since [`EncoderStatus::last_error`], and the codec tries again.
+    Recovering,
     Stopped,
     Failed,
 }
@@ -136,7 +140,8 @@ pub struct EncoderStatus {
     /// Audio waiting in both rings. The up to about 170 ms the converter holds back for
     /// resampling is not counted.
     pub buffered_seconds: f64,
-    /// Why the encoder failed. While it runs, what the codec last got over.
+    /// Why the encoder failed. While it runs, what last went wrong in the codec. It stays once there
+    /// is output again.
     pub last_error: Option<CodecError>,
 }
 
@@ -478,7 +483,7 @@ impl Worker {
         on_status: &mut impl FnMut(EncoderStatus),
     ) -> Result<(), CodecError> {
         let mut pcm = vec![0.0; CHUNK_FRAMES * INPUT_CHANNELS];
-        on_status(self.status(EncoderState::Running, None));
+        on_status(self.running_status());
         let mut last_status = Instant::now();
         loop {
             if stop.load(Ordering::Acquire) {
@@ -495,7 +500,7 @@ impl Worker {
                 self.encode(&pcm[..count])?;
             }
             if last_status.elapsed() >= STATUS_INTERVAL {
-                on_status(self.status(EncoderState::Running, None));
+                on_status(self.running_status());
                 last_status = Instant::now();
             }
         }
@@ -625,7 +630,19 @@ impl Worker {
             last_error: of_this_file
                 .last_error
                 .or_else(|| self.setbacks.last_error.clone()),
+            // A new codec doesn't know that the one of the last file had trouble.
+            is_recovering: of_this_file.is_recovering
+                || (self.setbacks.is_recovering && self.file.bytes == 0),
         }
+    }
+
+    fn running_status(&self) -> EncoderStatus {
+        let state = if self.all_setbacks().is_recovering {
+            EncoderState::Recovering
+        } else {
+            EncoderState::Running
+        };
+        self.status(state, None)
     }
 
     fn status(&self, state: EncoderState, last_error: Option<CodecError>) -> EncoderStatus {

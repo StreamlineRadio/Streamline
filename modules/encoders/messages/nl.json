@@ -42,7 +42,7 @@
 	"encoders_failure_codec": "De encoder gaf een fout.",
 	"encoders_failure_aac_missing": "Het programma dat AAC maakt is er niet. Installeer Streamline opnieuw.",
 	"encoders_failure_aac_blocked": "Het systeem laat het programma dat AAC maakt niet starten. Controleer de virusscanner.",
-	"encoders_failure_aac_failed": "Het programma dat AAC maakt stopt steeds. De encoder is gestopt.",
+	"encoders_failure_aac_failed": "Het programma dat AAC maakt is gestopt. Er wordt opnieuw geprobeerd.",
 	"encoders_failure_file_missing": "De map of het bestand van de opname is er niet.",
 	"encoders_failure_file_not_writable": "Streamline mag de opname daar niet opslaan.",
 	"encoders_failure_disk_full": "De schijf van de opname is vol.",

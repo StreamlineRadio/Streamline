@@ -27,7 +27,7 @@ pub const AAC_CONTENT_TYPE: &str = "audio/aac";
 /// The audio in a frame of AAC-LC, in samples per channel.
 const FRAME: u64 = 1_024;
 
-/// How long to wait before each new start in a row. After the last one the codec gives up.
+/// How long to wait before each new start in a row. The last one is for all that come after it too.
 const RESTART_DELAYS: [Duration; 5] = [
     Duration::ZERO,
     Duration::from_secs(1),
@@ -61,8 +61,9 @@ pub(crate) fn aac_kbps(sample_rate: u32, channels: u16) -> Option<RangeInclusive
 }
 
 /// It starts the program with the first audio. When the program crashes or hangs, it starts a new
-/// one: at once, then after 1, 2, 4 and 8 seconds. After that, or when the program isn't there or
-/// may not start, the codec fails. [`Codec::setbacks`] has the audio that was lost.
+/// one: at once, then after 1, 2, 4 and 8 seconds, and every 8 seconds after that. The codec only
+/// fails when the program isn't there or may not start. [`Codec::setbacks`] has the audio that was
+/// lost, and says when nothing comes out.
 ///
 /// Every chunk of output is whole frames, also around a crash. ADTS has no start or end, so a stream
 /// or a file goes on with the frames of the next program, and what is lost is a gap in the sound.
@@ -74,28 +75,15 @@ pub struct AacCodec {
     running: Option<Running>,
     /// What the program that ended had written.
     frames: Vec<u8>,
-    restarts: Restarts,
+    /// Without running well in between.
+    crashes_in_a_row: usize,
     next_start: Instant,
     setbacks: Setbacks,
 }
 
-/// How often the program had to start again without running well in between.
-#[derive(Default)]
-struct Restarts {
-    in_a_row: usize,
-}
-
-impl Restarts {
-    /// How long to wait before the next start of a program that ran for `ran_for`, or `None` when it
-    /// has had all its chances.
-    fn delay_after(&mut self, ran_for: Duration) -> Option<Duration> {
-        if ran_for >= HEALTHY_AFTER {
-            self.in_a_row = 0;
-        }
-        let delay = RESTART_DELAYS.get(self.in_a_row).copied();
-        self.in_a_row += 1;
-        delay
-    }
+/// How long to wait before the next start after this many tries in a row.
+fn restart_delay(tries: usize) -> Duration {
+    RESTART_DELAYS[tries.min(RESTART_DELAYS.len() - 1)]
 }
 
 impl AacCodec {
@@ -123,7 +111,7 @@ impl AacCodec {
             bitrate_kbps,
             running: None,
             frames: Vec::new(),
-            restarts: Restarts::default(),
+            crashes_in_a_row: 0,
             next_start: Instant::now(),
             setbacks: Setbacks::default(),
         })
@@ -131,7 +119,17 @@ impl AacCodec {
 
     /// Lets go of a program that crashed or hangs.
     fn check(&mut self) -> Result<(), CodecError> {
-        match self.running.as_ref().and_then(Running::problem) {
+        let Some(running) = &self.running else {
+            return Ok(());
+        };
+        if self.crashes_in_a_row > 0 && running.started_at.elapsed() >= HEALTHY_AFTER {
+            tracing::info!(
+                crashes = self.crashes_in_a_row,
+                "the FFmpeg that encodes AAC has run well for a minute again"
+            );
+            self.crashes_in_a_row = 0;
+        }
+        match running.problem() {
             Some(error) => self.recover_from(error),
             None => Ok(()),
         }
@@ -145,30 +143,40 @@ impl AacCodec {
         Ok(())
     }
 
-    /// Plans the next start, or gives up.
+    /// Plans the next start, or fails when another try would give the same.
     fn recover_from(&mut self, error: AacError) -> Result<(), CodecError> {
-        let ran_for = self.running.take().map_or(Duration::ZERO, |running| {
-            self.let_go(&running);
-            running.started_at.elapsed()
-        });
-        let delay = match error {
-            // Another try gives the same.
-            AacError::Missing(_) | AacError::Blocked(_) => None,
-            AacError::Ended(_) | AacError::Hung => self.restarts.delay_after(ran_for),
-        };
-        let Some(delay) = delay else {
+        self.let_go();
+        if matches!(error, AacError::Missing(_) | AacError::Blocked(_)) {
             return Err(error.into());
-        };
-        tracing::warn!(%error, ?delay, "the AAC encoder goes on with a new FFmpeg");
-        self.next_start = Instant::now() + delay;
+        }
+        // Only once, because the tries can go on for hours.
+        if self.crashes_in_a_row == 0 {
+            tracing::warn!(%error, "the AAC encoder goes on with a new FFmpeg, and keeps trying");
+        }
+        self.next_start = Instant::now() + restart_delay(self.crashes_in_a_row);
+        self.crashes_in_a_row += 1;
         self.setbacks.last_error = Some(error.into());
+        self.setbacks.is_recovering = true;
         Ok(())
     }
 
+    fn take_frames(&mut self) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let mut frames = running.take_frames();
+        if !frames.is_empty() {
+            self.setbacks.is_recovering = false;
+        }
+        self.frames.append(&mut frames);
+    }
+
     /// Keeps what the program wrote, and counts what it didn't.
-    fn let_go(&mut self, running: &Running) {
-        self.frames.append(&mut running.take_frames());
-        self.setbacks.lost_frames += running.in_flight();
+    fn let_go(&mut self) {
+        self.take_frames();
+        if let Some(running) = self.running.take() {
+            self.setbacks.lost_frames += running.in_flight();
+        }
     }
 }
 
@@ -199,7 +207,7 @@ impl Codec for AacCodec {
         }
         if let Some(running) = &mut self.running {
             running.give(pcm, self.format.channels);
-            self.frames.append(&mut running.take_frames());
+            self.take_frames();
         } else {
             self.setbacks.lost_frames += (pcm.len() / self.format.channels) as u64;
         }
@@ -209,13 +217,13 @@ impl Codec for AacCodec {
 
     /// Never fails: everything but the last moment is there already.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError> {
-        if let Some(mut running) = self.running.take() {
-            if let Err(error) = running.finish(FINISH_LIMIT) {
-                tracing::warn!(%error, "the end of the AAC is missing");
-                self.setbacks.last_error = Some(error.into());
-            }
-            self.let_go(&running);
+        if let Some(running) = &mut self.running
+            && let Err(error) = running.finish(FINISH_LIMIT)
+        {
+            tracing::warn!(%error, "the end of the AAC is missing");
+            self.setbacks.last_error = Some(error.into());
         }
+        self.let_go();
         out.append(&mut self.frames);
         Ok(())
     }
@@ -227,34 +235,80 @@ impl Codec for AacCodec {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::{io, thread};
+
+    use streamline_test_ffmpeg::Fake;
+    use tokio::runtime::Runtime;
+
     use super::*;
 
-    const SECOND: Duration = Duration::from_secs(1);
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
 
-    #[test]
-    fn the_program_gets_five_more_chances() {
-        let mut restarts = Restarts::default();
-        let delays: Vec<_> = (0..7).map(|_| restarts.delay_after(SECOND)).collect();
-        let seconds = |seconds| Some(seconds * SECOND);
-        let expected = [
-            seconds(0),
-            seconds(1),
-            seconds(2),
-            seconds(4),
-            seconds(8),
-            None,
-            None,
-        ];
-        assert_eq!(delays, expected);
+    impl CapturedLogs {
+        fn lines(&self) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines().map(str::to_owned).collect()
+        }
+    }
+
+    impl io::Write for CapturedLogs {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
-    fn a_program_that_ran_for_a_minute_gets_all_its_chances_again() {
-        let mut restarts = Restarts::default();
-        for _ in 0..4 {
-            restarts.delay_after(59 * SECOND);
+    fn after_the_quick_tries_there_is_one_every_8_seconds() {
+        let delays: Vec<u64> = (0..8).map(|tries| restart_delay(tries).as_secs()).collect();
+        assert_eq!(delays, [0, 1, 2, 4, 8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn the_log_has_one_line_for_a_row_of_crashes_and_one_when_it_runs_well() {
+        let fake = Fake::new(&["crash-after 0", "crash-after 1", "crash-after 0", "encode"]);
+        let runtime = Runtime::new().unwrap();
+        let format = PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let program = AacProgram::at(fake.path());
+        let mut codec = AacCodec::new(128, format, program, runtime.handle().clone()).unwrap();
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while fake.starts().len() < 4 || codec.setbacks().is_recovering {
+            assert!(Instant::now() < deadline, "{:?}", codec.setbacks());
+            if codec.takes_audio().unwrap() {
+                codec.encode(&[0.0; 2 * 480], &mut Vec::new()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(restarts.delay_after(60 * SECOND), Some(Duration::ZERO));
-        assert_eq!(restarts.delay_after(SECOND), Some(SECOND));
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("something broke"), "{lines:#?}");
+
+        // As if a minute goes by.
+        codec.running.as_mut().unwrap().started_at -= HEALTHY_AFTER;
+        for _ in 0..3 {
+            codec.takes_audio().unwrap();
+        }
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[1].contains("INFO"), "{lines:#?}");
+        // The next crash is the first one in a row.
+        assert_eq!(codec.crashes_in_a_row, 0);
     }
 }

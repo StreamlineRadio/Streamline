@@ -46,6 +46,7 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "fla
 streamline-test-ffmpeg = { path = "../../dev/test-ffmpeg" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing-subscriber = "0.3"
 
 [lints]
 workspace = true

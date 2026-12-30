@@ -235,7 +235,8 @@ impl Encoders {
         match status {
             FileStatus::Writing(path) => {
                 tracing::info!(encoder_id, path = %path.display(), "recording to a file");
-                self.report(encoder_id, run, |view| {
+                self.report(encoder_id, run, |current| {
+                    let view = &mut current.status;
                     if view.state == EncoderRunState::Connecting {
                         view.state = EncoderRunState::Live;
                         view.has_been_live = true;
@@ -259,7 +260,9 @@ impl Encoders {
                 };
                 self.toasts
                     .raise(Toast::error(message_key).param("file", path));
-                self.report(encoder_id, run, |view| view.fail((&error).into()));
+                self.report(encoder_id, run, |current| {
+                    current.status.fail((&error).into())
+                });
                 let encoders = Arc::clone(self);
                 let encoder_id = encoder_id.to_owned();
                 self.runtime
@@ -480,6 +483,34 @@ mod tests {
         let after_the_crash = numbers.len() as u32 - 20;
         assert!(after_the_crash > 20);
         assert_eq!(numbers, Vec::from_iter((0..20).chain(0..after_the_crash)));
+    }
+
+    /// The tries come after 0, 1 and 2 seconds.
+    #[test]
+    fn an_aac_recording_stays_open_while_its_program_keeps_crashing() {
+        let ffmpeg = Fake::new(&["crash-after 20", "crash-after 0", "crash-after 0", "encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let folder = tempfile::tempdir().unwrap();
+
+        host.encoders
+            .start_recording(recording(folder.path(), RecordingFormat::Aac))
+            .unwrap();
+        wait_for_state(&host, "reconnecting");
+        let recovering = status(&host.store, "recording");
+        assert_eq!(recovering["lastError"], "aacFailed");
+        assert!(!host.on_air.is_on_air());
+        wait_for_state(&host, "live");
+        assert_eq!(status(&host.store, "recording")["lastError"], Value::Null);
+        assert_eq!(ffmpeg.starts().len(), 4);
+        host.encoders.stop("recording");
+
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        let frames = fake_frames(&fs::read(folder.path().join("show.aac")).unwrap());
+        let numbers: Vec<u32> = frames.iter().map(|frame| frame.number).collect();
+        let after_the_gap = numbers.len() as u32 - 20;
+        assert!(after_the_gap > 20);
+        assert_eq!(numbers, Vec::from_iter((0..20).chain(0..after_the_gap)));
+        assert_eq!(open_toasts(&host.store), json!([]));
     }
 
     /// Each of them holds its encoder up for a second.

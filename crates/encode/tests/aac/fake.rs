@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use streamline_encode::{
     AacCodec, AacError, AacProgram, Codec, CodecError, EncoderState, EncoderStatus, PcmFormat,
@@ -172,19 +172,74 @@ fn a_program_that_waits_for_audio_does_not_hang() {
     assert_eq!(fake.starts().len(), 1);
 }
 
+/// The tries come after 0, 1, 2, 4, 8 and 8 seconds.
 #[test]
-fn a_program_that_keeps_crashing_stops_the_encoder() {
-    let fake = Fake::new(&["crash-after 1"]);
+fn a_program_that_keeps_crashing_gets_another_try_until_it_works() {
+    const CRASHES: usize = 6;
+    let mut script = ["crash-after 0"; CRASHES + 1];
+    script[CRASHES] = "encode";
+    let fake = Fake::new(&script);
     let mut playing = Playing::start(&fake.path());
-    playing.play_until("it gives up", |playing| {
+    playing.play_until("the first crash", |playing| {
+        playing.state() == Some(EncoderState::Recovering)
+    });
+
+    let started_at = Instant::now();
+    playing.play_until("it works", |playing| {
+        let is_recovering = playing.state() == Some(EncoderState::Recovering);
+        assert!(
+            is_recovering || !playing.bytes.is_empty(),
+            "{:?}",
+            playing.status
+        );
+        !is_recovering
+    });
+    let took = started_at.elapsed();
+    assert!(took > 22 * SECOND, "{took:?}");
+    assert_eq!(playing.state(), Some(EncoderState::Running));
+    let starts = fake.starts();
+    assert_eq!(starts.len(), CRASHES + 1);
+    assert_eq!(starts.iter().filter(|start| start.is_running()).count(), 1);
+
+    let stopped = playing.stop();
+    assert!(matches!(aac_error(&stopped.status), AacError::Ended(_)));
+    assert_eq!(numbers(&stopped.bytes)[..3], [0, 1, 2]);
+}
+
+#[test]
+fn a_stop_does_not_wait_for_the_next_try() {
+    let fake = Fake::new(&["crash-after 0"]);
+    let mut playing = Playing::start(&fake.path());
+    // Now it waits for 4 seconds.
+    playing.play_until("the fourth start", |_| fake.starts().len() == 4);
+    playing.play_for(SECOND);
+
+    let stopped = playing.stop();
+
+    assert!(stopped.took < SECOND, "{:?}", stopped.took);
+    assert_eq!(stopped.status.state, EncoderState::Stopped);
+    assert_eq!(fake.starts().len(), 4);
+    let lost_seconds = stopped.status.dropouts.pcm as f64 / 48_000.0;
+    let played_seconds = stopped.frames_in as f64 / 48_000.0;
+    assert_eq!(lost_seconds, played_seconds, "all of it is counted");
+}
+
+#[test]
+fn a_program_that_is_gone_after_a_crash_stops_the_encoder() {
+    let fake = Fake::new(&["crash-after 0"]);
+    let mut playing = Playing::start(&fake.path());
+    playing.play_until("the first crash", |playing| {
+        playing.state() == Some(EncoderState::Recovering)
+    });
+
+    // Windows refuses it while the program runs.
+    playing.play_until("it is gone", |_| fs::remove_file(fake.path()).is_ok());
+    playing.play_until("the encoder stops", |playing| {
         playing.state() == Some(EncoderState::Failed)
     });
 
-    assert!(matches!(
-        aac_error(playing.status.as_ref().unwrap()),
-        AacError::Ended(_)
-    ));
-    assert_eq!(fake.starts().len(), 6, "once, and 5 times again");
+    let status = playing.status.as_ref().unwrap();
+    assert_eq!(aac_error(status), &AacError::Missing(fake.path()));
 }
 
 #[test]

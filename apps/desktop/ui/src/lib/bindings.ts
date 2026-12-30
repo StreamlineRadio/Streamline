@@ -102,11 +102,12 @@ export const commands = {
 	 */
 	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout_Serialize | null>("layout_active", undefined, options),
 	/**
-	 * Saves the layout and replaces its module windows. An active layout becomes the active one.
+	 * Saves the layout and replaces its module windows, and its routing when there is one in
+	 * `layout`. An active layout becomes the active one.
 	 * The modules and the decks follow the layout that is active then, also after a failed save, which
 	 * can leave either layout active.
 	 */
-	layoutSave: (layout: Layout_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
+	layoutSave: (layout: LayoutToSave_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
 	 * Adds an empty window of a module to the active layout, in front of the others, and returns it.
 	 * The module or the deck of it runs by then, or says in its window why not.
@@ -890,6 +891,41 @@ export type LayoutSummary = {
 	isActive: boolean,
 	createdAt: number,
 	updatedAt: number,
+};
+
+/**  A layout as the webview saves it. */
+export type LayoutToSave = LayoutToSave_Serialize | LayoutToSave_Deserialize;
+
+/**  A layout as the webview saves it. */
+export type LayoutToSave_Deserialize = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+	instances: ModuleInstance[],
+	/**
+	 *  Replaces the stored one. Left out, the layout keeps the one it has, so a caller that knows
+	 *  nothing of it can't undo the connections by hand. A new layout then gets the connections
+	 *  that the app makes.
+	 */
+	routing?: Routing_Deserialize | null,
+};
+
+/**  A layout as the webview saves it. */
+export type LayoutToSave_Serialize = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+	instances: ModuleInstance[],
+	/**
+	 *  Replaces the stored one. Left out, the layout keeps the one it has, so a caller that knows
+	 *  nothing of it can't undo the connections by hand. A new layout then gets the connections
+	 *  that the app makes.
+	 */
+	routing: Routing_Serialize | null,
 };
 
 /**

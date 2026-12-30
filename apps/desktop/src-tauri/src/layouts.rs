@@ -4,9 +4,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde::Deserialize;
+use specta::Type;
+use specta_typescript::Number;
 use streamline_core::layouts::{
     InstancePatch, Layout, LayoutError, LayoutSummary, Layouts, ModuleInstance, WindowPlace,
 };
+use streamline_core::routing::Routing;
 use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
 use streamline_plugin_host::ModuleLifecycle;
 use tauri::{AppHandle, Manager, Runtime, State, Webview};
@@ -14,6 +18,45 @@ use tauri::{AppHandle, Manager, Runtime, State, Webview};
 use crate::first_run;
 use crate::module_switches::{self, ModuleSwitches};
 use crate::ui_messages;
+
+/// A layout as the webview saves it.
+#[derive(Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutToSave {
+    id: String,
+    name: String,
+    is_active: bool,
+    #[specta(type = Number)]
+    created_at: i64,
+    #[specta(type = Number)]
+    updated_at: i64,
+    instances: Vec<ModuleInstance>,
+    /// Replaces the stored one. Left out, the layout keeps the one it has, so a caller that knows
+    /// nothing of it can't undo the connections by hand. A new layout then gets the connections
+    /// that the app makes.
+    routing: Option<Routing>,
+}
+
+impl LayoutToSave {
+    fn save(self, layouts: &Layouts) -> Result<(), LayoutError> {
+        let routing = match self.routing {
+            Some(routing) => routing,
+            None => layouts
+                .load(&self.id)?
+                .map(|stored| stored.routing)
+                .unwrap_or_default(),
+        };
+        layouts.save(Layout {
+            id: self.id,
+            name: self.name,
+            is_active: self.is_active,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            instances: self.instances,
+            routing,
+        })
+    }
+}
 
 #[tauri::command]
 pub async fn layout_list(layouts: State<'_, Layouts>) -> Result<Vec<LayoutSummary>, LayoutError> {
@@ -38,7 +81,8 @@ pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
     webview.state::<Layouts>().active()
 }
 
-/// Saves the layout and replaces its module windows. An active layout becomes the active one.
+/// Saves the layout and replaces its module windows, and its routing when there is one in
+/// `layout`. An active layout becomes the active one.
 /// The modules and the decks follow the layout that is active then, also after a failed save, which
 /// can leave either layout active.
 #[tauri::command]
@@ -46,12 +90,12 @@ pub async fn layout_save<R: Runtime>(
     app: AppHandle<R>,
     layouts: State<'_, Layouts>,
     switches: State<'_, Arc<ModuleSwitches>>,
-    layout: Layout,
+    layout: LayoutToSave,
 ) -> Result<(), LayoutError> {
     let layouts = layouts.inner().clone();
     let switches = Arc::clone(&switches);
     blocking(move || {
-        let saved = layouts.save(layout);
+        let saved = layout.save(&layouts);
         switches.follow_layout(&app);
         saved
     })
@@ -318,21 +362,51 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_without_its_routing_is_not_saved_so_the_connections_by_hand_stay() {
-        let Fixture { window, .. } = fixture();
-        let load = || invoke(&window, "layout_load", json!({"layoutId": "main"}));
-        let mut layout = deck_layout(true);
-        layout["routing"]["manualPorts"] = json!([{"node": "deck-a", "port": "out"}]);
-        invoke(&window, "layout_save", json!({"layout": layout}));
-        assert_eq!(load()["routing"]["edges"], json!([]));
+    fn a_layout_that_is_saved_without_a_routing_keeps_the_one_that_is_stored() {
+        for is_active in [true, false] {
+            let Fixture { window, .. } = fixture();
+            let save = |layout: &Value| {
+                let saved = invoke(&window, "layout_save", json!({"layout": layout}));
+                assert_eq!(saved, Value::Null);
+            };
+            let routing = || {
+                let loaded = invoke(&window, "layout_load", json!({"layoutId": "main"}));
+                assert_eq!(loaded["name"], "Main");
+                let edges = loaded["routing"]["edges"].as_array().unwrap().iter();
+                let targets = edges.map(|edge| edge["to"]["node"].as_str().unwrap().to_owned());
+                let manual_ports = loaded["routing"]["manualPorts"].as_array().unwrap().len();
+                (targets.collect::<Vec<_>>(), manual_ports)
+            };
+            let of_the_app = (
+                ["host:master", "host:monitor"].map(str::to_owned).to_vec(),
+                0,
+            );
+            let mut left_out = deck_layout(is_active);
+            left_out.as_object_mut().unwrap().remove("routing");
+            let by_hand = |target: &str| {
+                let out = json!({"node": "deck-a", "port": "out"});
+                let mut layout = deck_layout(is_active);
+                layout["routing"]["edges"] = json!([{
+                    "from": out, "to": {"node": target, "port": "in"},
+                    "origin": "manual", "targetKind": "input"
+                }]);
+                layout["routing"]["manualPorts"] = json!([out]);
+                layout
+            };
 
-        layout["name"] = json!("Other");
-        layout.as_object_mut().unwrap().remove("routing");
-        let refused = invoke(&window, "layout_save", json!({"layout": layout}));
+            save(&left_out);
+            assert_eq!(routing(), of_the_app, "a new layout");
 
-        assert!(refused.as_str().unwrap().contains("routing"), "{refused}");
-        assert_eq!(load()["name"], "Main");
-        assert_eq!(load()["routing"]["edges"], json!([]));
+            save(&by_hand("host:monitor"));
+            save(&left_out);
+            assert_eq!(routing(), (vec!["host:monitor".to_owned()], 1));
+
+            save(&by_hand("host:master"));
+            assert_eq!(routing(), (vec!["host:master".to_owned()], 1));
+
+            save(&deck_layout(is_active));
+            assert_eq!(routing(), of_the_app, "an empty one");
+        }
     }
 
     #[test]

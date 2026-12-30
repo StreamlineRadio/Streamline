@@ -49,7 +49,9 @@ describe('the audio clock in Settings', { skip: !hasSoundServer }, () => {
 	const waitForOffer = (isThere: boolean) =>
 		waitUntil(`the output to be ${isThere ? 'there' : 'missing'}`, async () => {
 			const { devices } = await stateOf('streamline:audio-clock@1');
-			assert.deepEqual(devices, [{ id: OUTPUT_ID, name: OUTPUT_NAME, isInput: false, isThere }]);
+			assert.deepEqual(devices, [
+				{ id: OUTPUT_ID, name: OUTPUT_NAME, isInput: false, isThere, isPluggedIn: isThere }
+			]);
 			return true;
 		});
 
@@ -132,7 +134,10 @@ describe('the audio clock in Settings', { skip: !hasSoundServer }, () => {
 				SHELL_TIMEOUT_MS
 			);
 			await ignoreFocusLossOfTheSystem(app);
-			assert.deepEqual((await readStats(app.inspect)).engine.outputDevices, [OUTPUT_ID]);
+			await waitUntil('the output of the sound server', async () => {
+				assert.deepEqual((await readStats(app.inspect)).engine.outputDevices, [OUTPUT_ID]);
+				return true;
+			});
 		},
 		{ timeout: 120_000 }
 	);

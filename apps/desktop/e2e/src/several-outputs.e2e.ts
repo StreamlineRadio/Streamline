@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
@@ -11,6 +12,8 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
+/** Longer than the app takes to open a device. */
+const OPEN_MS = 1_000;
 const FIRST = 'output-first';
 const SECOND = 'output-second';
 const HEADPHONES = 'streamline-e2e-headphones';
@@ -108,6 +111,22 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 		await app.ui.typeInFocused(KEYS.escape);
 		await app.ui.typeInFocused(KEYS.escape);
 		return clocks;
+	};
+
+	/** Closes a window that is the only one on this device, so it asks first. */
+	const closeOnlyWindowOn = async (device: string, windowId: string) => {
+		const buttons = `${dialogsOf(windowId)} button`;
+		await app.ui.click(`[data-window-id="${windowId}"] button[title="Close window"]`);
+		await waitUntil('the question', () => hasFocus(buttons));
+		await dialogsArePlaced(app.ui);
+		const warning = await app.ui.text(`${dialogsOf(windowId)} [role="alert"]`);
+		assert.match(warning, new RegExp(`only window that plays on ${device}\\.`));
+		await app.ui.executeScript(
+			`const buttons = [...document.querySelectorAll(arguments[0])];
+			buttons.find((button) => button.textContent.trim() === 'Close window').click();
+			return null;`,
+			buttons
+		);
 	};
 
 	before(
@@ -228,17 +247,7 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 		await waitForOpenDevices(SPEAKERS_ID, HEADPHONES_ID);
 		await waitForView(SECOND, { picked: HEADPHONES });
 
-		await app.ui.click(`[data-window-id="${SECOND}"] button[title="Close window"]`);
-		await waitUntil('the question', () => hasFocus(`${dialogsOf(SECOND)} button`));
-		await dialogsArePlaced(app.ui);
-		const warning = await app.ui.text(`${dialogsOf(SECOND)} [role="alert"]`);
-		assert.match(warning, new RegExp(`only window that plays on ${HEADPHONES}\\.`));
-		await app.ui.executeScript(
-			`const buttons = [...document.querySelectorAll(arguments[0])];
-			buttons.find((button) => button.textContent.trim() === 'Close window').click();
-			return null;`,
-			`${dialogsOf(SECOND)} button`
-		);
+		await closeOnlyWindowOn(HEADPHONES, SECOND);
 
 		await waitForOpenDevices(SPEAKERS_ID);
 		await waitForView(FIRST, { picked: `${OUTPUT_NAME} (default)`, status: '' });
@@ -247,5 +256,29 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 			(entry) => isRecord(entry) && entry.interface === 'streamline:local-output@1'
 		);
 		assert.equal(outputs.length, 1);
+	});
+
+	it('that wait for a device stay silent when the one that plays closes', async () => {
+		const added = await rpc('layout_add_instance', {
+			moduleId: 'streamline.local-output',
+			place: { x: 460, y: 40, width: 420, height: 160 }
+		});
+		assert.ok(isRecord(added) && typeof added.id === 'string');
+		await app.ui.reload();
+		await waitUntil(
+			'the new window',
+			async () => (await windowView(added.id as string)).status,
+			SHELL_TIMEOUT_MS
+		);
+
+		await closeOnlyWindowOn(OUTPUT_NAME, FIRST);
+
+		await waitForOpenDevices();
+		await sleep(OPEN_MS);
+		assert.deepEqual(await openDevices(), []);
+		await waitForView(added.id, {
+			picked: 'No output device',
+			status: 'Pick a device to play on. The stream keeps going.'
+		});
 	});
 });

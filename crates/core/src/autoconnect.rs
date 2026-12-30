@@ -18,6 +18,9 @@ use crate::routing::{
     built_in_ports, comes_after,
 };
 
+const MASTER: NodeId = NodeId::Host(HostNode::Master);
+const MONITOR: NodeId = NodeId::Host(HostNode::Monitor);
+
 /// The plugins, as far as the routing goes by them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plugins {
@@ -102,6 +105,8 @@ pub enum WaitingReason {
     Taken,
     /// The sound would go round.
     Loop,
+    /// The monitor would go to the master. Only the user does that.
+    MonitorToMaster,
 }
 
 /// The ports that ask for more than they have now.
@@ -146,19 +151,29 @@ pub(crate) fn connect(
             .filter(|port| matches!(port.node, NodeId::Module(_)))
             .collect(),
         connections: Connections::default(),
+        user_sends_monitor_to_master: false,
     };
     for edge in &routing.edges {
         connector.connections.add(edge.clone());
     }
+    connector.user_sends_monitor_to_master = connector.connections.leads_to(&MONITOR, &MASTER);
     let is_unknown = |node: &NodeId| {
         let mut modules = modules.iter();
         modules.any(|module| module.node == *node && module.ports.is_none())
     };
-    for edge in earlier {
-        if is_unknown(&edge.from.node) || is_unknown(&edge.to.node) {
-            // One that can't stay is gone.
-            let _ = connector.make(edge.clone());
-        }
+    let of_unknown = earlier
+        .iter()
+        .filter(|edge| is_unknown(&edge.from.node) || is_unknown(&edge.to.node));
+    let mut of_unknown: Vec<&Edge> = of_unknown.collect();
+    // In the order of the layout: when not all can stay, the order they were stored in doesn't decide.
+    let place = |end: &Endpoint| {
+        let place = modules.iter().position(|module| module.node == end.node);
+        (place.ok_or_else(|| end.node.to_string()), end.port.clone())
+    };
+    of_unknown.sort_by_cached_key(|edge| (place(&edge.from), place(&edge.to)));
+    for edge in of_unknown {
+        // One that can't stay is gone.
+        let _ = connector.make(edge.clone());
     }
     let ports = connector.connect_all();
     (connector.connections.edges, ports)
@@ -318,6 +333,8 @@ struct Connector<'a> {
     /// Those of modules. A node of the app takes any connection.
     manual_ports: HashSet<&'a Endpoint>,
     connections: Connections,
+    /// By hand alone. Only then the app may do it too.
+    user_sends_monitor_to_master: bool,
 }
 
 impl Connector<'_> {
@@ -429,8 +446,8 @@ impl Connector<'_> {
             }
             match self.make(edge.clone()) {
                 Ok(()) => return Ok(edge),
-                Err(WaitingReason::Loop) => reason = WaitingReason::Loop,
-                Err(_) => {}
+                Err(WaitingReason::Taken) => {}
+                Err(other) => reason = other,
             }
         }
         Err(reason)
@@ -486,7 +503,9 @@ impl Connector<'_> {
         self.manual_ports.contains(end) || self.connections.in_use.contains(end)
     }
 
-    /// Adds the connection, unless a port of it is one that the user connected or it makes a loop.
+    /// Adds the connection, unless a port of it is one that the user connected, or it makes a loop or
+    /// takes the monitor to the master. An output that names nothing goes to the monitor, and may never
+    /// be on the stream because of a plugin that listens there.
     fn make(&mut self, edge: Edge) -> Result<(), WaitingReason> {
         if [&edge.from, &edge.to]
             .iter()
@@ -496,6 +515,12 @@ impl Connector<'_> {
         }
         if self.connections.makes_loop(&edge) {
             return Err(WaitingReason::Loop);
+        }
+        if !self.user_sends_monitor_to_master
+            && self.connections.leads_to(&MONITOR, &edge.from.node)
+            && self.connections.leads_to(&edge.to.node, &MASTER)
+        {
+            return Err(WaitingReason::MonitorToMaster);
         }
         self.connections.add(edge);
         Ok(())
@@ -537,9 +562,14 @@ impl Connections {
         self.ends.contains(&(edge.from.clone(), edge.to.clone()))
     }
 
-    /// Everything that goes into a node counts as coming out of it again.
     fn makes_loop(&self, edge: &Edge) -> bool {
-        comes_after(vec![&edge.to.node], &edge.from.node, |node| {
+        self.leads_to(&edge.to.node, &edge.from.node)
+    }
+
+    /// Whether what goes into the node gets to the target, or the node is the target. Everything that
+    /// goes into a node counts as coming out of it again.
+    fn leads_to(&self, node: &NodeId, target: &NodeId) -> bool {
+        comes_after(vec![node], target, |node| {
             self.after.get(node).into_iter().flatten().collect()
         })
     }
@@ -628,9 +658,25 @@ mod tests {
             });
         }
 
+        /// The user connects both ports, and so the app leaves them alone.
+        fn take_over(&mut self, from: &str, to: &str) {
+            self.by_hand(from, to);
+            let ports = [port(from, OUT), port(to, IN)];
+            let of_modules = |port: &Endpoint| matches!(port.node, NodeId::Module(_));
+            let ports = ports.into_iter().filter(of_modules);
+            self.routing.manual_ports.extend(ports);
+        }
+
         fn settle(&mut self) -> Vec<AutomaticPort> {
             let ports = self.routing.settle(&self.windows, &self.plugins);
             assert_eq!(self.routing.check(), Ok(()));
+            let edges = self.routing.edges.iter();
+            let (by_hand, by_app): (Vec<&Edge>, Vec<&Edge>) =
+                edges.partition(|edge| edge.origin == Origin::Manual);
+            if !monitor_leads_to_master(&by_hand) {
+                let everything = [by_hand, by_app].concat();
+                assert!(!monitor_leads_to_master(&everything), "{everything:?}");
+            }
             ports
         }
 
@@ -653,6 +699,11 @@ mod tests {
             });
             texts.collect()
         }
+    }
+
+    fn monitor_leads_to_master(edges: &[&Edge]) -> bool {
+        let [monitor, master] = [HostNode::Monitor, HostNode::Master].map(NodeId::Host);
+        leads_to(&monitor, &master, edges)
     }
 
     fn plugin(kind: &str, implements: &str, ports: &str) -> PluginPorts {
@@ -1144,19 +1195,177 @@ mod tests {
     }
 
     /// The sound is in the monitor before the button is down. The engine goes by this when it keeps
-    /// that away from the master.
+    /// that away from the master, also when the user makes the path.
     #[test]
     fn a_plugin_between_the_monitor_and_the_master_leads_a_microphone_to_the_stream() {
-        let ports = "name = \"in\"; type = \"input\"; connect = \"host:monitor\"\n".to_owned()
-            + &out("\"host:master\"");
+        let ports = PLAIN_IN.to_owned() + PLAIN_OUT;
         let mut studio =
             Studio::new(&[("mic", MICROPHONE_MODULE_ID), ("fx", MIXER)]).with(MIXER, &ports);
+        studio.take_over("host:monitor", "fx");
+        studio.take_over("fx", "host:master");
         studio.settle();
 
         let edges: Vec<&Edge> = studio.routing.edges.iter().collect();
         let of_dj = edges.iter().find(|edge| edge.from.port == SELF_MONITOR);
         let master = NodeId::Host(HostNode::Master);
         assert!(leads_to(&of_dj.unwrap().to.node, &master, &edges));
+    }
+
+    const TAP: &str = "com.alice.tap";
+    const HEARS_THE_MONITOR: &str = "name = \"in\"; type = \"input\"; connect = \"host:monitor\"\n";
+
+    /// Jingles that name nothing, and a plugin that sends what the user hears to the streams.
+    fn with_a_tap(windows: &[(&str, &str)]) -> Studio {
+        let tap = HEARS_THE_MONITOR.to_owned() + &out("\"host:master\"");
+        Studio::new(windows)
+            .with(JINGLES, PLAIN_OUT)
+            .with(TAP, &tap)
+    }
+
+    #[test]
+    fn an_output_that_names_nothing_does_not_get_to_the_master_through_a_plugin() {
+        for windows in [
+            [("tap", TAP), ("jingles", JINGLES)],
+            [("jingles", JINGLES), ("tap", TAP)],
+        ] {
+            let mut studio = with_a_tap(&windows);
+            studio.assert_connected(&["host:monitor → tap", "jingles → host:monitor"]);
+            assert_eq!(
+                studio.waiting(),
+                ["tap: host:master MonitorToMaster", "tap: host:monitor Loop"]
+            );
+        }
+
+        // The port that comes last in the manifest is the one that waits.
+        let out_first = out("\"host:master\"") + HEARS_THE_MONITOR;
+        let mut studio = with_a_tap(&[("tap", TAP), ("jingles", JINGLES)]).with(TAP, &out_first);
+        studio.assert_connected(&["tap → host:master", "jingles → host:monitor"]);
+        assert_eq!(studio.waiting(), ["tap: host:monitor MonitorToMaster"]);
+    }
+
+    #[test]
+    fn a_chain_of_plugins_and_a_bus_does_not_take_the_monitor_to_the_master() {
+        const SENDER: &str = "com.alice.sender";
+        const LISTENER: &str = "com.alice.listener";
+        let to_bus = HEARS_THE_MONITOR.to_owned() + &out("\"bus:cue\"");
+        let from_bus = "name = \"in\"; type = \"input\"; connect = \"bus:cue\"\n".to_owned()
+            + &out("\"host:master\"");
+        let chain = |windows| {
+            let mut studio = Studio::new(windows)
+                .with(SENDER, &to_bus)
+                .with(LISTENER, &from_bus);
+            studio.routing.buses = vec!["cue".parse().unwrap()];
+            studio
+        };
+
+        let mut studio = chain(&[("sender", SENDER), ("listener", LISTENER)]);
+        studio.assert_connected(&[
+            "host:monitor → sender",
+            "sender → bus:cue",
+            "bus:cue → listener",
+        ]);
+        assert_eq!(
+            studio.waiting(),
+            [
+                "listener: host:master MonitorToMaster",
+                "listener: host:monitor Loop"
+            ]
+        );
+
+        let mut studio = chain(&[("listener", LISTENER), ("sender", SENDER)]);
+        studio.assert_connected(&[
+            "bus:cue → listener",
+            "listener → host:master",
+            "host:monitor → sender",
+        ]);
+        assert_eq!(
+            studio.waiting(),
+            [
+                "sender: bus:cue MonitorToMaster",
+                "sender: host:monitor Loop"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_falls_back_to_the_monitor_when_a_mixer_closes_does_not_get_to_the_master() {
+        let mut studio = naming_the_mixer();
+        let tap = HEARS_THE_MONITOR.to_owned() + &out("\"host:master\"");
+        studio.read(TAP, plugin("window", "[]", &tap));
+        studio.open("mixer", MIXER);
+        studio.open("tap", TAP);
+        studio.assert_connected(&[
+            "jingles → mixer",
+            "mixer → host:master",
+            "host:monitor → tap",
+        ]);
+
+        studio.close("mixer");
+
+        studio.assert_connected(&["host:monitor → tap", "jingles → host:monitor"]);
+    }
+
+    #[test]
+    fn a_free_port_that_would_take_the_monitor_to_the_master_is_passed_over() {
+        let sends = HEARS_THE_MONITOR.to_owned() + &out("\"com.alice.mixer?free\"");
+        let mut studio = Studio::new(&[("mixer", MIXER), ("tap", TAP), ("spare", MIXER)])
+            .with(MIXER, &(PLAIN_IN.to_owned() + PLAIN_OUT))
+            .with(TAP, &sends);
+        studio.take_over("mixer", "host:master");
+        studio.routing.manual_ports.push(port("spare", OUT));
+
+        studio.assert_connected(&["mixer → host:master", "host:monitor → tap", "tap → spare"]);
+    }
+
+    #[test]
+    fn only_the_user_takes_the_monitor_to_the_master() {
+        // One half by hand: the app doesn't make the other half.
+        for (from, to, waiting) in [
+            (
+                "tap",
+                "host:master",
+                &["tap: host:monitor MonitorToMaster"][..],
+            ),
+            (
+                "host:monitor",
+                "tap",
+                &["tap: host:master MonitorToMaster", "tap: host:monitor Loop"],
+            ),
+        ] {
+            let mut studio = with_a_tap(&[("jingles", JINGLES), ("tap", TAP)]);
+            studio.take_over(from, to);
+            let by_hand = format!("{from} → {to}");
+            studio.assert_connected(&[&by_hand, "jingles → host:monitor"]);
+            assert_eq!(studio.waiting(), waiting);
+        }
+
+        // All of it by hand: the others are connected as they ask.
+        let mut studio = with_a_tap(&[("jingles", JINGLES), ("tap", TAP), ("second", TAP)]);
+        studio.take_over("host:monitor", "tap");
+        studio.take_over("tap", "host:master");
+        studio.assert_connected(&[
+            "host:monitor → tap",
+            "tap → host:master",
+            "host:monitor → second",
+            "second → host:master",
+            "jingles → host:monitor",
+        ]);
+        assert_eq!(studio.waiting(), [""; 0]);
+    }
+
+    #[test]
+    fn a_module_that_nobody_knows_does_not_keep_the_monitor_on_the_master_either() {
+        let edges = ["host:monitor → tap", "tap → host:master", "other → tap"];
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [2, 0, 1]] {
+            let mut studio = Studio::new(&[("tap", TAP), ("other", TAP)]);
+            for index in order {
+                let (from, to) = edges[index].split_once(" → ").unwrap();
+                studio.by_hand(from, to);
+                studio.routing.edges.last_mut().unwrap().origin = Origin::Auto;
+            }
+
+            studio.assert_connected(&["tap → host:master", "other → tap"]);
+        }
     }
 
     #[test]
@@ -1231,11 +1440,13 @@ mod tests {
 
     fn random_plugin(dice: &mut Dice) -> PluginPorts {
         let mut ports = String::new();
-        for index in 0..dice.below(5) {
+        for index in 0..dice.below(6) {
             let (name, kind) =
                 *dice.pick(&[("in", "input"), ("out", "output"), ("sc", "sidechain")]);
-            let connect = match dice.below(3) {
+            let connect = match dice.below(5) {
                 0 => String::new(),
+                // Often enough for a path from the monitor to the master.
+                1 | 2 => format!("; connect = {}", dice.pick(&RULES[..3])),
                 _ => format!("; connect = {}", dice.pick(&RULES)),
             };
             ports += &format!("name = \"{name}.p{index}\"; type = \"{kind}\"{connect}\n");
@@ -1290,6 +1501,7 @@ mod tests {
     fn whatever_order_things_come_in_the_connections_are_the_same() {
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
         let mut count = 0;
+        let mut kept_off_the_master = 0;
         for round in 0..400 {
             let mut at_once = random_studio(&mut dice);
             let by_hand = at_once.routing.clone();
@@ -1297,6 +1509,10 @@ mod tests {
             count += ports
                 .iter()
                 .filter(|port| !port.connected_to.is_empty())
+                .count();
+            let reasons = ports.iter().flat_map(|port| &port.waits_for);
+            kept_off_the_master += reasons
+                .filter(|it| it.reason == WaitingReason::MonitorToMaster)
                 .count();
 
             // The windows open in any order, each at its place in the layout, some that don't stay come
@@ -1339,6 +1555,10 @@ mod tests {
             assert_eq!(one_by_one.routing, at_once.routing, "round {round}");
         }
         assert!(count > 1_000, "{count} ports had a connection");
+        assert!(
+            kept_off_the_master > 25,
+            "{kept_off_the_master} ports waited"
+        );
     }
 
     #[test]

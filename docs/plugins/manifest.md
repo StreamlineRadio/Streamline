@@ -149,6 +149,22 @@ What happens when a target isn't there:
 
 A target also counts as not there when the user connected that port of the other module by hand, or when the connection would make a loop.
 
+The app never connects the monitor to the master, also not through your module. An output that names nothing goes to `host:monitor`, so a module that listens there and plays on `host:master` would put it on the stream. Of the connections on such a path the last one waits. The order is that of the windows in the layout, and then that of the ports in the manifest. Only the user can make the whole path, by hand. For a module with these two ports it is the output that waits:
+
+```toml
+[[ports]]
+name = "in"
+label = "Monitor"
+type = "input"
+connect = "host:monitor"
+
+[[ports]]
+name = "out"
+label = "Sound"
+type = "output"
+connect = "host:master"
+```
+
 A module without a window counts as being in every layout for as long as it is installed.
 
 At most 50 targets fit in a list. When a target can't be read, or a list is empty or has the same target twice, the plugin isn't installed and the user sees what is wrong with it.

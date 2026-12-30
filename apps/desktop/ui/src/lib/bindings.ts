@@ -1789,7 +1789,9 @@ export type WaitingReason =
 /**  The user connected it by hand, or `?free` finds none without a connection. */
 "taken" | 
 /**  The sound would go round. */
-"loop";
+"loop" | 
+/**  The monitor would go to the master. Only the user does that. */
+"monitorToMaster";
 
 export type WaitingTarget = {
 	/**  As the manifest has it, such as `com.alice.mixer`. */

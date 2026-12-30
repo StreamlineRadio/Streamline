@@ -372,7 +372,8 @@ fn run_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> (ByteReader, Dropouts
                 .seconds_encoded
                 < frames as f64 / 48_000.0
             {}
-            encoder.start_stream(title(&index.to_string()));
+            let stream_starter = reader.stream_starter();
+            stream_starter.start_stream(title(&index.to_string()));
         }
         writer.push(part);
     }

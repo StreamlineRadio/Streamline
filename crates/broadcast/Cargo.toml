@@ -23,6 +23,7 @@ streamline-audio = { path = "../audio" }
 streamline-core = { path = "../core" }
 streamline-db = { path = "../db" }
 streamline-encode = { path = "../encode" }
+streamline-plugin-api = { path = "../plugin-api" }
 streamline-stream = { path = "../stream" }
 tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

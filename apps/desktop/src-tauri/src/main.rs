@@ -55,6 +55,7 @@ use streamline_audio::device_watch::DeviceWatch;
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::audio::{self, RunningEngine};
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::now_playing;
 #[cfg(debug_assertions)]
 use streamline_broadcast::slow_sink::SlowSink;
 use streamline_core::dialogs::Dialogs;
@@ -290,6 +291,7 @@ fn main() {
         "library changes of modules",
         move || library_desk.close(),
     );
+    let titles = now_playing::follow(&lifecycle, &store, layouts.clone(), runtime.handle());
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -300,7 +302,8 @@ fn main() {
             Arc::clone(&on_air),
             Arc::clone(&store),
             runtime.handle().clone(),
-        ),
+        )
+        .with_titles(titles),
     );
     let module_switches = Arc::new(ModuleSwitches::new(
         Arc::clone(&module_lifecycle),

@@ -15,6 +15,15 @@ pub struct StreamTags {
 }
 
 impl StreamTags {
+    /// The tags as listeners get them, see [`tag_text`]. One without text is `None`.
+    pub fn cleaned(&self) -> Self {
+        let [title, artist] = [&self.title, &self.artist].map(|tag| {
+            let text = tag_text(tag.as_deref().unwrap_or_default());
+            (!text.is_empty()).then_some(text)
+        });
+        Self { title, artist }
+    }
+
     /// The one line that a stream without tags of its own has for them, like MP3: "Artist - Title",
     /// or what there is of the two. Cleaned and cut like [`tag_text`] does.
     pub fn line(&self) -> String {
@@ -30,10 +39,10 @@ impl StreamTags {
 
     /// The names and values of the comments. A tag without text gets none.
     pub(crate) fn comments(&self) -> impl Iterator<Item = (&'static str, String)> {
-        [("TITLE", &self.title), ("ARTIST", &self.artist)]
+        let Self { title, artist } = self.cleaned();
+        [("TITLE", title), ("ARTIST", artist)]
             .into_iter()
-            .map(|(name, value)| (name, tag_text(value.as_deref().unwrap_or_default())))
-            .filter(|(_, value)| !value.is_empty())
+            .filter_map(|(name, value)| Some((name, value?)))
     }
 }
 
@@ -82,6 +91,26 @@ mod tests {
             };
             assert_eq!(tags.line(), line);
         }
+    }
+
+    #[test]
+    fn cleaned_tags_are_the_same_when_listeners_see_no_difference() {
+        let tags = |artist: &str, title: &str| StreamTags {
+            artist: Some(artist.to_owned()),
+            title: Some(title.to_owned()),
+        };
+        let title_only = StreamTags {
+            title: Some("Title".to_owned()),
+            artist: None,
+        };
+
+        assert_eq!(tags("", " Title\n").cleaned(), title_only);
+        assert_eq!(title_only.cleaned(), title_only);
+        assert_eq!(
+            tags("Artist", &"t".repeat(300)).cleaned(),
+            tags("Artist", &"t".repeat(256))
+        );
+        assert_eq!(tags(" ", "\r\n").cleaned(), StreamTags::default());
     }
 
     #[test]

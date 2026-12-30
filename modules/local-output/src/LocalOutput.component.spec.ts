@@ -104,6 +104,16 @@ describe('LocalOutput', () => {
 		expect(status()).toHaveTextContent('Pick a device to play on. The stream keeps going.');
 	});
 
+	it('says that the device of a new window opens, and another one can be picked meanwhile', async () => {
+		const { onpick } = renderOutput({ ...open, deviceName: null, status: 'opening' });
+
+		expect(status()).toHaveTextContent('Opening the device. The stream keeps going.');
+
+		await fireEvent.change(select(), { target: { value: 'pipewire:speakers' } });
+
+		expect(onpick).toHaveBeenCalledWith('pipewire:speakers');
+	});
+
 	it('has nothing to pick or turn without an audio engine', () => {
 		renderOutput(undefined, { devices: [] });
 

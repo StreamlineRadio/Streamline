@@ -5,10 +5,11 @@ export const LOCAL_OUTPUT_INTERFACE = 'streamline:local-output@1';
 export const AUDIO_DEVICES_INTERFACE = 'streamline:audio-devices@1';
 
 /**
- * `open`: the device plays. `missing`: it stopped playing, or the chosen one didn't open. `none`: no
- * device is open and none was asked for. A second window starts that way.
+ * `opening`: the window is new, and its device opens. `open`: the device plays. `missing`: it stopped
+ * playing, or the chosen one didn't open. `none`: no device is open and none was asked for. A second
+ * window starts that way.
  */
-export type OutputStatus = 'open' | 'missing' | 'none';
+export type OutputStatus = 'opening' | 'open' | 'missing' | 'none';
 
 /** What the window shows of a `streamline:local-output@1` instance. */
 export type LocalOutputState = {
@@ -31,7 +32,7 @@ const isFields = (value: unknown): value is Fields => typeof value === 'object' 
 
 const text = (value: unknown) => (typeof value === 'string' ? value : null);
 
-const STATUSES: readonly OutputStatus[] = ['open', 'missing', 'none'];
+const STATUSES: readonly OutputStatus[] = ['opening', 'open', 'missing', 'none'];
 
 const PICK_FAILURES: readonly PickFailure[] = [
 	'noEngine',

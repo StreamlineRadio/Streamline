@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import type { LocalOutputState, OutputDevice, PickFailure } from './local-output-state';
+	import type {
+		LocalOutputState,
+		OutputDevice,
+		OutputStatus,
+		PickFailure
+	} from './local-output-state';
 
 	interface Props {
 		/** `undefined` while the app has no audio engine. */
@@ -45,18 +50,18 @@
 			? list.output.deviceId
 			: NO_DEVICE
 	);
+	const statusTexts: Record<OutputStatus, () => string> = {
+		opening: m.local_output_status_opening,
+		open: () => '',
+		missing: m.local_output_status_missing,
+		none: () => (devices.length > 0 ? m.local_output_status_pick() : m.local_output_status_none())
+	};
 	const statusText = $derived(
 		!output
 			? m.local_output_no_engine()
 			: pickFailure
 				? pickFailureText[pickFailure]()
-				: output.status === 'missing'
-					? m.local_output_status_missing()
-					: output.status === 'open'
-						? ''
-						: devices.length > 0
-							? m.local_output_status_pick()
-							: m.local_output_status_none()
+				: statusTexts[output.status]()
 	);
 	const volume = $derived(output?.volume ?? 1);
 	const volumeLabel = $derived(

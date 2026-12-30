@@ -22,6 +22,10 @@ describe('readLocalOutputState', () => {
 		});
 	});
 
+	it.each(['opening', 'open', 'missing', 'none'])('reads the status %s', (status) => {
+		expect(readLocalOutputState({ status })?.status).toBe(status);
+	});
+
 	it('reads fields that are missing or of the wrong type as no device at full volume', () => {
 		expect(readLocalOutputState({ deviceId: 3, status: 'gone', volume: 'loud' })).toEqual({
 			deviceId: null,

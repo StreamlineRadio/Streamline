@@ -56,7 +56,7 @@ fn real_device_records_every_channel_for_two_seconds() {
     let xruns = XrunCounters::default();
     let found = find_input(Backend::Device, chosen_host(), Some(&device_id)).unwrap();
 
-    let (input, mut reader) = DeviceInput::open(found, clock.clone(), &xruns).unwrap();
+    let (input, mut reader) = DeviceInput::open(found, 256, clock.clone(), &xruns).unwrap();
     let mut peaks = vec![0.0_f32; reader.channels()];
     let mut samples = vec![0.0; 1024 * reader.channels()];
     let mut frames = 0;

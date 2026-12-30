@@ -12,7 +12,7 @@ use crate::block_ring::BlockWriter;
 use crate::clock::EnginePace;
 use crate::collector::{Collector, retire_queue};
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
-use crate::input_port::InputPort;
+use crate::input_port::Inputs;
 use crate::levels::LevelWriter;
 use crate::realtime::RealtimeThread;
 use crate::scheduler::{Scheduler, Timeline, timeline};
@@ -238,9 +238,10 @@ impl Engine {
         self.sinks.clone()
     }
 
-    /// An input: records from a device, as a source in the graph. There can be any number of them.
-    pub fn input(&self) -> InputPort {
-        InputPort::new(Arc::clone(&self.pace), self.xruns())
+    /// The inputs: each records from a device, as a source in the graph. There can be any number of
+    /// them.
+    pub fn inputs(&self) -> Inputs {
+        Inputs::new(Arc::clone(&self.pace), self.xruns())
     }
 
     /// Starts and stops players and ramps crossfaders on an exact frame of this engine. There is one

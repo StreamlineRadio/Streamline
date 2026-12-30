@@ -33,6 +33,13 @@ impl Default for GainHandle {
 }
 
 impl GainHandle {
+    /// One that lets nothing through until it gets a gain.
+    pub fn silent() -> Self {
+        Self {
+            gain: ParameterHandle::new(0.0),
+        }
+    }
+
     /// From minus infinity, which is silence, to `MAX_GAIN_DB`. A higher gain is clamped, and a
     /// NaN is ignored. The gain ramps over 10 ms, on a straight line of the amplitude.
     pub fn set_gain_db(&self, gain_db: f32) {

@@ -8,6 +8,7 @@
 //! Where a sound has to stop or start again, it fades: at the start, after a gap, and when so much
 //! has piled up that it would take the resampler too long.
 
+use std::mem;
 use std::sync::Arc;
 
 use crate::adaptive_resampler::AdaptiveResampler;
@@ -76,6 +77,10 @@ impl Reserve {
     fn start(&mut self, filter_delay: usize) {
         self.is_in_step = true;
         self.drift.realigned();
+        self.fade_in(filter_delay);
+    }
+
+    fn fade_in(&mut self, filter_delay: usize) {
         self.faded_frames = -(filter_delay as i32);
     }
 
@@ -258,6 +263,8 @@ pub(crate) struct InputFollower {
     dry_spell: Option<DrySpell>,
     clock: Arc<ClockState>,
     reader: InputReader,
+    /// Those of the last block.
+    channels: InputChannels,
     resampler: AdaptiveResampler,
     /// Device frames with every channel, as they come from the ring.
     recorded: Box<[f32]>,
@@ -280,6 +287,7 @@ impl InputFollower {
             recorded: vec![0.0; reader.channels() * most_frames].into(),
             picked: vec![0.0; CHANNELS * most_frames].into(),
             reader,
+            channels: InputChannels::mono(0),
             resampler,
         }
     }
@@ -289,7 +297,13 @@ impl InputFollower {
         self.reserve.target
     }
 
-    /// Fills `block` with what the device recorded next, or with silence while there is none.
+    /// Whether the last block ended in silence, so another device can take over without a click.
+    pub(crate) fn is_silent(&self) -> bool {
+        !self.reserve.is_in_step
+    }
+
+    /// Fills `block` with what the device recorded next, or with silence while there is none. Other
+    /// channels than those of the last block come in after those have faded out.
     pub(crate) fn fill(
         &mut self,
         channels: InputChannels,
@@ -324,13 +338,15 @@ impl InputFollower {
                 .skip((off * device_rate / f64::from(SAMPLE_RATE)) as usize);
             surplus = Some(0.0);
             self.reserve.start(self.resampler.delay_frames());
+            self.channels = channels;
         }
         let is_too_full = surplus.is_some_and(|surplus| surplus > MOST_SURPLUS);
+        let last_channels = mem::replace(&mut self.channels, channels);
 
         self.resampler
             .correct(self.reserve.drift.correction(surplus));
         let wanted = self.resampler.input_frames_next();
-        let read = self.read(wanted, channels);
+        let read = self.read(wanted, last_channels);
         self.resampler
             .fill_block(&self.picked[..CHANNELS * wanted], block);
         for index in 0..BLOCK_FRAMES {
@@ -360,6 +376,11 @@ impl InputFollower {
             fade_out(block, ramp_down_gain);
             self.reserve.is_in_step = false;
             return Some(InputTrouble::TooFull);
+        }
+        if channels != last_channels {
+            fade_out(block, ramp_down_gain);
+            // Until then the filter has some of both.
+            self.reserve.fade_in(2 * self.resampler.delay_frames());
         }
         None
     }

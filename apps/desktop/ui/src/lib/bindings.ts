@@ -144,12 +144,7 @@ export const commands = {
 	 */
 	windowDefaultsMerge: (moduleId: string, changesJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_merge", { moduleId, changesJson }, options),
 	/**
-	 * The output devices of the audio host in use. The null backend has none. Call it again to
-	 * refresh: the host tells nobody when a device comes or goes.
-	 */
-	outputDevices: (options?: InvokeOptions) => __TAURI_INVOKE<OutputDeviceView[]>("output_devices", undefined, options),
-	/**
-	 * Plays the output on the device with this id, from `output_devices`, and makes it the clock.
+	 * Plays the output on the device with this id, from the devices in the store, and makes it the clock.
 	 * The next start opens it again. When it doesn't open, the output stays as it was.
 	 */
 	outputSelect: (deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { deviceId }, options),
@@ -403,7 +398,7 @@ export const commands = {
 	/**
 	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
 	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
-	 * `audio.host` reopens the output on that host once it is stored.
+	 * `audio.host` lists the devices of that host and reopens the output on it once it is stored.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last update it got. */
@@ -1302,14 +1297,6 @@ export type OsInfo = {
 	name: string,
 	version: string,
 	arch: string,
-};
-
-export type OutputDeviceView = {
-	/**  Pass it to `output_select`. */
-	id: string,
-	name: string,
-	/**  The device the output opens when none was picked. */
-	isDefault: boolean,
 };
 
 export type OutputError = 

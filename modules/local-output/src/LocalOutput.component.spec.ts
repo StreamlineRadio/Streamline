@@ -19,8 +19,7 @@ const open: LocalOutputState = {
 function renderOutput(output: LocalOutputState | undefined, extra: Record<string, unknown> = {}) {
 	const actions = {
 		onpick: vi.fn(() => Promise.resolve()),
-		onvolume: vi.fn(),
-		onrefresh: vi.fn()
+		onvolume: vi.fn()
 	};
 	const rendered = render(LocalOutput, { output, devices, ...actions, ...extra });
 	return { ...rendered, ...actions };
@@ -105,12 +104,21 @@ describe('LocalOutput', () => {
 		expect(status()).toHaveTextContent('No audio engine, so nothing plays here.');
 	});
 
-	it('asks for the devices again when the list gets the focus', async () => {
-		const { onrefresh } = renderOutput(open);
+	it('keeps showing the device that plays while others come and go', async () => {
+		const { rerender } = renderOutput(open);
+		const usb: OutputDevice = { id: 'pipewire:usb', name: 'USB', isDefault: false };
 
-		await fireEvent.focus(select());
+		await rerender({ devices: [usb, ...devices] });
+		expect(optionLabels()).toEqual(['USB', 'Speakers (default)', 'Headphones']);
+		expect(select().value).toBe('pipewire:headphones');
 
-		expect(onrefresh).toHaveBeenCalledOnce();
+		await rerender({ devices: devices.slice(0, 1) });
+		expect(optionLabels()).toEqual(['Headphones', 'Speakers (default)']);
+		expect(select().value).toBe('pipewire:headphones');
+
+		await rerender({ devices });
+		expect(optionLabels()).toEqual(['Speakers (default)', 'Headphones']);
+		expect(select().value).toBe('pipewire:headphones');
 	});
 
 	it('sets the volume and shows it in dB', async () => {

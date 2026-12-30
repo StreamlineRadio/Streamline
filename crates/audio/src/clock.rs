@@ -262,7 +262,7 @@ impl ClockState {
     }
 
     /// Whether the attached device still counts as alive, and marks it stalled when it doesn't.
-    fn device_alive(&self) -> bool {
+    pub(crate) fn device_alive(&self) -> bool {
         if !self.attached.load(Ordering::Acquire) || self.is_lost() {
             return false;
         }

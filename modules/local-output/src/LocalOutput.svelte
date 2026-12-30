@@ -6,18 +6,16 @@
 	interface Props {
 		/** `undefined` while the app has no audio engine. */
 		output: LocalOutputState | undefined;
-		/** The devices of the audio host, as of the last refresh. */
+		/** The devices of the audio host. */
 		devices: OutputDevice[];
 		/** Why the last pick failed, until the next one. */
 		pickFailure?: PickFailure | null;
 		/** A promise that rejects tells the window the device didn't open. */
 		onpick: (deviceId: string) => Promise<unknown>;
 		onvolume: (volume: number) => void;
-		/** The device list got the focus, so the devices are worth asking for again. */
-		onrefresh: () => void;
 	}
 
-	const { output, devices, pickFailure = null, onpick, onvolume, onrefresh }: Props = $props();
+	const { output, devices, pickFailure = null, onpick, onvolume }: Props = $props();
 
 	/** The value of the entry that stands for no device, or for one that is missing. */
 	const NO_DEVICE = '';
@@ -74,7 +72,6 @@
 			class="form-input truncate"
 			value={selected}
 			disabled={!output || (devices.length === 0 && output.status !== 'open')}
-			onfocus={onrefresh}
 			onchange={(event) => pick(event.currentTarget)}
 		>
 			{#if output?.status === 'missing'}

@@ -6,23 +6,21 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const OUTPUT_INTERFACE = 'streamline:local-output@1';
+const DEVICES_INTERFACE = 'streamline:audio-devices@1';
 
 /** On the null backend there is no device to play on, so these steps cover what the window does then. */
 describe('the local output on the null backend', () => {
 	let app: RunningApp;
 
-	const outputState = async (): Promise<Record<string, unknown>> => {
+	const state = async (interfaceId: string): Promise<Record<string, unknown>> => {
 		const entries = await app.inspect.call<unknown>('store_dump');
 		const entry = Array.isArray(entries)
-			? entries.find(
-					(candidate) =>
-						isRecord(candidate) &&
-						candidate.instance === 'local-output' &&
-						candidate.interface === OUTPUT_INTERFACE
-				)
+			? entries.find((candidate) => isRecord(candidate) && candidate.interface === interfaceId)
 			: undefined;
 		return isRecord(entry) && isRecord(entry.state) ? entry.state : {};
 	};
+
+	const outputState = () => state(OUTPUT_INTERFACE);
 
 	const text = (testId: string) =>
 		app.ui.executeScript<string>(
@@ -108,7 +106,7 @@ describe('the local output on the null backend', () => {
 	});
 
 	it('has no devices to list, and refuses a pick', async () => {
-		assert.deepEqual(await app.inspect.call('rpc', { command: 'output_devices' }), []);
+		assert.deepEqual(await state(DEVICES_INTERFACE), { outputs: [], inputs: [] });
 		await assert.rejects(
 			app.inspect.call('rpc', {
 				command: 'output_select',

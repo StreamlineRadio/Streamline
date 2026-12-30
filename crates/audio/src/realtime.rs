@@ -1,6 +1,6 @@
-//! The one way into real-time code. A real-time thread starts as a `RealtimeThread`, and an output
-//! device gets its callbacks from `build_output_stream`. Both run the code in `checked`, so debug
-//! builds count every time it allocates or frees memory, as `StatsSnapshot::realtime_violations`.
+//! The one way into real-time code. A real-time thread starts as a `RealtimeThread`, and a device
+//! gets its callbacks from `build_output_stream` or `build_input_stream`. All run the code in
+//! `checked`, so debug builds count every time it allocates or frees memory, as `StatsSnapshot::realtime_violations`.
 //!
 //! `clippy.toml` refuses the calls that make a real-time thread or a stream everywhere else, so a
 //! new real-time entry point starts here too.
@@ -29,8 +29,9 @@ use crate::collector::Retired;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
-/// The thread of a device's callbacks in the log.
-const DEVICE_THREAD_NAME: &str = "output-device";
+/// The threads of a device's callbacks in the log.
+const OUTPUT_THREAD_NAME: &str = "output-device";
+const INPUT_THREAD_NAME: &str = "input-device";
 
 /// Runs real-time code. In debug builds, `xruns` counts how often it allocated or freed memory.
 pub(crate) fn checked<T>(xruns: &XrunCounters, work: impl FnOnce() -> T) -> T {
@@ -180,11 +181,9 @@ impl FirstCallback {
         }
     }
 
-    /// The device waits for this, as it does when cpal asks on ALSA: it starts once it has audio.
-    fn run(self, buffer_frames: usize, xruns: &XrunCounters) {
-        if self.asks
-            && promote_with(DEVICE_THREAD_NAME, buffer_frames as u32, SAMPLE_RATE).is_none()
-        {
+    /// An output waits for this, as it does when cpal asks on ALSA: it starts once it has audio.
+    fn run(self, thread_name: &str, buffer_frames: usize, sample_rate: u32, xruns: &XrunCounters) {
+        if self.asks && promote_with(thread_name, buffer_frames as u32, sample_rate).is_none() {
             xruns.record_device_realtime_refusal();
         }
         if self.marks {
@@ -210,14 +209,48 @@ pub(crate) fn build_output_stream<T: SizedSample>(
     outlive_the_time_limit();
     let mut first_callback = Some(FirstCallback::on(device));
     let channels = usize::from(stream_config.channels);
+    let sample_rate = stream_config.sample_rate;
     let callback_xruns = xruns.clone();
     device.build_output_stream(
         stream_config,
         move |output: &mut [T], info| {
             if let Some(first_callback) = first_callback.take() {
-                first_callback.run(output.len() / channels, &callback_xruns);
+                let frames = output.len() / channels;
+                first_callback.run(OUTPUT_THREAD_NAME, frames, sample_rate, &callback_xruns);
             }
             checked(&callback_xruns, || callback(output, info));
+        },
+        error_callback(xruns, on_error),
+        Some(timeout),
+    )
+}
+
+/// Builds an input stream that calls `callback` with every buffer, like `build_output_stream`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that builds a stream"
+)]
+pub(crate) fn build_input_stream<T: SizedSample>(
+    device: &cpal::Device,
+    stream_config: StreamConfig,
+    timeout: Duration,
+    xruns: &XrunCounters,
+    mut callback: impl FnMut(&[T]) + Send + 'static,
+    on_error: impl FnMut(&cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream, cpal::Error> {
+    outlive_the_time_limit();
+    let mut first_callback = Some(FirstCallback::on(device));
+    let channels = usize::from(stream_config.channels);
+    let sample_rate = stream_config.sample_rate;
+    let callback_xruns = xruns.clone();
+    device.build_input_stream(
+        stream_config,
+        move |input: &[T], _info| {
+            if let Some(first_callback) = first_callback.take() {
+                let frames = input.len() / channels;
+                first_callback.run(INPUT_THREAD_NAME, frames, sample_rate, &callback_xruns);
+            }
+            checked(&callback_xruns, || callback(input));
         },
         error_callback(xruns, on_error),
         Some(timeout),

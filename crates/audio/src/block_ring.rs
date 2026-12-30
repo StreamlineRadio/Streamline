@@ -88,7 +88,7 @@ impl Ring {
     }
 
     /// Takes the oldest slot, which `load` reads, if there is one. Only one thread may pop.
-    pub(crate) fn pop_with<T>(&self, load: impl Fn(&[AtomicU32]) -> T) -> Option<T> {
+    pub(crate) fn pop_with<T>(&self, mut load: impl FnMut(&[AtomicU32]) -> T) -> Option<T> {
         loop {
             let read = self.read.load(Ordering::Acquire);
             let write = self.write.load(Ordering::Acquire);

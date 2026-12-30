@@ -22,6 +22,7 @@ context.spa-libs = {
 	audio.convert.* = audioconvert/libspa-audioconvert
 	audio.adapt = audioconvert/libspa-audioconvert
 	support.* = support/libspa-support
+	audiotestsrc = audiotestsrc/libspa-audiotestsrc
 }
 context.modules = [
 	{ name = libpipewire-module-protocol-native }
@@ -35,12 +36,23 @@ context.modules = [
 `;
 
 /** A sink that takes sound at the pace of a sound card and throws it away. */
-const OUTPUT_PROPERTIES = `{
+const outputProperties = (name: string) => `{
 	factory.name = support.null-audio-sink
-	node.name = ${OUTPUT_NAME}
-	node.description = "${OUTPUT_NAME}"
+	node.name = ${name}
+	node.description = "${name}"
 	media.class = Audio/Sink
 	audio.position = [ FL FR ]
+	object.linger = true
+}`;
+
+/** A microphone with one channel, that hears a tone. */
+const microphoneProperties = (name: string) => `{
+	factory.name = audiotestsrc
+	node.name = ${name}
+	node.description = "${name}"
+	media.class = Audio/Source
+	audio.channels = 1
+	audio.position = [ MONO ]
 	object.linger = true
 }`;
 
@@ -63,8 +75,8 @@ export const canRunSoundServer = async (): Promise<boolean> => {
 };
 
 /**
- * A PipeWire of the test's own, with one output that nobody hears, which the test can plug in and
- * out. It never touches the sound of the machine: it has a folder of its own for its socket, its
+ * A PipeWire of the test's own, with an output that nobody hears, which the test can plug in and
+ * out like the other devices it adds. It never touches the sound of the machine: it has a folder of its own for its socket, its
  * settings and its state, it loads nothing that finds sound cards, and while it runs an app that
  * gets `appEnvironment` finds this server first and no sound card.
  */
@@ -109,15 +121,28 @@ export class SoundServer {
 
 	/** Adds the output, and waits until it is the default one. */
 	async plugIn(): Promise<void> {
-		await this.#command('pw-cli', ['create-node', 'adapter', OUTPUT_PROPERTIES]);
+		await this.addOutput(OUTPUT_NAME);
 		await waitUntil('the default output', async () =>
 			(await this.#command('pw-metadata', ['0', 'default.audio.sink'])).includes(OUTPUT_NAME)
 		);
 	}
 
-	/** Takes the output away. As with a real one, PipeWire tells the app that plays on it nothing. */
+	/** Takes the output away. */
 	async unplug(): Promise<void> {
-		await this.#command('pw-cli', ['destroy', OUTPUT_NAME]);
+		await this.remove(OUTPUT_NAME);
+	}
+
+	async addOutput(name: string): Promise<void> {
+		await this.#command('pw-cli', ['create-node', 'adapter', outputProperties(name)]);
+	}
+
+	async addMicrophone(name: string): Promise<void> {
+		await this.#command('pw-cli', ['create-node', 'adapter', microphoneProperties(name)]);
+	}
+
+	/** Takes a device away. As with a real one, PipeWire tells the app that has it open nothing. */
+	async remove(name: string): Promise<void> {
+		await this.#command('pw-cli', ['destroy', name]);
 	}
 
 	async stop(): Promise<void> {

@@ -34,7 +34,6 @@ const APP_COMMANDS: &[&str] = &[
     "layout_import",
     "window_defaults",
     "window_defaults_merge",
-    "output_devices",
     "output_select",
     "output_set_volume",
     "library_page",

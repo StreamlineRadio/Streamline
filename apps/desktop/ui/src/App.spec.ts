@@ -14,7 +14,6 @@ const {
 	encoderList,
 	encoderSave,
 	encoderStart,
-	outputDevices,
 	dialogAnswer,
 	dialogShown,
 	toastClose,
@@ -36,7 +35,6 @@ const {
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
-	outputDevices: vi.fn(),
 	dialogAnswer: vi.fn(),
 	dialogShown: vi.fn(),
 	toastClose: vi.fn(),
@@ -61,7 +59,6 @@ vi.mock('./lib/bindings', () => ({
 		encoderList,
 		encoderSave,
 		encoderStart,
-		outputDevices,
 		dialogAnswer,
 		dialogShown,
 		toastClose,
@@ -544,11 +541,7 @@ describe('App', () => {
 			expect(within(second).getByText('Main stream')).toBeInTheDocument();
 		});
 
-		it('show the same devices in every Local Output window, listed once', async () => {
-			outputDevices.mockResolvedValue([
-				{ id: 'pipewire:speakers', name: 'Speakers', isDefault: true },
-				{ id: 'pipewire:headphones', name: 'Headphones', isDefault: false }
-			]);
+		it('show the devices of the host in every Local Output window', async () => {
 			layoutActive.mockResolvedValue({
 				...deckLayout,
 				instances: [
@@ -576,6 +569,17 @@ describe('App', () => {
 								status: 'open',
 								volume: 1
 							}
+						},
+						{
+							instance: 'audio-devices',
+							interface: 'streamline:audio-devices@1',
+							state: {
+								outputs: [
+									{ id: 'pipewire:speakers', name: 'Speakers', isDefault: true },
+									{ id: 'pipewire:headphones', name: 'Headphones', isDefault: false }
+								],
+								inputs: []
+							}
 						}
 					]
 				}
@@ -588,7 +592,6 @@ describe('App', () => {
 					).toHaveLength(2)
 				);
 			}
-			expect(outputDevices).toHaveBeenCalledOnce();
 		});
 	});
 

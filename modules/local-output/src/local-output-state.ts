@@ -1,6 +1,9 @@
 /** The store interface the host publishes the output in. */
 export const LOCAL_OUTPUT_INTERFACE = 'streamline:local-output@1';
 
+/** The store interface the host keeps the devices of the audio host in, while they come and go. */
+export const AUDIO_DEVICES_INTERFACE = 'streamline:audio-devices@1';
+
 /**
  * `open`: the device plays and is the engine's clock. `missing`: it stopped playing, or the chosen
  * one didn't open, and the engine runs on the timer. `none`: no device is open and none was asked
@@ -49,6 +52,16 @@ export function readLocalOutputState(state: Fields | undefined): LocalOutputStat
 		status,
 		volume: typeof state.volume === 'number' ? state.volume : 1
 	};
+}
+
+/** The devices to play on in a `streamline:audio-devices@1` instance. */
+export function readOutputDevices(state: Fields | undefined): OutputDevice[] {
+	const listed = Array.isArray(state?.outputs) ? state.outputs : [];
+	return listed
+		.filter(isFields)
+		.flatMap(({ id, name, isDefault }) =>
+			typeof id === 'string' ? [{ id, name: text(name) ?? id, isDefault: isDefault === true }] : []
+		);
 }
 
 /** An error the host gave that isn't one of the kinds of `PickFailure` reads as `failed`. */

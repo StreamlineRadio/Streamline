@@ -49,6 +49,23 @@ struct State {
     /// Only the thread that started last may change the list.
     turn: u64,
     devices: DeviceList,
+    /// When the host was asked for this list, or last said that it is still right.
+    asked_at: Option<Instant>,
+}
+
+/// What the host says of a device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// When it was asked. `None` until it has answered.
+    pub asked_at: Option<Instant>,
+    /// `None` when the device isn't plugged in.
+    pub device: Option<ListedDevice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedDevice {
+    pub name: String,
+    pub is_input: bool,
 }
 
 impl DeviceWatch {
@@ -72,6 +89,7 @@ impl DeviceWatch {
             state: Mutex::new(State {
                 turn: 0,
                 devices: DeviceList::default(),
+                asked_at: None,
             }),
             turn_changed: Condvar::new(),
         };
@@ -97,6 +115,27 @@ impl DeviceWatch {
                 devices.changed()
             }
         });
+    }
+
+    /// The device with this id in the list. It asks no host.
+    pub fn listed(&self, device_id: &str) -> Listed {
+        let state = self.shared.lock();
+        let mut inputs = state.devices.inputs.iter();
+        let mut outputs = state.devices.outputs.iter();
+        let input = inputs
+            .find(|device| device.id == device_id)
+            .map(|device| (&device.name, true));
+        let device = input.or_else(|| {
+            let output = outputs.find(|device| device.id == device_id)?;
+            Some((&output.name, false))
+        });
+        Listed {
+            asked_at: state.asked_at,
+            device: device.map(|(name, is_input)| ListedDevice {
+                name: name.clone(),
+                is_input,
+            }),
+        }
     }
 
     /// Asks on a thread of its own. `host` runs on that thread, and what it returns asks the host.
@@ -139,9 +178,7 @@ impl Shared {
             match ask() {
                 Ok(answer) => {
                     has_failed = false;
-                    if let Some(listing) = answer {
-                        self.take(turn, listing, asked_at);
-                    }
+                    self.take(turn, answer, asked_at);
                 }
                 Err(err) => {
                     if !mem::replace(&mut has_failed, true) {
@@ -159,11 +196,13 @@ impl Shared {
         }
     }
 
-    fn take(&self, turn: u64, listing: Listing, asked_at: Instant) {
+    fn take(&self, turn: u64, answer: Option<Listing>, asked_at: Instant) {
         let mut state = self.lock();
         if state.turn != turn {
             return;
         }
+        state.asked_at = Some(asked_at);
+        let Some(listing) = answer else { return };
         OPEN_DEVICES.lose_gone(&listing, asked_at);
         if listing.devices != state.devices {
             self.publish(&listing.devices);
@@ -397,6 +436,33 @@ mod tests {
                 vec!["Speakers"]
             ]
         );
+    }
+
+    #[test]
+    fn a_listed_device_has_its_name_and_the_time_that_the_host_was_last_asked() {
+        let Setup { watch, .. } = setup();
+        let host = Host::watched_by(&watch);
+        let speakers = output("Speakers").id;
+        assert_eq!(watch.listed(&speakers), Listed::default());
+
+        host.answers(Ok(Some(listing(&["Speakers"]))));
+        let first = watch.listed(&speakers);
+        host.answers(Ok(None));
+        let second = watch.listed(&speakers);
+
+        let device = ListedDevice {
+            name: "Speakers".to_owned(),
+            is_input: false,
+        };
+        assert_eq!(
+            [&first.device, &second.device],
+            [&Some(device.clone()), &Some(device)]
+        );
+        assert!(
+            second.asked_at > first.asked_at,
+            "nothing changed, and it was asked again"
+        );
+        assert_eq!(watch.listed("host:gone").device, None);
     }
 
     #[test]

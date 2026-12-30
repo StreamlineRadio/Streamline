@@ -328,8 +328,7 @@ pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<Foun
 }
 
 /// The config closest to the engine's: two channels before more, then f32 before the integer
-/// formats. Devices with fewer than two channels or without 48 kHz have none: a raw device
-/// without 48 kHz waits for the v2 resampler (AUD-09b).
+/// formats. Devices with fewer than two channels or without 48 kHz have none.
 fn choose_config(
     ranges: impl Iterator<Item = SupportedStreamConfigRange>,
 ) -> Option<SupportedStreamConfigRange> {
@@ -687,6 +686,12 @@ impl PreparedOutput {
     }
 }
 
+/// A device that plays nothing any more. Dropping it closes the device. That can wait for ever on a
+/// sound server that hangs, and until then the device can't open again.
+pub struct ClosingOutput {
+    _open_stream: OpenStream,
+}
+
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
 /// and hands the clock back to the timer without counting a loss.
 pub struct DeviceOutput {
@@ -798,12 +803,23 @@ impl DeviceOutput {
         self.device_name = prepared.device_name;
     }
 
+    /// Closes the device, which waits on the audio host.
     pub fn close(&mut self) {
-        if let Some(open_stream) = self.stream.take() {
-            open_stream.live.store(false, Ordering::Release);
-            drop(open_stream);
-            self.clock.detach();
+        drop(self.release());
+    }
+
+    /// Stops the device at once, without waiting for the audio host. What it returns has yet to close
+    /// it.
+    pub(crate) fn release(&mut self) -> Option<ClosingOutput> {
+        let open_stream = self.stream.take()?;
+        open_stream.live.store(false, Ordering::Release);
+        if let Some(open) = &open_stream.open {
+            open.stop();
         }
+        self.clock.detach();
+        Some(ClosingOutput {
+            _open_stream: open_stream,
+        })
     }
 
     /// The buffer size the host accepted, or `None` when it runs on the host default.

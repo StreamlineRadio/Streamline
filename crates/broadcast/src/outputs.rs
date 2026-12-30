@@ -5,13 +5,19 @@
 //! of their volumes, and it closes when none of them is left. Opening or closing one device leaves the
 //! others and the encoders alone.
 //!
-//! The first window in the layout plays on the default device of the audio host until the user picks
-//! one. Any other window plays on nothing until then: twice the same sound on one device is only twice
-//! as loud.
+//! The first window of the layout that the app starts with or switches to plays on the default device
+//! of the audio host until the user picks one. Any other window plays on nothing until then, also when
+//! it becomes the first one later: no sound starts or gets louder that nobody asked for.
+//!
+//! An audio host can take seconds to answer, and one that hangs never does. Its devices are found,
+//! opened and closed on a thread of its own (see `Lane`), which never holds the desk meanwhile. So
+//! only what asks that host waits for it. An answer counts while the window still wants it: a new pick
+//! or a new host takes the place of what the window asked before.
 
-use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::time::Instant;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use std::{mem, thread};
 
 use serde::Deserialize;
 use streamline_audio::backend::Backend;
@@ -19,10 +25,10 @@ use streamline_audio::backend::Backend;
 use streamline_audio::clock::ClockSource;
 use streamline_audio::clock::{ClockState, clock_devices};
 use streamline_audio::device::{
-    self, DeviceError, FoundOutput, HostFallback, find_default_on_host_of, find_output,
-    has_output_device,
+    self, ClosingOutput, DeviceError, FoundOutput, HostFallback, find_default_on_host_of,
+    find_output, has_output_device,
 };
-use streamline_audio::parameter::ParameterHandle;
+use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::sink::{OutputSink, OutputSinks, SinkError};
 use streamline_core::settings::{AudioHost, Settings, SettingsError};
 use streamline_core::store::Store;
@@ -34,6 +40,11 @@ use crate::local_output::{self, LocalOutput, OutputError, OutputToasts};
 /// The toast when an output doesn't open on a new host, and the old device keeps playing.
 const REOPEN_FAILED: &str = "audio_host_reopen_failed";
 const MAX_DEVICE_ID_LENGTH: usize = 256;
+/// How long the devices of the old layout play on after a switch, while the new one waits to hear
+/// whether the default device is one of them.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(1);
+/// How long a quit waits for the devices to close.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// What the user chose in a window, as its settings in the layout have it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -68,14 +79,22 @@ impl OutputSettings {
     }
 }
 
-/// A Local Output window of the active layout.
+/// A Local Output window of a layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputWindow {
     pub id: String,
     pub settings: OutputSettings,
 }
 
-/// Where the outputs find their devices. The tests have devices of their own.
+/// The Local Output windows of the active layout, in its order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputLayout {
+    pub id: String,
+    pub windows: Vec<OutputWindow>,
+}
+
+/// Where the outputs find their devices. The tests have devices of their own. What `find`,
+/// `find_default_beside` and `has` ask the audio host can take for ever.
 pub(crate) trait Devices: Send + Sync {
     /// The device with this id, or the default one of `host` for `None`.
     fn find(&self, host: AudioHost, device_id: Option<&str>) -> Result<FoundOutput, DeviceError>;
@@ -85,7 +104,7 @@ pub(crate) trait Devices: Send + Sync {
 
     fn has(&self, device_id: &str) -> bool;
 
-    /// Whether this is a device of another host than the one that `host` plays on.
+    /// Whether this is a device of another host than the one that `host` plays on. It asks no host.
     fn is_on_other_host(&self, device_id: &str, host: AudioHost) -> bool;
 }
 
@@ -113,30 +132,34 @@ pub struct Outputs {
     store: Arc<Store>,
     toasts: OutputToasts,
     sinks: OutputSinks,
-    /// Apart from `desk`, so a new clock never waits for a device that opens. When something needs
-    /// both, `desk` goes first, and the same goes for `volumes`.
+    /// When something needs both, `desk` goes first.
     clock_picker: Arc<Mutex<ClockPicker>>,
-    /// Apart from `desk`, so a new volume never waits for a device that opens.
-    volumes: Mutex<Vec<WindowVolume>>,
-    /// Held while a device is looked for or opens, which can take seconds. `None` once the engine has
-    /// stopped.
-    desk: Mutex<Option<Desk>>,
-}
-
-struct WindowVolume {
-    window_id: String,
-    volume: f32,
-    /// Of the device that the window plays on.
-    gain: Option<ParameterHandle>,
+    /// Never held while something waits for an audio host.
+    desk: Mutex<Desk>,
+    lane_ended: Condvar,
 }
 
 struct Desk {
+    has_stopped: bool,
     /// The host that the outputs were last asked to play on.
     host: AudioHost,
+    /// The layout that there was at the last `follow`, also while the module is off. The outer one is
+    /// `None` before the first.
+    layout_id: Option<Option<String>>,
+    /// The window that plays on the default device until the user picks one in it. It stays the one
+    /// when it closes, so that it can come back.
+    default_window: Option<String>,
     /// In the order of the layout.
     windows: Vec<Window>,
-    /// The devices that are open. A window plays on each of them.
+    /// The devices that are open. A window plays on each of them, except during a handover.
     streams: Vec<OutputSink>,
+    /// Until when the devices of the old layout play on. No other device opens before that.
+    handover_until: Option<Instant>,
+    /// The devices that stopped and have yet to close.
+    closing: Vec<(Lane, ClosingOutput)>,
+    /// The lanes that have a thread.
+    lanes_at_work: Vec<Lane>,
+    search_count: u64,
 }
 
 struct Window {
@@ -148,16 +171,67 @@ struct Window {
     /// The device that didn't open at the last host change, or the default for `None`, and why.
     /// The window looks for it once it has no other device.
     failed_move: Option<(Option<String>, Toast)>,
+    /// The device that it is to play on next. Until that opens it plays on where it does.
+    search: Option<Search>,
     output: LocalOutput,
 }
 
-/// What the watcher of the outputs does after a look.
-#[derive(Debug, PartialEq)]
-pub(crate) enum OutputLook {
-    Stopped,
-    Fine,
-    /// A window looks for a device to play on: see `Outputs::look_for_devices`.
-    DeviceWanted,
+/// What waits in line together. Each lane has a thread while there is something to do, so a host that
+/// hangs keeps one thread, and whatever else asks that host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lane {
+    /// The devices of one host, by the name that is in their ids.
+    Host(String),
+    /// Which device is the default for this setting. Any host can be asked for that.
+    DefaultOf(AudioHost),
+}
+
+impl Lane {
+    fn of(device_id: &str) -> Self {
+        let host = device_id.split(':').next();
+        Self::Host(host.unwrap_or_default().to_owned())
+    }
+}
+
+struct Search {
+    number: u64,
+    lane: Lane,
+    /// `None` while the thread of the lane is at it.
+    step: Option<Step>,
+    reason: Reason,
+}
+
+enum Step {
+    /// The device with this id, or the default one.
+    Find(Option<String>),
+    /// The device with this id, once its host lists it.
+    FindListed(String),
+    /// The default device on the host of this one, which is gone.
+    FindBeside(String),
+    /// Whether this device is still there. It has stopped calling back.
+    Check(String),
+    Open(Box<FoundOutput>),
+}
+
+enum Reason {
+    /// The window is new.
+    Start,
+    NewHost,
+    /// The device of the window is gone, or it never had one. The look was due at this time.
+    Look(Instant),
+    Pick(Pick),
+}
+
+struct Pick {
+    device_id: String,
+    answer: SyncSender<Result<(), OutputError>>,
+    /// `Start` or `NewHost`, when the pick came before that was done. It goes on if the pick fails.
+    overtook: Option<Box<Reason>>,
+}
+
+enum Job {
+    Close(ClosingOutput),
+    Search(u64, AudioHost, Step),
 }
 
 /// The toast when the device doesn't open, so the window plays nothing.
@@ -179,64 +253,73 @@ impl Outputs {
     /// No window plays yet: `follow` adds them.
     pub(crate) fn new(
         backend: Backend,
+        devices: Box<dyn Devices>,
         host: AudioHost,
         sinks: OutputSinks,
         clock_picker: ClockPicker,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
-    ) -> Self {
+    ) -> Arc<Self> {
         local_output::register_interface(store);
-        Self {
+        Arc::new(Self {
             backend,
-            devices: Box::new(backend),
+            devices,
             store: Arc::clone(store),
             toasts: OutputToasts::new(toasts),
             sinks,
             clock_picker: Arc::new(Mutex::new(clock_picker)),
-            volumes: Mutex::default(),
-            desk: Mutex::new(Some(Desk {
+            desk: Mutex::new(Desk {
+                has_stopped: false,
                 host,
+                layout_id: None,
+                default_window: None,
                 windows: Vec::new(),
                 streams: Vec::new(),
-            })),
-        }
+                handover_until: None,
+                closing: Vec::new(),
+                lanes_at_work: Vec::new(),
+                search_count: 0,
+            }),
+            lane_ended: Condvar::new(),
+        })
     }
 
-    /// Plays in these windows and no others: those of the active layout, in its order. A window that
-    /// stays plays on. The device of one that goes closes, unless another window plays on it, which
-    /// can be a new one. It blocks while devices open.
-    pub fn follow(&self, windows: Vec<OutputWindow>) {
-        let mut desk = self.lock();
-        let Some(desk) = desk.as_mut() else { return };
-        let mut leaving = mem::take(&mut desk.windows);
-        let count = windows.len();
-        for window in windows {
-            let staying = leaving.iter().position(|other| other.id == window.id);
-            desk.windows.push(match staying {
-                Some(index) => leaving.remove(index),
-                None => self.new_window(window),
-            });
+    /// Plays in the windows of the active layout and no others, or in none while the module is off. A
+    /// window that stays plays on. The device of one that goes closes, unless another window plays on
+    /// it, which can be a new one. It waits for no audio host: a device opens some time after this.
+    pub fn follow(self: &Arc<Self>, layout: Option<OutputLayout>, is_on: bool) {
+        let desk = &mut *self.lock();
+        if desk.has_stopped {
+            return;
         }
-        self.lock_volumes()
-            .retain(|volume| !leaving.iter().any(|window| window.id == volume.window_id));
-        // Until the new windows have a device, so that one they share plays on.
-        desk.windows.append(&mut leaving);
-        for index in 0..count {
-            if desk.windows[index].output.is_idle() {
-                self.start_window(desk, index);
+        if desk.is_switch_to(layout.as_ref()) {
+            desk.handover_until = Some(Instant::now() + HANDOVER_LIMIT);
+        }
+        let layout = layout.filter(|_| is_on);
+        let mut before = mem::take(&mut desk.windows);
+        let mut added = Vec::new();
+        for window in layout.into_iter().flat_map(|layout| layout.windows) {
+            match before.iter().position(|other| other.id == window.id) {
+                Some(index) => desk.windows.push(before.remove(index)),
+                None => {
+                    added.push(desk.windows.len());
+                    desk.windows.push(self.new_window(window));
+                }
             }
         }
-        desk.windows.truncate(count);
+        drop(before);
+        for index in added {
+            let device_id = self.device_to_open(desk, index);
+            let window = &desk.windows[index];
+            if device_id.is_some() || desk.default_window.as_ref() == Some(&window.id) {
+                self.play_in(desk, index, device_id, Reason::Start);
+            }
+        }
         self.settle(desk);
     }
 
     fn new_window(&self, window: OutputWindow) -> Window {
         let OutputWindow { id, settings } = window;
-        self.lock_volumes().push(WindowVolume {
-            window_id: id.clone(),
-            volume: settings.volume,
-            gain: None,
-        });
         let output = LocalOutput::new(
             Arc::clone(&self.store),
             self.toasts.clone(),
@@ -248,126 +331,298 @@ impl Outputs {
             picked: settings.device_id,
             clock: ClockState::new(),
             failed_move: None,
+            search: None,
             output,
         }
     }
 
     /// The device that a window plays on: the picked one, unless that is of another host than the one
-    /// in use. Without one it is the default device, and only the first window plays on that.
+    /// in use. `None` is the default device, for the one window that plays on that.
     fn device_to_open(&self, desk: &Desk, index: usize) -> Option<String> {
         let picked = desk.windows[index].picked.clone();
         picked.filter(|device_id| !self.devices.is_on_other_host(device_id, desk.host))
     }
 
-    fn start_window(&self, desk: &mut Desk, index: usize) {
-        let device_id = self.device_to_open(desk, index);
-        if self.backend == Backend::Null || (device_id.is_none() && index > 0) {
+    /// Has the window play on the device with this id, or on the default one: at once when it is open,
+    /// and otherwise when its host has opened it. `settle` goes after it.
+    fn play_in(&self, desk: &mut Desk, index: usize, device_id: Option<String>, reason: Reason) {
+        if self.backend == Backend::Null && !matches!(reason, Reason::Pick(_)) {
             return;
         }
-        match self.open(desk, index, device_id.as_deref()) {
-            Ok(Some(host_fallback)) => self.raise_host_fallback(host_fallback),
-            Ok(None) => {}
-            Err(err) => {
+        let open = device_id.as_deref().and_then(|id| desk.stream_on(id));
+        let clock = open.map(|stream| Arc::clone(stream.clock()));
+        if let Some(clock) = clock.filter(|clock| !clock.is_lost()) {
+            desk.windows[index].search = None;
+            self.plays(desk, index, &clock, None, reason);
+            return;
+        }
+        if matches!(reason, Reason::Start) {
+            desk.windows[index].output.opens(device_id.as_deref());
+        }
+        let lane = match &device_id {
+            Some(device_id) => Lane::of(device_id),
+            None => Lane::DefaultOf(desk.host),
+        };
+        desk.search(index, lane, Step::Find(device_id), reason);
+    }
+
+    /// The window plays on this stream now.
+    fn plays(
+        &self,
+        desk: &mut Desk,
+        index: usize,
+        clock: &Arc<ClockState>,
+        host_fallback: Option<HostFallback>,
+        reason: Reason,
+    ) {
+        desk.play_on(index, clock);
+        let host = desk.host;
+        let window = &mut desk.windows[index];
+        tracing::info!(
+            device = window.output.device_id(),
+            window_id = window.id,
+            ?host,
+            "an output plays on this device"
+        );
+        if let Reason::Pick(pick) = reason {
+            window.picked = Some(pick.device_id);
+            let _ = pick.answer.send(Ok(()));
+        }
+        // The setting stays as chosen, so the next start tries the chosen host again.
+        if let Some(HostFallback { chosen, in_use }) = host_fallback {
+            let toast = Toast::warning("audio_host_fallback");
+            self.toasts
+                .raise(toast.param("chosen", chosen).param("inUse", in_use));
+        }
+    }
+
+    /// The device doesn't open. The window plays on where it did, if anywhere.
+    fn failed(&self, desk: &mut Desk, index: usize, err: SinkError, reason: Reason) {
+        let device_id = self.device_to_open(desk, index);
+        let window = &mut desk.windows[index];
+        let now = Instant::now();
+        match reason {
+            Reason::Start => {
                 tracing::error!(%err, device = device_id, "the output device did not open");
-                let window = &mut desk.windows[index];
                 // While the pick is on another host, nothing takes its place later either.
                 let looks_for_it = window.picked == device_id;
                 window.output.not_opened(
                     device_id.as_deref(),
                     output_toast(&err),
-                    looks_for_it.then(Instant::now),
+                    looks_for_it.then_some(now),
                 );
+            }
+            Reason::NewHost => {
+                window.failed_move = Some((device_id, output_toast(&err)));
+                if window.leave_gone_device(now) {
+                    tracing::error!(%err, "no device opened on the new audio host, and none plays");
+                } else {
+                    tracing::error!(%err, "the output stays on the device that was open");
+                    let toast = Toast::error(REOPEN_FAILED);
+                    window.output.host_change_failed(toast);
+                }
+            }
+            Reason::Look(due) => {
+                let is_there = !matches!(err, SinkError::Device(DeviceError::NoDefault));
+                if is_there && window.output.first_failure() {
+                    let lost = window.output.device_id();
+                    tracing::warn!(%err, lost, "the device for the output is there but did not open");
+                }
+                window.output.retry_later(now.max(due));
+            }
+            Reason::Pick(pick) => {
+                let device = pick.device_id;
+                tracing::warn!(%err, device, "the picked output device did not open");
+                let _ = pick.answer.send(Err(err.into()));
+                if let Some(overtaken) = pick.overtook {
+                    self.play_in(desk, index, device_id, *overtaken);
+                }
             }
         }
     }
 
-    fn open(
-        &self,
-        desk: &mut Desk,
-        index: usize,
-        device_id: Option<&str>,
-    ) -> Result<Option<HostFallback>, SinkError> {
-        let found = self.devices.find(desk.host, device_id)?;
-        self.play_on(desk, index, found)
+    /// After a change: the clock and the volumes go by what plays where now, a stream closes that no
+    /// window plays on any more, and the audio hosts hear what there is for them to do.
+    fn settle(self: &Arc<Self>, desk: &mut Desk) {
+        desk.end_handover();
+        let mut clock_picker = self.lock_clock_picker();
+        // Until then the engine keeps the clock that it has.
+        if desk.handover_until.is_none() {
+            clock_picker.set_outputs(desk.output_clocks(None));
+        }
+        let gone = desk
+            .streams
+            .iter()
+            .filter(|stream| stream.clock().is_gone());
+        for device_id in gone.filter_map(OutputSink::device_id) {
+            clock_picker.lose(device_id);
+        }
+        drop(clock_picker);
+        desk.play_volumes();
+        desk.release_unused();
+        for lane in desk.waiting_lanes() {
+            let outputs = Arc::clone(self);
+            let work_lane = lane.clone();
+            let spawned = thread::Builder::new()
+                .name("output-devices".into())
+                .spawn(move || outputs.work(&work_lane));
+            match spawned {
+                Ok(_) => desk.lanes_at_work.push(lane),
+                // The next look tries it again.
+                Err(err) => tracing::error!(%err, "nothing asks the audio host for a device"),
+            }
+        }
     }
 
-    /// Plays the window on this device: on the stream that is open on it, or on a new one. The other
-    /// windows that miss the same device play on it again too. When it doesn't open, the window plays
-    /// on where it did. Returns the fallback when the chosen host wasn't available.
-    fn play_on(
-        &self,
-        desk: &mut Desk,
-        index: usize,
-        found: FoundOutput,
-    ) -> Result<Option<HostFallback>, SinkError> {
-        let device_id = found.device_id();
-        let host_fallback = found.host_fallback();
-        if let Some(device_id) = &device_id {
-            desk.close_lost(device_id);
+    /// Does what there is to do in this lane, one after the other.
+    fn work(self: &Arc<Self>, lane: &Lane) {
+        while let Some(job) = self.next_job(lane) {
+            match job {
+                Job::Close(closing) => drop(closing),
+                Job::Search(number, _, Step::Open(found)) => self.open(number, *found),
+                Job::Search(number, _, Step::Check(device_id)) => {
+                    let is_there = self.devices.has(&device_id);
+                    self.checked(number, is_there);
+                }
+                Job::Search(number, host, Step::Find(device_id)) => {
+                    let found = self.devices.find(host, device_id.as_deref());
+                    self.found(number, found.map(Some));
+                }
+                Job::Search(number, _, Step::FindListed(device_id)) => {
+                    let is_there = self.devices.has(&device_id);
+                    let found =
+                        is_there.then(|| self.devices.find(AudioHost::Auto, Some(&device_id)));
+                    self.found(number, found.transpose());
+                }
+                Job::Search(number, _, Step::FindBeside(lost_id)) => {
+                    let found = self.devices.find_default_beside(&lost_id);
+                    self.found(number, Ok(found));
+                }
+            }
         }
-        let shared = device_id.as_deref().and_then(|id| desk.stream_on(id));
-        let clock = match shared {
-            Some(stream) => Ok(Arc::clone(stream.clock())),
-            None => self.open_stream(desk, index, found),
+    }
+
+    fn next_job(&self, lane: &Lane) -> Option<Job> {
+        let mut desk = self.lock();
+        let job = desk.next_job(lane);
+        if job.is_none() {
+            desk.lanes_at_work.retain(|other| other != lane);
+            self.lane_ended.notify_all();
+        }
+        job
+    }
+
+    /// The host has answered a search for a device. `None` when there is nothing to play on yet.
+    fn found(self: &Arc<Self>, number: u64, found: Result<Option<FoundOutput>, DeviceError>) {
+        let desk = &mut *self.lock();
+        let Some(index) = desk.searching(number) else {
+            return;
         };
-        if let Ok(clock) = &clock {
-            desk.play_on(index, clock);
+        match found {
+            Ok(Some(found)) => self.play_on_found(desk, index, found),
+            Ok(None) => desk.give_up(index),
+            Err(err) => {
+                let reason = desk.end_search(index);
+                self.failed(desk, index, err.into(), reason);
+            }
         }
         self.settle(desk);
-        clock.map(|_| host_fallback)
     }
 
-    fn open_stream(
-        &self,
-        desk: &mut Desk,
-        index: usize,
-        found: FoundOutput,
-    ) -> Result<Arc<ClockState>, SinkError> {
-        let clock = ClockState::new();
-        let mut stream = self.sinks.take(self.backend, Arc::clone(&clock))?;
-        let volume = self.volume(&desk.windows[index].id);
-        stream.gain().set(volume.unwrap_or_default());
-        let device_id = found.device_id().unwrap_or_default();
-        stream.open_found(found, || {
-            let clocks = desk.output_clocks(Some((index, &clock)));
-            self.lock_clock_picker()
-                .output_opens(&device_id, &clock, clocks);
-        })?;
-        desk.streams.push(stream);
-        Ok(clock)
-    }
-
-    /// After a change: the clock and the volumes go by what plays where now, and a stream closes that
-    /// no window plays on any more.
-    fn settle(&self, desk: &mut Desk) {
-        self.lock_clock_picker()
-            .set_outputs(desk.output_clocks(None));
-        let mut volumes = self.lock_volumes();
-        for volume in volumes.iter_mut() {
-            let window = desk
-                .windows
-                .iter()
-                .find(|window| window.id == volume.window_id);
-            volume.gain = window
-                .and_then(|window| desk.stream_of(window))
-                .map(OutputSink::gain);
+    /// Plays on the stream that is open on the device, or opens one in the lane of its host.
+    fn play_on_found(&self, desk: &mut Desk, index: usize, found: FoundOutput) {
+        let device_id = found.device_id();
+        if let Some(device_id) = &device_id
+            && desk.would_double(device_id, index)
+        {
+            return desk.give_up(index);
         }
-        play_volumes(&volumes);
-        drop(volumes);
-        let Desk {
-            windows, streams, ..
-        } = desk;
-        streams.retain(|stream| {
-            let mut windows = windows.iter();
-            windows.any(|window| Arc::ptr_eq(&window.clock, stream.clock()))
-        });
+        let open = device_id.as_deref().and_then(|id| desk.stream_on(id));
+        let clock = open.map(|stream| Arc::clone(stream.clock()));
+        if let Some(clock) = clock.filter(|clock| !clock.is_lost()) {
+            let reason = desk.end_search(index);
+            return self.plays(desk, index, &clock, found.host_fallback(), reason);
+        }
+        let search = desk.windows[index].search.as_mut();
+        let search = search.expect("the window searches");
+        if let Some(device_id) = &device_id {
+            search.lane = Lane::of(device_id);
+        }
+        search.step = Some(Step::Open(Box::new(found)));
     }
 
-    /// Plays the window on the device with this id, which names its own host. `store` keeps the pick:
-    /// of two picks in one window at the same time, the last one that opens is the last one stored.
-    /// When the device doesn't open, the window plays on where it did.
+    fn open(self: &Arc<Self>, number: u64, found: FoundOutput) {
+        let device_id = found.device_id().unwrap_or_default();
+        let host_fallback = found.host_fallback();
+        let clock = ClockState::new();
+        let mut stream = {
+            let desk = &mut *self.lock();
+            let Some(index) = desk.searching(number) else {
+                return;
+            };
+            // Another window can have opened it meanwhile. One that stands still has to close first.
+            if let Some(stream) = desk.stream_on(&device_id) {
+                if stream.clock().is_lost() {
+                    stream.clock().lose();
+                }
+                self.play_on_found(desk, index, found);
+                return self.settle(desk);
+            }
+            match self.sinks.take(self.backend, Arc::clone(&clock)) {
+                Ok(stream) => {
+                    stream.gain().set(desk.windows[index].output.volume());
+                    stream
+                }
+                Err(err) => {
+                    let reason = desk.end_search(index);
+                    self.failed(desk, index, err, reason);
+                    return self.settle(desk);
+                }
+            }
+        };
+        let prepared = stream.prepare(found);
+        let desk = &mut *self.lock();
+        let Some(index) = desk.searching(number) else {
+            return;
+        };
+        let reason = desk.end_search(index);
+        match prepared {
+            Ok(prepared) => {
+                let clocks = desk.output_clocks(Some((index, &clock)));
+                self.lock_clock_picker()
+                    .output_opens(&device_id, &clock, clocks);
+                stream.start(prepared);
+                desk.streams.push(stream);
+                self.plays(desk, index, &clock, host_fallback, reason);
+            }
+            Err(err) => self.failed(desk, index, err, reason),
+        }
+        self.settle(desk);
+    }
+
+    /// A device that stands still but is still there plays again when it calls back. One that its host
+    /// no longer lists is gone: PipeWire doesn't report that, its stream only stalls.
+    fn checked(self: &Arc<Self>, number: u64, is_there: bool) {
+        let desk = &mut *self.lock();
+        let Some(index) = desk.searching(number) else {
+            return;
+        };
+        if is_there {
+            desk.give_up(index);
+        } else if let Reason::Look(due) = desk.end_search(index) {
+            let window = &mut desk.windows[index];
+            window.clock.lose();
+            window.output.retry_from(due.max(Instant::now()));
+        }
+        self.settle(desk);
+    }
+
+    /// Plays the window on the device with this id, which names its own host. `store` keeps the pick.
+    /// When the device doesn't open, the window plays on where it did. It waits for the host of the
+    /// device and for no other, and no longer than until the window has another pick, another host or
+    /// is gone: then the pick is off, and `store` is not called.
     pub fn pick(
-        &self,
+        self: &Arc<Self>,
         window_id: &str,
         device_id: &str,
         store: impl FnOnce(),
@@ -377,140 +632,107 @@ impl Outputs {
                 message: format!("a device id has 1 to {MAX_DEVICE_ID_LENGTH} characters"),
             });
         }
-        let mut desk = self.lock();
-        let desk = desk.as_mut().ok_or(OutputError::NoEngine)?;
-        let index = desk
-            .windows
-            .iter()
-            .position(|window| window.id == window_id)
-            .ok_or_else(no_window)?;
-        let found = self.devices.find(AudioHost::Auto, Some(device_id));
-        found
-            .map_err(SinkError::from)
-            .and_then(|found| self.play_on(desk, index, found))
-            .map_err(|err| {
-                tracing::warn!(%err, device = device_id, "the picked output device did not open");
-                OutputError::from(err)
-            })?;
-        tracing::info!(
-            device = device_id,
-            window_id,
-            "an output plays on the picked device"
-        );
-        desk.windows[index].picked = Some(device_id.to_owned());
-        store();
+        let (answer, answers) = mpsc::sync_channel(1);
+        {
+            let desk = &mut *self.lock();
+            if desk.has_stopped {
+                return Err(OutputError::NoEngine);
+            }
+            let index = desk.index_of(window_id)?;
+            let pick = Pick {
+                device_id: device_id.to_owned(),
+                answer,
+                overtook: desk.overtake(index),
+            };
+            self.play_in(desk, index, Some(device_id.to_owned()), Reason::Pick(pick));
+            self.settle(desk);
+        }
+        let Ok(answer) = answers.recv() else {
+            return Ok(());
+        };
+        answer?;
+        // Two picks in one window can both have opened by now, and then the last one is kept.
+        let desk = self.lock();
+        let mut windows = desk.windows.iter();
+        let is_the_pick = |window: &Window| window.picked.as_deref() == Some(device_id);
+        if windows.any(|window| window.id == window_id && is_the_pick(window)) {
+            store();
+        }
         Ok(())
     }
 
-    /// Linear gain from 0 to 1 for what the window plays. The encoders don't get it. It never waits
-    /// for a device that opens, so the volume set last wins. The window shows it at once, or at the
-    /// next look while a device opens.
+    /// Linear gain from 0 to 1 for what the window plays. The encoders don't get it.
     pub fn set_volume(&self, window_id: &str, volume: f64) -> Result<(), OutputError> {
         if !(0.0..=1.0).contains(&volume) {
             return Err(OutputError::Invalid {
                 message: "the volume is from 0 to 1".to_owned(),
             });
         }
-        let mut volumes = self.lock_volumes();
-        let mut windows = volumes.iter_mut();
-        let window = windows.find(|volume| volume.window_id == window_id);
-        window.ok_or_else(no_window)?.volume = volume as f32;
-        play_volumes(&volumes);
-        drop(volumes);
-        if let Some(mut desk) = self.try_lock()
-            && let Some(desk) = desk.as_mut()
-        {
-            self.show_volumes(desk);
-        }
+        let mut desk = self.lock();
+        let index = desk.index_of(window_id)?;
+        desk.windows[index].output.set_volume(volume as f32);
+        desk.play_volumes();
         Ok(())
     }
 
     /// The volume that was set last.
     pub fn volume(&self, window_id: &str) -> Option<f32> {
-        let volumes = self.lock_volumes();
-        let mut windows = volumes.iter();
-        let window = windows.find(|volume| volume.window_id == window_id)?;
-        Some(window.volume)
+        let desk = self.lock();
+        let index = desk.index_of(window_id).ok()?;
+        Some(desk.windows[index].output.volume())
     }
 
-    fn show_volumes(&self, desk: &mut Desk) {
-        for window in &mut desk.windows {
-            if let Some(volume) = self.volume(&window.id) {
-                window.output.show_volume(volume);
-            }
-        }
-    }
-
-    /// Moves every window to its picked device when that is a device of `host`. The first window goes
-    /// to the default device of `host` otherwise, and the others wait for a pick. The taps and the
-    /// encoders go on. A window whose new device doesn't open plays on where it did, and the new one
-    /// is looked for once that one is gone. Toasts tell when an output isn't on the chosen host. The
-    /// null backend has nothing to reopen. Returns false when the engine has stopped.
-    pub(crate) fn set_host(&self, host: AudioHost) -> bool {
-        let mut desk = self.lock();
-        let Some(desk) = desk.as_mut() else {
+    /// Moves every window to its picked device when that is a device of `host`. One other window goes
+    /// to the default device there: the one that plays on the default, or else the first, unless that
+    /// waits for a pick. The rest wait for one. A window whose new device doesn't open plays on where it
+    /// did, and the new one is looked for once that one is gone. Toasts tell when an output isn't on the
+    /// chosen host. The taps and the encoders go on. Like `follow`, it waits for no audio host. Returns
+    /// false when the engine has stopped.
+    pub(crate) fn set_host(self: &Arc<Self>, host: AudioHost) -> bool {
+        let desk = &mut *self.lock();
+        if desk.has_stopped {
             return false;
-        };
+        }
         desk.host = host;
         if self.backend == Backend::Null {
             return true;
         }
-        let mut host_fallback = None;
-        for index in 0..desk.windows.len() {
-            let device_id = self.device_to_open(desk, index);
-            if device_id.is_none() && index > 0 {
-                let window = &mut desk.windows[index];
-                window.clock = ClockState::new();
-                window.failed_move = None;
-                window.output.waits_for_a_pick();
-                self.settle(desk);
-                continue;
-            }
-            match self.open(desk, index, device_id.as_deref()) {
-                Ok(fallback) => {
-                    tracing::info!(to = ?host, device = desk.windows[index].output.device_id(), "an output moved to a new audio host");
-                    host_fallback = host_fallback.or(fallback);
-                }
-                Err(err) => {
-                    let window = &mut desk.windows[index];
-                    window.failed_move = Some((device_id, output_toast(&err)));
-                    if window.leave_gone_device(Instant::now()) {
-                        tracing::error!(%err, ?host, "no device opened on the new audio host, and none plays");
-                        self.settle(desk);
-                    } else {
-                        tracing::error!(%err, ?host, "the output stays on the device that was open");
-                        window
-                            .output
-                            .host_change_failed(Toast::error(REOPEN_FAILED));
-                    }
-                }
+        let device_ids: Vec<_> = (0..desk.windows.len())
+            .map(|index| self.device_to_open(desk, index))
+            .collect();
+        let default_window = desk.default_window.as_deref();
+        let default_window = default_window.and_then(|window_id| desk.index_of(window_id).ok());
+        let first = desk.windows.first();
+        let first = first.is_some_and(|window| !window.output.is_idle());
+        let mut candidates = default_window.into_iter().chain(first.then_some(0));
+        let to_the_default = candidates.find(|index| device_ids[*index].is_none());
+        for (index, device_id) in device_ids.into_iter().enumerate() {
+            if device_id.is_some() || to_the_default == Some(index) {
+                self.play_in(desk, index, device_id, Reason::NewHost);
+            } else {
+                desk.windows[index].wait_for_a_pick();
             }
         }
-        if let Some(host_fallback) = host_fallback {
-            self.raise_host_fallback(host_fallback);
-        }
+        self.settle(desk);
         true
-    }
-
-    /// The setting stays as chosen, so the next start tries the chosen host again.
-    fn raise_host_fallback(&self, host_fallback: HostFallback) {
-        self.toasts.raise(
-            Toast::warning("audio_host_fallback")
-                .param("chosen", host_fallback.chosen)
-                .param("inUse", host_fallback.in_use),
-        );
     }
 
     /// Lets the clock that `audio.clock` picks pace the engine. It reads the setting itself, so of two
     /// changes at the same time the one that was stored last wins.
-    pub fn pick_clock(&self, settings: &Settings) -> Result<(), SettingsError> {
+    pub fn pick_clock(
+        &self,
+        settings: &Settings,
+        device_watch: &DeviceWatch,
+    ) -> Result<(), SettingsError> {
         let mut clock_picker = self.lock_clock_picker();
-        clock_picker.pick(settings.audio_clock()?, &clock_devices());
+        let listed = |device_id: &str| device_watch.listed(device_id);
+        clock_picker.pick(settings.audio_clock()?, &clock_devices(), listed);
         Ok(())
     }
 
-    pub(crate) fn follow_clock(&self) {
-        self.lock_clock_picker().follow(&clock_devices());
+    pub(crate) fn follow_clock(&self, device_watch: &DeviceWatch) {
+        let listed = |device_id: &str| device_watch.listed(device_id);
+        self.lock_clock_picker().follow(&clock_devices(), listed);
     }
 
     /// Reads which clock says when a song is heard: that of the first output.
@@ -519,140 +741,57 @@ impl Outputs {
         move || Arc::clone(lock(&clock_picker).first_output())
     }
 
-    /// Whether a window plays on a device, so this computer plays what the app plays. While a device
-    /// opens that can't be told without waiting for it, and this says yes.
+    /// Whether a window plays on a device or is about to, so this computer plays what the app plays.
     pub fn may_play(&self) -> bool {
-        self.try_lock().is_none_or(|desk| {
-            desk.as_ref()
-                .is_some_and(|desk| desk.windows.iter().any(|window| window.output.is_open()))
+        let desk = self.lock();
+        let mut windows = desk.windows.iter();
+        windows.any(|window| {
+            let is_opening = |search: &Search| !matches!(search.reason, Reason::Look(_));
+            window.output.is_open() || window.search.as_ref().is_some_and(is_opening)
         })
     }
 
-    /// Lets the windows show what became of their devices and volumes. Skips the look while a device
-    /// opens, since that holds the lock for up to seconds.
-    pub(crate) fn check(&self, now: Instant) -> OutputLook {
-        let Some(mut desk) = self.try_lock() else {
-            return OutputLook::Fine;
-        };
-        let Some(desk) = desk.as_mut() else {
-            return OutputLook::Stopped;
-        };
-        self.show_volumes(desk);
-        let mut has_left = false;
-        for window in &mut desk.windows {
-            has_left |= window.leave_gone_device(now);
-            window.output.check(&window.clock, now);
+    /// Lets the windows show what became of their devices, and looks for a device for every window that
+    /// is due for it. Returns false when the engine has stopped.
+    pub(crate) fn check(self: &Arc<Self>, now: Instant) -> bool {
+        let desk = &mut *self.lock();
+        if desk.has_stopped {
+            return false;
         }
-        if has_left {
-            self.settle(desk);
-        }
-        if desk
-            .windows
-            .iter()
-            .any(|window| window.output.retry_due(now))
-        {
-            OutputLook::DeviceWanted
-        } else {
-            OutputLook::Fine
-        }
-    }
-
-    /// Looks for a device for every window that is due for it. It waits on the audio host. A pick or a
-    /// new host that holds the lock goes first, and the next look tries again.
-    pub(crate) fn look_for_devices(&self, now: Instant) {
-        let Some(mut desk) = self.try_lock() else {
-            return;
-        };
-        let Some(desk) = desk.as_mut() else { return };
-        desk.close_gone();
         for index in 0..desk.windows.len() {
-            if desk.windows[index].output.retry_due(now) {
-                self.look_for_device(desk, index, now);
+            let window = &mut desk.windows[index];
+            window.leave_gone_device(now);
+            window.output.check(&window.clock, now);
+            if window.search.is_none() && window.output.retry_due(now) {
+                desk.look_for_device(index, now);
             }
         }
+        desk.handover_until = desk.handover_until.filter(|until| now < *until);
+        self.settle(desk);
+        true
     }
 
-    /// Looks for the device that the window misses if the user picked it, once its host lists it, and
-    /// otherwise for the default device its host has now. A window that never had a device looks for
-    /// the default one of the chosen host. Waits longer before the next look when there is none.
-    /// Following the default isn't a pick, so the settings stay as they were.
-    fn look_for_device(&self, desk: &mut Desk, index: usize, now: Instant) {
-        let window = &mut desk.windows[index];
-        let lost_id = window.output.device_id().map(str::to_owned);
-        if let Some(lost_id) = &lost_id
-            && window.output.is_stalled(&window.clock)
-        {
-            // One that is still there plays again when it calls back. One that its host no longer
-            // lists is gone: PipeWire doesn't report that, its stream only stalls.
-            if self.devices.has(lost_id) {
-                window.output.retry_later(now);
-            } else {
-                window.clock.lose();
-                window.output.retry_from(now);
-            }
-            return;
+    /// Closes every device, for good. It waits for that, but not for an audio host that hangs.
+    pub(crate) fn stop(self: &Arc<Self>) {
+        let mut desk = self.lock();
+        desk.has_stopped = true;
+        desk.windows.clear();
+        self.settle(&mut desk);
+        let is_closing = |desk: &mut Desk| !desk.lanes_at_work.is_empty();
+        let waited = self
+            .lane_ended
+            .wait_timeout_while(desk, CLOSE_LIMIT, is_closing);
+        let (_desk, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            tracing::warn!(
+                "an audio host did not answer in time, so its devices close with the app"
+            );
         }
-        let found = match &lost_id {
-            Some(lost_id) if window.picked.as_ref() == Some(lost_id) => self
-                .devices
-                .has(lost_id)
-                .then(|| self.devices.find(AudioHost::Auto, Some(lost_id))),
-            Some(lost_id) => self
-                .devices
-                .find_default_beside(lost_id)
-                // Not where another window plays already: that would be louder all of a sudden.
-                .filter(|found| {
-                    let device_id = found.device_id();
-                    device_id.is_none_or(|id| desk.stream_on(&id).is_none())
-                })
-                .map(Ok),
-            None => match self.devices.find(desk.host, None) {
-                Err(DeviceError::NoDefault) => None,
-                found => Some(found),
-            },
-        };
-        let opened = found.map(|found| {
-            found
-                .map_err(SinkError::from)
-                .and_then(|found| self.play_on(desk, index, found))
-        });
-        let output = &mut desk.windows[index].output;
-        match opened {
-            Some(Ok(host_fallback)) => {
-                tracing::info!(
-                    lost = lost_id,
-                    device = output.device_id(),
-                    "an output found a device to play on"
-                );
-                if let Some(host_fallback) = host_fallback {
-                    self.raise_host_fallback(host_fallback);
-                }
-            }
-            Some(Err(err)) => {
-                if output.first_failure() {
-                    tracing::warn!(%err, lost = lost_id, "the device for the output is there but did not open");
-                }
-                output.retry_later(now);
-            }
-            None => output.retry_later(now),
-        }
-    }
-
-    /// Closes every device, for good.
-    pub(crate) fn stop(&self) {
-        drop(self.lock().take());
-        self.lock_volumes().clear();
-    }
-
-    /// Holds the outputs like a device that opens does, until the guard is dropped.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn hold(&self) -> impl Drop + '_ {
-        self.lock()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn host(&self) -> Option<AudioHost> {
-        self.lock().as_ref().map(|desk| desk.host)
+    pub fn host(&self) -> AudioHost {
+        self.lock().host
     }
 
     /// The ids of the windows that there are, and of the devices that are open, for dev-inspect's
@@ -660,9 +799,6 @@ impl Outputs {
     #[cfg(debug_assertions)]
     pub fn windows_and_devices(&self) -> (Vec<String>, Vec<String>) {
         let desk = self.lock();
-        let Some(desk) = desk.as_ref() else {
-            return Default::default();
-        };
         let windows = desk.windows.iter().map(|window| window.id.clone());
         let devices = desk.streams.iter().filter_map(OutputSink::device_id);
         (windows.collect(), devices.map(str::to_owned).collect())
@@ -682,7 +818,6 @@ impl Outputs {
             return Err("only the null backend takes a fake device".to_owned());
         }
         let mut desk = self.lock();
-        let desk = desk.as_mut().ok_or("the audio engine has stopped")?;
         let window = desk.windows.first_mut().ok_or("there is no Local Output")?;
         window.output.opened(device_id, device_id);
         Ok(())
@@ -696,7 +831,6 @@ impl Outputs {
             return Err(DeviceError::NullBackend.to_string());
         }
         let mut desk = self.lock();
-        let desk = desk.as_mut().ok_or("the audio engine has stopped")?;
         let mut streams = desk.streams.iter_mut();
         let stream = streams.find(|stream| stream.device_id() == Some(device_id));
         let stream =
@@ -704,29 +838,46 @@ impl Outputs {
         stream.fail(device_id).map_err(|err| err.to_string())
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Desk>> {
+    fn lock(&self) -> MutexGuard<'_, Desk> {
         lock(&self.desk)
-    }
-
-    /// `None` while something holds the desk, such as a device that opens.
-    fn try_lock(&self) -> Option<MutexGuard<'_, Option<Desk>>> {
-        match self.desk.try_lock() {
-            Ok(desk) => Some(desk),
-            Err(TryLockError::WouldBlock) => None,
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        }
     }
 
     fn lock_clock_picker(&self) -> MutexGuard<'_, ClockPicker> {
         lock(&self.clock_picker)
     }
-
-    fn lock_volumes(&self) -> MutexGuard<'_, Vec<WindowVolume>> {
-        lock(&self.volumes)
-    }
 }
 
 impl Desk {
+    /// Whether the app starts with this layout or switches to it. Then its first window is the one that
+    /// plays on the default device. A window that becomes the first one later isn't, and neither is one
+    /// that the user adds.
+    fn is_switch_to(&mut self, layout: Option<&OutputLayout>) -> bool {
+        let layout_id = layout.map(|layout| layout.id.clone());
+        let is_switch = match &self.layout_id {
+            None => true,
+            // The first window that the user adds makes a layout when there is none.
+            Some(None) => false,
+            Some(previous) => layout_id.is_some() && *previous != layout_id,
+        };
+        self.layout_id = Some(layout_id);
+        let first = layout.and_then(|layout| layout.windows.first());
+        if is_switch
+            && let Some(first) = first
+            && self.index_of(&first.id).is_err()
+        {
+            self.default_window = Some(first.id.clone());
+        }
+        is_switch
+    }
+
+    fn index_of(&self, window_id: &str) -> Result<usize, OutputError> {
+        let mut windows = self.windows.iter();
+        let index = windows.position(|window| window.id == window_id);
+        index.ok_or_else(|| OutputError::Invalid {
+            message: "there is no such Local Output".to_owned(),
+        })
+    }
+
     fn stream_on(&self, device_id: &str) -> Option<&OutputSink> {
         let mut streams = self.streams.iter();
         streams.find(|stream| stream.device_id() == Some(device_id))
@@ -749,6 +900,8 @@ impl Desk {
             .collect()
     }
 
+    /// Plays the window on this stream. The other windows that miss the same device play on it again
+    /// too.
     fn play_on(&mut self, index: usize, clock: &Arc<ClockState>) {
         let mut streams = self.streams.iter();
         let stream = streams.find(|stream| Arc::ptr_eq(stream.clock(), clock));
@@ -765,27 +918,198 @@ impl Desk {
                     device_id.unwrap_or_default(),
                     stream.device_name().unwrap_or_default(),
                 );
+                let looks = |search: &mut Search| matches!(search.reason, Reason::Look(_));
+                window.search.take_if(looks);
             }
         }
     }
 
-    fn close_gone(&mut self) {
-        self.streams.retain(|stream| !stream.clock().is_gone());
+    /// Every device plays at the sum of the volumes of its windows. The limiter of its sink keeps a sum
+    /// over full scale from clipping.
+    fn play_volumes(&self) {
+        for stream in &self.streams {
+            let windows = self.windows.iter();
+            let volumes = windows
+                .filter(|window| Arc::ptr_eq(&window.clock, stream.clock()))
+                .map(|window| window.output.volume());
+            // One without a window plays on as it did, during a handover.
+            if let Some(volume) = volumes.reduce(|sum, volume| sum + volume) {
+                stream.gain().set(volume);
+            }
+        }
     }
 
-    /// Closes the stream on this device when that stands still: the device can't open again while a
-    /// dead stream holds it.
-    fn close_lost(&mut self, device_id: &str) {
-        if let Some(stream) = self.stream_on(device_id)
-            && stream.clock().is_lost()
-        {
-            stream.clock().lose();
+    /// The handover is over once the new layout knows which device is the default, or when the old one
+    /// leaves nothing behind.
+    fn end_handover(&mut self) {
+        let mut searches = self
+            .windows
+            .iter()
+            .filter_map(|window| window.search.as_ref());
+        let waits_for_the_default = searches.any(|search| {
+            matches!(search.lane, Lane::DefaultOf(_)) && matches!(search.reason, Reason::Start)
+        });
+        if !waits_for_the_default || self.streams.iter().all(|stream| self.is_used(stream)) {
+            self.handover_until = None;
         }
-        self.close_gone();
+    }
+
+    /// Stops the devices that are gone or that no window plays on. During a handover those play on: one
+    /// of them can be the default device.
+    fn release_unused(&mut self) {
+        let keeps_unused = self.handover_until.is_some();
+        for stream in mem::take(&mut self.streams) {
+            let is_used = keeps_unused || self.is_used(&stream);
+            if is_used && !stream.clock().is_gone() {
+                self.streams.push(stream);
+                continue;
+            }
+            let lane = Lane::of(stream.device_id().unwrap_or_default());
+            let closing = stream.release().map(|closing| (lane, closing));
+            self.closing.extend(closing);
+        }
+    }
+
+    fn is_used(&self, stream: &OutputSink) -> bool {
+        let mut windows = self.windows.iter();
+        windows.any(|window| Arc::ptr_eq(&window.clock, stream.clock()))
+    }
+
+    /// Whether the window would make the sound on this device louder, without anyone who asked for that:
+    /// another window plays there, or is about to, and this one only goes there because it is the
+    /// default device now.
+    fn would_double(&self, device_id: &str, index: usize) -> bool {
+        let plays_there = |window: &Window| {
+            window.output.device_id() == Some(device_id) && self.stream_of(window).is_some()
+        };
+        let picked_it = |window: &Window| window.picked.as_deref() == Some(device_id);
+        let window = &self.windows[index];
+        let is_moved = window
+            .search
+            .as_ref()
+            .is_some_and(|search| match search.reason {
+                Reason::NewHost => true,
+                Reason::Look(_) => window.output.device_id().is_some(),
+                _ => false,
+            });
+        if !is_moved || picked_it(window) || plays_there(window) {
+            return false;
+        }
+        let mut others = self.windows.iter().filter(|other| other.id != window.id);
+        others.any(|other| plays_there(other) || (other.search.is_some() && picked_it(other)))
+    }
+
+    /// The window wants this device, and not the one that it wanted before.
+    fn search(&mut self, index: usize, lane: Lane, step: Step, reason: Reason) {
+        self.search_count += 1;
+        self.windows[index].search = Some(Search {
+            number: self.search_count,
+            lane,
+            step: Some(step),
+            reason,
+        });
+    }
+
+    /// The window that still wants the answer to this search.
+    fn searching(&self, number: u64) -> Option<usize> {
+        self.windows.iter().position(|window| {
+            let search = window.search.as_ref();
+            search.is_some_and(|search| search.number == number)
+        })
+    }
+
+    fn end_search(&mut self, index: usize) -> Reason {
+        let search = self.windows[index].search.take();
+        search.expect("the window searches").reason
+    }
+
+    /// What a pick in this window comes before.
+    fn overtake(&mut self, index: usize) -> Option<Box<Reason>> {
+        match self.windows[index].search.take()?.reason {
+            Reason::Look(_) => None,
+            Reason::Pick(pick) => pick.overtook,
+            reason => Some(Box::new(reason)),
+        }
+    }
+
+    /// There is no device for the window now.
+    fn give_up(&mut self, index: usize) {
+        let reason = self.end_search(index);
+        let window = &mut self.windows[index];
+        match reason {
+            Reason::Look(due) => window.output.retry_later(due.max(Instant::now())),
+            _ => window.wait_for_a_pick(),
+        }
+    }
+
+    /// Looks for the device that the window misses if the user picked it, once its host lists it, and
+    /// otherwise for the default device its host has now. A window that never had a device looks for
+    /// the default one of the chosen host. Following the default isn't a pick, so the settings stay as
+    /// they were.
+    fn look_for_device(&mut self, index: usize, now: Instant) {
+        let window = &self.windows[index];
+        let (lane, step) = match window.output.device_id().map(str::to_owned) {
+            None => (Lane::DefaultOf(self.host), Step::Find(None)),
+            Some(lost_id) => {
+                let lane = Lane::of(&lost_id);
+                if window.output.is_stalled(&window.clock) {
+                    (lane, Step::Check(lost_id))
+                } else if window.picked.as_ref() == Some(&lost_id) {
+                    (lane, Step::FindListed(lost_id))
+                } else {
+                    (lane, Step::FindBeside(lost_id))
+                }
+            }
+        };
+        self.search(index, lane, step, Reason::Look(now));
+    }
+
+    /// The lanes that need a thread.
+    fn waiting_lanes(&self) -> Vec<Lane> {
+        let searches = self
+            .windows
+            .iter()
+            .filter_map(|window| window.search.as_ref());
+        let searches = searches.filter(|search| self.is_next(search));
+        let closing = self.closing.iter().map(|(lane, _)| lane);
+        let mut lanes: Vec<Lane> = Vec::new();
+        for lane in closing.chain(searches.map(|search| &search.lane)) {
+            if !lanes.contains(lane) && !self.lanes_at_work.contains(lane) {
+                lanes.push(lane.clone());
+            }
+        }
+        lanes
+    }
+
+    /// Whether its lane can go on with this search. During a handover no device opens yet.
+    fn is_next(&self, search: &Search) -> bool {
+        let opens = self.handover_until.is_none();
+        search.step.is_some() && (opens || matches!(search.lane, Lane::DefaultOf(_)))
+    }
+
+    /// A device closes before another one opens: it can be the same.
+    fn next_job(&mut self, lane: &Lane) -> Option<Job> {
+        let mut closing = self.closing.iter();
+        if let Some(index) = closing.position(|(other, _)| other == lane) {
+            return Some(Job::Close(self.closing.remove(index).1));
+        }
+        let index = self.windows.iter().position(|window| {
+            let search = window.search.as_ref();
+            search.is_some_and(|search| search.lane == *lane && self.is_next(search))
+        })?;
+        let search = self.windows[index].search.as_mut()?;
+        Some(Job::Search(search.number, self.host, search.step.take()?))
     }
 }
 
 impl Window {
+    fn wait_for_a_pick(&mut self) {
+        self.clock = ClockState::new();
+        self.failed_move = None;
+        self.search = None;
+        self.output.waits_for_a_pick();
+    }
+
     /// After a failed host change, a device that is gone gives way to the one that didn't open
     /// then. Returns whether it did.
     fn leave_gone_device(&mut self, now: Instant) -> bool {
@@ -799,23 +1123,6 @@ impl Window {
         self.output
             .not_opened(device_id.as_deref(), toast, Some(now));
         true
-    }
-}
-
-/// Every device plays at the sum of the volumes of its windows. The limiter of its sink keeps a sum
-/// over full scale from clipping.
-fn play_volumes(volumes: &[WindowVolume]) {
-    for played in volumes {
-        if let Some(gain) = &played.gain {
-            let on_the_same = volumes.iter().filter(|other| other.gain == played.gain);
-            gain.set(on_the_same.map(|other| other.volume).sum());
-        }
-    }
-}
-
-fn no_window() -> OutputError {
-    OutputError::Invalid {
-        message: "there is no such Local Output".to_owned(),
     }
 }
 
@@ -840,6 +1147,11 @@ mod tests {
                 volume: 1.0,
             },
         }
+    }
+
+    fn layout(id: &str, windows: Vec<OutputWindow>) -> Option<OutputLayout> {
+        let id = id.to_owned();
+        Some(OutputLayout { id, windows })
     }
 
     fn state(store: &Store, window_id: &str) -> Value {
@@ -935,10 +1247,13 @@ mod tests {
             let nothing_plays =
                 json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0});
 
-            outputs.follow(vec![window("a", None), window("b", Some("alsa:x"))]);
+            outputs.follow(
+                layout("main", vec![window("a", None), window("b", Some("alsa:x"))]),
+                true,
+            );
             assert_eq!(state(&app.store, "a"), nothing_plays);
             assert_eq!(state(&app.store, "b"), nothing_plays);
-            outputs.follow(vec![window("b", Some("alsa:x"))]);
+            outputs.follow(layout("main", vec![window("b", Some("alsa:x"))]), true);
 
             assert_eq!(state(&app.store, "a"), Value::Null);
             assert_eq!(state(&app.store, "b"), nothing_plays);
@@ -950,7 +1265,7 @@ mod tests {
         fn a_pick_fails_leaves_the_window_alone_and_is_not_stored() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None)]);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
 
             let error = outputs.pick("a", "pipewire:headphones", || panic!("it was stored"));
 
@@ -963,7 +1278,7 @@ mod tests {
         fn a_pick_needs_a_window_and_a_device_id_of_a_sane_length() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None)]);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
 
             for (window_id, device_id) in [
                 ("b", "alsa:x"),
@@ -982,7 +1297,10 @@ mod tests {
         fn a_volume_is_of_one_window_and_from_0_to_1() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None), window("b", None)]);
+            outputs.follow(
+                layout("main", vec![window("a", None), window("b", None)]),
+                true,
+            );
 
             outputs.set_volume("b", 0.5).unwrap();
 
@@ -1003,59 +1321,33 @@ mod tests {
         fn a_window_that_stays_keeps_its_volume() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None)]);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
             outputs.set_volume("a", 0.5).unwrap();
 
             // The settings of the layout can be a moment behind.
-            outputs.follow(vec![window("b", None), window("a", None)]);
+            outputs.follow(
+                layout("main", vec![window("b", None), window("a", None)]),
+                true,
+            );
 
             assert_eq!(state(&app.store, "a")["volume"], 0.5);
         }
 
         #[test]
-        fn a_volume_set_while_a_device_opens_does_not_wait_and_the_last_one_set_wins() {
-            let app = app();
-            let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None)]);
-            let opening = outputs.hold();
-
-            let (done, sets_done) = std::sync::mpsc::channel();
-            let waited = std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    for volume in [0.8, 0.4, 0.0] {
-                        outputs.set_volume("a", volume).unwrap();
-                    }
-                    done.send(()).unwrap();
-                });
-                let waited = sets_done.recv_timeout(std::time::Duration::from_secs(1));
-                drop(opening);
-                waited
-            });
-            outputs.check(Instant::now());
-
-            assert!(waited.is_ok(), "the volume waited for the device");
-            assert_eq!(state(&app.store, "a")["volume"], 0.0);
-        }
-
-        #[test]
         #[cfg(debug_assertions)]
-        fn this_computer_may_play_while_a_window_shows_a_device_and_while_one_opens() {
+        fn this_computer_may_play_while_a_window_shows_a_device() {
             let app = app();
             let outputs = app.audio_engine.outputs();
             assert_eq!(
                 outputs.open_fake_device("speakers"),
                 Err("there is no Local Output".to_owned())
             );
-            outputs.follow(vec![window("a", None)]);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
             let without_a_device = outputs.may_play();
-            let opening = outputs.hold();
-            let while_one_opens = outputs.may_play();
-            drop(opening);
 
             outputs.open_fake_device("speakers").unwrap();
 
             assert!(!without_a_device);
-            assert!(while_one_opens);
             assert!(outputs.may_play());
             assert_eq!(state(&app.store, "a")["deviceId"], "speakers");
             app.audio_engine.stop();
@@ -1066,13 +1358,13 @@ mod tests {
         fn outputs_that_stopped_take_no_windows_and_no_picks_and_the_looks_end() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            outputs.follow(vec![window("a", None)]);
-            assert_eq!(outputs.check(Instant::now()), OutputLook::Fine);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
+            assert!(outputs.check(Instant::now()));
 
             app.audio_engine.stop();
-            outputs.follow(vec![window("a", None)]);
+            outputs.follow(layout("main", vec![window("a", None)]), true);
 
-            assert_eq!(outputs.check(Instant::now()), OutputLook::Stopped);
+            assert!(!outputs.check(Instant::now()));
             assert_eq!(state(&app.store, "a"), Value::Null);
             assert_eq!(
                 outputs.pick("a", "alsa:x", || panic!("it was stored")),
@@ -1088,7 +1380,9 @@ mod tests {
         #[test]
         fn a_window_that_was_never_there_is_not_in_the_store() {
             let app = app();
-            app.audio_engine.outputs().follow(Vec::new());
+            app.audio_engine
+                .outputs()
+                .follow(layout("main", Vec::new()), true);
 
             let Some(StoreMessage::Snapshot { entries, .. }) = snapshot(&app.store) else {
                 panic!("expected a snapshot");
@@ -1100,112 +1394,21 @@ mod tests {
     /// On devices without sound, which take what the engine plays.
     #[cfg(debug_assertions)]
     mod with_devices {
-        use std::thread;
-        use std::time::Duration;
+        use std::sync::mpsc::Receiver;
 
         use streamline_audio::engine::{Engine, MAX_OUTPUT_SINKS};
         use streamline_audio::fan_out::FanOut;
         use streamline_audio::graph::GraphBuilder;
         use streamline_audio::master::{MasterHandle, add_master_bus};
         use streamline_audio::tap::{TapReader, tap_ring};
-        use streamline_audio::test_device::{microphone, silent_device, stand_still};
 
         use super::*;
+        use crate::test_devices::{CARD, TestDevices};
 
         const SECOND: Duration = Duration::from_secs(1);
 
-        /// The devices of the test, the default of each host first.
-        #[derive(Clone)]
-        struct TestDevices(Arc<Mutex<Vec<TestDevice>>>);
-
-        #[derive(Clone)]
-        struct TestDevice {
-            name: &'static str,
-            host: AudioHost,
-            is_there: bool,
-            opens: bool,
-        }
-
-        impl TestDevice {
-            fn id(&self) -> String {
-                id(self.name)
-            }
-
-            fn found(&self) -> FoundOutput {
-                let name = own_name(self.name).leak();
-                match self.opens {
-                    true => silent_device(name).into(),
-                    false => microphone(name, 1, 48_000).into(),
-                }
-            }
-        }
-
-        /// A device is open once in the app, so each test has devices of its own.
-        fn own_name(name: &str) -> String {
-            format!("{name}{:?}", thread::current().id())
-        }
-
-        fn id(name: &str) -> String {
-            format!("custom:{}", own_name(name))
-        }
-
-        fn stands_still(name: &str, stands_still: bool) {
-            stand_still(own_name(name).leak(), stands_still);
-        }
-
-        impl TestDevices {
-            fn change(&self, name: &str, change: impl FnOnce(&mut TestDevice)) {
-                let mut devices = self.0.lock().unwrap();
-                change(devices.iter_mut().find(|other| other.name == name).unwrap());
-            }
-
-            fn there(&self, matches: impl Fn(&TestDevice) -> bool) -> Option<TestDevice> {
-                let devices = self.0.lock().unwrap();
-                let mut there = devices.iter().filter(|device| device.is_there);
-                there.find(|device| matches(device)).cloned()
-            }
-
-            fn host_of(&self, device_id: &str) -> Option<AudioHost> {
-                let devices = self.0.lock().unwrap();
-                let device = devices.iter().find(|device| device.id() == device_id)?;
-                Some(device.host)
-            }
-        }
-
-        impl Devices for TestDevices {
-            fn find(
-                &self,
-                host: AudioHost,
-                device_id: Option<&str>,
-            ) -> Result<FoundOutput, DeviceError> {
-                let found = self.there(|device| match device_id {
-                    Some(device_id) => device.id() == device_id,
-                    None => host == AudioHost::Auto || device.host == host,
-                });
-                let missing = || match device_id {
-                    Some(device_id) => DeviceError::NotFound(device_id.to_owned()),
-                    None => DeviceError::NoDefault,
-                };
-                Ok(found.ok_or_else(missing)?.found())
-            }
-
-            fn find_default_beside(&self, lost_id: &str) -> Option<FoundOutput> {
-                let host = self.host_of(lost_id);
-                let beside = self.there(|device| Some(device.host) == host)?;
-                Some(beside.found())
-            }
-
-            fn has(&self, device_id: &str) -> bool {
-                self.there(|device| device.id() == device_id).is_some()
-            }
-
-            fn is_on_other_host(&self, device_id: &str, host: AudioHost) -> bool {
-                host != AudioHost::Auto && self.host_of(device_id) != Some(host)
-            }
-        }
-
         struct Studio {
-            outputs: Outputs,
+            outputs: Arc<Outputs>,
             devices: TestDevices,
             store: Arc<Store>,
             tap: TapReader,
@@ -1214,15 +1417,9 @@ mod tests {
             _fan_out: FanOut,
         }
 
-        /// With these devices on PipeWire. The first is the default one.
+        /// With these devices. The first is the default one, and the first on PipeWire.
         fn studio(names: &[&'static str]) -> Studio {
-            let devices = names.iter().map(|name| TestDevice {
-                name,
-                host: AudioHost::PipeWire,
-                is_there: true,
-                opens: true,
-            });
-            let devices = TestDevices(Arc::new(Mutex::new(devices.collect())));
+            let devices = TestDevices::new(names);
             let store = Arc::new(Store::new(1));
             let mut builder = GraphBuilder::new();
             let bus = add_master_bus(&mut builder, &MasterHandle::default());
@@ -1234,15 +1431,15 @@ mod tests {
             let clock_picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
             let (fan_out, levels) = FanOut::start(|_| {}).unwrap();
             let engine = Engine::start_without_output_ring(graph, engine_clock, levels).unwrap();
-            let mut outputs = Outputs::new(
+            let outputs = Outputs::new(
                 Backend::Device,
+                Box::new(devices.clone()),
                 AudioHost::Auto,
                 engine.output_sinks(),
                 clock_picker,
                 &store,
                 Arc::new(Toasts::new(Arc::clone(&store))),
             );
-            outputs.devices = Box::new(devices.clone());
             Studio {
                 outputs,
                 devices,
@@ -1255,38 +1452,99 @@ mod tests {
         }
 
         impl Studio {
+            fn layout(&self, id: &str, windows: &[(&str, Option<&str>)]) -> Option<OutputLayout> {
+                let windows = windows.iter().map(|(window_id, name)| {
+                    let device_id = name.map(|name| self.devices.id(name));
+                    window(window_id, device_id.as_deref())
+                });
+                layout(id, windows.collect())
+            }
+
+            /// The windows of the layout that the app started with are these now.
             fn follow(&self, windows: &[(&str, Option<&str>)]) {
-                let windows = windows
-                    .iter()
-                    .map(|(window_id, name)| window(window_id, name.map(id).as_deref()));
-                self.outputs.follow(windows.collect());
+                self.switch_to("main", windows);
+            }
+
+            fn switch_to(&self, layout_id: &str, windows: &[(&str, Option<&str>)]) {
+                self.outputs.follow(self.layout(layout_id, windows), true);
+                self.rest();
+            }
+
+            /// Turns the module off and on again.
+            fn restart_module(&self, windows: &[(&str, Option<&str>)]) {
+                for is_on in [false, true] {
+                    self.outputs.follow(self.layout("main", windows), is_on);
+                    self.rest();
+                }
+            }
+
+            fn set_host(&self, host: AudioHost) {
+                assert!(self.outputs.set_host(host));
+                self.rest();
             }
 
             fn pick(&self, window_id: &str, name: &str) -> Result<(), OutputError> {
-                self.outputs.pick(window_id, &id(name), || ())
+                let picked = self.outputs.pick(window_id, &self.devices.id(name), || ());
+                self.rest();
+                picked
+            }
+
+            /// Picks the device on a thread of its own. The answer has whether the pick was stored.
+            fn pick_meanwhile(&self, window_id: &'static str, name: &str) -> Receiver<bool> {
+                let outputs = Arc::clone(&self.outputs);
+                let device_id = self.devices.id(name);
+                let picked = self.devices.id(name);
+                let (answer, answers) = mpsc::channel();
+                thread::spawn(move || {
+                    let mut is_stored = false;
+                    let picked = outputs.pick(window_id, &device_id, || is_stored = true);
+                    picked.unwrap();
+                    let _ = answer.send(is_stored);
+                });
+                self.wait_for("the pick", |desk| {
+                    let mut searches = desk
+                        .windows
+                        .iter()
+                        .filter_map(|window| window.search.as_ref());
+                    searches.any(|search| match &search.reason {
+                        Reason::Pick(pick) => pick.device_id == picked && search.step.is_none(),
+                        _ => false,
+                    })
+                });
+                answers
+            }
+
+            /// Waits until every audio host has done what it was asked.
+            fn rest(&self) {
+                self.wait_for("the audio hosts", |desk| desk.lanes_at_work.is_empty());
+            }
+
+            fn wait_for(&self, what: &str, reached: impl Fn(&Desk) -> bool) {
+                let deadline = Instant::now() + 5 * SECOND;
+                while !reached(&self.outputs.lock()) {
+                    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
 
             /// The names of the devices that are open.
-            fn open(&self) -> Vec<String> {
+            fn open(&self) -> Vec<&'static str> {
                 let (_, devices) = self.outputs.windows_and_devices();
-                let names = devices.iter().map(|device_id| {
-                    let (name, _) = device_id.split_once("ThreadId").unwrap();
-                    name.replace("custom:", "")
-                });
-                names.collect()
+                let names = devices.iter().map(|device_id| self.devices.name(device_id));
+                names.map(Option::unwrap).collect()
             }
 
             /// The gain of the only device that is open.
             fn gain(&self) -> f32 {
                 let desk = self.outputs.lock();
-                let streams = &desk.as_ref().unwrap().streams;
+                let streams = &desk.streams;
                 assert_eq!(streams.len(), 1);
                 streams[0].gain().target()
             }
 
             fn clock_of(&self, name: &str) -> Arc<ClockState> {
                 let desk = self.outputs.lock();
-                let stream = desk.as_ref().unwrap().stream_on(&id(name));
+                let stream = desk.stream_on(&self.devices.id(name));
                 Arc::clone(stream.unwrap().clock())
             }
 
@@ -1295,13 +1553,18 @@ mod tests {
                 state["status"].as_str().unwrap().to_owned()
             }
 
-            fn device_of(&self, window_id: &str) -> Value {
-                state(&self.store, window_id)["deviceId"].clone()
+            /// The name of the device that the window shows.
+            fn device_of(&self, window_id: &str) -> Option<&'static str> {
+                let state = state(&self.store, window_id);
+                self.devices.name(state["deviceId"].as_str()?)
             }
 
             /// Whether the engine keeps time with this device, after a look.
             fn is_paced_by(&self, name: &str) -> bool {
-                self.outputs.follow_clock();
+                let listed = |_: &str| Default::default();
+                self.outputs
+                    .lock_clock_picker()
+                    .follow(&clock_devices(), listed);
                 let picker = self.outputs.lock_clock_picker();
                 Arc::ptr_eq(picker.chosen(), &self.clock_of(name))
             }
@@ -1309,7 +1572,7 @@ mod tests {
             /// The device is unplugged, and its host says so.
             fn unplug(&self, name: &str) {
                 self.devices.change(name, |device| device.is_there = false);
-                self.outputs.drop_device(&id(name)).unwrap();
+                self.outputs.drop_device(&self.devices.id(name)).unwrap();
             }
 
             fn plug_in(&self, name: &str) {
@@ -1320,9 +1583,8 @@ mod tests {
             fn wait(&mut self, seconds: u64) {
                 for _ in 0..seconds * 10 {
                     self.now += SECOND / 10;
-                    if self.outputs.check(self.now) == OutputLook::DeviceWanted {
-                        self.outputs.look_for_devices(self.now);
-                    }
+                    self.outputs.check(self.now);
+                    self.rest();
                 }
             }
 
@@ -1379,7 +1641,7 @@ mod tests {
             assert_eq!(one_left, ["speakers"]);
             assert!(plays_on);
             assert_eq!(gain, 0.5);
-            assert_eq!(studio.open(), Vec::<String>::new());
+            assert_eq!(studio.open(), Vec::<&str>::new());
             assert!(!studio.outputs.may_play());
             assert!(studio.is_on_air());
         }
@@ -1410,12 +1672,348 @@ mod tests {
 
             studio.follow(&[("a", None), ("b", None)]);
 
-            assert_eq!(studio.device_of("a"), id("speakers"));
+            assert_eq!(studio.device_of("a"), Some("speakers"));
             assert_eq!(studio.status("b"), "none");
             assert_eq!(studio.gain(), 1.0);
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_window_that_waits_for_a_pick_keeps_waiting_when_it_becomes_the_first() {
+            let mut studio = studio(&["speakers", "headphones", CARD]);
+            studio.follow(&[("a", None), ("b", None)]);
+            studio.outputs.set_volume("a", 0.2).unwrap();
+
             studio.follow(&[("b", None)]);
-            assert_eq!(studio.device_of("b"), id("speakers"), "it is the first now");
+            studio.wait(5);
+            assert_eq!(studio.open(), Vec::<&str>::new(), "after a close");
+            studio.restart_module(&[("b", None)]);
+            assert_eq!(
+                studio.open(),
+                Vec::<&str>::new(),
+                "after the module was off"
+            );
+            studio.set_host(AudioHost::Alsa);
+            assert_eq!(studio.open(), Vec::<&str>::new(), "after a host change");
+            assert_eq!(studio.status("b"), "none");
+            assert!(!studio.outputs.may_play());
+
+            studio.switch_to("evening", &[("c", None)]);
+            assert_eq!(
+                studio.open(),
+                [CARD],
+                "another layout has a first window too"
+            );
+        }
+
+        #[test]
+        fn a_window_that_comes_back_plays_again_and_the_others_do_not_start() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None), ("b", None)]);
+
+            studio.restart_module(&[("a", None), ("b", None)]);
+            let after_the_module_was_off = (studio.device_of("a"), studio.device_of("b"));
+            studio.follow(&[("b", None)]);
+            studio.follow(&[("b", None), ("a", None)]);
+
+            assert_eq!(after_the_module_was_off, (Some("speakers"), None));
+            assert_eq!(studio.device_of("a"), Some("speakers"));
+            assert_eq!(studio.device_of("b"), None);
+            assert_eq!(studio.gain(), 1.0);
+        }
+
+        #[test]
+        fn a_window_that_the_user_adds_waits_for_a_pick_also_when_it_is_the_only_one() {
+            let with_a_layout = studio(&["speakers"]);
+            with_a_layout.follow(&[]);
+            let without_a_layout = studio(&["speakers"]);
+            without_a_layout.outputs.follow(None, true);
+
+            for studio in [with_a_layout, without_a_layout] {
+                studio.follow(&[("a", None)]);
+
+                assert_eq!(studio.open(), Vec::<&str>::new());
+                assert_eq!(studio.status("a"), "none");
+                studio.pick("a", "speakers").unwrap();
+                assert_eq!(studio.open(), ["speakers"]);
+            }
+        }
+
+        #[test]
+        fn a_module_that_was_off_at_the_start_plays_in_the_first_window_once_it_is_on() {
+            let studio = studio(&["speakers"]);
+            let windows = [("a", None), ("b", None)];
+
+            studio.restart_module(&windows);
+
+            assert_eq!(studio.device_of("a"), Some("speakers"));
+            assert_eq!(studio.device_of("b"), None);
+        }
+
+        #[test]
+        fn a_new_layout_gets_the_places_of_the_devices_that_only_the_old_one_uses() {
+            let studio = studio(&["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+            let old = ["1", "2", "3", "4", "5"].map(|name| (name, Some(name)));
+            let new = ["6", "7", "8", "9"].map(|name| (name, Some(name)));
+            studio.follow(&old);
+
+            studio.switch_to("evening", &new);
+
+            assert_eq!(studio.open(), ["6", "7", "8", "9"]);
+            assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_device_that_both_layouts_use_plays_on_also_when_no_other_one_fits() {
+            let names = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            // The first window of each layout is on the first device: picked, or as the default one.
+            for (old_pick, new_pick) in [
+                (None, None),
+                (None, Some("1")),
+                (Some("1"), None),
+                (Some("1"), Some("1")),
+            ] {
+                let mut studio = studio(&names);
+                let mut old = names.map(|name| (name, Some(name)));
+                old[0].1 = old_pick;
+                studio.follow(&old[..8]);
+                assert_eq!(studio.open().len(), MAX_OUTPUT_SINKS);
+                let clock = studio.clock_of("1");
+                assert!(studio.is_paced_by("1"));
+
+                studio.switch_to("evening", &[("a", new_pick), ("b", Some("9"))]);
+
+                assert_eq!(studio.open(), ["1", "9"]);
+                assert!(Arc::ptr_eq(&clock, &studio.clock_of("1")), "it played on");
+                assert!(studio.is_paced_by("1"));
+                assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+                assert!(studio.is_on_air());
+            }
+        }
+
+        #[test]
+        fn the_devices_of_the_old_layout_close_soon_when_nobody_says_which_one_is_the_default() {
+            let names = ["1", "2", "3", "4", "5", "6", "7", "8", CARD];
+            let mut studio = studio(&names);
+            let old = names.map(|name| (name, Some(name)));
+            studio.follow(&old[..MAX_OUTPUT_SINKS]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+
+            let evening = studio.layout("evening", &[("a", None), ("b", Some(CARD))]);
+            studio.outputs.follow(evening, true);
+            let at_first = studio.open();
+            assert_eq!(studio.outputs.lock().lanes_at_work.len(), 1);
+            assert_eq!(
+                studio.status("b"),
+                "opening",
+                "there is no place for it yet"
+            );
+            studio.now = Instant::now() + SECOND;
+            studio.outputs.check(studio.now);
+            studio.wait_for("the card", |desk| !desk.streams.is_empty());
+
+            assert_eq!(at_first, names[..MAX_OUTPUT_SINKS]);
+            assert_eq!(studio.open(), [CARD]);
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+            assert_eq!(studio.open(), [CARD, "1"]);
+            assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        /// Runs `change`, which may not wait for an audio host.
+        fn at_once<T>(change: impl FnOnce() -> T) -> T {
+            let started = Instant::now();
+            let changed = change();
+            assert!(started.elapsed() < SECOND, "it waited");
+            changed
+        }
+
+        #[test]
+        fn a_host_that_never_answers_holds_up_only_what_asks_it() {
+            let studio = studio(&["speakers", "headphones", CARD]);
+            studio.follow(&[("a", Some("speakers")), ("b", None)]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            let speakers = studio.clock_of("speakers");
+            let hanging_pick = studio.pick_meanwhile("b", "headphones");
+
+            let windows = [
+                ("a", Some("speakers")),
+                ("b", None),
+                ("c", Some("headphones")),
+                ("d", None),
+            ];
+            at_once(|| studio.outputs.follow(studio.layout("main", &windows), true));
+            assert_eq!(studio.status("c"), "opening");
+            let card = studio.devices.id(CARD);
+            let mut is_stored = false;
+            at_once(|| studio.outputs.pick("d", &card, || is_stored = true)).unwrap();
+            at_once(|| studio.outputs.set_volume("d", 0.5)).unwrap();
+            at_once(|| studio.outputs.check(Instant::now()));
+            assert!(is_stored);
+            assert!(!speakers.is_lost());
+            assert_eq!(studio.open(), ["speakers", CARD]);
+            assert!(at_once(|| studio.outputs.set_host(AudioHost::Alsa)));
+
+            assert!(
+                !hanging_pick.recv_timeout(5 * SECOND).unwrap(),
+                "another host now"
+            );
+            studio.wait_for("the speakers to stop", |desk| desk.streams.len() == 1);
+            assert_eq!(studio.open(), [CARD]);
+            assert_eq!(studio.gain(), 0.5);
+            assert_eq!(studio.outputs.lock().lanes_at_work.len(), 1);
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+            assert_eq!(
+                studio.open(),
+                [CARD],
+                "nobody waits for its answers any more"
+            );
+            assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_device_that_hangs_while_it_opens_holds_up_nothing_and_a_newer_pick_wins() {
+            let studio = studio(&["speakers", "headphones", CARD]);
+            studio.follow(&[("a", None)]);
+            studio.devices.hang_device("headphones", true);
+            let hanging_pick = studio.pick_meanwhile("a", "headphones");
+            assert_eq!(studio.open(), ["speakers"], "it plays on meanwhile");
+
+            let card = studio.devices.id(CARD);
+            at_once(|| studio.outputs.pick("a", &card, || ())).unwrap();
+
+            assert!(!hanging_pick.recv_timeout(5 * SECOND).unwrap());
+            studio.devices.hang_device("headphones", false);
+            studio.rest();
+            assert_eq!(studio.open(), [CARD]);
+            assert_eq!(studio.device_of("a"), Some(CARD));
+        }
+
+        #[test]
+        fn the_answer_to_an_older_pick_does_not_count_while_a_newer_one_waits() {
+            let studio = studio(&["speakers", "headphones", CARD]);
+            studio.follow(&[("a", None)]);
+            studio.devices.hang_device("headphones", true);
+            studio.devices.hang_device(CARD, true);
+            let _older = studio.pick_meanwhile("a", "headphones");
+            let newer = studio.pick_meanwhile("a", CARD);
+
+            studio.devices.hang_device("headphones", false);
+            studio.wait_for("the older answer", |desk| desk.lanes_at_work.len() == 1);
+            assert_eq!(studio.device_of("a"), Some("speakers"));
+            studio.devices.hang_device(CARD, false);
+
+            assert!(newer.recv_timeout(5 * SECOND).unwrap(), "it is stored");
+            assert_eq!(studio.device_of("a"), Some(CARD));
+            assert_eq!(studio.open(), [CARD]);
+        }
+
+        #[test]
+        fn a_pick_ends_with_its_window() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None), ("b", None)]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            let hanging_pick = studio.pick_meanwhile("b", "headphones");
+
+            at_once(|| {
+                studio
+                    .outputs
+                    .follow(studio.layout("main", &[("a", None)]), true)
+            });
+
+            assert!(!hanging_pick.recv_timeout(5 * SECOND).unwrap());
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+            assert_eq!(studio.open(), ["speakers"]);
+        }
+
+        #[test]
+        fn a_device_that_hangs_while_it_closes_opens_again_once_it_has_closed() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None), ("b", Some("headphones"))]);
+            studio.devices.hang_device("headphones", true);
+
+            at_once(|| {
+                studio
+                    .outputs
+                    .follow(studio.layout("main", &[("a", None)]), true)
+            });
+            let while_it_closes = studio.open();
+            let windows = [("a", None), ("c", Some("headphones"))];
+            at_once(|| studio.outputs.follow(studio.layout("main", &windows), true));
+            studio.devices.hang_device("headphones", false);
+            studio.rest();
+
+            assert_eq!(while_it_closes, ["speakers"]);
+            assert_eq!(studio.open(), ["speakers", "headphones"]);
+            assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_volume_set_while_the_device_opens_is_the_one_that_it_plays_at() {
+            let studio = studio(&["speakers"]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            let windows = studio.layout("main", &[("a", None)]);
+            studio.outputs.follow(windows, true);
+            assert!(studio.outputs.may_play(), "it is about to");
+
+            for volume in [0.8, 0.4, 0.25] {
+                at_once(|| studio.outputs.set_volume("a", volume)).unwrap();
+            }
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+
+            assert_eq!(studio.gain(), 0.25);
+        }
+
+        #[test]
+        fn a_pick_that_fails_while_the_window_starts_lets_it_start() {
+            let studio = studio(&["speakers", CARD]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            let windows = studio.layout("main", &[("a", None)]);
+            studio.outputs.follow(windows, true);
+            studio
+                .devices
+                .change(CARD, |device| device.is_there = false);
+
+            let card = studio.devices.id(CARD);
+            let picked = at_once(|| studio.outputs.pick("a", &card, || ()));
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+
+            assert_eq!(picked, Err(OutputError::NotFound));
+            assert_eq!(studio.device_of("a"), Some("speakers"));
+        }
+
+        #[test]
+        fn a_quit_does_not_wait_for_a_host_that_never_answers() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None)]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+
+            let started = Instant::now();
+            studio.outputs.stop();
+
+            assert!(started.elapsed() < 2 * CLOSE_LIMIT);
+            assert_eq!(studio.open(), Vec::<&str>::new());
+            studio.devices.hang(AudioHost::PipeWire, false);
+        }
+
+        #[test]
+        fn on_another_host_no_window_takes_the_default_device_that_another_one_plays_on() {
+            let studio = studio(&["speakers", CARD]);
+            studio.follow(&[("a", None), ("b", None)]);
+            studio.pick("b", CARD).unwrap();
+
+            studio.set_host(AudioHost::Alsa);
+
+            assert_eq!(studio.open(), [CARD]);
+            assert_eq!(studio.gain(), 1.0, "never twice as loud by itself");
+            assert_eq!([studio.status("a"), studio.status("b")], ["none", "open"]);
+            studio.set_host(AudioHost::PipeWire);
+            assert_eq!(studio.device_of("a"), Some("speakers"), "it is free there");
+            assert_eq!(studio.open(), ["speakers"]);
         }
 
         #[test]
@@ -1426,7 +2024,10 @@ mod tests {
             let mut quieter = window("b", None);
             quieter.settings.volume = 0.25;
 
-            studio.outputs.follow(vec![quieter]);
+            studio
+                .outputs
+                .follow(layout("evening", vec![quieter]), true);
+            studio.rest();
 
             assert!(Arc::ptr_eq(&clock, &studio.clock_of("speakers")));
             assert_eq!(studio.gain(), 0.25);
@@ -1441,7 +2042,9 @@ mod tests {
             studio.follow(&[("a", None)]);
             let stored = |name| {
                 let mut is_stored = false;
-                let picked = studio.outputs.pick("a", &id(name), || is_stored = true);
+                let picked = studio
+                    .outputs
+                    .pick("a", &studio.devices.id(name), || is_stored = true);
                 (picked, is_stored)
             };
 
@@ -1527,7 +2130,7 @@ mod tests {
             studio.follow(&[("a", None), ("b", Some("headphones"))]);
             studio.wait(5);
             assert_eq!(studio.status("b"), "missing");
-            assert_eq!(studio.device_of("b"), id("headphones"));
+            assert_eq!(studio.device_of("b"), Some("headphones"));
             assert_eq!(open_message_keys(&studio.store), ["audio_output_not_found"]);
             studio.plug_in("headphones");
             studio.wait(10);
@@ -1574,7 +2177,7 @@ mod tests {
             studio.plug_in("speakers");
             studio.wait(10);
 
-            assert_eq!(studio.device_of("a"), id("speakers"));
+            assert_eq!(studio.device_of("a"), Some("speakers"));
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
         }
 
@@ -1586,7 +2189,7 @@ mod tests {
                 let clock = studio.clock_of("headphones");
                 studio.wait_until("a callback", |_| clock.frames_consumed() > 0);
 
-                stands_still("headphones", true);
+                studio.devices.stand_still("headphones", true);
                 studio.wait_until("the stall", |studio| studio.status("b") == "missing");
                 assert_eq!(studio.status("a"), "open");
                 if is_unplugged {
@@ -1594,12 +2197,12 @@ mod tests {
                         .devices
                         .change("headphones", |device| device.is_there = false);
                 }
-                studio.wait(1);
+                studio.wait(5);
                 let was_gone = clock.is_gone();
-                stands_still("headphones", false);
+                studio.devices.stand_still("headphones", false);
                 studio.plug_in("headphones");
                 studio.wait_until("it is back", |studio| {
-                    !studio.clock_of("headphones").is_lost() || is_unplugged
+                    is_unplugged || !studio.clock_of("headphones").is_lost()
                 });
                 studio.wait(10);
 
@@ -1617,49 +2220,42 @@ mod tests {
             studio.follow(&[("a", Some("headphones")), ("b", None)]);
             let clock = studio.clock_of("headphones");
             studio.wait_until("a callback", |_| clock.frames_consumed() > 0);
-            stands_still("headphones", true);
+            studio.devices.stand_still("headphones", true);
             studio.wait_until("the stall", |studio| studio.status("a") == "missing");
-            stands_still("headphones", false);
 
             studio.pick("b", "headphones").unwrap();
+            studio.devices.stand_still("headphones", false);
 
+            assert!(!Arc::ptr_eq(&clock, &studio.clock_of("headphones")));
             assert_eq!(studio.open(), ["headphones"]);
             assert_eq!([studio.status("a"), studio.status("b")], ["open", "open"]);
             assert_eq!(studio.gain(), 2.0);
         }
 
-        /// PipeWire has speakers and headphones, and ALSA a card.
-        fn studio_with_two_hosts() -> Studio {
-            let studio = studio(&["speakers", "headphones", "card"]);
-            let on_alsa = |device: &mut TestDevice| device.host = AudioHost::Alsa;
-            studio.devices.change("card", on_alsa);
-            studio
-        }
-
         #[test]
         fn on_another_host_a_window_without_a_device_there_waits_and_the_first_plays_its_default() {
-            let studio = studio_with_two_hosts();
+            let studio = studio(&["speakers", "headphones", CARD]);
             studio.follow(&[("a", Some("speakers")), ("b", Some("headphones"))]);
 
-            assert!(studio.outputs.set_host(AudioHost::Alsa));
+            studio.set_host(AudioHost::Alsa);
             let on_alsa = (studio.open(), studio.status("b"));
-            studio.outputs.set_host(AudioHost::PipeWire);
+            studio.set_host(AudioHost::PipeWire);
 
-            assert_eq!(on_alsa, (vec!["card".to_owned()], "none".to_owned()));
+            assert_eq!(on_alsa, (vec![CARD], "none".to_owned()));
             assert_eq!(studio.open(), ["speakers", "headphones"], "both are back");
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
         }
 
         #[test]
         fn a_window_plays_on_when_the_new_host_has_no_device_and_looks_there_once_it_is_gone() {
-            let mut studio = studio_with_two_hosts();
+            let mut studio = studio(&["speakers", "headphones", CARD]);
             studio
                 .devices
-                .change("card", |device| device.is_there = false);
+                .change(CARD, |device| device.is_there = false);
             studio.follow(&[("a", None)]);
 
             for _ in 0..2 {
-                studio.outputs.set_host(AudioHost::Alsa);
+                studio.set_host(AudioHost::Alsa);
             }
             studio.wait(5);
             assert_eq!(studio.open(), ["speakers"]);
@@ -1670,21 +2266,21 @@ mod tests {
             studio.wait(5);
             assert_eq!(studio.status("a"), "none");
             assert_eq!(open_message_keys(&studio.store), ["audio_output_no_device"]);
-            studio.plug_in("card");
+            studio.plug_in(CARD);
             studio.wait(10);
 
-            assert_eq!(studio.open(), ["card"]);
+            assert_eq!(studio.open(), [CARD]);
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
         }
 
         #[test]
         fn a_pick_after_a_failed_host_change_is_followed_on_its_own_host() {
-            let mut studio = studio_with_two_hosts();
+            let mut studio = studio(&["speakers", "headphones", CARD]);
             studio
                 .devices
-                .change("card", |device| device.is_there = false);
+                .change(CARD, |device| device.is_there = false);
             studio.follow(&[("a", None)]);
-            studio.outputs.set_host(AudioHost::Alsa);
+            studio.set_host(AudioHost::Alsa);
 
             studio.pick("a", "headphones").unwrap();
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
@@ -1692,35 +2288,17 @@ mod tests {
             studio.wait(1);
 
             assert_eq!(studio.status("a"), "missing");
-            assert_eq!(studio.device_of("a"), id("headphones"));
-        }
-
-        #[test]
-        fn a_look_gives_way_to_whatever_holds_the_outputs_and_the_next_one_tries_again() {
-            let mut studio = studio(&["speakers"]);
-            studio.follow(&[("a", Some("speakers"))]);
-            studio.unplug("speakers");
-            studio.outputs.check(studio.now);
-            studio.plug_in("speakers");
-            let due = studio.now + SECOND;
-
-            let opening = studio.outputs.hold();
-            assert_eq!(studio.outputs.check(due), OutputLook::Fine);
-            studio.outputs.look_for_devices(due);
-            drop(opening);
-
-            assert_eq!(studio.outputs.check(due), OutputLook::DeviceWanted);
-            studio.wait(1);
-            assert_eq!(studio.status("a"), "open");
+            assert_eq!(studio.device_of("a"), Some("headphones"));
         }
 
         #[test]
         fn the_picked_clock_paces_the_engine_from_the_moment_its_device_opens() {
             let studio = studio(&["speakers", "headphones"]);
+            let listed = |_: &str| Default::default();
             studio
                 .outputs
                 .lock_clock_picker()
-                .pick(id("headphones"), &[]);
+                .pick(studio.devices.id("headphones"), &[], listed);
 
             studio.follow(&[("a", None), ("b", Some("headphones"))]);
 

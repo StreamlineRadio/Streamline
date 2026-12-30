@@ -245,7 +245,12 @@ fn main() {
     let audio_engine = running_engine.as_deref().cloned();
     stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
-        audio::follow_outputs(audio_engine, &settings, runtime.handle());
+        audio::follow_outputs(
+            audio_engine,
+            &settings,
+            Arc::clone(&device_watch),
+            runtime.handle(),
+        );
     }
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {

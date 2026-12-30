@@ -2,7 +2,7 @@
 	import { DECK_INTERFACE } from '@streamline/module-deck';
 	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
-	import { AUDIO_DEVICES_INTERFACE, LOCAL_OUTPUT_INTERFACE } from '@streamline/module-local-output';
+	import { LOCAL_OUTPUT_INTERFACE } from '@streamline/module-local-output';
 	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
@@ -15,7 +15,7 @@
 		type OpenDialog,
 		type OpenToast
 	} from './lib/bindings';
-	import { AUDIO_CLOCK_INTERFACE, readClockDevices } from './lib/audio-clock';
+	import { AUDIO_CLOCK_INTERFACE, type ClockDevice } from './lib/audio-clock';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
@@ -53,10 +53,7 @@
 		(store.state('host', 'streamline:settings@1')?.['audio.clock'] ?? 'auto') as string
 	);
 	const clockDevices = $derived(
-		readClockDevices(
-			store.state('audio-clock', AUDIO_CLOCK_INTERFACE),
-			store.state('audio-devices', AUDIO_DEVICES_INTERFACE)
-		)
+		(store.state('audio-clock', AUDIO_CLOCK_INTERFACE)?.devices ?? []) as ClockDevice[]
 	);
 	const audioHost = $derived(
 		(store.state('host', 'streamline:settings@1')?.['audio.host'] ?? 'auto') as AudioHost

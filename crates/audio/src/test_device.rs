@@ -35,6 +35,23 @@ pub fn stand_still(name: &'static str, stands_still: bool) {
     names.extend(stands_still.then_some(name));
 }
 
+/// The devices whose host doesn't answer for now.
+static HANGING: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// Opening and closing the device waits until its host answers again.
+pub fn hang(name: &'static str, hangs: bool) {
+    let mut names = HANGING.lock().unwrap();
+    names.retain(|other| *other != name);
+    names.extend(hangs.then_some(name));
+}
+
+fn wait_for_the_host_of(name: &str) {
+    // A test that fails must end.
+    while HANGING.lock().unwrap().contains(&name) && !thread::panicking() {
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// A device with this name.
 pub fn silent_device(name: &'static str) -> cpal::Device {
     silent_device_on(HostId::Custom, name)
@@ -51,6 +68,11 @@ pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
         leaves: false,
     })
     .into()
+}
+
+/// A device on another host than that of `silent_device`.
+pub fn silent_device_elsewhere(name: &'static str) -> cpal::Device {
+    silent_device_on(cpal::ALL_HOSTS[0], name)
 }
 
 /// A device that takes this many frames at once, whatever it is asked.
@@ -255,6 +277,7 @@ impl DeviceTrait for SilentDevice {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        wait_for_the_host_of(self.name);
         let mut buffer = vec![0.0_f32; self.frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {
             callback: StreamInstant::ZERO,
@@ -302,6 +325,7 @@ impl SilentDevice {
             })
             .unwrap();
         SilentStream {
+            name,
             running,
             frames: self.frames,
             thread: Some(thread),
@@ -317,6 +341,7 @@ fn data_of(buffer: &mut [f32]) -> Data {
 }
 
 struct SilentStream {
+    name: &'static str,
     running: Arc<AtomicBool>,
     frames: usize,
     thread: Option<JoinHandle<()>>,
@@ -342,6 +367,7 @@ impl StreamTrait for SilentStream {
 
 impl Drop for SilentStream {
     fn drop(&mut self) {
+        wait_for_the_host_of(self.name);
         self.running.store(false, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();

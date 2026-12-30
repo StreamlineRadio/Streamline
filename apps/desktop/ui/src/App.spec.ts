@@ -1191,7 +1191,15 @@ describe('App', () => {
 						instance: 'audio-clock',
 						interface: 'streamline:audio-clock@1',
 						state: {
-							devices: [{ id: 'host:speakers', name: 'Speakers', isInput: false, isThere: true }]
+							devices: [
+								{
+									id: 'host:speakers',
+									name: 'Speakers',
+									isInput: false,
+									isThere: true,
+									isPluggedIn: true
+								}
+							]
 						}
 					}
 				]

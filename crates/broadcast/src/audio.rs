@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
+use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
@@ -31,7 +32,7 @@ use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
-use crate::outputs::{OutputLook, Outputs};
+use crate::outputs::{Devices, Outputs};
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -52,8 +53,7 @@ pub struct AudioEngine {
     stats: StatsHandle,
     /// The node number of the next player.
     next_node: AtomicU32,
-    /// Apart from `parts`, so a new player or tap never waits for a device that opens.
-    outputs: Outputs,
+    outputs: Arc<Outputs>,
     parts: Mutex<Option<Parts>>,
 }
 
@@ -145,9 +145,10 @@ pub fn start(
     toasts: &Arc<Toasts>,
     health: &Health,
 ) -> Option<RunningEngine> {
-    let started = backend
-        .map_err(StartFailure::from)
-        .and_then(|backend| AudioEngine::start(backend, host, store, Arc::clone(toasts)));
+    let started = backend.map_err(StartFailure::from).and_then(|backend| {
+        let toasts = Arc::clone(toasts);
+        AudioEngine::start(backend, Box::new(backend), host, store, toasts)
+    });
     match started {
         Ok(audio_engine) => {
             let stats = audio_engine.stats.clone();
@@ -178,10 +179,15 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
 /// is dropped: a picked clock that comes back paces the engine again, and the Local Outputs show a
 /// device that went missing or came back. A picked device that isn't there opens once it is. Any other
 /// gives way to the default device.
-pub fn follow_outputs(audio_engine: &Arc<AudioEngine>, settings: &Settings, runtime: &Handle) {
+pub fn follow_outputs(
+    audio_engine: &Arc<AudioEngine>,
+    settings: &Settings,
+    device_watch: Arc<DeviceWatch>,
+    runtime: &Handle,
+) {
     audio_engine
         .outputs
-        .pick_clock(settings)
+        .pick_clock(settings, &device_watch)
         .expect("the settings load");
     let audio_engine = Arc::downgrade(audio_engine);
     runtime.spawn(async move {
@@ -192,28 +198,29 @@ pub fn follow_outputs(audio_engine: &Arc<AudioEngine>, settings: &Settings, runt
             let Some(audio_engine) = audio_engine.upgrade() else {
                 return;
             };
-            audio_engine.outputs.follow_clock();
-            match audio_engine.outputs.check(Instant::now()) {
-                OutputLook::Stopped => return,
-                OutputLook::Fine => {}
-                OutputLook::DeviceWanted => {
-                    // Listing and opening devices wait on the audio host.
-                    let looked = tokio::task::spawn_blocking(move || {
-                        audio_engine.outputs.look_for_devices(Instant::now());
-                    })
-                    .await;
-                    if let Err(err) = looked {
-                        tracing::error!(%err, "the look for the output devices failed");
-                    }
-                }
+            audio_engine.outputs.follow_clock(&device_watch);
+            if !audio_engine.outputs.check(Instant::now()) {
+                return;
             }
         }
     });
 }
 
+/// Starts the engine on these devices.
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
+pub(crate) fn start_with(
+    devices: Box<dyn Devices>,
+    store: &Arc<Store>,
+    toasts: Arc<Toasts>,
+) -> RunningEngine {
+    let started = AudioEngine::start(Backend::Device, devices, AudioHost::Auto, store, toasts);
+    RunningEngine(Arc::new(started.expect("the engine starts")))
+}
+
 impl AudioEngine {
     fn start(
         backend: Backend,
+        devices: Box<dyn Devices>,
         host: AudioHost,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
@@ -228,7 +235,7 @@ impl AudioEngine {
             Engine::start_without_output_ring(graph(&master, &[], &[]), engine_clock, levels)?;
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
         let sinks = engine.output_sinks();
-        let outputs = Outputs::new(backend, host, sinks, clock_picker, store, toasts);
+        let outputs = Outputs::new(backend, devices, host, sinks, clock_picker, store, toasts);
         tracing::info!(?backend, "the audio engine runs");
         Ok(Self {
             store: Arc::clone(store),
@@ -247,7 +254,7 @@ impl AudioEngine {
     }
 
     /// The Local Outputs, which play what this engine plays.
-    pub fn outputs(&self) -> &Outputs {
+    pub fn outputs(&self) -> &Arc<Outputs> {
         &self.outputs
     }
 
@@ -446,7 +453,9 @@ mod tests {
     use super::*;
     use crate::clock;
     #[cfg(debug_assertions)]
-    use crate::outputs::{OutputSettings, OutputWindow};
+    use crate::outputs::{OutputLayout, OutputSettings, OutputWindow};
+    #[cfg(debug_assertions)]
+    use crate::test_devices::TestDevices;
     use crate::test_host::snapshot_entry;
 
     struct Host {
@@ -583,7 +592,7 @@ mod tests {
         let blocks_after = blocks(&audio_engine);
 
         wait_until("blocks", || blocks(&audio_engine) > blocks_after + 10);
-        assert_eq!(audio_engine.outputs.host(), Some(AudioHost::PulseAudio));
+        assert_eq!(audio_engine.outputs.host(), AudioHost::PulseAudio);
         assert_eq!(open_toasts(&host.store), json!([]));
     }
 
@@ -627,10 +636,7 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Device)).unwrap();
         let mut tap = audio_engine.add_tap(0).unwrap();
-        audio_engine.outputs.follow(vec![OutputWindow {
-            id: "window-1".to_owned(),
-            settings: OutputSettings::default(),
-        }]);
+        audio_engine.outputs.follow(one_window(), true);
 
         for (chosen, prefix) in [
             (AudioHost::PulseAudio, "pulseaudio:"),
@@ -638,10 +644,11 @@ mod tests {
             (AudioHost::PipeWire, "pipewire:"),
         ] {
             change_host(Some(&audio_engine), &host.toasts, chosen);
-            let (_, devices) = audio_engine.outputs.windows_and_devices();
-            println!("{chosen:?}: {devices:?}");
-            assert_eq!(devices.len(), 1);
-            assert!(devices[0].starts_with(prefix), "{chosen:?}: {devices:?}");
+            wait_until("the only device to be one of the new host", || {
+                let (_, devices) = audio_engine.outputs.windows_and_devices();
+                println!("{chosen:?}: {devices:?}");
+                devices.len() == 1 && devices[0].starts_with(prefix)
+            });
             while tap.pop().is_some() {}
             wait_until("a block on the tap", || tap.pop().is_some());
         }
@@ -662,11 +669,20 @@ mod tests {
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let runtime = Runtime::new().unwrap();
 
-        follow_outputs(&audio_engine, &settings, runtime.handle());
+        let device_watch = DeviceWatch::start(Backend::Null, AudioHost::Auto, host.store.clone());
 
+        follow_outputs(
+            &audio_engine,
+            &settings,
+            Arc::new(device_watch),
+            runtime.handle(),
+        );
+
+        // The devices of the other tests are offered too.
         let offered = snapshot_entry(&host.store, clock::INSTANCE, clock::INTERFACE);
-        assert_eq!(offered["devices"][0]["id"], "host:interface");
-        assert_eq!(offered["devices"][0]["isThere"], false);
+        let mut devices = offered["devices"].as_array().unwrap().iter();
+        let picked = devices.find(|device| device["id"] == "host:interface");
+        assert_eq!(picked.unwrap()["isThere"], false);
     }
 
     #[test]
@@ -760,6 +776,7 @@ mod tests {
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
         let outputs = Outputs::new(
             Backend::Null,
+            Box::new(Backend::Null),
             AudioHost::Auto,
             engine.output_sinks(),
             ClockPicker::new(Arc::clone(&host.store), choice, timer),
@@ -1084,9 +1101,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn a_graph_that_was_replaced_is_freed_also_while_a_device_opens() {
         let host = host();
-        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let devices = TestDevices::new(&["speakers"]);
+        let audio_engine = devices.engine(&host.store, &host.toasts);
         let freed = Arc::new(AtomicBool::new(false));
         let mut builder = GraphBuilder::new();
         let node = builder.add(DropFlag(Arc::clone(&freed)));
@@ -1103,10 +1122,25 @@ mod tests {
         });
         assert!(!freed.load(Ordering::Relaxed));
 
+        devices.hang(AudioHost::PipeWire, true);
+        audio_engine.outputs.follow(one_window(), true);
         audio_engine.set_players(Vec::new());
-        let _opening = audio_engine.outputs.hold();
 
         wait_until("the old graph to go", || freed.load(Ordering::Relaxed));
+        assert!(audio_engine.outputs.may_play(), "the device still opens");
+        devices.hang(AudioHost::PipeWire, false);
+    }
+
+    /// A layout with a Local Output that plays on the default device.
+    #[cfg(debug_assertions)]
+    fn one_window() -> Option<OutputLayout> {
+        Some(OutputLayout {
+            id: "main".to_owned(),
+            windows: vec![OutputWindow {
+                id: "window-1".to_owned(),
+                settings: OutputSettings::default(),
+            }],
+        })
     }
 
     fn silent_player() -> Arc<PlayerHandle> {

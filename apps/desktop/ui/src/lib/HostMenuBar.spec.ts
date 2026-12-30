@@ -16,8 +16,10 @@ vi.mock('./bindings', () => ({
 	commands: { audioHosts, openHelpLink, openLogsFolder, settingsSet }
 }));
 
-const SPEAKERS = { id: 'host:speakers', name: 'Speakers', isInput: false, isThere: true };
-const HEADSET = { id: 'host:headset', name: 'Headset', isInput: false, isThere: true };
+const OPEN = { isInput: false, isThere: true, isPluggedIn: true };
+const SPEAKERS = { id: 'host:speakers', name: 'Speakers', ...OPEN };
+const HEADSET = { id: 'host:headset', name: 'Headset', ...OPEN };
+const GONE = { isThere: false, isPluggedIn: false };
 
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
 	audioClock: 'auto',
@@ -755,7 +757,7 @@ describe('HostMenuBar', () => {
 
 		it('says of a device that records that it is an input, and of the stored one that it is missing', async () => {
 			const microphone = { ...HEADSET, id: 'host:microphone', isInput: true };
-			const missing = { ...microphone, id: 'host:gone', name: 'Interface', isThere: false };
+			const missing = { ...microphone, id: 'host:gone', name: 'Interface', ...GONE };
 			render(
 				HostMenuBar,
 				props({ audioClock: 'host:gone', clockDevices: [HEADSET, microphone, missing] })
@@ -774,7 +776,7 @@ describe('HostMenuBar', () => {
 		});
 
 		it('says of the stored device that it is not in use while it is plugged in', async () => {
-			const unused = { ...HEADSET, isThere: false, isPluggedIn: true };
+			const unused = { ...HEADSET, isThere: false };
 			render(HostMenuBar, props({ audioClock: HEADSET.id, clockDevices: [SPEAKERS, unused] }));
 
 			await openClock();
@@ -834,7 +836,7 @@ describe('HostMenuBar', () => {
 
 		it('speaks Dutch on a Dutch system', async () => {
 			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
-			const missing = { ...HEADSET, isInput: true, isThere: false };
+			const missing = { ...HEADSET, isInput: true, ...GONE };
 			const unused = { ...missing, id: 'host:unused', isPluggedIn: true };
 			render(HostMenuBar, props({ clockDevices: [missing, unused] }));
 

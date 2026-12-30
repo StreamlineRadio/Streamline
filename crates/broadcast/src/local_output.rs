@@ -73,6 +73,8 @@ impl OutputToasts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
+    /// A new window waits for its device to open.
+    Opening,
     /// The device is open and plays.
     Open,
     /// The device stopped playing, or the chosen one didn't open.
@@ -85,6 +87,7 @@ enum Status {
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
+            Status::Opening => "opening",
             Status::Open => "open",
             Status::Missing => "missing",
             Status::None => "none",
@@ -183,6 +186,11 @@ impl LocalOutput {
         self.publish();
     }
 
+    /// The window is new, and this device opens for it, or the default one for `None`.
+    pub(crate) fn opens(&mut self, device_id: Option<&str>) {
+        self.show(Status::Opening, device_id, None);
+    }
+
     /// The window plays on this device.
     pub(crate) fn opened(&mut self, device_id: &str, device_name: &str) {
         self.show(Status::Open, Some(device_id), Some(device_name));
@@ -193,7 +201,7 @@ impl LocalOutput {
         self.show(Status::None, None, None);
     }
 
-    /// Whether it plays nothing, and looks for nothing to play on.
+    /// Whether it waits for a pick: it plays nothing, and looks for nothing to play on.
     pub(crate) fn is_idle(&self) -> bool {
         self.status == Status::None && self.retry.is_none()
     }
@@ -303,12 +311,13 @@ impl LocalOutput {
             .is_some_and(|retry| !mem::replace(&mut retry.has_failed, true))
     }
 
-    /// Publishes the volume when it changed.
-    pub(crate) fn show_volume(&mut self, volume: f32) {
-        if volume != self.volume {
-            self.volume = volume;
-            self.publish();
-        }
+    pub(crate) fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        self.publish();
     }
 
     fn raise_missing_toast(&mut self) {
@@ -449,6 +458,26 @@ mod tests {
             host.state(),
             json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0})
         );
+    }
+
+    #[test]
+    fn a_new_window_shows_that_its_device_opens() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.opens(Some("pipewire:headphones"));
+
+        assert_eq!(
+            host.state(),
+            json!({
+                "deviceId": "pipewire:headphones",
+                "deviceName": null,
+                "status": "opening",
+                "volume": 1.0
+            })
+        );
+        assert!(!local_output.is_idle());
+        assert!(!local_output.is_open());
     }
 
     #[test]
@@ -811,7 +840,7 @@ mod tests {
         let host = host();
         let mut local_output = host.local_output();
 
-        local_output.show_volume(0.25);
+        local_output.set_volume(0.25);
 
         assert_eq!(host.state()["volume"], 0.25);
     }

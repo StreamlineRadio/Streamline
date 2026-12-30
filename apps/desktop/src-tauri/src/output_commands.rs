@@ -75,7 +75,6 @@ mod tests {
     use streamline_audio::device_list::list_devices;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::local_output::INTERFACE;
-    use streamline_broadcast::outputs::OutputWindow;
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
     use streamline_core::health::Health;
     use streamline_core::layouts::{LOCAL_OUTPUT_MODULE_ID, WindowPlace};
@@ -92,6 +91,7 @@ mod tests {
 
     use super::*;
     use crate::ipc::WEBVIEW_ORIGIN;
+    use crate::module_switches::output_layout;
 
     /// With two Local Output windows.
     struct App {
@@ -132,7 +132,8 @@ mod tests {
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let audio_engine = audio_engine(&store, &toasts);
         if let Some(audio_engine) = &audio_engine {
-            audio_engine.outputs().follow(output_windows(&layouts));
+            let layout = layouts.active().as_ref().map(output_layout);
+            audio_engine.outputs().follow(layout, true);
         }
         let app = mock_builder()
             .manage(audio_engine.as_deref().cloned())
@@ -152,10 +153,6 @@ mod tests {
             window,
             outputs,
         }
-    }
-
-    fn output_windows(layouts: &Layouts) -> Vec<OutputWindow> {
-        crate::module_switches::output_windows(layouts.active().as_ref())
     }
 
     fn null_engine_app() -> App {
@@ -189,8 +186,9 @@ mod tests {
 
         /// What the layout keeps of the windows.
         fn kept(&self) -> [(Option<String>, f32); 2] {
-            let windows = output_windows(&self.layouts);
-            let kept = windows
+            let layout = output_layout(&self.layouts.active().expect("a layout"));
+            let kept = layout
+                .windows
                 .into_iter()
                 .map(|window| (window.settings.device_id, window.settings.volume));
             kept.collect::<Vec<_>>().try_into().expect("two windows")

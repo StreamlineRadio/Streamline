@@ -1108,15 +1108,9 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     }
 
     for name in ["first", "second", "third", "fourth", "fifth", "sixth"] {
-        studio
-            .sink
-            .open_found(silent_device(name).into(), || ())
-            .unwrap();
+        studio.sink.play_on(silent_device(name));
         studio.wait_for_the_device();
-        studio
-            .follower
-            .open_found(silent_device("follower").into(), || ())
-            .unwrap();
+        studio.follower.play_on(silent_device("follower"));
         studio
             .input
             .open(microphone("microphone", 2, 44_100).into())
@@ -1159,10 +1153,7 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
         studio.load_and_play(1, &song);
     }
     studio.sink.close();
-    studio
-        .sink
-        .open_found(silent_device("last").into(), || ())
-        .unwrap();
+    studio.sink.play_on(silent_device("last"));
     studio.wait_for_the_device();
     drop(studio.engine);
     drop(studio.sink);

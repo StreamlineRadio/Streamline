@@ -9,5 +9,7 @@ pub mod local_output;
 pub mod outputs;
 #[cfg(debug_assertions)]
 pub mod slow_sink;
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
+pub mod test_devices;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_host;

@@ -50,6 +50,8 @@ pub(crate) struct OpenDevice {
     name: OnceLock<String>,
     /// When the stream took over the clock. Another one may run it until then.
     started: OnceLock<Instant>,
+    /// It plays or records nothing any more, and only has to close.
+    has_stopped: AtomicBool,
     is_lost: AtomicBool,
 }
 
@@ -110,6 +112,7 @@ impl OpenDevices {
             since: Instant::now(),
             name: OnceLock::new(),
             started: OnceLock::new(),
+            has_stopped: AtomicBool::new(false),
             is_lost: AtomicBool::new(false),
         });
         open.push(Arc::downgrade(&device));
@@ -131,7 +134,9 @@ impl OpenDevices {
     /// both sides have the same clock.
     fn clocks(&self) -> Vec<ClockDevice> {
         let mut open: Vec<_> = self.lock().iter().filter_map(Weak::upgrade).collect();
-        open.retain(|device| device.started.get().is_some());
+        open.retain(|device| {
+            device.started.get().is_some() && !device.has_stopped.load(Ordering::Relaxed)
+        });
         // The clock belongs to the stream that started last.
         open.sort_by_key(|device| Reverse(device.started.get().copied()));
         let mut clocks: Vec<Arc<OpenDevice>> = Vec::new();
@@ -203,6 +208,11 @@ impl OpenDevices {
 }
 
 impl OpenDevice {
+    /// It can't be a clock any more, also when closing it takes long.
+    pub(crate) fn stop(&self) {
+        self.has_stopped.store(true, Ordering::Relaxed);
+    }
+
     /// Whether the device was unplugged, also when it is back since, or its server moved the
     /// stream to another device to record from.
     fn is_gone(&self, listing: &Listing, asked_at: Instant) -> bool {

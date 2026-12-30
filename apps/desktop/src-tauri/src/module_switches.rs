@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
-use streamline_broadcast::outputs::{OutputSettings, OutputWindow};
+use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
     DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts,
@@ -162,8 +162,8 @@ impl ModuleSwitches {
         self.follow_outputs();
     }
 
-    /// Plays in the Local Output windows of the active layout while the module is on. It blocks while
-    /// devices open.
+    /// Plays in the Local Output windows of the active layout while the module is on. The devices open
+    /// after this.
     fn follow_outputs(&self) {
         let Some(audio_engine) = &self.audio_engine else {
             return;
@@ -171,24 +171,26 @@ impl ModuleSwitches {
         let following = self.following_outputs.lock();
         let _following = following.unwrap_or_else(PoisonError::into_inner);
         let is_on = self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID);
-        let layout = self.layouts.active().filter(|_| is_on);
+        let layout = self.layouts.active();
         audio_engine
             .outputs()
-            .follow(output_windows(layout.as_ref()));
+            .follow(layout.as_ref().map(output_layout), is_on);
     }
 }
 
 /// The Local Output windows of a layout, in its order.
-pub fn output_windows(layout: Option<&Layout>) -> Vec<OutputWindow> {
-    let instances = layout.map(|layout| layout.instances.as_slice());
-    let instances = instances.unwrap_or_default().iter();
-    instances
+pub fn output_layout(layout: &Layout) -> OutputLayout {
+    let instances = layout.instances.iter();
+    let windows = instances
         .filter(|instance| instance.module_id == LOCAL_OUTPUT_MODULE_ID)
         .map(|instance| OutputWindow {
             id: instance.id.clone(),
             settings: OutputSettings::from_json(&instance.settings_json),
-        })
-        .collect()
+        });
+    OutputLayout {
+        id: layout.id.clone(),
+        windows: windows.collect(),
+    }
 }
 
 /// Has the modules go by the windows of the active layout.
@@ -252,11 +254,17 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_audio::backend::Backend;
+    use streamline_audio::device_watch::DeviceWatch;
     use streamline_broadcast::local_output;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
+    use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
+    use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     use streamline_plugin_host::{
         CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache, test_hooks,
@@ -337,7 +345,19 @@ pub(crate) mod tests {
         }
 
         fn in_folder(folder: tempfile::TempDir) -> Self {
-            let host = host();
+            Self::of(folder, host())
+        }
+
+        /// The Local Outputs play on these devices.
+        #[cfg(debug_assertions)]
+        fn on(devices: &TestDevices) -> Self {
+            let mut host = host();
+            let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
+            host.audio_engine = Some(devices.engine(&host.store, &toasts));
+            Self::of(tempfile::tempdir().unwrap(), host)
+        }
+
+        fn of(folder: tempfile::TempDir, host: Host) -> Self {
             let decks = Rig::new();
             let modules = lifecycle(&host.store, folder.path());
             decks.save(&[("deck-a", "A")]).unwrap();
@@ -350,9 +370,20 @@ pub(crate) mod tests {
                 &decks.layouts,
                 Some(Arc::clone(&decks.decks)),
             );
+            let settings = Settings::open(
+                Arc::clone(&host.store),
+                Arc::clone(&host.db_writer),
+                streamline_db::open(&host.db_path).unwrap(),
+            );
+            let device_watch =
+                DeviceWatch::start(Backend::Null, AudioHost::Auto, Arc::clone(&host.store));
             let app = mock_builder()
                 .manage(modules)
                 .manage(switches)
+                .manage(host.audio_engine.as_deref().cloned())
+                .manage(Arc::new(settings.unwrap()))
+                .manage(Arc::new(device_watch))
+                .manage(Arc::new(Toasts::new(Arc::clone(&host.store))))
                 .manage(decks.layouts.clone())
                 .manage(OpeningWindows::default())
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
@@ -595,6 +626,61 @@ pub(crate) mod tests {
         assert_eq!(are_there(), [false, false]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         assert_eq!(are_there(), [false, true]);
+    }
+
+    /// As a sound server that crashed halfway. The user has to be able to go on, and to leave it.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_host_that_never_answers_holds_up_no_window_no_volume_and_no_other_host() {
+        let devices = TestDevices::new(&["speakers", CARD]);
+        let app = Fixture::on(&devices);
+        let waiting = app.add_window(LOCAL_OUTPUT_MODULE_ID);
+        let output = app.add_window(LOCAL_OUTPUT_MODULE_ID);
+        devices.hang(AudioHost::PipeWire, true);
+        let audio_engine = Arc::clone(app.host.audio_engine.as_deref().unwrap());
+        let speakers = devices.id("speakers");
+        let hanging_pick =
+            thread::spawn(move || audio_engine.outputs().pick(&waiting, &speakers, || ()));
+        let audio_engine = app.host.audio_engine.as_deref().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !audio_engine.outputs().may_play() {
+            assert!(Instant::now() < deadline, "nothing opens");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let at_once = |command: &str, args: Value| {
+            let started = Instant::now();
+            let reply = invoke(&app.window, command, args);
+            assert!(started.elapsed() < Duration::from_secs(1), "{command}");
+            reply
+        };
+
+        let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
+        let deck = at_once(
+            "layout_add_instance",
+            json!({"moduleId": DECK_MODULE_ID, "place": place}),
+        );
+        assert!(app.decks.decks.deck(deck["id"].as_str().unwrap()).is_ok());
+        for (command, args) in [
+            (
+                "output_select",
+                json!({"windowId": output, "deviceId": devices.id(CARD)}),
+            ),
+            (
+                "settings_set",
+                json!({"key": "audio.host", "value": "alsa"}),
+            ),
+            (
+                "output_set_volume",
+                json!({"windowId": output, "volume": 0.5}),
+            ),
+        ] {
+            assert_eq!(at_once(command, args), Value::Null, "{command}");
+        }
+
+        assert_eq!(hanging_pick.join().unwrap(), Ok(()));
+        let (_, open) = audio_engine.outputs().windows_and_devices();
+        assert_eq!(open, [devices.id(CARD)]);
+        devices.hang(AudioHost::PipeWire, false);
     }
 
     #[test]

@@ -275,8 +275,10 @@ pub(crate) mod tests {
     use serde_json::{Map, Value, json};
     use streamline_audio::{Block, SILENCE};
     use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::now_playing;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
+    use streamline_core::lifecycle::Lifecycle;
     use streamline_core::routing::{Endpoint, NodeId, OUT, Routing};
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
@@ -624,6 +626,43 @@ pub(crate) mod tests {
             state["currentSong"] == Value::Null
         });
         playing_on(rig.position("deck-b") + 0.05);
+    }
+
+    #[test]
+    fn listeners_see_the_song_of_the_deck_that_started_last() {
+        let rig = Rig::new();
+        let titles = now_playing::follow(
+            &Lifecycle::new(),
+            &rig.store,
+            rig.layouts.clone(),
+            rig.runtime.handle(),
+        );
+        let shows = |song: &str| {
+            let deadline = Instant::now() + WAIT;
+            while titles.borrow().line() != song {
+                let shown = titles.borrow().line();
+                assert!(Instant::now() < deadline, "{shown:?} instead of {song:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        let song = rig.long_library_song("From The Library");
+        let a = rig.decks.deck("deck-a").unwrap();
+        a.ask(true).unwrap().load_song(&song).unwrap();
+        shows("The Artist - From The Library");
+
+        rig.play_long_song("deck-b", "no tags");
+        shows("no tags");
+
+        a.pause();
+        rig.decks.deck("deck-b").unwrap().stop_song();
+        shows("");
+
+        // Longer than the song, so its title is there for as long as this takes to see it.
+        a.fade_out(Duration::from_secs(60));
+        shows("The Artist - From The Library");
+        a.eject();
+        shows("");
     }
 
     #[test]

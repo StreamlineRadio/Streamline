@@ -14,7 +14,8 @@ use tokio::task::JoinSet;
 
 use crate::ports::ClosedPort;
 use crate::support::{
-    ENOUGH_AUDIO, PASSWORD, Playing, Stream, aac_codec, eventually, mp3_codec, shoutcast_config,
+    ENOUGH_AUDIO, PASSWORD, Playing, Stream, aac_codec, eventually, mp3_codec, one_title,
+    shoutcast_config,
 };
 
 /// What the DNAS says to a source with the right password.
@@ -396,7 +397,7 @@ async fn aac_goes_out_in_whole_frames_also_after_a_reconnect() {
         ..shoutcast_config(server.port)
     };
 
-    let stream = Stream::start(shoutcast_config, codec);
+    let stream = Stream::start(shoutcast_config, codec, one_title(""));
     stream.until(StreamState::Live, 1).await;
     eventually("the audio", || {
         let received = server.received();
@@ -423,7 +424,7 @@ async fn a_wrong_password_and_an_unknown_stream_end_the_stream() {
     ] {
         let server = FakeServer::start(&[Step::Refuse(answer)]).await;
 
-        let mut stream = Stream::start(shoutcast_config(server.port), mp3_codec());
+        let mut stream = Stream::start(shoutcast_config(server.port), mp3_codec(), one_title(""));
 
         assert_eq!((&mut stream.task).await.unwrap(), expected);
         assert_eq!(
@@ -443,7 +444,7 @@ async fn any_other_refusal_is_tried_again_without_ever_being_live() {
         let server = FakeServer::start(&[step, Step::Accept]).await;
         let started = Instant::now();
 
-        let stream = Stream::start(shoutcast_config(server.port), mp3_codec());
+        let stream = Stream::start(shoutcast_config(server.port), mp3_codec(), one_title(""));
         stream.until(StreamState::Live, 1).await;
 
         assert!(started.elapsed() >= Duration::from_secs(1), "{expected}");
@@ -474,7 +475,7 @@ async fn stopping_the_stream_hangs_up_at_every_stage() {
         (Step::Accept, Stage::Audio),
     ] {
         let server = FakeServer::start(&[step]).await;
-        let stream = Stream::start(shoutcast_config(server.port), mp3_codec());
+        let stream = Stream::start(shoutcast_config(server.port), mp3_codec(), one_title(""));
         eventually("the stage", || {
             server
                 .received()

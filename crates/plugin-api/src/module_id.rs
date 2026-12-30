@@ -71,7 +71,8 @@ impl fmt::Display for ModuleId {
     }
 }
 
-fn is_id_part(part: &str) -> bool {
+/// Lowercase letters, digits and hyphens, without a hyphen at the start or the end.
+pub(crate) fn is_id_part(part: &str) -> bool {
     !part.is_empty()
         && !part.starts_with('-')
         && !part.ends_with('-')

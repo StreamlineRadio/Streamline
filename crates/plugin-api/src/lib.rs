@@ -7,6 +7,7 @@
 //! module, is an async import on the side of the host: the module sees an ordinary call, and the
 //! other modules go on.
 
+mod host_node;
 mod interface;
 pub mod interfaces;
 mod manifest;
@@ -16,6 +17,7 @@ mod text;
 
 use semver::Version;
 
+pub use host_node::{BusName, HostNode, InvalidBusName, InvalidHostNode};
 pub use interface::{Access, InterfaceId, InvalidInterfaceId};
 pub use manifest::{
     Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Port, PortKind, Requirement,

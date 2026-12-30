@@ -1,8 +1,9 @@
-//! The output sinks: each plays the engine's out on an output device. The render thread pushes every
-//! block it delivers into the ring of the open device, at the sink's own gain, and the device
-//! callback copies it out (see `device`). The device that is the engine's clock gets the blocks as
-//! they are, and only while the engine follows it. The others go through a resampler that keeps them
-//! in step (see `follow`). `Engine::output_sinks` hands out the control side.
+//! The output sinks: each plays the monitor of the graph (see `GraphBuilder::set_monitor`) on an
+//! output device. The render thread pushes every block of it into the ring of the open device, at the
+//! sink's own gain, and the device callback copies it out (see `device`). The device that is the
+//! engine's clock gets the blocks as they are, and only while the engine follows it. The others go
+//! through a resampler that keeps them in step (see `follow`). `Engine::output_sinks` hands out the
+//! control side.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -138,7 +139,7 @@ pub(crate) struct SinkControl {
     gain: ParameterHandle,
 }
 
-/// Keeps a device from clipping while what plays on it is louder than the engine's out. Until the
+/// Keeps a device from clipping while what plays on it is louder than the monitor. Until the
 /// first time that it is, the sound passes as it is, without the delay of a limiter. After that it
 /// goes through the limiter until another device opens, since going back would be a jump of 2 ms.
 struct ClipGuard {
@@ -317,7 +318,7 @@ impl OutputSinks {
         }
     }
 
-    /// A sink that plays the engine's out on an output device. `backend` is the one the engine's
+    /// A sink that plays the monitor on an output device. `backend` is the one the engine's
     /// clock came from: on the null backend the sink opens no device. `clock` is for this sink alone.
     /// The device paces the engine when that is the chosen clock, as the state is that the engine
     /// started with, and keeps up with it otherwise. Fails when all of them are in use. One that is
@@ -359,7 +360,7 @@ impl PreparedSink {
     }
 }
 
-/// Opens the output device that plays the engine's out. The device keeps the engine going when its
+/// Opens the output device that plays the monitor. The device keeps the engine going when its
 /// clock is the chosen one, and follows the engine otherwise. On the null backend it has no device to
 /// open. Dropping it closes the device.
 pub struct OutputSink {
@@ -382,7 +383,7 @@ impl OutputSink {
         self.control.as_mut().expect("it is there until the drop")
     }
 
-    /// Plays the engine's out on the device with this id, from `list_devices`, or on the
+    /// Plays the monitor on the device with this id, from `list_devices`, or on the
     /// default device of the chosen host for `None`. On the null backend this always fails with
     /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. The device that
     /// was open is closed once the new one plays, and keeps playing when this fails. Returns the
@@ -413,7 +414,7 @@ impl OutputSink {
         Ok(PreparedSink { output, writer })
     }
 
-    /// Plays the engine's out on the prepared device. The one that was open before is closed.
+    /// Plays the monitor on the prepared device. The one that was open before is closed.
     pub fn start(&mut self, prepared: PreparedSink) {
         // The engine gets the ring before the new device attaches: a ring only gets blocks for a
         // device that attached after it was installed.
@@ -506,6 +507,7 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::block_ring::{BlockReader, block_ring};
+    use crate::buses::Buses;
     #[cfg(debug_assertions)]
     use crate::clock::clock_devices;
     use crate::clock::{ClockSource, EngineClock};
@@ -522,7 +524,7 @@ mod tests {
     use crate::test_decks::{new_deck, ramp_frame, ramp_song};
     #[cfg(debug_assertions)]
     use crate::test_device::{self, silent_device};
-    use crate::test_nodes::{CEILING_WITH_ROUNDING, filled, sine_sample};
+    use crate::test_nodes::{CEILING_WITH_ROUNDING, Signal, filled, sine_sample};
     use crate::{CHANNELS, SAMPLE_RATE};
     use streamline_media::DeckEvent;
 
@@ -1011,6 +1013,63 @@ mod tests {
         assert_eq!(heard.len(), 60 * BLOCK_FRAMES * CHANNELS);
         counted_frames(&heard);
         assert_eq!(engine.stats().sink_dropped_blocks, 0);
+    }
+
+    /// The left channel counts frames, quietly enough for the limiter. The right one is a microphone
+    /// that only goes to the stream.
+    #[test]
+    fn a_device_plays_the_monitor_and_is_at_the_same_frame_as_the_encoders() {
+        const STEP: f32 = 1.0 / 1_048_576.0;
+        let mut builder = GraphBuilder::new();
+        let buses = Buses::new(MasterHandle::default()).add_to(&mut builder);
+        let song = builder.add(Signal {
+            samples: |frame| [frame as f32 * STEP, 0.0],
+            frame: 1,
+        });
+        let microphone = builder.add(Signal {
+            samples: |_| [0.0, 0.25],
+            frame: 0,
+        });
+        builder.connect(song, buses.master.input);
+        builder.connect(song, buses.monitor.input);
+        builder.connect(microphone, buses.master.input);
+        let state = ClockState::manual();
+        let (engine, mut encoder_side) = engine_for(
+            builder.compile(buses.master.output).unwrap(),
+            EngineClock::new(Arc::clone(&state)),
+        );
+        let mut sink = engine
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
+            .unwrap();
+        let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
+        sink.install(writer);
+
+        let (heard, mut ring) = start_device(&state, ring, 60).join().unwrap();
+
+        // The engine replaces every block that the device took, and then waits for the next.
+        wait_until(
+            || ring.slots() >= PRIMED_FRAMES * CHANNELS,
+            "the engine did not answer the device",
+        );
+        let on_the_device = [heard, take_all(&mut ring)].concat();
+        let on_the_device = on_the_device[PRIMED_FRAMES * CHANNELS..].as_chunks::<2>().0;
+        let streamed: Vec<Block> = std::iter::from_fn(|| encoder_side.pop()).collect();
+        let streamed: Vec<[f32; 2]> = streamed
+            .iter()
+            .flat_map(|[left, right]| left.iter().zip(right).map(|(left, right)| [*left, *right]))
+            .collect();
+        let streamed = &streamed[streamed.len() - on_the_device.len()..];
+        assert_eq!(on_the_device.len(), 60 * BLOCK_FRAMES);
+        for (heard, streamed) in on_the_device.iter().zip(streamed) {
+            assert_eq!(heard[0], streamed[0]);
+            assert_eq!((heard[1], streamed[1]), (0.0, 0.25));
+        }
+        let first_frame = on_the_device[0][0];
+        assert_eq!(
+            on_the_device.last().unwrap()[0],
+            first_frame + (60 * BLOCK_FRAMES - 1) as f32 * STEP
+        );
     }
 
     #[test]

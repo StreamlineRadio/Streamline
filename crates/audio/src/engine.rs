@@ -166,8 +166,8 @@ impl Engine {
         Self::spawn(graph, clock, Some(output), levels)
     }
 
-    /// Like `start`, without an output ring: the graph's output only goes to its taps and the
-    /// output sink, and `dropped_blocks` stays 0.
+    /// Like `start`, without an output ring: the graph's output only goes to its taps, and
+    /// `dropped_blocks` stays 0.
     pub fn start_without_output_ring(
         graph: Graph,
         clock: impl Clock,
@@ -230,7 +230,8 @@ impl Engine {
         })
     }
 
-    /// The local outputs: `MAX_OUTPUT_SINKS` sinks, each of which plays the engine's out on a device.
+    /// The local outputs: `MAX_OUTPUT_SINKS` sinks, each of which plays the monitor of the graph on a
+    /// device.
     pub fn output_sinks(&self) -> OutputSinks {
         self.sinks.clone()
     }
@@ -294,7 +295,7 @@ impl<C: Clock> Render<C> {
         for _ in 1..due {
             self.xruns.record_late_block();
             self.graph.tap_silence();
-            self.deliver(SILENCE);
+            self.deliver(SILENCE, SILENCE);
             self.pace.pass_late_block();
         }
         if due == 0 {
@@ -307,7 +308,7 @@ impl<C: Clock> Render<C> {
         self.stats
             .render_nanos
             .fetch_add(render_nanos, Ordering::Relaxed);
-        self.deliver(*self.graph.output());
+        self.deliver(*self.graph.output(), *self.graph.monitor());
         for &entry in self.graph.levels() {
             if self.levels.push(entry) {
                 self.stats
@@ -317,16 +318,13 @@ impl<C: Clock> Render<C> {
         }
     }
 
-    fn deliver(&mut self, block: Block) {
-        if self
-            .output
-            .as_mut()
-            .is_some_and(|output| output.push(&block))
-        {
+    /// `out` goes to the output ring, and `monitor` to the devices.
+    fn deliver(&mut self, out: Block, monitor: Block) {
+        if self.output.as_mut().is_some_and(|output| output.push(&out)) {
             self.stats.dropped_blocks.fetch_add(1, Ordering::Relaxed);
         }
         for sink in &mut self.sinks {
-            sink.push(&block);
+            sink.push(&monitor);
         }
         self.stats.blocks.fetch_add(1, Ordering::Relaxed);
     }

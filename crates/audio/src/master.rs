@@ -1,5 +1,5 @@
-//! The master bus: master level and mute feeding the limiter. Add it with `add_master_bus` as
-//! the last stage of a graph, so its output is what the sinks and encoders get.
+//! The master bus: master level and mute feeding the limiter. Its output is what the encoders get.
+//! The monitor, which the output sinks play, is a second one: see `buses`.
 
 use std::sync::Arc;
 
@@ -98,7 +98,7 @@ pub struct MasterBus {
 }
 
 /// Everything after the bus comes out `LOOKAHEAD_FRAMES` late: that is the limiter's lookahead.
-/// Add one bus per graph, and render one graph of a `MasterHandle` at a time: they share its
+/// Add one bus of a `MasterHandle` per graph, and render one graph of it at a time: they share its
 /// limiter.
 pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> MasterBus {
     let input = builder.add(master.node());

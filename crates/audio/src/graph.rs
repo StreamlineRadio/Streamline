@@ -81,6 +81,7 @@ pub struct GraphBuilder {
     stable_ids: Vec<Option<u32>>,
     edges: Vec<Edge>,
     taps: Vec<(NodeId, TapWriter)>,
+    monitor: Option<NodeId>,
 }
 
 impl GraphBuilder {
@@ -135,6 +136,11 @@ impl GraphBuilder {
     /// only: it adds no node or edge, and nothing downstream sees it.
     pub fn tap(&mut self, node: NodeId, tap: &TapHandle) {
         self.taps.push((node, tap.writer()));
+    }
+
+    /// The output sinks play the output of `node`, in place of that of the output node.
+    pub fn set_monitor(&mut self, node: NodeId) {
+        self.monitor = Some(node);
     }
 
     /// Orders the nodes so every node renders after its inputs, and preallocates the buffers.
@@ -229,6 +235,7 @@ impl GraphBuilder {
             outputs: vec![SILENCE; node_count],
             inputs: vec![SILENCE; most_inputs.unwrap_or_default()],
             output_index: position[output_node.0],
+            monitor_index: position[self.monitor.unwrap_or(output_node).0],
             levels,
             level_sources,
             taps: self
@@ -253,6 +260,7 @@ pub struct Graph {
     /// The inputs of the node that renders: room for those of the node with the most.
     inputs: Vec<Block>,
     output_index: usize,
+    monitor_index: usize,
     /// What the last render measured of the output of the output node and of each metered node.
     levels: Vec<LevelEntry>,
     /// For each of `levels`, the render-order index of the node it measures.
@@ -323,6 +331,11 @@ impl Graph {
     /// The last rendered block of the graph's output node.
     pub fn output(&self) -> &Block {
         &self.outputs[self.output_index]
+    }
+
+    /// The last rendered block for the output sinks: see `GraphBuilder::set_monitor`.
+    pub fn monitor(&self) -> &Block {
+        &self.outputs[self.monitor_index]
     }
 }
 
@@ -431,6 +444,26 @@ mod tests {
         let block = rendered(builder.compile(output_node).unwrap());
 
         assert_eq!(block, filled(0.625));
+    }
+
+    #[test]
+    fn the_monitor_is_the_output_until_another_node_is() {
+        let nodes =
+            |builder: &mut GraphBuilder| (builder.add(Constant(0.25)), builder.add(Constant(0.5)));
+        let mut without_one = GraphBuilder::new();
+        let (output_node, _) = nodes(&mut without_one);
+        let mut without_one = without_one.compile(output_node).unwrap();
+        let mut with_one = GraphBuilder::new();
+        let (output_node, monitor) = nodes(&mut with_one);
+        with_one.set_monitor(monitor);
+        let mut with_one = with_one.compile(output_node).unwrap();
+
+        without_one.render();
+        with_one.render();
+
+        assert_eq!(*without_one.monitor(), filled(0.25));
+        assert_eq!(*with_one.output(), filled(0.25));
+        assert_eq!(*with_one.monitor(), filled(0.5));
     }
 
     fn sorted_levels(graph: &Graph) -> Vec<LevelEntry> {

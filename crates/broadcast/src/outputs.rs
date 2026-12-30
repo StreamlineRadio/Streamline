@@ -262,15 +262,15 @@ struct Reopening {
     lane: Lane,
     /// Of the stream.
     clock: Arc<ClockState>,
-    /// Whether the thread of the lane is at it.
-    is_at_work: bool,
+    /// The buffer that the thread of the lane asks for. `None` while this waits for that thread.
+    asks_for: Option<u32>,
 }
 
 enum Job {
     Close(ClosingOutput),
     Search(u64, AudioHost, Step),
-    /// The device with this id, of the stream with this clock.
-    Reopen(String, Arc<ClockState>),
+    /// The device with this id, of the stream with this clock, with a buffer of this many frames.
+    Reopen(String, Arc<ClockState>, u32),
 }
 
 /// The toast when the device doesn't open, so the window plays nothing.
@@ -549,7 +549,8 @@ impl Outputs {
             self.failed(desk, index, DeviceError::HostCrashed.into(), reason);
         }
         let mut reopening = desk.reopening.iter();
-        let was_reopening = reopening.position(|other| other.lane == *lane && other.is_at_work);
+        let was_reopening =
+            reopening.position(|other| other.lane == *lane && other.asks_for.is_some());
         if let Some(index) = was_reopening {
             let clock = desk.reopening.remove(index).clock;
             desk.lose(&clock, &DeviceError::HostCrashed.into());
@@ -563,7 +564,9 @@ impl Outputs {
         while let Some(job) = self.next_job(lane) {
             match job {
                 Job::Close(closing) => drop(closing),
-                Job::Reopen(device_id, clock) => self.reopen(&device_id, &clock),
+                Job::Reopen(device_id, clock, buffer_frames) => {
+                    self.reopen(&device_id, &clock, buffer_frames);
+                }
                 Job::Search(number, _, Step::Open(found)) => self.open(number, *found),
                 Job::Search(number, _, Step::Check(device_id)) => {
                     let is_there = self.devices.has(&device_id);
@@ -682,10 +685,10 @@ impl Outputs {
         self.settle(desk);
     }
 
-    /// Opens the device of the stream with this clock again, with the buffer that is picked now. When that
-    /// fails, the device is missing.
-    fn reopen(self: &Arc<Self>, device_id: &str, clock: &Arc<ClockState>) {
-        let prepared = self.prepare_again(device_id, clock);
+    /// Opens the device of the stream with this clock again, with this buffer. When that fails, the device
+    /// is missing.
+    fn reopen(self: &Arc<Self>, device_id: &str, clock: &Arc<ClockState>, buffer_frames: u32) {
+        let prepared = self.prepare_again(device_id, clock, buffer_frames);
         let desk = &mut *self.lock();
         desk.reopening
             .retain(|reopening| !Arc::ptr_eq(&reopening.clock, clock));
@@ -713,13 +716,13 @@ impl Outputs {
         &self,
         device_id: &str,
         clock: &Arc<ClockState>,
+        buffer_frames: u32,
     ) -> Result<PreparedSink, SinkError> {
-        let (follows_default, opener, buffer_frames) = {
+        let (follows_default, opener) = {
             let mut desk = self.lock();
-            let buffer_frames = desk.buffer_frames;
             let stream = desk.stream_with(clock);
             let stream = stream.ok_or_else(|| DeviceError::NotFound(device_id.to_owned()))?;
-            (stream.follows_default(), stream.opener(), buffer_frames)
+            (stream.follows_default(), stream.opener())
         };
         let found = if follows_default {
             let found = self.devices.find_default_beside(device_id);
@@ -898,11 +901,20 @@ impl Outputs {
         self.settle(desk);
     }
 
-    /// Whether a device opens again for this buffer, so that it is silent for a moment.
+    /// Whether a device is silent for a moment that would not be without a pick of this buffer.
     pub fn would_reopen(&self, buffer_frames: u32) -> bool {
         let desk = self.lock();
         let mut streams = desk.streams.iter();
-        streams.any(|stream| would_reopen(stream, buffer_frames))
+        streams.any(|stream| match desk.reopening_of(stream) {
+            None => would_reopen(stream, buffer_frames),
+            // It opens once for the last pick, or not at all when it has this buffer.
+            Some(Reopening { asks_for: None, .. }) => false,
+            // It opens once more after this.
+            Some(Reopening {
+                asks_for: Some(frames),
+                ..
+            }) => !stream.gets_the_same_buffer(*frames, buffer_frames),
+        })
     }
 
     /// Lets the clock that `audio.clock` picks pace the engine. It reads the setting itself, so of two
@@ -1170,25 +1182,35 @@ impl Desk {
         }
     }
 
-    /// Has the devices open again that would get another buffer than they were asked for. Nothing opens
-    /// during a handover.
+    fn reopening_of(&self, stream: &OutputSink) -> Option<&Reopening> {
+        let mut reopening = self.reopening.iter();
+        reopening.find(|reopening| Arc::ptr_eq(&reopening.clock, stream.clock()))
+    }
+
+    /// Has the devices open again that would get another buffer than they were asked for, and no others.
+    /// Nothing opens during a handover.
     fn reopen_for_the_buffer(&mut self) {
+        let streams = &self.streams;
+        self.reopening.retain(|reopening| {
+            let mut streams = streams.iter();
+            let stream = streams.find(|stream| Arc::ptr_eq(stream.clock(), &reopening.clock));
+            let is_needed = stream.is_some_and(|stream| would_reopen(stream, self.buffer_frames));
+            reopening.asks_for.is_some() || is_needed
+        });
         if self.handover_until.is_some() {
             return;
         }
         for stream in &self.streams {
-            let clock = stream.clock();
-            let mut reopening = self.reopening.iter();
-            let is_waiting = reopening.any(|other| Arc::ptr_eq(&other.clock, clock));
-            if is_waiting || !would_reopen(stream, self.buffer_frames) {
+            let is_in_line = self.reopening_of(stream).is_some();
+            if is_in_line || !would_reopen(stream, self.buffer_frames) {
                 continue;
             }
             let device_id = stream.device_id().unwrap_or_default();
             self.reopening.push(Reopening {
                 device_id: device_id.to_owned(),
                 lane: Lane::of(device_id),
-                clock: Arc::clone(clock),
-                is_at_work: false,
+                clock: Arc::clone(stream.clock()),
+                asks_for: None,
             });
         }
     }
@@ -1322,7 +1344,10 @@ impl Desk {
             .filter_map(|window| window.search.as_ref());
         let searches = searches.filter(|search| self.is_next(search));
         let closing = self.closing.iter().map(|(lane, _)| lane);
-        let reopening = self.reopening.iter().filter(|other| !other.is_at_work);
+        let reopening = self
+            .reopening
+            .iter()
+            .filter(|other| other.asks_for.is_none());
         let reopening = reopening.map(|reopening| &reopening.lane);
         let searches = searches.map(|search| &search.lane);
         let mut lanes: Vec<Lane> = Vec::new();
@@ -1347,9 +1372,15 @@ impl Desk {
             return Some(Job::Close(self.closing.remove(index).1));
         }
         let mut reopening = self.reopening.iter_mut();
-        if let Some(next) = reopening.find(|other| other.lane == *lane && !other.is_at_work) {
-            next.is_at_work = true;
-            return Some(Job::Reopen(next.device_id.clone(), Arc::clone(&next.clock)));
+        if let Some(next) = reopening.find(|other| other.lane == *lane && other.asks_for.is_none())
+        {
+            next.asks_for = Some(self.buffer_frames);
+            let clock = Arc::clone(&next.clock);
+            return Some(Job::Reopen(
+                next.device_id.clone(),
+                clock,
+                self.buffer_frames,
+            ));
         }
         let index = self.windows.iter().position(|window| {
             let search = window.search.as_ref();
@@ -2863,6 +2894,161 @@ mod tests {
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
         }
 
+        /// The first window plays on the card, which has stopped to open again and is slow to close.
+        fn studio_with_a_card_that_opens_again(
+            names: &[&'static str],
+        ) -> (Studio, Arc<ClockState>) {
+            let studio = studio(names);
+            studio.devices.open_once(CARD);
+            studio.follow(&[("a", Some(CARD)), ("b", Some(CARD))]);
+            let clock = studio.clock_of(CARD);
+            studio.devices.hang_device(CARD, true);
+            at_once(|| studio.outputs.set_buffer_frames(1024));
+            let deadline = Instant::now() + 5 * SECOND;
+            while studio.statuses(["a", "b"]) != ["opening"; 2] {
+                assert!(Instant::now() < deadline, "it doesn't open again");
+                thread::sleep(Duration::from_millis(1));
+            }
+            (studio, clock)
+        }
+
+        #[test]
+        fn a_device_that_is_lost_while_it_opens_again_is_missing_and_plays_once_it_is_back() {
+            for is_unplugged in [false, true] {
+                let (mut studio, clock) = studio_with_a_card_that_opens_again(&["speakers", CARD]);
+                studio
+                    .devices
+                    .change(CARD, |device| device.is_there = !is_unplugged);
+
+                clock.lose();
+                studio.outputs.check(studio.now);
+                assert_eq!(studio.statuses(["a", "b"]), ["missing"; 2]);
+                studio.devices.hang_device(CARD, false);
+                studio.rest();
+                assert_eq!(studio.statuses(["a", "b"]), ["missing"; 2]);
+                assert_eq!(
+                    open_message_keys(&studio.store),
+                    ["output_device_missing"],
+                    "one for both windows"
+                );
+                studio.plug_in(CARD);
+                studio.wait(10);
+
+                assert_eq!(studio.statuses(["a", "b"]), ["open"; 2]);
+                assert_eq!(studio.buffers([CARD]), [1024]);
+                assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+                assert!(studio.is_on_air());
+            }
+        }
+
+        #[test]
+        fn no_window_stays_on_opening_whatever_changes_while_its_device_opens_again() {
+            struct Case {
+                what: &'static str,
+                change: fn(&Studio),
+                statuses: [&'static str; 2],
+                devices: [Option<&'static str>; 2],
+            }
+
+            let cases = [
+                Case {
+                    what: "nothing changes",
+                    change: |_| (),
+                    statuses: ["open"; 2],
+                    devices: [Some(CARD); 2],
+                },
+                Case {
+                    what: "one window gets another device",
+                    change: |studio| {
+                        let device_id = studio.devices.id("speakers");
+                        studio.outputs.pick("a", &device_id, || ()).unwrap();
+                    },
+                    statuses: ["open"; 2],
+                    devices: [Some("speakers"), Some(CARD)],
+                },
+                Case {
+                    what: "both get another device",
+                    change: |studio| {
+                        let device_id = studio.devices.id("speakers");
+                        studio.outputs.pick("a", &device_id, || ()).unwrap();
+                        studio.outputs.pick("b", &device_id, || ()).unwrap();
+                    },
+                    statuses: ["open"; 2],
+                    devices: [Some("speakers"); 2],
+                },
+                Case {
+                    what: "one window goes and comes back",
+                    change: |studio| {
+                        let (a, b) = (("a", Some(CARD)), ("b", Some(CARD)));
+                        studio.outputs.follow(studio.layout("main", &[b]), true);
+                        studio.outputs.follow(studio.layout("main", &[a, b]), true);
+                    },
+                    statuses: ["open"; 2],
+                    devices: [Some(CARD); 2],
+                },
+                Case {
+                    what: "the module goes off and on",
+                    change: |studio| {
+                        for is_on in [false, true] {
+                            let windows = [("a", Some(CARD)), ("b", Some(CARD))];
+                            studio
+                                .outputs
+                                .follow(studio.layout("main", &windows), is_on);
+                        }
+                    },
+                    statuses: ["open"; 2],
+                    devices: [Some(CARD); 2],
+                },
+                Case {
+                    what: "a host with a device",
+                    change: |studio| assert!(studio.outputs.set_host(AudioHost::PipeWire)),
+                    statuses: ["open", "none"],
+                    devices: [Some("speakers"), None],
+                },
+                Case {
+                    what: "a host without a device",
+                    change: |studio| {
+                        studio
+                            .devices
+                            .change("speakers", |device| device.is_there = false);
+                        assert!(studio.outputs.set_host(AudioHost::PipeWire));
+                    },
+                    statuses: ["open", "none"],
+                    devices: [Some(CARD), None],
+                },
+            ];
+            for case in cases {
+                let what = case.what;
+                for is_lost in [false, true] {
+                    let (mut studio, clock) =
+                        studio_with_a_card_that_opens_again(&["speakers", CARD]);
+
+                    (case.change)(&studio);
+                    if is_lost {
+                        clock.lose();
+                    }
+                    studio.outputs.check(studio.now);
+                    studio.devices.hang_device(CARD, false);
+                    studio.rest();
+                    studio.now = Instant::now();
+                    studio.wait(5);
+
+                    let ended = studio.statuses(["a", "b"]);
+                    if is_lost {
+                        assert!(!ended.contains(&"opening".to_owned()), "{what}: {ended:?}");
+                    } else {
+                        assert_eq!(ended, case.statuses, "{what}");
+                        assert_eq!(
+                            ["a", "b"].map(|id| studio.device_of(id)),
+                            case.devices,
+                            "{what}"
+                        );
+                    }
+                    assert!(studio.is_on_air(), "{what}");
+                }
+            }
+        }
+
         #[test]
         fn nothing_waits_for_a_host_that_hangs_and_its_devices_play_on_until_it_answers() {
             let mut studio = studio(&["speakers", CARD]);
@@ -2887,6 +3073,57 @@ mod tests {
                 [1024, 1024],
                 "the last pick"
             );
+        }
+
+        #[test]
+        fn a_device_that_waits_to_open_again_plays_on_when_it_already_has_the_next_buffer() {
+            let mut studio = studio(&["speakers", "monitor"]);
+            studio.follow(&[("a", Some("speakers")), ("b", None)]);
+            studio.devices.hang_device("monitor", true);
+            let picked = studio.pick_meanwhile("b", "monitor");
+            assert!(studio.outputs.would_reopen(512));
+            at_once(|| studio.outputs.set_buffer_frames(512));
+
+            for frames in [64, 256, 512] {
+                assert!(
+                    !studio.outputs.would_reopen(frames),
+                    "it opens again already, or not at all: {frames}"
+                );
+            }
+            at_once(|| studio.outputs.set_buffer_frames(256));
+            studio.devices.hang_device("monitor", false);
+            assert!(picked.recv_timeout(5 * SECOND).unwrap());
+            studio.rest();
+
+            assert_eq!(studio.buffers(["speakers", "monitor"]), [256; 2]);
+            assert_eq!(studio.devices.most_streams("speakers"), 1);
+            assert_eq!(studio.statuses(["a", "b"]), ["open"; 2]);
+            assert!(studio.is_on_air());
+        }
+
+        #[test]
+        fn a_device_that_is_opening_again_opens_once_more_to_undo_it() {
+            let mut studio = studio(&["speakers"]);
+            studio.follow(&[("a", None)]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            at_once(|| studio.outputs.set_buffer_frames(512));
+            studio.wait_for("the host to be asked", |desk| {
+                desk.reopening
+                    .iter()
+                    .any(|reopening| reopening.asks_for == Some(512))
+            });
+
+            assert!(studio.outputs.would_reopen(256));
+            assert!(studio.outputs.would_reopen(1024));
+            assert!(!studio.outputs.would_reopen(512), "it is on its way");
+            at_once(|| studio.outputs.set_buffer_frames(256));
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+
+            assert_eq!(studio.buffers(["speakers"]), [256]);
+            assert!(!studio.outputs.would_reopen(256));
+            assert_eq!(studio.status("a"), "open");
+            assert!(studio.is_on_air());
         }
 
         #[test]

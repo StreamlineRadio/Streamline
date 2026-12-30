@@ -511,6 +511,12 @@ impl OutputSink {
         self.device.has_buffer(frames)
     }
 
+    /// Whether the device gets the same buffer for both of these, by what it offered when it opened
+    /// last. It can be closed by now.
+    pub fn gets_the_same_buffer(&self, one: u32, other: u32) -> bool {
+        self.device.gets_the_same_buffer(one, other)
+    }
+
     /// Whether the open device is the default one, on a system that moves its stream along when
     /// another device becomes the default.
     pub fn follows_default(&self) -> bool {

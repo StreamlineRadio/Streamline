@@ -882,6 +882,13 @@ impl DeviceOutput {
         asked_buffer.is_none_or(|asked| nearest_buffer(frames, asked.supported) == asked.frames)
     }
 
+    /// Whether the device gets the same buffer for both of these, by what it offered when it opened last.
+    pub(crate) fn gets_the_same_buffer(&self, one: u32, other: u32) -> bool {
+        self.asked_buffer.is_none_or(|asked| {
+            nearest_buffer(one, asked.supported) == nearest_buffer(other, asked.supported)
+        })
+    }
+
     /// Whether the open device is the default one, on a system that moves its stream along.
     pub(crate) fn follows_default(&self) -> bool {
         self.stream.is_some() && self.follows_default
@@ -1907,6 +1914,8 @@ mod tests {
             assert_eq!(clock.buffer_frames(), Some(gets));
             assert_eq!(alike.map(|frames| output.has_buffer(frames)), [true; 2]);
             assert_eq!(others.map(|frames| output.has_buffer(frames)), [false; 2]);
+            assert!(output.gets_the_same_buffer(64, 256));
+            assert!(!output.gets_the_same_buffer(64, 512));
         }
         output.close();
         assert_eq!(clock.buffer_frames(), None);

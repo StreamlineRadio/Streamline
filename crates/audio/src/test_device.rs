@@ -64,7 +64,8 @@ static EXCLUSIVE: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 /// How many streams each device has now, and the most that it had at the same time.
 static STREAMS: Mutex<Vec<(&str, usize, usize)>> = Mutex::new(Vec::new());
 
-/// The device can be open once from here on.
+/// The device can be open once from here on. While it is, it refuses another stream at once, also when
+/// it hangs.
 pub fn open_once(name: &'static str) {
     EXCLUSIVE.lock().unwrap().push(name);
 }
@@ -76,19 +77,23 @@ pub fn most_streams(name: &str) -> usize {
     of_device.map_or(0, |(_, _, most)| *most)
 }
 
-fn add_stream(name: &'static str) -> Result<(), Error> {
-    let is_exclusive = EXCLUSIVE.lock().unwrap().contains(&name);
+fn is_busy(name: &str) -> bool {
+    let streams = STREAMS.lock().unwrap();
+    let is_open = streams
+        .iter()
+        .any(|(other, open, _)| *other == name && *open > 0);
+    is_open && EXCLUSIVE.lock().unwrap().contains(&name)
+}
+
+fn add_stream(name: &'static str) {
     let mut streams = STREAMS.lock().unwrap();
-    let Some((_, open, most)) = streams.iter_mut().find(|(other, ..)| *other == name) else {
-        streams.push((name, 1, 1));
-        return Ok(());
-    };
-    if is_exclusive && *open > 0 {
-        return Err(ErrorKind::DeviceBusy.into());
+    match streams.iter_mut().find(|(other, ..)| *other == name) {
+        Some((_, open, most)) => {
+            *open += 1;
+            *most = (*most).max(*open);
+        }
+        None => streams.push((name, 1, 1)),
     }
-    *open += 1;
-    *most = (*most).max(*open);
-    Ok(())
 }
 
 fn remove_stream(name: &str) {
@@ -385,13 +390,16 @@ impl DeviceTrait for SilentDevice {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        if is_busy(self.name) {
+            return Err(ErrorKind::DeviceBusy.into());
+        }
         wait_for_the_host_of(self.name);
         crash_if_asked(self.name);
         let smallest = smallest_buffer(self.name).unwrap_or(0);
         if matches!(config.buffer_size, BufferSize::Fixed(frames) if frames < smallest) {
             return Err(ErrorKind::UnsupportedConfig.into());
         }
-        add_stream(self.name)?;
+        add_stream(self.name);
         let frames = self.frames_of(config.buffer_size);
         let mut buffer = vec![0.0_f32; frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {

@@ -61,9 +61,9 @@ Every Local Output window has a device and a volume of its own. They are in the 
 
 - After another pick the devices that play open again, each on the thread of its audio host. The window keeps its device, its place in the routing and its clock, so only the stream is another one.
 - The new stream is built while the old one plays, so the silence is short. A device that can be open only once, as a card on ALSA, closes first. When the device doesn't open again it is missing, like one that was unplugged, and the app looks for it.
-- A device that can't have the size gets the nearest one in its range. A pick that comes down to the same size for a device doesn't open it again.
+- A device that can't have the size gets the nearest one in its range. A pick that comes down to the same size for a device doesn't open it again. A device that still waits for its host stays as it is when the next pick is the size that it has.
 - The host has the last word. On PipeWire all programs that play on a device share the smallest size that one of them asks for, and on Windows the period is the one of the device. So `bufferFrames` in `streamline:audio-clock@1` is what the last callback really took, and the menu names the devices that run at another size than the picked one.
-- On air the app asks first, and only when a device really opens again. When that device is the clock, the timer takes over in between.
+- On air the app asks first, and only when the pick makes a device open again. That is also so when it undoes a pick that the host is busy with, because then the device opens once more. When that device is the clock, the timer takes over in between.
 
 ### Which resampler
 

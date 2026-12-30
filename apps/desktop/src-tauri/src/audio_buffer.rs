@@ -84,11 +84,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
+    use streamline_audio::clock::{ClockDevice, clock_devices};
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
     use streamline_broadcast::test_devices::TestDevices;
     use streamline_broadcast::test_host::snapshot_entry;
     use streamline_core::dialogs;
+    use streamline_core::settings::AudioHost;
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
@@ -182,11 +184,12 @@ mod tests {
         }
 
         async fn pick_and_answer(&self, frames: i32, choice: &str) -> Value {
+            let before = self.stored();
             let answer = async {
                 self.wait_for("the question", || self.question().is_some())
                     .await;
                 let question = self.question().unwrap();
-                assert_eq!(self.stored(), 256, "it waits for the answer");
+                assert_eq!(self.stored(), before, "it waits for the answer");
                 let dialog_id = question["id"].as_u64().unwrap() as u32;
                 assert!(self.dialogs.shown(dialog_id));
                 assert!(self.dialogs.answer(dialog_id, choice.to_owned()));
@@ -201,9 +204,14 @@ mod tests {
             self.settings.audio_buffer_frames().unwrap()
         }
 
-        async fn reopened(&self, frames: u32) {
+        /// Waits until the device takes this many frames at once.
+        async fn runs_at(&self, frames: u32) {
+            let device_id = self.devices.id("speakers");
             self.wait_for("the new buffer", || {
-                !self.engine.outputs().would_reopen(frames)
+                let is_at = |open: &ClockDevice| {
+                    open.id == device_id && open.clock.buffer_frames() == Some(frames)
+                };
+                clock_devices().iter().any(is_at)
             })
             .await;
         }
@@ -226,8 +234,29 @@ mod tests {
 
         rig.pick_and_answer(512, CHANGE).await;
         assert_eq!(rig.stored(), 512);
-        rig.reopened(512).await;
+        rig.runs_at(512).await;
         assert_eq!(rig.question(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_air_it_asks_again_to_undo_a_change_that_is_under_way() {
+        let rig = Rig::new();
+        rig.play().await;
+        rig.on_air.set("encoder", true);
+        rig.devices.hang(AudioHost::PipeWire, true);
+        rig.pick_and_answer(512, CHANGE).await;
+        rig.wait_for("the audio host to be asked", || {
+            rig.engine.outputs().would_reopen(256)
+        })
+        .await;
+
+        rig.pick(512).await.unwrap();
+        rig.pick_and_answer(256, CANCEL).await;
+        assert_eq!(rig.stored(), 512);
+        rig.pick_and_answer(256, CHANGE).await;
+        assert_eq!(rig.stored(), 256);
+        rig.devices.hang(AudioHost::PipeWire, false);
+        rig.runs_at(256).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -242,7 +271,7 @@ mod tests {
         rig.on_air.set("encoder", false);
         rig.pick(256).await.unwrap();
         assert_eq!(rig.stored(), 256, "off air");
-        rig.reopened(256).await;
+        rig.runs_at(480).await;
         rig.on_air.set("encoder", true);
         rig.pick(64).await.unwrap();
         assert_eq!(rig.stored(), 64, "both are 480 frames on this device");

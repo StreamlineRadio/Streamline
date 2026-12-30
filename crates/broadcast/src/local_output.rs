@@ -196,8 +196,13 @@ impl LocalOutput {
     /// opens, and it is looked for from 1 s after `now`. A stalled one is looked at right away,
     /// to see whether it is still there. See `retry_due`.
     pub(crate) fn check(&mut self, clock: &ClockState, now: Instant) {
-        match (self.status, clock.is_lost()) {
-            (Status::Open, true) => {
+        let is_lost = match self.status {
+            // It has stopped on purpose, so it stands still.
+            Status::OpeningAgain => clock.is_gone(),
+            _ => clock.is_lost(),
+        };
+        match (self.status, is_lost) {
+            (Status::Open | Status::OpeningAgain, true) => {
                 self.status = Status::Missing;
                 self.lost_while_open = true;
                 self.host_change_toast = None;
@@ -532,6 +537,32 @@ mod tests {
         assert_eq!(open[0]["kind"], "warning");
         assert_eq!(open[0]["messageKey"], "output_device_missing");
         assert_eq!(open[0]["params"], json!({"device": "Headphones"}));
+    }
+
+    #[test]
+    fn a_device_lost_while_it_opens_again_goes_missing_and_one_that_only_stands_still_does_not() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        let mut engine_clock = EngineClock::new(Arc::clone(&clock));
+        engine_clock.wait();
+        local_output.opened("alsa:plughw:CARD=USB,DEV=0", "USB headset");
+        thread::sleep(Duration::from_millis(300));
+        engine_clock.wait();
+        assert!(clock.is_lost() && !clock.is_gone());
+
+        local_output.opens_again();
+        local_output.check(&clock, Instant::now());
+        assert_eq!(host.state()["status"], "opening");
+        assert!(host.open_toasts().is_empty());
+        clock.lose();
+        let lost_at = Instant::now();
+        local_output.check(&clock, lost_at);
+
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.open_toasts()[0]["messageKey"], "output_device_missing");
+        assert!(!local_output.is_open());
+        assert!(local_output.retry_due(lost_at + Duration::from_secs(1)));
     }
 
     #[test]

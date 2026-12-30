@@ -8,12 +8,12 @@ use std::str::FromStr;
 
 use semver::{Version, VersionReq};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use crate::text::{check_line, shows_every_character};
-use crate::{Access, HOST_API_VERSION, InterfaceId, ModuleId, Text};
+use crate::{Access, Connect, HOST_API_VERSION, InterfaceId, ModuleId, Text};
 
 /// The most a manifest may hold. Who reads one from a package has to stop there too.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -126,9 +126,11 @@ pub struct Port {
     pub label: Text,
     #[serde(rename = "type")]
     pub kind: PortKind,
+    /// Where the app connects it until the user does.
+    pub connect: Option<Connect>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PortKind {
     Input,
@@ -753,12 +755,7 @@ fn line<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
 
 fn port_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let name = String::deserialize(deserializer)?;
-    let is_name = name.len() <= MAX_KEY_LENGTH
-        && name.split('.').all(|part| {
-            part.starts_with(|first: char| first.is_ascii_alphabetic())
-                && part.chars().all(|letter| letter.is_ascii_alphanumeric())
-        });
-    if is_name {
+    if is_port_name(&name) {
         Ok(name)
     } else {
         Err(D::Error::custom(format!(
@@ -766,6 +763,14 @@ fn port_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Er
              letter first, with dots in between, {MAX_KEY_LENGTH} characters at most"
         )))
     }
+}
+
+pub(crate) fn is_port_name(name: &str) -> bool {
+    name.len() <= MAX_KEY_LENGTH
+        && name.split('.').all(|part| {
+            part.starts_with(|first: char| first.is_ascii_alphabetic())
+                && part.chars().all(|letter| letter.is_ascii_alphanumeric())
+        })
 }
 
 fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -1491,6 +1496,39 @@ type = "sidechain"
     }
 
     #[test]
+    fn a_port_can_say_where_it_wants_to_be_connected_and_bad_text_is_refused() {
+        let with = |connect: &str| {
+            let out = port("out", "output");
+            format!("{WINDOW}{out}{connect}{}", port("in", "input"))
+        };
+        let manifest = Manifest::parse(&with(r#"connect = ["host:master", "com.alice.mixer"]"#));
+        let connects: Vec<_> = manifest
+            .unwrap()
+            .ports
+            .into_iter()
+            .map(|port| port.connect)
+            .collect();
+        let targets = ["host:master", "com.alice.mixer"].map(|text| text.parse().unwrap());
+        assert_eq!(connects, [Some(Connect::All(targets.to_vec())), None]);
+
+        assert_refused(
+            &with(r#"connect = "host:speakers""#),
+            &[
+                "connect",
+                "\"host:speakers\" is nothing to connect a port to",
+            ],
+        );
+        assert_refused(
+            &with("connect = []"),
+            &["connect", "`connect` is an empty list"],
+        );
+        assert_refused(
+            &with(&format!("connect = \"{}\"", "x".repeat(2_000))),
+            &["connect"],
+        );
+    }
+
+    #[test]
     fn two_ports_with_one_name_are_refused_also_when_they_are_of_another_kind() {
         assert_refused(
             &format!(
@@ -2149,7 +2187,9 @@ type = "sidechain"
             state ^= state << 17;
             (state % limit as u64) as usize
         };
-        let original: Vec<char> = format!("{WINDOW}{}", setting("askFirst")).chars().collect();
+        let connect = r#"connect = { firstOf = ["com.alice.mixer#in?free"], else = ["bus:cue"] }"#;
+        let tables = format!("{}{}{connect}", setting("askFirst"), port("out", "output"));
+        let original: Vec<char> = format!("{WINDOW}{tables}").chars().collect();
         let inserts: Vec<char> = "\"'\\[]{}=,.#\n\r\t -+_:@^*01eE\0é\u{feff}\u{202e}"
             .chars()
             .collect();

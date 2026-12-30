@@ -29,6 +29,10 @@ gh run list --workflow ffmpeg.yml --branch main
 gh run download <run id> --name streamline-ffmpeg-windows --dir target/ffmpeg
 ```
 
+The app takes the program that is next to it, under the name `streamline-ffmpeg`. A debug build that has none there takes the one in `target/ffmpeg`. It never takes one from the PATH.
+
+The tests of the AAC encoder that need the real program skip when it isn't in `target/ffmpeg`. With `STREAMLINE_FFMPEG=required` they fail instead, and CI sets that on Linux and Windows.
+
 ## What comes out
 
 | Artifact of the workflow    | Files                                                                                                                                            |
@@ -82,7 +86,9 @@ To take a newer Debian 12, change the digest in `Dockerfile`: `docker buildx ima
 
 ## In CI
 
-The workflow runs when something here changes, by hand, and when another workflow calls it. The programs are cached until one of the files that they are built from changes. No other check waits for it.
+The workflow runs when something here changes, by hand, and when another workflow calls it. The programs are cached until one of the files that they are built from changes, or until nobody used the cache for 7 days.
+
+The Rust workflow calls it for every pull request, because the AAC tests run the real programs. So the required checks `Rust (Linux)` and `Rust (Windows)` wait for it. With the cache that takes seconds. When the cache is empty it builds the programs, and then it needs the source code from ffmpeg.org. If that site is down, the job fails after a few tries, the Rust tests are skipped and both checks fail. No pull request can merge then, until the site is back and the failed jobs have run again.
 
 ```yaml
 jobs:

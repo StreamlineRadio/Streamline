@@ -6,17 +6,22 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, CodecError, Encoder, INPUT_CHANNELS, INPUT_SAMPLE_RATE,
-    Mp3Codec, PcmFormat, StreamTags,
+    AacCodec, AacProgram, BitrateMode, ByteReader, Codec, CodecError, Encoder, INPUT_CHANNELS,
+    INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, StreamTags,
 };
 use streamline_stream::{
     ShoutcastConfig, ShoutcastFormat, StreamError, StreamState, StreamStatus,
     stream_to_shoutcast_with_reconnect, stream_to_ultravox_with_reconnect,
 };
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
+
+/// Half a second of audio, in bytes. Tests wait for an amount of audio and not for a time, because a slow
+/// computer needs longer for it.
+pub const ENOUGH_AUDIO: usize = 8_000;
 
 /// A source for the port, with nothing filled in that can be left out.
 pub fn shoutcast_config(source_port: u16) -> ShoutcastConfig {
@@ -53,6 +58,17 @@ pub fn mp3_codec() -> Mp3Codec {
         channels: 2,
     };
     Mp3Codec::new(128, BitrateMode::Constant, format).unwrap()
+}
+
+/// AAC from the FFmpeg that Streamline ships, or `None` when it isn't built.
+pub fn aac_codec() -> Option<AacCodec> {
+    let program = AacProgram::bundled();
+    streamline_test_ffmpeg::real(program.path())?;
+    let format = PcmFormat {
+        sample_rate: INPUT_SAMPLE_RATE,
+        channels: 2,
+    };
+    Some(AacCodec::new(128, format, program, Handle::current()).unwrap())
 }
 
 /// Stands in for the AAC encoder: writes AAC frames in ADTS, whatever the input is. The frames are

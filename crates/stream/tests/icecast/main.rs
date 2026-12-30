@@ -1,5 +1,6 @@
 //! The Icecast client against an in-process fake server and against the local Icecast test server.
 
+mod aac;
 #[path = "../certificates/mod.rs"]
 mod certificates;
 mod fake_server;

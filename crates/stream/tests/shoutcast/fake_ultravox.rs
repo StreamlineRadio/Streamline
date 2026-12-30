@@ -7,11 +7,13 @@ use streamline_encode::Codec;
 use streamline_stream::{
     ShoutcastConfig, ShoutcastFormat, StreamError, StreamState, UltravoxClient,
 };
+use streamline_test_ffmpeg::split_frames;
 use tokio::net::TcpListener;
 
 use crate::ports::ClosedPort;
 use crate::support::{
-    PASSWORD, Playing, SilentAac, Stream, eventually, mp3_codec, one_title, shoutcast_config,
+    ENOUGH_AUDIO, PASSWORD, Playing, SilentAac, Stream, aac_codec, eventually, mp3_codec,
+    one_title, shoutcast_config,
 };
 use crate::ultravox_server::{
     AAC, AUTHENTICATE, BITRATE, CIPHER_KEY, CONTENT_TYPE, GENRE, MAX_PAYLOAD, MP3, PUBLIC,
@@ -46,8 +48,8 @@ async fn error_after(at: u16, reply: Reply) -> StreamError {
         .expect("the source is on")
 }
 
-/// Sends audio over a connection for a second, and gives what the server got.
-async fn after_a_second(
+/// Sends audio over a connection until the server has [`ENOUGH_AUDIO`], and gives what it got.
+async fn after_enough_audio(
     exception: Option<(u16, Reply)>,
     ultravox_config: impl FnOnce(u16) -> ShoutcastConfig,
     codec: impl Codec + 'static,
@@ -60,7 +62,11 @@ async fn after_a_second(
     let mut titles = one_title("");
 
     let sending = client.send_from(&mut reader, &mut titles);
-    let _ = tokio::time::timeout(Duration::from_secs(1), sending).await;
+    let has_enough = || server.received()[0].audio_bytes() >= ENOUGH_AUDIO;
+    tokio::select! {
+        error = sending => panic!("{error}"),
+        () = eventually("the audio", has_enough) => {}
+    }
     drop(client);
 
     eventually("the server to see the end", || server.received()[0].eof).await;
@@ -345,9 +351,9 @@ async fn the_audio_follows_in_frames_until_the_client_is_dropped() {
             ..ultravox_config(port)
         };
         let received = match format {
-            ShoutcastFormat::Mp3 => after_a_second(None, ultravox_config, mp3_codec()).await,
+            ShoutcastFormat::Mp3 => after_enough_audio(None, ultravox_config, mp3_codec()).await,
             ShoutcastFormat::Aac => {
-                after_a_second(None, ultravox_config, SilentAac::default()).await
+                after_enough_audio(None, ultravox_config, SilentAac::default()).await
             }
         };
 
@@ -356,16 +362,36 @@ async fn the_audio_follows_in_frames_until_the_client_is_dropped() {
         let frames = received.all_of(audio);
         assert_eq!(frames.len(), received.frames.len() - REQUESTS.len());
         let audio = frames.concat();
-        assert!(audio.len() > 8_000, "{}", audio.len());
         assert_eq!(audio[0], 0xFF, "not the start of a frame of audio");
     }
+}
+
+/// The DNAS drops AAC on its free license, so only this server hears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn aac_goes_out_in_whole_frames() {
+    let Some(codec) = aac_codec() else {
+        return;
+    };
+    let ultravox_config = |port| ShoutcastConfig {
+        format: ShoutcastFormat::Aac,
+        ..ultravox_config(port)
+    };
+
+    let received = after_enough_audio(None, ultravox_config, codec).await;
+
+    assert_eq!(
+        received.text_of(CONTENT_TYPE).as_deref(),
+        Some("audio/aacp")
+    );
+    let audio = received.all_of(AAC).concat();
+    assert!(split_frames(&audio).0.len() > 10);
 }
 
 /// The server decides how much goes in a frame, up to what the client can do.
 #[tokio::test]
 async fn no_frame_is_longer_than_the_server_wants() {
     let exception = Some((MAX_PAYLOAD, Reply::Say("ACK:1024")));
-    let received = after_a_second(exception, ultravox_config, HugeChunks).await;
+    let received = after_enough_audio(exception, ultravox_config, HugeChunks).await;
 
     let frames = received.all_of(MP3);
     let longest = frames.iter().map(Vec::len).max();
@@ -380,7 +406,7 @@ async fn no_frame_is_longer_than_the_server_wants() {
 
     for answer in ["ACK:16377", "ACK:65535"] {
         let exception = Some((MAX_PAYLOAD, Reply::Say(answer)));
-        let received = after_a_second(exception, ultravox_config, HugeChunks).await;
+        let received = after_enough_audio(exception, ultravox_config, HugeChunks).await;
 
         let longest = received.all_of(MP3).iter().map(Vec::len).max();
         assert_eq!(longest, Some(16_377), "{answer}");

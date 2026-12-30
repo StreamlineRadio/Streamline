@@ -91,6 +91,14 @@ impl Received {
             .collect()
     }
 
+    pub fn audio_bytes(&self) -> usize {
+        let frames = self.frames.iter();
+        frames
+            .filter(|frame| [MP3, AAC].contains(&frame.message))
+            .map(|frame| frame.payload.len())
+            .sum()
+    }
+
     /// The XML of the titles, each put together from its packets.
     pub fn titles(&self) -> Vec<String> {
         let mut titles = Vec::new();

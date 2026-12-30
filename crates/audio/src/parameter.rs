@@ -162,6 +162,12 @@ impl Parameter {
         self.shared.keep(self.ramp);
     }
 
+    /// Is at the target from the next block on, without a ramp.
+    pub fn jump(&mut self) {
+        self.has_started = true;
+        self.ramp = Ramp::at(self.shared.target());
+    }
+
     /// Before its first block, goes on with the ramp of the render side that rendered last.
     fn take_over(&mut self) {
         if !self.has_started {

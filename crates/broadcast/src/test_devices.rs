@@ -108,6 +108,12 @@ impl TestDevices {
         stand_still(device.own_name, stands_still);
     }
 
+    /// The loudest sample that this device got, as a peak without its sign.
+    pub fn loudest(&self, name: &str) -> f32 {
+        let device = self.device(|device| device.name == name).unwrap();
+        test_device::loudest(device.own_name).unwrap_or_default()
+    }
+
     /// Opening and closing this device waits until it no longer hangs.
     pub fn hang_device(&self, name: &str, hangs: bool) {
         let device = self.device(|device| device.name == name).unwrap();

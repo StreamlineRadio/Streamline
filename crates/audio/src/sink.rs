@@ -251,6 +251,8 @@ impl SinkFeed {
         }
         if let Ok(next) = self.writers.pop() {
             self.clip_guard = ClipGuard::new();
+            // The next device has played nothing yet, so there is nothing to ramp from.
+            self.gain.jump();
             if let Some(previous) = mem::replace(&mut self.current, next) {
                 previous.clock.set_following(false);
                 self.retired.retire(previous);
@@ -453,8 +455,9 @@ impl OutputSink {
         self.device.release()
     }
 
-    /// The linear gain of what the device plays, which gets there within 10 ms. Setting it never
-    /// waits for a device that opens. The encoders don't get it. Over 1.0 a limiter keeps the device
+    /// The linear gain of what the device plays, which gets there within 10 ms. A device that starts is
+    /// at it from its first block. Setting it never waits for a device that opens. The encoders don't
+    /// get it. Over 1.0 a limiter keeps the device
     /// from clipping, which makes it 2 ms later.
     pub fn gain(&self) -> ParameterHandle {
         let control = self.control.as_ref().expect("it is there until the drop");
@@ -633,6 +636,8 @@ mod tests {
         let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
+        feed.push(&filled(1.0));
+        take_all(&mut ring);
 
         control.gain.set(0.5);
         for _ in 0..3 {
@@ -652,6 +657,20 @@ mod tests {
                 .iter()
                 .all(|frame| frame[0] == frame[1])
         );
+    }
+
+    #[test]
+    fn a_device_plays_from_its_first_frame_at_the_gain_that_was_set_before_it_started() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link(uncollected());
+        feed.push(&filled(1.0));
+
+        control.gain.set(0.5);
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        feed.push(&filled(1.0));
+
+        assert_eq!(take_all(&mut ring), frames_of(0.5));
     }
 
     /// What a device gets at each of these gains, once the change is over.

@@ -598,10 +598,7 @@ impl Outputs {
                 return self.settle(desk);
             }
             match self.sinks.take(self.backend, Arc::clone(&clock)) {
-                Ok(stream) => {
-                    stream.gain().set(desk.windows[index].output.volume());
-                    stream
-                }
+                Ok(stream) => stream,
                 Err(err) => {
                     let reason = desk.end_search(index);
                     self.failed(desk, index, err, reason);
@@ -620,6 +617,8 @@ impl Outputs {
                 let clocks = desk.output_clocks(Some((index, &clock)));
                 self.lock_clock_picker()
                     .output_opens(&device_id, &clock, clocks);
+                // The volume can have changed while the device opened.
+                stream.gain().set(desk.windows[index].output.volume());
                 stream.start(prepared);
                 desk.streams.push(stream);
                 self.plays(desk, index, &clock, host_fallback, reason);
@@ -1440,9 +1439,10 @@ mod tests {
 
         use streamline_audio::engine::{Engine, MAX_OUTPUT_SINKS};
         use streamline_audio::fan_out::FanOut;
-        use streamline_audio::graph::GraphBuilder;
+        use streamline_audio::graph::{GraphBuilder, Node};
         use streamline_audio::master::{MasterHandle, add_master_bus};
         use streamline_audio::tap::{TapReader, tap_ring};
+        use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS};
 
         use super::*;
         use crate::test_devices::{CARD, TestDevices};
@@ -1459,12 +1459,22 @@ mod tests {
             _fan_out: FanOut,
         }
 
+        struct Tone;
+
+        impl Node for Tone {
+            fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+                *output = [[0.5; BLOCK_FRAMES]; CHANNELS];
+            }
+        }
+
         /// With these devices. The first is the default one, and the first on PipeWire.
         fn studio(names: &[&'static str]) -> Studio {
             let devices = TestDevices::new(names);
             let store = Arc::new(Store::new(1));
             let mut builder = GraphBuilder::new();
             let bus = add_master_bus(&mut builder, &MasterHandle::default());
+            let tone = builder.add(Tone);
+            builder.connect(tone, bus.input);
             let (on_air, tap) = tap_ring(400);
             builder.tap(bus.output, &on_air);
             let graph = builder.compile(bus.output).unwrap();
@@ -2012,6 +2022,32 @@ mod tests {
             studio.rest();
 
             assert_eq!(studio.gain(), 0.25);
+        }
+
+        #[test]
+        fn a_window_that_is_turned_to_0_while_its_device_opens_makes_no_sound() {
+            let mut studio = studio(&["speakers"]);
+            studio.devices.hang_device("speakers", true);
+            let windows = studio.layout("main", &[("a", None)]);
+            studio.outputs.follow(windows, true);
+            studio.wait_for("the device to open", |desk| {
+                let search = desk.windows[0].search.as_ref().unwrap();
+                search.step.is_none() && matches!(search.lane, Lane::Host(_))
+            });
+
+            studio.outputs.set_volume("a", 0.0, |_| ()).unwrap();
+            studio.devices.hang_device("speakers", false);
+            studio.rest();
+            for _ in 0..50 {
+                assert!(studio.is_on_air());
+            }
+            let loudest = studio.devices.loudest("speakers");
+            studio.outputs.set_volume("a", 1.0, |_| ()).unwrap();
+
+            assert_eq!(loudest, 0.0);
+            studio.wait_until("the sound", |studio| {
+                studio.devices.loudest("speakers") > 0.4
+            });
         }
 
         #[test]

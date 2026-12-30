@@ -45,6 +45,27 @@ pub fn hang(name: &'static str, hangs: bool) {
     names.extend(hangs.then_some(name));
 }
 
+/// The loudest sample that each device got from the app.
+static LOUDEST: Mutex<Vec<(&str, f32)>> = Mutex::new(Vec::new());
+
+/// The loudest sample that the device got, as a peak without its sign. `None` before the first one.
+pub fn loudest(name: &str) -> Option<f32> {
+    let loudest = LOUDEST.lock().unwrap();
+    let heard = loudest.iter().find(|(other, _)| *other == name);
+    heard.map(|(_, peak)| *peak)
+}
+
+fn hear(name: &'static str, buffer: &[f32]) {
+    let peak = buffer
+        .iter()
+        .fold(0.0, |peak: f32, sample| peak.max(sample.abs()));
+    let mut loudest = LOUDEST.lock().unwrap();
+    match loudest.iter_mut().find(|(other, _)| *other == name) {
+        Some((_, before)) => *before = before.max(peak),
+        None => loudest.push((name, peak)),
+    }
+}
+
 /// The devices whose driver panics the next time that it opens them.
 static CRASHING: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 
@@ -300,8 +321,10 @@ impl DeviceTrait for SilentDevice {
             callback: StreamInstant::ZERO,
             playback: StreamInstant::ZERO,
         });
+        let name = self.name;
         Ok(self.call_back(error_callback, move || {
             data_callback(&mut data_of(&mut buffer), &info);
+            hear(name, &buffer);
         }))
     }
 }

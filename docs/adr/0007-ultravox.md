@@ -31,7 +31,6 @@ Why Ultravox for a DNAS 2:
 | The stream isn't in the settings of the server | The same                                                 | `NAK:2.1:Stream ID Error`, so we stop            |
 | When we know that we're live                   | After waiting for 1 second                               | At once, the server says so                      |
 | Titles                                         | A separate web request, with the password in its address | Between the audio, over the same connection      |
-| After a reconnect                              | The caller has to send the title again                   | The client does that                             |
 | A title that the server refuses                | Listeners keep the title of the last song                | Listeners see no title                           |
 | Ports to open                                  | 2                                                        | 1                                                |
 

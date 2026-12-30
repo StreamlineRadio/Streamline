@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use secrecy::SecretString;
 use streamline_encode::{
     BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderState, EncoderStatus,
-    INPUT_CHANNELS, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter,
+    INPUT_CHANNELS, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, PcmWriter, StreamTags,
 };
 use streamline_stream::{IcecastConfig, StreamError, StreamStatus, stream_with_reconnect_trusting};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
@@ -249,7 +250,17 @@ pub fn spawn_stream(
 /// [`spawn_stream`] that also trusts the DER-encoded root certificates.
 pub fn spawn_stream_trusting(
     icecast_config: IcecastConfig,
+    reader: ByteReader,
+    extra_roots: Vec<Vec<u8>>,
+) -> (JoinHandle<StreamError>, Recorded) {
+    let no_titles = watch::channel(StreamTags::default()).1;
+    spawn_stream_with_titles(icecast_config, reader, no_titles, extra_roots)
+}
+
+pub fn spawn_stream_with_titles(
+    icecast_config: IcecastConfig,
     mut reader: ByteReader,
+    titles: watch::Receiver<StreamTags>,
     extra_roots: Vec<Vec<u8>>,
 ) -> (JoinHandle<StreamError>, Recorded) {
     let recorded = Recorded::default();
@@ -261,7 +272,14 @@ pub fn spawn_stream_trusting(
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((tokio::time::Instant::now(), status));
         };
-        stream_with_reconnect_trusting(&icecast_config, &mut reader, on_status, &extra_roots).await
+        stream_with_reconnect_trusting(
+            &icecast_config,
+            &mut reader,
+            &titles,
+            on_status,
+            &extra_roots,
+        )
+        .await
     });
     (handle, recorded)
 }

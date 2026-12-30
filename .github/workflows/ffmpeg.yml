@@ -1,7 +1,9 @@
 name: FFmpeg
 
 # The FFmpeg that Streamline ships to encode AAC, see tools/ffmpeg/README.md. The branch ruleset requires none of these
-# jobs, so a pull request that doesn't touch it never waits for them.
+# jobs by name, but the Rust tests need the programs, so every pull request waits for the Linux and Windows builds. With
+# an empty cache those download the source code. When ffmpeg.org is down then, `Rust (Linux)` and `Rust (Windows)` fail
+# until it is back and the jobs run again.
 on:
   push:
     branches: [main]

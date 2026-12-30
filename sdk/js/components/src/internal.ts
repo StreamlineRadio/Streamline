@@ -12,6 +12,7 @@ export {
 } from './StatusBar.svelte';
 export { default as Toast } from './Toast.svelte';
 export { default as ToastStack } from './ToastStack.svelte';
+export { FLOOR_DB, PeakHold, shareOf, toDb, type ChannelPicture } from './peak-hold';
 export { elementUnderToasts } from './element-under-toasts';
 export { default as BitrateField } from './forms/BitrateField.svelte';
 export { default as ComboField } from './forms/ComboField.svelte';

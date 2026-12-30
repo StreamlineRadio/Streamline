@@ -1,6 +1,6 @@
+import { shareOf, type ChannelPicture } from '@streamline/components/internal';
 import type { Theme } from '../lib/theme';
 import type { Rect } from '../windows/geometry';
-import { shareOf, type ChannelPicture } from './levels';
 
 const CHANNEL_GAP = 1;
 const CORNER_RADIUS = 4;

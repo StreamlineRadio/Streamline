@@ -91,5 +91,7 @@ pub fn library() -> InterfaceSchema {
 }
 
 pub fn master() -> InterfaceSchema {
-    InterfaceSchema::new().live_field("level", FieldType::Json)
+    InterfaceSchema::new()
+        .live_field("level", FieldType::Json)
+        .live_field("loudness", FieldType::Json)
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
+	import { FLOOR_DB, PeakHold, shareOf, toDb } from '@streamline/components/internal';
 	import { onMount } from 'svelte';
-	import { FLOOR_DB, PeakHold, shareOf, toDb, type ChannelLevels } from '../meters/levels';
+	import type { ChannelLevels } from '../meters/levels';
 
 	let { peak, rmsLevels }: { peak: ChannelLevels; rmsLevels: ChannelLevels } = $props();
 

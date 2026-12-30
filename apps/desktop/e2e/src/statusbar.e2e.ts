@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, twoFreePorts, type RunningApp } from './app.ts';
 import {
@@ -9,6 +12,7 @@ import {
 	slotText,
 	type Placement
 } from './status-bar.ts';
+import { toneWav } from './tone-wav.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -206,12 +210,136 @@ describe('the encoder count in the status bar of the real app', () => {
 	);
 });
 
+/** The tooltip on the master level, which is only there while the mouse or the focus is on it. */
+const LOUDNESS = '[data-slot="master-level"] [role="tooltip"]';
+/** The room that a tooltip takes, and whether its values are on one line. */
+interface Size {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	isOneLine: boolean;
+}
+
+describe('the level of the master in the status bar of the real app', () => {
+	let app: RunningApp;
+	let dataDir: string;
+
+	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
+	const middleOf = async (selector: string) => {
+		const place = await run<Size>(
+			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			selector
+		);
+		return { x: place.x + place.width / 2, y: place.y + place.height / 2 };
+	};
+	const markers = () =>
+		run<number[]>(
+			`return [...document.querySelectorAll('[data-slot="master-level"] .level-peak')].map((marker) => {
+				const percents = getComputedStyle(marker).clipPath.match(/[\\d.]+(?=%)/g);
+				return Number(percents.at(-1)) / 100;
+			});`
+		);
+
+	before(
+		async () => {
+			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-master-level-'));
+			await writeFile(path.join(dataDir, 'tone.wav'), toneWav(120));
+			app = await startApp({
+				dataDir,
+				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
+			});
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			const deck = {
+				id: 'deck-1',
+				moduleId: 'streamline.deck',
+				title: '',
+				x: 20,
+				y: 20,
+				width: 480,
+				height: 208,
+				zIndex: 1,
+				minimized: false,
+				settingsJson: '{}'
+			};
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'e2e',
+						name: 'E2E',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [deck]
+					}
+				}
+			});
+			await app.ui.reload();
+			const duration = '[data-window-id="deck-1"] [data-testid="deck-duration"]';
+			await waitUntil(
+				'the deck',
+				() => run<boolean>('return document.querySelector(arguments[0]) !== null;', duration),
+				SHELL_TIMEOUT_MS
+			);
+			await app.inspect.call('drop_files', {
+				paths: [path.join(dataDir, 'tone.wav')],
+				at: { ...(await middleOf(duration)), shift: false }
+			});
+			const play = '[data-window-id="deck-1"] button[title="Play"]:enabled';
+			await waitUntil('the song', () =>
+				run<boolean>('return document.querySelector(arguments[0]) !== null;', play)
+			);
+			await app.ui.click(play);
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+		await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	it('has the loudness and the true peak of the sound in its tooltip', async () => {
+		await app.ui.withPointerAt(await middleOf('[data-slot="master-level"]'), async () => {
+			const values = () =>
+				run<string[]>(
+					`return [...document.querySelectorAll('${LOUDNESS} dd')].map((value) => value.textContent);`
+				);
+
+			// The tone is at -9 dBFS RMS. BS.1770 adds up its channels, so it is about 3 LU louder.
+			await waitUntil('the loudness of the tone', async () => {
+				const [momentary, shortTerm, truePeak] = await values();
+				return (
+					/^-[67]\.\d LUFS$/.test(momentary) &&
+					/^-[67]\.\d LUFS$/.test(shortTerm) &&
+					/^-(6\.[01]|5\.9) dBTP$/.test(truePeak)
+				);
+			});
+		});
+	});
+
+	it('marks the highest level of the last seconds on the bars', async () => {
+		await waitUntil('the marks', async () => {
+			const places = await markers();
+			// -9 dB on a scale from -60 to 0.
+			return places.length === 2 && places.every((place) => Math.abs(place - 0.85) < 0.03);
+		});
+	});
+});
+
 const NARROW_WINDOW = { width: 800, height: 560 };
 
 interface Language {
 	name: string;
 	locale: string;
 	load: string;
+	loudness: [momentary: string, shortTerm: string, truePeak: string];
 	encoders: { none: string; one: string; many: string };
 }
 
@@ -220,12 +348,14 @@ const LANGUAGES: Language[] = [
 		name: 'English',
 		locale: 'en_GB.UTF-8',
 		load: 'Load',
+		loudness: ['Momentary (0.4 s)', 'Short-term (3 s)', 'True peak'],
 		encoders: { none: '0 encoders active', one: '1 encoder active', many: '10 encoders active' }
 	},
 	{
 		name: 'Dutch',
 		locale: 'nl_NL.UTF-8',
 		load: 'Belasting',
+		loudness: ['Momentaan (0,4 s)', 'Korte termijn (3 s)', 'True peak'],
 		encoders: { none: '0 encoders actief', one: '1 encoder actief', many: '10 encoders actief' }
 	}
 ];
@@ -322,6 +452,44 @@ for (const language of LANGUAGES) {
 				assert.deepEqual(moved(before, after, ['encoders']), [], JSON.stringify(state));
 				assert.deepEqual(crowded(after, oneLine, width), [], JSON.stringify(state));
 			}
+		});
+
+		it('shows the loudness over the bar while the mouse is on the level, and moves nothing', async () => {
+			const before = await placements(app);
+			const level = before.find(({ slot }) => slot === 'master-level');
+			assert.ok(level);
+			const middle = { x: level.x + level.width / 2, y: level.y + level.height / 2 };
+
+			await app.ui.withPointerAt(middle, async () => {
+				await waitUntil('the tooltip', () =>
+					app.ui.executeScript(`return document.querySelector('${LOUDNESS}') !== null;`)
+				);
+				// The longest that the numbers get, and the shortest.
+				const sizes = await app.ui.executeScript<Size[]>(
+					`const tooltip = document.querySelector('${LOUDNESS}');
+					const values = [...tooltip.querySelectorAll('dd')];
+					return arguments[0].map((texts) => {
+						values.forEach((value, index) => (value.textContent = texts[index]));
+						const { x, y, width, height } = tooltip.getBoundingClientRect();
+						const isOneLine = values.every((value) => value.scrollWidth <= value.clientWidth);
+						return { x, y, width, height, isOneLine };
+					});`,
+					[
+						['–', '–', '–'],
+						['-70.0 LUFS', '-70.0 LUFS', '-60.0 dBTP']
+					]
+				);
+				const names = await app.ui.executeScript<string[]>(
+					`return [...document.querySelectorAll('${LOUDNESS} dt')].map((name) => name.textContent);`
+				);
+
+				assert.deepEqual(names, language.loudness);
+				assert.deepEqual(sizes[0], sizes[1]);
+				assert.ok(sizes[0].isOneLine);
+				assert.ok(sizes[0].x >= 0 && sizes[0].x + sizes[0].width <= (await windowWidth()));
+				assert.ok(sizes[0].y + sizes[0].height <= level.y);
+				assert.deepEqual(moved(before, await placements(app)), []);
+			});
 		});
 	});
 }

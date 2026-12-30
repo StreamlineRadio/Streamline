@@ -8,6 +8,7 @@ import ts from 'typescript';
 import { startApp, type RunningApp } from './app.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { taggedSilentWav } from './silent-wav.ts';
+import { toneWav } from './tone-wav.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -143,8 +144,11 @@ describe('the types of the interfaces of the app', () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			music = path.join(dataDir, 'music');
 			await mkdir(music);
+			const tone = toneWav(SONG_SECONDS).subarray(44);
 			for (const name of ['one', 'two', 'gone']) {
 				const song = taggedSilentWav(SONG_SECONDS, name, 'The Artist', 'The Album');
+				// Silence has no loudness.
+				tone.copy(song, song.length - tone.length);
 				await writeFile(path.join(music, `${name}.wav`), song);
 			}
 			const packageFile = path.join(dataDir, 'recorder.slplugin');

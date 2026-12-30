@@ -179,11 +179,14 @@ A page that you read while the list changes can miss a song or have one twice. R
 
 ## streamline:master@1
 
-The mix of all decks: what every encoder and the local output get. It has one instance, `master`, which is always there. It has no commands, no events and no other state than its level.
+The mix of all decks: what every encoder and the local output get. It has one instance, `master`, which is always there. It has no commands and no events. Both fields are live, so they come at most 30 times a second.
 
-| Field   | Type   | What it is                                                                                                                                       |
-| ------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `level` | object | Live, so at most 30 times a second. `{peak: [left, right], rms: [left, right]}`, linear. 1 is 0 dBFS. To show it, use [a meter](./ui.md#meters). |
+| Field      | Type   | What it is                                                                                                   |
+| ---------- | ------ | ------------------------------------------------------------------------------------------------------------ |
+| `level`    | object | `{peak: [left, right], rms: [left, right]}`, linear. 1 is 0 dBFS. To show it, use [a meter](./ui.md#meters). |
+| `loudness` | object | `{truePeak: [left, right], momentaryLufs, shortTermLufs}`, measured as in ITU-R BS.1770 and EBU Tech 3341.   |
+
+`truePeak` is the highest of the last 300 ms, also between the samples. It is linear, and 1 is 0 dBTP. `momentaryLufs` is the loudness of the last 400 ms and `shortTermLufs` that of the last 3 seconds. Both are `null` for silence, which is anything below -70 LUFS. The time before the app started and a pause count as silence, so after those the loudness needs 400 ms or 3 seconds to reach that of the sound. An encoder gets this mix as it is, so this is also the loudness of what goes into every encoder.
 
 ## streamline:now-playing-source@1
 

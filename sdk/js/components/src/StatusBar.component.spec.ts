@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, within } from '@testing-library/svelte';
+import { fireEvent, render, within } from '@testing-library/svelte';
 import StatusBar from './StatusBar.svelte';
 
 describe('StatusBar', () => {
@@ -296,6 +296,72 @@ describe('StatusBar', () => {
 
 			expect(sizeClasses()).toBe(withoutWarning);
 			expect(slot(container, 'warning')).toHaveClass('size-4');
+		});
+	});
+
+	describe('the loudness of the master', () => {
+		const LOUDNESS = {
+			truePeak: [0.5, 0.25] as [number, number],
+			momentaryLufs: -14.26,
+			shortTermLufs: -0.04
+		};
+		const rows = (tooltip: HTMLElement) =>
+			within(tooltip)
+				.getAllByRole('definition')
+				.map((value) => value.textContent);
+
+		it('shows in a tooltip while the mouse is on the level, or the focus', async () => {
+			const { getByRole, queryByRole } = render(StatusBar, {
+				version: '',
+				masterLoudness: LOUDNESS
+			});
+			const level = getByRole('button', { name: 'Master loudness' });
+			expect(queryByRole('tooltip')).toBeNull();
+			const timersWithoutTooltip = vi.getTimerCount();
+
+			await fireEvent.pointerEnter(level);
+			expect(rows(getByRole('tooltip'))).toEqual(['-14.3 LUFS', '0.0 LUFS', '-6.0 dBTP']);
+			expect(level).toHaveAttribute('aria-describedby', getByRole('tooltip').id);
+			await fireEvent.pointerLeave(level);
+			expect(queryByRole('tooltip')).toBeNull();
+			// What the events left behind for the next frame.
+			await vi.advanceTimersByTimeAsync(20);
+			expect(vi.getTimerCount()).toBe(timersWithoutTooltip);
+
+			await fireEvent.focus(level);
+			expect(getByRole('tooltip')).toHaveTextContent('Momentary (0.4 s)');
+			await fireEvent.blur(level);
+			expect(queryByRole('tooltip')).toBeNull();
+		});
+
+		it('has a dash for what there is no loudness of', async () => {
+			const { getByRole, rerender } = render(StatusBar, { version: '' });
+			await fireEvent.focus(getByRole('button', { name: 'Master loudness' }));
+			expect(rows(getByRole('tooltip'))).toEqual(['–', '–', '–']);
+
+			await rerender({
+				masterLoudness: { truePeak: [0, 0], momentaryLufs: null, shortTermLufs: -23 }
+			});
+			await vi.advanceTimersByTimeAsync(200);
+			expect(rows(getByRole('tooltip'))).toEqual(['–', '-23.0 LUFS', '–']);
+		});
+
+		it('holds the highest true peak for two seconds, and changes at most 5 times a second', async () => {
+			const { getByRole, rerender } = render(StatusBar, {
+				version: '',
+				masterLoudness: LOUDNESS
+			});
+			await fireEvent.focus(getByRole('button', { name: 'Master loudness' }));
+
+			await rerender({
+				masterLoudness: { truePeak: [0.1, 0.1], momentaryLufs: -30, shortTermLufs: -30 }
+			});
+			await vi.advanceTimersByTimeAsync(190);
+			expect(rows(getByRole('tooltip'))[0]).toBe('-14.3 LUFS');
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(rows(getByRole('tooltip'))).toEqual(['-30.0 LUFS', '-30.0 LUFS', '-6.0 dBTP']);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(rows(getByRole('tooltip'))[2]).toBe('-20.0 dBTP');
 		});
 	});
 });

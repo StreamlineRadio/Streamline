@@ -21,6 +21,8 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, onDestroy } from 'svelte';
+	import type { MasterLoudness } from './interfaces';
+	import LoudnessTooltip from './LoudnessTooltip.svelte';
 	import MasterLevel from './MasterLevel.svelte';
 	import OnAirIndicator from './OnAirIndicator.svelte';
 	import { getLocale } from './paraglide/runtime.js';
@@ -37,6 +39,7 @@
 		renderLoad?: number;
 		/** Linear level per channel, `[left, right]`. */
 		masterLevel?: readonly [number, number];
+		masterLoudness?: MasterLoudness;
 		encoderStatuses?: EncoderStatus[];
 		onAir?: boolean;
 		/** Something went wrong in the last 60 seconds. */
@@ -49,6 +52,7 @@
 		cpuUsage,
 		renderLoad,
 		masterLevel = [0, 0],
+		masterLoudness,
 		encoderStatuses = [],
 		onAir = false,
 		warning = false,
@@ -56,6 +60,11 @@
 	}: Props = $props();
 
 	const tooltipId = $props.id();
+	const loudnessId = `${tooltipId}-loudness`;
+
+	let isOnLevel = $state(false);
+	let hasFocusOnLevel = $state(false);
+	const showsLoudness = $derived(isOnLevel || hasFocusOnLevel);
 
 	let time = $state(formatTime(new Date()));
 
@@ -136,7 +145,23 @@
 		</span>
 	</div>
 	<div class="flex flex-1 items-center justify-end gap-4">
-		<span data-slot="master-level"><MasterLevel levels={masterLevel} /></span>
+		<span data-slot="master-level" class="relative">
+			<MasterLevel levels={masterLevel} />
+			<!-- Over the thin bars, for the mouse and the keyboard. -->
+			<button
+				type="button"
+				aria-label={m.status_bar_loudness()}
+				aria-describedby={showsLoudness ? loudnessId : undefined}
+				class="absolute inset-x-0 -inset-y-1.5 rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+				onpointerenter={() => (isOnLevel = true)}
+				onpointerleave={() => (isOnLevel = false)}
+				onfocus={() => (hasFocusOnLevel = true)}
+				onblur={() => (hasFocusOnLevel = false)}
+			></button>
+			{#if showsLoudness}
+				<LoudnessTooltip id={loudnessId} loudness={masterLoudness} />
+			{/if}
+		</span>
 		{@render fixedWidth('cpu', cpuText, m.status_bar_cpu_usage({ percent: MAX_PERCENT }))}
 		{@render fixedWidth('load', loadText, m.status_bar_render_load({ percent: MAX_PERCENT }))}
 		<span data-slot="warning" class="group relative inline-flex size-4 items-center justify-center">

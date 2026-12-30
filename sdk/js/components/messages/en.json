@@ -33,6 +33,13 @@
 	"filename_field_placeholder": "recording",
 	"status_bar_master_level": "Master level",
 	"status_bar_level_db": "{decibels} dB",
+	"status_bar_loudness": "Master loudness",
+	"status_bar_momentary": "Momentary (0.4 s)",
+	"status_bar_short_term": "Short-term (3 s)",
+	"status_bar_true_peak": "True peak",
+	"status_bar_lufs": "{value} LUFS",
+	"status_bar_dbtp": "{value} dBTP",
+	"status_bar_no_loudness": "–",
 	"status_bar_render_load": "Load: {percent}%",
 	"status_bar_warning": "Something went wrong in the last 60 seconds",
 	"status_bar_problem_late_blocks": [

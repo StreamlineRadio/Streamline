@@ -15,6 +15,7 @@
 //! only what asks that host waits for it. An answer counts while the window still wants it: a new pick
 //! or a new host takes the place of what the window asked before.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -469,13 +470,37 @@ impl Outputs {
             let work_lane = lane.clone();
             let spawned = thread::Builder::new()
                 .name("output-devices".into())
-                .spawn(move || outputs.work(&work_lane));
+                .spawn(move || {
+                    let work = AssertUnwindSafe(|| outputs.work(&work_lane));
+                    if panic::catch_unwind(work).is_err() {
+                        outputs.crashed(&work_lane);
+                    }
+                });
             match spawned {
                 Ok(_) => desk.lanes_at_work.push(lane),
                 // The next look tries it again.
                 Err(err) => tracing::error!(%err, "nothing asks the audio host for a device"),
             }
         }
+    }
+
+    /// The thread of the lane has panicked, most likely in the audio host or a driver. What it was at
+    /// has failed. The rest of the lane goes on in another thread.
+    fn crashed(self: &Arc<Self>, lane: &Lane) {
+        tracing::error!(?lane, "the audio host crashed");
+        let desk = &mut *self.lock();
+        desk.leave(lane);
+        let mut windows = desk.windows.iter();
+        let was_at_it = windows.position(|window| {
+            let search = window.search.as_ref();
+            search.is_some_and(|search| search.lane == *lane && search.step.is_none())
+        });
+        if let Some(index) = was_at_it {
+            let reason = desk.end_search(index);
+            self.failed(desk, index, DeviceError::HostCrashed.into(), reason);
+        }
+        self.settle(desk);
+        self.lane_ended.notify_all();
     }
 
     /// Does what there is to do in this lane, one after the other.
@@ -510,7 +535,7 @@ impl Outputs {
         let mut desk = self.lock();
         let job = desk.next_job(lane);
         if job.is_none() {
-            desk.lanes_at_work.retain(|other| other != lane);
+            desk.leave(lane);
             self.lane_ended.notify_all();
         }
         job
@@ -1072,6 +1097,10 @@ impl Desk {
             }
         };
         self.search(index, lane, step, Reason::Look(now));
+    }
+
+    fn leave(&mut self, lane: &Lane) {
+        self.lanes_at_work.retain(|other| other != lane);
     }
 
     /// The lanes that need a thread.
@@ -1983,6 +2012,59 @@ mod tests {
             studio.rest();
 
             assert_eq!(studio.gain(), 0.25);
+        }
+
+        #[test]
+        fn a_host_or_a_driver_that_crashes_answers_the_pick_and_works_again_for_the_next_one() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None)]);
+            let pick = || {
+                let outputs = Arc::clone(&studio.outputs);
+                let device_id = studio.devices.id("headphones");
+                let (answer, answers) = mpsc::channel();
+                thread::spawn(move || answer.send(outputs.pick("a", &device_id, || ())));
+                answers.recv_timeout(5 * SECOND).expect("an answer")
+            };
+
+            studio.devices.crash(AudioHost::PipeWire);
+            let host_crashed = pick();
+            studio.devices.crash_device("headphones");
+            let driver_crashed = pick();
+            let plays_on = studio.open();
+            let picked = pick();
+            studio.rest();
+
+            for crashed in [host_crashed, driver_crashed] {
+                let message = "the audio host crashed".to_owned();
+                assert_eq!(crashed, Err(OutputError::Failed { message }));
+            }
+            assert_eq!(plays_on, ["speakers"]);
+            assert_eq!(picked, Ok(()));
+            assert_eq!(studio.open(), ["headphones"]);
+        }
+
+        #[test]
+        fn a_window_finds_its_device_after_its_host_crashed_and_a_quit_does_not_wait() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            studio.devices.crash(AudioHost::PipeWire);
+            studio.follow(&[("a", None)]);
+            let after_a_crash = studio.status("a");
+            studio.wait(5);
+            assert_eq!(studio.open(), ["speakers"]);
+
+            studio.unplug("speakers");
+            studio.devices.crash(AudioHost::PipeWire);
+            studio.wait(2);
+            studio.plug_in("speakers");
+            studio.wait(10);
+            let is_back = studio.open();
+            let started = Instant::now();
+            studio.outputs.stop();
+
+            assert_eq!(after_a_crash, "none", "it no longer opens");
+            assert_eq!(is_back, ["speakers"]);
+            assert!(started.elapsed() < CLOSE_LIMIT, "it waited");
+            assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
         }
 
         #[test]

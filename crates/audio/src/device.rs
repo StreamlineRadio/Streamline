@@ -82,6 +82,9 @@ pub enum DeviceError {
     PermissionDenied,
     #[error("could not open the device: {0}")]
     Open(#[source] cpal::Error),
+    /// The host or its driver panicked.
+    #[error("the audio host crashed")]
+    HostCrashed,
 }
 
 /// The chosen host wasn't available, so the device opened on the next host in cpal's order.

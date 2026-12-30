@@ -45,6 +45,22 @@ pub fn hang(name: &'static str, hangs: bool) {
     names.extend(hangs.then_some(name));
 }
 
+/// The devices whose driver panics the next time that it opens them.
+static CRASHING: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// Opening the device panics, one time.
+pub fn crash(name: &'static str) {
+    CRASHING.lock().unwrap().push(name);
+}
+
+fn crash_if_asked(name: &str) {
+    let mut names = CRASHING.lock().unwrap();
+    let crashing = names.iter().position(|other| *other == name);
+    let crashing = crashing.map(|index| names.remove(index));
+    drop(names);
+    assert_eq!(crashing, None, "the driver crashes");
+}
+
 fn wait_for_the_host_of(name: &str) {
     // A test that fails must end.
     while HANGING.lock().unwrap().contains(&name) && !thread::panicking() {
@@ -278,6 +294,7 @@ impl DeviceTrait for SilentDevice {
         E: FnMut(Error) + Send + 'static,
     {
         wait_for_the_host_of(self.name);
+        crash_if_asked(self.name);
         let mut buffer = vec![0.0_f32; self.frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {
             callback: StreamInstant::ZERO,

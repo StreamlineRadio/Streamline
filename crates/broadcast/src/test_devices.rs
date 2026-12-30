@@ -25,6 +25,7 @@ pub struct TestDevices(Arc<Hosts>);
 struct Hosts {
     devices: Mutex<Vec<TestDevice>>,
     hanging: Mutex<Vec<AudioHost>>,
+    crashing: Mutex<Option<AudioHost>>,
     answers: Condvar,
 }
 
@@ -75,6 +76,7 @@ impl TestDevices {
         Self(Arc::new(Hosts {
             devices: Mutex::new(names.iter().map(|name| TestDevice::new(name)).collect()),
             hanging: Mutex::default(),
+            crashing: Mutex::default(),
             answers: Condvar::new(),
         }))
     }
@@ -112,6 +114,17 @@ impl TestDevices {
         test_device::hang(device.own_name, hangs);
     }
 
+    /// The driver of the device panics the next time that it opens the device.
+    pub fn crash_device(&self, name: &str) {
+        let device = self.device(|device| device.name == name).unwrap();
+        test_device::crash(device.own_name);
+    }
+
+    /// The host panics at the next question about its devices.
+    pub fn crash(&self, host: AudioHost) {
+        *self.0.crashing.lock().unwrap() = Some(host);
+    }
+
     /// The host answers nothing any more, or does so again. What was asked meanwhile waits.
     pub fn hang(&self, host: AudioHost, hangs: bool) {
         for device in self.0.devices.lock().unwrap().iter() {
@@ -129,6 +142,13 @@ impl TestDevices {
         let hanging = self.0.hanging.lock().unwrap();
         let hangs = |hanging: &mut Vec<AudioHost>| hanging.contains(&host);
         drop(self.0.answers.wait_while(hanging, hangs).unwrap());
+        let crashes = self
+            .0
+            .crashing
+            .lock()
+            .unwrap()
+            .take_if(|crashing| *crashing == host);
+        assert_eq!(crashes, None, "the audio host crashes");
     }
 
     fn device(&self, matches: impl Fn(&TestDevice) -> bool) -> Option<TestDevice> {

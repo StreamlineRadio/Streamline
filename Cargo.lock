@@ -5521,7 +5521,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5585,7 +5585,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vorbis_rs",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5629,7 +5629,7 @@ dependencies = [
  "symphonia",
  "symphonia-adapter-libopus",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5674,7 +5674,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmtime",
  "wat",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "wit-parser",
  "zip",
 ]
@@ -5716,7 +5716,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

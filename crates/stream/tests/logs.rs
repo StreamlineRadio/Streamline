@@ -8,7 +8,7 @@ use secrecy::SecretString;
 use streamline_encode::StreamTags;
 use streamline_stream::{
     IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, ShoutcastFormat, StreamError,
-    send_titles_to_shoutcast, send_titles_trusting,
+    UltravoxClient, send_titles_to_shoutcast, send_titles_trusting,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -21,6 +21,13 @@ mod certificates;
 
 const PASSWORD: &str = "s3cret-pass-1234";
 const BASIC_AUTH: &str = "c291cmNlOnMzY3JldC1wYXNzLTEyMzQ";
+/// The password as Ultravox sends it with the key "foobar", which anybody can turn back.
+const ENCRYPTED_PASSWORD: &str = "492c25bdc67407cc7516a75f925b2e50";
+/// The answer to the request for the key, and the ones to the password.
+const ULTRAVOX_KEY: &[u8] = b"\x5A\0\x10\x09\0\x0BACK:foobar\0\0";
+const ULTRAVOX_REFUSAL: &[u8] = b"\x5A\0\x10\x01\0\x0DNAK:2.1:Deny\0\0";
+/// A refusal that sends the password back.
+const ULTRAVOX_ECHO: &[u8] = b"\x5A\0\x10\x01\0\x15NAK:s3cret-pass-1234\0\0";
 
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -40,12 +47,21 @@ impl io::Write for Capture {
 
 /// A server that answers its one connection with `reply`.
 async fn serve_once(reply: &'static [u8]) -> u16 {
+    serve_in_turn(vec![reply]).await
+}
+
+/// A server that answers each request on its one connection with the next reply, and hangs up after
+/// the last. A client that sends a request after that can lose the replies it hasn't read: Windows
+/// throws them away.
+async fn serve_in_turn(replies: Vec<&'static [u8]>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = socket.read(&mut [0; 1024]).await;
-        let _ = socket.write_all(reply).await;
+        for reply in replies {
+            let _ = socket.read(&mut [0; 1024]).await;
+            let _ = socket.write_all(reply).await;
+        }
     });
     port
 }
@@ -188,6 +204,17 @@ async fn logs_never_hold_the_password() {
         assert_eq!(refused.err(), Some(expected));
     }
     for (answer, expected) in [
+        (ULTRAVOX_REFUSAL, StreamError::Auth),
+        (
+            ULTRAVOX_ECHO,
+            StreamError::Protocol("the server refused message 0x1001".to_owned()),
+        ),
+    ] {
+        let port = serve_in_turn(vec![ULTRAVOX_KEY, answer]).await;
+        let refused = UltravoxClient::connect(&shoutcast_config(port, 1)).await;
+        assert_eq!(refused.err(), Some(expected));
+    }
+    for (answer, expected) in [
         (&b"HTTP/1.1 200 OK\r\n\r\n"[..], Ok(())),
         (b"HTTP/1.1 401 Unauthorized\r\n\r\n", Err(StreamError::Auth)),
         (
@@ -211,6 +238,9 @@ async fn logs_never_hold_the_password() {
     assert!(logs.contains("connecting to Shoutcast"), "{logs}");
     assert!(logs.contains("the server refused the stream"), "{logs}");
     assert!(logs.contains("stream=127.0.0.1:1#7"), "{logs}");
+    assert!(logs.contains("over Ultravox"), "{logs}");
+    assert!(logs.contains("refused message 0x1001"), "{logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
+    assert!(!logs.contains(ENCRYPTED_PASSWORD), "{logs}");
 }

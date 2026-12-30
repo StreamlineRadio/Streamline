@@ -11,8 +11,9 @@ use streamline_encode::{
 };
 use streamline_stream::{
     ShoutcastConfig, ShoutcastFormat, StreamError, StreamState, StreamStatus,
-    stream_to_shoutcast_with_reconnect,
+    stream_to_shoutcast_with_reconnect, stream_to_ultravox_with_reconnect,
 };
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
@@ -39,6 +40,11 @@ pub fn title(text: &str) -> StreamTags {
         title: Some(text.to_owned()),
         artist: None,
     }
+}
+
+/// For a stream that keeps one title.
+pub fn one_title(text: &str) -> watch::Receiver<StreamTags> {
+    watch::channel(title(text)).1
 }
 
 pub fn mp3_codec() -> Mp3Codec {
@@ -130,23 +136,49 @@ impl Drop for Playing {
 /// A running stream with everything it said about itself. Dropping it stops the stream.
 pub struct Stream {
     pub task: JoinHandle<StreamError>,
-    statuses: Arc<Mutex<Vec<StreamStatus>>>,
+    statuses: Statuses,
     _playing: Playing,
+}
+
+type Statuses = Arc<Mutex<Vec<StreamStatus>>>;
+
+fn record_in(statuses: &Statuses) -> impl FnMut(StreamStatus) + Send + 'static {
+    let statuses = Arc::clone(statuses);
+    move |status| {
+        statuses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(status);
+    }
 }
 
 impl Stream {
     pub fn start(shoutcast_config: ShoutcastConfig, codec: impl Codec + 'static) -> Self {
         let (playing, mut reader) = Playing::start(codec);
-        let statuses = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&statuses);
+        let statuses = Statuses::default();
+        let on_status = record_in(&statuses);
         let task = tokio::spawn(async move {
-            let on_status = move |status| {
-                recorded
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(status);
-            };
             stream_to_shoutcast_with_reconnect(&shoutcast_config, &mut reader, on_status).await
+        });
+        Self {
+            task,
+            statuses,
+            _playing: playing,
+        }
+    }
+
+    /// The same over Ultravox.
+    pub fn start_ultravox(
+        shoutcast_config: ShoutcastConfig,
+        codec: impl Codec + 'static,
+        titles: watch::Receiver<StreamTags>,
+    ) -> Self {
+        let (playing, mut reader) = Playing::start(codec);
+        let statuses = Statuses::default();
+        let on_status = record_in(&statuses);
+        let task = tokio::spawn(async move {
+            stream_to_ultravox_with_reconnect(&shoutcast_config, &mut reader, &titles, on_status)
+                .await
         });
         Self {
             task,

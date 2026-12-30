@@ -21,7 +21,8 @@ const REFUSAL_WAIT: Duration = Duration::from_secs(1);
 const MAX_ANSWER_BYTES: usize = 1024;
 
 /// The formats that listeners of a Shoutcast server can hear. The DNAS 2.6 lets an Ogg source on
-/// too, but then its listeners hear nothing.
+/// too, but then its listeners hear nothing. Without a paid licence it hangs up on AAC after 6
+/// seconds, and doesn't say why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShoutcastFormat {
     Mp3,
@@ -30,7 +31,7 @@ pub enum ShoutcastFormat {
 }
 
 impl ShoutcastFormat {
-    fn content_type(self) -> &'static str {
+    pub(crate) fn content_type(self) -> &'static str {
         match self {
             Self::Mp3 => "audio/mpeg",
             Self::Aac => "audio/aacp",
@@ -42,22 +43,23 @@ impl ShoutcastFormat {
 pub struct ShoutcastConfig {
     pub host: String,
     /// The port for listeners, which the server's own settings call `portbase`. The title updates go
-    /// there.
+    /// there, and so does all of Ultravox.
     pub port: u16,
-    /// The port for sources. On the server itself that is the one after `port`, but a router or a
-    /// hosting provider may give it any other number to the outside.
+    /// The port for sources that don't use Ultravox. On the server itself that is the one after
+    /// `port`, but a router or a hosting provider may give it any other number to the outside.
     pub source_port: u16,
-    /// Only [`ShoutcastClient::connect`] and the title updates read it. Both send it as readable
-    /// text, because Shoutcast has no other way. Control characters, like a line break that came
-    /// along with a paste, are dropped. A `dj:password` goes out as it is.
+    /// Only the clients and the title updates read it. They send it as readable text, or over Ultravox
+    /// with the key to read it, because Shoutcast has no other way. Control characters, like a line
+    /// break that came along with a paste, are dropped. A `dj:password` goes out as it is.
     pub password: SecretString,
     /// Which stream of a version 2 server this is. That server takes the number behind the password,
     /// as `password:#2`. `None` is stream 1 there, and right for version 1, which has one stream and
     /// would refuse the longer password.
     pub stream_id: Option<u32>,
     pub format: ShoutcastFormat,
-    /// The station details go out as `icy-*` lines, and the server shows them on its status page. A
-    /// detail that is `None` or empty is left out. Control characters are dropped from all of them.
+    /// The station details go out as `icy-*` lines or Ultravox frames, and the server shows them on
+    /// its status page. A detail that is `None` or empty is left out. Control characters are dropped
+    /// from all of them, and Ultravox gets at most 256 characters of each.
     pub stream_name: Option<String>,
     pub genre: Option<String>,
     pub url: Option<String>,
@@ -67,15 +69,10 @@ pub struct ShoutcastConfig {
 }
 
 impl ShoutcastConfig {
-    /// What the log calls the stream.
-    pub(crate) fn label(&self) -> String {
+    /// What the log calls the stream, with the port that the client talks to.
+    pub(crate) fn label(&self, port: u16) -> String {
         let stream = self.stream_id.map(|id| format!("#{id}"));
-        format!(
-            "{}:{}{}",
-            self.host,
-            self.source_port,
-            stream.unwrap_or_default()
-        )
+        format!("{}:{port}{}", self.host, stream.unwrap_or_default())
     }
 
     /// The password without control characters.
@@ -101,7 +98,7 @@ impl ShoutcastClient {
     /// for a bitrate or a stream number that it doesn't allow, it only hangs up. That is
     /// [`StreamError::Refused`], and to tell, a connect that goes well takes a second longer.
     pub async fn connect(shoutcast_config: &ShoutcastConfig) -> Result<Self, StreamError> {
-        let stream = shoutcast_config.label();
+        let stream = shoutcast_config.label(shoutcast_config.source_port);
         tracing::debug!(%stream, "connecting to Shoutcast");
         let outcome = handshake(shoutcast_config).await;
         match &outcome {

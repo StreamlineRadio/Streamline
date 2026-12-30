@@ -3,12 +3,15 @@
 
 use std::time::Duration;
 
-use streamline_encode::ByteReader;
+use streamline_encode::{ByteReader, StreamTags};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::connection::Connection;
 use crate::icecast::TlsHandshakes;
-use crate::{IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, StreamError};
+use crate::{
+    IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, StreamError, UltravoxClient,
+};
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -136,7 +139,54 @@ pub async fn stream_to_shoutcast_with_reconnect(
             .await
             .map(|client| client.connection)
     };
-    keep_connected(&shoutcast_config.label(), connect, reader, on_status).await
+    let stream = shoutcast_config.label(shoutcast_config.source_port);
+    keep_connected(&stream, connect, reader, on_status).await
+}
+
+/// [`stream_to_shoutcast_with_reconnect`] over Ultravox, for a Shoutcast 2 server. It goes to
+/// [`ShoutcastConfig::port`]. The server gives a reason when it doesn't allow the bitrate, and that
+/// is [`StreamError::BitrateRefused`], which ends the stream too.
+///
+/// The titles go out in the stream, as [`UltravoxClient::send_from`] says, and the newest one again
+/// after every connect.
+pub async fn stream_to_ultravox_with_reconnect(
+    shoutcast_config: &ShoutcastConfig,
+    reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
+    on_status: impl FnMut(StreamStatus),
+) -> StreamError {
+    let connect = || async {
+        let client = UltravoxClient::connect(shoutcast_config).await?;
+        Ok(UltravoxSource {
+            client,
+            titles: titles.clone(),
+        })
+    };
+    let stream = shoutcast_config.label(shoutcast_config.port);
+    keep_connected(&stream, connect, reader, on_status).await
+}
+
+/// A source that a server let on, of any protocol. Dropping it hangs up.
+trait Source {
+    /// Sends what the encoder writes until the connection fails.
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError;
+}
+
+impl Source for Connection {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        Connection::send_from(self, reader).await
+    }
+}
+
+struct UltravoxSource {
+    client: UltravoxClient,
+    titles: watch::Receiver<StreamTags>,
+}
+
+impl Source for UltravoxSource {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        self.client.send_from(reader, &mut self.titles).await
+    }
 }
 
 async fn stream_with(
@@ -154,14 +204,14 @@ async fn stream_with(
 }
 
 /// The loop of [`stream_with_reconnect`], for any protocol. The log calls the stream `stream`.
-async fn keep_connected<Connecting>(
+async fn keep_connected<Connecting, Connected: Source>(
     stream: &str,
     connect: impl Fn() -> Connecting,
     reader: &mut ByteReader,
     mut on_status: impl FnMut(StreamStatus),
 ) -> StreamError
 where
-    Connecting: Future<Output = Result<Connection, StreamError>>,
+    Connecting: Future<Output = Result<Connected, StreamError>>,
 {
     let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
@@ -176,7 +226,7 @@ where
     on_status(status.clone());
     loop {
         let (failure, was_live) = match connect().await {
-            Ok(mut connection) => {
+            Ok(mut source) => {
                 let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
                 status.gap_bytes += reader.start_over(burst_bytes) as u64;
@@ -187,7 +237,7 @@ where
                 status.state = StreamState::Live;
                 on_status(status.clone());
                 let connected_at = Instant::now();
-                let failure = connection.send_from(reader).await;
+                let failure = source.send_from(reader).await;
                 dropped_while_up = reader.dropped_bytes();
                 if connected_at.elapsed() >= HEALTHY_AFTER {
                     backoff.reset();
@@ -201,6 +251,7 @@ where
             StreamError::Auth
                 | StreamError::Forbidden
                 | StreamError::MountNotFound
+                | StreamError::BitrateRefused
                 | StreamError::Certificate(_)
         ) {
             status.state = StreamState::Failed;

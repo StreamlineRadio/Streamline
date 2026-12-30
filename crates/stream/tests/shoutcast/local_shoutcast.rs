@@ -21,7 +21,7 @@ use crate::support::{SILENT_AAC_FRAME, SilentAac, Stream, mp3_codec, shoutcast_c
 /// The stream that `dev/shoutcast.conf` limits to 64 kbps.
 const LIMITED_STREAM: u32 = 64;
 
-fn source_config(shoutcast: &Shoutcast, stream_id: Option<u32>) -> ShoutcastConfig {
+pub fn source_config(shoutcast: &Shoutcast, stream_id: Option<u32>) -> ShoutcastConfig {
     ShoutcastConfig {
         port: shoutcast.port,
         password: SecretString::from(shoutcast.password.as_str()),
@@ -30,7 +30,7 @@ fn source_config(shoutcast: &Shoutcast, stream_id: Option<u32>) -> ShoutcastConf
     }
 }
 
-async fn request(shoutcast: &Shoutcast, path: &str) -> TcpStream {
+pub async fn request(shoutcast: &Shoutcast, path: &str) -> TcpStream {
     let mut socket = TcpStream::connect((shoutcast.host.as_str(), shoutcast.port))
         .await
         .unwrap();
@@ -42,7 +42,7 @@ async fn request(shoutcast: &Shoutcast, path: &str) -> TcpStream {
 }
 
 /// One value of the public stats of a stream, or nothing when it has none.
-async fn stat(shoutcast: &Shoutcast, stream_id: u32, name: &str) -> String {
+pub async fn stat(shoutcast: &Shoutcast, stream_id: u32, name: &str) -> String {
     let mut response = Vec::new();
     request(shoutcast, &format!("/stats?sid={stream_id}"))
         .await
@@ -58,7 +58,7 @@ async fn stat(shoutcast: &Shoutcast, stream_id: u32, name: &str) -> String {
 
 /// Waits until the stats show the value. The server takes a few seconds to recognize the audio, and
 /// refreshes the stats once in a while.
-async fn wait_for_stat(shoutcast: &Shoutcast, stream_id: u32, name: &str, expected: &str) {
+pub async fn wait_for_stat(shoutcast: &Shoutcast, stream_id: u32, name: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let shown = stat(shoutcast, stream_id, name).await;
@@ -74,7 +74,7 @@ async fn wait_for_stat(shoutcast: &Shoutcast, stream_id: u32, name: &str, expect
 }
 
 /// What a listener hears of the stream: the type of the audio and the first `count` bytes of it.
-async fn listen(shoutcast: &Shoutcast, stream_id: u32, count: usize) -> (String, Vec<u8>) {
+pub async fn listen(shoutcast: &Shoutcast, stream_id: u32, count: usize) -> (String, Vec<u8>) {
     let hearing = async {
         let mut socket = request(shoutcast, &format!("/stream/{stream_id}/")).await;
         let mut heard = Vec::new();

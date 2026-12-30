@@ -166,7 +166,7 @@ impl Endpoint {
 
 /// A connection, from an output to an input. What goes into one input is added up, and an output
 /// can go to many.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Edge {
     pub from: Endpoint,

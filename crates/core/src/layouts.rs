@@ -475,9 +475,11 @@ impl Layouts {
 
     /// The active layout, with the ports that the app connects in it.
     pub fn active_with_ports(&self) -> Option<(Layout, Vec<AutomaticPort>)> {
-        let state = lock(&self.inner.state);
-        let mut layout = state.active.clone()?;
-        let ports = layout.settle(&state.plugins);
+        let (mut layout, plugins) = {
+            let state = lock(&self.inner.state);
+            (state.active.clone()?, Arc::clone(&state.plugins))
+        };
+        let ports = layout.settle(&plugins);
         Some((layout, ports))
     }
 
@@ -485,24 +487,34 @@ impl Layouts {
     /// the plugins, and what was connected to them stays. True when the active layout has other
     /// connections or waiting ports by that. A save is scheduled for other connections only.
     pub fn set_plugins(&self, plugins: Arc<Plugins>) -> bool {
-        let mut state = lock(&self.inner.state);
-        let before = mem::replace(&mut state.plugins, Arc::clone(&plugins));
-        let Some(active) = &state.active else {
-            return false;
+        let before = {
+            let mut state = lock(&self.inner.state);
+            mem::replace(&mut state.plugins, Arc::clone(&plugins))
         };
-        let mut settled = active.clone();
-        let ports_before = settled.settle(&before);
-        let ports = settled.settle(&plugins);
-        let [was, is] = [&active.routing.edges, &settled.routing.edges];
-        // Their order says nothing.
-        let has_changed = was.len() != is.len() || !is.iter().all(|edge| was.contains(edge));
-        if has_changed {
-            self.change(&mut state, |layout| {
-                layout.routing = settled.routing;
-                Some(())
-            });
+        loop {
+            let (active, revision) = {
+                let state = lock(&self.inner.state);
+                let Some(active) = state.active.clone() else {
+                    return false;
+                };
+                (active, state.revision)
+            };
+            // Not under the lock: many ports take a while, and a window that opens would wait for it.
+            let mut settled = active.clone();
+            let ports_before = settled.settle(&before);
+            let ports = settled.settle(&plugins);
+            if has_same_edges(&settled.routing, &active.routing) {
+                return ports != ports_before;
+            }
+            let mut state = lock(&self.inner.state);
+            if state.revision == revision {
+                self.change(&mut state, |layout| {
+                    layout.routing = settled.routing;
+                    Some(())
+                });
+                return true;
+            }
         }
-        has_changed || ports != ports_before
     }
 
     /// Writes the layout and replaces its module windows, and waits for the commit. The host
@@ -785,6 +797,12 @@ fn committed_result(
     received: Result<Result<(), streamline_db::Error>, oneshot::error::RecvError>,
 ) -> Result<(), LayoutError> {
     Ok(received.map_err(|_| streamline_db::Error::WriterStopped)??)
+}
+
+/// Whether the connections are the same ones, in whatever order.
+fn has_same_edges(one: &Routing, other: &Routing) -> bool {
+    let [one, other] = [one, other].map(|routing| routing.edges.iter().collect::<HashSet<_>>());
+    one == other
 }
 
 /// A layout, its module windows and its routing, read in one transaction so they belong together. A
@@ -2809,6 +2827,41 @@ mod tests {
         assert_eq!(restarted.active().unwrap().updated_at, saved.updated_at);
         assert!(!lock(&restarted.inner.state).is_dirty());
         assert_eq!(restarted.active_with_ports().unwrap().1.len(), 4);
+    }
+
+    #[test]
+    fn a_window_that_opens_while_the_plugins_change_is_there_and_connected() {
+        // Enough for one to open right while the app connects the others.
+        const WINDOWS: usize = 300;
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(plugin_layout("main")).unwrap();
+        let known = plugins();
+
+        thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                for _ in 0..WINDOWS {
+                    layouts.add_instance(JINGLES, PLACE, "Default");
+                }
+            });
+            while !opening.is_finished() {
+                for now in [&Arc::default(), &known] {
+                    layouts.set_plugins(Arc::clone(now));
+                    let active = layouts.active().unwrap();
+                    let mut settled = active.clone();
+                    settled.settle(now);
+                    assert!(has_same_edges(&settled.routing, &active.routing));
+                }
+            }
+        });
+
+        let active = layouts.active().unwrap();
+        assert_eq!(active.instances.len(), 3 + WINDOWS);
+        let mixer = |edge: &&Edge| edge.to.node == NodeId::Module("main-mixer".to_owned());
+        assert_eq!(
+            active.routing.edges.iter().filter(mixer).count(),
+            1 + WINDOWS
+        );
     }
 
     #[test]

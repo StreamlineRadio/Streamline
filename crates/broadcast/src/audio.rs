@@ -17,6 +17,7 @@ use streamline_audio::clock::ClockState;
 use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
+use streamline_audio::input::find_input;
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::MasterHandle;
 use streamline_audio::meters::{
@@ -35,6 +36,8 @@ use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
+use crate::microphone::EngineMicrophone;
+use crate::microphones::{EngineInputs, FindInput, Microphones};
 use crate::outputs::{Devices, EngineOutputs, Outputs};
 use crate::wiring::{Unfinished, Wiring};
 
@@ -42,18 +45,21 @@ use crate::wiring::{Unfinished, Wiring};
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 
 const STOPPED: &str = "the audio engine has stopped";
+/// How long a quit waits for the devices to close.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 /// The toast when a new host is stored while no engine runs.
 const HOST_AT_NEXT_START: &str = "audio_host_next_start";
-/// How often the Local Outputs look at their devices: a lost one shows as missing this late, on top of
-/// the 100 ms watchdog of its clock.
-const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the Local Outputs and the microphones look at their devices: a lost one shows as missing
+/// this late, on top of the 100 ms watchdog of its clock.
+const DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct AudioEngine {
     store: Arc<Store>,
     stats: StatsHandle,
     /// The stable id of the next node with a meter.
-    next_node: AtomicU32,
+    next_node: Arc<AtomicU32>,
     outputs: Arc<Outputs>,
+    microphones: Arc<Microphones>,
     /// Held for a whole change of the players, also while that waits for the engine. `parts` goes
     /// under it.
     changing_players: Mutex<()>,
@@ -154,7 +160,9 @@ pub fn start(
 ) -> Option<RunningEngine> {
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
         let toasts = Arc::clone(toasts);
-        AudioEngine::start(backend, Box::new(backend), host, store, toasts)
+        let find_input: FindInput =
+            Box::new(move |host, device_id| find_input(backend, host, device_id));
+        AudioEngine::start(backend, Box::new(backend), find_input, host, store, toasts)
     });
     match started {
         Ok(audio_engine) => {
@@ -173,19 +181,22 @@ pub fn start(
     }
 }
 
-/// Moves the outputs to `host`, for a new `audio.host` setting. When the app runs without an
-/// engine, or the engine has stopped, the stored host waits for the next start, and a toast says
-/// so.
+/// Moves the outputs and the microphones to `host`, for a new `audio.host` setting. When the app runs
+/// without an engine, or the engine has stopped, the stored host waits for the next start, and a toast
+/// says so.
 pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: AudioHost) {
     if !audio_engine.is_some_and(|audio_engine| audio_engine.outputs.set_host(host)) {
         toasts.raise(Toast::info(HOST_AT_NEXT_START));
+    }
+    if let Some(audio_engine) = audio_engine {
+        audio_engine.microphones.set_host(host);
     }
 }
 
 /// Puts the engine on the picked clock, then follows that and the outputs until the engine stops or
 /// is dropped: a picked clock that comes back paces the engine again, and the Local Outputs show a
 /// device that went missing or came back. A picked device that isn't there opens once it is. Any other
-/// gives way to the default device.
+/// gives way to the default device. It looks after the microphones too.
 pub fn follow_outputs(
     audio_engine: &Arc<AudioEngine>,
     settings: &Settings,
@@ -198,7 +209,7 @@ pub fn follow_outputs(
         .expect("the settings load");
     let audio_engine = Arc::downgrade(audio_engine);
     runtime.spawn(async move {
-        let mut ticker = tokio::time::interval(OUTPUT_CHECK_INTERVAL);
+        let mut ticker = tokio::time::interval(DEVICE_CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
@@ -206,6 +217,7 @@ pub fn follow_outputs(
                 return;
             };
             audio_engine.outputs.follow_clock(&device_watch);
+            audio_engine.microphones.check(Instant::now());
             if !audio_engine.outputs.check(Instant::now()) {
                 return;
             }
@@ -217,10 +229,12 @@ pub fn follow_outputs(
 #[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
 pub(crate) fn start_with(
     devices: Box<dyn Devices>,
+    find_input: FindInput,
     store: &Arc<Store>,
     toasts: Arc<Toasts>,
 ) -> RunningEngine {
-    let started = AudioEngine::start(Backend::Device, devices, AudioHost::Auto, store, toasts);
+    let host = AudioHost::Auto;
+    let started = AudioEngine::start(Backend::Device, devices, find_input, host, store, toasts);
     RunningEngine(Arc::new(started.expect("the engine starts")))
 }
 
@@ -228,6 +242,7 @@ impl AudioEngine {
     fn start(
         backend: Backend,
         devices: Box<dyn Devices>,
+        find_input: FindInput,
         host: AudioHost,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
@@ -242,6 +257,14 @@ impl AudioEngine {
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
         let stats = engine.stats_handle();
         let sinks = engine.output_sinks();
+        let next_node = Arc::new(AtomicU32::new(1));
+        let engine_inputs = EngineInputs {
+            inputs: engine.inputs(),
+            find: find_input,
+            next_stable_id: stable_ids_of(&next_node),
+        };
+        let microphones =
+            Microphones::new(backend, host, engine_inputs, store, Arc::clone(&toasts));
         let parts = Arc::new(Mutex::new(Some(Parts {
             engine,
             _fan_out: fan_out,
@@ -262,11 +285,17 @@ impl AudioEngine {
         Ok(Self {
             store: Arc::clone(store),
             stats,
-            next_node: AtomicU32::new(1),
+            next_node,
             outputs,
+            microphones,
             changing_players: Mutex::default(),
             parts,
         })
+    }
+
+    /// The microphones, which this engine plays from the next `set_players` on.
+    pub fn microphones(&self) -> &Arc<Microphones> {
+        &self.microphones
     }
 
     /// The Local Outputs, which play what this engine plays.
@@ -289,14 +318,16 @@ impl AudioEngine {
         }
     }
 
-    /// Plays these players and no others, each once in the list, connected as `routing` says. The
-    /// Local Outputs go by that routing too, from now on. What stays plays on. What leaves goes silent
-    /// first, and a player that left never plays again. That blocks for two blocks or so, and for
-    /// 300 ms at most when the engine stalls. Only another change of the players waits for it too.
+    /// Plays these players and no others, each once in the list, and the microphones that there are now,
+    /// connected as `routing` says. The Local Outputs go by that routing too, from now on. What stays
+    /// plays on. What leaves goes silent first, and a player that left never plays again. That blocks
+    /// for three blocks or so, and for 300 ms at most when the engine stalls. Only another change of the
+    /// players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
         let changing = self.changing_players.lock();
         let _changing = changing.unwrap_or_else(PoisonError::into_inner);
-        let Some(change) = self.start_change(&players, routing) else {
+        let microphones = self.microphones.sources();
+        let Some(change) = self.start_change(&players, &microphones, routing) else {
             return;
         };
         loop {
@@ -315,6 +346,7 @@ impl AudioEngine {
     fn start_change<'a>(
         &self,
         players: &'a [EnginePlayer],
+        microphones: &'a [Arc<EngineMicrophone>],
         routing: &'a Routing,
     ) -> Option<Unfinished<'a>> {
         let mut parts = self.lock();
@@ -326,7 +358,8 @@ impl AudioEngine {
         lock_publishers(&parts.publishers).extend(added);
         let send = |graph| parts.engine.send_graph(graph);
         let next_stable_id = || self.next_stable_id();
-        parts.wiring.change(players, routing, next_stable_id, send)
+        let wiring = &mut parts.wiring;
+        wiring.change(players, microphones, routing, next_stable_id, send)
     }
 
     fn next_stable_id(&self) -> u32 {
@@ -405,12 +438,17 @@ impl AudioEngine {
             "fullCollectorQueues": stats.full_collector_queues,
             "outputWindows": output_windows,
             "outputDevices": output_devices,
+            "inputDevices": self.microphones.devices(),
         })
     }
 
     /// Closes the devices, then stops the render thread.
     pub fn stop(&self) {
+        let started = Instant::now();
+        self.microphones.stop();
         self.outputs.stop();
+        let time_left = CLOSE_LIMIT.saturating_sub(started.elapsed());
+        self.microphones.wait_until_closed(time_left);
         let parts = self.lock().take();
         drop(parts);
     }
@@ -422,6 +460,11 @@ impl AudioEngine {
 
 fn lock_parts(parts: &SharedParts) -> MutexGuard<'_, Option<Parts>> {
     parts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stable_ids_of(next_node: &Arc<AtomicU32>) -> Box<dyn Fn() -> u32 + Send + Sync> {
+    let next_node = Arc::clone(next_node);
+    Box::new(move || next_node.fetch_add(1, Ordering::Relaxed))
 }
 
 /// What the Local Outputs get of an engine with these parts.
@@ -472,6 +515,7 @@ pub(crate) mod tests {
 
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
+    use streamline_audio::device::DeviceError;
     use streamline_audio::engine::Clock;
     use streamline_audio::graph::GraphBuilder;
     #[cfg(debug_assertions)]
@@ -823,6 +867,20 @@ pub(crate) mod tests {
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
         let stats = engine.stats_handle();
         let sinks = engine.output_sinks();
+        let next_node = Arc::new(AtomicU32::new(1));
+        let engine_inputs = EngineInputs {
+            inputs: engine.inputs(),
+            find: Box::new(|_, _| Err(DeviceError::NoDefaultInput)),
+            next_stable_id: stable_ids_of(&next_node),
+        };
+        let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
+        let microphones = Microphones::new(
+            Backend::Null,
+            AudioHost::Auto,
+            engine_inputs,
+            &host.store,
+            toasts,
+        );
         let parts = Arc::new(Mutex::new(Some(Parts {
             engine,
             _fan_out: fan_out,
@@ -841,8 +899,9 @@ pub(crate) mod tests {
         RunningEngine(Arc::new(AudioEngine {
             store: Arc::clone(&host.store),
             stats,
-            next_node: AtomicU32::new(1),
+            next_node,
             outputs,
+            microphones,
             changing_players: Mutex::default(),
             parts,
         }))

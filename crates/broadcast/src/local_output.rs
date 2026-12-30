@@ -2,9 +2,8 @@
 //! its volume. Each window has an instance of `streamline:local-output@1`, under its own id. `outputs`
 //! has the devices themselves.
 
-use std::mem;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -13,63 +12,12 @@ use streamline_audio::clock::ClockState;
 use streamline_audio::device::DeviceError;
 use streamline_audio::sink::SinkError;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_core::toasts::{Toast, ToastId, Toasts};
+use streamline_core::toasts::Toast;
+
+use crate::retry::{FIRST_RETRY, Retry};
+use crate::window_toasts::{WindowToast, WindowToasts};
 
 pub const INTERFACE: &str = "streamline:local-output@1";
-/// A device that is gone is first looked for this long after, and then twice as long after every
-/// look, up to `LAST_RETRY`.
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(10);
-
-/// The toasts of all windows. Two windows that have the same to say share a toast.
-#[derive(Clone)]
-pub(crate) struct OutputToasts {
-    toasts: Arc<Toasts>,
-    open: Arc<Mutex<Vec<Weak<OutputToast>>>>,
-}
-
-/// Open for as long as a window holds it.
-struct OutputToast {
-    toasts: Arc<Toasts>,
-    toast: Toast,
-    id: ToastId,
-}
-
-impl Drop for OutputToast {
-    fn drop(&mut self) {
-        self.toasts.close(self.id, false);
-    }
-}
-
-impl OutputToasts {
-    pub(crate) fn new(toasts: Arc<Toasts>) -> Self {
-        Self {
-            toasts,
-            open: Arc::default(),
-        }
-    }
-
-    /// One that closes by itself.
-    pub(crate) fn raise(&self, toast: Toast) {
-        self.toasts.raise(toast);
-    }
-
-    fn hold(&self, toast: Toast) -> Arc<OutputToast> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.retain(|other| other.strong_count() > 0);
-        let same = open.iter().filter_map(Weak::upgrade);
-        if let Some(same) = same.into_iter().find(|other| other.toast == toast) {
-            return same;
-        }
-        let raised = Arc::new(OutputToast {
-            toasts: Arc::clone(&self.toasts),
-            id: self.toasts.raise(toast.clone()),
-            toast,
-        });
-        open.push(Arc::downgrade(&raised));
-        raised
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -98,7 +46,7 @@ impl Status {
 /// What the store shows of one window. It goes when this is dropped.
 pub(crate) struct LocalOutput {
     store: Arc<Store>,
-    toasts: OutputToasts,
+    toasts: WindowToasts,
     window_id: String,
     status: Status,
     device_id: Option<String>,
@@ -106,31 +54,13 @@ pub(crate) struct LocalOutput {
     /// The device went missing while it played, so it plays again when it calls back again.
     lost_while_open: bool,
     /// The toast that says why the window doesn't play, open until a device plays.
-    toast: Option<Arc<OutputToast>>,
+    toast: Option<Arc<WindowToast>>,
     /// The toast that says a host change failed and the output stays on its device, open until
     /// that device is gone or another one opens.
-    host_change_toast: Option<Arc<OutputToast>>,
+    host_change_toast: Option<Arc<WindowToast>>,
     volume: f32,
     /// When to look for a device again, while none plays.
     retry: Option<Retry>,
-}
-
-#[derive(Clone, Copy)]
-struct Retry {
-    at: Instant,
-    wait: Duration,
-    /// A device was there but did not open since the looks started.
-    has_failed: bool,
-}
-
-impl Retry {
-    fn new(at: Instant) -> Self {
-        Self {
-            at,
-            wait: FIRST_RETRY,
-            has_failed: false,
-        }
-    }
 }
 
 impl Drop for LocalOutput {
@@ -154,7 +84,7 @@ impl LocalOutput {
     /// A window with no device. `register_interface` goes before it.
     pub(crate) fn new(
         store: Arc<Store>,
-        toasts: OutputToasts,
+        toasts: WindowToasts,
         window_id: String,
         volume: f32,
     ) -> Self {
@@ -272,7 +202,7 @@ impl LocalOutput {
 
     /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
     pub(crate) fn retry_due(&self, now: Instant) -> bool {
-        self.retry.is_some_and(|retry| retry.at <= now)
+        self.retry.is_some_and(|retry| retry.is_due(now))
     }
 
     /// Whether a device plays, or has only stalled.
@@ -298,17 +228,14 @@ impl LocalOutput {
     /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
     pub(crate) fn retry_later(&mut self, now: Instant) {
         if let Some(retry) = &mut self.retry {
-            retry.wait = (retry.wait * 2).min(LAST_RETRY);
-            retry.at = now + retry.wait;
+            retry.wait_longer(now);
         }
     }
 
     /// A device was there but did not open. Whether that is the first time since the looks
     /// started, so that it is logged once and not at every look.
     pub(crate) fn first_failure(&mut self) -> bool {
-        self.retry
-            .as_mut()
-            .is_some_and(|retry| !mem::replace(&mut retry.has_failed, true))
+        self.retry.as_mut().is_some_and(Retry::first_failure)
     }
 
     pub(crate) fn volume(&self) -> f32 {
@@ -394,10 +321,12 @@ impl From<SinkError> for OutputError {
 #[cfg(test)]
 mod tests {
     use std::thread;
+    use std::time::Duration;
 
     use serde_json::Value;
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
+    use streamline_core::toasts::Toasts;
 
     use super::*;
     use crate::test_host::{open_toasts, snapshot_entry};
@@ -419,10 +348,10 @@ mod tests {
 
     impl Host {
         fn local_output(&self) -> LocalOutput {
-            self.window("window-1", &OutputToasts::new(Arc::clone(&self.toasts)))
+            self.window("window-1", &WindowToasts::new(Arc::clone(&self.toasts)))
         }
 
-        fn window(&self, window_id: &str, toasts: &OutputToasts) -> LocalOutput {
+        fn window(&self, window_id: &str, toasts: &WindowToasts) -> LocalOutput {
             register_interface(&self.store);
             let store = Arc::clone(&self.store);
             LocalOutput::new(store, toasts.clone(), window_id.to_owned(), 1.0)
@@ -802,7 +731,7 @@ mod tests {
     #[test]
     fn windows_that_miss_the_same_device_share_a_warning_until_the_last_one_plays() {
         let host = host();
-        let toasts = OutputToasts::new(Arc::clone(&host.toasts));
+        let toasts = WindowToasts::new(Arc::clone(&host.toasts));
         let clock = playing_clock();
         let mut windows = ["window-1", "window-2"].map(|window_id| host.window(window_id, &toasts));
         for window in &mut windows {

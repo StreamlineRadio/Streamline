@@ -677,16 +677,16 @@ fn is_on_the_stream(port: &Endpoint, audible: &[stored::Edge]) -> bool {
     let port = port_row(port);
     let connected = audible.iter().filter(|edge| edge.from == port);
     let connected = connected.map(|edge| &edge.to.node).collect();
-    lead_to(connected, &HostNode::Master.to_string(), |node| {
+    comes_after(connected, &HostNode::Master.to_string(), |node| {
         let from_here = audible.iter().filter(|edge| edge.from.node == *node);
         from_here.map(|edge| &edge.to.node).collect()
     })
 }
 
-/// Whether the sound that goes into the node gets to the master over these connections. A sidechain
-/// only listens.
-pub fn leads_to_the_master(node: &NodeId, edges: &[&Edge]) -> bool {
-    lead_to(vec![node], &NodeId::Host(HostNode::Master), |node| {
+/// Whether the sound that goes into the node gets to `target` over these connections. A sidechain only
+/// listens.
+pub fn leads_to(node: &NodeId, target: &NodeId, edges: &[&Edge]) -> bool {
+    comes_after(vec![node], target, |node| {
         let from_here = edges.iter().filter(|edge| edge.from.node == *node);
         let audible = from_here.filter(|edge| edge.target_kind == TargetKind::Input);
         audible.map(|edge| &edge.to.node).collect()
@@ -694,7 +694,7 @@ pub fn leads_to_the_master(node: &NodeId, edges: &[&Edge]) -> bool {
 }
 
 /// Whether `target` is one of these nodes, or comes after one of them.
-fn lead_to<'a, T: Eq + std::hash::Hash>(
+fn comes_after<'a, T: Eq + std::hash::Hash>(
     mut nodes: Vec<&'a T>,
     target: &T,
     after: impl Fn(&T) -> Vec<&'a T>,
@@ -1001,16 +1001,18 @@ mod tests {
             manual("host:monitor", "host:master"),
         ];
         let edges: Vec<&Edge> = edges.iter().collect();
+        let master = NodeId::Host(HostNode::Master);
 
         for node in ["node:gain", "bus:voice", "host:monitor", "host:master"] {
-            assert!(leads_to_the_master(&port(node).node, &edges), "{node}");
+            assert!(leads_to(&port(node).node, &master, &edges), "{node}");
         }
         for node in ["node:meter", "bus:other"] {
-            assert!(!leads_to_the_master(&port(node).node, &edges), "{node}");
+            assert!(!leads_to(&port(node).node, &master, &edges), "{node}");
         }
         let without_the_last = &edges[..edges.len() - 1];
-        assert!(!leads_to_the_master(
+        assert!(!leads_to(
             &port("node:gain").node,
+            &master,
             without_the_last
         ));
     }

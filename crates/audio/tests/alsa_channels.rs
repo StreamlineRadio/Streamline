@@ -39,7 +39,7 @@ fn a_sound_card_records_every_channel_it_has() {
     ] {
         let found = find_input(Backend::Device, AudioHost::Alsa, Some(device_id)).unwrap();
         let (_input, reader) =
-            DeviceInput::open(found, ClockState::new(), &XrunCounters::default()).unwrap();
+            DeviceInput::open(found, 256, ClockState::new(), &XrunCounters::default()).unwrap();
 
         assert_eq!(reader.channels(), channels, "{device_id}");
     }

@@ -1,6 +1,6 @@
-//! What the engine plays: the players, the nodes between them and the buses, the devices, and what
-//! connects them. It goes by the routing of the layout, and builds the graphs for it, off the
-//! real-time threads.
+//! What the engine plays: the players and microphones, the nodes between them and the buses, the
+//! devices, and what connects them. It goes by the routing of the layout, and builds the graphs for
+//! it, off the real-time threads.
 //!
 //! No connection comes or goes with a click. What goes is still in a first graph, in which it fades
 //! out while what comes fades in. The next graph is without it.
@@ -8,8 +8,12 @@
 //! A Local Output is no node of the graph. What goes into it goes to the sink of its device, at its
 //! volume. When several Local Outputs on one device play the same, that goes there once, at the sum
 //! of their volumes.
+//!
+//! What the DJ hears of a microphone (`SELF_MONITOR`) is there before push-to-talk, so it never gets to
+//! the master, whatever the routing says and also not while that changes.
 
 use std::mem;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
@@ -19,13 +23,14 @@ use streamline_audio::graph::{self, Graph, GraphBuilder};
 use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::tap::TapHandle;
 use streamline_core::routing::{
-    Edge, Endpoint, HostNode, NodeId, OUT, Routing, TargetKind, find_loop,
+    Edge, Endpoint, HostNode, NodeId, OUT, Routing, SELF_MONITOR, TargetKind, find_loop, leads_to,
 };
 
 use crate::audio::EnginePlayer;
+use crate::microphone::{EngineMicrophone, MicrophoneNodes};
 use crate::utility_nodes::UtilityControl;
 
-/// How long what leaves gets to go silent. That takes two blocks, unless the engine stalls. Some
+/// How long what leaves gets to go silent. That takes three blocks, unless the engine stalls. Some
 /// devices ask for sound less often than every 100 ms, and a stalled one gives way to the timer
 /// only after the clock's watchdog.
 const CLOSE_LIMIT: Duration = Duration::from_millis(300);
@@ -35,6 +40,7 @@ pub(crate) struct Wiring {
     /// By the id that the routing has for each.
     utilities: Vec<(String, UtilityControl)>,
     players: Vec<EnginePlayer>,
+    microphones: Vec<Arc<EngineMicrophone>>,
     connections: Vec<Connection>,
     taps: Vec<(u64, TapHandle)>,
     /// What goes into each Local Output, by its window.
@@ -82,31 +88,50 @@ pub(crate) struct Unfinished<'a> {
 /// What to play from now on.
 struct Wanted<'a> {
     players: &'a [EnginePlayer],
+    microphones: &'a [Arc<EngineMicrophone>],
     routing: &'a Routing,
     /// The connections that can be played. Those of a module that isn't running are silent, and so
     /// are those of a port that the engine doesn't know.
     edges: Vec<&'a Edge>,
-    /// The nodes that are here as another kind of node. They leave before the new ones come.
+    /// The nodes that are here as another kind of node, or with a sound that must not go on. They
+    /// leave before the new ones come.
     replaced: Vec<NodeId>,
 }
 
 impl<'a> Wanted<'a> {
-    fn new(players: &'a [EnginePlayer], routing: &'a Routing, replaced: Vec<NodeId>) -> Self {
-        let plays = |edge: &Edge| players.iter().any(|player| player.has_output(&edge.from));
+    fn new(
+        players: &'a [EnginePlayer],
+        microphones: &'a [Arc<EngineMicrophone>],
+        routing: &'a Routing,
+        replaced: Vec<NodeId>,
+    ) -> Self {
+        let plays = |edge: &Edge| {
+            players.iter().any(|player| player.has_output(&edge.from))
+                || microphones.iter().any(|it| it.has_output(&edge.from))
+        };
         let edges = routing.edges.iter().filter(|edge| {
             routing.input_kind(&edge.to) == Some(edge.target_kind)
                 && (routing.has_output(&edge.from) || plays(edge))
         });
+        let mut edges: Vec<&Edge> = edges.collect();
+        let all_edges = edges.clone();
+        edges.retain(|edge| !puts_self_monitor_on_air(edge, &all_edges));
         Self {
             players,
+            microphones,
             routing,
-            edges: edges.collect(),
+            edges,
             replaced,
         }
     }
 
     fn has_player(&self, player: &EnginePlayer) -> bool {
         self.players.iter().any(|wanted| wanted.node == player.node)
+    }
+
+    fn has_microphone(&self, microphone: &Arc<EngineMicrophone>) -> bool {
+        let mut wanted = self.microphones.iter();
+        wanted.any(|wanted| Arc::ptr_eq(wanted, microphone))
     }
 
     fn keeps_utility(&self, id: &str) -> bool {
@@ -120,7 +145,9 @@ impl<'a> Wanted<'a> {
 
     /// Whether what comes out of the node stays.
     fn keeps_output_of(&self, node: &NodeId) -> bool {
-        self.keeps(node) || self.players.iter().any(|player| player.is_of(node))
+        self.keeps(node)
+            || self.players.iter().any(|player| player.is_of(node))
+            || self.microphones.iter().any(|it| it.is_of(node))
     }
 
     fn has_connection(&self, connection: &Connection) -> bool {
@@ -141,6 +168,14 @@ impl EnginePlayer {
     }
 }
 
+/// Whether over this connection the sound that a microphone has before push-to-talk gets to the
+/// master, with these others.
+fn puts_self_monitor_on_air(edge: &Edge, edges: &[&Edge]) -> bool {
+    edge.from.port == SELF_MONITOR
+        && edge.target_kind == TargetKind::Input
+        && leads_to(&edge.to.node, &NodeId::Host(HostNode::Master), edges)
+}
+
 impl Connection {
     fn joins_as(&self, edge: &Edge) -> bool {
         self.edge.from == edge.from && self.edge.to == edge.to
@@ -154,6 +189,7 @@ impl Wiring {
             buses,
             utilities: Vec::new(),
             players: Vec::new(),
+            microphones: Vec::new(),
             connections: Vec::new(),
             taps: Vec::new(),
             outputs: Vec::new(),
@@ -168,21 +204,24 @@ impl Wiring {
         self.players.iter().any(|kept| kept.node == player.node)
     }
 
-    /// Plays these players and no others, each once in the list, connected as `routing` says. What
-    /// stays plays on, and a player that left never plays again. `send` gets a graph for it when there
-    /// has to be a new one. When something leaves, that only starts to go silent here: `finish` has to
-    /// do the rest before the next change. Anything else can come in between.
+    /// Plays these players and microphones and no others, each once in its list, connected as
+    /// `routing` says. What stays plays on, and a player that left never plays again. `send` gets a
+    /// graph for it when there has to be a new one. When something leaves, that only starts to go
+    /// silent here: `finish` has to do the rest before the next change. Anything else can come in
+    /// between.
     ///
     /// The routing has to be one that passes its own check, as those of the layouts do.
     pub(crate) fn change<'a>(
         &mut self,
         players: &'a [EnginePlayer],
+        microphones: &'a [Arc<EngineMicrophone>],
         routing: &'a Routing,
         next_stable_id: impl Fn() -> u32,
         send: impl FnOnce(Graph),
     ) -> Option<Unfinished<'a>> {
-        let replaced = self.set_params(routing);
-        let wanted = Wanted::new(players, routing, replaced);
+        let mut replaced = self.set_params(routing);
+        replaced.extend(self.nodes_with_self_monitor_to_air(routing));
+        let wanted = Wanted::new(players, microphones, routing, replaced);
         self.connect_outputs(routing);
         let has_to_lose = self.has_to_lose(&wanted);
         let comes_after = has_to_lose && !self.fits_next_to(&wanted);
@@ -299,6 +338,23 @@ impl Wiring {
     fn has_output(&self, port: &Endpoint) -> bool {
         port.port == OUT && self.has_node(&port.node)
             || self.players.iter().any(|player| player.has_output(port))
+            || self.microphones.iter().any(|it| it.has_output(port))
+    }
+
+    /// The nodes that have what a DJ hears of a microphone now, and that go to the master from here
+    /// on. A delay holds on to it for seconds.
+    fn nodes_with_self_monitor_to_air(&self, routing: &Routing) -> Vec<NodeId> {
+        let edges: Vec<&Edge> = self.connections.iter().map(|it| &it.edge).collect();
+        let new_edges: Vec<&Edge> = routing.edges.iter().collect();
+        let nodes = self.utilities.iter();
+        let nodes = nodes.map(|(id, _)| NodeId::Utility(id.clone()));
+        nodes
+            .filter(|node| {
+                let mut from_microphones = edges.iter().filter(|it| it.from.port == SELF_MONITOR);
+                from_microphones.any(|edge| leads_to(&edge.to.node, node, &edges))
+                    && leads_to(node, &NodeId::Host(HostNode::Master), &new_edges)
+            })
+            .collect()
     }
 
     /// Sets the nodes that stay to their new params. Returns those that are another kind of node
@@ -319,6 +375,7 @@ impl Wiring {
         let mut buses = self.buses.named().iter();
         self.connections.iter().any(|it| !wanted.has_connection(it))
             || self.players.iter().any(|it| !wanted.has_player(it))
+            || self.microphones.iter().any(|it| !wanted.has_microphone(it))
             || self
                 .utilities
                 .iter()
@@ -333,9 +390,11 @@ impl Wiring {
         let new_buses = wanted.routing.buses.iter();
         let new_buses = new_buses.filter(|name| !named.contains(name));
         let edges = self.connections.iter().map(|connection| &connection.edge);
+        let edges: Vec<&Edge> = edges.chain(wanted.edges.iter().copied()).collect();
         wanted.replaced.is_empty()
             && named.len() + new_buses.count() <= MAX_NAMED_BUSES
-            && find_loop(edges.chain(wanted.edges.iter().copied())).is_none()
+            && find_loop(edges.iter().copied()).is_none()
+            && !edges.iter().any(|it| puts_self_monitor_on_air(it, &edges))
     }
 
     /// Adds what is wanted and isn't here yet. False when everything was.
@@ -381,6 +440,16 @@ impl Wiring {
                 added = true;
             }
         }
+        for microphone in wanted.microphones {
+            if !self
+                .microphones
+                .iter()
+                .any(|it| Arc::ptr_eq(it, microphone))
+            {
+                self.microphones.push(Arc::clone(microphone));
+                added = true;
+            }
+        }
         added
     }
 
@@ -407,8 +476,9 @@ impl Wiring {
         let buses = buses.map(|name| NodeId::Host(HostNode::Bus(name)));
         let utilities = self.utilities.iter();
         let utilities = utilities.map(|(id, _)| NodeId::Utility(id.clone()));
-        let modules = leaving.iter();
-        let modules = modules.map(|player| NodeId::Module(player.instance.clone()));
+        let microphones = self.microphones.iter().map(|it| &it.instance);
+        let modules = leaving.iter().map(|player| &player.instance);
+        let modules = modules.chain(microphones).cloned().map(NodeId::Module);
         let nodes = buses.chain(utilities).chain(modules);
         self.leaving = nodes.filter(|node| !wanted.keeps_output_of(node)).collect();
         for connection in &mut self.connections {
@@ -427,6 +497,7 @@ impl Wiring {
         self.sends.retain(|it| !leaving.contains(&it.from.node));
         self.connections.retain(|it| wanted.has_connection(it));
         self.players.retain(|it| wanted.has_player(it));
+        self.microphones.retain(|it| wanted.has_microphone(it));
         self.utilities.retain(|(id, _)| wanted.keeps_utility(id));
         for name in self.buses.named().to_vec() {
             if !wanted.routing.buses.contains(&name) {
@@ -457,6 +528,11 @@ impl Wiring {
             .iter()
             .map(|player| builder.add_metered(player.node, player.player.node()))
             .collect();
+        let microphones: Vec<MicrophoneNodes> = self
+            .microphones
+            .iter()
+            .map(|microphone| microphone.add_to(&mut builder))
+            .collect();
         let utilities: Vec<graph::NodeId> = self
             .utilities
             .iter()
@@ -470,8 +546,11 @@ impl Wiring {
             NodeId::Host(node) => buses.output(node),
             NodeId::Utility(id) => utility(id),
             NodeId::Module(_) => {
-                let index = self.players.iter().position(|it| it.has_output(port));
-                index.map(|index| players[index])
+                let player = self.players.iter().position(|it| it.has_output(port));
+                let microphone = self.microphones.iter().position(|it| it.has_output(port));
+                player
+                    .map(|index| players[index])
+                    .or_else(|| microphone.map(|index| microphones[index].output(port)))
             }
         };
         for connection in &self.connections {

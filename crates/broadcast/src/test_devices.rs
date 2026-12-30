@@ -5,18 +5,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use streamline_audio::device::{DeviceError, FoundOutput};
+use streamline_audio::input::FoundInput;
 use streamline_audio::test_device::{
-    self, microphone, silent_device, silent_device_elsewhere, stand_still,
+    self, microphone, microphone_elsewhere, silent_device, silent_device_elsewhere, stand_still,
 };
 use streamline_core::settings::AudioHost;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 
 use crate::audio::{self, RunningEngine};
+use crate::microphones::FindInput;
 use crate::outputs::Devices;
 
-/// The only device on ALSA. The others are on PipeWire.
+/// The only device on ALSA, and the only microphone there. The others are on PipeWire.
 pub const CARD: &str = "card";
+pub const CARD_MICROPHONE: &str = "card microphone";
 
 /// The devices of a test, the default of each host first.
 #[derive(Clone)]
@@ -34,32 +37,46 @@ pub struct TestDevice {
     name: &'static str,
     /// A device is open once in the app, so each test has devices of its own.
     own_name: &'static str,
+    is_microphone: bool,
     pub is_there: bool,
     pub opens: bool,
 }
 
 impl TestDevice {
-    fn new(name: &'static str) -> Self {
+    fn new(name: &'static str, is_microphone: bool) -> Self {
         let own_name = format!("{name}{:?}", thread::current().id());
         Self {
             name,
             own_name: own_name.leak(),
+            is_microphone,
             is_there: true,
             opens: true,
         }
     }
 
     fn host(&self) -> AudioHost {
-        if self.name == CARD {
+        if [CARD, CARD_MICROPHONE].contains(&self.name) {
             AudioHost::Alsa
         } else {
             AudioHost::PipeWire
         }
     }
 
+    fn is_input_of(&self, host: AudioHost) -> bool {
+        self.is_there && self.is_microphone && self.host() == host
+    }
+
     fn id(&self) -> String {
         let found = self.found().device_id();
         found.expect("it has an id")
+    }
+
+    fn found_input(&self) -> FoundInput {
+        match self.host() {
+            AudioHost::Alsa => microphone_elsewhere(self.own_name).into(),
+            _ if self.opens => microphone(self.own_name, 2, 48_000).into(),
+            _ => silent_device(self.own_name).into(),
+        }
     }
 
     fn found(&self) -> FoundOutput {
@@ -73,8 +90,15 @@ impl TestDevice {
 
 impl TestDevices {
     pub fn new(names: &[&'static str]) -> Self {
+        Self::with_microphones(names, &[])
+    }
+
+    /// Microphones of two channels, and one of one on ALSA.
+    pub fn with_microphones(names: &[&'static str], microphones: &[&'static str]) -> Self {
+        let outputs = names.iter().map(|name| TestDevice::new(name, false));
+        let inputs = microphones.iter().map(|name| TestDevice::new(name, true));
         Self(Arc::new(Hosts {
-            devices: Mutex::new(names.iter().map(|name| TestDevice::new(name)).collect()),
+            devices: Mutex::new(outputs.chain(inputs).collect()),
             hanging: Mutex::default(),
             crashing: Mutex::default(),
             answers: Condvar::new(),
@@ -83,7 +107,28 @@ impl TestDevices {
 
     /// An engine that plays on these devices. It stops when the test drops it.
     pub fn engine(&self, store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
-        audio::start_with(Box::new(self.clone()), store, Arc::clone(toasts))
+        let devices = Box::new(self.clone());
+        audio::start_with(devices, self.find_input(), store, Arc::clone(toasts))
+    }
+
+    /// Finds the microphones among these devices.
+    pub(crate) fn find_input(&self) -> FindInput {
+        let hosts = self.clone();
+        Box::new(move |host, device_id| {
+            let Some(device_id) = device_id else {
+                let host = match host {
+                    AudioHost::Auto => AudioHost::PipeWire,
+                    host => host,
+                };
+                hosts.wait_for(host);
+                let default = hosts.device(|device| device.is_input_of(host));
+                return Ok(default.ok_or(DeviceError::NoDefaultInput)?.found_input());
+            };
+            hosts.wait_for(hosts.host_of(device_id));
+            let found = hosts.device(|device| device.is_there && device.id() == device_id);
+            let missing = || DeviceError::NotFound(device_id.to_owned());
+            Ok(found.ok_or_else(missing)?.found_input())
+        })
     }
 
     /// The id of the device with this name. It doesn't have to be there.
@@ -168,7 +213,9 @@ impl TestDevices {
     }
 
     fn default_of(&self, host: AudioHost) -> Option<FoundOutput> {
-        let default = self.device(|device| device.is_there && device.host() == host);
+        let is_default =
+            |device: &TestDevice| device.is_there && !device.is_microphone && device.host() == host;
+        let default = self.device(is_default);
         default.map(|device| device.found())
     }
 }

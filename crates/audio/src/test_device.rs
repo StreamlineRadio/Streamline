@@ -137,6 +137,18 @@ pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) 
     .into()
 }
 
+/// A microphone on another host than that of `microphone`.
+pub fn microphone_elsewhere(name: &'static str) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: cpal::ALL_HOSTS[0],
+        name,
+        microphone: Some((1, SAMPLE_RATE)),
+        frames: None,
+        leaves: false,
+    })
+    .into()
+}
+
 /// A microphone at 48 kHz that brings this many frames at once, whatever it is asked.
 pub fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {

@@ -36,7 +36,7 @@ FFmpeg 9.1 of 2026-11-20, the newest stable release. `compile.sh` has its SHA-25
 
 - Linux: in a Debian 12 container. It needs glibc 2.35 or newer and no other library. I ran it on Debian 12, Ubuntu 24.04 and Ubuntu 26.04, and the same input gave the same bytes.
 - Windows: in the same container, with mingw-w64. It is static and only uses DLLs that are part of Windows. That makes it quick to build, and a developer on Linux can build it too. CI runs it on Windows.
-- macOS: on a Mac, once for Apple silicon (macOS 11 and newer) and once for Intel (10.13 and newer, the oldest that Tauri supports), and one file with both.
+- macOS: on a Mac, once for Apple silicon (macOS 11 and newer) and once for Intel (10.13 and newer, the oldest that Tauri supports), and one file with both. It only needs the system library.
 - The build stops when a program needs a library that isn't on its list.
 - The same source gives the same file, on Linux and on Windows. I built both twice and compared the SHA-256.
 
@@ -61,7 +61,7 @@ A few files of FFmpeg have terms of their own that ask to be repeated, and so do
 
 ### The workflow
 
-`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. The ruleset doesn't require it, so it can't hold up another pull request. The programs are in a cache, with a key of the files that they are built from.
+`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. The ruleset doesn't require it, so it can't hold up another pull request. The programs are in a cache, with a key of the files that they are built from. Linux takes a minute, and Windows, the check on Windows and the refusals are done within three. macOS has a job of its own that nothing waits for, because a Mac runner can take long to come free. Once GitHub had none at all for 15 minutes and stopped the job.
 
 ## Measurements
 
@@ -76,6 +76,7 @@ Linux, a laptop with an Intel Core i7 of the 13th generation. The music is two o
 | 192 kbps | 56 to 66        | 69 to 79  |
 
 - It uses 6 MB of memory.
+- On the runners of GitHub it goes at 37 to 46 times real time on Linux and at 26 to 37 times on Windows, with generated sound. The first bytes come after 84 to 87 ms there.
 - With sound that comes in at the pace of a broadcast, the first bytes come after 81 to 88 ms. After that the encoder is 52 ms behind on average and 95 ms at most. It holds nothing back: each frame of 21 ms is written on its own.
 - `-aac_coder twoloop`, the default of older releases, takes 2.6 times as long as the default of 9.1.
 

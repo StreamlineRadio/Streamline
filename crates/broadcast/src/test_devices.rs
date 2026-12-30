@@ -108,7 +108,8 @@ impl TestDevices {
     /// An engine that plays on these devices. It stops when the test drops it.
     pub fn engine(&self, store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
         let devices = Box::new(self.clone());
-        audio::start_with(devices, self.find_input(), store, Arc::clone(toasts))
+        let toasts = Arc::clone(toasts);
+        audio::start_with(devices, self.find_input(), store, toasts, Arc::default())
     }
 
     /// Finds the microphones among these devices.

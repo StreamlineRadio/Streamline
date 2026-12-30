@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use streamline_audio::clock::ClockSource;
 use streamline_audio::clock::{ClockChoice, ClockDevice, ClockState};
 use streamline_audio::device_watch::Listed;
+use streamline_core::device_names::DeviceNames;
 use streamline_core::settings::{AUTOMATIC_CLOCK, TIMER_CLOCK};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
@@ -32,6 +33,7 @@ pub(crate) struct ClockPicker {
     /// When the picked device was last seen to be lost. `None` once it plays or records again.
     lost_at: Option<Instant>,
     offered: Vec<OfferedDevice>,
+    device_names: Arc<DeviceNames>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +49,12 @@ struct OfferedDevice {
 
 impl ClockPicker {
     /// Registers the interface. The engine started with the clock `timer`, which no device has.
-    pub(crate) fn new(store: Arc<Store>, choice: ClockChoice, timer: Arc<ClockState>) -> Self {
+    pub(crate) fn new(
+        store: Arc<Store>,
+        choice: ClockChoice,
+        timer: Arc<ClockState>,
+        device_names: Arc<DeviceNames>,
+    ) -> Self {
         store.register_interface(
             INTERFACE,
             InterfaceSchema::new().field("devices", FieldType::Json),
@@ -60,6 +67,7 @@ impl ClockPicker {
             timer,
             lost_at: None,
             offered: Vec::new(),
+            device_names,
         };
         picker.publish();
         picker
@@ -136,6 +144,10 @@ impl ClockPicker {
         self.choice.choose(&clock);
 
         let offered = self.offer(open_devices, listed);
+        let picked = offered.iter().find(|device| device.id == self.setting);
+        if let Some(picked) = picked.filter(|device| device.is_plugged_in) {
+            self.device_names.see(&picked.id, &picked.name);
+        }
         if offered != self.offered {
             self.offered = offered;
             self.publish();
@@ -178,7 +190,10 @@ impl ClockPicker {
             (Some(device), _) => (device.name, device.is_input),
             (None, Some(known)) => (known.name.clone(), known.is_input),
             // It hasn't been there since the start of the app.
-            (None, None) => (self.setting.clone(), false),
+            (None, None) => {
+                let last_name = self.device_names.get(&self.setting);
+                (last_name.unwrap_or_else(|| self.setting.clone()), false)
+            }
         };
         OfferedDevice {
             id: self.setting.clone(),
@@ -253,7 +268,8 @@ mod tests {
             let store = Arc::new(Store::new(1));
             let timer = ClockState::new();
             let engine_clock = EngineClock::new(Arc::clone(&timer));
-            let picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
+            let choice = engine_clock.choice();
+            let picker = ClockPicker::new(Arc::clone(&store), choice, timer, Arc::default());
             let mut desk = Self {
                 store,
                 engine_clock,
@@ -515,6 +531,38 @@ mod tests {
         desk.pick("host:headset");
 
         assert!(desk.is_plugged_in("Headset"));
+    }
+
+    #[test]
+    fn a_pick_that_is_missing_after_a_start_has_the_name_from_when_it_was_last_there() {
+        let mut desk = Desk::new();
+        desk.picker.device_names.see("host:headset", "Headset");
+
+        desk.pick("host:headset");
+
+        assert_eq!(desk.clock_after_a_while(), None);
+        assert_eq!(
+            desk.offered()[3],
+            json!({
+                "id": "host:headset",
+                "name": "Headset",
+                "isInput": false,
+                "isThere": false,
+                "isPluggedIn": false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_picked_device_that_is_open_or_plugged_in_keeps_its_name_for_the_next_start() {
+        let mut desk = Desk::new();
+        desk.pick("host:headphones");
+        desk.hears(Some("Headset"), Duration::ZERO);
+        desk.pick("host:headset");
+
+        let kept = |id| desk.picker.device_names.get(id);
+        assert_eq!(kept("host:headphones").as_deref(), Some("headphones"));
+        assert_eq!(kept("host:headset").as_deref(), Some("Headset"));
     }
 
     #[test]

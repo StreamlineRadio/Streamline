@@ -11,6 +11,7 @@ use specta::Type;
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::DeviceError;
 use streamline_audio::sink::SinkError;
+use streamline_core::device_names::DeviceNames;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::Toast;
 
@@ -47,6 +48,7 @@ impl Status {
 pub(crate) struct LocalOutput {
     store: Arc<Store>,
     toasts: WindowToasts,
+    device_names: Arc<DeviceNames>,
     window_id: String,
     status: Status,
     device_id: Option<String>,
@@ -85,12 +87,14 @@ impl LocalOutput {
     pub(crate) fn new(
         store: Arc<Store>,
         toasts: WindowToasts,
+        device_names: Arc<DeviceNames>,
         window_id: String,
         volume: f32,
     ) -> Self {
         let local_output = Self {
             store,
             toasts,
+            device_names,
             window_id,
             status: Status::None,
             device_id: None,
@@ -108,7 +112,8 @@ impl LocalOutput {
     fn show(&mut self, status: Status, device_id: Option<&str>, device_name: Option<&str>) {
         self.status = status;
         self.device_id = device_id.map(str::to_owned);
-        self.device_name = device_name.map(str::to_owned);
+        let known_name = || self.device_names.get(device_id?);
+        self.device_name = device_name.map(str::to_owned).or_else(known_name);
         self.lost_while_open = false;
         self.toast = None;
         self.host_change_toast = None;
@@ -123,6 +128,7 @@ impl LocalOutput {
 
     /// The window plays on this device.
     pub(crate) fn opened(&mut self, device_id: &str, device_name: &str) {
+        self.device_names.see(device_id, device_name);
         self.show(Status::Open, Some(device_id), Some(device_name));
     }
 
@@ -336,6 +342,7 @@ mod tests {
     struct Host {
         store: Arc<Store>,
         toasts: Arc<Toasts>,
+        device_names: Arc<DeviceNames>,
     }
 
     fn host() -> Host {
@@ -343,6 +350,7 @@ mod tests {
         Host {
             toasts: Arc::new(Toasts::new(Arc::clone(&store))),
             store,
+            device_names: Arc::default(),
         }
     }
 
@@ -354,7 +362,14 @@ mod tests {
         fn window(&self, window_id: &str, toasts: &WindowToasts) -> LocalOutput {
             register_interface(&self.store);
             let store = Arc::clone(&self.store);
-            LocalOutput::new(store, toasts.clone(), window_id.to_owned(), 1.0)
+            let device_names = Arc::clone(&self.device_names);
+            LocalOutput::new(
+                store,
+                toasts.clone(),
+                device_names,
+                window_id.to_owned(),
+                1.0,
+            )
         }
 
         fn state(&self) -> Value {
@@ -452,6 +467,28 @@ mod tests {
         let open = host.open_toasts();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0]["messageKey"], "audio_output_no_device");
+    }
+
+    #[test]
+    fn a_chosen_device_has_the_name_from_when_a_window_last_played_on_it() {
+        let host = host();
+        let mut before = host.local_output();
+        before.opened("pipewire:headphones", "Headphones");
+        drop(before);
+        let mut local_output = host.local_output();
+
+        local_output.opens(Some("pipewire:headphones"));
+        let while_it_opens = host.state();
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+            Some(Instant::now()),
+        );
+
+        assert_eq!(while_it_opens["deviceName"], "Headphones");
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.state()["deviceId"], "pipewire:headphones");
+        assert_eq!(host.state()["deviceName"], "Headphones");
     }
 
     #[test]

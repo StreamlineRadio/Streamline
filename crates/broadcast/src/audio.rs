@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use streamline_audio::backend::{Backend, UnknownBackend};
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::{
-    DeviceError, FoundOutput, HostFallback, OutputDevice, find_default_on_host_of, find_output,
-    has_output_device, is_on_other_host, list_output_devices,
+    DeviceError, FoundOutput, HostFallback, find_default_on_host_of, find_output,
+    has_output_device, is_on_other_host,
 };
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
@@ -556,15 +556,6 @@ impl AudioEngine {
         parts.chosen_device = Some(device_id.to_owned());
         parts.show_open_device();
         Ok(())
-    }
-
-    /// The output devices of the host the output was last asked to play on.
-    pub fn output_devices(&self) -> Result<Vec<OutputDevice>, DeviceError> {
-        let host = self
-            .lock()
-            .as_ref()
-            .map_or(AudioHost::Auto, |parts| parts.host);
-        list_output_devices(self.backend, host)
     }
 
     /// Linear gain from 0.0 to 1.0 for what the device plays, clamped. The encoders don't get it.
@@ -1807,14 +1798,6 @@ mod tests {
             audio_engine.check_output(Instant::now()),
             OutputLook::Stopped
         );
-    }
-
-    #[test]
-    fn the_null_backend_lists_no_output_devices() {
-        let host = host();
-        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
-
-        assert_eq!(audio_engine.output_devices().unwrap(), Vec::new());
     }
 
     #[test]

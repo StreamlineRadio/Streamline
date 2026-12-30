@@ -7,10 +7,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(target_os = "linux")]
+use cpal::HostId;
+#[cfg(target_os = "linux")]
+use cpal::traits::HostTrait;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{
-    BufferSize, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
-    SupportedStreamConfig, SupportedStreamConfigRange,
+    BufferSize, ChannelCount, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SampleRate,
+    SizedSample, StreamConfig, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 use streamline_core::settings::AudioHost;
 
@@ -22,21 +26,19 @@ use crate::device::{
     DeviceError, OPEN_TIMEOUT, RING_FRAMES, SAMPLE_FORMATS, buffer_attempts, build_with_fallback,
     device_name, find_by_id, open_error, report_stream_error,
 };
-use crate::device_list::OpenHost;
+use crate::device_list::{FoundDevice, OpenHost};
 use crate::microphone;
 use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice};
 use crate::realtime::build_input_stream;
 use crate::xruns::XrunCounters;
 
 /// An input device to open. Finding one can wait on the sound server, like `find_output`.
-pub struct FoundInput {
-    device: cpal::Device,
-}
+pub struct FoundInput(FoundDevice);
 
 #[cfg(all(test, debug_assertions))]
 impl From<cpal::Device> for FoundInput {
     fn from(device: cpal::Device) -> Self {
-        Self { device }
+        Self(device.into())
     }
 }
 
@@ -53,10 +55,10 @@ pub fn find_input(
         Some(id) => find_by_id(id),
         None => OpenHost::choose(host)
             .0
-            .default_input()
+            .find(OpenHost::default_input)
             .ok_or(DeviceError::NoDefaultInput),
     }?;
-    Ok(FoundInput { device })
+    Ok(FoundInput(device))
 }
 
 /// How to open the device: with every channel it has, since a host that is asked for fewer refuses,
@@ -64,14 +66,14 @@ pub fn find_input(
 /// can't, and in f32 before the integer formats. `keeps_rate` is for a host that would change the
 /// rate of the device for every program.
 fn choose_config(
-    default: &SupportedStreamConfig,
+    channels: ChannelCount,
+    own_rate: SampleRate,
     ranges: impl Iterator<Item = SupportedStreamConfigRange>,
     keeps_rate: bool,
 ) -> Option<SupportedStreamConfig> {
     let ranges: Vec<_> = ranges
-        .filter(|range| range.channels() == default.channels())
+        .filter(|range| range.channels() == channels)
         .collect();
-    let own_rate = default.sample_rate();
     let rates = if keeps_rate {
         [own_rate; 2]
     } else {
@@ -85,6 +87,29 @@ fn choose_config(
                 .find_map(|range| range.try_with_sample_rate(sample_rate))
         })
     })
+}
+
+/// How many channels a sound card has, asked of the card itself: `plughw:` takes any number and
+/// makes them up, and cpal's default has two channels whenever a device takes two.
+#[cfg(target_os = "linux")]
+fn card_channels(device_id: &DeviceId) -> Option<ChannelCount> {
+    if device_id.host() != HostId::Alsa {
+        return None;
+    }
+    let (_plug, card) = device_id.id().split_once("hw:")?;
+    cpal::host_from_id(HostId::Alsa)
+        .ok()?
+        .device_by_id(&DeviceId::new(HostId::Alsa, format!("hw:{card}")))?
+        .supported_input_configs()
+        .ok()?
+        .map(|range| range.channels())
+        .max()
+}
+
+/// The other hosts say it in the default config.
+#[cfg(not(target_os = "linux"))]
+fn card_channels(_device_id: &DeviceId) -> Option<ChannelCount> {
+    None
 }
 
 /// What the device calls on its audio thread. It never locks, allocates, logs or waits.
@@ -169,7 +194,7 @@ impl InputReader {
 
     /// The frames that wait here.
     pub fn queued_frames(&self) -> usize {
-        (self.ring.write_index() - self.ring.read_index()) as usize
+        self.ring.queued() as usize
     }
 }
 
@@ -237,17 +262,22 @@ impl DeviceInput {
         clock: Arc<ClockState>,
         xruns: &XrunCounters,
     ) -> Result<(Self, InputReader), DeviceError> {
-        let FoundInput { device } = found;
+        let FoundInput(FoundDevice { device, plugged }) = found;
         if microphone::is_refused() {
             return Err(DeviceError::PermissionDenied);
         }
-        let device_id = device.id().ok();
-        let open = device_id
-            .as_ref()
-            .map(|id| OPEN_DEVICES.take(id, Direction::Input, &clock))
+        let device_id = plugged.as_ref().map(|plugged| plugged.id.clone());
+        let open = plugged
+            .map(|plugged| OPEN_DEVICES.take(plugged, Direction::Input, false, &clock))
             .transpose()?;
+        let default = device.default_input_config().map_err(open_error)?;
+        let channels = device_id
+            .as_ref()
+            .and_then(card_channels)
+            .unwrap_or_else(|| default.channels());
         let config = choose_config(
-            &device.default_input_config().map_err(open_error)?,
+            channels,
+            default.sample_rate(),
             device.supported_input_configs().map_err(open_error)?,
             // cpal sets the rate of the device itself there (SPK-02).
             cfg!(target_os = "macos"),
@@ -276,6 +306,9 @@ impl DeviceInput {
 
         clock.attach();
         live.store(true, Ordering::Release);
+        if let Some(open) = &open {
+            OPEN_DEVICES.start(open);
+        }
         let input = Self {
             stream,
             _open: open,
@@ -349,32 +382,27 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use cpal::{ChannelCount, SupportedBufferSize};
+    use cpal::SupportedBufferSize;
 
     use super::*;
     #[cfg(debug_assertions)]
-    use crate::test_device::{microphone, microphone_sample};
+    use crate::test_device::{microphone, microphone_sample, microphone_that_leaves};
 
     fn range(
         channels: ChannelCount,
-        rates: (u32, u32),
+        rates: (SampleRate, SampleRate),
         format: SampleFormat,
     ) -> SupportedStreamConfigRange {
         let buffer_size = SupportedBufferSize::Unknown;
         SupportedStreamConfigRange::new(channels, rates.0, rates.1, buffer_size, format)
     }
 
-    fn device_with(channels: ChannelCount, sample_rate: u32) -> SupportedStreamConfig {
-        let buffer_size = SupportedBufferSize::Unknown;
-        SupportedStreamConfig::new(channels, sample_rate, buffer_size, SampleFormat::I16)
-    }
-
     fn chosen(
-        default: &SupportedStreamConfig,
+        (channels, own_rate): (ChannelCount, SampleRate),
         ranges: Vec<SupportedStreamConfigRange>,
         keeps_rate: bool,
     ) -> Option<(ChannelCount, u32, SampleFormat)> {
-        choose_config(default, ranges.into_iter(), keeps_rate).map(|config| {
+        choose_config(channels, own_rate, ranges.into_iter(), keeps_rate).map(|config| {
             (
                 config.channels(),
                 config.sample_rate(),
@@ -392,7 +420,7 @@ mod tests {
         ];
 
         assert_eq!(
-            chosen(&device_with(8, 48_000), ranges, false),
+            chosen((8, 48_000), ranges, false),
             Some((8, 48_000, SampleFormat::I16))
         );
     }
@@ -406,7 +434,7 @@ mod tests {
         ];
 
         assert_eq!(
-            chosen(&device_with(1, 44_100), ranges, false),
+            chosen((1, 44_100), ranges, false),
             Some((1, 48_000, SampleFormat::F32))
         );
     }
@@ -416,7 +444,7 @@ mod tests {
         let ranges = vec![range(1, (8000, 16_000), SampleFormat::I16)];
 
         assert_eq!(
-            chosen(&device_with(1, 16_000), ranges, false),
+            chosen((1, 16_000), ranges, false),
             Some((1, 16_000, SampleFormat::I16))
         );
     }
@@ -426,7 +454,7 @@ mod tests {
         let ranges = vec![range(1, (44_100, 48_000), SampleFormat::F32)];
 
         assert_eq!(
-            chosen(&device_with(1, 44_100), ranges, true),
+            chosen((1, 44_100), ranges, true),
             Some((1, 44_100, SampleFormat::F32))
         );
     }
@@ -435,7 +463,7 @@ mod tests {
     fn an_input_in_another_format_has_no_config() {
         let ranges = vec![range(1, (48_000, 48_000), SampleFormat::U8)];
 
-        assert_eq!(chosen(&device_with(1, 48_000), ranges, false), None);
+        assert_eq!(chosen((1, 48_000), ranges, false), None);
     }
 
     #[test]
@@ -651,6 +679,19 @@ mod tests {
         ));
         drop(first);
         assert!(open(microphone()).is_ok());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_microphone_that_goes_while_it_opens_is_lost() {
+        let clock = ClockState::new();
+        let device = microphone_that_leaves("unplugged while it opens");
+
+        let (input, _reader) =
+            DeviceInput::open(device.into(), clock.clone(), &XrunCounters::default()).unwrap();
+
+        assert!(clock.is_gone());
+        assert!(input.is_lost());
     }
 
     #[test]

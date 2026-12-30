@@ -4,6 +4,8 @@
 //! can take long, or never end when a driver hangs, so it is nothing for a real-time thread or the
 //! main thread. `DeviceWatch` asks all the time, on a thread of its own.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::{fs, mem};
 
@@ -19,7 +21,16 @@ use crate::device::{
 #[cfg(target_os = "linux")]
 use crate::device::{default_node_id, is_card, is_default_card};
 #[cfg(target_os = "linux")]
+use crate::open_devices::OPEN_DEVICES;
+use crate::open_devices::PluggedDevice;
+#[cfg(target_os = "linux")]
 use crate::pipewire_devices::PipewireDevices;
+#[cfg(target_os = "linux")]
+use crate::pulse_server::PulseServer;
+
+/// The pause between two tries of a host that doesn't open. It doubles up to `MAX_RETRY`.
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputDevice {
@@ -45,7 +56,7 @@ pub fn list_devices(backend: Backend, host: AudioHost) -> Result<DeviceList, Dev
     if backend == Backend::Null {
         return Ok(DeviceList::default());
     }
-    let (host, _fallback) = OpenHost::choose(host);
+    let (mut host, _fallback) = OpenHost::choose(host);
     Ok(host.list()?.devices)
 }
 
@@ -53,7 +64,10 @@ pub fn list_devices(backend: Backend, host: AudioHost) -> Result<DeviceList, Dev
 pub(crate) struct Listing {
     pub(crate) host: HostId,
     /// Every device it has, also the ones that aren't offered.
-    pub(crate) present: Vec<DeviceId>,
+    pub(crate) present: Vec<PluggedDevice>,
+    /// The serials of the devices that the app records from now. `None` on a host that never moves
+    /// a stream to another device, and when it can't say.
+    pub(crate) recorded: Option<Vec<u64>>,
     pub(crate) devices: DeviceList,
 }
 
@@ -62,32 +76,100 @@ pub(crate) struct Listing {
 pub(crate) struct HostDevices {
     chosen: AudioHost,
     open: Option<OpenHost>,
+    retry: Retry,
 }
 
 impl HostDevices {
     pub(crate) fn new(chosen: AudioHost) -> Self {
-        Self { chosen, open: None }
+        Self {
+            chosen,
+            open: None,
+            retry: Retry::default(),
+        }
     }
 
     /// The devices, or `None` when nothing changed since the last time. Only PipeWire and ALSA
     /// can tell that without being asked for the list. A host that failed is opened again the next
     /// time.
     pub(crate) fn changed(&mut self) -> Result<Option<Listing>, DeviceError> {
+        let available = cpal::available_hosts();
         let mut open = self.open.take();
-        open.take_if(|open| {
-            first_available(self.chosen, &cpal::available_hosts()) != Some(open.host.id())
+        open.take_if(|open| !available.contains(&open.host.id()));
+        let earlier = open.as_ref().and_then(|open| {
+            let in_use = open.host.id();
+            let is_fallback = first_available(self.chosen, &available) != Some(in_use);
+            if !self.retry.is_due(is_fallback, Instant::now()) {
+                return None;
+            }
+            // Never the one in use again: cpal leaves its connection to PulseAudio open for good.
+            let earlier = hosts_to_try(self.chosen)
+                .iter()
+                .take_while(|host_id| **host_id != in_use);
+            OpenHost::first_of(earlier, &available)
         });
-        if open.as_mut().is_some_and(OpenHost::is_unchanged) {
+        if earlier.is_none() && open.as_mut().is_some_and(OpenHost::is_unchanged) {
             self.open = open;
             return Ok(None);
         }
         // PipeWire's host is a snapshot (SPK-02).
         #[cfg(target_os = "linux")]
         open.take_if(|open| open.host.id() == HostId::PipeWire);
-        let open = open.unwrap_or_else(|| OpenHost::choose(self.chosen).0);
-        let listing = open.list()?;
+        let mut open = earlier
+            .or(open)
+            .unwrap_or_else(|| OpenHost::choose(self.chosen).0);
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut listing = open.list()?;
+        #[cfg(target_os = "linux")]
+        if listing.host == HostId::PulseAudio && OPEN_DEVICES.records_on(listing.host) {
+            listing.recorded = open.ask_pulse(PulseServer::recorded).flatten();
+        }
         self.open = Some(open);
         Ok(Some(listing))
+    }
+}
+
+/// When the hosts before the one in use get another chance. One that didn't open can be starting,
+/// or never have audio, such as a PipeWire that only does video, next to PulseAudio.
+#[derive(Default)]
+struct Retry {
+    at: Option<Instant>,
+    pause: Duration,
+}
+
+impl Retry {
+    fn is_due(&mut self, is_fallback: bool, now: Instant) -> bool {
+        if !is_fallback {
+            *self = Self::default();
+            return false;
+        }
+        if self.at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.pause = (self.pause * 2).clamp(FIRST_RETRY, MAX_RETRY);
+        self.at = Some(now + self.pause);
+        true
+    }
+}
+
+/// Whether the stream of `OpenHost::default_output` moves along when another device becomes the
+/// default.
+pub(crate) const DEFAULT_OUTPUT_FOLLOWS: bool = cfg!(not(target_os = "linux"));
+
+/// A device to open.
+pub(crate) struct FoundDevice {
+    pub(crate) device: cpal::Device,
+    /// `None` when the host can't give the id of the device.
+    pub(crate) plugged: Option<PluggedDevice>,
+}
+
+#[cfg(all(test, debug_assertions))]
+impl From<cpal::Device> for FoundDevice {
+    fn from(device: cpal::Device) -> Self {
+        let plugged = device
+            .id()
+            .ok()
+            .map(|id| PluggedDevice { id, serial: None });
+        Self { device, plugged }
     }
 }
 
@@ -96,6 +178,9 @@ pub(crate) struct OpenHost {
     /// once its last host is gone.
     #[cfg(target_os = "linux")]
     pipewire: Option<PipewireDevices>,
+    /// On PulseAudio, once it was asked something.
+    #[cfg(target_os = "linux")]
+    pulse: Option<PulseServer>,
     /// On ALSA.
     #[cfg(target_os = "linux")]
     cards: Option<SoundCards>,
@@ -106,14 +191,20 @@ impl OpenHost {
     /// The first of `hosts_to_try` that is available, checked the way `cpal::default_host` does.
     /// The last one always is.
     pub(crate) fn choose(chosen: AudioHost) -> (Self, Option<HostFallback>) {
-        let available = cpal::available_hosts();
-        let host = hosts_to_try(chosen)
-            .iter()
-            .filter(|host_id| available.contains(host_id))
-            .find_map(|host_id| Self::open(*host_id).ok())
+        let host = Self::first_of(hosts_to_try(chosen), &cpal::available_hosts())
             .expect("the last host in the order always opens");
         let fallback = fallback(chosen, host.host.id());
         (host, fallback)
+    }
+
+    fn first_of<'a>(
+        hosts: impl IntoIterator<Item = &'a HostId>,
+        available: &[HostId],
+    ) -> Option<Self> {
+        hosts
+            .into_iter()
+            .filter(|host_id| available.contains(host_id))
+            .find_map(|host_id| Self::open(*host_id).ok())
     }
 
     pub(crate) fn open(host_id: HostId) -> Result<Self, DeviceError> {
@@ -123,12 +214,14 @@ impl OpenHost {
         return Ok(match host_id {
             HostId::PipeWire => Self {
                 pipewire: PipewireDevices::connect(),
+                pulse: None,
                 cards: None,
                 // A host keeps the list from when it opened.
                 host: cpal::host_from_id(host_id).map_err(DeviceError::Host)?,
             },
             _ => Self {
                 pipewire: None,
+                pulse: None,
                 cards: (host_id == HostId::Alsa).then(|| SoundCards::new(read_cards())),
                 host,
             },
@@ -155,12 +248,69 @@ impl OpenHost {
         false
     }
 
-    fn list(&self) -> Result<Listing, DeviceError> {
+    /// The device that `find` finds. Its serial is from before that: a device that is plugged in
+    /// again in between counts as gone, and never as the one that was there.
+    pub(crate) fn find(
+        &mut self,
+        find: impl FnOnce(&Self) -> Option<cpal::Device>,
+    ) -> Option<FoundDevice> {
+        let mut serials = self.serials();
+        let device = find(self)?;
+        let plugged = device.id().ok().map(|id| PluggedDevice {
+            serial: serials.remove(id.id()),
+            id,
+        });
+        Some(FoundDevice { device, plugged })
+    }
+
+    pub(crate) fn device_by_id(&self, id: &DeviceId) -> Option<cpal::Device> {
+        self.host.device_by_id(id)
+    }
+
+    /// The serials of the devices, by the part of their id that names them on the host. See
+    /// `PluggedDevice::serial`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serials(&mut self) -> HashMap<String, u64> {
+        match self.host.id() {
+            HostId::PipeWire => self.pipewire.as_ref().map(PipewireDevices::serials),
+            HostId::PulseAudio => self.ask_pulse(PulseServer::serials),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
+    /// The hosts here end the stream of a device that goes.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn serials(&mut self) -> HashMap<String, u64> {
+        HashMap::new()
+    }
+
+    /// Asks over the connection that is there, or a new one. A connection that fails is not used
+    /// again.
+    #[cfg(target_os = "linux")]
+    fn ask_pulse<T>(
+        &mut self,
+        question: impl FnOnce(&mut PulseServer) -> Result<T, pulseaudio::ClientError>,
+    ) -> Option<T> {
+        let connection = self.pulse.take().map_or_else(PulseServer::connect, Ok);
+        let answer = connection.and_then(|mut server| {
+            let answer = question(&mut server)?;
+            self.pulse = Some(server);
+            Ok(answer)
+        });
+        answer
+            .inspect_err(|err| tracing::debug!(%err, "PulseAudio doesn't tell its devices apart"))
+            .ok()
+    }
+
+    fn list(&mut self) -> Result<Listing, DeviceError> {
+        let serials = self.serials();
         let default_output = self.default_output().and_then(|device| device.id().ok());
         let default_input = self.default_input().and_then(|device| device.id().ok());
         let mut listing = Listing {
             host: self.host.id(),
             present: Vec::new(),
+            recorded: None,
             devices: DeviceList::default(),
         };
         for device in self.host.devices().map_err(DeviceError::Host)? {
@@ -198,7 +348,8 @@ impl OpenHost {
                     name,
                 });
             }
-            listing.present.push(id);
+            let serial = serials.get(id.id()).copied();
+            listing.present.push(PluggedDevice { id, serial });
         }
         Ok(listing)
     }
@@ -218,6 +369,7 @@ impl OpenHost {
         }
     }
 
+    /// Its stream moves along when another device becomes the default (SPK-02).
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn default_output(&self) -> Option<cpal::Device> {
         self.host.default_output_device()
@@ -238,9 +390,12 @@ impl OpenHost {
         self.is_input(&device.id().ok()?).then_some(device)
     }
 
+    /// The default itself, as on Linux: the one that Windows hands out moves the stream to another
+    /// microphone when the user picks another default.
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn default_input(&self) -> Option<cpal::Device> {
-        self.host.default_input_device()
+        let default = self.host.default_input_device()?;
+        self.host.device_by_id(&default.id().ok()?)
     }
 
     /// Whether a device that records is offered. On ALSA the same cards are as for playing. The
@@ -322,15 +477,40 @@ mod tests {
     use crate::test_device::{host_with, microphone, silent_device};
 
     #[cfg(debug_assertions)]
-    fn listed(devices: Vec<cpal::Device>) -> Listing {
-        let host = OpenHost {
+    fn open_host(devices: Vec<cpal::Device>) -> OpenHost {
+        OpenHost {
             #[cfg(target_os = "linux")]
             pipewire: None,
             #[cfg(target_os = "linux")]
+            pulse: None,
+            #[cfg(target_os = "linux")]
             cards: None,
             host: host_with(devices),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn listed(devices: Vec<cpal::Device>) -> Listing {
+        open_host(devices).list().unwrap()
+    }
+
+    #[test]
+    fn a_host_that_does_not_open_gets_another_chance_less_and_less_often() {
+        let start = Instant::now();
+        // Every 2 s, as the watch looks.
+        let tries = |retry: &mut Retry, looks: u64| {
+            (0..looks)
+                .map(|look| look * 2)
+                .filter(|seconds| retry.is_due(true, start + Duration::from_secs(*seconds)))
+                .collect::<Vec<_>>()
         };
-        host.list().unwrap()
+        let mut retry = Retry::default();
+
+        assert_eq!(tries(&mut retry, 100), [0, 2, 6, 14, 30, 62, 122, 182]);
+
+        // It opened, and later it is gone again.
+        assert!(!retry.is_due(false, start));
+        assert_eq!(tries(&mut retry, 5), [0, 2, 6]);
     }
 
     #[test]

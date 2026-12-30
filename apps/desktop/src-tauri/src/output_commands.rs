@@ -48,7 +48,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
-    use streamline_audio::device::list_output_devices;
+    use streamline_audio::device_list::list_devices;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::local_output::{INSTANCE, INTERFACE};
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
@@ -221,8 +221,9 @@ mod tests {
             invoke(&app.window, "output_set_volume", json!({"volume": 0.0})),
             Value::Null
         );
-        let default = list_output_devices(Backend::Device, AudioHost::Auto)
+        let default = list_devices(Backend::Device, AudioHost::Auto)
             .unwrap()
+            .outputs
             .into_iter()
             .find(|device| device.is_default)
             .expect("a default device");

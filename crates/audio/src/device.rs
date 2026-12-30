@@ -20,7 +20,7 @@ use streamline_core::settings::AudioHost;
 
 use crate::backend::Backend;
 use crate::clock::ClockState;
-use crate::device_list::{OpenHost, list_devices};
+use crate::device_list::{DEFAULT_OUTPUT_FOLLOWS, FoundDevice, OpenHost};
 use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice};
 use crate::output_latency::LatencyFilter;
 use crate::realtime::build_output_stream;
@@ -131,14 +131,6 @@ pub(crate) fn fallback(chosen: AudioHost, in_use: HostId) -> Option<HostFallback
     })
 }
 
-/// The outputs in `list_devices`.
-pub fn list_output_devices(
-    backend: Backend,
-    host: AudioHost,
-) -> Result<Vec<OutputDevice>, DeviceError> {
-    Ok(list_devices(backend, host)?.outputs)
-}
-
 /// The name to show for a device: the one the system describes it with, and the device's own name
 /// in the id when there is none. cpal calls a PipeWire node without a description "unknown".
 pub(crate) fn device_name(device_id: &DeviceId, description: Option<&DeviceDescription>) -> String {
@@ -150,7 +142,7 @@ pub(crate) fn device_name(device_id: &DeviceId, description: Option<&DeviceDescr
 }
 
 /// Whether the host that `device_id` names lists the device, to see when a device that went away
-/// is back. Like `list_output_devices`, it starts a new host every call. The null backend has no
+/// is back. Like `list_devices`, it starts a new host every call. The null backend has no
 /// devices.
 pub fn has_output_device(backend: Backend, device_id: &str) -> bool {
     if backend == Backend::Null {
@@ -242,7 +234,8 @@ pub(crate) fn is_default_card(device_id: &DeviceId) -> bool {
 /// An output device to open. Finding one can wait on the sound server, so it is apart from
 /// `DeviceOutput::prepare`: a caller can find it before it locks what owns the output.
 pub struct FoundOutput {
-    device: cpal::Device,
+    device: FoundDevice,
+    follows_default: bool,
     host_fallback: Option<HostFallback>,
 }
 
@@ -250,13 +243,14 @@ pub struct FoundOutput {
 impl From<cpal::Device> for FoundOutput {
     fn from(device: cpal::Device) -> Self {
         Self {
-            device,
+            device: device.into(),
+            follows_default: false,
             host_fallback: None,
         }
     }
 }
 
-/// The device with this id, from `list_output_devices`, or the default device of the chosen host
+/// The device with this id, from `list_devices`, or the default device of the chosen host
 /// for `None`. The null backend has no devices: it fails with `NullBackend` before it asks the
 /// host for one.
 pub fn find_output(
@@ -267,53 +261,52 @@ pub fn find_output(
     if backend == Backend::Null {
         return Err(DeviceError::NullBackend);
     }
-    let (device, host_fallback) = find_device(host, device_id)?;
+    if let Some(id) = device_id {
+        return Ok(FoundOutput {
+            device: find_by_id(id)?,
+            follows_default: false,
+            host_fallback: None,
+        });
+    }
+    let (mut host, host_fallback) = OpenHost::choose(host);
+    if let Some(fallback) = host_fallback {
+        tracing::warn!(
+            chosen = fallback.chosen,
+            in_use = fallback.in_use,
+            "the chosen audio host is not available"
+        );
+    }
+    let device = host
+        .find(OpenHost::default_output)
+        .ok_or(DeviceError::NoDefault)?;
     Ok(FoundOutput {
         device,
+        follows_default: DEFAULT_OUTPUT_FOLLOWS,
         host_fallback,
     })
 }
 
-/// The device with this id, which names its own host, or the default device of the chosen host.
-fn find_device(
-    host: AudioHost,
-    device_id: Option<&str>,
-) -> Result<(cpal::Device, Option<HostFallback>), DeviceError> {
-    let Some(text) = device_id else {
-        let (host, fallback) = OpenHost::choose(host);
-        if let Some(fallback) = fallback {
-            tracing::warn!(
-                chosen = fallback.chosen,
-                in_use = fallback.in_use,
-                "the chosen audio host is not available"
-            );
-        }
-        let device = host.default_output().ok_or(DeviceError::NoDefault)?;
-        return Ok((device, fallback));
-    };
-    Ok((find_by_id(text)?, None))
-}
-
-pub(crate) fn find_by_id(text: &str) -> Result<cpal::Device, DeviceError> {
+/// The device with this id, which names its own host.
+pub(crate) fn find_by_id(text: &str) -> Result<FoundDevice, DeviceError> {
     let id = DeviceId::from_str(text).map_err(|_| DeviceError::InvalidId(text.to_owned()))?;
-    cpal::host_from_id(id.host())
-        .map_err(DeviceError::Host)?
-        .device_by_id(&id)
+    OpenHost::open(id.host())?
+        .find(|host| host.device_by_id(&id))
         .ok_or_else(|| DeviceError::NotFound(text.to_owned()))
 }
 
 /// The device that is now the default of the host that `device_id` names, for an output whose
 /// device is gone. It never tries another host: while PipeWire restarts, that would be ALSA, which
-/// takes the card from it. Like `list_output_devices`, it starts a new host every call. The null
+/// takes the card from it. Like `list_devices`, it starts a new host every call. The null
 /// backend has no devices.
 pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<FoundOutput> {
     if backend == Backend::Null {
         return None;
     }
     let id = DeviceId::from_str(device_id).ok()?;
-    let host = OpenHost::open(id.host()).ok()?;
+    let mut host = OpenHost::open(id.host()).ok()?;
     Some(FoundOutput {
-        device: host.default_output()?,
+        device: host.find(OpenHost::default_output)?,
+        follows_default: DEFAULT_OUTPUT_FOLLOWS,
         host_fallback: None,
     })
 }
@@ -561,11 +554,7 @@ fn open_stream(
         SampleFormat::I16 => build_stream::<i16>(device, stream_config, callback),
         _ => Err(ErrorKind::UnsupportedConfig.into()),
     }?;
-    let open_stream = OpenStream {
-        stream,
-        live,
-        _open: open,
-    };
+    let open_stream = OpenStream { stream, live, open };
     Ok((open_stream, writer))
 }
 
@@ -574,7 +563,7 @@ struct OpenStream {
     stream: cpal::Stream,
     live: Arc<AtomicBool>,
     /// Goes last, so the device is closed when another output can take it.
-    _open: Option<Arc<OpenDevice>>,
+    open: Option<Arc<OpenDevice>>,
 }
 
 /// A stream that is built and playing silence, waiting for `DeviceOutput::start`.
@@ -630,13 +619,15 @@ impl DeviceOutput {
         found: FoundOutput,
     ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
         let FoundOutput {
-            device,
+            device: FoundDevice { device, plugged },
+            follows_default,
             host_fallback,
         } = found;
-        let device_id = device.id().ok();
-        let open = device_id
-            .as_ref()
-            .map(|id| OPEN_DEVICES.take(id, Direction::Output, &self.clock))
+        let device_id = plugged.as_ref().map(|plugged| plugged.id.clone());
+        let open = plugged
+            .map(|plugged| {
+                OPEN_DEVICES.take(plugged, Direction::Output, follows_default, &self.clock)
+            })
             .transpose()?;
         let range = choose_config(device.supported_output_configs().map_err(open_error)?)
             .ok_or(DeviceError::NoSupportedConfig)?;
@@ -682,6 +673,9 @@ impl DeviceOutput {
         self.close();
         self.clock.attach();
         prepared.open_stream.live.store(true, Ordering::Release);
+        if let Some(open) = &prepared.open_stream.open {
+            OPEN_DEVICES.start(open);
+        }
         self.buffer_frames = prepared.buffer_frames;
         tracing::info!(
             device = %prepared.device,
@@ -712,12 +706,12 @@ impl DeviceOutput {
         self.backend
     }
 
-    /// The id of the open device, as `list_output_devices` has it.
+    /// The id of the open device, as `list_devices` has it.
     pub fn device_id(&self) -> Option<&str> {
         self.stream.as_ref().map(|_| self.device_id.as_str())
     }
 
-    /// The name of the open device, as `list_output_devices` has it.
+    /// The name of the open device, as `list_devices` has it.
     pub fn device_name(&self) -> Option<&str> {
         self.stream.as_ref().map(|_| self.device_name.as_str())
     }
@@ -761,7 +755,7 @@ mod tests {
 
     use super::*;
     #[cfg(debug_assertions)]
-    use crate::test_device::silent_device;
+    use crate::test_device::{self, silent_device, silent_device_on};
 
     const STEREO: ChannelCount = 2;
 
@@ -859,14 +853,6 @@ mod tests {
                 range(STEREO, (48_000, 48_000), SampleFormat::F64),
             ]),
             None
-        );
-    }
-
-    #[test]
-    fn the_null_backend_lists_no_devices() {
-        assert_eq!(
-            list_output_devices(Backend::Null, AudioHost::Auto).unwrap(),
-            Vec::new()
         );
     }
 
@@ -1702,6 +1688,40 @@ mod tests {
         plays_on(&mut first, "wanted by two");
         first.close();
         plays_on(&mut second, "wanted by two");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_device_that_goes_before_it_starts_is_lost_then_and_the_old_one_plays_until_then() {
+        let (mut output, clock) = device_output();
+        plays_on(&mut output, "plays until the next one starts");
+        let device = silent_device_on(cpal::ALL_HOSTS[0], "unplugged before it starts");
+        let (prepared, _writer) = output.prepare(device.into()).unwrap();
+
+        test_device::leave();
+
+        assert!(!clock.is_gone());
+        wait_for_a_callback(&clock);
+        output.start(prepared);
+        assert!(clock.is_gone());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_output_that_follows_the_default_plays_on_when_the_first_default_goes() {
+        let (mut output, clock) = device_output();
+        let device = silent_device_on(cpal::ALL_HOSTS[0], "was the default");
+        let follows = FoundOutput {
+            follows_default: true,
+            ..device.into()
+        };
+        let (prepared, _writer) = output.prepare(follows).unwrap();
+        output.start(prepared);
+
+        test_device::leave();
+
+        assert!(!clock.is_gone());
+        wait_for_a_callback(&clock);
     }
 
     #[test]

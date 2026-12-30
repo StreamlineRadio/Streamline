@@ -35,6 +35,8 @@ pub mod pipe;
 mod pipewire_devices;
 pub mod player;
 pub mod playhead;
+#[cfg(target_os = "linux")]
+mod pulse_server;
 mod realtime;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;

@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::platform::{CustomDevice, CustomHost};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -18,6 +18,8 @@ use cpal::{
     SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
+use crate::device_list::{DeviceList, Listing};
+use crate::open_devices::OPEN_DEVICES;
 use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 
 pub const DEVICE_THREAD: &str = "silent-device";
@@ -31,11 +33,11 @@ pub fn silent_device(name: &'static str) -> cpal::Device {
 /// A device that says it is on `host`. Only on `HostId::Custom` does it ask for real-time
 /// priority, and it is always refused.
 pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
-    let microphone = None;
     CustomDevice::from_device(SilentDevice {
         host,
         name,
-        microphone,
+        microphone: None,
+        leaves: false,
     })
     .into()
 }
@@ -47,8 +49,31 @@ pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) 
         host: HostId::Custom,
         name,
         microphone: Some((channels, sample_rate)),
+        leaves: false,
     })
     .into()
+}
+
+/// A microphone that is unplugged while its stream opens. Its host is the one of `leave`.
+pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: cpal::ALL_HOSTS[0],
+        name,
+        microphone: Some((1, SAMPLE_RATE)),
+        leaves: true,
+    })
+    .into()
+}
+
+/// The first host has no device any more.
+pub(crate) fn leave() {
+    let listing = Listing {
+        host: cpal::ALL_HOSTS[0],
+        present: Vec::new(),
+        recorded: None,
+        devices: DeviceList::default(),
+    };
+    OPEN_DEVICES.lose_gone(&listing, Instant::now() + Duration::from_secs(1));
 }
 
 /// A host with these devices. The first that plays and the first that records are the defaults.
@@ -90,6 +115,8 @@ struct SilentDevice {
     name: &'static str,
     /// The channels and the rate, for a microphone.
     microphone: Option<(ChannelCount, u32)>,
+    /// Whether it is unplugged while its stream opens.
+    leaves: bool,
 }
 
 impl fmt::Display for SilentDevice {
@@ -162,6 +189,9 @@ impl DeviceTrait for SilentDevice {
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        if self.leaves {
+            leave();
+        }
         let mut buffer: Vec<f32> = (0..BLOCK_FRAMES)
             .flat_map(|_frame| (0..usize::from(config.channels)).map(microphone_sample))
             .collect();

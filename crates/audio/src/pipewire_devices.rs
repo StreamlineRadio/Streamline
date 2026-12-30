@@ -49,6 +49,8 @@ struct Heard {
 
 struct DeviceNode {
     name: String,
+    /// Another one for every node, while PipeWire uses the ids of nodes again.
+    serial: Option<u64>,
     records: bool,
 }
 
@@ -63,17 +65,33 @@ impl Heard {
         self.has_changed.set(true);
     }
 
-    fn node(&self, id: u32, name: &str, media_class: &str) {
+    fn node(&self, id: u32, serial: Option<&str>, name: &str, media_class: &str) {
         // The rest are the streams of programs.
         if !media_class.starts_with("Audio/") {
             return;
         }
         let device = DeviceNode {
             name: name.to_owned(),
+            serial: serial.and_then(|serial| serial.parse().ok()),
             records: records(media_class),
         };
         self.devices.borrow_mut().insert(id, device);
         self.has_changed.set(true);
+    }
+
+    /// Of nodes with the same name the oldest, which is the one that cpal opens.
+    fn serials(&self) -> HashMap<String, u64> {
+        let mut serials = HashMap::new();
+        for device in self.devices.borrow().values() {
+            let Some(serial) = device.serial else {
+                continue;
+            };
+            serials
+                .entry(device.name.clone())
+                .and_modify(|oldest: &mut u64| *oldest = serial.min(*oldest))
+                .or_insert(serial);
+        }
+        serials
     }
 
     fn removed(&self, id: u32) {
@@ -146,7 +164,8 @@ impl PipewireDevices {
                         if let (Some(name), Some(media_class)) =
                             (props.get(*keys::NODE_NAME), props.get(*keys::MEDIA_CLASS))
                         {
-                            heard.node(global.id, name, media_class);
+                            let serial = props.get(*keys::OBJECT_SERIAL);
+                            heard.node(global.id, serial, name, media_class);
                         }
                         return;
                     }
@@ -222,6 +241,11 @@ impl PipewireDevices {
         self.heard.default_source.borrow().clone()
     }
 
+    /// The serials of the nodes, by name.
+    pub(crate) fn serials(&self) -> HashMap<String, u64> {
+        self.heard.serials()
+    }
+
     /// Whether the node records, as a microphone does.
     pub(crate) fn is_input(&self, node_name: &str) -> bool {
         self.heard
@@ -250,7 +274,7 @@ mod tests {
     fn a_device_that_comes_or_goes_is_a_change() {
         let heard = Heard::default();
 
-        heard.node(40, "microphone", "Audio/Source");
+        heard.node(40, None, "microphone", "Audio/Source");
         assert!(heard.has_changed.take());
 
         heard.removed(40);
@@ -259,11 +283,29 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_is_plugged_in_again_has_another_serial() {
+        let heard = Heard::default();
+        let serial = |heard: &Heard| heard.serials().get("microphone").copied();
+
+        heard.node(40, Some("70"), "microphone", "Audio/Source");
+        assert_eq!(serial(&heard), Some(70));
+
+        heard.removed(40);
+        assert_eq!(serial(&heard), None);
+        heard.node(40, Some("77"), "microphone", "Audio/Source");
+        assert_eq!(serial(&heard), Some(77));
+
+        // cpal opens the first of two with the same name.
+        heard.node(39, Some("82"), "microphone", "Audio/Source");
+        assert_eq!(serial(&heard), Some(77));
+    }
+
+    #[test]
     fn a_program_that_plays_or_records_is_no_change() {
         let heard = Heard::default();
 
-        heard.node(41, "browser", "Stream/Output/Audio");
-        heard.node(42, "recorder", "Stream/Input/Audio");
+        heard.node(41, None, "browser", "Stream/Output/Audio");
+        heard.node(42, None, "recorder", "Stream/Input/Audio");
         heard.removed(41);
 
         assert!(!heard.has_changed.get());

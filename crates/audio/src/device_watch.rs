@@ -156,7 +156,7 @@ impl Shared {
         if state.turn != turn {
             return;
         }
-        OPEN_DEVICES.lose_missing(listing.host, &listing.present, asked_at);
+        OPEN_DEVICES.lose_gone(&listing, asked_at);
         if listing.devices != state.devices {
             self.publish(&listing.devices);
             state.devices = listing.devices;
@@ -207,7 +207,7 @@ mod tests {
     use crate::clock::ClockState;
     use crate::device::OutputDevice;
     use crate::device_list::InputDevice;
-    use crate::open_devices::Direction;
+    use crate::open_devices::{Direction, PluggedDevice};
 
     const LIMIT: Duration = Duration::from_secs(5);
 
@@ -228,8 +228,12 @@ mod tests {
             host: host_id(),
             present: outputs
                 .iter()
-                .map(|name| DeviceId::new(host_id(), *name))
+                .map(|name| PluggedDevice {
+                    id: DeviceId::new(host_id(), *name),
+                    serial: None,
+                })
                 .collect(),
+            recorded: None,
             devices: DeviceList {
                 outputs: outputs.iter().map(|name| output(name)).collect(),
                 inputs: Vec::new(),
@@ -486,10 +490,14 @@ mod tests {
         let Setup { watch, .. } = setup();
         let host = Host::watched_by(&watch);
         let clock = ClockState::new();
-        let device = DeviceId::new(host_id(), "unplugged while it plays");
-        let _open = OPEN_DEVICES
-            .take(&device, Direction::Output, &clock)
+        let device = PluggedDevice {
+            id: DeviceId::new(host_id(), "unplugged while it plays"),
+            serial: None,
+        };
+        let open = OPEN_DEVICES
+            .take(device, Direction::Output, false, &clock)
             .unwrap();
+        OPEN_DEVICES.start(&open);
         // The first question may have been asked before the device opened.
         host.answers(Ok(None));
         host.answers(Ok(None));

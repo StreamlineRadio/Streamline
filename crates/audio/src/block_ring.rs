@@ -43,6 +43,13 @@ impl Ring {
         self.write.load(Ordering::Acquire)
     }
 
+    /// How many slots wait, which can be an old answer by the time it is there.
+    pub(crate) fn queued(&self) -> u64 {
+        // `read` first: both only go up, and `read` never passes the `write` that is loaded after.
+        let read = self.read_index();
+        (self.write_index() - read).min(self.capacity)
+    }
+
     /// Lets go of the slots before `index`. Only the thread that pops may skip.
     pub(crate) fn skip_to(&self, index: u64) {
         self.read.fetch_max(index, Ordering::AcqRel);
@@ -168,8 +175,26 @@ impl BlockReader {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
     use crate::test_nodes::filled;
+
+    #[test]
+    fn a_reader_that_is_held_up_never_counts_more_slots_than_there_are() {
+        let ring = Ring::new(2, 1);
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..1_000_000 {
+                    ring.push_with(|_slot| ());
+                }
+            });
+            while !writer.is_finished() {
+                assert!(ring.queued() <= ring.capacity());
+            }
+        });
+        assert_eq!(ring.queued(), 2);
+    }
 
     #[test]
     fn pops_blocks_in_push_order() {

@@ -281,7 +281,7 @@ impl OutputSink {
         }
     }
 
-    /// Plays the engine's out on the device with this id, from `list_output_devices`, or on the
+    /// Plays the engine's out on the device with this id, from `list_devices`, or on the
     /// default device of the chosen host for `None`. On the null backend this always fails with
     /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. See
     /// `open_found`.
@@ -339,12 +339,12 @@ impl OutputSink {
         self.device.buffer_frames()
     }
 
-    /// The id of the open device, as `list_output_devices` has it.
+    /// The id of the open device, as `list_devices` has it.
     pub fn device_id(&self) -> Option<&str> {
         self.device.device_id()
     }
 
-    /// The name of the open device, as `list_output_devices` has it.
+    /// The name of the open device, as `list_devices` has it.
     pub fn device_name(&self) -> Option<&str> {
         self.device.device_name()
     }

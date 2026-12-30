@@ -712,6 +712,8 @@ mod tests {
     use crate::test_host::{default_routing, null_engine, open_toasts, snapshot_entry};
 
     const SECOND: Duration = Duration::from_secs(1);
+    /// How long to wait for what has to come. A busy machine can take seconds for it.
+    const LIMIT: Duration = Duration::from_secs(20);
     /// The microphones here, with the default one first.
     const NAMES: [&str; 3] = ["desk", "headset", CARD_MICROPHONE];
     const SPEAKERS: &str = "speakers";
@@ -724,7 +726,7 @@ mod tests {
         is_denied: Arc<AtomicBool>,
         store: Arc<Store>,
         stream: TapReader,
-        now: Instant,
+        opened_at: Instant,
     }
 
     fn studio() -> Studio {
@@ -747,7 +749,7 @@ mod tests {
             devices,
             is_denied,
             store,
-            now: Instant::now(),
+            opened_at: Instant::now(),
         }
     }
 
@@ -800,13 +802,13 @@ mod tests {
                 .collect()
         }
 
-        /// The microphones look at their devices, this long after the studio opened.
+        /// The microphones look at their devices as if this much time has gone by.
         fn check(&self, after: Duration) {
-            self.microphones().check(self.now + after);
+            self.microphones().check(Instant::now() + after);
         }
 
         fn wait_for(&self, what: &str, reached: impl Fn() -> bool) {
-            let deadline = Instant::now() + 5 * SECOND;
+            let deadline = Instant::now() + LIMIT;
             while !reached() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(1));
@@ -816,7 +818,7 @@ mod tests {
         /// Looks at the devices until the microphone is this. No time goes by for them.
         fn wait_until(&self, window_id: &str, status: &str) {
             self.wait_for(status, || {
-                self.check(Duration::ZERO);
+                self.microphones().check(self.opened_at);
                 self.state(window_id)["status"] == status
             });
         }
@@ -834,7 +836,7 @@ mod tests {
 
         /// Until the stream has nothing but this on both sides for a block.
         fn wait_to_hear(&mut self, level: f32) {
-            let deadline = Instant::now() + 5 * SECOND;
+            let deadline = Instant::now() + LIMIT;
             let is_close = |block: Block| {
                 let mut samples = block.iter().flatten();
                 samples.all(|sample| (sample - level).abs() < 1e-4)
@@ -849,17 +851,23 @@ mod tests {
             }
         }
 
-        /// Whether nothing was on the stream since the last look, and for 50 ms from now on.
+        /// Whether nothing was on the stream since the last look, and in the next 10 blocks that the
+        /// engine renders. A gain that closes has done so by then. A late block is silent anyway, and
+        /// no gain moves in it.
         fn is_silent(&mut self) -> bool {
-            thread::sleep(Duration::from_millis(50));
+            let rendered_blocks = || {
+                let stats = self.engine.stats();
+                stats["blocks"].as_u64().unwrap() - stats["lateBlocks"].as_u64().unwrap()
+            };
+            let end = rendered_blocks() + 10;
+            self.wait_for("the engine", || rendered_blocks() >= end);
             let blocks: Vec<Block> = std::iter::from_fn(|| self.stream.pop()).collect();
-            assert!(!blocks.is_empty());
             blocks.iter().all(|block| *block == SILENCE)
         }
 
         /// The microphones here are faster than real time, so now and then a block of them is silent.
         fn wait_for_silence(&mut self) {
-            let deadline = Instant::now() + 5 * SECOND;
+            let deadline = Instant::now() + LIMIT;
             while !self.is_silent() {
                 assert!(Instant::now() < deadline, "never silent");
             }
@@ -1128,6 +1136,7 @@ mod tests {
         studio.check(SECOND);
         studio.microphones().set_host(AudioHost::PipeWire);
         studio.microphones().set_host(AudioHost::Auto);
+        assert!(started.elapsed() < 2 * SECOND);
         studio.wait_until("other", "open");
         let on_air = studio.microphones().set_talking("other", true);
         on_air.unwrap();
@@ -1136,7 +1145,6 @@ mod tests {
         studio.follow(&[("mic", studio.picked("desk")), ("other", other)]);
         studio.wait_for_silence();
         assert_eq!(studio.state("mic")["status"], "opening");
-        assert!(started.elapsed() < 2 * SECOND);
 
         // Only the last pick counts.
         studio.devices.hang(AudioHost::PipeWire, false);

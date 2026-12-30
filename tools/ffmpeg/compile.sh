@@ -223,14 +223,15 @@ windows)
 	;;
 macos)
 	# libavutil/aarch64/crc.S is under the GPL, and FFmpeg 9.1 compiles it into an LGPL build too. The first three options
-	# leave it out. AAC has no use for it.
+	# leave it out. AAC has no use for it. FFmpeg also links three frameworks for video that nothing here calls, and
+	# dead_strip_dylibs drops those.
 	compile aarch64-apple-darwin ffmpeg \
 		--disable-armv8 --disable-arm-crc --disable-pmull \
 		--enable-cross-compile --target-os=darwin --arch=arm64 '--cc=clang -arch arm64' \
-		--extra-cflags=-mmacosx-version-min=11.0 --extra-ldflags=-mmacosx-version-min=11.0
+		--extra-cflags=-mmacosx-version-min=11.0 '--extra-ldflags=-mmacosx-version-min=11.0 -Wl,-dead_strip_dylibs'
 	compile x86_64-apple-darwin ffmpeg \
 		--enable-cross-compile --target-os=darwin --arch=x86_64 '--cc=clang -arch x86_64' \
-		--extra-cflags=-mmacosx-version-min=10.13 --extra-ldflags=-mmacosx-version-min=10.13
+		--extra-cflags=-mmacosx-version-min=10.13 '--extra-ldflags=-mmacosx-version-min=10.13 -Wl,-dead_strip_dylibs'
 	lipo -create -output "$out_dir/$name-universal-apple-darwin" \
 		"$out_dir/$name-aarch64-apple-darwin" "$out_dir/$name-x86_64-apple-darwin"
 	publish universal-apple-darwin '' "$work_dir/aarch64-apple-darwin" "$work_dir/x86_64-apple-darwin"

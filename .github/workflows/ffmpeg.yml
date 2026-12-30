@@ -30,17 +30,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The oldest Ubuntu that the program has to run on. The build itself runs in a Debian 12 container.
-          - platform: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            runner: ubuntu-24.04
-          - platform: macos
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+        platform: [linux, windows]
+    # The oldest Ubuntu that the program has to run on. The build itself runs in a Debian 12 container.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -73,6 +67,16 @@ jobs:
           name: streamline-ffmpeg-${{ matrix.platform }}
           path: ffmpeg/
           if-no-files-found: error
+
+  # A job of its own, because the Mac runners can take long to come free and the check on Windows doesn't need this one.
+  macos:
+    name: FFmpeg (${{ matrix.platform }})
+    strategy:
+      matrix:
+        platform: [macos]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps: *build-steps
 
   windows:
     name: FFmpeg (check on Windows)

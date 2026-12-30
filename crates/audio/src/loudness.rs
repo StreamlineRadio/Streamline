@@ -3,7 +3,8 @@
 //!
 //! The windows always hold 400 ms and 3 s. What was not there yet counts as silence, so after the
 //! start, and after a pause, the values rise to the level of the sound within that time. When the tap
-//! drops blocks because the fan-out thread was late, the windows go on with the next ones.
+//! drops blocks because the fan-out thread was late, the windows go on with the next ones, without
+//! the true peak of the first.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -65,6 +66,19 @@ impl LoudnessMeter {
     }
 
     fn push(&mut self, block: &Block) {
+        let true_peak = self.measure(block);
+        self.true_peaks.push(true_peak);
+    }
+
+    /// For the first block after ones that were lost. The jump between them was never in the sound,
+    /// and the filter shows it as a peak. It looks back 11 frames, so never further than this block.
+    fn push_after_gap(&mut self, block: &Block) {
+        self.measure(block);
+        self.true_peaks.push(BlockLevel::default());
+    }
+
+    /// Adds the loudness of the block to the windows. Returns its true peak.
+    fn measure(&mut self, block: &Block) -> BlockLevel {
         // It would stay in the filters for good.
         let is_damaged = block
             .as_flattened()
@@ -75,10 +89,10 @@ impl LoudnessMeter {
             .add_frames_planar_f32(&[left, right])
             .expect(VALID);
         let true_peak = |channel| self.meter.prev_true_peak(channel).expect(VALID) as f32;
-        self.true_peaks.push(BlockLevel {
+        let true_peak = BlockLevel {
             peak: [true_peak(0), true_peak(1)],
             ..BlockLevel::default()
-        });
+        };
         self.blocks += 1;
         if self.blocks == STEP_BLOCKS {
             self.blocks = 0;
@@ -86,6 +100,7 @@ impl LoudnessMeter {
             self.energies.pop_front();
             self.energies.push_back(energy_of(lufs));
         }
+        true_peak
     }
 
     fn reset(&mut self) {
@@ -126,10 +141,18 @@ pub fn master_loudness_publisher(
     let mut published = Loudness::default();
     publish(&store, published);
     let mut idle_frames = 0;
+    let mut dropped_blocks = 0;
     move || {
         let mut has_blocks = false;
         while let Some(block) = tap.pop() {
-            meter.push(&block);
+            // The pop made room for a block, so what the tap dropped was before this one.
+            let dropped = tap.dropped_blocks();
+            if dropped == dropped_blocks {
+                meter.push(&block);
+            } else {
+                dropped_blocks = dropped;
+                meter.push_after_gap(&block);
+            }
             has_blocks = true;
         }
         if has_blocks {
@@ -430,7 +453,10 @@ mod tests {
         }
     }
 
-    /// The publisher on a tap that holds a second, and what it published last.
+    /// As many as in the app.
+    const TAP_BLOCKS: usize = 32;
+
+    /// The publisher on a tap, and what it published last.
     struct Published {
         store: Arc<Store>,
         tap: TapHandle,
@@ -440,7 +466,7 @@ mod tests {
     impl Published {
         fn new() -> Self {
             let store = Arc::new(Store::new(1));
-            let (tap, reader) = tap_ring(after(1.0));
+            let (tap, reader) = tap_ring(TAP_BLOCKS);
             let next_frame = Box::new(master_loudness_publisher(Arc::clone(&store), reader));
             Self {
                 store,
@@ -475,6 +501,13 @@ mod tests {
         }
     }
 
+    fn assert_true_peak(loudness: &serde_json::Value, expected: f64) {
+        for channel in 0..CHANNELS {
+            let true_peak = loudness["truePeak"][channel].as_f64().unwrap();
+            assert!((true_peak - expected).abs() < 0.001, "{true_peak}");
+        }
+    }
+
     fn silent() -> serde_json::Value {
         json!({"truePeak": [0.0, 0.0], "momentaryLufs": null, "shortTermLufs": null})
     }
@@ -489,36 +522,30 @@ mod tests {
         let loudness = master.loudness();
         assert_lufs(loudness["momentaryLufs"].as_f64(), -20.0, "momentary");
         assert_lufs(loudness["shortTermLufs"].as_f64(), -20.0, "short-term");
-        for channel in 0..CHANNELS {
-            let true_peak = loudness["truePeak"][channel].as_f64().unwrap();
-            assert!((true_peak - 0.1).abs() < 0.001, "{true_peak}");
-        }
+        assert_true_peak(&loudness, 0.1);
     }
 
     #[test]
-    fn blocks_that_the_tap_dropped_leave_the_loudness_as_it_was() {
+    fn blocks_that_the_tap_dropped_leave_the_loudness_and_the_true_peak_as_they_were() {
         let mut master = Published::new();
         let signal = tone(&[(8.0, -20.0)]);
-        let (before, rest) = signal.split_at(frames(4.0));
+        let (before, mut rest) = signal.split_at(frames(4.0));
         master.play(before);
-
-        // Two seconds in a tap that holds one.
         let mut writer = master.tap.writer();
-        let (late, after) = rest.split_at(frames(2.0));
-        blocks(late).for_each(|block| writer.push(&block));
-        (master.next_frame)();
 
-        assert_lufs(
-            master.loudness()["momentaryLufs"].as_f64(),
-            -20.0,
-            "momentary",
-        );
-        assert_lufs(
-            master.loudness()["shortTermLufs"].as_f64(),
-            -20.0,
-            "short-term",
-        );
-        master.play(after);
+        // The tone jumps a third of a cycle for every block that is lost.
+        for dropped in [1, 2, 200] {
+            let (late, after) = rest.split_at((dropped + TAP_BLOCKS) * BLOCK_FRAMES);
+            rest = after;
+            blocks(late).for_each(|block| writer.push(&block));
+            (master.next_frame)();
+
+            let loudness = master.loudness();
+            assert_lufs(loudness["momentaryLufs"].as_f64(), -20.0, "momentary");
+            assert_lufs(loudness["shortTermLufs"].as_f64(), -20.0, "short-term");
+            assert_true_peak(&loudness, 0.1);
+        }
+        master.play(rest);
         assert_lufs(
             master.loudness()["shortTermLufs"].as_f64(),
             -20.0,

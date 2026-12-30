@@ -17,6 +17,7 @@ use streamline_db::module_instances::ModuleInstance;
 use streamline_db::routing as stored;
 use streamline_plugin_api::{MAX_NAMED_BUSES, PortKind};
 
+use crate::autoconnect::{self, AutomaticPort, Plugins, WaitingPort};
 use crate::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, MICROPHONE_MODULE_ID};
 use crate::node_ranges::{self as ranges, in_ms};
 use crate::store::{FieldType, InterfaceSchema, Store};
@@ -25,7 +26,8 @@ pub use streamline_db::routing::{Origin, TargetKind};
 pub use streamline_plugin_api::{BusName, HostNode};
 
 /// The routing of the active layout in the store, with the fields of [`Routing`]. The engine plays
-/// what it can of it: a connection of a module that isn't there is silent.
+/// what it can of it: a connection of a module that isn't there is silent. The field `waiting` has a
+/// [`WaitingPort`] for every port that isn't connected to all it asks for.
 pub const INTERFACE: &str = "streamline:routing@1";
 pub const INSTANCE: &str = "routing";
 
@@ -49,7 +51,7 @@ pub struct BuiltInPort {
     pub name: &'static str,
     pub kind: PortKind,
     /// What the app connects it to.
-    connects_to: &'static [HostNode],
+    pub(crate) connects_to: &'static [HostNode],
 }
 
 /// A song on a deck is streamed and heard.
@@ -343,36 +345,13 @@ fn in_order(nodes: &[NodeId]) -> String {
 
 impl Routing {
     /// Brings the connections in line with these windows. Those of a node that is gone go, and so
-    /// do those of a port that a built-in module doesn't have. Every port of a built-in module that
-    /// the user didn't connect gets the ones that the app makes. The result is the same in whatever
-    /// order the windows and nodes came.
-    pub fn settle(&mut self, windows: &[ModuleInstance]) {
+    /// do those of a port that a built-in module doesn't have. Every port of a module that the user
+    /// didn't connect gets the ones that it asks for, and those ports come back. The result is the
+    /// same in whatever order the windows, the nodes and the plugins came.
+    pub fn settle(&mut self, windows: &[ModuleInstance], plugins: &Plugins) -> Vec<AutomaticPort> {
         keep_first_ones(&mut self.buses);
         keep_first_ones(&mut self.manual_ports);
         let mut edges = std::mem::take(&mut self.edges);
-        edges.retain(|edge| edge.origin == Origin::Manual);
-        for window in windows {
-            for port in built_in_ports(&window.module_id) {
-                let own_port = Endpoint::new(NodeId::Module(window.id.clone()), port.name);
-                if !self.manual_ports.contains(&own_port) {
-                    edges.extend(port.connects_to.iter().map(|node| {
-                        let of_host = |port| Endpoint::new(NodeId::Host(node.clone()), port);
-                        let (from, to) = match port.kind {
-                            PortKind::Output => (own_port.clone(), of_host(IN)),
-                            PortKind::Input | PortKind::Sidechain => {
-                                (of_host(OUT), own_port.clone())
-                            }
-                        };
-                        Edge {
-                            from,
-                            to,
-                            origin: Origin::Auto,
-                            target_kind: TargetKind::Input,
-                        }
-                    }));
-                }
-            }
-        }
         edges.retain(|edge| {
             let input = match edge.target_kind {
                 TargetKind::Input => PortKind::Input,
@@ -383,12 +362,18 @@ impl Routing {
                 && may_have_port(&edge.from, PortKind::Output, windows)
                 && may_have_port(&edge.to, input, windows)
         });
-        let mut seen = HashSet::new();
-        edges.retain(|edge| seen.insert((edge.from.clone(), edge.to.clone())));
-        self.edges = edges;
         let mut manual_ports = std::mem::take(&mut self.manual_ports);
         manual_ports.retain(|port| self.has_place(&port.node, windows));
         self.manual_ports = manual_ports;
+        let (mut by_hand, by_app): (Vec<Edge>, Vec<Edge>) = edges
+            .into_iter()
+            .partition(|edge| edge.origin == Origin::Manual);
+        let mut seen = HashSet::new();
+        by_hand.retain(|edge| seen.insert((edge.from.clone(), edge.to.clone())));
+        self.edges = by_hand;
+        let (edges, ports) = autoconnect::connect(self, &by_app, windows, plugins);
+        self.edges = edges;
+        ports
     }
 
     /// Whether the node is in the layout, also when its module isn't running.
@@ -629,11 +614,13 @@ impl Routing {
         into.into_iter().map(|edge| edge.from).collect()
     }
 
-    /// Publishes this as the routing of the active layout. `register_interface` goes before it.
-    pub fn publish(&self, store: &Store) {
-        let Value::Object(fields) = json!(self) else {
+    /// Publishes this as the routing of the active layout, with the ports that wait for something.
+    /// `register_interface` goes before it.
+    pub fn publish(&self, waiting: &[WaitingPort], store: &Store) {
+        let Value::Object(mut fields) = json!(self) else {
             unreachable!("a routing is a JSON object");
         };
+        fields.insert("waiting".to_owned(), json!(waiting));
         let published = store.publish(INSTANCE, INTERFACE, fields);
         published.expect("the interface has the fields of Routing");
     }
@@ -646,7 +633,8 @@ pub fn register_interface(store: &Store) {
             .field("buses", FieldType::Json)
             .field("nodes", FieldType::Json)
             .field("edges", FieldType::Json)
-            .field("manualPorts", FieldType::Json),
+            .field("manualPorts", FieldType::Json)
+            .field("waiting", FieldType::Json),
     );
 }
 
@@ -694,7 +682,7 @@ pub fn leads_to(node: &NodeId, target: &NodeId, edges: &[&Edge]) -> bool {
 }
 
 /// Whether `target` is one of these nodes, or comes after one of them.
-fn comes_after<'a, T: Eq + std::hash::Hash>(
+pub(crate) fn comes_after<'a, T: Eq + std::hash::Hash>(
     mut nodes: Vec<&'a T>,
     target: &T,
     after: impl Fn(&T) -> Vec<&'a T>,
@@ -781,6 +769,7 @@ pub fn find_loop<'a>(edges: impl IntoIterator<Item = &'a Edge>) -> Option<Vec<No
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autoconnect::{WaitingReason, WaitingTarget};
     use crate::layouts::{LIBRARY_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
     use crate::store::{QUEUE_CAPACITY, StoreMessage};
 
@@ -851,7 +840,7 @@ mod tests {
     }
 
     fn settled(mut routing: Routing, windows: &[ModuleInstance]) -> Routing {
-        routing.settle(windows);
+        routing.settle(windows, &Plugins::default());
         routing
     }
 
@@ -896,7 +885,7 @@ mod tests {
 
         let both_at_once = settled(Routing::default(), &[a.clone(), b.clone()]);
         let mut one_by_one = settled(Routing::default(), std::slice::from_ref(&b));
-        one_by_one.settle(&[b, a]);
+        one_by_one.settle(&[b, a], &Plugins::default());
 
         assert_eq!(sorted(&one_by_one), sorted(&both_at_once));
     }
@@ -1130,7 +1119,7 @@ mod tests {
             manual_ports: vec![port("a"), port("closed"), port("node:quiet")],
         };
 
-        routing.settle(&windows);
+        routing.settle(&windows, &Plugins::default());
         assert_eq!(
             routing.edges,
             [
@@ -1142,12 +1131,12 @@ mod tests {
         assert_eq!(routing.manual_ports, [port("a"), port("node:quiet")]);
 
         routing.nodes.clear();
-        routing.settle(&windows);
+        routing.settle(&windows, &Plugins::default());
         assert_eq!(routing.edges, [manual("bus:cue", "host:monitor")]);
         assert_eq!(routing.manual_ports, [port("a")]);
 
         routing.buses.clear();
-        routing.settle(&[]);
+        routing.settle(&[], &Plugins::default());
         assert_eq!(routing, Routing::default());
     }
 
@@ -1162,10 +1151,10 @@ mod tests {
             ..Routing::default()
         };
 
-        routing.settle(&[window("mixer", "com.alice.mixer")]);
+        routing.settle(&[window("mixer", "com.alice.mixer")], &Plugins::default());
         assert_eq!(routing.edges, edges);
 
-        routing.settle(&[]);
+        routing.settle(&[], &Plugins::default());
         assert_eq!(routing.edges, edges[..1]);
     }
 
@@ -1694,7 +1683,14 @@ mod tests {
         let store = Store::new(1);
         register_interface(&store);
 
-        full_routing().publish(&store);
+        let waiting = [WaitingPort {
+            port: Endpoint::new(NodeId::Module("jingles".to_owned()), OUT),
+            targets: vec![WaitingTarget {
+                target: "com.alice.mixer?free".to_owned(),
+                reason: WaitingReason::Taken,
+            }],
+        }];
+        full_routing().publish(&waiting, &store);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1705,9 +1701,14 @@ mod tests {
         };
         assert_eq!(entries[0].instance, INSTANCE);
         assert_eq!(entries[0].interface, INTERFACE);
+        let mut state = entries[0].state.clone();
         assert_eq!(
-            Value::Object(entries[0].state.clone()),
-            json!(full_routing())
+            state.remove("waiting"),
+            Some(json!([{
+                "port": {"node": "jingles", "port": "out"},
+                "targets": [{"target": "com.alice.mixer?free", "reason": "taken"}]
+            }]))
         );
+        assert_eq!(Value::Object(state), json!(full_routing()));
     }
 }

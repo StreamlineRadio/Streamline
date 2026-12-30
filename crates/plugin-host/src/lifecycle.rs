@@ -8,7 +8,7 @@
 //!
 //! Nothing here waits for a module. A stop takes the instance away, whatever it is doing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -17,11 +17,12 @@ use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use specta::Type;
+use streamline_core::autoconnect::{PluginPorts, Plugins};
 use streamline_core::layouts::{WindowSize, built_in_window_size};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer};
-use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, Manifest, ModuleId};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -229,6 +230,7 @@ pub struct ModuleLifecycle {
     switching: Mutex<()>,
     /// Held while the defaults are read, so the last ones there are also the last ones here.
     reading_defaults: Mutex<()>,
+    known_plugins: watch::Sender<Arc<Plugins>>,
     /// Locked before anything of [`Modules`] and the store.
     state: Mutex<State>,
 }
@@ -247,6 +249,8 @@ struct State {
     asked_for: HashSet<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
+    /// The same for what the routing goes by.
+    ports: BTreeMap<String, PluginPorts>,
     windows: Vec<ModuleWindow>,
     /// What the user chose for all windows of a module, by module id, as a JSON object.
     defaults: HashMap<String, String>,
@@ -425,9 +429,11 @@ impl ModuleLifecycle {
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
             reading_defaults: Mutex::new(()),
+            known_plugins: watch::Sender::default(),
             state: Mutex::new(State {
                 switches: switches::load(conn)?,
                 names: names::load(conn)?,
+                ports: ports::load(conn)?,
                 ..State::default()
             }),
         });
@@ -521,6 +527,19 @@ impl ModuleLifecycle {
         let state = self.lock();
         let is_there = self.is_built_in(module_id) || state.package(module_id).is_some();
         is_there && state.switch(module_id).enabled
+    }
+
+    /// The name of a plugin that was ever read here, in the language of the app.
+    pub fn name(&self, module_id: &str) -> Option<String> {
+        let state = self.lock();
+        let name = state.names.get(module_id)?;
+        let in_language = name.get(&self.parts.language);
+        in_language.or_else(|| name.get("en")).cloned()
+    }
+
+    /// The plugins that the routing connects, and what they are from now on.
+    pub fn known_plugins(&self) -> watch::Receiver<Arc<Plugins>> {
+        self.known_plugins.subscribe()
     }
 
     /// Whether the user sees this window: it is in the layout, and its module is on and not hidden,
@@ -661,6 +680,7 @@ impl ModuleLifecycle {
         self.update_instances(state);
         self.publish(state);
         self.publish_switches(state);
+        self.tell_known_plugins(state);
     }
 
     fn update_loads(self: &Arc<Self>, state: &mut State) {
@@ -878,7 +898,7 @@ impl ModuleLifecycle {
             ui_files,
             texts,
         } = self.reader.read(package).await?;
-        self.remember_name(module_id.as_str(), manifest.name.by_language());
+        self.remember(&manifest);
         let host_functions = Arc::clone(&self.parts.host_functions);
         // On a busy computer a module can take too long that is fine at another moment. Nothing
         // shows that one without a window isn't there, so nobody would ask for it.
@@ -930,13 +950,36 @@ impl ModuleLifecycle {
         Ok((loaded, ui_files))
     }
 
-    /// Keeps the name for when the module is gone.
-    fn remember_name(&self, module_id: &str, name: &Name) {
+    /// Keeps the name and the ports for when the module is off or gone.
+    fn remember(&self, manifest: &Manifest) {
+        let module_id = manifest.id.as_str();
+        let name = manifest.name.by_language();
         let mut state = self.lock();
         if state.names.get(module_id) != Some(name) {
             state.names.insert(module_id.to_owned(), name.clone());
             names::save(&self.parts.db_writer, module_id, name);
         }
+        let ports = PluginPorts::from(manifest);
+        if state.ports.get(module_id) != Some(&ports) {
+            ports::save(&self.parts.db_writer, module_id, &ports);
+            state.ports.insert(module_id.to_owned(), ports);
+            self.tell_known_plugins(&state);
+        }
+    }
+
+    fn tell_known_plugins(&self, state: &State) {
+        let installed = state.installed.iter().flat_map(HashMap::keys);
+        let plugins = Plugins {
+            read: state.ports.clone(),
+            installed: installed.cloned().collect(),
+        };
+        self.known_plugins.send_if_modified(|told| {
+            let is_new = **told != plugins;
+            if is_new {
+                *told = Arc::new(plugins);
+            }
+            is_new
+        });
     }
 
     /// Starts an instance and stays with it until it ends.
@@ -1287,12 +1330,14 @@ mod tests {
             Self::in_folder(folder, TIME_LIMITS, false)
         }
 
-        /// The name is written without anyone waiting for it.
-        fn until_the_name_is_saved(&self) {
+        /// What the app remembers of Jingles is written without anyone waiting for it.
+        fn until_jingles_is_remembered(&self) {
             let conn = streamline_db::open(&self.folder.path().join("streamline.db")).unwrap();
             let deadline = Instant::now() + WAIT;
-            while !names::load(&conn).unwrap().contains_key(JINGLES) {
-                assert!(Instant::now() < deadline, "the name is not saved");
+            while !names::load(&conn).unwrap().contains_key(JINGLES)
+                || !ports::load(&conn).unwrap().contains_key(JINGLES)
+            {
+                assert!(Instant::now() < deadline, "it is not saved");
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1587,7 +1632,7 @@ defaultSize = { width = 480, height = 320 }
         let rig = Rig::new();
         rig.run_jingles(&["a"]);
         assert_eq!(name(&rig, "a"), Value::Null, "one that is there needs none");
-        rig.until_the_name_is_saved();
+        rig.until_jingles_is_remembered();
 
         let rig = rig.restart();
         rig.follow(&[("a", JINGLES), ("b", "com.alice.never")]);
@@ -2061,6 +2106,67 @@ type = "sidechain"
         );
         rig.lifecycle.set_enabled(JINGLES, false).unwrap();
         assert_eq!(rig.switches()[JINGLES]["ports"], json!([]));
+    }
+
+    #[test]
+    fn the_routing_knows_the_ports_of_a_plugin_from_when_it_is_read() {
+        let port = |connect: &str| {
+            let port = "\n[[ports]]\nname = \"out\"\nlabel = \"Out\"\ntype = \"output\"\n";
+            window_manifest("") + port + &format!("connect = \"{connect}\"\n")
+        };
+        let known = |rig: &Rig| {
+            let plugins = rig.lifecycle.known_plugins().borrow().clone();
+            let connect = plugins.read.get(JINGLES).map(|plugin| {
+                assert!(plugin.has_window);
+                serde_json::to_value(&plugin.ports[0].connect).unwrap()
+            });
+            (connect, plugins.installed.contains(JINGLES))
+        };
+        let master = Some(json!(["host:master"]));
+        let rig = Rig::new();
+        assert_eq!(known(&rig), (None, false));
+        let jingles = rig.package(&port("host:master"), PEER_WASM);
+        let mut changes = rig.lifecycle.known_plugins();
+        rig.lifecycle.installed([jingles.clone()]);
+        rig.until_loaded(JINGLES);
+        assert_eq!(known(&rig), (master.clone(), true));
+
+        // It stays when the plugin is off, and nothing else that happens to the plugin says it again.
+        changes.mark_unchanged();
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        rig.follow(&[("a", JINGLES)]);
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(known(&rig), (master.clone(), true));
+
+        rig.until_jingles_is_remembered();
+        let rig = rig.restart();
+        assert_eq!(known(&rig), (master.clone(), false));
+        rig.lifecycle.installed([jingles]);
+        assert_eq!(
+            known(&rig),
+            (master, true),
+            "it is off, so nothing reads it"
+        );
+
+        rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        let update = port("host:monitor").replace("1.0.0\"\nauthor", "1.1.0\"\nauthor");
+        rig.lifecycle.installed([rig.package(&update, PEER_WASM)]);
+        rig.until_loaded(JINGLES);
+        assert_eq!(known(&rig), (Some(json!(["host:monitor"])), true));
+    }
+
+    #[test]
+    fn a_plugin_that_was_read_has_its_name_in_the_language_of_the_app() {
+        let rig = Rig::new();
+        assert_eq!(rig.lifecycle.name(JINGLES), None);
+        let manifest = window_manifest("").replace(
+            "name = \"Jingles\"",
+            "name = { en = \"Jingles\", nl = \"Tunes\" }",
+        );
+        rig.lifecycle.installed([rig.package(&manifest, PEER_WASM)]);
+        rig.until_loaded(JINGLES);
+
+        assert_eq!(rig.lifecycle.name(JINGLES), Some("Jingles".to_owned()));
     }
 
     #[test]

@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
 use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
-use streamline_core::routing;
+use streamline_core::{autoconnect, routing};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
+use crate::connections::ConnectionMessages;
 use crate::deck::{self, DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
 
 /// The letters from A to Z.
@@ -25,6 +26,7 @@ pub struct Decks {
     layouts: Layouts,
     runtime: Handle,
     new_deck: NewDeck,
+    messages: Option<ConnectionMessages>,
     /// Held for all of `follow` and `stop`, so they run one at a time.
     following: Mutex<Following>,
     /// The decks in the engine, in the order the Library picks from.
@@ -70,8 +72,17 @@ impl Decks {
             layouts,
             runtime,
             new_deck: Box::new(new_deck),
+            messages: None,
             following: Mutex::new(Following::default()),
             open: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Has the connections that move on air told by these.
+    pub fn with_messages(self, messages: ConnectionMessages) -> Self {
+        Self {
+            messages: Some(messages),
+            ..self
         }
     }
 
@@ -123,7 +134,12 @@ impl Decks {
         if following.stopped {
             return;
         }
-        let layout = self.layouts.active();
+        let active = self.layouts.active_with_ports();
+        if let Some(messages) = &self.messages {
+            messages.follow(active.as_ref());
+        }
+        let (layout, ports) = active.unzip();
+        let waiting = autoconnect::waiting(&ports.unwrap_or_default());
         // What is connected to a Deck that is off stays, and is silent.
         let routing = layout
             .as_ref()
@@ -177,7 +193,7 @@ impl Decks {
             .collect();
         players.extend(added.iter().map(|deck| deck.player.clone()));
         self.audio_engine.set_players(players, &routing);
-        routing.publish(&self.shared.store);
+        routing.publish(&waiting, &self.shared.store);
         for deck in &added {
             deck.control.start(&self.runtime, deck.player.meter());
         }
@@ -281,6 +297,7 @@ pub(crate) mod tests {
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::lifecycle::Lifecycle;
+    use streamline_core::onair::OnAir;
     use streamline_core::routing::{Endpoint, NodeId, OUT, Routing};
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
@@ -300,6 +317,7 @@ pub(crate) mod tests {
         database: PathBuf,
         pub(crate) runtime: tokio::runtime::Runtime,
         pub(crate) store: Arc<Store>,
+        pub(crate) on_air: Arc<OnAir>,
         pub(crate) layouts: Layouts,
         pub(crate) engine: RunningEngine,
         pub(crate) decks: Arc<Decks>,
@@ -383,25 +401,30 @@ pub(crate) mod tests {
             )
             .unwrap();
             let engine = start_engine(&store, &toasts);
+            let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
+            let messages =
+                ConnectionMessages::new(Arc::clone(&on_air), Arc::clone(&toasts), "en", |_| None);
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),
                 toasts,
                 library: Mutex::new(streamline_db::open(&database).unwrap()),
                 cache_dir: directory.path().join("cache"),
             });
-            let decks = Arc::new(Decks::new(
+            let decks = Decks::new(
                 shared,
                 Arc::clone(&engine),
                 layouts.clone(),
                 runtime.handle().clone(),
                 new_deck,
-            ));
+            );
+            let decks = Arc::new(decks.with_messages(messages));
             let subscription = store.subscribe(QUEUE_CAPACITY);
             Self {
                 directory,
                 database,
                 runtime,
                 store,
+                on_air,
                 layouts,
                 engine,
                 decks,

@@ -1777,6 +1777,26 @@ export type UtilityParams_Serialize = { kind: "gain"; params: {
 	gateDb: number,
 } };
 
+/**  A port that isn't connected to all it asks for, as the store has it. */
+export type WaitingPort = {
+	port: Endpoint,
+	targets: WaitingTarget[],
+};
+
+export type WaitingReason = 
+/**  There is no such bus or module in the layout, or the module has no port that fits. */
+"missing" | 
+/**  The user connected it by hand, or `?free` finds none without a connection. */
+"taken" | 
+/**  The sound would go round. */
+"loop";
+
+export type WaitingTarget = {
+	/**  As the manifest has it, such as `com.alice.mixer`. */
+	target: string,
+	reason: WaitingReason,
+};
+
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */
 { kind: "invalid"; message: string } | { kind: "db"; message: string };

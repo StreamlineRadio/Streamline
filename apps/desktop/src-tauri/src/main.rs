@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod connections;
 mod deck;
 mod deck_interface;
 mod decks;
@@ -85,6 +86,7 @@ use streamline_plugin_host::{
 };
 use tauri::Manager;
 
+use crate::connections::ConnectionMessages;
 use crate::deck::DeckShared;
 use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
@@ -260,6 +262,7 @@ fn main() {
             library: Mutex::new(streamline_db::open(&paths.db()).expect("the database opens")),
             cache_dir: paths.cache(),
         });
+        let named_modules = Arc::clone(&module_lifecycle);
         start_decks(
             &lifecycle,
             Decks::new(
@@ -268,7 +271,13 @@ fn main() {
                 layouts.clone(),
                 runtime.handle().clone(),
                 move || Deck::new(Arc::clone(&read_gate)),
-            ),
+            )
+            .with_messages(ConnectionMessages::new(
+                Arc::clone(&on_air),
+                Arc::clone(&toasts),
+                ui_messages::language(),
+                move |module_id| named_modules.name(module_id),
+            )),
         )
     });
     if let Some(decks) = &decks {
@@ -300,6 +309,12 @@ fn main() {
             runtime.handle().clone(),
         )
         .with_titles(titles),
+    );
+    connections::follow_plugins(
+        runtime.handle(),
+        &module_lifecycle,
+        layouts.clone(),
+        decks.clone(),
     );
     let module_switches = Arc::new(ModuleSwitches::new(
         Arc::clone(&module_lifecycle),

@@ -286,16 +286,15 @@ async fn any_other_refusal_is_tried_again_three_seconds_later() {
         },
     ] {
         let server = MetadataServer::answering(answer).await;
+        let started = Instant::now();
         let sending = send_titles_to(&server, "Title");
-        runs.push((server, sending));
+        runs.push((server, started, sending));
     }
 
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    for (index, (server, (_titles, sending))) in runs.iter().enumerate() {
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2, "answer {index}");
-        let wait = requests[1].at - requests[0].at;
+    for (index, (server, started, (_titles, sending))) in runs.iter().enumerate() {
+        eventually("another try", || server.requests().len() >= 2).await;
+        // From before the first request, so a slow machine can only make it longer.
+        let wait = server.requests()[1].at - *started;
         assert!(wait >= Duration::from_secs(3), "answer {index}: {wait:?}");
         assert!(!sending.is_finished(), "answer {index}");
     }

@@ -247,7 +247,7 @@ async fn stream_with(
         // Also while there is no connection: the title belongs to the sound that goes out later.
         let stream_starter = reader.stream_starter();
         return next_to(
-            send_titles_in_stream(&stream_starter, &mut titles.clone()),
+            send_titles_in_stream(stream, &stream_starter, &mut titles.clone()),
             keep_connected(stream, connect, reader, on_status),
         )
         .await;

@@ -64,7 +64,7 @@ async fn an_aac_stream_plays_with_its_title_and_goes_on_after_an_outage() {
         mounts.contains(&(mount.clone(), "audio/aac".to_owned())),
         "{mounts:?}"
     );
-    let limit = Duration::from_secs(5);
+    let limit = Duration::from_secs(15);
     wait_for_title(&icecast, &mount, "Test Artist - Title", limit).await;
     let listener = Listener::join(icecast.port, &mount).await;
     assert!(

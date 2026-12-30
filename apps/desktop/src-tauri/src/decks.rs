@@ -648,8 +648,10 @@ pub(crate) mod tests {
         rig.decks.deck("deck-b").unwrap().stop_song();
         shows("");
 
-        a.fade_out(Duration::from_secs(1));
+        // Longer than the song, so its title is there for as long as this takes to see it.
+        a.fade_out(Duration::from_secs(60));
         shows("The Artist - From The Library");
+        a.eject();
         shows("");
     }
 

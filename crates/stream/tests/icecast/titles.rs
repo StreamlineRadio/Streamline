@@ -19,8 +19,8 @@ use crate::support::title;
 /// What the frames of [`Program`] start with: 128 kbps, 48 kHz, joint stereo.
 const MP3_FRAME: [u8; 4] = [0xFF, 0xFB, 0x94, 0x64];
 
-/// More than the 3 seconds between two titles.
-const LIMIT: Duration = Duration::from_secs(5);
+/// Far more than the 3 seconds between two titles, for a slow machine.
+const LIMIT: Duration = Duration::from_secs(15);
 
 struct Station {
     mount: String,

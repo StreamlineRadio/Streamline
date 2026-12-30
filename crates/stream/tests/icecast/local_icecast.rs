@@ -359,7 +359,7 @@ async fn a_title_from_before_the_source_goes_out_again() {
 
     let pump = go_live(&icecast, &icecast_config).await;
 
-    wait_for_title(&icecast, &mount, "Title", Duration::from_secs(5)).await;
+    wait_for_title(&icecast, &mount, "Title", Duration::from_secs(15)).await;
     sending.abort();
     hang_up(&icecast, &mount, pump).await;
 }

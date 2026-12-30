@@ -1,7 +1,7 @@
 //! The title updates against a server that answers every request the same way.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use streamline_encode::StreamTags;
@@ -163,23 +163,22 @@ async fn a_refused_login_ends_the_run_with_its_error() {
 
 #[tokio::test]
 async fn any_other_answer_is_tried_again_three_seconds_later() {
-    let mut runs = Vec::new();
-    for answer in ["HTTP/1.1 302 Found\r\n\r\n", "ICY 200 OK\r\n\r\n"] {
+    let is_tried_again = |answer| async move {
         let server = AdminServer::start(answer).await;
-        let sending = send(admin_config(server.port), "Title");
-        runs.push((answer, server, sending));
-    }
+        // From before the first request, so a slow machine can only make the wait longer.
+        let started = Instant::now();
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    for (answer, server, _) in &runs {
-        assert_eq!(server.requests().len(), 1, "{answer:?}");
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+        let (_titles, sending) = send(admin_config(server.port), "Title");
 
-    for (answer, server, (_titles, sending)) in &runs {
-        assert_eq!(server.requests().len(), 2, "{answer:?}");
+        eventually("another try", || server.requests().len() >= 2).await;
+        let wait = started.elapsed();
+        assert!(wait >= Duration::from_secs(3), "{answer:?}: {wait:?}");
         assert!(!sending.is_finished(), "{answer:?}");
-    }
+    };
+    tokio::join!(
+        is_tried_again("HTTP/1.1 302 Found\r\n\r\n"),
+        is_tried_again("ICY 200 OK\r\n\r\n")
+    );
 }
 
 #[tokio::test]

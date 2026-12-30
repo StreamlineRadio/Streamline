@@ -25,7 +25,7 @@
 		notFound: m.local_output_pick_not_found,
 		unsupported: m.local_output_pick_unsupported,
 		failed: m.local_output_pick_failed,
-		notSaved: m.local_output_pick_not_saved
+		tooManyDevices: m.local_output_pick_too_many
 	};
 
 	/**
@@ -52,9 +52,11 @@
 				? pickFailureText[pickFailure]()
 				: output.status === 'missing'
 					? m.local_output_status_missing()
-					: output.status === 'none'
-						? m.local_output_status_none()
-						: ''
+					: output.status === 'open'
+						? ''
+						: devices.length > 0
+							? m.local_output_status_pick()
+							: m.local_output_status_none()
 	);
 	const volume = $derived(output?.volume ?? 1);
 	const volumeLabel = $derived(

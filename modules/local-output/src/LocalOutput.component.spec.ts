@@ -96,6 +96,14 @@ describe('LocalOutput', () => {
 		expect(status()).toHaveTextContent('No output device. The stream keeps going.');
 	});
 
+	it('asks for a device while the window has none', () => {
+		renderOutput({ deviceId: null, deviceName: null, status: 'none', volume: 1 });
+
+		expect(optionLabels()).toEqual(['No output device', 'Speakers (default)', 'Headphones']);
+		expect(select()).toBeEnabled();
+		expect(status()).toHaveTextContent('Pick a device to play on. The stream keeps going.');
+	});
+
 	it('has nothing to pick or turn without an audio engine', () => {
 		renderOutput(undefined, { devices: [] });
 

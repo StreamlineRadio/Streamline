@@ -4,8 +4,8 @@
 //! backend error. As on PipeWire, a stream that closes reports that its device is gone.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,16 @@ use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 
 pub const DEVICE_THREAD: &str = "silent-device";
 const CALLBACKS_PER_ERROR: usize = 10;
+
+/// The devices that don't call back for now.
+static STANDING_STILL: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// The device stops calling back without a word, as an unplugged one does on PipeWire, or goes on.
+pub fn stand_still(name: &'static str, stands_still: bool) {
+    let mut names = STANDING_STILL.lock().unwrap();
+    names.retain(|other| *other != name);
+    names.extend(stands_still.then_some(name));
+}
 
 /// A device with this name.
 pub fn silent_device(name: &'static str) -> cpal::Device {
@@ -44,7 +54,7 @@ pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
 }
 
 /// A device that takes this many frames at once, whatever it is asked.
-pub(crate) fn silent_device_of(name: &'static str, frames: usize) -> cpal::Device {
+pub fn silent_device_of(name: &'static str, frames: usize) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: HostId::Custom,
         name,
@@ -69,7 +79,7 @@ pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) 
 }
 
 /// A microphone at 48 kHz that brings this many frames at once, whatever it is asked.
-pub(crate) fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
+pub fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: HostId::Custom,
         name,
@@ -81,7 +91,7 @@ pub(crate) fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
 }
 
 /// A microphone that is unplugged while its stream opens. Its host is the one of `leave`.
-pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
+pub fn microphone_that_leaves(name: &'static str) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: cpal::ALL_HOSTS[0],
         name,
@@ -93,7 +103,7 @@ pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
 }
 
 /// The first host has no device any more.
-pub(crate) fn leave() {
+pub fn leave() {
     let listing = Listing {
         host: cpal::ALL_HOSTS[0],
         present: Vec::new(),
@@ -266,6 +276,7 @@ impl SilentDevice {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
         let asks_for_realtime = self.host == HostId::Custom;
+        let name = self.name;
         let thread = thread::Builder::new()
             .name(DEVICE_THREAD.into())
             .spawn(move || {
@@ -276,6 +287,10 @@ impl SilentDevice {
                 for count in 1.. {
                     if !thread_running.load(Ordering::Relaxed) {
                         return error_callback(ErrorKind::DeviceNotAvailable.into());
+                    }
+                    if STANDING_STILL.lock().unwrap().contains(&name) {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
                     }
                     callback();
                     if count % CALLBACKS_PER_ERROR == 0 {

@@ -460,6 +460,32 @@ describe('App', () => {
 			);
 		});
 
+		it('warns about a Local Output window only while no other one plays on its device', async () => {
+			const module = 'streamline.local-output';
+			const plays = (instance: string, deviceName: string) =>
+				entry(instance, 'local-output', {
+					deviceId: `host:${deviceName}`,
+					deviceName,
+					status: 'open',
+					volume: 1
+				});
+			await open(
+				['a', 'b', 'c'].map((id) => ({ ...window(id, module), title: id.toUpperCase() })),
+				plays('a', 'Speakers'),
+				plays('b', 'Headphones'),
+				plays('c', 'Headphones')
+			);
+
+			const alone = await askToClose('Local Output: A');
+			expect(within(alone).getByRole('alert')).toHaveTextContent(
+				'This is the only window that plays on Speakers. If you close it, the sound there stops.'
+			);
+			await fireEvent.click(within(alone).getByRole('button', { name: 'Cancel' }));
+
+			const shares = await askToClose('Local Output: B');
+			expect(within(shares).getByRole('alert').textContent).toBe('');
+		});
+
 		it.each([
 			[true, 1],
 			[false, 0]
@@ -541,7 +567,7 @@ describe('App', () => {
 			expect(within(second).getByText('Main stream')).toBeInTheDocument();
 		});
 
-		it('show the devices of the host in every Local Output window', async () => {
+		it('show an output of their own in every Local Output window', async () => {
 			layoutActive.mockResolvedValue({
 				...deckLayout,
 				instances: [
@@ -560,16 +586,16 @@ describe('App', () => {
 					epoch: 1,
 					seq: 1,
 					entries: [
-						{
-							instance: 'local-output',
+						...['Speakers', 'Headphones'].map((deviceName, index) => ({
+							instance: ['output-a', 'output-b'][index],
 							interface: 'streamline:local-output@1',
 							state: {
-								deviceId: 'pipewire:speakers',
-								deviceName: 'Speakers',
+								deviceId: `pipewire:${deviceName.toLowerCase()}`,
+								deviceName,
 								status: 'open',
 								volume: 1
 							}
-						},
+						})),
 						{
 							instance: 'audio-devices',
 							interface: 'streamline:audio-devices@1',
@@ -585,11 +611,12 @@ describe('App', () => {
 				}
 			]);
 
-			for (const moduleWindow of [first, second]) {
+			for (const [moduleWindow, deviceId] of [
+				[first, 'pipewire:speakers'],
+				[second, 'pipewire:headphones']
+			] as const) {
 				await vi.waitFor(() =>
-					expect(
-						within(moduleWindow).getByRole('combobox').querySelectorAll('option')
-					).toHaveLength(2)
+					expect(within(moduleWindow).getByRole('combobox')).toHaveValue(deviceId)
 				);
 			}
 		});

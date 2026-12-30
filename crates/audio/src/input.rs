@@ -730,7 +730,7 @@ mod tests {
     fn only_a_microphone_that_brings_a_lot_at_once_gets_a_larger_ring() {
         for (name, frames, ring_frames) in [
             ("brings a block", 256, RING_FRAMES),
-            ("brings a lot", 8_192, 8_192 + 18 * 256),
+            ("brings a lot", 8_192, 2 * 8_192 + 18 * 256),
         ] {
             let (_input, mut reader) = open(microphone_of(name, frames)).unwrap();
 

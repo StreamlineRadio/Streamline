@@ -1,4 +1,4 @@
-//! What puts the sound on air: the audio engine with its players and taps, the Local Output it
+//! What puts the sound on air: the audio engine with its players and taps, the Local Outputs it
 //! plays on, and the encoders with their streams. Nothing here knows Tauri: the app wraps the
 //! services in commands, and the plugin host can offer the same ones to plugins.
 
@@ -6,6 +6,7 @@ pub mod audio;
 pub mod clock;
 pub mod encoders;
 pub mod local_output;
+pub mod outputs;
 #[cfg(debug_assertions)]
 pub mod slow_sink;
 #[cfg(any(test, feature = "test-hooks"))]

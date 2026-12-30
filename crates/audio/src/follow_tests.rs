@@ -495,6 +495,56 @@ fn speakers_that_are_100_ppm_off_stay_in_step_for_30_minutes() {
 }
 
 #[test]
+fn two_speakers_stay_in_sync_for_30_minutes_whichever_is_the_clock() {
+    /// 0.1 % of what the ring of a device had when this was asked for: 0.17 ms.
+    const ALLOWED: f64 = 8.192;
+    const BLOCKS_PER_SECOND: usize = SAMPLE_RATE as usize / BLOCK_FRAMES;
+    only_count();
+    for clock in [Some(0), None] {
+        let mut studio = Studio::new();
+        for (ppm, frames) in [(100.0, 1_024), (-100.0, 256)] {
+            studio.add_speaker(Timing::new(ppm, frames).with_jitter(1.0));
+        }
+        if let Some(clock) = clock {
+            studio.choose_speaker(clock);
+        }
+        studio.run(60.0);
+        let mut offsets = Vec::new();
+
+        studio.run_and_look(30.0 * 60.0, |studio| {
+            let reserves = [studio.reserve(0), studio.reserve(1)];
+            if let [Some(first), Some(second)] = reserves {
+                offsets.push(first - second);
+            }
+        });
+
+        let seconds: Vec<f64> = offsets
+            .as_chunks::<BLOCKS_PER_SECOND>()
+            .0
+            .iter()
+            .map(|second| average(second))
+            .collect();
+        let furthest = seconds
+            .iter()
+            .map(|offset| (offset - seconds[0]).abs())
+            .fold(0.0, f64::max);
+        println!(
+            "clock {clock:?}: {:.1} frames apart at the start, {:.1} at the end, never more than {furthest:.1} from the start",
+            seconds[0],
+            seconds[seconds.len() - 1],
+        );
+        assert!(furthest < 2.0 * ALLOWED, "{furthest} frames");
+        assert_eq!(studio.underruns(), 0);
+        assert!(
+            studio
+                .speakers
+                .iter()
+                .all(|speaker| speaker.thrown_away() == 0)
+        );
+    }
+}
+
+#[test]
 fn a_speaker_of_any_speed_plays_the_whole_sine_without_side_tones() {
     for (ppm, frames, jitter) in [
         (0.0, 256, 0.0),
@@ -715,6 +765,45 @@ fn a_speaker_that_takes_a_lot_at_once_has_room_for_it() {
 }
 
 #[test]
+fn a_clock_that_takes_a_lot_at_once_leaves_the_other_devices_whole() {
+    for clock_frames in [2_048, 4_096, 8_192] {
+        let mut studio = Studio::new();
+        let clock = studio.add_speaker(Timing::new(100.0, clock_frames).with_jitter(1.0));
+        for frames in [256, 2_048, 8_192] {
+            studio.add_speaker(Timing::new(-100.0, frames).with_jitter(1.0));
+        }
+        for (sample_rate, frames) in [(48_000, 256), (48_000, 8_192), (96_000, 512)] {
+            let timing = Timing::new(-100.0, frames).with_jitter(1.0);
+            studio.add_microphone(2, sample_rate, timing);
+        }
+        studio.choose_speaker(clock);
+        studio.run(2.0);
+        studio.forget();
+        let underruns = studio.underruns();
+
+        studio.run(60.0);
+
+        for speaker in &studio.speakers {
+            println!(
+                "a clock of {clock_frames}, a speaker of {}: {} silent frames, thrown away {} times",
+                speaker.timing.frames,
+                speaker.ear.silent_frames,
+                speaker.thrown_away()
+            );
+        }
+        for speaker in &studio.speakers {
+            speaker.ear.assert_whole();
+            assert_eq!(speaker.thrown_away(), 0);
+        }
+        assert_eq!(studio.underruns(), underruns);
+        for microphone in &studio.microphones {
+            microphone.ear.assert_whole();
+            assert_eq!(microphone.troubles, []);
+        }
+    }
+}
+
+#[test]
 fn a_microphone_that_brings_a_lot_at_once_has_room_for_it() {
     for (sample_rate, frames) in [(48_000, 8_192), (44_100, 8_192), (96_000, 16_384)] {
         let mut studio = Studio::new();
@@ -878,7 +967,8 @@ fn real_device_follows_an_engine_of_another_speed() {
     let mut engine = Engine::start_without_output_ring(constant_graph(0.0), timer, levels).unwrap();
     let clock = ClockState::new();
     let mut sink = engine
-        .output_sink(Backend::Device, Arc::clone(&clock))
+        .output_sinks()
+        .take(Backend::Device, Arc::clone(&clock))
         .unwrap();
     let mut input = engine.input();
 

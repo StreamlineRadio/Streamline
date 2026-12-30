@@ -7,18 +7,20 @@
 //! |---|---|
 //! | Deck | the decks stop, with a ramp, and there are none |
 //! | Encoders | every stream stops, and none starts |
-//! | Local Output | this computer plays nothing, the streams go on |
+//! | Local Output | its devices close, so this computer plays nothing, and the streams go on |
 //! | Library | only its windows go, the library itself is part of the app |
 //!
-//! This computer also plays nothing while the layout has no Local Output window.
+//! Each Local Output window plays on a device of its own choice, so this computer also plays nothing
+//! while the layout has no such window.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::outputs::{OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
-    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layouts,
+    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts,
 };
 use streamline_core::onair::OnAir;
 use streamline_core::quit::SHOWN_WITHIN;
@@ -42,8 +44,8 @@ pub struct ModuleSwitches {
     on_air: Arc<OnAir>,
     dialogs: Arc<Dialogs>,
     layouts: Layouts,
-    /// Held while the Local Output goes on or off, so what came last counts.
-    output: StdMutex<()>,
+    /// Held while the Local Outputs follow the layout, so what came last counts.
+    following_outputs: StdMutex<()>,
     /// Held for a whole change, the question too. So there is one question at a time, and the
     /// change that came last is the last one done.
     changing: Mutex<()>,
@@ -68,7 +70,7 @@ impl ModuleSwitches {
             on_air,
             dialogs,
             layouts,
-            output: StdMutex::new(()),
+            following_outputs: StdMutex::new(()),
             changing: Mutex::new(()),
         };
         for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
@@ -111,9 +113,8 @@ impl ModuleSwitches {
     async fn may_turn_off(&self, module_id: &str) -> bool {
         let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
         let would_go_silent = || {
-            self.audio_engine.as_ref().is_some_and(|audio_engine| {
-                audio_engine.is_output_enabled() && audio_engine.may_have_open_output()
-            })
+            let audio_engine = self.audio_engine.as_ref();
+            audio_engine.is_some_and(|audio_engine| audio_engine.outputs().may_play())
         };
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
@@ -145,7 +146,7 @@ impl ModuleSwitches {
                 }
             }
             ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
-            LOCAL_OUTPUT_MODULE_ID => self.update_output(),
+            LOCAL_OUTPUT_MODULE_ID => self.follow_outputs(),
             _ => {}
         }
     }
@@ -158,23 +159,36 @@ impl ModuleSwitches {
         if let Some(decks) = &self.decks {
             decks.follow();
         }
-        self.update_output();
+        self.follow_outputs();
     }
 
-    /// This computer plays while the Local Output is on and has a window.
-    fn update_output(&self) {
+    /// Plays in the Local Output windows of the active layout while the module is on. It blocks while
+    /// devices open.
+    fn follow_outputs(&self) {
         let Some(audio_engine) = &self.audio_engine else {
             return;
         };
-        let _output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        let layout = self.layouts.active();
-        let has_window = layout.is_some_and(|layout| {
-            let mut windows = layout.instances.iter();
-            windows.any(|window| window.module_id == LOCAL_OUTPUT_MODULE_ID)
-        });
+        let following = self.following_outputs.lock();
+        let _following = following.unwrap_or_else(PoisonError::into_inner);
+        let is_on = self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID);
+        let layout = self.layouts.active().filter(|_| is_on);
         audio_engine
-            .set_output_enabled(has_window && self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID));
+            .outputs()
+            .follow(output_windows(layout.as_ref()));
     }
+}
+
+/// The Local Output windows of a layout, in its order.
+pub fn output_windows(layout: Option<&Layout>) -> Vec<OutputWindow> {
+    let instances = layout.map(|layout| layout.instances.as_slice());
+    let instances = instances.unwrap_or_default().iter();
+    instances
+        .filter(|instance| instance.module_id == LOCAL_OUTPUT_MODULE_ID)
+        .map(|instance| OutputWindow {
+            id: instance.id.clone(),
+            settings: OutputSettings::from_json(&instance.settings_json),
+        })
+        .collect()
 }
 
 /// Has the modules go by the windows of the active layout.
@@ -238,6 +252,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_broadcast::local_output;
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
@@ -383,9 +398,10 @@ pub(crate) mod tests {
             })
         }
 
-        fn plays_here(&self) -> bool {
-            let audio_engine = self.host.audio_engine.as_ref().unwrap();
-            audio_engine.is_output_enabled()
+        /// Whether the output of this Local Output window is there.
+        fn has_output(&self, window_id: &str) -> bool {
+            let store = &self.host.store;
+            !test_host::snapshot_entry(store, window_id, local_output::INTERFACE).is_null()
         }
 
         fn add_window(&self, module_id: &str) -> String {
@@ -546,11 +562,13 @@ pub(crate) mod tests {
         assert_eq!(off(), json!(true), "no device is open");
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
-        audio_engine.open_fake_device("speakers").unwrap();
+        let plays = || audio_engine.outputs().open_fake_device("speakers").unwrap();
+        plays();
         fixture.remove_window(&window);
         assert_eq!(off(), json!(true), "it is silent without a window");
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        plays();
 
         let kept = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, CANCEL);
         assert_eq!(kept, json!(false));
@@ -564,26 +582,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn this_computer_plays_while_there_is_a_local_output_window_and_the_module_is_on() {
+    fn an_output_comes_and_goes_with_its_window_and_with_the_module() {
         let fixture = Fixture::new();
-        assert!(!fixture.plays_here());
-
         let first = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
         let second = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
-        assert!(fixture.plays_here());
+        let are_there = || [&first, &second].map(|window| fixture.has_output(window));
+        assert_eq!(are_there(), [true, true]);
+
         fixture.remove_window(&first);
-        assert!(fixture.plays_here());
+        assert_eq!(are_there(), [false, true]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
-        assert!(!fixture.plays_here());
+        assert_eq!(are_there(), [false, false]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
-        assert!(fixture.plays_here());
-
-        fixture.remove_window(&second);
-
-        assert!(!fixture.plays_here());
-        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
-        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
-        assert!(!fixture.plays_here());
+        assert_eq!(are_there(), [false, true]);
     }
 
     #[test]

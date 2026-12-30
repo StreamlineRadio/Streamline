@@ -45,7 +45,9 @@ pub async fn settings_set(
         }),
         SettingKey::AudioClock => {
             settings.set(key, value)?;
-            audio_engine.map_or(Ok(()), |audio_engine| audio_engine.pick_clock(&settings))
+            audio_engine.map_or(Ok(()), |audio_engine| {
+                audio_engine.outputs().pick_clock(&settings)
+            })
         }
         _ => settings.set(key, value),
     })
@@ -239,7 +241,7 @@ mod tests {
         assert_eq!(host, json!("pulseaudio"));
         let audio_engine = window.state::<Option<Arc<AudioEngine>>>();
         assert_eq!(
-            audio_engine.as_ref().unwrap().host(),
+            audio_engine.as_ref().unwrap().outputs().host(),
             Some(AudioHost::PulseAudio)
         );
     }

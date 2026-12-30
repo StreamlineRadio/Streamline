@@ -58,7 +58,13 @@ describe('readOutputDevices', () => {
 
 describe('readPickFailure', () => {
 	it('reads the kind of the error the host gave', () => {
-		for (const kind of ['noEngine', 'notFound', 'unsupported', 'failed', 'notSaved'] as const) {
+		for (const kind of [
+			'noEngine',
+			'notFound',
+			'unsupported',
+			'failed',
+			'tooManyDevices'
+		] as const) {
 			expect(readPickFailure({ kind, message: 'why' })).toBe(kind);
 		}
 	});

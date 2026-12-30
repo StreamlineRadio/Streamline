@@ -18,7 +18,7 @@ fn every_built_in_module_has_a_reserved_id_and_a_window() {
         (DECK, "streamline.deck", false),
         (LIBRARY, "streamline.library", true),
         (ENCODERS, "streamline.encoders", true),
-        (LOCAL_OUTPUT, "streamline.local-output", true),
+        (LOCAL_OUTPUT, "streamline.local-output", false),
     ] {
         let manifest = read(text);
 

@@ -50,8 +50,9 @@ impl Rig {
         let (output, device) = block_ring(64);
         let clock = ClockState::new();
         let playhead = player.playhead(Arc::clone(&clock));
+        let shown = playhead.clone();
         let (fan_out, levels) =
-            FanOut::start(playhead_publisher(store, "deck-a", playhead.clone())).unwrap();
+            FanOut::start(playhead_publisher(store, "deck-a", move || shown.clone())).unwrap();
         let engine = Engine::start(
             builder.compile(bus.output).unwrap(),
             Backend::Null.clock(clock),

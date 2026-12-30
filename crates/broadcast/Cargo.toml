@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 tracing = "0.1"
 
 [dev-dependencies]
+streamline-audio = { path = "../audio", features = ["test-hooks"] }
 streamline-media = { path = "../media" }
 streamline-stream = { path = "../stream", features = ["test-disk"] }
 streamline-test-ffmpeg = { path = "../../dev/test-ffmpeg" }

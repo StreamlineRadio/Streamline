@@ -1,6 +1,7 @@
-//! The clock that the user picked in `audio.clock`: the automatic choice, which is the device of the
-//! Local Output, the timer, or any device that is open. While the picked device isn't there, the
-//! timer paces the engine, and the setting keeps the pick.
+//! The clock that the user picked in `audio.clock`: the automatic choice, the timer, or any device that
+//! is open. Automatic is the device of the first Local Output in the layout, and of the next one while
+//! that has none that plays. While a picked device isn't there, the timer paces the engine, and the
+//! setting keeps the pick.
 //!
 //! The devices to pick from are the `audio-clock` instance of `streamline:audio-clock@1`.
 
@@ -22,7 +23,8 @@ pub(crate) struct ClockPicker {
     choice: ClockChoice,
     /// The value of `audio.clock`.
     setting: String,
-    local_output: Arc<ClockState>,
+    /// Of the devices that the Local Outputs play on, in the order of the layout.
+    outputs: Vec<Arc<ClockState>>,
     /// No device ever attaches to this one, so the engine runs on the timer.
     timer: Arc<ClockState>,
     offered: Vec<OfferedDevice>,
@@ -38,13 +40,8 @@ struct OfferedDevice {
 }
 
 impl ClockPicker {
-    /// Registers the interface. The engine has the clock of the Local Output, and keeps it until
-    /// `pick`.
-    pub(crate) fn new(
-        store: Arc<Store>,
-        choice: ClockChoice,
-        local_output: Arc<ClockState>,
-    ) -> Self {
+    /// Registers the interface. The engine started with the clock `timer`, which no device has.
+    pub(crate) fn new(store: Arc<Store>, choice: ClockChoice, timer: Arc<ClockState>) -> Self {
         store.register_interface(
             INTERFACE,
             InterfaceSchema::new().field("devices", FieldType::Json),
@@ -53,8 +50,8 @@ impl ClockPicker {
             store,
             choice,
             setting: AUTOMATIC_CLOCK.to_owned(),
-            local_output,
-            timer: ClockState::new(),
+            outputs: Vec::new(),
+            timer,
             offered: Vec::new(),
         };
         picker.publish();
@@ -67,17 +64,49 @@ impl ClockPicker {
         self.follow(open_devices);
     }
 
+    /// The Local Outputs play on other devices now.
+    pub(crate) fn set_outputs(&mut self, outputs: Vec<Arc<ClockState>>) {
+        self.outputs = outputs;
+        if self.setting == AUTOMATIC_CLOCK {
+            let clock = Arc::clone(self.first_output());
+            self.choice.choose(&clock);
+        }
+    }
+
+    /// A Local Output is about to play on this device, as one of `outputs`. When it is to pace the
+    /// engine, it does so from its first block.
+    pub(crate) fn output_opens(
+        &mut self,
+        device_id: &str,
+        clock: &Arc<ClockState>,
+        outputs: Vec<Arc<ClockState>>,
+    ) {
+        self.set_outputs(outputs);
+        if self.setting == device_id {
+            self.choice.choose(clock);
+        }
+    }
+
+    /// The clock of the first Local Output with a device that plays. While none of them plays, that of
+    /// the first one, since it can call back again.
+    pub(crate) fn first_output(&self) -> &Arc<ClockState> {
+        let mut outputs = self.outputs.iter();
+        let playing = outputs.find(|clock| !clock.is_lost());
+        playing.or(self.outputs.first()).unwrap_or(&self.timer)
+    }
+
     /// Follows the devices that are open now. One that opens while it is the pick paces the engine
     /// from then on, also on air.
     pub(crate) fn follow(&mut self, open_devices: &[ClockDevice]) {
         let picked = open_devices.iter().find(|open| open.id == self.setting);
         let clock = match (self.setting.as_str(), picked) {
-            (AUTOMATIC_CLOCK, _) => &self.local_output,
+            (AUTOMATIC_CLOCK, _) => self.first_output(),
             (_, Some(picked)) => &picked.clock,
             // The timer was picked, or a device that isn't open.
             _ => &self.timer,
         };
-        self.choice.choose(clock);
+        let clock = Arc::clone(clock);
+        self.choice.choose(&clock);
 
         let offered = self.offer(open_devices);
         if offered != self.offered {
@@ -117,6 +146,11 @@ impl ClockPicker {
         self.choice.chosen().source()
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn chosen(&self) -> &Arc<ClockState> {
+        self.choice.chosen()
+    }
+
     fn publish(&self) {
         let devices = self.offered.iter().map(|device| {
             json!({
@@ -142,8 +176,8 @@ mod tests {
     use super::*;
     use crate::test_host::snapshot_entry;
 
-    /// An engine clock with the picker, and the devices that are open. The first is of the Local
-    /// Output.
+    /// An engine clock with the picker, and the devices that are open. The Local Outputs play on the
+    /// first two.
     struct Desk {
         store: Arc<Store>,
         engine_clock: EngineClock,
@@ -163,27 +197,31 @@ mod tests {
     impl Desk {
         fn new() -> Self {
             let store = Arc::new(Store::new(1));
-            let local_output = ClockState::new();
-            let engine_clock = EngineClock::new(Arc::clone(&local_output));
-            let picker = ClockPicker::new(
-                Arc::clone(&store),
-                engine_clock.choice(),
-                Arc::clone(&local_output),
-            );
+            let timer = ClockState::new();
+            let engine_clock = EngineClock::new(Arc::clone(&timer));
+            let picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
             let mut desk = Self {
                 store,
                 engine_clock,
                 picker,
-                open: vec![device("speakers", &local_output)],
+                open: ["speakers", "headphones", "microphone"]
+                    .map(|name| device(name, &ClockState::new()))
+                    .into(),
             };
-            for name in ["headphones", "microphone"] {
-                desk.open.push(device(name, &ClockState::new()));
-            }
             for open in &desk.open {
                 open.clock.attach();
             }
+            desk.play_on(&[0, 1]);
             desk.picker.follow(&desk.open);
             desk
+        }
+
+        /// The Local Outputs play on these of the open devices.
+        fn play_on(&mut self, indexes: &[usize]) {
+            let clocks = indexes
+                .iter()
+                .map(|index| Arc::clone(&self.open[*index].clock));
+            self.picker.set_outputs(clocks.collect());
         }
 
         fn pick(&mut self, setting: &str) {
@@ -239,6 +277,44 @@ mod tests {
             desk.pick(setting);
             assert_eq!(desk.clock_after_a_while(), clock, "{setting}");
         }
+    }
+
+    #[test]
+    fn automatic_is_the_first_output_that_plays() {
+        let mut desk = Desk::new();
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"));
+
+        desk.open[0].clock.lose();
+        desk.picker.follow(&desk.open);
+        assert_eq!(desk.clock_after_a_while(), Some("headphones"));
+        desk.open[0].clock.attach();
+        desk.picker.follow(&desk.open);
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"), "it is back");
+
+        desk.play_on(&[1, 0]);
+        assert_eq!(desk.clock_after_a_while(), Some("headphones"));
+        desk.play_on(&[0]);
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"));
+        desk.play_on(&[]);
+        assert_eq!(desk.clock_after_a_while(), None, "nothing plays here");
+    }
+
+    #[test]
+    fn an_output_that_opens_paces_the_engine_at_once_only_when_it_is_to() {
+        let mut desk = Desk::new();
+        let opens = |desk: &mut Desk, id| {
+            let clock = ClockState::new();
+            let mut outputs = desk.picker.outputs.clone();
+            outputs.push(Arc::clone(&clock));
+            desk.picker.output_opens(id, &clock, outputs);
+            Arc::ptr_eq(desk.picker.choice.chosen(), &clock)
+        };
+
+        assert!(!opens(&mut desk, "host:monitor"), "it is not the first");
+        desk.pick("host:monitor");
+        assert!(opens(&mut desk, "host:monitor"));
+        desk.pick(TIMER_CLOCK);
+        assert!(!opens(&mut desk, "host:monitor"));
     }
 
     #[test]

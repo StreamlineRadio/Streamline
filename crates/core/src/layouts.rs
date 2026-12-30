@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use specta::Type;
 use specta_typescript::Number;
 use streamline_db::{Connection, Writer};
@@ -510,6 +510,19 @@ impl Layouts {
     pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) {
         self.change(&mut lock(&self.inner.state), |layout| {
             patch.apply(layout.instance_mut(instance_id)?);
+            Some(())
+        });
+    }
+
+    /// Changes the settings of one module window of the active layout, for what the host keeps there,
+    /// and schedules a save. Does nothing when there is no such window. The layout is locked while
+    /// `change` runs, so the last value it reads is the one that stays.
+    pub fn change_settings(&self, instance_id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
+        self.change(&mut lock(&self.inner.state), |layout| {
+            let instance = layout.instance_mut(instance_id)?;
+            let mut settings = serde_json::from_str(&instance.settings_json).unwrap_or_default();
+            change(&mut settings);
+            instance.settings_json = Value::Object(settings).to_string();
             Some(())
         });
     }
@@ -1670,6 +1683,33 @@ mod tests {
             }
         );
         assert_eq!(active.instances[1], instance("other", "queue", "Queue"));
+    }
+
+    #[test]
+    fn changed_settings_leave_the_other_ones_alone_and_are_saved() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        for (settings_json, expected) in [
+            (
+                r#"{"volume":1,"other":"kept"}"#,
+                json!({"volume": 0.5, "other": "kept"}),
+            ),
+            ("not settings", json!({"volume": 0.5})),
+        ] {
+            let mut saved = layout("main", true);
+            saved.instances[0].settings_json = settings_json.to_owned();
+            layouts.save(saved).unwrap();
+
+            layouts.change_settings("main-deck", |settings| {
+                settings.insert("volume".to_owned(), json!(0.5));
+            });
+            layouts.change_settings("inst-99", |_| panic!("there is no such window"));
+            layouts.flush();
+
+            let (instances, _) = fixture.stored("main").unwrap();
+            let settings: Value = serde_json::from_str(&instances[0].settings_json).unwrap();
+            assert_eq!(settings, expected);
+        }
     }
 
     #[test]

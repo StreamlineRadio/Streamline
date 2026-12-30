@@ -43,7 +43,6 @@ pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
     audio::start(
         Ok(Backend::Null),
         AudioHost::Auto,
-        None,
         store,
         toasts,
         &Health::new(Arc::clone(store)),

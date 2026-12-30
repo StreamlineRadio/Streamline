@@ -150,8 +150,8 @@ pub struct ClockState {
     /// Set by tests that move time by hand, so the watchdog never depends on the scheduler.
     #[cfg(test)]
     manual_nanos: OnceLock<Arc<AtomicU64>>,
-    /// Whether this is the device that the engine clock is on or waits for. Only the render thread
-    /// sets it.
+    /// Whether this is the device that the engine clock is on or waits for, or changes over to at its
+    /// next block.
     is_chosen: AtomicBool,
     /// Whether the render thread plays on this device while another clock paces the engine.
     is_following: AtomicBool,
@@ -508,6 +508,10 @@ impl ClockChoice {
         if Arc::ptr_eq(&self.chosen, clock) {
             return;
         }
+        // Before the render thread takes it, so that a device that opens right after this never counts
+        // as one that follows.
+        self.chosen.set_chosen(false);
+        clock.set_chosen(true);
         self.chosen = Arc::clone(clock);
         self.kept.retain(|kept| Arc::strong_count(kept) > 1);
         self.kept.push(Arc::clone(clock));
@@ -589,8 +593,6 @@ impl EngineClock {
                 self.leave_device(now, 0);
             }
         }
-        self.state.set_chosen(false);
-        next.set_chosen(true);
         self.state = next;
         self.generation = self.state.generation();
         self.was_running = self.state.frames_consumed() > 0;
@@ -1183,5 +1185,16 @@ mod tests {
         }
 
         assert!(!state.is_lost());
+    }
+
+    #[test]
+    fn a_clock_counts_as_chosen_before_the_render_thread_has_taken_it() {
+        let [first, second] = [ClockState::new(), ClockState::new()];
+        let clock = EngineClock::new(Arc::clone(&first));
+
+        clock.choice().choose(&second);
+
+        assert!(second.is_chosen(), "a device on it would follow the first");
+        assert!(!first.is_chosen());
     }
 }

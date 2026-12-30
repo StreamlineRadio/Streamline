@@ -78,6 +78,13 @@ pub struct ParameterHandle {
     shared: Arc<SharedParameter>,
 }
 
+/// Handles are equal when they set the same parameter.
+impl PartialEq for ParameterHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
 impl ParameterHandle {
     pub fn new(initial: f32) -> Self {
         Self {

@@ -2,7 +2,8 @@
 	import { DECK_INTERFACE } from '@streamline/module-deck';
 	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
-	import { onDestroy, onMount } from 'svelte';
+	import { AUDIO_DEVICES_INTERFACE, LOCAL_OUTPUT_INTERFACE } from '@streamline/module-local-output';
+	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
 		commands,
@@ -14,7 +15,7 @@
 		type OpenDialog,
 		type OpenToast
 	} from './lib/bindings';
-	import { AUDIO_CLOCK_INTERFACE, type ClockDevice } from './lib/audio-clock';
+	import { AUDIO_CLOCK_INTERFACE, readClockDevices } from './lib/audio-clock';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
@@ -24,7 +25,6 @@
 	import { addableModules } from './modules/addable-modules';
 	import DeckWindow, { DECK_MODULE_ID } from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
-	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
@@ -46,8 +46,6 @@
 	const store = new HostStore();
 	// One of each, so that every window of the module shows the same.
 	const encodersState = new EncodersState(encodersHost(store));
-	const localOutputWindows = new LocalOutputWindows(store);
-	onDestroy(() => localOutputWindows.destroy());
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
 	);
@@ -55,7 +53,10 @@
 		(store.state('host', 'streamline:settings@1')?.['audio.clock'] ?? 'auto') as string
 	);
 	const clockDevices = $derived(
-		(store.state('audio-clock', AUDIO_CLOCK_INTERFACE)?.devices ?? []) as ClockDevice[]
+		readClockDevices(
+			store.state('audio-clock', AUDIO_CLOCK_INTERFACE),
+			store.state('audio-devices', AUDIO_DEVICES_INTERFACE)
+		)
 	);
 	const audioHost = $derived(
 		(store.state('host', 'streamline:settings@1')?.['audio.host'] ?? 'auto') as AudioHost
@@ -103,6 +104,19 @@
 		return windowTitle(moduleWindow, moduleSwitches?.[moduleId]?.name ?? missing?.name);
 	}
 
+	/** The device of an output closes with the last window that plays on it. */
+	function outputClosingNote(windowId: string): ClosingNote {
+		const { status, deviceId, deviceName } = store.state(windowId, LOCAL_OUTPUT_INTERFACE) ?? {};
+		const onTheDevice = store
+			.instances(LOCAL_OUTPUT_INTERFACE)
+			.filter((output) => output.status === 'open' && output.deviceId === deviceId);
+		return {
+			text: m.window_close_last_on_device({ device: String(deviceName) }),
+			applies: status === 'open' && onTheDevice.length === 1,
+			stops: true
+		};
+	}
+
 	function closingNote({ id, moduleId }: ModuleInstance, isLast: boolean): ClosingNote | undefined {
 		switch (moduleId) {
 			case DECK_MODULE_ID:
@@ -112,7 +126,9 @@
 					stops: true
 				};
 			case LOCAL_OUTPUT_MODULE_ID:
-				return { text: m.window_close_last_output(), applies: isLast, stops: true };
+				return isLast
+					? { text: m.window_close_last_output(), applies: true, stops: true }
+					: outputClosingNote(id);
 			case ENCODERS_MODULE_ID:
 				return {
 					text: m.window_close_on_air(),
@@ -196,7 +212,7 @@
 				{:else if moduleWindow.moduleId === DECK_MODULE_ID}
 					<DeckWindow deckId={moduleWindow.id} {store} {inFocus} {showToast} />
 				{:else if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
-					<LocalOutputWindow windows={localOutputWindows} />
+					<LocalOutputWindow windowId={moduleWindow.id} {store} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
 				{:else if isDebugBuild && moduleWindow.moduleId === TEST_SETTINGS_MODULE_ID}

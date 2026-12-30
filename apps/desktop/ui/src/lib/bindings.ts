@@ -144,12 +144,12 @@ export const commands = {
 	 */
 	windowDefaultsMerge: (moduleId: string, changesJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_merge", { moduleId, changesJson }, options),
 	/**
-	 * Plays the output on the device with this id, from the devices in the store, and makes it the clock.
-	 * The next start opens it again. When it doesn't open, the output stays as it was.
+	 * Plays a Local Output window on the device with this id, from the devices in the store. The next
+	 * start opens it again. When it doesn't open, the window plays on where it did.
 	 */
-	outputSelect: (deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { deviceId }, options),
-	/** Linear gain, from 0 to 1. Only the device gets it: the encoders don't. */
-	outputSetVolume: (volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { volume }, options),
+	outputSelect: (windowId: string, deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { windowId, deviceId }, options),
+	/** Linear gain, from 0 to 1, for what this window plays. The encoders don't get it. */
+	outputSetVolume: (windowId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { windowId, volume }, options),
 	/**
 	 * A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
 	 * `offset` on. With search text, the items that have every word of it in their title, artist,
@@ -1329,11 +1329,8 @@ export type OutputError =
 { kind: "unsupported" } | 
 /**  The device or the audio host failed. */
 { kind: "failed"; message: string } | 
-/**
- *  The output plays on the device, but the choice wasn't stored, so the next start doesn't
- *  open it.
- */
-{ kind: "notSaved"; message: string } | { kind: "invalid"; message: string };
+/**  The engine plays on as many devices as it can already. */
+{ kind: "tooManyDevices" } | { kind: "invalid"; message: string };
 
 export type PathProblem = 
 /**
@@ -1406,13 +1403,6 @@ export type SettingKey =
 "audio.bufferFrames" | 
 /**  The audio host on Linux, one of the [`AudioHost`] values. */
 "audio.host" | 
-/**
- *  The id of the device the Local Output plays on, as the user picked it. Unset until they
- *  pick one: the output then opens the default device of the audio host. Read-only here.
- */
-"audio.outputDevice" | 
-/**  The volume of the Local Output, as linear gain from 0 to 1. Read-only here. */
-"audio.outputVolume" | 
 /**
  *  `true` once the user opted in to the local file for stream passwords, `false` once they
  *  picked "Don't save". Unset until they're asked. Read-only here.

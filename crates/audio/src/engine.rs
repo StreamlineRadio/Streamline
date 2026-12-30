@@ -1,23 +1,22 @@
 //! The render thread: renders the graph one block ahead of the clock, on preallocated memory.
 
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_core::health::EngineReading;
 
-use crate::backend::Backend;
 use crate::block_ring::BlockWriter;
-use crate::clock::{ClockState, EnginePace};
+use crate::clock::EnginePace;
 use crate::collector::{Collector, retire_queue};
 use crate::graph::{Graph, GraphReceiver, GraphSender, swap_channel};
 use crate::input_port::InputPort;
 use crate::levels::LevelWriter;
 use crate::realtime::RealtimeThread;
 use crate::scheduler::{Scheduler, Timeline, timeline};
-use crate::sink::{OutputSink, SinkControl, SinkCounters, SinkFeed, sink_link};
+use crate::sink::{OutputSinks, SinkControl, SinkCounters, SinkFeed, sink_link};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
 
@@ -147,8 +146,7 @@ pub struct Engine {
     stats: Arc<EngineStats>,
     xruns: XrunCounters,
     pace: Arc<EnginePace>,
-    /// The ones that nobody else holds are free.
-    sinks: Vec<Arc<Mutex<SinkControl>>>,
+    sinks: OutputSinks,
     sink_counters: Arc<[Arc<SinkCounters>]>,
     /// Dropped in this order: nothing goes to the collector once the render thread has stopped.
     _render_thread: RealtimeThread,
@@ -223,28 +221,18 @@ impl Engine {
             graphs,
             scheduler: Some(scheduler),
             stats,
+            sinks: OutputSinks::new(Arc::clone(&pace), xruns.clone(), sinks),
             xruns,
             pace,
-            sinks: sinks
-                .into_iter()
-                .map(|sink| Arc::new(Mutex::new(sink)))
-                .collect(),
             sink_counters,
             _render_thread: render_thread,
             _collector: collector,
         })
     }
 
-    /// A local output: plays the engine's out on an output device. `backend` is the one the engine's
-    /// clock came from: on the null backend the sink opens no device. `clock` is for this sink alone.
-    /// The device paces the engine when that is the chosen clock, as the state is that the engine
-    /// started with, and keeps up with it otherwise. `None` when there are `MAX_OUTPUT_SINKS`. One
-    /// that is dropped makes room for another.
-    pub fn output_sink(&mut self, backend: Backend, clock: Arc<ClockState>) -> Option<OutputSink> {
-        let is_free = |sink: &&Arc<Mutex<SinkControl>>| Arc::strong_count(sink) == 1;
-        let control = Arc::clone(self.sinks.iter().find(is_free)?);
-        let pace = Arc::clone(&self.pace);
-        Some(OutputSink::new(backend, clock, pace, self.xruns(), control))
+    /// The local outputs: `MAX_OUTPUT_SINKS` sinks, each of which plays the engine's out on a device.
+    pub fn output_sinks(&self) -> OutputSinks {
+        self.sinks.clone()
     }
 
     /// An input: records from a device, as a source in the graph. There can be any number of them.
@@ -348,7 +336,7 @@ impl<C: Clock> Render<C> {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::clock::{ClockSource, EngineClock, LastCallback};
+    use crate::clock::{ClockSource, ClockState, EngineClock, LastCallback};
     use crate::crossfader::CrossfaderHandle;
     use crate::graph::{GraphBuilder, Node};
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};

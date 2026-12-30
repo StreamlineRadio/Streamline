@@ -1,9 +1,16 @@
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
 use crate::ENGINE_SAMPLE_RATE;
 
 const CHUNK_FRAMES: usize = 1_024;
+/// The filter works on blocks, and the shorter a block lasts, the more treble it takes away. This
+/// many frames is enough up to 48 kHz.
+const BLOCK_FRAMES: usize = 256;
+/// Above 48 kHz a block has this many frames for each time that 48 kHz goes into the rate, rounded
+/// up. With 288 the middle of a block is a whole frame at all the usual rates, so the sound stays
+/// in its place.
+const HIGH_RATE_BLOCK_FRAMES: usize = 288;
 
 /// 120 dB over full scale. The sums of the resampler stay far below what an `f32` can hold.
 const LOUDEST_SAMPLE: f32 = 1e6;
@@ -30,17 +37,29 @@ impl ToEngineFormat {
     }
 
     /// Takes audio in once there are `chunk_frames` frames of it, so a small chunk gives its sound
-    /// sooner. Below 256 the sound loses treble. A rate that has little in common with 48,000 comes
-    /// out in larger pieces than the chunk, of up to a second.
+    /// sooner. Below 256 the sound loses treble. Above 48 kHz a chunk has more frames, so that it
+    /// lasts about as long. A rate that has little in common with 48,000 comes out in larger pieces
+    /// than the chunk, of up to a second.
+    ///
+    /// A higher rate takes more memory, so the caller has to refuse one that no song has.
     pub fn in_chunks_of(chunk_frames: usize, sample_rate: u32) -> ToEngineFormat {
         if sample_rate == ENGINE_SAMPLE_RATE {
             return ToEngineFormat { resampler: None };
         }
-        let resampler = Fft::new(
+        let blocks = (chunk_frames / BLOCK_FRAMES).max(1);
+        let ratio = sample_rate.div_ceil(ENGINE_SAMPLE_RATE) as usize;
+        let chunk_frames = if ratio == 1 {
+            chunk_frames
+        } else {
+            blocks * ratio * HIGH_RATE_BLOCK_FRAMES
+        };
+        let resampler = Fft::new_custom(
             sample_rate as usize,
             ENGINE_SAMPLE_RATE as usize,
             chunk_frames,
+            blocks,
             2,
+            WindowFunction::BlackmanHarris2,
             FixedSync::Input,
         )
         .expect("both rates are above zero");
@@ -258,6 +277,82 @@ mod tests {
             .iter()
             .fold(0.0_f32, |peak, value| peak.max(value.abs()));
         assert!((0.49..0.51).contains(&peak), "peak {peak}");
+    }
+
+    /// The song has a tone in it, and so does what the engine gets, as loud and in the same place. A
+    /// tone that is too high for 48 kHz is gone, and doesn't come back as a lower one.
+    fn assert_keeps_its_treble(sample_rate: u32) {
+        let tones = [
+            1_000.0, 15_000.0, 18_000.0, 20_000.0, 22_000.0, 25_000.0, 28_000.0, 30_000.0, 40_000.0,
+        ];
+        for tone in tones {
+            for chunk_frames in [256, CHUNK_FRAMES] {
+                let mut converter = ToEngineFormat::in_chunks_of(chunk_frames, sample_rate);
+                let mut heard = Vec::new();
+                converter.push(&exact_sine(sample_rate, tone), 2, &mut heard);
+                converter.finish(&mut heard);
+
+                let expected = exact_sine(ENGINE_SAMPLE_RATE, tone);
+                assert_eq!(heard.len(), expected.len());
+                for sample in 2 * 2_000..2 * 7_600 {
+                    let expected = if tone < 24_000.0 {
+                        expected[sample]
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (heard[sample] - expected).abs() < 0.0005,
+                        "{tone} Hz in chunks of {chunk_frames}: {} in sample {sample}, not {expected}",
+                        heard[sample]
+                    );
+                }
+            }
+        }
+    }
+
+    /// 200 ms in stereo. The phase is an `f64`, since an `f32` is too coarse for the high tones.
+    fn exact_sine(sample_rate: u32, frequency: f64) -> Vec<f32> {
+        (0..sample_rate / 5)
+            .flat_map(|frame| {
+                let phase = f64::from(frame) * frequency / f64::from(sample_rate);
+                [((phase * std::f64::consts::TAU).sin() * 0.5) as f32; 2]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_song_of_64_khz_keeps_its_treble() {
+        assert_keeps_its_treble(64_000);
+    }
+
+    #[test]
+    fn a_song_of_88_2_khz_keeps_its_treble() {
+        assert_keeps_its_treble(88_200);
+    }
+
+    #[test]
+    fn a_song_of_96_khz_keeps_its_treble() {
+        assert_keeps_its_treble(96_000);
+    }
+
+    #[test]
+    fn a_song_of_176_4_khz_keeps_its_treble() {
+        assert_keeps_its_treble(176_400);
+    }
+
+    #[test]
+    fn a_song_of_192_khz_keeps_its_treble() {
+        assert_keeps_its_treble(192_000);
+    }
+
+    #[test]
+    fn a_song_of_352_8_khz_keeps_its_treble() {
+        assert_keeps_its_treble(352_800);
+    }
+
+    #[test]
+    fn a_song_of_384_khz_keeps_its_treble() {
+        assert_keeps_its_treble(384_000);
     }
 
     #[test]

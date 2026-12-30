@@ -25,6 +25,10 @@ pub enum StreamError {
     /// its settings don't have. It could also be a server that just went down, so this is retried.
     #[error("the server refused the stream, maybe for its bitrate or its stream number")]
     Refused,
+    /// The server doesn't allow a bitrate this high. Only Ultravox says so. Retrying doesn't change
+    /// it.
+    #[error("the server does not allow this bitrate")]
+    BitrateRefused,
     /// The connection failed, timed out or dropped.
     #[error("network error: {0}")]
     Network(String),

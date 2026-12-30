@@ -11,6 +11,8 @@ mod reconnect;
 mod shoutcast;
 #[cfg(test)]
 mod test_tls;
+mod ultravox;
+mod xtea;
 
 pub use error::StreamError;
 #[cfg(feature = "test-disk")]
@@ -24,6 +26,8 @@ pub use path_template::{ParsedPathTemplate, compose_path_template, parse_path_te
 #[cfg(feature = "test-roots")]
 pub use reconnect::stream_with_reconnect_trusting;
 pub use reconnect::{
-    StreamState, StreamStatus, stream_to_shoutcast_with_reconnect, stream_with_reconnect,
+    StreamState, StreamStatus, stream_to_shoutcast_with_reconnect,
+    stream_to_ultravox_with_reconnect, stream_with_reconnect,
 };
 pub use shoutcast::{ShoutcastClient, ShoutcastConfig, ShoutcastFormat};
+pub use ultravox::UltravoxClient;

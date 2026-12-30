@@ -242,7 +242,9 @@ impl From<&StreamError> for EncoderFailure {
     fn from(error: &StreamError) -> Self {
         match error {
             StreamError::Auth => Self::Auth,
-            StreamError::Forbidden | StreamError::Refused => Self::Forbidden,
+            StreamError::Forbidden | StreamError::Refused | StreamError::BitrateRefused => {
+                Self::Forbidden
+            }
             StreamError::MountNotFound => Self::MountNotFound,
             StreamError::MountInUse => Self::MountInUse,
             StreamError::ServerFull => Self::ServerFull,
@@ -2091,10 +2093,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_that_shoutcast_refuses_without_a_reason_shows_as_forbidden() {
-        let shown = serde_json::to_value(EncoderFailure::from(&StreamError::Refused));
+    fn a_stream_that_shoutcast_refuses_shows_as_forbidden() {
+        for error in [StreamError::Refused, StreamError::BitrateRefused] {
+            let shown = serde_json::to_value(EncoderFailure::from(&error));
 
-        assert_eq!(shown.unwrap(), "forbidden");
+            assert_eq!(shown.unwrap(), "forbidden");
+        }
     }
 
     #[test]

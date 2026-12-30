@@ -23,7 +23,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// is about 4 seconds at 128 kbps. The kernel may round the size up.
 const SEND_BUFFER_BYTES: u32 = 64 * 1024;
 /// How long to wait before asking the byte ring again when it's empty.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// A connection to the server, with TLS over it or without.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}

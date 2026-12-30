@@ -56,7 +56,7 @@ pub fn list_devices(backend: Backend, host: AudioHost) -> Result<DeviceList, Dev
     if backend == Backend::Null {
         return Ok(DeviceList::default());
     }
-    let (mut host, _fallback) = OpenHost::choose(host);
+    let (host, _fallback) = OpenHost::choose(host);
     Ok(host.list()?.devices)
 }
 
@@ -114,17 +114,40 @@ impl HostDevices {
         // PipeWire's host is a snapshot (SPK-02).
         #[cfg(target_os = "linux")]
         open.take_if(|open| open.host.id() == HostId::PipeWire);
-        let mut open = earlier
+        let open = earlier
             .or(open)
             .unwrap_or_else(|| OpenHost::choose(self.chosen).0);
-        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
-        let mut listing = open.list()?;
-        #[cfg(target_os = "linux")]
-        if listing.host == HostId::PulseAudio && OPEN_DEVICES.records_on(listing.host) {
-            listing.recorded = open.ask_pulse(PulseServer::recorded).flatten();
-        }
+        let listing = open.list()?;
         self.open = Some(open);
         Ok(Some(listing))
+    }
+}
+
+/// Looks after the streams that the app has on PulseAudio, which can move them to another device
+/// without a word. The list can be of another host meanwhile, as when PipeWire came up later.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct PulseStreams(Option<PulseServer>);
+
+#[cfg(target_os = "linux")]
+impl PulseStreams {
+    pub(crate) fn lose_gone(&mut self) {
+        if !OPEN_DEVICES.any_on(HostId::PulseAudio) {
+            self.0 = None;
+            return;
+        }
+        let asked_at = Instant::now();
+        // A connection that fails is not used again.
+        let connection = self.0.take().map_or_else(PulseServer::connect, Ok);
+        let answer = connection.and_then(|mut server| {
+            let listing = server.listing()?;
+            self.0 = Some(server);
+            Ok(listing)
+        });
+        match answer {
+            Ok(listing) => OPEN_DEVICES.lose_gone(&listing, asked_at),
+            Err(err) => tracing::debug!(%err, "PulseAudio doesn't say where its streams are"),
+        }
     }
 }
 
@@ -173,14 +196,30 @@ impl From<cpal::Device> for FoundDevice {
     }
 }
 
+/// The serials of the devices, by the part of their id that names them on the host. See
+/// `PluggedDevice::serial`. An output and an input can have the same name.
+#[derive(Default)]
+pub(crate) struct Serials {
+    pub(crate) outputs: HashMap<String, u64>,
+    pub(crate) inputs: HashMap<String, u64>,
+}
+
+impl Serials {
+    fn of(&self, device: &cpal::Device, id: &DeviceId) -> Option<u64> {
+        let serials = if device.supports_output() {
+            &self.outputs
+        } else {
+            &self.inputs
+        };
+        serials.get(id.id()).copied()
+    }
+}
+
 pub(crate) struct OpenHost {
     /// On PipeWire, unless it doesn't answer. It goes before `host`: cpal deinitialises PipeWire
     /// once its last host is gone.
     #[cfg(target_os = "linux")]
     pipewire: Option<PipewireDevices>,
-    /// On PulseAudio, once it was asked something.
-    #[cfg(target_os = "linux")]
-    pulse: Option<PulseServer>,
     /// On ALSA.
     #[cfg(target_os = "linux")]
     cards: Option<SoundCards>,
@@ -214,14 +253,12 @@ impl OpenHost {
         return Ok(match host_id {
             HostId::PipeWire => Self {
                 pipewire: PipewireDevices::connect(),
-                pulse: None,
                 cards: None,
                 // A host keeps the list from when it opened.
                 host: cpal::host_from_id(host_id).map_err(DeviceError::Host)?,
             },
             _ => Self {
                 pipewire: None,
-                pulse: None,
                 cards: (host_id == HostId::Alsa).then(|| SoundCards::new(read_cards())),
                 host,
             },
@@ -251,13 +288,13 @@ impl OpenHost {
     /// The device that `find` finds. Its serial is from before that: a device that is plugged in
     /// again in between counts as gone, and never as the one that was there.
     pub(crate) fn find(
-        &mut self,
+        &self,
         find: impl FnOnce(&Self) -> Option<cpal::Device>,
     ) -> Option<FoundDevice> {
-        let mut serials = self.serials();
+        let serials = self.serials();
         let device = find(self)?;
         let plugged = device.id().ok().map(|id| PluggedDevice {
-            serial: serials.remove(id.id()),
+            serial: serials.of(&device, &id),
             id,
         });
         Some(FoundDevice { device, plugged })
@@ -267,13 +304,16 @@ impl OpenHost {
         self.host.device_by_id(id)
     }
 
-    /// The serials of the devices, by the part of their id that names them on the host. See
-    /// `PluggedDevice::serial`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn serials(&mut self) -> HashMap<String, u64> {
+    fn serials(&self) -> Serials {
         match self.host.id() {
             HostId::PipeWire => self.pipewire.as_ref().map(PipewireDevices::serials),
-            HostId::PulseAudio => self.ask_pulse(PulseServer::serials),
+            HostId::PulseAudio => PulseServer::connect()
+                .and_then(|mut server| server.serials())
+                .inspect_err(
+                    |err| tracing::debug!(%err, "PulseAudio doesn't tell its devices apart"),
+                )
+                .ok(),
             _ => None,
         }
         .unwrap_or_default()
@@ -281,30 +321,16 @@ impl OpenHost {
 
     /// The hosts here end the stream of a device that goes.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn serials(&mut self) -> HashMap<String, u64> {
-        HashMap::new()
+    fn serials(&self) -> Serials {
+        Serials::default()
     }
 
-    /// Asks over the connection that is there, or a new one. A connection that fails is not used
-    /// again.
-    #[cfg(target_os = "linux")]
-    fn ask_pulse<T>(
-        &mut self,
-        question: impl FnOnce(&mut PulseServer) -> Result<T, pulseaudio::ClientError>,
-    ) -> Option<T> {
-        let connection = self.pulse.take().map_or_else(PulseServer::connect, Ok);
-        let answer = connection.and_then(|mut server| {
-            let answer = question(&mut server)?;
-            self.pulse = Some(server);
-            Ok(answer)
-        });
-        answer
-            .inspect_err(|err| tracing::debug!(%err, "PulseAudio doesn't tell its devices apart"))
-            .ok()
-    }
-
-    fn list(&mut self) -> Result<Listing, DeviceError> {
-        let serials = self.serials();
+    fn list(&self) -> Result<Listing, DeviceError> {
+        // PulseAudio isn't asked for its serials here: `PulseStreams` looks after the streams there.
+        #[cfg(target_os = "linux")]
+        let serials = self.pipewire.as_ref().map(PipewireDevices::serials);
+        #[cfg(not(target_os = "linux"))]
+        let serials: Option<Serials> = None;
         let default_output = self.default_output().and_then(|device| device.id().ok());
         let default_input = self.default_input().and_then(|device| device.id().ok());
         let mut listing = Listing {
@@ -348,7 +374,9 @@ impl OpenHost {
                     name,
                 });
             }
-            let serial = serials.get(id.id()).copied();
+            let serial = serials
+                .as_ref()
+                .and_then(|serials| serials.of(&device, &id));
             listing.present.push(PluggedDevice { id, serial });
         }
         Ok(listing)
@@ -482,8 +510,6 @@ mod tests {
             #[cfg(target_os = "linux")]
             pipewire: None,
             #[cfg(target_os = "linux")]
-            pulse: None,
-            #[cfg(target_os = "linux")]
             cards: None,
             host: host_with(devices),
         }
@@ -492,6 +518,20 @@ mod tests {
     #[cfg(debug_assertions)]
     fn listed(devices: Vec<cpal::Device>) -> Listing {
         open_host(devices).list().unwrap()
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_output_and_an_input_with_the_same_name_have_serials_of_their_own() {
+        let serials = Serials {
+            outputs: HashMap::from([("both".to_owned(), 39)]),
+            inputs: HashMap::from([("both".to_owned(), 57)]),
+        };
+        let serial = |device: cpal::Device| serials.of(&device, &device.id().unwrap());
+
+        assert_eq!(serial(silent_device("both")), Some(39));
+        assert_eq!(serial(microphone("both", 1, 48_000)), Some(57));
+        assert_eq!(serial(microphone("other", 1, 48_000)), None);
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub fn find_output(
             host_fallback: None,
         });
     }
-    let (mut host, host_fallback) = OpenHost::choose(host);
+    let (host, host_fallback) = OpenHost::choose(host);
     if let Some(fallback) = host_fallback {
         tracing::warn!(
             chosen = fallback.chosen,
@@ -303,7 +303,7 @@ pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<Foun
         return None;
     }
     let id = DeviceId::from_str(device_id).ok()?;
-    let mut host = OpenHost::open(id.host()).ok()?;
+    let host = OpenHost::open(id.host()).ok()?;
     Some(FoundOutput {
         device: host.find(OpenHost::default_output)?,
         follows_default: DEFAULT_OUTPUT_FOLLOWS,

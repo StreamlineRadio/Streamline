@@ -18,6 +18,8 @@ use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
 use crate::backend::Backend;
 use crate::device::DeviceError;
+#[cfg(target_os = "linux")]
+use crate::device_list::PulseStreams;
 use crate::device_list::{DeviceList, HostDevices, Listing};
 use crate::open_devices::OPEN_DEVICES;
 
@@ -87,7 +89,13 @@ impl DeviceWatch {
         }
         self.ask_every(PACE, move || {
             let mut devices = HostDevices::new(host);
-            move || devices.changed()
+            #[cfg(target_os = "linux")]
+            let mut pulse_streams = PulseStreams::default();
+            move || {
+                #[cfg(target_os = "linux")]
+                pulse_streams.lose_gone();
+                devices.changed()
+            }
         });
     }
 

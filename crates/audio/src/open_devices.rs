@@ -109,13 +109,13 @@ impl OpenDevices {
         }
     }
 
-    /// Whether the app records from a device of this host.
+    /// Whether the app has a device of this host open.
     #[cfg(target_os = "linux")]
-    pub(crate) fn records_on(&self, host: HostId) -> bool {
+    pub(crate) fn any_on(&self, host: HostId) -> bool {
         self.lock()
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|open| open.direction == Direction::Input && open.device.id.host() == host)
+            .any(|open| open.device.id.host() == host)
     }
 
     /// Tells the streams that their device is gone, going by what its host answered when it was
@@ -388,6 +388,21 @@ mod tests {
         open.lose_gone(&listing(&[&next]), later());
 
         assert!(!replaced.clock.is_gone());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_host_counts_while_a_stream_is_on_it() {
+        let open = OpenDevices::new();
+        let host = cpal::ALL_HOSTS[0];
+        assert!(!open.any_on(host));
+
+        let playing = stream(&open, &device("speakers"), Direction::Output);
+        assert!(open.any_on(host));
+        assert!(!open.any_on(HostId::Alsa));
+
+        drop(playing);
+        assert!(!open.any_on(host));
     }
 
     #[test]

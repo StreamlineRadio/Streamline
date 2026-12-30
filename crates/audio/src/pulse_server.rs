@@ -8,6 +8,7 @@ use std::fs;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 
+use cpal::{DeviceId, HostId};
 use pulseaudio::protocol::{
     AuthParams, AuthReply, Command, CommandReply, MAX_VERSION, Prop, Props, SetClientNameReply,
     SinkInfo, SourceInfo, SourceOutputInfo, read_reply_message, write_command_message,
@@ -15,6 +16,8 @@ use pulseaudio::protocol::{
 use pulseaudio::{ClientError, cookie_path_from_env, socket_path_from_env};
 
 use crate::device::OPEN_TIMEOUT;
+use crate::device_list::{DeviceList, Listing, Serials};
+use crate::open_devices::PluggedDevice;
 
 const CLIENT_NAME: &str = "streamline-devices";
 
@@ -65,28 +68,56 @@ impl PulseServer {
         Ok(reply)
     }
 
-    /// The indexes of the devices, by name. A device gets another one every time it comes.
-    pub(crate) fn serials(&mut self) -> Result<HashMap<String, u64>, ClientError> {
+    /// The indexes of the devices. A device gets another one every time it comes.
+    pub(crate) fn serials(&mut self) -> Result<Serials, ClientError> {
         let sinks: Vec<SinkInfo> = self.ask(&Command::GetSinkInfoList)?;
         let sources: Vec<SourceInfo> = self.ask(&Command::GetSourceInfoList)?;
-        let sinks = sinks.into_iter().map(|sink| (sink.name, sink.index));
-        let sources = sources
-            .into_iter()
-            .map(|source| (source.name, source.index));
-        Ok(sinks
-            .chain(sources)
-            .map(|(name, index)| (name.to_string_lossy().into_owned(), u64::from(index)))
-            .collect())
+        Ok(serials_of(sinks, sources))
     }
 
-    /// The indexes of the sources that the app records from. `None` while the server moves one of
-    /// its streams.
-    pub(crate) fn recorded(&mut self) -> Result<Option<Vec<u64>>, ClientError> {
+    /// The devices there are, and the ones that the app records from. Without a list to show.
+    pub(crate) fn listing(&mut self) -> Result<Listing, ClientError> {
+        let Serials { outputs, inputs } = self.serials()?;
         let streams: Vec<SourceOutputInfo> = self.ask(&Command::GetSourceOutputInfoList)?;
-        Ok(recorded_by(std::process::id(), &streams))
+        let present = outputs.into_iter().chain(inputs);
+        Ok(Listing {
+            host: HostId::PulseAudio,
+            present: present
+                .map(|(name, serial)| PluggedDevice {
+                    id: DeviceId::new(HostId::PulseAudio, name),
+                    serial: Some(serial),
+                })
+                .collect(),
+            recorded: recorded_by(std::process::id(), &streams),
+            devices: DeviceList::default(),
+        })
     }
 }
 
+fn serials_of(sinks: Vec<SinkInfo>, sources: Vec<SourceInfo>) -> Serials {
+    Serials {
+        outputs: first_by_name(sinks.into_iter().map(|sink| (sink.name, sink.index))),
+        inputs: first_by_name(
+            sources
+                .into_iter()
+                .map(|source| (source.name, source.index)),
+        ),
+    }
+}
+
+/// Of devices with the same name the first, which is the one that cpal opens.
+fn first_by_name(devices: impl Iterator<Item = (CString, u32)>) -> HashMap<String, u64> {
+    let mut indexes = HashMap::new();
+    for (name, index) in devices {
+        indexes
+            .entry(name.to_string_lossy().into_owned())
+            .or_insert(index.into());
+    }
+    indexes
+}
+
+/// The indexes of the sources that a program records from. `None` while the server moves one of
+/// its streams.
 fn recorded_by(process_id: u32, streams: &[SourceOutputInfo]) -> Option<Vec<u64>> {
     let process_id = c_string(&process_id.to_string());
     streams
@@ -114,6 +145,35 @@ mod tests {
             props,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_device_has_the_first_index_of_its_name_among_its_own_kind() {
+        let sink = |name, index| SinkInfo {
+            name: c_string(name),
+            index,
+            ..Default::default()
+        };
+        let source = |name, index| SourceInfo {
+            name: c_string(name),
+            index,
+            ..Default::default()
+        };
+
+        let serials = serials_of(
+            vec![sink("both", 39)],
+            vec![source("twin", 31), source("twin", 35), source("both", 57)],
+        );
+
+        let by_name = |devices: &[(&str, u64)]| {
+            HashMap::from_iter(
+                devices
+                    .iter()
+                    .map(|(name, index)| ((*name).to_owned(), *index)),
+            )
+        };
+        assert_eq!(serials.outputs, by_name(&[("both", 39)]));
+        assert_eq!(serials.inputs, by_name(&[("twin", 31), ("both", 57)]));
     }
 
     #[test]

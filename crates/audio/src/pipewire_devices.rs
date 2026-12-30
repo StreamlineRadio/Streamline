@@ -18,6 +18,7 @@ use pipewire::registry::{Listener as RegistryListener, RegistryRc};
 use pipewire::types::ObjectType;
 
 use crate::device::OPEN_TIMEOUT;
+use crate::device_list::Serials;
 
 const METADATA_NAME: &str = "metadata.name";
 const DEFAULT_METADATA: &str = "default";
@@ -241,9 +242,13 @@ impl PipewireDevices {
         self.heard.default_source.borrow().clone()
     }
 
-    /// The serials of the nodes, by name.
-    pub(crate) fn serials(&self) -> HashMap<String, u64> {
-        self.heard.serials()
+    /// The serials of the nodes. cpal goes by their name alone, for an output and for an input.
+    pub(crate) fn serials(&self) -> Serials {
+        let serials = self.heard.serials();
+        Serials {
+            outputs: serials.clone(),
+            inputs: serials,
+        }
     }
 
     /// Whether the node records, as a microphone does.

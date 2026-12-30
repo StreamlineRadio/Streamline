@@ -1146,6 +1146,37 @@ describe('App', () => {
 		});
 	});
 
+	it('offers the open devices as the audio clock, with the stored one marked', async () => {
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'host',
+						interface: 'streamline:settings@1',
+						state: { 'audio.clock': 'host:speakers' }
+					},
+					{
+						instance: 'audio-clock',
+						interface: 'streamline:audio-clock@1',
+						state: {
+							devices: [{ id: 'host:speakers', name: 'Speakers', isInput: false, isThere: true }]
+						}
+					}
+				]
+			}
+		]);
+
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio clock' }));
+
+		expect(screen.getByRole('menuitemradio', { name: 'Speakers' })).toBeChecked();
+	});
+
 	describe('the audio host', () => {
 		const settingsSnapshot = (host: string) => ({
 			kind: 'snapshot',

@@ -2,10 +2,13 @@
 	import { faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { m } from '../paraglide/messages.js';
 	import type { AddableModule } from '../modules/addable-modules';
+	import type { ClockDevice } from './audio-clock';
 	import { commands, type AudioHost } from './bindings';
 	import MenuBar, { type Menu } from './MenuBar.svelte';
 
 	let {
+		audioClock,
+		clockDevices,
 		audioHost,
 		snapWindows,
 		askBeforeClosing,
@@ -15,6 +18,9 @@
 		onbringwindowsintoview,
 		onaddmodule
 	}: {
+		/** The clock that is stored: `auto`, `timer` or the id of a device. */
+		audioClock: string;
+		clockDevices: ClockDevice[];
 		audioHost: AudioHost;
 		snapWindows: boolean;
 		askBeforeClosing: boolean;
@@ -64,6 +70,29 @@
 			.catch((err) => console.warn('cannot store the audio host', err));
 	}
 
+	/**
+	 * The devices from when the menu opened. The list stays as it is until it closes, so nothing moves
+	 * under the pointer when a device comes or goes.
+	 */
+	let offeredClocks = $state.raw<ClockDevice[]>([]);
+
+	function clockLabel({ name, isInput, isThere }: ClockDevice) {
+		const device = isInput ? m.settings_audio_clock_input({ device: name }) : name;
+		return isThere ? device : m.settings_audio_clock_missing({ device });
+	}
+
+	const clocks = $derived([
+		{ id: 'auto', label: m.settings_audio_clock_auto() },
+		{ id: 'timer', label: m.settings_audio_clock_timer() },
+		...offeredClocks.map((device) => ({ id: device.id, label: clockLabel(device) }))
+	]);
+
+	function chooseClock(clockId: string) {
+		commands
+			.settingsSet('audio.clock', clockId)
+			.catch((err) => console.warn('cannot store the audio clock', err));
+	}
+
 	// WebKitGTK is the web view on Linux only, and the renderer is read at the next start.
 	const onLinux = /linux/i.test(navigator.userAgent);
 
@@ -92,9 +121,6 @@
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
-				// Graphics comes first, with one entry on the line of its own, so the pointer goes straight
-				// into its submenu. Audio host comes last: an entry under it would close its submenu when
-				// the pointer goes diagonally from Audio host into the submenu.
 				...(onLinux
 					? [
 							{
@@ -131,6 +157,20 @@
 							onchoose: () => chooseHost(host)
 						})),
 						{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
+					]
+				},
+				{
+					id: 'audio-clock',
+					label: m.settings_audio_clock(),
+					entries: [
+						...clocks.map(({ id, label }) => ({
+							id,
+							label,
+							kind: 'radio' as const,
+							checked: id === audioClock,
+							onchoose: () => chooseClock(id)
+						})),
+						{ id: 'hint', label: m.settings_audio_clock_hint(), kind: 'info', apart: true }
 					]
 				}
 			]
@@ -197,4 +237,4 @@
 	]);
 </script>
 
-<MenuBar {menus} />
+<MenuBar {menus} onopen={() => (offeredClocks = clockDevices)} />

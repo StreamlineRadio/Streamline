@@ -14,6 +14,7 @@
 		type OpenDialog,
 		type OpenToast
 	} from './lib/bindings';
+	import { AUDIO_CLOCK_INTERFACE, type ClockDevice } from './lib/audio-clock';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
@@ -49,6 +50,12 @@
 	onDestroy(() => localOutputWindows.destroy());
 	const openDialogs = $derived(
 		(store.state('host', 'streamline:dialogs@1')?.open ?? []) as OpenDialog[]
+	);
+	const audioClock = $derived(
+		(store.state('host', 'streamline:settings@1')?.['audio.clock'] ?? 'auto') as string
+	);
+	const clockDevices = $derived(
+		(store.state('audio-clock', AUDIO_CLOCK_INTERFACE)?.devices ?? []) as ClockDevice[]
 	);
 	const audioHost = $derived(
 		(store.state('host', 'streamline:settings@1')?.['audio.host'] ?? 'auto') as AudioHost
@@ -153,6 +160,8 @@
 <div class="flex h-screen w-screen flex-col overflow-clip bg-primary-950 text-primary-100">
 	<h1 class="sr-only" translate="no">Streamline</h1>
 	<HostMenuBar
+		{audioClock}
+		{clockDevices}
 		{audioHost}
 		{snapWindows}
 		{askBeforeClosing}

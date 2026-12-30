@@ -604,27 +604,6 @@ impl Encoders {
         self.start_with(config, entered, codec)
     }
 
-    /// Starts like `start`, and waits until the stream has its password: without one the answer is
-    /// `NoPassword`. Returns whether the encoder started. It did not when it was stopped while the
-    /// keychain waited on its unlock prompt.
-    pub async fn start_and_wait(
-        self: &Arc<Self>,
-        config: StreamConfig,
-        entered: Option<EnteredPassword>,
-    ) -> Result<bool, EncoderError> {
-        let encoders = Arc::clone(self);
-        let has_password = self
-            .runtime
-            .spawn_blocking(move || encoders.start(config, entered))
-            .await
-            .expect("the encoder work does not panic")?;
-        match has_password.await {
-            Ok(true) => Ok(true),
-            Ok(false) => Err(EncoderError::NoPassword),
-            Err(_) => Ok(false),
-        }
-    }
-
     fn start_with(
         self: &Arc<Self>,
         config: StreamConfig,
@@ -695,6 +674,7 @@ impl Encoders {
             start_encoder,
             start_sink,
         );
+        self.connect_taps();
         // Not before the start: a restart that showed "stopped" for a moment would have a button
         // that starts under a press that was meant to stop.
         if started.is_err()
@@ -817,6 +797,7 @@ impl Encoders {
                 Sink::Stream(_) => Vec::new(),
             };
             self.retire(encoder_id, stopped);
+            self.connect_taps();
             wait_for_files(&files);
         }
     }
@@ -858,6 +839,7 @@ impl Encoders {
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
         }
+        self.connect_taps();
         let files = mem::take(self.lock().unfinished_files());
         wait_for_files(&files);
     }
@@ -871,6 +853,7 @@ impl Encoders {
         {
             drop(running);
             self.retire(encoder_id, stopped);
+            self.connect_taps();
             return true;
         }
         false
@@ -983,6 +966,17 @@ impl Encoders {
         self.store.remove(encoder_id, STATUS_INTERFACE);
     }
 
+    /// Has the engine go by the encoders that there are now. A new one gets the input that it couldn't
+    /// start with, and what was silent for one that is gone plays again. Nobody waits for it, as it
+    /// waits for the engine.
+    fn connect_taps(&self) {
+        if let Some(audio_engine) = self.audio_engine.clone() {
+            self.runtime
+                .spawn_blocking(move || audio_engine.connect_taps());
+        }
+    }
+
+    /// The caller goes on with `connect_taps`, once a new encoder has its tap.
     fn retire(&self, encoder_id: &str, encoder: RunningEncoder) {
         if let Some(audio_engine) = &self.audio_engine {
             audio_engine.remove_tap(encoder.run);
@@ -1079,6 +1073,19 @@ impl Encoders {
     }
 }
 
+/// Waits until the stream of a `start` has its password: without one the answer is `NoPassword`.
+/// Returns whether the encoder started. It did not when it was stopped while the keychain waited on its
+/// unlock prompt.
+pub async fn started_with_password(
+    has_password: oneshot::Receiver<bool>,
+) -> Result<bool, EncoderError> {
+    match has_password.await {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(EncoderError::NoPassword),
+        Err(_) => Ok(false),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1160,14 +1167,6 @@ async fn follow_input(
     run: u64,
     mut heard: watch::Receiver<Heard>,
 ) {
-    let audio_engine = encoders.upgrade().and_then(|it| it.audio_engine.clone());
-    if let Some(audio_engine) = audio_engine
-        && heard.borrow().input != starting.input
-    {
-        // It couldn't start with it, as that waits for the engine.
-        let connected = tokio::task::spawn_blocking(move || audio_engine.connect_taps());
-        connected.await.expect("the engine does not panic");
-    }
     while heard.changed().await.is_ok() {
         let Some(encoders) = encoders.upgrade() else {
             return;
@@ -1354,13 +1353,14 @@ mod tests {
     use std::time::Instant;
 
     use serde_json::{Value, json};
-    use streamline_core::routing::Routing;
+    use streamline_core::routing::{Edge, IN, Origin, Routing, SELF_MONITOR, TargetKind};
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::{Store, StoreMessage, Subscription};
     use streamline_encode::Setbacks;
     use streamline_test_ffmpeg::Fake;
 
     use super::*;
+    use crate::microphones::{MicrophoneSettings, MicrophoneWindow};
     use crate::test_host::{
         HACKME_HEADER, Host, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
         host_with_aac, host_with_keychain, open_toasts, server, snapshot, status,
@@ -2638,6 +2638,73 @@ mod tests {
         assert!(host.no_source_within(Duration::from_millis(100)));
         assert_eq!(open_toasts(&host.store), json!([]));
         assert_eq!(host.tap_ids(), [0]);
+    }
+
+    /// While an encoder hears the bus, the DJ doesn't hear himself through that.
+    #[test]
+    fn the_dj_hears_himself_again_once_no_encoder_hears_him() {
+        let host = host();
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.microphones().follow(vec![MicrophoneWindow {
+            id: "mic".to_owned(),
+            settings: MicrophoneSettings::default(),
+        }]);
+        let self_monitor = Edge {
+            from: Endpoint::new("mic".parse().unwrap(), SELF_MONITOR),
+            to: Endpoint::new("bus:talk".parse().unwrap(), IN),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        };
+        let mut routing = with_talk();
+        routing.edges.push(self_monitor.clone());
+        audio_engine.set_players(Vec::new(), &routing);
+        let hears_himself = || audio_engine.has_connection(&self_monitor);
+        assert!(hears_himself());
+        // It answers no stream before the test does.
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
+        let encoders = &host.encoders;
+
+        let refuse = || {
+            let (mut stream, _) = server.accept().unwrap();
+            BufReader::new(&stream)
+                .read_line(&mut String::new())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
+                .unwrap();
+        };
+        let fail_to_restart = || {
+            let starting = StartingEncoder {
+                encoder_id: "main".to_owned(),
+                name: String::new(),
+                input: Endpoint::master(),
+            };
+            let no_thread = |_: OnStatus| Err(io::Error::other("no thread"));
+            let failed = encoders.launch(starting, None, no_thread, |_, _, _| unreachable!());
+            assert!(failed.is_err());
+        };
+        let ways: [(&str, &dyn Fn()); 5] = [
+            ("it is refused", &refuse),
+            ("the user stops it", &|| encoders.stop("main")),
+            ("it starts again on the master", &|| {
+                host.start(config(port, "/live")).unwrap();
+            }),
+            ("it does not start again", &fail_to_restart),
+            ("the encoders are turned off", &|| {
+                encoders.set_enabled(false)
+            }),
+        ];
+        for (way, end) in ways {
+            host.start(on_talk(port)).unwrap();
+            wait_until("the bus", || hears(&host, "bus:talk", false));
+            assert!(!hears_himself(), "{way}");
+
+            end();
+
+            wait_until(way, hears_himself);
+        }
     }
 
     #[test]

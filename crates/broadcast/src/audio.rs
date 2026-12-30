@@ -31,6 +31,8 @@ use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::device_names::DeviceNames;
 use streamline_core::health::Health;
+#[cfg(any(test, feature = "test-hooks"))]
+use streamline_core::routing::Edge;
 use streamline_core::routing::{Endpoint, Routing};
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
@@ -362,7 +364,8 @@ impl AudioEngine {
         self.change_again(|wiring| wiring.choose_input(tap_id, input));
     }
 
-    /// Has every encoder hear what `add_tap` got for it. That blocks like `set_players`.
+    /// Goes by the taps that there are now. Every encoder hears what `add_tap` got for it, and what was
+    /// silent for a tap that is gone plays again. That blocks like `set_players`.
     pub fn connect_taps(&self) {
         self.change_again(|_| {});
     }
@@ -486,6 +489,15 @@ impl AudioEngine {
             .as_ref()
             .map(|parts| parts.wiring.tap_ids())
             .unwrap_or_default()
+    }
+
+    /// Whether the engine plays this connection of the routing.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_connection(&self, edge: &Edge) -> bool {
+        let parts = self.lock();
+        parts
+            .as_ref()
+            .is_some_and(|parts| parts.wiring.has_connection(edge))
     }
 
     /// The engine's clock and counters, for dev-inspect's `stats`.

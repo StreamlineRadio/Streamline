@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use streamline_broadcast::encoders::{EncoderError, Encoders, EnteredPassword};
+use streamline_broadcast::encoders::{
+    EncoderError, Encoders, EnteredPassword, started_with_password,
+};
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::encoder_configs::{EncoderConfigs, RunConfig};
@@ -30,13 +32,16 @@ pub async fn encoder_start(
     entered: Option<EnteredPassword>,
 ) -> Result<bool, EncoderError> {
     let configs = Arc::clone(&configs);
-    match blocking(move || configs.get(&encoder_id)).await? {
-        RunConfig::Stream(config) => encoders.start_and_wait(config, entered).await,
-        RunConfig::Recording(config) => {
-            let encoders = Arc::clone(&encoders);
-            blocking(move || encoders.start_recording(config)).await?;
-            Ok(true)
-        }
+    let encoders = Arc::clone(&encoders);
+    let has_password = blocking(move || {
+        configs.start(&encoder_id, |config| match config {
+            RunConfig::Stream(config) => encoders.start(config, entered).map(Some),
+            RunConfig::Recording(config) => encoders.start_recording(config).map(|()| None),
+        })
+    });
+    match has_password.await? {
+        Some(has_password) => started_with_password(has_password).await,
+        None => Ok(true),
     }
 }
 
@@ -89,8 +94,7 @@ mod tests {
     /// question about a password for another server goes to a stand-in, so no test shows one.
     #[derive(Clone)]
     struct Webview {
-        db_writer: Arc<streamline_db::Writer>,
-        db_path: std::path::PathBuf,
+        configs: Arc<EncoderConfigs>,
         encoders: Arc<Encoders>,
         secrets: Arc<streamline_core::secrets::Secrets>,
         store: Arc<Store>,
@@ -107,8 +111,7 @@ mod tests {
         fn asking(host: &Host, dialog: FakeQuestion) -> Self {
             let dialog = Arc::new(dialog);
             Self {
-                db_writer: Arc::clone(&host.db_writer),
-                db_path: host.db_path.clone(),
+                configs: Arc::new(saved_encoders(&host.db_writer, &host.db_path)),
                 encoders: Arc::clone(&host.encoders),
                 secrets: Arc::clone(&host.secrets),
                 store: Arc::clone(&host.store),
@@ -119,9 +122,8 @@ mod tests {
 
         /// Sends a command, and waits for the answer.
         fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
-            let configs = saved_encoders(&self.db_writer, &self.db_path);
             let app = mock_builder()
-                .manage(Arc::new(configs))
+                .manage(Arc::clone(&self.configs))
                 .manage(Arc::clone(&self.encoders))
                 .manage(Arc::clone(&self.secrets))
                 .manage(Arc::new(Toasts::new(Arc::clone(&self.store))))
@@ -173,12 +175,17 @@ mod tests {
     }
 
     fn try_to_save_encoder(host: &Host, changes: Value) -> Result<Value, Value> {
-        let mut encoder = serde_json::to_value(config(host.port, "/live")).unwrap();
+        invoke(host, "encoder_save", main_encoder(host.port, changes))
+    }
+
+    /// What the webview sends to save the encoder `main`, which streams to this port.
+    fn main_encoder(port: u16, changes: Value) -> Value {
+        let mut encoder = serde_json::to_value(config(port, "/live")).unwrap();
         encoder["name"] = json!("Main");
         for (field, value) in changes.as_object().unwrap() {
             encoder[field] = value.clone();
         }
-        invoke(host, "encoder_save", json!({ "encoder": encoder }))
+        json!({ "encoder": encoder })
     }
 
     fn start(host: &Host) -> Result<Value, Value> {
@@ -217,15 +224,54 @@ mod tests {
         assert!(host.next_head().contains(HACKME_HEADER));
     }
 
-    #[test]
-    fn saving_another_input_changes_what_a_running_encoder_hears_and_its_stream_goes_on() {
-        let host = host();
+    /// Plays a layout with the bus `talk`.
+    fn play_with_talk(host: &Host) {
         let with_talk = Routing {
             buses: vec!["talk".parse().unwrap()],
             ..Routing::default()
         };
         let audio_engine = host.audio_engine.as_deref().unwrap();
         audio_engine.set_players(Vec::new(), &with_talk);
+    }
+
+    #[track_caller]
+    fn assert_hears_what_is_saved(host: &Host, webview: &Webview) {
+        let saved = webview.invoke("encoder_list", json!({})).unwrap()[0]["input"].clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while status(&host.store, "main")["input"] != saved {
+            assert!(Instant::now() < deadline, "it doesn't hear {saved}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn an_encoder_hears_the_input_that_was_saved_last_also_when_a_save_overlaps_its_start() {
+        let host = host();
+        play_with_talk(&host);
+        save_encoder(&host, json!({}));
+        save_password(&host, "hackme");
+        let webview = Webview::answering(&host, false);
+        // Without the lock of `EncoderConfigs` one of the first goes wrong.
+        for round in 0..20 {
+            let starting = {
+                let webview = webview.clone();
+                let main = json!({ "encoderId": "main" });
+                thread::spawn(move || webview.invoke("encoder_start", main))
+            };
+            let node = ["bus:talk", "host:master"][round % 2];
+            let input = json!({ "input": { "node": node, "port": "out" } });
+            let saved = webview.invoke("encoder_save", main_encoder(host.port, input));
+            saved.unwrap();
+            assert_eq!(starting.join().unwrap(), Ok(json!(true)));
+            assert_hears_what_is_saved(&host, &webview);
+            host.encoders.stop("main");
+        }
+    }
+
+    #[test]
+    fn saving_another_input_changes_what_a_running_encoder_hears_and_its_stream_goes_on() {
+        let host = host();
+        play_with_talk(&host);
         save_encoder(&host, json!({}));
         save_password(&host, "hackme");
         assert_eq!(start(&host), Ok(json!(true)));

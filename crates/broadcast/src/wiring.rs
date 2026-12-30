@@ -732,6 +732,13 @@ impl Wiring {
         )
     }
 
+    /// Whether this connection is there, and stays.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn has_connection(&self, edge: &Edge) -> bool {
+        let mut connections = self.connections.iter();
+        connections.any(|it| it.joins_as(edge) && !it.fades_out)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn tap_ids(&self) -> Vec<u64> {
         self.encoders.iter().map(|encoder| encoder.tap_id).collect()

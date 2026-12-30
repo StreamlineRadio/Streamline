@@ -3,6 +3,7 @@
 //! config never holds the password. Its server can change here without the password going along:
 //! that stays with the server it was saved for (see `streamline_core::secrets`).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -67,16 +68,9 @@ pub async fn encoder_save(
     let encoders = Arc::clone(&encoders);
     let secrets = Arc::clone(&secrets);
     blocking(move || {
-        let (encoder_id, input) = (
-            encoder.config.encoder_id.clone(),
-            encoder.config.input.clone(),
-        );
-        let heard_before = configs.input_of(&encoder_id)?;
+        let encoder_id = encoder.config.encoder_id.clone();
         configs.save(&secrets, encoder)?;
-        // The encoder hears the old one until it has the new one.
-        configs.keep_off_monitor(heard_before);
-        encoders.set_input(&encoder_id, input);
-        configs.keep_off_monitor(None);
+        configs.apply_saved_input(&encoders, &encoder_id);
         Ok(())
     })
     .await
@@ -100,7 +94,7 @@ pub async fn encoder_delete(
             secrets.delete(&password_ref(&encoder_id)).map_err(failed)?;
         }
         configs.delete(&encoder_id)?;
-        configs.keep_off_monitor(None);
+        configs.apply_saved_input(&encoders, &encoder_id);
         encoders.forget(&encoder_id);
         Ok(())
     })
@@ -112,6 +106,10 @@ pub struct EncoderConfigs {
     db: Mutex<Connection>,
     layouts: Layouts,
     decks: Option<Arc<Decks>>,
+    /// What the layouts keep off the monitor for the encoders. It is held from the moment that an
+    /// encoder is read until it runs by that, so what was saved last counts. Only the commands that
+    /// start, save or delete an encoder wait for it.
+    kept_off_monitor: Mutex<Vec<NodeId>>,
 }
 
 impl EncoderConfigs {
@@ -127,40 +125,62 @@ impl EncoderConfigs {
             db: Mutex::new(db),
             layouts,
             decks,
+            kept_off_monitor: Mutex::default(),
         };
-        configs.tell_layouts(None);
+        if let Some(inputs) = configs.saved_inputs() {
+            let nodes = nodes_of(&inputs);
+            configs.layouts.set_encoder_inputs(nodes.clone());
+            *lock(&configs.kept_off_monitor) = nodes;
+        }
         configs
     }
 
-    /// Has the app connect nothing that takes the monitor to what the saved encoders hear, or to this
-    /// node. It blocks like [`Decks::follow`].
-    fn keep_off_monitor(&self, also: Option<NodeId>) {
-        if self.tell_layouts(also)
+    /// Runs `start` with what is saved for the encoder now. An input that is saved meanwhile gets there
+    /// after it.
+    pub fn start<T>(
+        &self,
+        encoder_id: &str,
+        start: impl FnOnce(RunConfig) -> Result<T, EncoderError>,
+    ) -> Result<T, EncoderError> {
+        let _kept_off = lock(&self.kept_off_monitor);
+        start(self.get(encoder_id)?)
+    }
+
+    /// Has the encoder hear the input that is saved now, if it runs. The app connects nothing that takes
+    /// the monitor to what a saved encoder hears. It blocks like [`Decks::follow`].
+    fn apply_saved_input(&self, encoders: &Encoders, encoder_id: &str) {
+        let mut kept_off = lock(&self.kept_off_monitor);
+        let Some(mut inputs) = self.saved_inputs() else {
+            return;
+        };
+        let nodes = nodes_of(&inputs);
+        // The encoder hears its old input until it has the new one.
+        self.keep_off_monitor([&kept_off[..], &nodes].concat());
+        if let Some(input) = inputs.remove(encoder_id) {
+            encoders.set_input(encoder_id, input);
+        }
+        self.keep_off_monitor(nodes.clone());
+        *kept_off = nodes;
+    }
+
+    fn keep_off_monitor(&self, nodes: Vec<NodeId>) {
+        if self.layouts.set_encoder_inputs(nodes)
             && let Some(decks) = &self.decks
         {
             decks.follow();
         }
     }
 
-    /// Whether the active layout has other connections by that.
-    fn tell_layouts(&self, also: Option<NodeId>) -> bool {
-        // Held until the layouts have them, so what was saved last counts.
-        let db = self.db();
-        let rows = match encoder_configs::list(&db) {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::error!(%err, "cannot read what the encoders hear");
-                return false;
-            }
-        };
-        let nodes = rows.iter().map(|row| encoder_input(row).node).chain(also);
-        let nodes = nodes.filter(|node| *node != Endpoint::master().node);
-        self.layouts.set_encoder_inputs(nodes.collect())
-    }
-
-    fn input_of(&self, encoder_id: &str) -> Result<Option<NodeId>, EncoderError> {
-        let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
-        Ok(row.map(|row| encoder_input(&row).node))
+    /// By encoder. `None` when they can't be read.
+    fn saved_inputs(&self) -> Option<HashMap<String, Endpoint>> {
+        let rows = encoder_configs::list(&self.db());
+        let rows = rows.inspect_err(|err| tracing::error!(%err, "cannot read the encoders"));
+        let inputs = rows.ok()?.into_iter();
+        Some(
+            inputs
+                .map(|row| (row.id.clone(), encoder_input(&row)))
+                .collect(),
+        )
     }
 
     fn save(&self, secrets: &Secrets, encoder: SavedEncoder) -> Result<(), EncoderError> {
@@ -237,8 +257,20 @@ impl EncoderConfigs {
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.db)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The nodes that may not get the monitor. The master is kept off it anyway.
+fn nodes_of(inputs: &HashMap<String, Endpoint>) -> Vec<NodeId> {
+    let nodes = inputs.values().map(|input| input.node.clone());
+    nodes
+        .filter(|node| *node != Endpoint::master().node)
+        .collect()
 }
 
 /// None for a row that the encoders can't run yet.
@@ -289,6 +321,8 @@ pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::net::TcpListener;
     use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use streamline_broadcast::test_host::{Host, config, host, status};
@@ -296,7 +330,7 @@ pub(crate) mod tests {
     use streamline_core::layouts::{
         DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, SAVE_DEBOUNCE, WindowPlace,
     };
-    use streamline_core::routing::OUT;
+    use streamline_core::routing::{OUT, Routing};
     use streamline_plugin_api::Connect;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -457,18 +491,47 @@ pub(crate) mod tests {
         configs
             .save(&host.secrets, hears(port(&window, OUT)))
             .unwrap();
-        configs.keep_off_monitor(None);
+        configs.apply_saved_input(&host.encoders, "main");
         assert!(!hears_the_monitor(&configs));
 
-        // Also while the encoder still goes to another one.
-        let heard_before = configs.input_of("main").unwrap();
         configs
             .save(&host.secrets, hears(Endpoint::master()))
             .unwrap();
-        configs.keep_off_monitor(heard_before);
-        assert!(!hears_the_monitor(&configs));
-        configs.keep_off_monitor(None);
+        configs.apply_saved_input(&host.encoders, "main");
         assert!(hears_the_monitor(&configs));
+    }
+
+    /// Two saves overlap: the second is done before the first one gets to the encoder.
+    #[test]
+    fn a_running_encoder_hears_what_is_saved_now_whichever_save_gets_to_it_last() {
+        let host = host();
+        let configs = configs(&host);
+        let buses = Routing {
+            buses: ["talk", "music"].map(|name| name.parse().unwrap()).to_vec(),
+            ..Routing::default()
+        };
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.set_players(Vec::new(), &buses);
+        host.store_password(host.port, "hackme");
+        host.start(config(host.port, "/live")).unwrap();
+        let input = || status(&host.store, "main")["input"]["node"].clone();
+        assert_eq!(input(), "host:master");
+
+        for node in ["bus:music", "bus:talk"] {
+            configs.save(&host.secrets, hears(port(node, OUT))).unwrap();
+        }
+
+        configs.apply_saved_input(&host.encoders, "main");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while input() != "bus:talk" {
+            assert!(Instant::now() < deadline, "it hears {}", input());
+            thread::sleep(Duration::from_millis(1));
+        }
+        configs.apply_saved_input(&host.encoders, "main");
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(input(), "bus:talk");
+        let talk = "bus:talk".parse().unwrap();
+        assert_eq!(*lock(&configs.kept_off_monitor), [talk]);
     }
 
     #[test]

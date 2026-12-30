@@ -119,7 +119,7 @@
 		<span class="form-field-label">{m.local_output_device()}</span>
 		<select
 			bind:this={selectElement}
-			class="form-input truncate"
+			class="form-input truncate pr-7"
 			value={selected}
 			disabled={!list.output || (list.devices.length === 0 && list.output.status !== 'open')}
 			onmousedown={(event) => {

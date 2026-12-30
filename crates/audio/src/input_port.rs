@@ -163,7 +163,7 @@ mod tests {
 
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::clock::{ClockChoice, ClockSource, EngineClock};
+    use crate::clock::{ClockChoice, EngineClock};
     use crate::engine::Engine;
     use crate::graph::GraphBuilder;
     use crate::levels::level_ring;
@@ -284,10 +284,19 @@ mod tests {
         let mut studio = Studio::new();
         assert!(Arc::ptr_eq(studio.choice.chosen(), studio.port.clock()));
 
+        let clock = Arc::clone(studio.port.clock());
+
         for _ in 0..3 {
+            let last_device = clock.generation();
             studio.open(microphone("clock", 1, 48_000));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !clock.follows_device_attached_after(last_device) {
+                assert!(Instant::now() < deadline, "it never follows the input");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // These blocks can be of the device that was open before.
+            while studio.output.pop().is_some() {}
             studio.wait_for(FIRST, FIRST);
-            assert_eq!(studio.port.clock().source(), ClockSource::Device);
         }
     }
 

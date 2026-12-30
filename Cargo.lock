@@ -5482,6 +5482,7 @@ dependencies = [
  "streamline-db",
  "streamline-encode",
  "streamline-media",
+ "streamline-plugin-api",
  "streamline-stream",
  "streamline-test-ffmpeg",
  "streamline-test-servers",

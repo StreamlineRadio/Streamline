@@ -2,7 +2,7 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use secrecy::SecretString;
 use streamline_encode::{
@@ -48,6 +48,13 @@ pub fn title(text: &str) -> StreamTags {
 }
 
 /// For a stream that keeps one title.
+/// A word that no run before this one had in its titles. The server keeps the last sound and titles of a
+/// stream after its source is gone, and a new listener gets those first.
+pub fn word_of_this_run() -> String {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    format!("run{}", since_epoch.as_millis())
+}
+
 pub fn one_title(text: &str) -> watch::Receiver<StreamTags> {
     watch::channel(title(text)).1
 }
@@ -169,12 +176,17 @@ fn record_in(statuses: &Statuses) -> impl FnMut(StreamStatus) + Send + 'static {
 }
 
 impl Stream {
-    pub fn start(shoutcast_config: ShoutcastConfig, codec: impl Codec + 'static) -> Self {
+    pub fn start(
+        shoutcast_config: ShoutcastConfig,
+        codec: impl Codec + 'static,
+        titles: watch::Receiver<StreamTags>,
+    ) -> Self {
         let (playing, mut reader) = Playing::start(codec);
         let statuses = Statuses::default();
         let on_status = record_in(&statuses);
         let task = tokio::spawn(async move {
-            stream_to_shoutcast_with_reconnect(&shoutcast_config, &mut reader, on_status).await
+            stream_to_shoutcast_with_reconnect(&shoutcast_config, &mut reader, &titles, on_status)
+                .await
         });
         Self {
             task,

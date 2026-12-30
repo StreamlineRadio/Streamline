@@ -20,7 +20,7 @@ pub const OGG_PAGE: [u8; 4] = *b"OggS";
 #[derive(Default)]
 struct State {
     down: AtomicBool,
-    /// What each connection got through to the server, without the request.
+    /// What each connection of a source got through to the server, without the request.
     bodies: Mutex<Vec<Vec<u8>>>,
     open: Mutex<usize>,
 }
@@ -86,6 +86,10 @@ async fn relay(mut client: TcpStream, server_port: u16, part_start: [u8; 4], sta
         request.push(byte);
     }
     server.write_all(&request).await.unwrap();
+    if request.starts_with(b"GET") {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        return;
+    }
     let connection = {
         let mut bodies = state.bodies.lock().unwrap();
         bodies.push(Vec::new());

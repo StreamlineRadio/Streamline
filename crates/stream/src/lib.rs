@@ -21,7 +21,7 @@ pub use file_output::{FileError, FileOutput, FileStatus};
 pub use icecast::{IcecastClient, IcecastConfig};
 #[cfg(feature = "test-roots")]
 pub use metadata::send_titles_trusting;
-pub use metadata::{send_titles, send_titles_in_stream, send_titles_to_shoutcast};
+pub use metadata::{send_titles, send_titles_to_shoutcast};
 pub use path_template::{ParsedPathTemplate, compose_path_template, parse_path_template};
 #[cfg(feature = "test-roots")]
 pub use reconnect::stream_with_reconnect_trusting;

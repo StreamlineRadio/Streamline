@@ -197,6 +197,7 @@ impl Engine {
         let pace = clock.pace();
         let render = Render {
             clock,
+            pace: Arc::clone(&pace),
             graph: Box::new(graph),
             graphs: receiver,
             timeline,
@@ -286,6 +287,7 @@ impl Engine {
 /// What the render thread works on.
 struct Render<C> {
     clock: C,
+    pace: Arc<EnginePace>,
     graph: Box<Graph>,
     graphs: GraphReceiver,
     timeline: Timeline,
@@ -305,6 +307,7 @@ impl<C: Clock> Render<C> {
             self.xruns.record_late_block();
             self.graph.tap_silence();
             self.deliver(SILENCE);
+            self.pace.pass_late_block();
         }
         if due == 0 {
             return;
@@ -345,9 +348,9 @@ impl<C: Clock> Render<C> {
 mod tests {
     use super::*;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::clock::{ClockSource, EngineClock};
+    use crate::clock::{ClockSource, EngineClock, LastCallback};
     use crate::crossfader::CrossfaderHandle;
-    use crate::graph::GraphBuilder;
+    use crate::graph::{GraphBuilder, Node};
     use crate::levels::{BlockLevel, LevelEntry, LevelReader, MASTER_NODE, level_ring};
     use crate::scheduler::QUEUE_CAPACITY;
     use crate::tap::{TapHandle, tap_ring};
@@ -420,6 +423,61 @@ mod tests {
         assert_eq!(output.pop(), Some(filled(0.5)));
         assert_eq!(engine.stats().late_blocks, 2);
         assert_eq!(engine.xruns().late_blocks(), 2);
+    }
+
+    /// Is three blocks late once, for blocks that were due from the epoch on.
+    struct LateClock {
+        pace: Arc<EnginePace>,
+        due: u32,
+    }
+
+    impl Clock for LateClock {
+        fn wait(&mut self) -> u32 {
+            thread::sleep(Duration::from_millis(1));
+            self.pace.set(0, BLOCK_FRAMES as u64);
+            std::mem::take(&mut self.due)
+        }
+
+        fn pace(&self) -> Arc<EnginePace> {
+            Arc::clone(&self.pace)
+        }
+    }
+
+    /// How many frames after the epoch its block is due.
+    struct DueFrames(Arc<EnginePace>);
+
+    impl Node for DueFrames {
+        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+            let epoch = LastCallback {
+                at_nanos: 0,
+                frames: 0,
+                burst_frames: 0,
+            };
+            *output = filled(self.0.frames_since(&epoch).round() as f32);
+        }
+    }
+
+    #[test]
+    fn each_block_that_comes_late_is_due_a_block_after_the_one_before_it() {
+        let pace = Arc::<EnginePace>::default();
+        let clock = LateClock {
+            pace: Arc::clone(&pace),
+            due: 4,
+        };
+        let mut builder = GraphBuilder::new();
+        let due_frames = builder.add(DueFrames(pace));
+        let graph = builder.compile(due_frames).unwrap();
+        let (writer, mut output) = block_ring(8);
+        let (level_writer, _levels) = level_ring(8);
+
+        let engine = Engine::start(graph, clock, writer, level_writer).unwrap();
+        wait_for_blocks(&engine, 4);
+
+        for _ in 0..3 {
+            assert_eq!(output.pop(), Some(SILENCE));
+        }
+        let due_frames = output.pop().map(|block| block[0][0]);
+        assert_eq!(due_frames, Some(3.0 * BLOCK_FRAMES as f32));
     }
 
     #[test]

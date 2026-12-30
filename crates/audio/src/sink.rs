@@ -255,7 +255,7 @@ impl SinkFeed {
 #[cfg(test)]
 pub(crate) fn feed_with_ring(clock: &Arc<ClockState>) -> (SinkControl, SinkFeed, Consumer<f32>) {
     let (mut control, mut feed) = sink_link(crate::collector::uncollected());
-    let (writer, ring) = crate::device::device_ring(0);
+    let (writer, ring) = crate::device::device_ring(crate::device::RING_FRAMES, 0);
     control.send(Some(SinkWriter::for_first_device(writer, clock)));
     feed.adopt_pending();
     (control, feed, ring)
@@ -407,7 +407,7 @@ mod tests {
     use crate::block_ring::{BlockReader, block_ring};
     use crate::clock::{ClockSource, EngineClock};
     use crate::collector::{retire_queue, uncollected};
-    use crate::device::device_ring;
+    use crate::device::{RING_FRAMES, device_ring};
     use crate::engine::{Clock, Engine, MAX_OUTPUT_SINKS};
     use crate::graph::{Graph, GraphBuilder, Node};
     use crate::levels::level_ring;
@@ -424,7 +424,7 @@ mod tests {
     const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
 
     fn writer_for(clock: &Arc<ClockState>, primed_frames: usize) -> (SinkWriter, Consumer<f32>) {
-        let (writer, ring) = device_ring(primed_frames);
+        let (writer, ring) = device_ring(RING_FRAMES, primed_frames);
         (SinkWriter::for_first_device(writer, clock), ring)
     }
 
@@ -662,7 +662,7 @@ mod tests {
 
         // ...but before it pushes that block, the sink moves to another device, as `open` does.
         state.detach();
-        let (second_writer, mut second_ring) = device_ring(0);
+        let (second_writer, mut second_ring) = device_ring(RING_FRAMES, 0);
         control.send(Some(SinkWriter::new(
             second_writer,
             &state,
@@ -836,7 +836,7 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
-        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
         let device = start_device(&state, ring, 60);
 
@@ -855,14 +855,14 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
-        let (first_writer, first_ring) = device_ring(PRIMED_FRAMES);
+        let (first_writer, first_ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(first_writer);
         let first_device = start_device(&state, first_ring, 40);
         let (_, last_heard_on_first) = counted_frames(&first_device.join().unwrap().0);
 
         // As `open` does: the first device closes, then the second gets its ring and attaches.
         state.detach();
-        let (second_writer, second_ring) = device_ring(PRIMED_FRAMES);
+        let (second_writer, second_ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(second_writer);
         let second_device = start_device(&state, second_ring, 40);
         let (first_heard_on_second, _) = counted_frames(&second_device.join().unwrap().0);
@@ -909,7 +909,7 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
-        let (writer, mut ring) = device_ring(PRIMED_FRAMES);
+        let (writer, mut ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
         state.attach();
 
@@ -950,7 +950,7 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Null, Arc::clone(&state))
             .unwrap();
-        let (writer, mut ring) = device_ring(0);
+        let (writer, mut ring) = device_ring(RING_FRAMES, 0);
         sink.install(writer);
         state.attach();
 
@@ -997,7 +997,7 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
-        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         let free_blocks =
             (ring.buffer().capacity() / (BLOCK_FRAMES * CHANNELS)) - PRIMED_FRAMES / BLOCK_FRAMES;
         sink.install(writer);
@@ -1021,7 +1021,7 @@ mod tests {
         let mut sink = engine
             .output_sink(Backend::Device, Arc::clone(&state))
             .unwrap();
-        let (writer, ring) = device_ring(PRIMED_FRAMES);
+        let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
         let (heard, ring) = start_device(&state, ring, 20).join().unwrap();
         let (_, last_heard_before) = counted_frames(&heard);

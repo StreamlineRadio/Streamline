@@ -471,6 +471,12 @@ impl EnginePace {
         self.burst_frames.load(Ordering::Relaxed)
     }
 
+    /// From the render thread, after a block that was late: the next one was due a block after it.
+    pub(crate) fn pass_late_block(&self) {
+        self.due_nanos.fetch_add(BLOCK_NANOS, Ordering::Relaxed);
+    }
+
+    /// For the first of the blocks that are due.
     pub(crate) fn set(&self, due_nanos: i64, burst_frames: u64) {
         self.due_nanos.store(due_nanos, Ordering::Relaxed);
         self.burst_frames.store(burst_frames, Ordering::Relaxed);
@@ -670,10 +676,8 @@ impl EngineClock {
         if now < due_nanos {
             return Step::At(due_nanos);
         }
-        let due = self.timer.take_due(now);
-        let last_due_nanos = self.timer.next_due(now) as i64 - BLOCK_NANOS;
-        self.pace.set(last_due_nanos, BLOCK_FRAMES as u64);
-        Step::Due(due)
+        self.pace.set(due_nanos as i64, BLOCK_FRAMES as u64);
+        Step::Due(self.timer.take_due(now))
     }
 }
 

@@ -37,6 +37,19 @@ pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
         host,
         name,
         microphone: None,
+        frames: BLOCK_FRAMES,
+        leaves: false,
+    })
+    .into()
+}
+
+/// A device that takes this many frames at once, whatever it is asked.
+pub(crate) fn silent_device_of(name: &'static str, frames: usize) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: HostId::Custom,
+        name,
+        microphone: None,
+        frames,
         leaves: false,
     })
     .into()
@@ -49,6 +62,19 @@ pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) 
         host: HostId::Custom,
         name,
         microphone: Some((channels, sample_rate)),
+        frames: BLOCK_FRAMES,
+        leaves: false,
+    })
+    .into()
+}
+
+/// A microphone at 48 kHz that brings this many frames at once, whatever it is asked.
+pub(crate) fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: HostId::Custom,
+        name,
+        microphone: Some((1, SAMPLE_RATE)),
+        frames,
         leaves: false,
     })
     .into()
@@ -60,6 +86,7 @@ pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
         host: cpal::ALL_HOSTS[0],
         name,
         microphone: Some((1, SAMPLE_RATE)),
+        frames: BLOCK_FRAMES,
         leaves: true,
     })
     .into()
@@ -115,6 +142,8 @@ struct SilentDevice {
     name: &'static str,
     /// The channels and the rate, for a microphone.
     microphone: Option<(ChannelCount, u32)>,
+    /// How many it takes or brings in a callback.
+    frames: usize,
     /// Whether it is unplugged while its stream opens.
     leaves: bool,
 }
@@ -192,7 +221,7 @@ impl DeviceTrait for SilentDevice {
         if self.leaves {
             leave();
         }
-        let mut buffer: Vec<f32> = (0..BLOCK_FRAMES)
+        let mut buffer: Vec<f32> = (0..self.frames)
             .flat_map(|_frame| (0..usize::from(config.channels)).map(microphone_sample))
             .collect();
         let info = InputCallbackInfo::new(InputStreamTimestamp {
@@ -216,7 +245,7 @@ impl DeviceTrait for SilentDevice {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        let mut buffer = [0.0_f32; BLOCK_FRAMES * CHANNELS];
+        let mut buffer = vec![0.0_f32; self.frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {
             callback: StreamInstant::ZERO,
             playback: StreamInstant::ZERO,
@@ -259,6 +288,7 @@ impl SilentDevice {
             .unwrap();
         SilentStream {
             running,
+            frames: self.frames,
             thread: Some(thread),
         }
     }
@@ -273,6 +303,7 @@ fn data_of(buffer: &mut [f32]) -> Data {
 
 struct SilentStream {
     running: Arc<AtomicBool>,
+    frames: usize,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -290,7 +321,7 @@ impl StreamTrait for SilentStream {
     }
 
     fn buffer_size(&self) -> Result<FrameCount, Error> {
-        Ok(BLOCK_FRAMES as FrameCount)
+        Ok(self.frames as FrameCount)
     }
 }
 

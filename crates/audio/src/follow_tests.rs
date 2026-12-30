@@ -211,7 +211,7 @@ impl Studio {
     fn add_speaker(&mut self, timing: Timing) -> usize {
         let clock = ClockState::on_time(&self.nanos);
         let xruns = XrunCounters::default();
-        let (callback, _) = ManualOutput::new(&clock, &xruns);
+        let (callback, _) = ManualOutput::new(&clock, &xruns, timing.frames);
         let (control, feed) = sink_link(uncollected());
         self.speakers.push(Speaker {
             timing,
@@ -232,7 +232,8 @@ impl Studio {
     fn open_speaker(&mut self, index: usize) {
         let now = self.now();
         let speaker = &mut self.speakers[index];
-        let (callback, writer) = ManualOutput::new(&speaker.clock, &speaker.xruns);
+        let (callback, writer) =
+            ManualOutput::new(&speaker.clock, &speaker.xruns, speaker.timing.frames);
         speaker.callback = callback;
         let writer = SinkWriter::new(writer, &speaker.clock, &self.pace);
         speaker.control.send(Some(writer));
@@ -248,7 +249,7 @@ impl Studio {
 
     fn add_microphone(&mut self, channels: usize, sample_rate: u32, mut timing: Timing) -> usize {
         let clock = ClockState::on_time(&self.nanos);
-        let (callback, reader) = ManualInput::new(&clock, channels, sample_rate);
+        let (callback, reader) = ManualInput::new(&clock, channels, sample_rate, timing.frames);
         clock.attach();
         timing.sample_rate = f64::from(sample_rate);
         timing.start(self.now());
@@ -353,6 +354,7 @@ impl Studio {
                         for speaker in &mut self.speakers {
                             speaker.feed.push(&SILENCE);
                         }
+                        self.pace.pass_late_block();
                     }
                     self.render_block();
                     look(self);
@@ -667,6 +669,91 @@ fn what_piles_up_for_a_speaker_that_stood_still_is_thrown_away_with_a_fade() {
     assert_eq!(speaker.thrown_away(), 1);
     assert!(speaker.ear.worst_bend < CLICK, "{}", speaker.ear.worst_bend);
     assert!(speaker.clock.queued_frames() < 4 * BLOCK_FRAMES as u64);
+}
+
+#[test]
+fn blocks_that_the_timer_was_late_for_are_silent_for_as_long_as_they_took() {
+    for late_blocks in [3, 10, 15] {
+        let mut studio = Studio::new();
+        let speaker = studio.add_speaker(Timing::new(0.0, 256));
+        studio.run(5.0);
+        studio.forget();
+
+        // A little more, since a block lasts no whole number of nanoseconds.
+        studio.wake_nanos +=
+            (f64::from(late_blocks) * BLOCK_FRAMES as f64 * 1e9 / RATE) as u64 + 100;
+        studio.run(5.0);
+
+        assert_eq!(studio.late_blocks, late_blocks);
+        let speaker = &studio.speakers[speaker];
+        let silent_blocks = speaker.ear.silent_frames as f64 / BLOCK_FRAMES as f64;
+        println!(
+            "{late_blocks} late blocks: {silent_blocks:.2} blocks of silence, thrown away {}",
+            speaker.thrown_away()
+        );
+        assert!(
+            silent_blocks < f64::from(late_blocks) + 1.0,
+            "{silent_blocks} blocks of silence for {late_blocks} late ones"
+        );
+        assert_eq!(speaker.thrown_away(), 0, "after {late_blocks} late blocks");
+    }
+}
+
+#[test]
+fn a_speaker_that_takes_a_lot_at_once_has_room_for_it() {
+    let mut studio = Studio::new();
+    let speaker = studio.add_speaker(Timing::new(100.0, 8_192).with_jitter(1.0));
+    studio.run(1.0);
+    studio.forget();
+    let underruns = studio.underruns();
+
+    studio.run(60.0);
+
+    studio.speakers[speaker].ear.assert_whole();
+    assert_eq!(studio.underruns(), underruns);
+    assert_eq!(studio.speakers[speaker].thrown_away(), 0);
+}
+
+#[test]
+fn a_microphone_that_brings_a_lot_at_once_has_room_for_it() {
+    for (sample_rate, frames) in [(48_000, 8_192), (44_100, 8_192), (96_000, 16_384)] {
+        let mut studio = Studio::new();
+        let timing = Timing::new(100.0, frames).with_jitter(1.0);
+        let microphone = studio.add_microphone(2, sample_rate, timing);
+        studio.run(1.0);
+        studio.forget();
+
+        studio.run(60.0);
+
+        let microphone = &studio.microphones[microphone];
+        microphone.ear.assert_whole();
+        assert_eq!(microphone.troubles, [], "at {sample_rate} Hz");
+    }
+}
+
+#[test]
+fn a_microphone_gets_more_in_reserve_after_a_short_gap_and_not_after_a_long_one() {
+    let reserve_after = |stands_still_ms: f64| {
+        let mut studio = Studio::new();
+        let microphone = studio.add_microphone(1, 48_000, Timing::new(0.0, 256));
+        studio.run(5.0);
+        studio.forget();
+        for _ in 0..3 {
+            // Short of what counts as a stall.
+            let input = &mut studio.microphones[microphone];
+            input.timing.start_nanos += stands_still_ms * 1e6;
+            input.timing.plan();
+            studio.run(5.0);
+        }
+        let microphone = &studio.microphones[microphone];
+        assert!(microphone.troubles.contains(&InputTrouble::RanDry));
+        microphone.follower.reserve_target()
+    };
+
+    assert_eq!(reserve_after(60.0), BLOCK_FRAMES as f64);
+    assert_eq!(reserve_after(90.0), BLOCK_FRAMES as f64);
+    let after_short_gaps = reserve_after(12.0);
+    assert!(after_short_gaps > BLOCK_FRAMES as f64, "{after_short_gaps}");
 }
 
 #[test]

@@ -32,7 +32,9 @@ The callback of a device only copies between the device and its ring, as in ADR 
 What a device has in stock is measured as its reserve: what is in the ring when it is at its emptiest. The fill of the ring itself is of no use for this. A device that takes 1024 frames at a time makes it jump by 1024, and what you see depends on when you look. So the callback writes down when it came and how much it took, the clock writes down when the block was due, and from those two the reserve follows as if both sides had moved their sound evenly.
 
 - The target is one block (5.3 ms). Right after the engine pushed a block that is two blocks, which is the target that the issue names.
-- When a device runs dry for want of one or two blocks, its target goes up by a block, to at most 8 blocks (43 ms). It keeps that until it is opened again. A longer gap doesn't raise the target, because then the engine or the device stood still.
+- When a device runs dry for want of one or two blocks, its target goes up by a block, to at most 8 blocks (43 ms). It keeps that until it is opened again. A longer gap doesn't raise the target, because then the engine or the device stood still. For an input that is only known when its device calls back again, so it stays silent until then.
+- When the timer is late for a few blocks, each of them has the time at which it was due. The silence that a follower plays for them is as long as they took.
+- A ring has 8192 frames. That is enough for a device that takes up to 3584 at once, and PipeWire takes 2048 at most. ADR 0003 found an ALSA codec that takes 8192 at once when it gets the buffer size of the host. Such a device is opened again with a ring of its callback plus 4608 frames, which is the most that can wait next to it.
 - What is more than 8 blocks over the target is thrown away, with a fade before and after it, and counted. That is what a device has after a stall. The resampler would need more than 20 seconds for it.
 - After a gap the sound starts again with a fade-in of 5 ms. An input fades out too when it runs dry. An output can't: its callback only copies, so it stops where the ring ends.
 
@@ -98,9 +100,9 @@ Everything in a 100 ms window that isn't the 997 Hz sine, in the worst window.
 
 | Where                                | Device frames | Device speed | Worst window |
 | ------------------------------------ | ------------- | ------------ | ------------ |
-| Simulated, callbacks exactly on time | 1024          | 0 ppm        | -139 dB      |
-|                                      | 1024          | 100 ppm      | -112 dB      |
-|                                      | 1024          | 1000 ppm     | -115 dB      |
+| Simulated, callbacks exactly on time | 256           | 0 ppm        | -127 dB      |
+|                                      | 256           | 100 ppm      | -112 dB      |
+|                                      | 256           | 1000 ppm     | -115 dB      |
 | Simulated, callbacks up to 1 ms late | 1024          | 100 ppm      | -76 dB       |
 |                                      | 2048          | -100 ppm     | -72 dB       |
 |                                      | 480           | -1000 ppm    | -80 dB       |
@@ -141,6 +143,7 @@ Two more cases have a short gap:
 - #202 gets its outputs from `Engine::output_sink`, each with a `ClockState`. #209 gets a microphone from `Engine::input`: a node for the graph that is silent while its device is missing, and `InputPort::is_missing` to tell the user.
 - Every device that is open is in the menu by itself, through `clock_devices` and `streamline:audio-clock@1`.
 - An output still has to take 48 kHz. An input can have any rate.
+- A clock that takes 8192 frames at once makes the engine render that much at once. That doesn't fit in the ring of an ordinary device next to it, so that one has a gap at every callback of the clock. Up to 4096 it does fit, in the simulation. The way out is another clock, or a larger ring for every device, which costs 64 KB for each output.
 
 ## Not measured
 

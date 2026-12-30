@@ -21,13 +21,14 @@ use streamline_core::settings::AudioHost;
 use crate::backend::Backend;
 use crate::clock::ClockState;
 use crate::device_list::{DEFAULT_OUTPUT_FOLLOWS, FoundDevice, OpenHost};
+use crate::follow::MOST_WAITING_FRAMES;
 use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice};
 use crate::output_latency::LatencyFilter;
 use crate::realtime::build_output_stream;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
-/// The ring holds this many frames. SPK-02 saw callbacks of up to 2048 frames (PipeWire's largest
+/// The ring holds this many frames, unless the device takes a lot at once. SPK-02 saw callbacks of up to 2048 frames (PipeWire's largest
 /// quantum), so the ring holds four of those.
 pub(crate) const RING_FRAMES: usize = 8192;
 /// A new ring starts with this much silence, so the first callbacks find something to copy. The
@@ -374,9 +375,40 @@ pub(crate) fn open_error(err: cpal::Error) -> DeviceError {
     }
 }
 
+/// How many frames the ring of a device holds that takes or brings `callback_frames` at once.
+pub(crate) fn ring_frames(sample_rate: u32, callback_frames: usize) -> usize {
+    let times_the_engine_rate = sample_rate.div_ceil(SAMPLE_RATE) as usize;
+    let needed_frames = callback_frames + times_the_engine_rate * MOST_WAITING_FRAMES;
+    needed_frames.max(times_the_engine_rate * RING_FRAMES)
+}
+
+/// Builds a stream with a ring of the usual size. A few devices only take the host's own buffer
+/// size, and that can be as large as the ring: such a stream is built again, with a ring that it
+/// fits in.
+pub(crate) fn build_with_room<S>(
+    sample_rate: u32,
+    mut build: impl FnMut(usize) -> Result<S, cpal::Error>,
+    stream_of: impl Fn(&S) -> &cpal::Stream,
+) -> Result<S, cpal::Error> {
+    let usual_frames = ring_frames(sample_rate, 0);
+    let built = build(usual_frames)?;
+    let callback_frames = stream_of(&built).buffer_size().unwrap_or(0);
+    let needed_frames = ring_frames(sample_rate, callback_frames as usize);
+    if needed_frames == usual_frames {
+        return Ok(built);
+    }
+    tracing::info!(callback_frames, "the device gets a larger ring");
+    // The device can be open once.
+    drop(built);
+    build(needed_frames)
+}
+
 /// A ring of interleaved stereo f32, from the engine's output to the device callback.
-pub(crate) fn device_ring(primed_frames: usize) -> (DeviceWriter, Consumer<f32>) {
-    let (mut producer, consumer) = RingBuffer::new(RING_FRAMES * CHANNELS);
+pub(crate) fn device_ring(
+    ring_frames: usize,
+    primed_frames: usize,
+) -> (DeviceWriter, Consumer<f32>) {
+    let (mut producer, consumer) = RingBuffer::new(ring_frames * CHANNELS);
     if let Ok(silence) = producer.write_chunk(primed_frames * CHANNELS) {
         silence.commit_all();
     }
@@ -530,8 +562,13 @@ pub(crate) struct ManualOutput(OutputCallback);
 
 #[cfg(test)]
 impl ManualOutput {
-    pub(crate) fn new(clock: &Arc<ClockState>, xruns: &XrunCounters) -> (Self, DeviceWriter) {
-        let (writer, ring) = device_ring(PRIMED_FRAMES);
+    pub(crate) fn new(
+        clock: &Arc<ClockState>,
+        xruns: &XrunCounters,
+        callback_frames: usize,
+    ) -> (Self, DeviceWriter) {
+        let ring_frames = ring_frames(SAMPLE_RATE, callback_frames);
+        let (writer, ring) = device_ring(ring_frames, PRIMED_FRAMES);
         let callback = OutputCallback {
             ring,
             channels: CHANNELS,
@@ -577,11 +614,12 @@ fn open_stream(
     device: &cpal::Device,
     range: &SupportedStreamConfigRange,
     buffer_size: BufferSize,
+    ring_frames: usize,
     open: Option<Arc<OpenDevice>>,
     clock: &Arc<ClockState>,
     xruns: &XrunCounters,
 ) -> Result<(OpenStream, DeviceWriter), cpal::Error> {
-    let (writer, ring) = device_ring(PRIMED_FRAMES);
+    let (writer, ring) = device_ring(ring_frames, PRIMED_FRAMES);
     let live = Arc::new(AtomicBool::new(false));
     let stream_config = StreamConfig {
         channels: range.channels(),
@@ -681,14 +719,20 @@ impl DeviceOutput {
             .ok_or(DeviceError::NoSupportedConfig)?;
         let ((open_stream, writer), buffer_size) =
             build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
-                open_stream(
-                    &device,
-                    &range,
-                    buffer_size,
-                    open.clone(),
-                    &self.clock,
-                    &self.xruns,
-                )
+                let build = |ring_frames| {
+                    open_stream(
+                        &device,
+                        &range,
+                        buffer_size,
+                        ring_frames,
+                        open.clone(),
+                        &self.clock,
+                        &self.xruns,
+                    )
+                };
+                build_with_room(SAMPLE_RATE, build, |(open_stream, _writer)| {
+                    &open_stream.stream
+                })
             })
             .map_err(open_error)?;
 
@@ -803,7 +847,7 @@ mod tests {
 
     use super::*;
     #[cfg(debug_assertions)]
-    use crate::test_device::{self, silent_device, silent_device_on};
+    use crate::test_device::{self, silent_device, silent_device_of, silent_device_on};
 
     const STEREO: ChannelCount = 2;
 
@@ -1245,7 +1289,7 @@ mod tests {
     }
 
     fn callback(channels: usize, primed_frames: usize) -> (DeviceWriter, OutputCallback) {
-        let (writer, ring) = device_ring(primed_frames);
+        let (writer, ring) = device_ring(RING_FRAMES, primed_frames);
         let clock = ClockState::new();
         clock.attach();
         (
@@ -1697,6 +1741,26 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         panic!("the device doesn't call back");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn only_a_device_that_takes_a_lot_at_once_gets_a_larger_ring() {
+        for (name, frames, ring_frames) in [
+            ("takes a block", BLOCK_FRAMES, RING_FRAMES),
+            ("takes the most of PipeWire", 2_048, RING_FRAMES),
+            ("takes what a codec does", 8_192, 8_192 + 18 * BLOCK_FRAMES),
+        ] {
+            let (mut output, clock) = device_output();
+            let device = silent_device_of(name, frames);
+
+            let (prepared, writer) = output.prepare(device.into()).unwrap();
+
+            assert_eq!(writer.ring.buffer().capacity(), CHANNELS * ring_frames);
+            assert_eq!(writer.queued_frames(), PRIMED_FRAMES);
+            output.start(prepared);
+            wait_for_a_callback(&clock);
+        }
     }
 
     #[test]

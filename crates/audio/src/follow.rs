@@ -25,6 +25,10 @@ const MOST_RESERVE: f64 = 8.0 * BLOCK;
 /// What is further over the target than this is thrown away. The resampler would need more than 20
 /// seconds for it.
 const MOST_SURPLUS: f64 = 8.0 * BLOCK;
+/// What can wait in a ring next to what the device takes or brings at once: the most reserve, the
+/// most surplus, the block that the engine is at and what the resampler needs for its filter.
+pub(crate) const MOST_WAITING_FRAMES: usize =
+    (MOST_RESERVE + MOST_SURPLUS) as usize + 2 * BLOCK_FRAMES;
 
 /// How far the ring of a device is from where it should be.
 struct Reserve {
@@ -60,8 +64,8 @@ impl Reserve {
         }
     }
 
-    /// The device ran dry. It gets more in reserve when one or two blocks would have been enough, and
-    /// not when the engine or the device stood still.
+    /// The device ran dry, and this much was missing until it went on. It gets more in reserve when
+    /// one or two blocks would have been enough, and not when the engine or the device stood still.
     fn ran_dry(&mut self, missing_frames: f64) {
         self.is_in_step = false;
         if missing_frames <= 2.0 * BLOCK {
@@ -241,9 +245,17 @@ pub(crate) enum InputTrouble {
     TooFull,
 }
 
+/// An input that has nothing to give until its device calls back again.
+struct DrySpell {
+    /// `ClockState::frames_consumed` when it began.
+    device_frames: u64,
+    missing_frames: f64,
+}
+
 /// Takes a block at a time from what an input device recorded.
 pub(crate) struct InputFollower {
     reserve: Reserve,
+    dry_spell: Option<DrySpell>,
     clock: Arc<ClockState>,
     reader: InputReader,
     resampler: AdaptiveResampler,
@@ -263,12 +275,18 @@ impl InputFollower {
         let most_frames = resampler.input_frames_max();
         Self {
             reserve: Reserve::new(pace),
+            dry_spell: None,
             clock: Arc::clone(clock),
             recorded: vec![0.0; reader.channels() * most_frames].into(),
             picked: vec![0.0; CHANNELS * most_frames].into(),
             reader,
             resampler,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_target(&self) -> f64 {
+        self.reserve.target
     }
 
     /// Fills `block` with what the device recorded next, or with silence while there is none.
@@ -280,6 +298,18 @@ impl InputFollower {
         *block = SILENCE;
         self.reserve.meet(&self.clock);
         let is_alive = self.clock.device_alive();
+        let device_frames = self.clock.frames_consumed();
+        if let Some(dry_spell) = &mut self.dry_spell {
+            if is_alive && device_frames == dry_spell.device_frames {
+                dry_spell.missing_frames += BLOCK;
+                return None;
+            }
+            // Only now it is known how long the device kept its sound to itself.
+            if is_alive {
+                self.reserve.ran_dry(dry_spell.missing_frames);
+            }
+            self.dry_spell = None;
+        }
         let mut surplus = is_alive.then(|| self.surplus()).flatten();
         if !self.reserve.is_in_step {
             self.resampler.reset();
@@ -318,7 +348,11 @@ impl InputFollower {
             fade_out(block, |index| {
                 (left - 1).saturating_sub(index) as f32 / left as f32
             });
-            self.reserve.ran_dry(self.engine_frames(wanted - read));
+            self.reserve.is_in_step = false;
+            self.dry_spell = Some(DrySpell {
+                device_frames,
+                missing_frames: self.engine_frames(wanted - read),
+            });
             // A device that is gone is no underrun.
             return is_alive.then_some(InputTrouble::RanDry);
         }

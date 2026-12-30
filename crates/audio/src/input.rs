@@ -23,8 +23,8 @@ use crate::backend::Backend;
 use crate::block_ring::Ring;
 use crate::clock::ClockState;
 use crate::device::{
-    DeviceError, OPEN_TIMEOUT, RING_FRAMES, SAMPLE_FORMATS, buffer_attempts, build_with_fallback,
-    device_name, find_by_id, open_error, report_stream_error,
+    DeviceError, OPEN_TIMEOUT, SAMPLE_FORMATS, buffer_attempts, build_with_fallback,
+    build_with_room, device_name, find_by_id, open_error, report_stream_error,
 };
 use crate::device_list::{FoundDevice, OpenHost};
 use crate::microphone;
@@ -219,8 +219,10 @@ impl ManualInput {
         clock: &Arc<ClockState>,
         channels: usize,
         sample_rate: u32,
+        callback_frames: usize,
     ) -> (Self, InputReader) {
-        let ring = Ring::new(ring_frames(sample_rate), channels);
+        let ring_frames = crate::device::ring_frames(sample_rate, callback_frames);
+        let ring = Ring::new(ring_frames, channels);
         let callback = InputCallback {
             ring: Arc::clone(&ring),
             channels,
@@ -242,11 +244,6 @@ impl ManualInput {
     pub(crate) fn run(&mut self, input: &[f32]) {
         self.0.run(input);
     }
-}
-
-/// As much time as an output's ring has.
-fn ring_frames(sample_rate: SampleRate) -> usize {
-    RING_FRAMES * sample_rate.div_ceil(SAMPLE_RATE) as usize
 }
 
 fn open_stream(
@@ -340,19 +337,22 @@ impl DeviceInput {
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let ((stream, ring), buffer_size) =
             build_with_fallback(buffer_attempts(*config.buffer_size()), |buffer_size| {
-                let ring = Ring::new(ring_frames(config.sample_rate()), channels);
-                let callback = InputCallback {
-                    ring: Arc::clone(&ring),
-                    channels,
-                    sample_rate: config.sample_rate().into(),
-                    recorded_frames: 0,
-                    clock: Arc::clone(&clock),
-                    live: Arc::clone(&live),
-                    dropped_frames: Arc::clone(&dropped_frames),
-                    xruns: xruns.clone(),
+                let build = |ring_frames| {
+                    let ring = Ring::new(ring_frames, channels);
+                    let callback = InputCallback {
+                        ring: Arc::clone(&ring),
+                        channels,
+                        sample_rate: config.sample_rate().into(),
+                        recorded_frames: 0,
+                        clock: Arc::clone(&clock),
+                        live: Arc::clone(&live),
+                        dropped_frames: Arc::clone(&dropped_frames),
+                        xruns: xruns.clone(),
+                    };
+                    let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
+                    Ok((stream, ring))
                 };
-                let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
-                Ok((stream, ring))
+                build_with_room(config.sample_rate(), build, |(stream, _ring)| stream)
             })
             .map_err(open_error)?;
 
@@ -439,7 +439,11 @@ mod tests {
 
     use super::*;
     #[cfg(debug_assertions)]
-    use crate::test_device::{microphone, microphone_sample, microphone_that_leaves};
+    use crate::device::RING_FRAMES;
+    #[cfg(debug_assertions)]
+    use crate::test_device::{
+        microphone, microphone_of, microphone_sample, microphone_that_leaves,
+    };
 
     fn range(
         channels: ChannelCount,
@@ -719,6 +723,20 @@ mod tests {
 
         assert_eq!(first_reader.queued_frames(), 0);
         drop(second);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn only_a_microphone_that_brings_a_lot_at_once_gets_a_larger_ring() {
+        for (name, frames, ring_frames) in [
+            ("brings a block", 256, RING_FRAMES),
+            ("brings a lot", 8_192, 8_192 + 18 * 256),
+        ] {
+            let (_input, mut reader) = open(microphone_of(name, frames)).unwrap();
+
+            assert_eq!(reader.ring.capacity(), ring_frames as u64);
+            assert_records(&mut reader);
+        }
     }
 
     #[test]

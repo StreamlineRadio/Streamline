@@ -7,12 +7,15 @@ use secrecy::SecretString;
 use streamline_stream::{
     ShoutcastClient, ShoutcastConfig, ShoutcastFormat, StreamError, StreamState,
 };
+use streamline_test_ffmpeg::split_frames;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::ports::ClosedPort;
-use crate::support::{PASSWORD, Playing, Stream, eventually, mp3_codec, shoutcast_config};
+use crate::support::{
+    ENOUGH_AUDIO, PASSWORD, Playing, Stream, aac_codec, eventually, mp3_codec, shoutcast_config,
+};
 
 /// What the DNAS says to a source with the right password.
 const OK2: &str = "OK2\r\nicy-caps:11\r\n\r\n";
@@ -369,13 +372,47 @@ async fn the_audio_follows_the_details_until_the_client_is_dropped() {
         .unwrap();
 
     let sending = client.send_from(&mut reader);
-    let _ = tokio::time::timeout(Duration::from_secs(1), sending).await;
+    let has_enough = || server.received()[0].audio().len() >= ENOUGH_AUDIO;
+    tokio::select! {
+        error = sending => panic!("{error}"),
+        () = eventually("the audio", has_enough) => {}
+    }
     drop(client);
 
     eventually("the server to see the end", || server.received()[0].eof).await;
     let received = server.received().remove(0);
-    assert!(received.audio().len() > 8_000, "{}", received.audio().len());
     assert_eq!(received.audio()[0], 0xFF, "not the start of an MP3 frame");
+}
+
+/// The DNAS drops AAC on its free license, so only this server hears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn aac_goes_out_in_whole_frames_also_after_a_reconnect() {
+    let Some(codec) = aac_codec() else {
+        return;
+    };
+    let server = FakeServer::start(&[Step::RefuseDetails, Step::Accept]).await;
+    let shoutcast_config = ShoutcastConfig {
+        format: ShoutcastFormat::Aac,
+        ..shoutcast_config(server.port)
+    };
+
+    let stream = Stream::start(shoutcast_config, codec);
+    stream.until(StreamState::Live, 1).await;
+    eventually("the audio", || {
+        let received = server.received();
+        received
+            .get(1)
+            .is_some_and(|received| received.audio().len() >= ENOUGH_AUDIO)
+    })
+    .await;
+
+    let received = server.received().remove(1);
+    let details = received.details();
+    assert!(
+        details.contains(&"content-type:audio/aacp".to_owned()),
+        "{details:?}"
+    );
+    assert!(split_frames(received.audio()).0.len() > 10);
 }
 
 #[tokio::test]

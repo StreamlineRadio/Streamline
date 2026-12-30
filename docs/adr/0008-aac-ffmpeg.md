@@ -65,7 +65,7 @@ A few files of FFmpeg have terms of their own that ask to be repeated, and so do
 
 ### The workflow
 
-`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. The ruleset doesn't require it, so it can't hold up another pull request. The programs are in a cache, with a key of the files that they are built from. Linux takes a minute, macOS two, and Windows with its check and the refusals are done within three. macOS has a job of its own that nothing waits for, because a Mac runner can take long to come free. Once GitHub had none at all for 15 minutes and stopped the job.
+`ffmpeg.yml` runs when `tools/ffmpeg` or the workflow changes, by hand, and when another workflow calls it. `rust.yml` calls it for every pull request, for the AAC tests, so the required checks `Rust (Linux)` and `Rust (Windows)` wait for the Linux and the Windows program. The programs are in a cache, with a key of the files that they are built from. When the cache is empty and ffmpeg.org is down, there is no source code to build: both checks fail, and no pull request can merge until the site is back and the failed jobs have run again. Linux takes a minute, macOS two, and Windows with its check and the refusals are done within three. macOS has a job of its own that nothing waits for, because a Mac runner can take long to come free. Once GitHub had none at all for 15 minutes and stopped the job.
 
 ## Measurements
 

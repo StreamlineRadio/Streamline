@@ -1,5 +1,5 @@
-//! Stands between a source and the Icecast test server, to take the server away in the middle of a
-//! page and to see exactly what each connection sends.
+//! Stands between a source and the Icecast test server, to take the server away in the middle of an
+//! Ogg page or an AAC frame, and to see exactly what each connection sends.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +10,12 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::support::eventually;
 
-/// How much of a page still goes through when the connection is cut: its header and some audio.
-const PART_OF_A_PAGE: usize = 100;
+/// How much of a page or a frame still goes through when the connection is cut: its header and some
+/// audio.
+const PART: usize = 100;
+
+/// What every page of Ogg starts with.
+pub const OGG_PAGE: [u8; 4] = *b"OggS";
 
 #[derive(Default)]
 struct State {
@@ -28,7 +32,8 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub async fn start(server_port: u16) -> Self {
+    /// `part_start` is what the parts of the stream start with, to cut in the middle of one.
+    pub async fn start(server_port: u16, part_start: [u8; 4]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(State::default());
@@ -37,14 +42,14 @@ impl Relay {
             let mut relays = JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
                 if !shared.down.load(Ordering::Acquire) {
-                    relays.spawn(relay(client, server_port, Arc::clone(&shared)));
+                    relays.spawn(relay(client, server_port, part_start, Arc::clone(&shared)));
                 }
             }
         });
         Self { port, state, task }
     }
 
-    /// Ends the connection in the middle of a page, and lets no other one through until
+    /// Ends the connection in the middle of a page or a frame, and lets no other one through until
     /// [`Relay::restore`].
     pub async fn cut(&self) {
         self.state.down.store(true, Ordering::Release);
@@ -69,7 +74,7 @@ impl Drop for Relay {
     }
 }
 
-async fn relay(mut client: TcpStream, server_port: u16, state: Arc<State>) {
+async fn relay(mut client: TcpStream, server_port: u16, part_start: [u8; 4], state: Arc<State>) {
     let mut server = TcpStream::connect(("127.0.0.1", server_port))
         .await
         .unwrap();
@@ -95,8 +100,8 @@ async fn relay(mut client: TcpStream, server_port: u16, state: Arc<State>) {
             let mut passed = &buffer[..count];
             let cut_at = passed
                 .windows(4)
-                .rposition(|window| window == b"OggS")
-                .map(|page| page + PART_OF_A_PAGE)
+                .rposition(|window| window == part_start)
+                .map(|part| part + PART)
                 .filter(|&cut_at| cut_at < count && state.down.load(Ordering::Acquire));
             if let Some(cut_at) = cut_at {
                 passed = &passed[..cut_at];

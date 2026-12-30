@@ -5483,6 +5483,7 @@ dependencies = [
  "streamline-encode",
  "streamline-media",
  "streamline-stream",
+ "streamline-test-ffmpeg",
  "streamline-test-servers",
  "tempfile",
  "tokio",
@@ -5563,6 +5564,7 @@ dependencies = [
  "audioadapter-buffers",
  "flac-codec",
  "getrandom 0.4.4",
+ "libc",
  "md5",
  "mp3lame-encoder",
  "mp3lame-sys",
@@ -5575,10 +5577,15 @@ dependencies = [
  "streamline-core",
  "streamline-db",
  "streamline-media",
+ "streamline-test-ffmpeg",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "vorbis_rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5701,6 +5708,7 @@ dependencies = [
  "streamline-encode",
  "streamline-media",
  "streamline-stream",
+ "streamline-test-ffmpeg",
  "streamline-test-servers",
  "tempfile",
  "thiserror 2.0.21",
@@ -5717,6 +5725,13 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "streamline-sdk",
+]
+
+[[package]]
+name = "streamline-test-ffmpeg"
+version = "0.0.1"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

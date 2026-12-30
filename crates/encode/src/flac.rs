@@ -50,7 +50,7 @@ impl FlacCodec {
     /// encoder of its own.
     pub fn new(format: PcmFormat) -> Result<Self, CodecError> {
         if !matches!(format.channels, 1 | 2) {
-            return Err(CodecError(format!(
+            return Err(CodecError::Failed(format!(
                 "{} channels, use 1 or 2",
                 format.channels
             )));
@@ -192,7 +192,7 @@ fn write_short_frame(
 }
 
 fn flac_error(err: flac_codec::Error) -> CodecError {
-    CodecError(format!("FLAC: {err}"))
+    CodecError::Failed(format!("FLAC: {err}"))
 }
 
 /// The nearest of the 2^24 steps. Audio above full scale is clipped, and NaN is silence.

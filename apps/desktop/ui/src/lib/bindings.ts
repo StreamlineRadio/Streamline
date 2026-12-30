@@ -630,6 +630,12 @@ export type EncoderFailure =
 "noPassword" | 
 /**  The encoder failed. */
 "codec" | 
+/**  The program that encodes AAC isn't there. */
+"aacMissing" | 
+/**  The system doesn't let the program that encodes AAC start. A virus scanner can do that. */
+"aacBlocked" | 
+/**  The program that encodes AAC stopped or hung. The encoder starts it again until it works. */
+"aacFailed" | 
 /**  The folder of the recording isn't there, or its file was deleted. */
 "fileMissing" | 
 /**  There is no permission to write the recording there. */
@@ -649,7 +655,10 @@ export type EncoderRunState =
 "connecting" | 
 /**  The stream is on the server, or the recording is written to its file. */
 "live" | 
-/**  The connection was refused or dropped, and a new one is waiting or being made. */
+/**
+ *  The connection was refused or dropped, and a new one is waiting or being made. Or the
+ *  encoder gives nothing after a crash of its program, which it starts again.
+ */
 "reconnecting" | 
 /**  Stopped by an error that a retry can't fix. */
 "failed" | 
@@ -660,7 +669,9 @@ export type EncoderRunState =
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
 
@@ -668,13 +679,15 @@ export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Deserialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError?: EncoderFailure | null,
 	/**
@@ -688,7 +701,7 @@ export type EncoderStatusView_Deserialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners?: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -699,13 +712,15 @@ export type EncoderStatusView_Deserialize = {
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Serialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError: EncoderFailure | null,
 	/**
@@ -719,7 +734,7 @@ export type EncoderStatusView_Serialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -1483,10 +1498,10 @@ export type StoreUpdate = {
 	live: LiveValue[],
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Deserialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1511,7 +1526,7 @@ export type StreamConfig_Deserialize = {
 	url?: string | null,
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Serialize = {
 	encoderId: string,
 	bitrateKbps: number,

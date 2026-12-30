@@ -85,9 +85,8 @@ pub struct StreamStatus {
 /// error.
 ///
 /// The audio the encoder wrote while there was no connection waits in its byte ring. A new
-/// connection sends the newest 2 seconds of it at once, and skips the rest. The 2 seconds are
-/// counted at the encoder's bitrate. For Ogg they come after header pages, as a new logical stream,
-/// so everybody who joins from then on can play it.
+/// connection sends the newest 2 seconds of it at once, and skips the rest. For Ogg they come after
+/// header pages, as a new logical stream, so everybody who joins from then on can play it.
 ///
 /// Only one TLS handshake runs at a time. On Windows and macOS a certificate check can outlast its
 /// connect, and then the next connects wait for it, each for as long as a connect may take. A check
@@ -213,7 +212,6 @@ async fn keep_connected<Connecting, Connected: Source>(
 where
     Connecting: Future<Output = Result<Connected, StreamError>>,
 {
-    let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
     let mut status = StreamStatus {
         state: StreamState::Connecting,
@@ -229,7 +227,7 @@ where
             Ok(mut source) => {
                 let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
-                status.gap_bytes += reader.start_over(burst_bytes) as u64;
+                status.gap_bytes += reader.start_over(BURST) as u64;
                 status.gap_bytes += reader.dropped_bytes() - dropped_while_up;
                 if status.gap_bytes > gap_before {
                     reader.record_buffering_event();

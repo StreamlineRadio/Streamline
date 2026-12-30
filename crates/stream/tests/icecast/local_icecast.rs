@@ -281,7 +281,7 @@ async fn shown_title(icecast: &Icecast, mount: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
+pub async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
     let deadline = Instant::now() + within;
     loop {
         let shown = shown_title(icecast, mount).await;

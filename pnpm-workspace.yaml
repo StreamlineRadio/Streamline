@@ -5,3 +5,4 @@ packages:
   - 'sdk/examples/*'
   - 'modules/*'
   - 'scripts'
+  - 'tools/ffmpeg'

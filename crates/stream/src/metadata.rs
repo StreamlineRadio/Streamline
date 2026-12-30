@@ -1,51 +1,61 @@
-//! Sends the now-playing title to Icecast with the `updinfo` admin request, which changes the
-//! title of a mount that has a source.
+//! Sends the now-playing title to the listeners. For MP3 and AAC that goes to Icecast with the
+//! `updinfo` admin request, which changes the title of a mount that has a source. Icecast refuses
+//! that for Ogg, where the title is in the stream itself. Shoutcast 1 has a request of its own, and
+//! over Ultravox [`crate::UltravoxClient`] sends the titles between the audio.
+//!
+//! The functions of `reconnect.rs` do all of this for a stream.
 
 use std::fmt::Write as _;
+use std::future;
 use std::time::Duration;
 
 use secrecy::zeroize::Zeroizing;
+use streamline_encode::{StreamStarter, StreamTags};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
-use crate::icecast::{
-    TlsHandshakes, find, head_with_authorization, host_header, in_time, open, parse_status,
-    single_line, write_and_flush,
-};
-use crate::{IcecastConfig, StreamError};
+use crate::connection::{host_header, in_time, open_socket, single_line, write_and_flush};
+use crate::icecast::{TlsHandshakes, find, head_with_authorization, open, parse_status};
+use crate::reconnect::{BACKOFF_MAX, ExponentialBackoff};
+use crate::{IcecastConfig, ShoutcastConfig, StreamError};
 
 /// The least time between the starts of two requests.
-const MIN_INTERVAL: Duration = Duration::from_secs(3);
-/// Icecast drops a request whose head is 4096 bytes or more, without an answer.
+pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Icecast and the Shoutcast DNAS drop a request whose head is 4096 bytes or more, without an answer.
 const MAX_HEAD_BYTES: usize = 4096;
-/// A character takes at most 12 bytes once percent-encoded, so the longest title leaves room for
-/// the rest of a head of a typical size.
-const MAX_TITLE_CHARS: usize = 256;
 /// The most of an answer that is read. The answers of Icecast are a few hundred bytes.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 /// What Icecast answers, with status 200, to a mount that can't take a title, like an Ogg stream.
 const URL_UPDATES_REFUSED: &str = "will not accept URL updates";
 
 /// Keeps the title that Icecast shows for the mount up to date with the newest value of `titles`,
-/// until the sender of `titles` is gone. The title that is there when it starts goes out first.
+/// until the sender of `titles` is gone. The title that is there when it starts goes out first, as
+/// the one line of [`StreamTags::line`].
 ///
 /// At most one request goes out every 3 seconds. A title that arrives sooner waits for its turn,
 /// and a newer one takes its place. A title without text, once control characters and the space
 /// around it are gone, is not sent: the server keeps showing the title it has. Titles are cut to
 /// 256 characters.
 ///
+/// The title that the server has already is not sent either, also when it only differs in what is
+/// taken out.
+///
+/// It is for MP3 and AAC. [`send_titles_in_stream`] does the same for Ogg.
+///
 /// The credentials are those of the source: Icecast lets a source change the title of its own
-/// mount. A request that fails on the network is tried again in its turn, unless the sender of
-/// `titles` is gone by then, which ends the run without another request. Any other refusal ends the run with its
-/// error, since asking again won't change the answer: [`StreamError::Auth`],
-/// [`StreamError::Forbidden`], [`StreamError::MountNotFound`] when no source is on the mount, and
-/// [`StreamError::Protocol`] for a mount that takes no titles or a request too long for Icecast.
+/// mount. [`StreamError::Auth`], [`StreamError::Forbidden`] and [`StreamError::Certificate`] end the
+/// run, since asking again won't change the answer. After any other failure the title goes out again
+/// 3 seconds after the start of the request that failed, and then after 6, 12, 24 and 30 seconds: a
+/// proxy can lose the server for a moment, and a mount can come later than its source. A new title
+/// doesn't wait for a long pause to end, only for its turn. One that goes through starts the pauses
+/// over. Once the sender of `titles` is gone, nothing is tried again.
+///
 /// A source that connects again has to start a new run, because the server shows no title for it
-/// until it hears one.
+/// until it hears one. [`crate::stream_with_reconnect`] does that.
 pub async fn send_titles(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
 ) -> Result<(), StreamError> {
     send_titles_with(icecast_config, titles, &TlsHandshakes::trusting(&[])).await
 }
@@ -55,7 +65,7 @@ pub async fn send_titles(
 #[cfg(feature = "test-roots")]
 pub async fn send_titles_trusting(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
     extra_roots: &[Vec<u8>],
 ) -> Result<(), StreamError> {
     send_titles_with(
@@ -66,66 +76,138 @@ pub async fn send_titles_trusting(
     .await
 }
 
-async fn send_titles_with(
+pub(crate) async fn send_titles_with(
     icecast_config: &IcecastConfig,
-    titles: &mut watch::Receiver<String>,
+    titles: &mut watch::Receiver<StreamTags>,
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
-    keep_updated(&icecast_config.mount, titles, |title| async move {
-        update(icecast_config, &title, tls_handshakes).await
+    keep_updated(&icecast_config.mount, titles, |tags| async move {
+        update(icecast_config, &tags.line(), tls_handshakes).await
     })
     .await
 }
 
-/// The loop of [`send_titles`], with the request as a parameter so the tests can run it without a
-/// network.
+/// Keeps the title that a Shoutcast server shows for the stream up to date, at the pace of
+/// [`send_titles`], with the same titles and until the same end.
+///
+/// The password of the source is in the address of the request, where Shoutcast wants it. Anybody on
+/// the way to the server can read it, and a proxy may write it to its log.
+///
+/// The DNAS 2.6 only has one refusal: [`StreamError::Auth`]. To everything else it says "OK", also
+/// when it ignores the title and keeps showing the last one. It does that when no source is on the
+/// stream, and for the titles that it takes for a placeholder or a mistake: "Unknown", "Track 1",
+/// "Artist - ..." and all that start with a mark like `(`, `'`, `!`, `+` or `.`.
+pub async fn send_titles_to_shoutcast(
+    shoutcast_config: &ShoutcastConfig,
+    titles: &mut watch::Receiver<StreamTags>,
+) -> Result<(), StreamError> {
+    let stream = &shoutcast_config.label(shoutcast_config.source_port);
+    keep_updated(stream, titles, |tags| async move {
+        update_shoutcast(shoutcast_config, &tags.line()).await
+    })
+    .await
+}
+
+/// Keeps the title in the Ogg stream of the encoder up to date with the newest value of `titles`,
+/// until the sender of `titles` is gone. It takes the same titles as [`send_titles`], and at the
+/// same pace.
+///
+/// Another title starts a new logical stream at the audio that is encoded next, so a listener
+/// gets it with that audio. `docs/ogg-titles.md` lists the players that stop at a new stream.
+///
+/// Run it for as long as the encoder runs, also while there is no connection: the title is part of
+/// the audio that goes out later.
+pub(crate) async fn send_titles_in_stream(
+    stream: &str,
+    stream_starter: &StreamStarter,
+    titles: &mut watch::Receiver<StreamTags>,
+) {
+    keep_updated(stream, titles, |tags| {
+        stream_starter.start_stream(tags);
+        future::ready(Ok(()))
+    })
+    .await
+    .expect("the encoder refuses no title");
+}
+
+/// The loop of [`send_titles`] and [`send_titles_in_stream`], with the request as a parameter. The
+/// log calls the stream `stream`.
 async fn keep_updated<Request, Response>(
-    mount: &str,
-    titles: &mut watch::Receiver<String>,
+    stream: &str,
+    titles: &mut watch::Receiver<StreamTags>,
     mut request: Request,
 ) -> Result<(), StreamError>
 where
-    Request: FnMut(String) -> Response,
+    Request: FnMut(StreamTags) -> Response,
     Response: Future<Output = Result<(), StreamError>>,
 {
-    let mut last_request: Option<Instant> = None;
-    // The title that is there goes out first.
-    let mut first = true;
-    // The last request failed on the network, and its title has to go out again.
-    let mut failed = false;
+    let mut next_turn = Instant::now();
+    let mut backoff = ExponentialBackoff::new(MIN_INTERVAL, BACKOFF_MAX);
+    let mut last_tags = StreamTags::default();
+    // Why the last request failed, and when its title goes out again.
+    let mut last_failure: Option<(StreamError, Instant)> = None;
     loop {
-        if !(first || failed) && titles.changed().await.is_err() {
-            return Ok(());
-        }
-        if let Some(last_request) = last_request {
-            sleep_until(last_request + MIN_INTERVAL).await;
-        }
-        if failed && titles.has_changed().is_err() {
-            return Ok(());
-        }
-        let title = song(&titles.borrow_and_update());
-        first = false;
-        failed = false;
-        if title.is_empty() {
+        let tags = titles.borrow_and_update().cleaned();
+        let is_retry = tags == last_tags;
+        let due = if tags == StreamTags::default() {
+            None
+        } else if is_retry {
+            last_failure.as_ref().map(|(_, retry_at)| *retry_at)
+        } else {
+            Some(next_turn)
+        };
+        let Some(due) = due else {
+            if titles.changed().await.is_err() {
+                return Ok(());
+            }
             continue;
-        }
-        last_request = Some(Instant::now());
-        tracing::debug!(%mount, "updating the title on Icecast");
-        let outcome = request(title).await;
-        match outcome {
-            Ok(()) => {}
-            Err(err @ StreamError::Network(_)) => {
-                tracing::warn!(%mount, %err, "cannot update the title");
-                if titles.has_changed().is_err() {
-                    return Ok(());
-                }
-                failed = true;
-            }
-            Err(err) => {
-                tracing::warn!(%mount, %err, "Icecast refused the title");
-                return Err(err);
+        };
+        if Instant::now() < due {
+            tokio::select! {
+                biased;
+                changed = titles.changed() => match changed {
+                    Ok(()) => continue,
+                    Err(_) if is_retry => return Ok(()),
+                    Err(_) => sleep_until(due).await,
+                },
+                () = sleep_until(due) => {}
             }
         }
+        let requested_at = Instant::now();
+        next_turn = requested_at + MIN_INTERVAL;
+        tracing::debug!(%stream, "updating the title");
+        let outcome = request(tags.clone()).await;
+        last_tags = tags;
+        let Err(err) = outcome else {
+            last_failure = None;
+            backoff.reset();
+            continue;
+        };
+        let is_repeat = last_failure.as_ref().is_some_and(|(last, _)| *last == err);
+        log_failure(stream, &err, is_repeat);
+        if matches!(
+            err,
+            StreamError::Auth | StreamError::Forbidden | StreamError::Certificate(_)
+        ) {
+            return Err(err);
+        }
+        if titles.has_changed().is_err() {
+            return Ok(());
+        }
+        last_failure = Some((err, requested_at + backoff.next_delay()));
+    }
+}
+
+/// A proxy can refuse every title of a show, so only the first of the same failures is a warning.
+fn log_failure(stream: &str, err: &StreamError, is_repeat: bool) {
+    let what = match err {
+        StreamError::Network(_) | StreamError::Tls(_) => "cannot update the title",
+        _ => "the server refused the title",
+    };
+    if is_repeat {
+        tracing::debug!(%stream, %err, "{what}");
+    } else {
+        tracing::warn!(%stream, %err, "{what}");
     }
 }
 
@@ -135,11 +217,7 @@ async fn update(
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> Result<(), StreamError> {
     let head = request_head(icecast_config, title);
-    if head.len() >= MAX_HEAD_BYTES {
-        return Err(StreamError::Protocol(
-            "the request is too long for Icecast".to_owned(),
-        ));
-    }
+    check_length(&head)?;
     let turn = tls_handshakes.turn().await?;
     in_time(async {
         let mut socket = open(icecast_config, tls_handshakes, turn).await?;
@@ -153,6 +231,32 @@ async fn update(
         }
     })
     .await
+}
+
+async fn update_shoutcast(
+    shoutcast_config: &ShoutcastConfig,
+    title: &str,
+) -> Result<(), StreamError> {
+    let head = shoutcast_request_head(shoutcast_config, title);
+    check_length(&head)?;
+    in_time(async {
+        let mut socket = open_socket(&shoutcast_config.host, shoutcast_config.port).await?;
+        write_and_flush(&mut socket, head.as_bytes()).await?;
+        match read_response(&mut socket).await? {
+            (200..=299, _) => Ok(()),
+            (status, _) => Err(StreamError::from_status(status)),
+        }
+    })
+    .await
+}
+
+fn check_length(head: &str) -> Result<(), StreamError> {
+    if head.len() >= MAX_HEAD_BYTES {
+        return Err(StreamError::Protocol(
+            "the request is too long for the server".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The status of the response and its body, read as far as the `Content-Length` says. A status
@@ -207,7 +311,7 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
          Host: {host}\r\n",
         mount = percent_encode(&single_line(&icecast_config.mount)),
         title = percent_encode(title),
-        host = host_header(icecast_config),
+        host = host_header(&icecast_config.host, icecast_config.port),
     );
     let after_authorization = format!(
         "User-Agent: Streamline/{version}\r\n\
@@ -218,19 +322,35 @@ fn request_head(icecast_config: &IcecastConfig, title: &str) -> Zeroizing<String
     head_with_authorization(icecast_config, &before_authorization, &after_authorization)
 }
 
-/// The title as it is sent: no control characters, no space around it, at most 256 characters.
-fn song(title: &str) -> String {
-    single_line(title)
-        .trim()
-        .chars()
-        .take(MAX_TITLE_CHARS)
-        .collect()
+/// The `GET` request for a Shoutcast server. Version 1 only takes it from a browser, which it tells by
+/// "Mozilla" in the `User-Agent`.
+fn shoutcast_request_head(shoutcast_config: &ShoutcastConfig, title: &str) -> Zeroizing<String> {
+    let password = Zeroizing::new(percent_encode(&shoutcast_config.password_text()));
+    let stream = shoutcast_config.stream_id.map(|id| format!("&sid={id}"));
+    let after_password = format!(
+        "{stream}&song={title} HTTP/1.0\r\n\
+         Host: {host}\r\n\
+         User-Agent: Streamline/{version} (Mozilla compatible)\r\n\
+         \r\n",
+        stream = stream.unwrap_or_default(),
+        title = percent_encode(title),
+        host = host_header(&shoutcast_config.host, shoutcast_config.port),
+        version = env!("CARGO_PKG_VERSION"),
+    );
+    Zeroizing::new(
+        [
+            "GET /admin.cgi?mode=updinfo&pass=",
+            &password,
+            &after_password,
+        ]
+        .concat(),
+    )
 }
 
 /// Everything but letters, digits and `-._~` as `%XX` per byte, so the text can't end its query
-/// value or start another one.
+/// value or start another one. The buffer never grows, so of a password no copy stays behind.
 fn percent_encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
+    let mut encoded = String::with_capacity(3 * text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             encoded.push(char::from(byte));
@@ -244,15 +364,18 @@ fn percent_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::iter;
     use std::sync::{Arc, Mutex};
 
     use secrecy::SecretString;
+    use streamline_encode::{Encoder, OpusCodec, PcmFormat};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::advance;
 
     use super::*;
-    use crate::icecast::HANDSHAKE_TIMEOUT;
+    use crate::ShoutcastFormat;
+    use crate::connection::HANDSHAKE_TIMEOUT;
     use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]
@@ -263,17 +386,11 @@ mod tests {
         assert_eq!(percent_encode(""), "");
     }
 
-    #[test]
-    fn the_song_has_no_control_characters_or_surrounding_space() {
-        assert_eq!(song(" \tArtist - Title\r\n"), "Artist - Title");
-        assert_eq!(song("A\u{0}B\u{7f}C\u{85}D"), "ABCD");
-        assert_eq!(song("  \r\n"), "");
-    }
-
-    #[test]
-    fn the_song_is_cut_at_256_characters() {
-        assert_eq!(song(&"é".repeat(300)), "é".repeat(256));
-        assert_eq!(song(&"a".repeat(256)), "a".repeat(256));
+    fn title(text: &str) -> StreamTags {
+        StreamTags {
+            title: Some(text.to_owned()),
+            artist: None,
+        }
     }
 
     fn icecast_config(mount: &str, password: &str) -> IcecastConfig {
@@ -302,7 +419,7 @@ mod tests {
     fn the_longest_request_head_fits_the_limit_of_icecast() {
         let icecast_config = icecast_config("/a-mount-of-a-typical-length.mp3", "typical-password");
 
-        let head = request_head(&icecast_config, &song(&"\u{1F3B5}".repeat(1_000)));
+        let head = request_head(&icecast_config, &title(&"\u{1F3B5}".repeat(1_000)).line());
 
         assert!(head.len() < 4096, "{}", head.len());
     }
@@ -315,6 +432,32 @@ mod tests {
         let head = request_head(&icecast_config, &long);
 
         assert!(head.contains("Authorization: Basic "));
+        assert_eq!(head.capacity(), head.len());
+    }
+
+    #[test]
+    fn the_password_for_shoutcast_is_never_in_a_buffer_that_grew() {
+        let password = "\u{e9}&".repeat(1_000);
+        let shoutcast_config = ShoutcastConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 8000,
+            source_port: 8001,
+            password: SecretString::from(password.clone()),
+            stream_id: None,
+            format: ShoutcastFormat::Mp3,
+            stream_name: None,
+            genre: None,
+            url: None,
+            public_listing: false,
+            bitrate_kbps: 128,
+        };
+
+        let encoded = percent_encode(&password);
+        let head = shoutcast_request_head(&shoutcast_config, "Title");
+
+        assert_eq!(encoded.len(), 9_000);
+        assert_eq!(encoded.capacity(), 9_000);
+        assert!(head.contains(&encoded));
         assert_eq!(head.capacity(), head.len());
     }
 
@@ -335,17 +478,17 @@ mod tests {
         first_title: &str,
         replies: Vec<Reply>,
     ) -> (
-        watch::Sender<String>,
+        watch::Sender<StreamTags>,
         Requests,
         JoinHandle<Result<(), StreamError>>,
     ) {
-        let (titles, mut receiver) = watch::channel(first_title.to_owned());
+        let (titles, mut receiver) = watch::channel(title(first_title));
         let requests = Requests::default();
         let recorded = Arc::clone(&requests);
         let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
         let running = tokio::spawn(async move {
-            keep_updated("/live", &mut receiver, |title| {
-                recorded.lock().unwrap().push((Instant::now(), title));
+            keep_updated("/live", &mut receiver, |tags| {
+                recorded.lock().unwrap().push((Instant::now(), tags.line()));
                 let reply = replies.lock().unwrap().pop_front().unwrap_or(Reply::Accept);
                 async move {
                     match reply {
@@ -394,14 +537,46 @@ mod tests {
         let (titles, requests, _running) = run("", vec![]);
 
         wait(10.0).await;
-        titles.send(" \r\n".to_owned()).unwrap();
+        titles.send(title(" \r\n")).unwrap();
         wait(10.0).await;
         assert!(titles_in(&requests).is_empty());
 
-        titles.send("Title".to_owned()).unwrap();
+        titles.send(title("Title")).unwrap();
         wait(0.1).await;
 
         assert_eq!(titles_in(&requests), ["Title"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_another_title_starts_an_ogg_stream() {
+        let format = PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let codec = OpusCodec::new(96, format, StreamTags::default()).unwrap();
+        let (encoder, mut writer, mut reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
+        let stream_starter = reader.stream_starter();
+        let (titles, mut receiver) = watch::channel(title("One"));
+        let mut ogg = Vec::new();
+
+        let changes = async {
+            for text in ["One", "One", " One\n", " ", "Two"] {
+                titles.send(title(text)).unwrap();
+                wait(3.0).await;
+                writer.push(&[0.0; 2 * 4_800]);
+                ogg.extend(iter::repeat_with(|| reader.pop()).find_map(|chunk| chunk));
+            }
+        };
+        tokio::select! {
+            () = send_titles_in_stream("/live", &stream_starter, &mut receiver) => panic!("it ended"),
+            () = changes => {}
+        }
+
+        drop(encoder);
+        ogg.extend(iter::from_fn(|| reader.pop()));
+        let ogg = String::from_utf8_lossy(&ogg.concat()).into_owned();
+        assert_eq!(ogg.matches("OpusHead").count(), 2);
+        assert!(ogg.find("TITLE=One") < ogg.find("TITLE=Two"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -410,7 +585,7 @@ mod tests {
         wait(10.0).await;
 
         let changed_at = Instant::now();
-        titles.send("Late".to_owned()).unwrap();
+        titles.send(title("Late")).unwrap();
         wait(0.1).await;
 
         let requests = requests.lock().unwrap();
@@ -424,8 +599,8 @@ mod tests {
         wait(0.5).await;
         assert_eq!(titles_in(&requests), ["one"]);
 
-        for title in ["two", "three", "four"] {
-            titles.send(title.to_owned()).unwrap();
+        for text in ["two", "three", "four"] {
+            titles.send(title(text)).unwrap();
             wait(0.5).await;
         }
         wait(1.0).await;
@@ -447,7 +622,7 @@ mod tests {
         wait(10.0).await;
 
         let changed_at = Instant::now();
-        titles.send("two".to_owned()).unwrap();
+        titles.send(title("two")).unwrap();
         wait(0.1).await;
 
         let requests = requests.lock().unwrap();
@@ -459,9 +634,9 @@ mod tests {
     async fn a_long_run_of_changes_never_beats_one_request_per_three_seconds() {
         let (titles, requests, _running) = run("0", vec![]);
 
-        for title in 1..=100 {
+        for number in 1..=100 {
             wait(0.25).await;
-            titles.send(title.to_string()).unwrap();
+            titles.send(title(&number.to_string())).unwrap();
         }
         wait(5.0).await;
 
@@ -474,31 +649,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_that_failed_on_the_network_is_tried_again_at_the_next_slot() {
-        let (_titles, requests, running) = run(
-            "Title",
-            vec![Reply::Fail(StreamError::Network("hung up".to_owned()))],
-        );
-
-        wait(2.0).await;
-        assert_eq!(titles_in(&requests), ["Title"]);
-        wait(2.0).await;
-
-        assert_eq!(titles_in(&requests), ["Title", "Title"]);
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests[1].0 - requests[0].0, Duration::from_secs(3));
-        assert!(!running.is_finished());
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_retry_sends_the_newest_title() {
-        let (titles, requests, _running) = run(
-            "old",
-            vec![Reply::Fail(StreamError::Network("hung up".to_owned()))],
-        );
+        let (titles, requests, _running) = run("old", vec![hung_up()]);
         wait(1.0).await;
 
-        titles.send("new".to_owned()).unwrap();
+        titles.send(title("new")).unwrap();
         wait(5.0).await;
 
         assert_eq!(titles_in(&requests), ["old", "new"]);
@@ -516,13 +671,118 @@ mod tests {
         assert!(!running.is_finished());
     }
 
+    fn hung_up() -> Reply {
+        Reply::Fail(StreamError::Network("hung up".to_owned()))
+    }
+
+    /// The seconds between the requests.
+    fn pauses(requests: &Requests) -> Vec<u64> {
+        let requests = requests.lock().unwrap();
+        requests
+            .windows(2)
+            .map(|pair| (pair[1].0 - pair[0].0).as_secs())
+            .collect()
+    }
+
+    /// Another answer can come from a proxy that has no server behind it for a moment, or from a
+    /// certificate check that broke down. A proxy can also hang up on every title.
     #[tokio::test(start_paused = true)]
-    async fn any_other_error_ends_the_run_and_is_not_tried_again() {
+    async fn a_failure_that_can_pass_is_tried_again_after_a_longer_pause_each_time() {
+        for err in [
+            StreamError::Network("hung up".to_owned()),
+            StreamError::Tls("task 7 panicked".to_owned()),
+            StreamError::MountNotFound,
+            StreamError::ServerFull,
+            StreamError::Protocol("unexpected status 502".to_owned()),
+        ] {
+            let (_titles, requests, running) = run("Title", vec![Reply::Fail(err); 7]);
+
+            wait(3.0 + 6.0 + 12.0 + 24.0 + 30.0 + 30.0 + 1.0).await;
+
+            assert_eq!(pauses(&requests), [3, 6, 12, 24, 30, 30]);
+            assert!(!running.is_finished());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_title_does_not_wait_for_a_long_pause_to_end() {
+        let (titles, requests, _running) = run("One", vec![hung_up(); 6]);
+        // The requests at 0, 3, 9 and 21 seconds failed, and the next one is at 45.
+        wait(21.5).await;
+
+        titles.send(title("Two")).unwrap();
+        wait(7.0).await;
+        // It failed too, so the pause after it is the next longer one.
+        for text in ["Two", " Two\n", "", "Two"] {
+            titles.send(title(text)).unwrap();
+            wait(1.0).await;
+        }
+        wait(30.0).await;
+
+        assert_eq!(pauses(&requests), [3, 6, 12, 3, 30]);
+        assert_eq!(
+            titles_in(&requests),
+            ["One", "One", "One", "One", "Two", "Two"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_title_that_went_through_starts_the_pauses_over() {
+        let replies = vec![hung_up(), hung_up(), Reply::Accept, hung_up()];
+        let (titles, requests, _running) = run("One", replies);
+        wait(20.0).await;
+        assert_eq!(pauses(&requests), [3, 6]);
+
+        titles.send(title("Two")).unwrap();
+        wait(5.0).await;
+
+        assert_eq!(pauses(&requests), [3, 6, 11, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_title_that_the_server_has_does_not_go_out_again() {
+        let (titles, requests, _running) = run("One", vec![]);
+        wait(5.0).await;
+
+        for text in [" One\n", "One", ""] {
+            titles.send(title(text)).unwrap();
+            wait(5.0).await;
+        }
+        let with_empty_artist = StreamTags {
+            artist: Some(" ".to_owned()),
+            ..title("One")
+        };
+        titles.send(with_empty_artist).unwrap();
+        wait(5.0).await;
+        assert_eq!(titles_in(&requests), ["One"]);
+
+        titles.send(title("Two")).unwrap();
+        wait(5.0).await;
+        titles.send(title("One")).unwrap();
+        wait(5.0).await;
+        assert_eq!(titles_in(&requests), ["One", "Two", "One"]);
+    }
+
+    /// The server can have the title of a request whose answer got lost.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_request_that_failed_the_title_from_before_goes_out_again() {
+        let (titles, requests, _running) = run("One", vec![Reply::Accept, hung_up()]);
+        wait(5.0).await;
+
+        titles.send(title("Two")).unwrap();
+        wait(1.0).await;
+        titles.send(title("One")).unwrap();
+        wait(5.0).await;
+
+        assert_eq!(titles_in(&requests), ["One", "Two", "One"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_stays_ends_the_run_and_is_not_tried_again() {
         for err in [
             StreamError::Auth,
             StreamError::Forbidden,
-            StreamError::MountNotFound,
-            StreamError::Protocol("unexpected status 500".to_owned()),
+            StreamError::Certificate("expired".to_owned()),
         ] {
             let (_titles, requests, running) = run("Title", vec![Reply::Fail(err.clone())]);
 
@@ -548,7 +808,7 @@ mod tests {
         let (titles, requests, running) = run("one", vec![]);
         wait(0.5).await;
 
-        titles.send("two".to_owned()).unwrap();
+        titles.send(title("two")).unwrap();
         drop(titles);
 
         assert_eq!(running.await.unwrap(), Ok(()));
@@ -557,8 +817,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ends_when_the_sender_is_gone_while_requests_keep_failing() {
-        let network_error = Reply::Fail(StreamError::Network("hung up".to_owned()));
-        let (titles, requests, running) = run("Title", vec![network_error; 10]);
+        let (titles, requests, running) = run("Title", vec![hung_up(); 10]);
         wait(1.0).await;
 
         drop(titles);
@@ -601,7 +860,7 @@ mod tests {
         assert_eq!(
             outcome,
             Err(StreamError::Protocol(
-                "the request is too long for Icecast".to_owned()
+                "the request is too long for the server".to_owned()
             ))
         );
     }
@@ -668,7 +927,7 @@ mod tests {
         assert_eq!(
             refused,
             Err(StreamError::Protocol(
-                "the request is too long for Icecast".to_owned()
+                "the request is too long for the server".to_owned()
             ))
         );
         // It got as far as connecting to a port where nothing listens.
@@ -711,11 +970,11 @@ mod tests {
     fn run_checked(
         server: &Server,
     ) -> (
-        watch::Sender<String>,
+        watch::Sender<StreamTags>,
         Checks,
         JoinHandle<Result<(), StreamError>>,
     ) {
-        let (titles, mut receiver) = watch::channel("Title".to_owned());
+        let (titles, mut receiver) = watch::channel(title("Title"));
         let (verifier, checks) = WaitingVerifier::new();
         let icecast_config = server.icecast_config.clone();
         let running = tokio::spawn(async move {

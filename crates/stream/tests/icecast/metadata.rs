@@ -5,13 +5,14 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use streamline_encode::StreamTags;
 use streamline_stream::{IcecastConfig, StreamError, send_titles};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::support::{PASSWORD, eventually, icecast_config};
+use crate::support::{PASSWORD, eventually, icecast_config, title};
 
 const REQUEST_LINE_START: &str = "GET /admin/metadata?mode=updinfo&mount=%2Flive&song=";
 const REQUEST_LINE_END: &str = "&charset=UTF-8 HTTP/1.1";
@@ -137,15 +138,18 @@ async fn serve(mut socket: TcpStream, answer: Answer, requests: Arc<Mutex<Vec<Re
 
 type Sending = JoinHandle<Result<(), StreamError>>;
 
-fn send_titles_to(server: &MetadataServer, first_title: &str) -> (watch::Sender<String>, Sending) {
+fn send_titles_to(
+    server: &MetadataServer,
+    first_title: &str,
+) -> (watch::Sender<StreamTags>, Sending) {
     send_titles_with(icecast_config(server.port, "/live", PASSWORD), first_title)
 }
 
 fn send_titles_with(
     icecast_config: IcecastConfig,
     first_title: &str,
-) -> (watch::Sender<String>, Sending) {
-    let (titles, mut receiver) = watch::channel(first_title.to_owned());
+) -> (watch::Sender<StreamTags>, Sending) {
+    let (titles, mut receiver) = watch::channel(title(first_title));
     let sending = tokio::spawn(async move { send_titles(&icecast_config, &mut receiver).await });
     (titles, sending)
 }
@@ -248,20 +252,8 @@ async fn cuts_a_title_that_would_make_the_request_too_long_for_icecast() {
 }
 
 #[tokio::test]
-async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
-    for (status, expected) in [
-        (401, StreamError::Auth),
-        (403, StreamError::Forbidden),
-        (404, StreamError::MountNotFound),
-        (
-            400,
-            StreamError::Protocol("unexpected status 400".to_owned()),
-        ),
-        (
-            500,
-            StreamError::Protocol("unexpected status 500".to_owned()),
-        ),
-    ] {
+async fn a_refused_login_ends_the_run_with_its_error_and_is_not_tried_again() {
+    for (status, expected) in [(401, StreamError::Auth), (403, StreamError::Forbidden)] {
         let server = MetadataServer::start(status).await;
 
         let (_titles, sending) = send_titles_to(&server, "Title");
@@ -274,48 +266,38 @@ async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
     }
 }
 
+/// Icecast says 200 to a mount that takes no titles, and a proxy without a server behind it says
+/// anything. The run waits for a better answer.
 #[tokio::test]
-async fn a_mount_that_takes_no_title_updates_is_a_protocol_error_even_with_status_200() {
-    for body_in_second_write in [false, true] {
-        let server = MetadataServer::answering(Answer {
-            body_in_second_write,
+async fn any_other_refusal_is_tried_again_three_seconds_later() {
+    let mut runs = Vec::new();
+    for answer in [
+        Answer::new(404, ""),
+        Answer::new(400, ""),
+        Answer::new(500, ""),
+        Answer::new(200, NOT_ACCEPTED),
+        Answer {
+            body_in_second_write: true,
             ..Answer::new(200, NOT_ACCEPTED)
-        })
-        .await;
-
-        let (_titles, sending) = send_titles_to(&server, "Title");
-
-        let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
-            .await
-            .expect("the run never ended");
-        assert_eq!(
-            outcome.unwrap(),
-            Err(StreamError::Protocol(
-                "the mount does not take title updates".to_owned()
-            )),
-            "body in a second write: {body_in_second_write}"
-        );
-        assert_eq!(server.requests().len(), 1);
+        },
+        Answer {
+            declared_length: Some("18446744073709551615"),
+            ..Answer::new(200, &"x".repeat(10_000))
+        },
+    ] {
+        let server = MetadataServer::answering(answer).await;
+        let started = Instant::now();
+        let sending = send_titles_to(&server, "Title");
+        runs.push((server, started, sending));
     }
-}
 
-#[tokio::test]
-async fn a_content_length_too_big_to_add_is_a_protocol_error_and_not_a_panic() {
-    let server = MetadataServer::answering(Answer {
-        declared_length: Some("18446744073709551615"),
-        ..Answer::new(200, &"x".repeat(10_000))
-    })
-    .await;
-
-    let (_titles, sending) = send_titles_to(&server, "Title");
-
-    let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
-        .await
-        .expect("the run never ended");
-    assert_eq!(
-        outcome.expect("the run panicked"),
-        Err(StreamError::Protocol("the response is too long".to_owned()))
-    );
+    for (index, (server, started, (_titles, sending))) in runs.iter().enumerate() {
+        eventually("another try", || server.requests().len() >= 2).await;
+        // From before the first request, so a slow machine can only make it longer.
+        let wait = server.requests()[1].at - *started;
+        assert!(wait >= Duration::from_secs(3), "answer {index}: {wait:?}");
+        assert!(!sending.is_finished(), "answer {index}");
+    }
 }
 
 #[tokio::test]
@@ -341,8 +323,8 @@ async fn a_second_title_waits_for_its_turn_and_is_the_newest_title() {
     let (titles, _sending) = send_titles_to(&server, "one");
     drop(server.first_request().await);
 
-    titles.send("two".to_owned()).unwrap();
-    titles.send("three".to_owned()).unwrap();
+    titles.send(title("two")).unwrap();
+    titles.send(title("three")).unwrap();
 
     eventually("the second request", || server.requests().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;

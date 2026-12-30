@@ -311,9 +311,10 @@ async fn what_the_ring_dropped_in_a_long_outage_is_in_the_gap_too() {
     let (_server, body, gap_bytes, stream) =
         connect_after_an_outage(reader, total_frames as usize * 4).await;
 
-    // The burst is 2 seconds at the bitrate the encoder reports: 48,000 bytes.
-    assert!(body.len() <= 48_000, "{} bytes", body.len());
-    assert!(body.len() > 48_000 - 4_096 * 4, "{} bytes", body.len());
+    // The burst is 2 seconds of audio, whatever bitrate the encoder reports.
+    let burst_bytes = 2 * FRAME_NUMBERS_BYTES_PER_SECOND;
+    assert!(body.len() <= burst_bytes, "{} bytes", body.len());
+    assert!(body.len() > burst_bytes - 4_096 * 4, "{} bytes", body.len());
     assert_the_newest_audio(&body, total_frames);
     assert!(
         gap_bytes > 720_000,

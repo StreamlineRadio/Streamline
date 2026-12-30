@@ -13,10 +13,10 @@ The setup, project structure and checks below are for the Tauri workspace. It la
 You need:
 
 - [rustup](https://rustup.rs/). `rust-toolchain.toml` pins the Rust version (1.100.0, with rustfmt, clippy and the WASM target for modules), and rustup installs it the first time you run `cargo` in the repo
-- The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA and PipeWire headers: `libasound2-dev libpipewire-0.3-dev libspa-0.2-dev` on Debian/Ubuntu, `alsa-lib-devel pipewire-devel` on Fedora
+- The Tauri v2 system dependencies for your OS, see [Tauri's prerequisites](https://tauri.app/start/prerequisites/). On Linux you also need the ALSA, PipeWire and D-Bus headers: `libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev` on Debian/Ubuntu, `alsa-lib-devel pipewire-devel dbus-devel` on Fedora
 - On Linux, `clang` (the package of that name on Debian/Ubuntu and Fedora). The PipeWire bindings are generated with bindgen, which loads libclang and needs clang's own headers (`stdbool.h`, `stddef.h`). On Debian/Ubuntu those are in `libclang-common-NN-dev`, which `clang` pulls in. The `libclang1-NN` library that other packages pull in doesn't have them, so a machine can have libclang and still fail with `'stdbool.h' file not found`. If you can't install `clang`, set `BINDGEN_EXTRA_CLANG_ARGS=-I<gcc include dir>` as a fallback, for example `-I/usr/lib/gcc/x86_64-linux-gnu/15/include` on Ubuntu 26.04
 - On Windows: the Microsoft C++ Build Tools with the "Desktop development with C++" workload, and Rust's default MSVC toolchain (`x86_64-pc-windows-msvc`). The WebView2 runtime ships with Windows 10 (1803 and later) and Windows 11. On machines without it, Tauri's Windows installer downloads the WebView2 bootstrapper and runs it
-- CMake, which builds libopus for the Opus decoder: `cmake` on Debian/Ubuntu and Fedora, `brew install cmake` on macOS, and on Windows it comes with the C++ build tools workload (or install it from cmake.org)
+- CMake, which builds libopus for the Opus decoder and encoder: `cmake` on Debian/Ubuntu and Fedora, `brew install cmake` on macOS, and on Windows it comes with the C++ build tools workload (or install it from cmake.org)
 - The Node version in `.nvmrc`. With [nvm](https://github.com/nvm-sh/nvm), run `nvm use` in the repo root
 - pnpm 11 or later: `npm install -g pnpm`. The repo pins `pnpm@11.9.0` in `packageManager`
 - cargo-deny: `cargo install --locked cargo-deny`
@@ -114,16 +114,19 @@ The lint doesn't see text built anywhere else: `$derived.by`, `.ts` and `.svelte
 
 ### Test servers
 
-The streaming tests use local test servers in Docker: Icecast, and a Shoutcast DNAS 2 server from Inc 3.
+The streaming tests use local test servers in Docker: Icecast and a Shoutcast DNAS 2.
 
 ```bash
-pnpm test-servers:up      # start them and print the URLs
-pnpm test-servers:down    # stop and remove them
+pnpm test-servers:up            # start them and print the URLs
+pnpm test-servers:up icecast    # start only this one
+pnpm test-servers:down          # stop and remove them
 ```
 
 The script also has `status` and `env` subcommands (`pnpm test-servers status`). Every checkout gets its own Compose project on free ports, so it doesn't clash with servers you already run. The passwords are dummies. Tests that need the servers are skipped on your machine when the servers are down. In CI they fail instead.
 
-In a Rust test, get the server from the `streamline-test-servers` dev crate and return early when it's `None`:
+The DNAS is closed source, and the image we use was last built in 2021. That's why it's pinned to a digest and runs without rights, with a read-only file system and without internet. It only comes for amd64. Its settings are in `dev/shoutcast.conf`. A source can use any stream number, so give every test a number of its own.
+
+In a Rust test, get the server from the `streamline-test-servers` dev crate (`icecast()` or `shoutcast()`) and return early when it's `None`:
 
 ```rust
 let Some(icecast) = streamline_test_servers::icecast() else {
@@ -185,7 +188,9 @@ await app.stop();
 
 `module-ui.e2e.ts` opens the web UI of two modules in the app. Their sources are in `apps/desktop/e2e/modules`. One behaves, the other one (`hostile.ts`) tries to get out of its frame. If you find another way out, add it there.
 
-`stream.e2e.ts` and `onair-hold.e2e.ts` run a real encoder in the app and stream it to the Icecast test server. While a listener hears the mount, they stall the main thread and the DB writer for 10 s, slow the sink down, and keep the quit dialog open for 60 s while the app is on air. They need `pnpm test-servers:up`. Without the servers they skip. With `STREAMLINE_TEST_SERVERS=required`, as in CI, they fail. They run side by side with `encoder-password.e2e.ts` and the `encoders*.e2e.ts` files, which stream too, and the server takes 10 sources at a time. One of the Rust streaming tests fills the server, so don't run those at the same moment: the streams of the e2e would be refused. A suite stores the stream password the way the window does and deletes it again, from the OS keychain too, as soon as the stream is live.
+`stream.e2e.ts` and `onair-hold.e2e.ts` run a real encoder in the app and stream it to the Icecast test server. While a listener hears the mount, they stall the main thread and the DB writer for 10 s, slow the sink down, and keep the quit dialog open for 60 s while the app is on air. They need `pnpm test-servers:up`. Without the servers they skip. With `STREAMLINE_TEST_SERVERS=required`, as in CI, they fail. They run side by side with `clock-fault.e2e.ts`, `encoder-password.e2e.ts` and the `encoders*.e2e.ts` files, which stream too, and the server takes 10 sources at a time. One of the Rust streaming tests fills the server, so don't run those at the same moment: the streams of the e2e would be refused. A suite stores the stream password the way the window does and deletes it again, from the OS keychain too, as soon as the stream is live.
+
+`clock-fault.e2e.ts` takes the output device away while it is the engine's clock and the app is on air. It checks that the engine goes on with the timer, that the Local Output says the device is missing, and that the app plays on the device again once it is back. A deck plays a sine all the while. At the end the test decodes what a listener heard and looks for gaps and jumps in it (`tone-breaks.ts`, which has its own tests in `tone-breaks.e2e.ts`). The device comes from a PipeWire that the test starts itself (`sound-server.ts`), in a folder of its own and without access to sound cards, so you hear nothing and your own sound server isn't touched. It needs the Icecast test server and the packages `pipewire` and `wireplumber`. Without them it skips, and with `STREAMLINE_TEST_SERVERS=required` it fails. Without real-time priority the engine can render a block too late, and then that block is silence in the stream. The test allows the ones that the app counted, at most 15 in a row (80 ms) and 1 s in all. A block that is missing without being counted shifts the sine, and then the test fails.
 
 ---
 
@@ -221,8 +226,8 @@ From Inc 2, every module in Streamline is a plugin, built-ins included. They all
 - A plugin is a `.slplugin` package. It holds a `manifest.toml`, the module logic compiled to WASM, a web UI bundle if the module has a window, and from Inc 4 an optional `signature.minisig`.
 - The SDKs and the `streamline-plugin` CLI arrive in Inc 2, with the built-in modules in `modules/` as working examples.
 - [docs/plugins/manifest.md](docs/plugins/manifest.md) describes the settings of a manifest and `hostApi`.
-- [docs/plugins/js-sdk.md](docs/plugins/js-sdk.md) shows how to write the web UI in Svelte, with `sdk/examples/hello-window` to start from.
 - [docs/plugins/rust-sdk.md](docs/plugins/rust-sdk.md) shows how to write the logic in Rust, with `sdk/examples/hello-module` to start from.
+- [docs/plugins/js-sdk.md](docs/plugins/js-sdk.md) shows how to write the web UI in Svelte, with `sdk/examples/hello-window` to start from.
 - Inc 4 adds a template repo, plugin signing, index repos to publish plugins in, and the SDK docs on the wiki.
 - [Licensing](#licensing) explains what this means for plugin authors.
 

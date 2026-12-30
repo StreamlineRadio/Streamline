@@ -15,7 +15,15 @@ export type EncoderFailure =
 	| 'tls'
 	| 'protocol'
 	| 'noPassword'
-	| 'codec';
+	| 'codec'
+	| 'aacMissing'
+	| 'aacBlocked'
+	| 'aacFailed'
+	| 'fileMissing'
+	| 'fileNotWritable'
+	| 'diskFull'
+	| 'fileTooLarge'
+	| 'fileFailed';
 
 /** The counts are live values: they are missing until the first live batch of a run. */
 export interface EncoderStatus {

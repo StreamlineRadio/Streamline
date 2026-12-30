@@ -78,8 +78,11 @@ fn a_deck_has_the_fields_and_the_events_of_the_app() {
         Some(deck::Event::Ended { load_id: 3, .. })
     ));
     assert!(matches!(
-        read("loadFailed", json!({"loadId": 3, "reason": "haunted", "file": "a.mp3"})),
-        Some(deck::Event::LoadFailed { load_id: 3, reason, file, .. })
+        read(
+            "loadFailed",
+            json!({"loadId": 3, "reason": "haunted", "file": "a.mp3", "byModule": true})
+        ),
+        Some(deck::Event::LoadFailed { load_id: 3, reason, file, by_module: true, .. })
             if reason == "haunted" && file == "a.mp3"
     ));
 }

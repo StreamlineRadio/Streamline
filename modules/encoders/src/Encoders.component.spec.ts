@@ -653,6 +653,12 @@ describe('the level meter of the Encoders window', () => {
 		expect(meter(container)).toHaveAttribute('aria-valuenow', '-60');
 	});
 
+	it('has a mark at the highest level of each channel', async () => {
+		const { container } = await renderWith();
+
+		expect(container.querySelectorAll('[role="meter"] .level-peak')).toHaveLength(2);
+	});
+
 	it('follows it just the same with an encoder on', async () => {
 		const { container, levels, statuses, findByText } = await renderWith(savedEncoder());
 		await findByText('Main stream');

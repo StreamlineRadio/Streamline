@@ -7,12 +7,15 @@
 
 	let {
 		levels,
-		label = m.status_bar_master_level()
+		label = m.status_bar_master_level(),
+		holdsPeak = false
 	}: {
 		/** The level of each channel, linear: 0 is silence and 1 is full scale. */
 		levels: readonly [left: number, right: number];
 		/** The name a screen reader gives it. */
 		label?: string;
+		/** Marks the highest level of each channel for a while. */
+		holdsPeak?: boolean;
 	} = $props();
 
 	const toPercent = (decibels: number) => shareOf(decibels) * 100;
@@ -24,6 +27,7 @@
 	let heldDb = $state.raw([FLOOR_DB, FLOOR_DB]);
 
 	$effect(() => {
+		if (!holdsPeak) return;
 		let fallTimer: ReturnType<typeof setTimeout> | undefined;
 		const next = () => {
 			const now = performance.now();
@@ -54,10 +58,12 @@
 				class="level-fill absolute inset-0"
 				style="clip-path: inset(0 {100 - toPercent(decibels)}% 0 0)"
 			></div>
-			<div
-				class={['level-peak absolute inset-0 bg-primary-300', heldPercent === 0 && 'invisible']}
-				style="clip-path: inset(0 calc({100 - heldPercent}% - 1px) 0 calc({heldPercent}% - 1px))"
-			></div>
+			{#if holdsPeak}
+				<div
+					class={['level-peak absolute inset-0 bg-primary-300', heldPercent === 0 && 'invisible']}
+					style="clip-path: inset(0 calc({100 - heldPercent}% - 1px) 0 calc({heldPercent}% - 1px))"
+				></div>
+			{/if}
 		</div>
 	{/each}
 </div>

@@ -86,16 +86,28 @@ describe('MasterLevel', () => {
 
 	it('draws only when it gets new levels, with no animation loop of its own', async () => {
 		const animationFrame = vi.spyOn(globalThis, 'requestAnimationFrame');
-		const { rerender } = render(MasterLevel, { levels: [0, 0] });
+		const { rerender } = render(MasterLevel, { levels: [0, 0], holdsPeak: true });
 
 		await rerender({ levels: [0.5, 0.5] });
 
 		expect(animationFrame).not.toHaveBeenCalled();
 	});
 
+	it('marks no highest level, and runs no timer, unless the caller asks for it', async () => {
+		vi.useFakeTimers();
+		const { container, rerender } = render(MasterLevel, { levels: [1, 1] });
+		await rerender({ levels: [0, 0] });
+
+		expect(container.querySelector('.level-peak')).toBeNull();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('marks the highest level of each channel, which falls after two seconds without new levels', async () => {
 		vi.useFakeTimers();
-		const { container, rerender } = render(MasterLevel, { levels: [HALF_SCALE, 1] });
+		const { container, rerender } = render(MasterLevel, {
+			levels: [HALF_SCALE, 1],
+			holdsPeak: true
+		});
 		await rerender({ levels: [0, HALF_SCALE] });
 
 		expect(fillPercents(container)[0]).toBe(0);
@@ -113,7 +125,7 @@ describe('MasterLevel', () => {
 
 	it('runs no timer once the markers are down on the bars, and hides that of an empty bar', async () => {
 		vi.useFakeTimers();
-		const { container, rerender } = render(MasterLevel, { levels: [1, 1] });
+		const { container, rerender } = render(MasterLevel, { levels: [1, 1], holdsPeak: true });
 		await rerender({ levels: [0, HALF_SCALE] });
 
 		await vi.advanceTimersByTimeAsync(10_000);

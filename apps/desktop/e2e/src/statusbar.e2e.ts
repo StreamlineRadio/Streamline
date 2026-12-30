@@ -221,7 +221,7 @@ interface Size {
 	isOneLine: boolean;
 }
 
-describe('the level of the master in the status bar of the real app', () => {
+describe('the level of the master in the real app', () => {
 	let app: RunningApp;
 	let dataDir: string;
 
@@ -234,12 +234,14 @@ describe('the level of the master in the status bar of the real app', () => {
 		);
 		return { x: place.x + place.width / 2, y: place.y + place.height / 2 };
 	};
-	const markers = () =>
+	/** Where the marks of the highest level are on the bars of a meter, from 0 to 1. */
+	const marks = (meter: string) =>
 		run<number[]>(
-			`return [...document.querySelectorAll('[data-slot="master-level"] .level-peak')].map((marker) => {
-				const percents = getComputedStyle(marker).clipPath.match(/[\\d.]+(?=%)/g);
+			`return [...document.querySelectorAll(arguments[0] + ' .level-peak')].map((mark) => {
+				const percents = getComputedStyle(mark).clipPath.match(/[\\d.]+(?=%)/g);
 				return Number(percents.at(-1)) / 100;
-			});`
+			});`,
+			meter
 		);
 
 	before(
@@ -255,18 +257,18 @@ describe('the level of the master in the status bar of the real app', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
-			const deck = {
-				id: 'deck-1',
-				moduleId: 'streamline.deck',
+			const moduleWindow = (id: string, moduleId: string, x: number) => ({
+				id,
+				moduleId,
 				title: '',
-				x: 20,
+				x,
 				y: 20,
 				width: 480,
 				height: 208,
 				zIndex: 1,
 				minimized: false,
 				settingsJson: '{}'
-			};
+			});
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {
@@ -276,7 +278,10 @@ describe('the level of the master in the status bar of the real app', () => {
 						isActive: true,
 						createdAt: 0,
 						updatedAt: 0,
-						instances: [deck]
+						instances: [
+							moduleWindow('deck-1', 'streamline.deck', 20),
+							moduleWindow('encoders-1', 'streamline.encoders', 520)
+						]
 					}
 				}
 			});
@@ -324,12 +329,13 @@ describe('the level of the master in the status bar of the real app', () => {
 		});
 	});
 
-	it('marks the highest level of the last seconds on the bars', async () => {
+	it('has a mark at the highest level in the Encoders window, and none in the status bar', async () => {
 		await waitUntil('the marks', async () => {
-			const places = await markers();
+			const places = await marks('[data-window-id="encoders-1"] [role="meter"]');
 			// -9 dB on a scale from -60 to 0.
 			return places.length === 2 && places.every((place) => Math.abs(place - 0.85) < 0.03);
 		});
+		assert.deepEqual(await marks('[data-slot="master-level"] [role="meter"]'), []);
 	});
 });
 

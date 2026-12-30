@@ -299,6 +299,12 @@ describe('StatusBar', () => {
 		});
 	});
 
+	it('has no mark at the highest master level', () => {
+		const { getByRole } = render(StatusBar, { version: '', masterLevel: [1, 1] });
+
+		expect(getByRole('meter').querySelector('.level-peak')).toBeNull();
+	});
+
 	describe('the loudness of the master', () => {
 		const LOUDNESS = {
 			truePeak: [0.5, 0.25] as [number, number],

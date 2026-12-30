@@ -903,8 +903,7 @@ export type Layout_Deserialize = {
 	createdAt: number,
 	updatedAt: number,
 	instances: ModuleInstance[],
-	/**  An export of an older version has none, and gets the connections that the app makes. */
-	routing?: Routing_Deserialize,
+	routing: Routing_Deserialize,
 };
 
 /**
@@ -918,7 +917,6 @@ export type Layout_Serialize = {
 	createdAt: number,
 	updatedAt: number,
 	instances: ModuleInstance[],
-	/**  An export of an older version has none, and gets the connections that the app makes. */
 	routing: Routing_Serialize,
 };
 
@@ -1690,10 +1688,10 @@ export type UtilityNode_Serialize = {
 	id: string,
 } & UtilityParams_Serialize;
 
-/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+/**  What a node is, and what it is set to. A routing with a value outside its range is refused. */
 export type UtilityParams = UtilityParams_Serialize | UtilityParams_Deserialize;
 
-/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+/**  What a node is, and what it is set to. A routing with a value outside its range is refused. */
 export type UtilityParams_Deserialize = { kind: "gain"; params: {
 	/**  `null` is silence, which is minus infinity: JSON has no number for it. */
 	gainDb?: number | null,
@@ -1718,7 +1716,7 @@ export type UtilityParams_Deserialize = { kind: "gain"; params: {
 	gateDb: number,
 } };
 
-/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+/**  What a node is, and what it is set to. A routing with a value outside its range is refused. */
 export type UtilityParams_Serialize = { kind: "gain"; params: {
 	/**  `null` is silence, which is minus infinity: JSON has no number for it. */
 	gainDb: number | null,

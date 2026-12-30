@@ -312,8 +312,27 @@ mod tests {
                 "id": "deck-a", "moduleId": "streamline.deck", "title": "A",
                 "x": 20.0, "y": 60.0, "width": 420.0, "height": 280.0,
                 "zIndex": 1, "minimized": false, "settingsJson": "{\"sendMetadata\":true}"
-            }]
+            }],
+            "routing": {"buses": [], "nodes": [], "edges": [], "manualPorts": []}
         })
+    }
+
+    #[test]
+    fn a_layout_without_its_routing_is_not_saved_so_the_connections_by_hand_stay() {
+        let Fixture { window, .. } = fixture();
+        let load = || invoke(&window, "layout_load", json!({"layoutId": "main"}));
+        let mut layout = deck_layout(true);
+        layout["routing"]["manualPorts"] = json!([{"node": "deck-a", "port": "out"}]);
+        invoke(&window, "layout_save", json!({"layout": layout}));
+        assert_eq!(load()["routing"]["edges"], json!([]));
+
+        layout["name"] = json!("Other");
+        layout.as_object_mut().unwrap().remove("routing");
+        let refused = invoke(&window, "layout_save", json!({"layout": layout}));
+
+        assert!(refused.as_str().unwrap().contains("routing"), "{refused}");
+        assert_eq!(load()["name"], "Main");
+        assert_eq!(load()["routing"]["edges"], json!([]));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use streamline_db::routing as stored;
 use streamline_plugin_api::{MAX_NAMED_BUSES, PortKind};
 
 use crate::layouts::DECK_MODULE_ID;
+use crate::node_ranges::{self as ranges, in_ms};
 use crate::store::{FieldType, InterfaceSchema, Store};
 
 pub use streamline_db::routing::{Origin, TargetKind};
@@ -26,6 +28,10 @@ pub use streamline_plugin_api::{BusName, HostNode};
 /// what it can of it: a connection of a module that isn't there is silent.
 pub const INTERFACE: &str = "streamline:routing@1";
 pub const INSTANCE: &str = "routing";
+
+/// How many nodes a layout can have between the others, of all kinds together. The render thread
+/// takes time for each of them in every block, and a delay takes 768 KB.
+pub const MAX_UTILITY_NODES: usize = 64;
 
 /// The ports of the nodes of the app: every one has an `OUT`, and the Ducker listens to its
 /// `SIDECHAIN`.
@@ -148,7 +154,7 @@ pub struct UtilityNode {
     pub params: UtilityParams,
 }
 
-/// What a node is, and what it is set to. The engine keeps every value within what the node takes.
+/// What a node is, and what it is set to. A routing with a value outside its range is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(
     tag = "kind",
@@ -203,6 +209,72 @@ pub enum UtilityParams {
     },
 }
 
+impl UtilityNode {
+    fn check(&self) -> Result<(), RoutingError> {
+        let mut values = self.params.values().into_iter();
+        match values.find(|(_, value, range)| !range.contains(value)) {
+            Some((param, value, range)) => Err(RoutingError::OutOfRange {
+                node: self.id.clone(),
+                param,
+                value,
+                range,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+impl UtilityParams {
+    /// By their names in the JSON, with what the node takes.
+    fn values(&self) -> Vec<(&'static str, f32, RangeInclusive<f32>)> {
+        match *self {
+            UtilityParams::Gain { gain_db: None } | UtilityParams::Meter {} => Vec::new(),
+            UtilityParams::Gain {
+                gain_db: Some(gain_db),
+            } => vec![("gainDb", gain_db, f32::MIN..=ranges::HIGHEST_GAIN_DB)],
+            UtilityParams::Eq {
+                low_db,
+                mid_db,
+                high_db,
+            } => vec![
+                ("lowDb", low_db, ranges::EQ_GAIN_DB),
+                ("midDb", mid_db, ranges::EQ_GAIN_DB),
+                ("highDb", high_db, ranges::EQ_GAIN_DB),
+            ],
+            UtilityParams::Delay { time_ms, feedback } => vec![
+                ("timeMs", time_ms, in_ms(ranges::DELAY_TIME)),
+                ("feedback", feedback, ranges::DELAY_FEEDBACK),
+            ],
+            UtilityParams::Ducker {
+                threshold_db,
+                depth_db,
+                attack_ms,
+                hold_ms,
+                release_ms,
+            } => vec![
+                ("thresholdDb", threshold_db, ranges::DUCKER_THRESHOLD_DB),
+                ("depthDb", depth_db, ranges::DUCKER_DEPTH_DB),
+                ("attackMs", attack_ms, in_ms(ranges::DUCKER_ATTACK)),
+                ("holdMs", hold_ms, in_ms(ranges::DUCKER_HOLD)),
+                ("releaseMs", release_ms, in_ms(ranges::DUCKER_RELEASE)),
+            ],
+            UtilityParams::Agc {
+                target_db,
+                attack_ms,
+                release_ms,
+                max_gain_db,
+                gate_db,
+            } => vec![
+                ("targetDb", target_db, ranges::AGC_TARGET_DB),
+                ("attackMs", attack_ms, in_ms(ranges::AGC_ATTACK)),
+                ("releaseMs", release_ms, in_ms(ranges::AGC_RELEASE)),
+                ("maxGainDb", max_gain_db, ranges::AGC_MAX_GAIN_DB),
+                ("gateDb", gate_db, ranges::AGC_GATE_DB),
+            ],
+        }
+    }
+}
+
 /// The routing of one layout. The master, the monitor and the modules aren't listed: they are there
 /// anyway.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -223,8 +295,17 @@ pub enum RoutingError {
     Loop(Vec<NodeId>),
     #[error("there can be {MAX_NAMED_BUSES} buses at most")]
     TooManyBuses,
+    #[error("there can be {MAX_UTILITY_NODES} nodes at most")]
+    TooManyNodes,
     #[error("there are two nodes with the id {0:?}")]
     RepeatedNode(String),
+    #[error("{param} of the node {node:?} is {value}, and has to be within {range:?}")]
+    OutOfRange {
+        node: String,
+        param: &'static str,
+        value: f32,
+        range: RangeInclusive<f32>,
+    },
 }
 
 fn in_order(nodes: &[NodeId]) -> String {
@@ -289,10 +370,14 @@ impl Routing {
         if self.buses.len() > MAX_NAMED_BUSES {
             return Err(RoutingError::TooManyBuses);
         }
+        if self.nodes.len() > MAX_UTILITY_NODES {
+            return Err(RoutingError::TooManyNodes);
+        }
         let mut ids = HashSet::new();
         if let Some(repeated) = self.nodes.iter().find(|node| !ids.insert(&node.id)) {
             return Err(RoutingError::RepeatedNode(repeated.id.clone()));
         }
+        self.nodes.iter().try_for_each(UtilityNode::check)?;
         match find_loop(&self.edges) {
             Some(nodes) => Err(RoutingError::Loop(nodes)),
             None => Ok(()),
@@ -370,7 +455,8 @@ impl Routing {
         }
     }
 
-    /// What this version can't read is left out, with a warning.
+    /// What this version can't read is left out, with a warning. A port that had a connection to it
+    /// is the app's again: without the connection that the user made, nobody would hear it.
     pub(crate) fn from_rows(rows: stored::Routing) -> Routing {
         let mut routing = Routing::default();
         for node in rows.nodes {
@@ -380,24 +466,51 @@ impl Routing {
                 None => tracing::warn!(node.id, node.kind, "a stored node can't be read"),
             }
         }
-        routing.edges = rows
-            .edges
-            .into_iter()
-            .filter_map(|edge| {
-                Some(Edge {
-                    from: read_port(edge.from)?,
-                    to: read_port(edge.to)?,
+        let mut cut_off = Vec::new();
+        for edge in rows.edges {
+            let Some(from) = read_port(edge.from) else {
+                continue;
+            };
+            let to = read_port(edge.to);
+            match to.filter(|to| matches!(to.node, NodeId::Module(_)) || routing.has_node(&to.node))
+            {
+                Some(to) => routing.edges.push(Edge {
+                    from,
+                    to,
                     origin: edge.origin,
                     target_kind: edge.target_kind,
-                })
-            })
-            .collect();
+                }),
+                None => cut_off.push(from),
+            }
+        }
         routing.manual_ports = rows
             .manual_ports
             .into_iter()
             .filter_map(read_port)
             .collect();
+        while let Some(port) = cut_off.pop() {
+            routing.manual_ports.retain(|manual| *manual != port);
+            cut_off.extend(routing.cut_off_before(&port.node));
+        }
         routing
+    }
+
+    /// Takes away the connections into a bus or a utility node that has nowhere to go any more, and
+    /// returns where they came from.
+    fn cut_off_before(&mut self, node: &NodeId) -> Vec<Endpoint> {
+        let is_heard = match node {
+            NodeId::Host(HostNode::Bus(_)) | NodeId::Utility(_) => {
+                self.edges.iter().any(|edge| edge.from.node == *node)
+            }
+            NodeId::Host(HostNode::Master | HostNode::Monitor) | NodeId::Module(_) => true,
+        };
+        if is_heard {
+            return Vec::new();
+        }
+        let edges = std::mem::take(&mut self.edges).into_iter();
+        let (into, others) = edges.partition(|edge| edge.to.node == *node);
+        self.edges = others;
+        into.into_iter().map(|edge| edge.from).collect()
     }
 
     /// Publishes this as the routing of the active layout. `register_interface` goes before it.
@@ -435,7 +548,9 @@ fn read_node(row: &stored::Node) -> Option<StoredNode> {
             let params: Value = serde_json::from_str(&row.params).ok()?;
             let params =
                 serde_json::from_value(json!({"kind": row.kind, "params": params})).ok()?;
-            Some(StoredNode::Utility(UtilityNode { id, params }))
+            let node = UtilityNode { id, params };
+            node.check().ok()?;
+            Some(StoredNode::Utility(node))
         }
         _ => None,
     }
@@ -991,6 +1106,112 @@ mod tests {
         rows.manual_ports.push(edge.to);
 
         assert_eq!(Routing::from_rows(rows), full_routing());
+    }
+
+    /// A deck by hand through two nodes to the master, as rows.
+    fn deck_through(first: UtilityNode, second: UtilityNode) -> stored::Routing {
+        let [to_first, to_second] = [&first, &second].map(|node| format!("node:{}", node.id));
+        let routing = Routing {
+            edges: vec![
+                manual("a", &to_first),
+                manual(&to_first, &to_second),
+                manual(&to_second, "host:master"),
+            ],
+            nodes: vec![first, second],
+            manual_ports: vec![port("a")],
+            ..Routing::default()
+        };
+        routing.rows()
+    }
+
+    #[test]
+    fn a_deck_whose_node_can_not_be_read_gets_the_connections_of_the_app_back() {
+        let windows = [window("a", DECK_MODULE_ID)];
+        for (kind, params) in [
+            ("eq", r#"{"lowDb":null,"midDb":0,"highDb":0}"#),
+            ("eq", r#"{"lowDb":12.5,"midDb":0,"highDb":0}"#),
+            ("reverb", "{}"),
+            ("gain", "{"),
+        ] {
+            for broken in [0, 1] {
+                let mut rows = deck_through(gain("x"), gain("y"));
+                rows.nodes[broken].kind = kind.to_owned();
+                rows.nodes[broken].params = params.to_owned();
+
+                let routing = settled(Routing::from_rows(rows), &windows);
+
+                assert_eq!(routing.manual_ports, [], "{kind} {params} {broken}");
+                let defaults = [auto("a", "host:master"), auto("a", "host:monitor")];
+                assert_eq!(routing.edges[routing.edges.len() - 2..], defaults);
+                assert!(
+                    !routing.edges.contains(&manual("a", "node:x")),
+                    "{kind} {broken}"
+                );
+            }
+        }
+        let mut to_a_meter = deck_through(gain("x"), gain("y"));
+        to_a_meter.edges.push(stored::Edge {
+            from: port_row(&port("host:master")),
+            to: port_row(&port("node:gone#in")),
+            ..to_a_meter.edges[0].clone()
+        });
+        let whole = Routing::from_rows(to_a_meter);
+        assert_eq!(settled(whole.clone(), &windows), whole);
+        assert_eq!(whole.manual_ports, [port("a")]);
+    }
+
+    #[test]
+    fn a_node_of_a_value_that_it_can_not_have_is_refused() {
+        let with = |name: &str, value: Value| {
+            let mut exported = json!(full_routing());
+            let nodes = exported["nodes"].as_array_mut().unwrap();
+            let has_name = |node: &&mut Value| node["params"].get(name).is_some();
+            let node = nodes.iter_mut().rev().find(has_name).unwrap();
+            node["params"][name] = value;
+            serde_json::from_value::<Routing>(exported).unwrap().check()
+        };
+        for (name, lowest, highest) in [
+            ("lowDb", -24.0, 12.0),
+            ("midDb", -24.0, 12.0),
+            ("highDb", -24.0, 12.0),
+            ("timeMs", 1.0, 2_000.0),
+            ("feedback", 0.0, 0.95_f32),
+            ("thresholdDb", -70.0, 0.0),
+            ("depthDb", -60.0, 0.0),
+            ("holdMs", 50.0, 5_000.0),
+            ("targetDb", -30.0, -6.0),
+            ("attackMs", 50.0, 10_000.0),
+            ("releaseMs", 100.0, 30_000.0),
+            ("maxGainDb", 0.0, 24.0),
+            ("gateDb", -70.0, -20.0),
+            ("gainDb", -200.0, 24.0),
+        ] {
+            assert_eq!(with(name, json!(lowest)), Ok(()), "{name}");
+            assert_eq!(with(name, json!(highest)), Ok(()), "{name}");
+            for value in [json!(1e39), json!(-1e39), json!(highest + 0.5)] {
+                let refused = with(name, value).unwrap_err().to_string();
+                assert!(refused.contains(name), "{refused}");
+            }
+        }
+        assert!(with("timeMs", json!(0.5)).is_err());
+        assert_eq!(with("gainDb", Value::Null), Ok(()));
+    }
+
+    #[test]
+    fn more_nodes_than_a_layout_can_have_are_refused_whatever_kind_they_are() {
+        let nodes = |count: usize| Routing {
+            nodes: (0..count)
+                .map(|number| match number % 2 {
+                    0 => gain(&number.to_string()),
+                    _ => ducker(&number.to_string()),
+                })
+                .collect(),
+            ..Routing::default()
+        };
+
+        assert_eq!(nodes(64).check(), Ok(()));
+        let refused = nodes(65).check().unwrap_err().to_string();
+        assert!(refused.contains("64 nodes"), "{refused}");
     }
 
     #[test]

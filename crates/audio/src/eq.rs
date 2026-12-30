@@ -5,6 +5,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::Arc;
 
 use crossbeam_utils::atomic::AtomicCell;
+use streamline_core::node_ranges::{self, clamp};
 
 use crate::graph::Node;
 use crate::parameter::{Parameter, ParameterHandle};
@@ -12,8 +13,8 @@ use crate::scheduler::DueEvent;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 /// The range of the gain of a band.
-pub const LOWEST_GAIN_DB: f32 = -24.0;
-pub const HIGHEST_GAIN_DB: f32 = 12.0;
+pub const LOWEST_GAIN_DB: f32 = *node_ranges::EQ_GAIN_DB.start();
+pub const HIGHEST_GAIN_DB: f32 = *node_ranges::EQ_GAIN_DB.end();
 
 /// The width of the mid band and the slope of the two shelves.
 const QUALITY: f64 = FRAC_1_SQRT_2;
@@ -73,7 +74,7 @@ impl EqHandle {
     /// From `LOWEST_GAIN_DB` to `HIGHEST_GAIN_DB`. A gain outside that is clamped, and a NaN is
     /// ignored. It ramps over 10 ms. A new EQ has all bands at 0 dB, which changes nothing.
     pub fn set_gain_db(&self, band: Band, gain_db: f32) {
-        let gain_db = gain_db.clamp(LOWEST_GAIN_DB, HIGHEST_GAIN_DB);
+        let gain_db = clamp(gain_db, &node_ranges::EQ_GAIN_DB);
         self.gains[band as usize].set(10.0_f32.powf(gain_db / 20.0));
     }
 

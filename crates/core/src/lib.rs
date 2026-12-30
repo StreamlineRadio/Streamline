@@ -8,6 +8,7 @@ pub mod layouts;
 pub mod lifecycle;
 pub mod logging;
 pub mod media_protocol;
+pub mod node_ranges;
 pub mod onair;
 pub mod paths;
 pub mod pool;

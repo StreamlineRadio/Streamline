@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use specta::Type;
 use specta_typescript::Number;
 use streamline_db::{Connection, Writer};
@@ -70,8 +70,6 @@ pub struct Layout {
     #[specta(type = Number)]
     pub updated_at: i64,
     pub instances: Vec<ModuleInstance>,
-    /// An export of an older version has none, and gets the connections that the app makes.
-    #[serde(default)]
     pub routing: Routing,
 }
 
@@ -172,10 +170,16 @@ impl Layout {
     /// Reads a layout export and gives the layout and every module window a new id, so the copy
     /// can be saved next to the original. Ids of module windows in their settings, such as the
     /// decks a queue follows, and in the routing become the new ids. An export of an older version
-    /// gets the module ids of now. It is inactive, and made now. The caller saves it.
+    /// gets the module ids of now, and without a routing the connections that the app makes. It is
+    /// inactive, and made now. The caller saves it.
     pub fn import(json: &str) -> Result<Layout, LayoutError> {
-        let mut layout: Layout =
-            serde_json::from_str(json).map_err(|err| LayoutError::InvalidJson(err.to_string()))?;
+        let invalid = |err: serde_json::Error| LayoutError::InvalidJson(err.to_string());
+        let mut exported: Value = serde_json::from_str(json).map_err(invalid)?;
+        if let Some(fields) = exported.as_object_mut() {
+            let routing = fields.entry("routing");
+            routing.or_insert_with(|| json!(Routing::default()));
+        }
+        let mut layout: Layout = serde_json::from_value(exported).map_err(invalid)?;
         let now = now_millis();
         layout.id = new_id();
         layout.is_active = false;
@@ -195,6 +199,8 @@ impl Layout {
         layout
             .routing
             .replace_window_ids(|old_id| new_id_by_old_id.get(old_id).cloned());
+        layout.routing.settle(&layout.instances);
+        layout.routing.check()?;
         Ok(layout)
     }
 
@@ -843,7 +849,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    use serde_json::json;
     use streamline_db::{layouts, module_instances};
     use streamline_plugin_api::HostNode;
     use tempfile::TempDir;
@@ -2662,6 +2667,18 @@ mod tests {
             copy.routing.manual_ports,
             [Endpoint::new(NodeId::Module(first), routing::OUT)]
         );
+    }
+
+    #[test]
+    fn an_export_with_a_routing_that_can_not_be_played_is_refused() {
+        let mut exported = json!(first_deck_on_the_monitor("main", true));
+        let params = json!({"lowDb": 1e39, "midDb": 0, "highDb": 0});
+        exported["routing"]["nodes"] = json!([{"id": "x", "kind": "eq", "params": params}]);
+
+        let refused = Layout::import(&exported.to_string()).unwrap_err();
+
+        assert!(matches!(refused, LayoutError::InvalidRouting(_)));
+        assert!(refused.to_string().contains("lowDb"), "{refused}");
     }
 
     #[test]

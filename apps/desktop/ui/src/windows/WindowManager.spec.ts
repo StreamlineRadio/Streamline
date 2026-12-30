@@ -123,7 +123,8 @@ function activeLayout(...instances: ModuleInstance[]) {
 		isActive: true,
 		createdAt: 0,
 		updatedAt: 0,
-		instances
+		instances,
+		routing: { buses: [], nodes: [], edges: [], manualPorts: [] }
 	};
 	layoutActive.mockResolvedValue(layout);
 }

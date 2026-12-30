@@ -22,6 +22,7 @@ use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+use streamline_core::routing::MAX_UTILITY_NODES;
 use streamline_plugin_api::{BusName, HostNode};
 
 const NODES: usize = 64;
@@ -115,6 +116,32 @@ fn players_graph(add_buses: impl FnOnce(&mut GraphBuilder) -> (Vec<NodeId>, Node
         }
     }
     builder.compile(output_node).unwrap()
+}
+
+/// As many nodes as a layout can have, of the kind that takes the most time, between four players
+/// and all the buses. Everything goes to everything after it.
+fn largest_layout_time() -> Duration {
+    let eqs: Vec<EqHandle> = (0..MAX_UTILITY_NODES)
+        .map(|_| EqHandle::default())
+        .collect();
+    let graph = players_graph(|builder| {
+        let (mut targets, output_node) = add_buses(builder, MAX_NAMED_BUSES);
+        for eq in &eqs {
+            let node = builder.add(eq.node());
+            for target in &targets {
+                builder.connect(node, *target);
+            }
+            targets.push(node);
+        }
+        (targets, output_node)
+    });
+    timeline_block_time(graph, |_, block| {
+        for eq in &eqs {
+            for band in [Band::Low, Band::Mid, Band::High] {
+                eq.set_gain_db(band, if block % 2 == 0 { -0.1 } else { 0.0 });
+            }
+        }
+    })
 }
 
 /// The master and the monitor, and as many named buses that go to both of them.
@@ -414,6 +441,10 @@ fn main() {
             "4 players into those and all the named buses, which go to both",
             players_time(|builder| add_buses(builder, MAX_NAMED_BUSES)),
         ),
+        (
+            "4 players and the largest layout there can be",
+            largest_layout_time(),
+        ),
     ];
     let block_nanos = BLOCK_FRAMES as f64 / f64::from(SAMPLE_RATE) * 1e9;
     for (name, cost) in node_costs.into_iter().chain(timeline_costs) {
@@ -434,7 +465,7 @@ fn main() {
         black_box(players_graph(|builder| add_buses(builder, MAX_NAMED_BUSES)));
     });
     println!(
-        "that last graph takes this long to build: {} µs",
+        "the graph with all the named buses takes this long to build: {} µs",
         build_time.as_micros()
     );
 }

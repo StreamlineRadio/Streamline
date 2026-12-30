@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_utils::atomic::AtomicCell;
+use streamline_core::node_ranges::{self, clamp};
 
 use crate::graph::Node;
 use crate::parameter::{Parameter, ParameterHandle, RAMP_FRAMES};
@@ -13,10 +14,10 @@ use crate::scheduler::DueEvent;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 /// The range of the time.
-pub const SHORTEST_TIME: Duration = Duration::from_millis(1);
-pub const LONGEST_TIME: Duration = Duration::from_secs(2);
+pub const SHORTEST_TIME: Duration = *node_ranges::DELAY_TIME.start();
+pub const LONGEST_TIME: Duration = *node_ranges::DELAY_TIME.end();
 /// Below 1.0, so what goes round always dies out.
-pub const MOST_FEEDBACK: f32 = 0.95;
+pub const MOST_FEEDBACK: f32 = *node_ranges::DELAY_FEEDBACK.end();
 
 const LONGEST_FRAMES: usize = LONGEST_TIME.as_secs() as usize * SAMPLE_RATE as usize;
 
@@ -60,7 +61,7 @@ impl DelayHandle {
     /// that is clamped. A new delay has 250 ms. A change fades over to the new time in 10 ms, and
     /// one that comes during that fade waits for its end.
     pub fn set_time(&self, time: Duration) {
-        let time = time.clamp(SHORTEST_TIME, LONGEST_TIME);
+        let time = clamp(time, &node_ranges::DELAY_TIME);
         self.shared.time_frames.store(frames_in(time));
     }
 
@@ -68,7 +69,8 @@ impl DelayHandle {
     /// the sound comes out once. Anything outside the range is clamped, and a NaN is ignored. A
     /// change ramps over 10 ms.
     pub fn set_feedback(&self, feedback: f32) {
-        self.feedback.set(feedback.clamp(0.0, MOST_FEEDBACK));
+        self.feedback
+            .set(clamp(feedback, &node_ranges::DELAY_FEEDBACK));
     }
 
     /// A node for the graph being built. Put it in one graph at a time, once.

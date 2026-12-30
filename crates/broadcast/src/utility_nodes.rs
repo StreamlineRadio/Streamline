@@ -11,9 +11,6 @@ use streamline_audio::graph::{GraphBuilder, NodeId};
 use streamline_audio::utility::{GainHandle, add_meter};
 use streamline_core::routing::UtilityParams;
 
-/// Longer than any time that a node takes. The nodes clamp it further.
-const LONGEST_MS: f32 = 60_000.0;
-
 /// The control side of a node. It stays for as long as the node is in the routing, so what the node
 /// does goes on in every graph.
 pub(crate) enum UtilityControl {
@@ -115,7 +112,7 @@ impl UtilityControl {
 }
 
 fn milliseconds(ms: f32) -> Duration {
-    Duration::from_secs_f32(ms.clamp(0.0, LONGEST_MS) / 1000.0)
+    Duration::from_secs_f32(ms / 1000.0)
 }
 
 #[cfg(test)]
@@ -279,13 +276,5 @@ mod tests {
 
         assert!(gain.set(&UtilityParams::Gain { gain_db: Some(3.0) }));
         assert!(!gain.set(&UtilityParams::Meter {}));
-    }
-
-    #[test]
-    fn a_time_that_no_node_takes_is_as_long_as_it_can_be() {
-        for ms in [f32::INFINITY, f32::MAX] {
-            assert_eq!(milliseconds(ms), Duration::from_secs(60));
-        }
-        assert_eq!(milliseconds(-1.0), Duration::ZERO);
     }
 }

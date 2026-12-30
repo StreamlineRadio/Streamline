@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_utils::atomic::AtomicCell;
+use streamline_core::node_ranges::{self, clamp};
 
 use crate::graph::Node;
 use crate::live_key::LiveKey;
@@ -59,30 +60,32 @@ impl Default for AgcHandle {
 impl AgcHandle {
     /// The level it steers to, from -30 to -6 dBFS RMS. A new AGC has -18.
     pub fn set_target_db(&self, target_db: f32) {
-        self.target_db.set(target_db.clamp(-30.0, -6.0));
+        self.target_db
+            .set(clamp(target_db, &node_ranges::AGC_TARGET_DB));
     }
 
     /// The time constant of a gain that falls, from 50 ms to 10 s. A new AGC has 1 s.
     pub fn set_attack(&self, attack: Duration) {
-        let attack = attack.clamp(Duration::from_millis(50), Duration::from_secs(10));
+        let attack = clamp(attack, &node_ranges::AGC_ATTACK);
         self.attack_rate.set(rate_of(attack));
     }
 
     /// The time constant of a gain that rises, from 100 ms to 30 s. A new AGC has 3 s.
     pub fn set_release(&self, release: Duration) {
-        let release = release.clamp(Duration::from_millis(100), Duration::from_secs(30));
+        let release = clamp(release, &node_ranges::AGC_RELEASE);
         self.release_rate.set(rate_of(release));
     }
 
     /// The most it boosts, from 0 to 24 dB. At 0 it only attenuates. A new AGC has 12.
     pub fn set_max_gain_db(&self, max_gain_db: f32) {
-        self.max_gain_db.set(max_gain_db.clamp(0.0, 24.0));
+        self.max_gain_db
+            .set(clamp(max_gain_db, &node_ranges::AGC_MAX_GAIN_DB));
     }
 
     /// The gain stands still while the level is below this, from -70 to -20 dBFS RMS. A new AGC
     /// has -45.
     pub fn set_gate_db(&self, gate_db: f32) {
-        self.gate_db.set(gate_db.clamp(-70.0, -20.0));
+        self.gate_db.set(clamp(gate_db, &node_ranges::AGC_GATE_DB));
     }
 
     /// The gain in decibels in the last frame of the last block.

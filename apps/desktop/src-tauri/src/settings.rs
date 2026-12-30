@@ -10,6 +10,8 @@ use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, S
 use streamline_core::toasts::Toasts;
 use tauri::State;
 
+use crate::audio_buffer::AudioBuffer;
+
 /// The value of `key`, or its default. `null` for `secrets.fileFallback` until the user answered.
 #[tauri::command]
 pub async fn settings_get(
@@ -23,16 +25,21 @@ pub async fn settings_get(
 /// Stores the value and publishes it to the store. A value outside the key's range is refused,
 /// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
 /// `audio.host` lists the devices of that host and reopens the output on it once it is stored, and a
-/// new `audio.clock` paces the engine at once.
+/// new `audio.clock` paces the engine at once. A new `audio.bufferFrames` can ask the user first, see
+/// `AudioBuffer`.
 #[tauri::command]
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
     audio_engine: State<'_, Option<Arc<AudioEngine>>>,
     device_watch: State<'_, Arc<DeviceWatch>>,
     toasts: State<'_, Arc<Toasts>>,
+    audio_buffer: State<'_, AudioBuffer>,
     key: SettingKey,
     value: SettingValue,
 ) -> Result<(), SettingsError> {
+    if key == SettingKey::AudioBufferFrames {
+        return audio_buffer.pick(value).await;
+    }
     let settings = Arc::clone(&settings);
     let audio_engine = audio_engine.inner().clone();
     let device_watch = Arc::clone(&device_watch);
@@ -81,7 +88,7 @@ pub async fn audio_hosts() -> Vec<AudioHost> {
 }
 
 /// The database reads wait for the reader connection, and a change waits for the DB writer.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await
         .expect("the settings work does not panic")
@@ -98,6 +105,8 @@ mod tests {
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::clock;
     use streamline_broadcast::test_host::null_engine;
+    use streamline_core::dialogs::Dialogs;
+    use streamline_core::onair::OnAir;
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage};
     use streamline_core::toasts::{self, Toasts};
@@ -137,8 +146,17 @@ mod tests {
         audio_engine: Option<Arc<AudioEngine>>,
         toasts: Arc<Toasts>,
     ) -> WebviewWindow<MockRuntime> {
+        let settings = open_settings(dir);
+        let store = Arc::new(Store::new(1));
+        let audio_buffer = AudioBuffer::new(
+            Arc::clone(&settings),
+            audio_engine.clone(),
+            Arc::new(OnAir::new(Arc::clone(&store))),
+            Arc::new(Dialogs::new(store)),
+        );
         let app = mock_builder()
-            .manage(open_settings(dir))
+            .manage(settings)
+            .manage(audio_buffer)
             .manage(audio_engine)
             .manage(Arc::new(DeviceWatch::start(
                 Backend::Null,
@@ -263,7 +281,9 @@ mod tests {
         assert_eq!(set, Value::Null);
         assert_eq!(stored, json!("host:interface"));
         let offered = state_of(&store, clock::INTERFACE);
-        assert_eq!(offered["devices"][0]["id"], "host:interface");
+        // Other tests in this process have devices open too.
+        let mut devices = offered["devices"].as_array().unwrap().iter();
+        assert!(devices.any(|device| device["id"] == "host:interface"));
     }
 
     #[test]

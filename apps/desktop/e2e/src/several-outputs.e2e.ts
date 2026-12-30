@@ -19,7 +19,7 @@ const SECOND = 'output-second';
 const HEADPHONES = 'streamline-e2e-headphones';
 const SPEAKERS_ID = `pipewire:${OUTPUT_NAME}`;
 const HEADPHONES_ID = `pipewire:${HEADPHONES}`;
-const KEYS = { end: '\uE010', right: '\uE014', escape: '\uE00C' };
+const KEYS = { end: '\uE010', up: '\uE013', right: '\uE014', escape: '\uE00C' };
 const SETTINGS = '[data-testid="menu-settings"]';
 const CLOCK_ITEM = '[data-testid="menu-settings-audio-clock"]';
 
@@ -99,6 +99,7 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 		await app.ui.click(SETTINGS);
 		await waitUntil('the focus in the Settings menu', async () => !(await hasFocus(SETTINGS)));
 		await app.ui.typeInFocused(KEYS.end);
+		await app.ui.typeInFocused(KEYS.up);
 		await waitUntil('Audio clock to have the focus', () => hasFocus(CLOCK_ITEM));
 		await app.ui.typeInFocused(KEYS.right);
 		const clocks = await waitUntil('the clocks', async () => {

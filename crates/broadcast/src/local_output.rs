@@ -26,6 +26,8 @@ enum Status {
     Opening,
     /// The device is open and plays.
     Open,
+    /// The device closed for a moment, to open again with another buffer.
+    OpeningAgain,
     /// The device stopped playing, or the chosen one didn't open.
     Missing,
     /// No device is open and none was asked for: the user has to pick one, there is no device at all,
@@ -36,7 +38,7 @@ enum Status {
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
-            Status::Opening => "opening",
+            Status::Opening | Status::OpeningAgain => "opening",
             Status::Open => "open",
             Status::Missing => "missing",
             Status::None => "none",
@@ -132,6 +134,25 @@ impl LocalOutput {
         self.show(Status::Open, Some(device_id), Some(device_name));
     }
 
+    /// The device closes, and opens again right after.
+    pub(crate) fn opens_again(&mut self) {
+        if self.status == Status::Open {
+            self.status = Status::OpeningAgain;
+            self.publish();
+        }
+    }
+
+    /// The device that the window was on has another stream now.
+    pub(crate) fn opened_again(&mut self, device_id: &str, device_name: &str) {
+        if self.device_id() != Some(device_id) || !self.is_open() {
+            return self.opened(device_id, device_name);
+        }
+        if self.status == Status::OpeningAgain {
+            self.status = Status::Open;
+            self.publish();
+        }
+    }
+
     /// The window plays on nothing until the user picks a device.
     pub(crate) fn waits_for_a_pick(&mut self) {
         self.show(Status::None, None, None);
@@ -213,7 +234,7 @@ impl LocalOutput {
 
     /// Whether a device plays, or has only stalled.
     pub(crate) fn has_device(&self, clock: &ClockState) -> bool {
-        (self.status == Status::Open || self.lost_while_open) && !clock.is_gone()
+        (self.is_open() || self.lost_while_open) && !clock.is_gone()
     }
 
     /// Whether the device that played has only stalled, so it can call back again.
@@ -221,9 +242,9 @@ impl LocalOutput {
         self.lost_while_open && !clock.is_gone()
     }
 
-    /// Whether a device plays now. A missing one doesn't.
+    /// Whether a device plays now, or opens again to play on. A missing one doesn't.
     pub(crate) fn is_open(&self) -> bool {
-        self.status == Status::Open
+        matches!(self.status, Status::Open | Status::OpeningAgain)
     }
 
     /// The device that plays, or that is missing.

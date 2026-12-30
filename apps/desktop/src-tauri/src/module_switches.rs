@@ -333,6 +333,7 @@ pub(crate) mod tests {
     use tauri::{App, WebviewWindowBuilder};
 
     use super::*;
+    use crate::audio_buffer::AudioBuffer;
     use crate::deck;
     #[cfg(debug_assertions)]
     use crate::deck::tests::fixture;
@@ -454,13 +455,21 @@ pub(crate) mod tests {
                 Arc::clone(&host.db_writer),
                 streamline_db::open(&host.db_path).unwrap(),
             );
+            let settings = Arc::new(settings.unwrap());
+            let audio_buffer = AudioBuffer::new(
+                Arc::clone(&settings),
+                host.audio_engine.as_deref().cloned(),
+                Arc::clone(&host.on_air),
+                Arc::clone(&dialogs),
+            );
             let device_watch =
                 DeviceWatch::start(Backend::Null, AudioHost::Auto, Arc::clone(&host.store));
             let app = mock_builder()
+                .manage(audio_buffer)
                 .manage(modules)
                 .manage(switches)
                 .manage(host.audio_engine.as_deref().cloned())
-                .manage(Arc::new(settings.unwrap()))
+                .manage(settings)
                 .manage(Arc::new(device_watch))
                 .manage(Arc::new(Toasts::new(Arc::clone(&host.store))))
                 .manage(decks.layouts.clone())

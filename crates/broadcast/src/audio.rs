@@ -207,10 +207,10 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
     }
 }
 
-/// Puts the engine on the picked clock, then follows that and the outputs until the engine stops or
-/// is dropped: a picked clock that comes back paces the engine again, and the Local Outputs show a
-/// device that went missing or came back. A picked device that isn't there opens once it is. Any other
-/// gives way to the default device. It looks after the microphones too.
+/// Puts the engine on the picked clock and the outputs on the picked buffer, then follows the clock and
+/// the outputs until the engine stops or is dropped: a picked clock that comes back paces the engine
+/// again, and the Local Outputs show a device that went missing or came back. A picked device that isn't
+/// there opens once it is. Any other gives way to the default device. It looks after the microphones too.
 pub fn follow_outputs(
     audio_engine: &Arc<AudioEngine>,
     settings: &Settings,
@@ -221,6 +221,8 @@ pub fn follow_outputs(
         .outputs
         .pick_clock(settings, &device_watch)
         .expect("the settings load");
+    let buffer_frames = settings.audio_buffer_frames().expect("the settings load");
+    audio_engine.outputs.set_buffer_frames(buffer_frames);
     let audio_engine = Arc::downgrade(audio_engine);
     runtime.spawn(async move {
         let mut ticker = tokio::time::interval(DEVICE_CHECK_INTERVAL);

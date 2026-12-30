@@ -45,6 +45,58 @@ pub fn hang(name: &'static str, hangs: bool) {
     names.extend(hangs.then_some(name));
 }
 
+/// The devices with a smallest buffer, in frames.
+static SMALLEST_BUFFER: Mutex<Vec<(&str, FrameCount)>> = Mutex::new(Vec::new());
+
+/// The device says that it has no smaller buffer than this, and refuses to open with one.
+pub fn takes_at_least(name: &'static str, frames: FrameCount) {
+    SMALLEST_BUFFER.lock().unwrap().push((name, frames));
+}
+
+fn smallest_buffer(name: &str) -> Option<FrameCount> {
+    let smallest = SMALLEST_BUFFER.lock().unwrap();
+    let smallest = smallest.iter().find(|(other, _)| *other == name);
+    smallest.map(|(_, frames)| *frames)
+}
+
+/// The devices that can be open once, as a card on ALSA.
+static EXCLUSIVE: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+/// How many streams each device has now, and the most that it had at the same time.
+static STREAMS: Mutex<Vec<(&str, usize, usize)>> = Mutex::new(Vec::new());
+
+/// The device can be open once from here on.
+pub fn open_once(name: &'static str) {
+    EXCLUSIVE.lock().unwrap().push(name);
+}
+
+/// The most streams that the device had at the same time.
+pub fn most_streams(name: &str) -> usize {
+    let streams = STREAMS.lock().unwrap();
+    let of_device = streams.iter().find(|(other, ..)| *other == name);
+    of_device.map_or(0, |(_, _, most)| *most)
+}
+
+fn add_stream(name: &'static str) -> Result<(), Error> {
+    let is_exclusive = EXCLUSIVE.lock().unwrap().contains(&name);
+    let mut streams = STREAMS.lock().unwrap();
+    let Some((_, open, most)) = streams.iter_mut().find(|(other, ..)| *other == name) else {
+        streams.push((name, 1, 1));
+        return Ok(());
+    };
+    if is_exclusive && *open > 0 {
+        return Err(ErrorKind::DeviceBusy.into());
+    }
+    *open += 1;
+    *most = (*most).max(*open);
+    Ok(())
+}
+
+fn remove_stream(name: &str) {
+    let mut streams = STREAMS.lock().unwrap();
+    let of_device = streams.iter_mut().find(|(other, ..)| *other == name);
+    of_device.expect("it was open").1 -= 1;
+}
+
 /// The loudest sample that each device got from the app.
 static LOUDEST: Mutex<Vec<(&str, f32)>> = Mutex::new(Vec::new());
 
@@ -94,14 +146,14 @@ pub fn silent_device(name: &'static str) -> cpal::Device {
     silent_device_on(HostId::Custom, name)
 }
 
-/// A device that says it is on `host`. Only on `HostId::Custom` does it ask for real-time
-/// priority, and it is always refused.
+/// A device that says it is on `host`, with the buffer that it is asked for. Only on `HostId::Custom`
+/// does it ask for real-time priority, and it is always refused.
 pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host,
         name,
         microphone: None,
-        frames: Some(BLOCK_FRAMES),
+        frames: None,
         leaves: false,
     })
     .into()
@@ -262,11 +314,15 @@ impl DeviceTrait for SilentDevice {
     }
 
     fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
+        let buffer_size = match smallest_buffer(self.name) {
+            Some(min) => SupportedBufferSize::Range { min, max: 8192 },
+            None => SupportedBufferSize::Unknown,
+        };
         let range = SupportedStreamConfigRange::new(
             CHANNELS as ChannelCount,
             SAMPLE_RATE,
             SAMPLE_RATE,
-            SupportedBufferSize::Unknown,
+            buffer_size,
             SampleFormat::F32,
         );
         Ok(self.microphone.is_none().then_some(range).into_iter())
@@ -331,6 +387,11 @@ impl DeviceTrait for SilentDevice {
     {
         wait_for_the_host_of(self.name);
         crash_if_asked(self.name);
+        let smallest = smallest_buffer(self.name).unwrap_or(0);
+        if matches!(config.buffer_size, BufferSize::Fixed(frames) if frames < smallest) {
+            return Err(ErrorKind::UnsupportedConfig.into());
+        }
+        add_stream(self.name)?;
         let frames = self.frames_of(config.buffer_size);
         let mut buffer = vec![0.0_f32; frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {
@@ -338,10 +399,12 @@ impl DeviceTrait for SilentDevice {
             playback: StreamInstant::ZERO,
         });
         let name = self.name;
-        Ok(self.call_back(frames, error_callback, move || {
+        let mut stream = self.call_back(frames, error_callback, move || {
             data_callback(&mut data_of(&mut buffer), &info);
             hear(name, &buffer);
-        }))
+        });
+        stream.plays = true;
+        Ok(stream)
     }
 }
 
@@ -390,6 +453,7 @@ impl SilentDevice {
             .unwrap();
         SilentStream {
             name,
+            plays: false,
             running,
             frames,
             thread: Some(thread),
@@ -406,6 +470,7 @@ fn data_of(buffer: &mut [f32]) -> Data {
 
 struct SilentStream {
     name: &'static str,
+    plays: bool,
     running: Arc<AtomicBool>,
     frames: usize,
     thread: Option<JoinHandle<()>>,
@@ -435,6 +500,9 @@ impl Drop for SilentStream {
         self.running.store(false, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
+        }
+        if self.plays {
+            remove_stream(self.name);
         }
     }
 }

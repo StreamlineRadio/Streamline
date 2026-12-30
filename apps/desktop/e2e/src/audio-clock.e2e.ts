@@ -11,9 +11,11 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
+/** What the app asks of a device, in frames. */
+const DEFAULT_BUFFER = 256;
 /** Longer than a change in the store needs to reach the window. */
 const PATCH_MS = 300;
-const KEYS = { end: '\uE010', right: '\uE014', escape: '\uE00C' };
+const KEYS = { end: '\uE010', up: '\uE013', right: '\uE014', escape: '\uE00C' };
 const SETTINGS = '[data-testid="menu-settings"]';
 const CLOCK_ITEM = '[data-testid="menu-settings-audio-clock"]';
 const TIMER = '[data-testid="menu-settings-audio-clock-timer"]';
@@ -49,8 +51,16 @@ describe('the audio clock in Settings', { skip: !hasSoundServer }, () => {
 	const waitForOffer = (isThere: boolean) =>
 		waitUntil(`the output to be ${isThere ? 'there' : 'missing'}`, async () => {
 			const { devices } = await stateOf('streamline:audio-clock@1');
+			const bufferFrames = isThere ? DEFAULT_BUFFER : null;
 			assert.deepEqual(devices, [
-				{ id: OUTPUT_ID, name: OUTPUT_NAME, isInput: false, isThere, isPluggedIn: isThere }
+				{
+					id: OUTPUT_ID,
+					name: OUTPUT_NAME,
+					isInput: false,
+					isThere,
+					isPluggedIn: isThere,
+					bufferFrames
+				}
 			]);
 			return true;
 		});
@@ -72,6 +82,7 @@ describe('the audio clock in Settings', { skip: !hasSoundServer }, () => {
 		await app.ui.click(SETTINGS);
 		await waitUntil('the focus in the Settings menu', async () => !(await hasFocus(SETTINGS)));
 		await app.ui.typeInFocused(KEYS.end);
+		await app.ui.typeInFocused(KEYS.up);
 		await waitUntil('Audio clock to have the focus', () => hasFocus(CLOCK_ITEM));
 		await app.ui.typeInFocused(KEYS.right);
 		await waitUntil('the clocks', () =>

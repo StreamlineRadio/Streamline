@@ -45,6 +45,8 @@ struct OfferedDevice {
     is_there: bool,
     /// Whether a Local Output can play on it now.
     is_plugged_in: bool,
+    /// What it takes or brings at once. The host has the last word on that. `None` while it isn't there.
+    buffer_frames: Option<u32>,
 }
 
 impl ClockPicker {
@@ -169,6 +171,7 @@ impl ClockPicker {
                 is_input: open.is_input,
                 is_there: is_there(open),
                 is_plugged_in: is_there(open),
+                buffer_frames: self.buffer_of(open),
             })
             .collect();
         let is_device = ![AUTOMATIC_CLOCK, TIMER_CLOCK].contains(&self.setting.as_str());
@@ -176,6 +179,17 @@ impl ClockPicker {
             offered.push(self.closed_pick(listed(&self.setting)));
         }
         offered
+    }
+
+    /// A host that resamples goes back and forth between two sizes that are a frame apart. That is the
+    /// same buffer.
+    fn buffer_of(&self, open: &ClockDevice) -> Option<u32> {
+        let frames = open.clock.buffer_frames()?;
+        let mut offered = self.offered.iter();
+        let known = offered.find(|known| known.id == open.id);
+        let known = known.and_then(|known| known.buffer_frames);
+        let is_same = |known: &u32| known.abs_diff(frames) <= 1;
+        known.filter(is_same).or(Some(frames))
     }
 
     /// The picked device while it isn't open. The host tells up to 2 s late that a device was
@@ -201,6 +215,7 @@ impl ClockPicker {
             is_input,
             is_there: false,
             is_plugged_in,
+            buffer_frames: None,
         }
     }
 
@@ -223,6 +238,7 @@ impl ClockPicker {
                 "isInput": device.is_input,
                 "isThere": device.is_there,
                 "isPluggedIn": device.is_plugged_in,
+                "bufferFrames": device.buffer_frames,
             })
         });
         let fields = Map::from_iter([("devices".to_owned(), Value::from_iter(devices))]);
@@ -413,15 +429,37 @@ mod tests {
     }
 
     #[test]
+    fn a_device_shows_the_buffer_that_it_runs_with() {
+        let mut desk = Desk::new();
+        let mut buffer_after = |callbacks: &[u32]| {
+            for frames in callbacks {
+                desk.open[0].clock.advance(*frames);
+            }
+            desk.follow();
+            desk.offered()[0]["bufferFrames"].clone()
+        };
+
+        assert_eq!(buffer_after(&[]), Value::Null, "it has yet to call back");
+        assert_eq!(buffer_after(&[236]), json!(236));
+        assert_eq!(buffer_after(&[235]), json!(236), "it resamples");
+        assert_eq!(buffer_after(&[236]), json!(236));
+        assert_eq!(buffer_after(&[1024]), json!(1024));
+        assert_eq!(buffer_after(&[1024, 64]), json!(64));
+        desk.open[0].clock.lose();
+        desk.pick("host:speakers");
+        assert_eq!(desk.offered()[0]["bufferFrames"], Value::Null);
+    }
+
+    #[test]
     fn every_device_that_is_open_can_be_picked() {
         let desk = Desk::new();
 
         assert_eq!(
             desk.offered(),
             json!([
-                { "id": "host:speakers", "name": "speakers", "isInput": false, "isThere": true, "isPluggedIn": true },
-                { "id": "host:headphones", "name": "headphones", "isInput": false, "isThere": true, "isPluggedIn": true },
-                { "id": "host:microphone", "name": "microphone", "isInput": true, "isThere": true, "isPluggedIn": true },
+                { "id": "host:speakers", "name": "speakers", "isInput": false, "isThere": true, "isPluggedIn": true, "bufferFrames": null },
+                { "id": "host:headphones", "name": "headphones", "isInput": false, "isThere": true, "isPluggedIn": true, "bufferFrames": null },
+                { "id": "host:microphone", "name": "microphone", "isInput": true, "isThere": true, "isPluggedIn": true, "bufferFrames": null },
             ])
         );
     }
@@ -549,6 +587,7 @@ mod tests {
                 "isInput": false,
                 "isThere": false,
                 "isPluggedIn": false,
+                "bufferFrames": null,
             })
         );
     }
@@ -580,6 +619,7 @@ mod tests {
                 "isInput": false,
                 "isThere": false,
                 "isPluggedIn": false,
+                "bufferFrames": null,
             })
         );
         desk.pick(TIMER_CLOCK);

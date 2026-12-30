@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { m } from '../paraglide/messages.js';
+	import { getLocale } from '../paraglide/runtime.js';
 	import type { AddableModule } from '../modules/addable-modules';
 	import type { ClockDevice } from './audio-clock';
 	import { commands, type AudioHost } from './bindings';
@@ -9,6 +10,7 @@
 	let {
 		audioClock,
 		clockDevices,
+		audioBuffer,
 		audioHost,
 		snapWindows,
 		askBeforeClosing,
@@ -21,6 +23,8 @@
 		/** The clock that is stored: `auto`, `timer` or the id of a device. */
 		audioClock: string;
 		clockDevices: ClockDevice[];
+		/** The frames that are stored. A device can run at another size. */
+		audioBuffer: number;
 		audioHost: AudioHost;
 		snapWindows: boolean;
 		askBeforeClosing: boolean;
@@ -94,6 +98,44 @@
 		commands
 			.settingsSet('audio.clock', clockId)
 			.catch((err) => console.warn('cannot store the audio clock', err));
+	}
+
+	const DEFAULT_BUFFER = 256;
+	const BUFFERS = [64, 128, DEFAULT_BUFFER, 512, 1024];
+	const ENGINE_FRAMES_PER_MILLISECOND = 48;
+
+	const milliseconds = new Intl.NumberFormat(getLocale(), {
+		minimumFractionDigits: 1,
+		maximumFractionDigits: 1
+	});
+	const bufferTexts = (frames: number) => ({
+		frames: String(frames),
+		milliseconds: milliseconds.format(frames / ENGINE_FRAMES_PER_MILLISECOND)
+	});
+
+	function bufferLabel(frames: number) {
+		const buffer = m.settings_audio_buffer_frames(bufferTexts(frames));
+		return frames === DEFAULT_BUFFER ? m.settings_audio_buffer_default({ buffer }) : buffer;
+	}
+
+	/** What the devices that play ran at when the menu opened, where that isn't what the user picked. */
+	const otherBuffers = $derived(
+		offeredClocks.flatMap(({ id, name, isInput, bufferFrames }) =>
+			isInput || bufferFrames === null || bufferFrames === audioBuffer
+				? []
+				: [
+						{
+							id: `in-use-${id}`,
+							label: m.settings_audio_buffer_in_use({ device: name, ...bufferTexts(bufferFrames) })
+						}
+					]
+		)
+	);
+
+	function chooseBuffer(frames: number) {
+		commands
+			.settingsSet('audio.bufferFrames', frames)
+			.catch((err) => console.warn('cannot store the audio buffer', err));
 	}
 
 	// WebKitGTK is the web view on Linux only, and the renderer is read at the next start.
@@ -174,6 +216,21 @@
 							onchoose: () => chooseClock(id)
 						})),
 						{ id: 'hint', label: m.settings_audio_clock_hint(), kind: 'info', apart: true }
+					]
+				},
+				{
+					id: 'audio-buffer',
+					label: m.settings_audio_buffer(),
+					entries: [
+						...BUFFERS.map((frames) => ({
+							id: String(frames),
+							label: bufferLabel(frames),
+							kind: 'radio' as const,
+							checked: frames === audioBuffer,
+							onchoose: () => chooseBuffer(frames)
+						})),
+						{ id: 'hint', label: m.settings_audio_buffer_hint(), kind: 'info', apart: true },
+						...otherBuffers.map(({ id, label }) => ({ id, label, kind: 'info' as const }))
 					]
 				}
 			]

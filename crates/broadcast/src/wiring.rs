@@ -10,7 +10,8 @@
 //! of their volumes.
 //!
 //! What the DJ hears of a microphone (`SELF_MONITOR`) is there before push-to-talk, so it never gets to
-//! the master, whatever the routing says and also not while that changes.
+//! the master, whatever the routing says, also not while that changes, and not out of a node that still
+//! holds it.
 
 use std::mem;
 use std::sync::Arc;
@@ -35,12 +36,17 @@ use crate::utility_nodes::UtilityControl;
 /// only after the clock's watchdog.
 const CLOSE_LIMIT: Duration = Duration::from_millis(300);
 
+const MASTER: NodeId = NodeId::Host(HostNode::Master);
+
 pub(crate) struct Wiring {
     buses: Buses,
     /// By the id that the routing has for each.
     utilities: Vec<(String, UtilityControl)>,
     players: Vec<EnginePlayer>,
     microphones: Vec<Arc<EngineMicrophone>>,
+    /// The utilities that what a DJ hears of a microphone went into since they came here. A delay
+    /// holds on to it for seconds, also when the microphone is gone.
+    with_self_monitor: Vec<NodeId>,
     connections: Vec<Connection>,
     taps: Vec<(u64, TapHandle)>,
     /// What goes into each Local Output, by its window.
@@ -168,12 +174,16 @@ impl EnginePlayer {
     }
 }
 
+/// Whether the sound that a microphone has before push-to-talk goes over this connection. A sidechain
+/// only listens to it.
+fn is_self_monitor(edge: &Edge) -> bool {
+    edge.from.port == SELF_MONITOR && edge.target_kind == TargetKind::Input
+}
+
 /// Whether over this connection the sound that a microphone has before push-to-talk gets to the
 /// master, with these others.
 fn puts_self_monitor_on_air(edge: &Edge, edges: &[&Edge]) -> bool {
-    edge.from.port == SELF_MONITOR
-        && edge.target_kind == TargetKind::Input
-        && leads_to(&edge.to.node, &NodeId::Host(HostNode::Master), edges)
+    is_self_monitor(edge) && leads_to(&edge.to.node, &MASTER, edges)
 }
 
 impl Connection {
@@ -190,6 +200,7 @@ impl Wiring {
             utilities: Vec::new(),
             players: Vec::new(),
             microphones: Vec::new(),
+            with_self_monitor: Vec::new(),
             connections: Vec::new(),
             taps: Vec::new(),
             outputs: Vec::new(),
@@ -219,9 +230,11 @@ impl Wiring {
         next_stable_id: impl Fn() -> u32,
         send: impl FnOnce(Graph),
     ) -> Option<Unfinished<'a>> {
-        let mut replaced = self.set_params(routing);
-        replaced.extend(self.nodes_with_self_monitor_to_air(routing));
-        let wanted = Wanted::new(players, microphones, routing, replaced);
+        let replaced = self.set_params(routing);
+        let mut wanted = Wanted::new(players, microphones, routing, replaced);
+        let to_air = self.with_self_monitor.iter();
+        let to_air = to_air.filter(|node| leads_to(node, &MASTER, &wanted.edges));
+        wanted.replaced.extend(to_air.cloned());
         self.connect_outputs(routing);
         let has_to_lose = self.has_to_lose(&wanted);
         let comes_after = has_to_lose && !self.fits_next_to(&wanted);
@@ -248,10 +261,15 @@ impl Wiring {
         send: impl FnOnce(Graph),
     ) -> bool {
         let mut players = change.leaving_players.iter();
-        let is_silent = self.fades.as_ref().is_none_or(FadesHandle::are_over)
-            && players.all(|left| left.player.is_closed());
+        let has_faded = self.fades.as_ref().is_none_or(FadesHandle::are_over);
+        let is_silent = has_faded && players.all(|left| left.player.is_closed());
         if !is_silent && Instant::now() < change.deadline {
             return false;
+        }
+        if !has_faded {
+            // The engine stalls. What left can still be in the monitor, which may go to the master
+            // from here on.
+            self.buses.empty_monitor();
         }
         self.remove_what_leaves(&change.wanted);
         if change.comes_after {
@@ -341,20 +359,18 @@ impl Wiring {
             || self.microphones.iter().any(|it| it.has_output(port))
     }
 
-    /// The nodes that have what a DJ hears of a microphone now, and that go to the master from here
-    /// on. A delay holds on to it for seconds.
-    fn nodes_with_self_monitor_to_air(&self, routing: &Routing) -> Vec<NodeId> {
+    /// Has to follow every new connection: what a DJ hears of a microphone goes on through it, from
+    /// the microphone and from the nodes that have it already.
+    fn remember_self_monitor(&mut self) {
         let edges: Vec<&Edge> = self.connections.iter().map(|it| &it.edge).collect();
-        let new_edges: Vec<&Edge> = routing.edges.iter().collect();
-        let nodes = self.utilities.iter();
-        let nodes = nodes.map(|(id, _)| NodeId::Utility(id.clone()));
-        nodes
-            .filter(|node| {
-                let mut from_microphones = edges.iter().filter(|it| it.from.port == SELF_MONITOR);
-                from_microphones.any(|edge| leads_to(&edge.to.node, node, &edges))
-                    && leads_to(node, &NodeId::Host(HostNode::Master), &new_edges)
-            })
-            .collect()
+        let from_microphones = edges.iter().filter(|edge| is_self_monitor(edge));
+        let from_microphones = from_microphones.map(|edge| &edge.to.node);
+        let sources: Vec<&NodeId> = from_microphones.chain(&self.with_self_monitor).collect();
+        let utilities = self.utilities.iter();
+        let utilities = utilities.map(|(id, _)| NodeId::Utility(id.clone()));
+        self.with_self_monitor = utilities
+            .filter(|node| sources.iter().any(|from| leads_to(from, node, &edges)))
+            .collect();
     }
 
     /// Sets the nodes that stay to their new params. Returns those that are another kind of node
@@ -391,10 +407,12 @@ impl Wiring {
         let new_buses = new_buses.filter(|name| !named.contains(name));
         let edges = self.connections.iter().map(|connection| &connection.edge);
         let edges: Vec<&Edge> = edges.chain(wanted.edges.iter().copied()).collect();
+        let mut with_self_monitor = self.with_self_monitor.iter();
         wanted.replaced.is_empty()
             && named.len() + new_buses.count() <= MAX_NAMED_BUSES
             && find_loop(edges.iter().copied()).is_none()
             && !edges.iter().any(|it| puts_self_monitor_on_air(it, &edges))
+            && !with_self_monitor.any(|node| leads_to(node, &MASTER, &edges))
     }
 
     /// Adds what is wanted and isn't here yet. False when everything was.
@@ -450,6 +468,7 @@ impl Wiring {
                 added = true;
             }
         }
+        self.remember_self_monitor();
         added
     }
 
@@ -499,6 +518,7 @@ impl Wiring {
         self.players.retain(|it| wanted.has_player(it));
         self.microphones.retain(|it| wanted.has_microphone(it));
         self.utilities.retain(|(id, _)| wanted.keeps_utility(id));
+        self.with_self_monitor.retain(|node| wanted.keeps(node));
         for name in self.buses.named().to_vec() {
             if !wanted.routing.buses.contains(&name) {
                 self.buses.remove(&name);

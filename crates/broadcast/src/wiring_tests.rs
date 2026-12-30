@@ -1069,37 +1069,158 @@ fn what_a_dj_hears_of_a_microphone_never_gets_to_the_master_by_hand() {
     }
 }
 
-#[test]
-fn a_delay_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+fn delay(id: &str) -> UtilityNode {
+    UtilityNode {
+        id: id.to_owned(),
+        params: UtilityParams::Delay {
+            time_ms: 100.0,
+            feedback: 0.9,
+        },
+    }
+}
+
+/// A chain of nodes that a sound stays in for seconds, and a bus.
+fn with_delays(edges: &[(&str, &str)]) -> Routing {
+    let eq = UtilityNode {
+        id: "eq".to_owned(),
+        params: UtilityParams::Eq {
+            low_db: 0.0,
+            mid_db: 0.0,
+            high_db: 0.0,
+        },
+    };
+    Routing {
+        buses: vec!["echo".parse().unwrap()],
+        ..routing(vec![delay("first"), eq, delay("second")], edges)
+    }
+}
+
+/// A microphone that its DJ hears, in the first of `with_delays`, and with these other connections.
+/// The delays are full of it.
+fn studio_with_full_delays(edges: &[(&str, &str)]) -> Studio {
     let mut studio = Studio::new();
     let mic = studio.microphone("mic");
     mic.set_self_monitor(true);
     studio.microphones = vec![mic];
-    let delay = || UtilityNode {
-        id: "delay".to_owned(),
-        params: UtilityParams::Delay {
-            time_ms: 100.0,
-            feedback: 0.5,
-        },
-    };
-    let mut before = routing(vec![delay()], &[("node:delay", SPEAKERS)]);
-    before.edges.push(from_self_monitor("mic", "node:delay"));
-    studio.change(&[], &before);
-    for _ in 0..10 {
-        studio.playback.play();
-    }
-    let outputs = samples(&studio.playback.outputs, 0);
-    assert!(*outputs.last().unwrap() >= LEVEL, "the DJ hears it");
-
-    studio.change(
-        &[],
-        &routing(vec![delay()], &[("node:delay", "host:master")]),
-    );
-    for _ in 0..10 {
-        studio.playback.play();
-    }
-
+    let mut routing = with_delays(edges);
+    routing.edges.push(from_self_monitor("mic", "node:first"));
+    studio.change(&[], &routing);
+    studio.play_for_a_while();
     assert_silent(&studio.playback.stream);
+    assert!(studio.dj_hears_something());
+    studio
+}
+
+impl Studio {
+    /// Longer than the delays here.
+    fn play_for_a_while(&mut self) {
+        for _ in 0..20 {
+            self.playback.play();
+        }
+    }
+
+    fn dj_hears_something(&self) -> bool {
+        let last = samples(&self.playback.outputs, 0).into_iter().last();
+        last.unwrap() > 0.1
+    }
+
+    /// Makes these changes one after the other. Nothing gets on the stream meanwhile or after it.
+    #[track_caller]
+    fn assert_silent_through(&mut self, changes: &[&[(&str, &str)]]) {
+        for edges in changes {
+            self.change(&[], &with_delays(edges));
+            assert_silent(&self.playback.stream);
+        }
+        self.play_for_a_while();
+        assert_silent(&self.playback.stream);
+    }
+}
+
+#[test]
+fn a_delay_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+    let to_speakers = ("node:first", SPEAKERS);
+    let to_master = ("node:first", "host:master");
+    let ways: [&[&[(&str, &str)]]; 5] = [
+        &[&[to_master]],
+        // What the delay still has counts, and not whether a microphone goes into it.
+        &[&[to_speakers], &[to_master]],
+        &[&[to_speakers], &[], &[to_master]],
+        &[
+            &[],
+            &[("node:first", "bus:echo")],
+            &[("node:first", "bus:echo"), ("bus:echo", "host:master")],
+        ],
+        // The bus comes from the delay, and goes to the master in the same change.
+        &[
+            &[("node:first", "bus:echo"), ("bus:echo", SPEAKERS)],
+            &[("bus:echo", "host:master")],
+        ],
+    ];
+    for changes in ways {
+        let mut studio = studio_with_full_delays(&[to_speakers]);
+        studio.assert_silent_through(changes);
+    }
+}
+
+#[test]
+fn a_chain_of_delays_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+    let chain = [
+        ("node:first", "node:eq"),
+        ("node:eq", "bus:echo"),
+        ("bus:echo", "node:second"),
+        ("node:second", SPEAKERS),
+    ];
+    let mut studio = studio_with_full_delays(&chain);
+    studio.assert_silent_through(&[&chain, &[], &[("node:second", "host:master")]]);
+
+    // It gets from one delay into the other after the microphone left.
+    let mut studio = studio_with_full_delays(&[("node:first", SPEAKERS)]);
+    let on = [("node:first", "node:second"), ("node:second", SPEAKERS)];
+    studio.change(&[], &with_delays(&on));
+    studio.play_for_a_while();
+    assert!(studio.dj_hears_something());
+    studio.assert_silent_through(&[&[], &[("node:second", "host:master")]]);
+}
+
+#[test]
+fn a_delay_forgets_what_a_dj_heard_of_a_microphone_whose_window_closed() {
+    let to_speakers = [("node:first", SPEAKERS)];
+    let mut studio = studio_with_full_delays(&to_speakers);
+
+    studio.microphones.clear();
+    let mut routing = with_delays(&to_speakers);
+    routing.edges.push(from_self_monitor("mic", "node:first"));
+    studio.change(&[], &routing);
+    studio.listen();
+    assert!(studio.dj_hears_something());
+
+    studio.assert_silent_through(&[&to_speakers, &[("node:first", "host:master")]]);
+}
+
+/// A new node is a gap in the sound that goes through it, so it only comes when it has to.
+#[test]
+fn a_node_that_only_listens_to_a_microphone_or_is_new_already_stays() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let mic = studio.microphone("mic");
+    mic.set_self_monitor(true);
+    studio.microphones = vec![mic];
+    let mut listens = routing(
+        vec![ducker("ducker")],
+        &[("a", "node:ducker"), ("node:ducker", "host:master")],
+    );
+    let mut key = sidechain("mic", "node:ducker");
+    key.from.port = SELF_MONITOR.to_owned();
+    listens.edges.push(key);
+    studio.change(&[&deck], &listens);
+    studio.change(&[&deck], &listens);
+    assert_eq!(studio.playback.graphs, 0);
+
+    let mut studio = studio_with_full_delays(&[("node:first", SPEAKERS)]);
+    let to_master = with_delays(&[("node:first", "host:master")]);
+    studio.change(&[], &to_master);
+    studio.change(&[], &to_master);
+    assert_eq!(studio.playback.graphs, 0);
 }
 
 /// As the engine does it: the change is over in the first block in which what leaves is silent.
@@ -1136,4 +1257,52 @@ fn the_monitor_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_mas
     }
 
     assert_silent(&stream);
+}
+
+/// The engine plays nothing during these changes, so what leaves never fades out.
+#[test]
+fn the_monitor_forgets_what_a_dj_heard_of_a_microphone_while_the_engine_stalls() {
+    let to_speakers = edge("host:monitor", SPEAKERS);
+    let to_master = edge("host:monitor", "host:master");
+    let at_once = vec![vec![to_speakers.clone(), to_master.clone()]];
+    let after_it = vec![
+        vec![to_speakers.clone()],
+        vec![to_speakers.clone(), to_master],
+    ];
+    for changes in [at_once, after_it] {
+        let mut studio = Studio::new();
+        let mic = studio.microphone("mic");
+        mic.set_self_monitor(true);
+        studio.microphones = vec![mic];
+        let mut before = routing(vec![], &[]);
+        before.edges = vec![
+            to_speakers.clone(),
+            from_self_monitor("mic", "host:monitor"),
+        ];
+        studio.change(&[], &before);
+        studio.listen();
+        assert_stays(&studio.playback.outputs, LEVEL);
+
+        let Studio {
+            wiring,
+            microphones,
+            playback,
+            ..
+        } = &mut studio;
+        for edges in changes {
+            let mut routing = before.clone();
+            routing.edges = edges;
+            let current = &mut playback.current;
+            let change = wiring.change(&[], microphones, &routing, || 0, |graph| *current = graph);
+            while change
+                .as_ref()
+                .is_some_and(|change| !wiring.finish(change, || 0, |graph| *current = graph))
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        studio.listen();
+
+        assert_silent(&studio.playback.stream);
+    }
 }

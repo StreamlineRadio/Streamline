@@ -95,18 +95,18 @@ export const commands = {
 	encoderStop: (encoderId: string, options?: InvokeOptions) => __TAURI_INVOKE<void>("encoder_stop", { encoderId }, options),
 	layoutList: (options?: InvokeOptions) => __TAURI_INVOKE<LayoutSummary[]>("layout_list", undefined, options),
 	/** The layout with its module windows. `null` when there is no such layout. */
-	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_load", { layoutId }, options),
+	layoutLoad: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout_Serialize | null>("layout_load", { layoutId }, options),
 	/**
 	 * The layout the app restored at startup, or the last one saved as active. A first run starts
 	 * with the first-run layout. `null` when no layout is active.
 	 */
-	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout | null>("layout_active", undefined, options),
+	layoutActive: (options?: InvokeOptions) => __TAURI_INVOKE<Layout_Serialize | null>("layout_active", undefined, options),
 	/**
 	 * Saves the layout and replaces its module windows. An active layout becomes the active one.
 	 * The modules and the decks follow the layout that is active then, also after a failed save, which
 	 * can leave either layout active.
 	 */
-	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
+	layoutSave: (layout: Layout_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
 	/**
 	 * Adds an empty window of a module to the active layout, in front of the others, and returns it.
 	 * The module or the deck of it runs by then, or says in its window why not.
@@ -131,7 +131,7 @@ export const commands = {
 	/** The layout as JSON text, to write to a file. */
 	layoutExport: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("layout_export", { layoutId }, options),
 	/** Reads an exported layout. The copy has new ids and is not saved yet. */
-	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout>("layout_import", { json }, options),
+	layoutImport: (json: string, options?: InvokeOptions) => __TAURI_INVOKE<Layout_Serialize>("layout_import", { json }, options),
 	/**
 	 * What the user made the default of each window setting, by module id. A module's defaults are
 	 * the settings of a window as JSON text, and a module without any is not listed.
@@ -601,6 +601,17 @@ export type DragInput_Serialize = {
 	keys: HeldKeys | null,
 };
 
+/**
+ *  A connection, from an output to an input. What goes into one input is added up, and an output
+ *  can go to many.
+ */
+export type Edge = {
+	from: Endpoint,
+	to: Endpoint,
+	origin: Origin,
+	targetKind: TargetKind,
+};
+
 export type EncoderError = 
 /**  What is wrong with the config, per field. Nothing started. */
 { kind: "invalid"; fields: InvalidField[] } | 
@@ -737,6 +748,12 @@ export type EncoderStatusView_Serialize = {
 	bufferedSeconds: number,
 };
 
+/**  A port of a node. */
+export type Endpoint = {
+	node: string,
+	port: string,
+};
+
 /**  What the user entered at a start that found no password. */
 export type EnteredPassword = {
 	password: string,
@@ -860,18 +877,11 @@ export type Json = unknown;
  *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
  *  a JS number holds exactly.
  */
-export type Layout = {
-	id: string,
-	name: string,
-	isActive: boolean,
-	createdAt: number,
-	updatedAt: number,
-	instances: ModuleInstance[],
-};
+export type Layout = Layout_Serialize | Layout_Deserialize;
 
 export type LayoutError = { kind: "notFound"; message: string } | { kind: "invalidJson"; message: string } | 
 /**  Instance ids are unique across all layouts, so a copy needs new ones. */
-{ kind: "instanceIdTaken"; message: string } | { kind: "db"; message: string };
+{ kind: "instanceIdTaken"; message: string } | { kind: "invalidRouting"; message: string } | { kind: "db"; message: string };
 
 /**  A layout without its module windows, as listed. */
 export type LayoutSummary = {
@@ -880,6 +890,36 @@ export type LayoutSummary = {
 	isActive: boolean,
 	createdAt: number,
 	updatedAt: number,
+};
+
+/**
+ *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
+ *  a JS number holds exactly.
+ */
+export type Layout_Deserialize = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+	instances: ModuleInstance[],
+	/**  An export of an older version has none, and gets the connections that the app makes. */
+	routing?: Routing_Deserialize,
+};
+
+/**
+ *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
+ *  a JS number holds exactly.
+ */
+export type Layout_Serialize = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	createdAt: number,
+	updatedAt: number,
+	instances: ModuleInstance[],
+	/**  An export of an older version has none, and gets the connections that the app makes. */
+	routing: Routing_Serialize,
 };
 
 /**  An add of files and folders to a list. */
@@ -1165,6 +1205,31 @@ export type ModuleMessages = {
 	open: ModuleMessage[],
 };
 
+/**  Where sound goes into a module or comes out of it. The routing of a layout connects them. */
+export type ModulePort = ModulePort_Serialize | ModulePort_Deserialize;
+
+export type ModulePortKind = "input" | "output" | 
+/**  An input that the module only listens to. */
+"sidechain";
+
+/**  Where sound goes into a module or comes out of it. The routing of a layout connects them. */
+export type ModulePort_Deserialize = {
+	/**  What the routing knows it by. */
+	name: string,
+	/**  By language. A port of a built-in module has none: the app has its name. */
+	label?: { [key in string]: string } | null,
+	kind: ModulePortKind,
+};
+
+/**  Where sound goes into a module or comes out of it. The routing of a layout connects them. */
+export type ModulePort_Serialize = {
+	/**  What the routing knows it by. */
+	name: string,
+	/**  By language. A port of a built-in module has none: the app has its name. */
+	label: { [key in string]: string } | null,
+	kind: ModulePortKind,
+};
+
 /**  How a module does in its window. */
 export type ModuleState = ModuleState_Serialize | ModuleState_Deserialize;
 
@@ -1248,6 +1313,11 @@ export type ModuleSwitch_Deserialize = {
 	 *  load, so there is no window of it to add.
 	 */
 	windowSize?: WindowSize | null,
+	/**
+	 *  In the order of its manifest. A plugin that is off or didn't load has none here, and its
+	 *  connections stay in the routing.
+	 */
+	ports: ModulePort_Deserialize[],
 };
 
 /**  What the user can switch of a module, and what a new window of it takes. */
@@ -1264,6 +1334,11 @@ export type ModuleSwitch_Serialize = {
 	 *  load, so there is no window of it to add.
 	 */
 	windowSize: WindowSize | null,
+	/**
+	 *  In the order of its manifest. A plugin that is off or didn't load has none here, and its
+	 *  connections stay in the routing.
+	 */
+	ports: ModulePort_Serialize[],
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
@@ -1314,6 +1389,13 @@ export type OpenToast_Serialize = {
 	actionKey: string | null,
 };
 
+/**  Who made a connection. */
+export type Origin = 
+/**  The app, which makes its own ones again at every change of the layout. */
+"auto" | 
+/**  The user. It stays until the user takes it away. */
+"manual";
+
 export type OsInfo = {
 	name: string,
 	version: string,
@@ -1356,6 +1438,42 @@ export type PointerPlace = {
 export type RefusedPath = {
 	path: string,
 	reason: PathProblem,
+};
+
+/**
+ *  The routing of one layout. The master, the monitor and the modules aren't listed: they are there
+ *  anyway.
+ */
+export type Routing = Routing_Serialize | Routing_Deserialize;
+
+/**
+ *  The routing of one layout. The master, the monitor and the modules aren't listed: they are there
+ *  anyway.
+ */
+export type Routing_Deserialize = {
+	buses: string[],
+	nodes: UtilityNode_Deserialize[],
+	edges: Edge[],
+	/**
+	 *  The ports that the user connected by hand, also those with nothing on them. The app leaves
+	 *  them alone.
+	 */
+	manualPorts: Endpoint[],
+};
+
+/**
+ *  The routing of one layout. The master, the monitor and the modules aren't listed: they are there
+ *  anyway.
+ */
+export type Routing_Serialize = {
+	buses: string[],
+	nodes: UtilityNode_Serialize[],
+	edges: Edge[],
+	/**
+	 *  The ports that the user connected by hand, also those with nothing on them. The app leaves
+	 *  them alone.
+	 */
+	manualPorts: Endpoint[],
 };
 
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
@@ -1548,7 +1666,82 @@ export type StreamServer = {
 /**  Why a module couldn't be turned on or off, hidden or shown. Nothing changed then. */
 export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
 
+/**  What a connection goes into. */
+export type TargetKind = 
+/**  The node does something with the sound. */
+"input" | 
+/**  The node only listens. */
+"sidechain";
+
 export type ToastKind = "success" | "info" | "warning" | "error";
+
+/**  A node that the user puts between others. */
+export type UtilityNode = UtilityNode_Serialize | UtilityNode_Deserialize;
+
+/**  A node that the user puts between others. */
+export type UtilityNode_Deserialize = {
+	/**  A connection calls it `node:<id>`. */
+	id: string,
+} & UtilityParams_Deserialize;
+
+/**  A node that the user puts between others. */
+export type UtilityNode_Serialize = {
+	/**  A connection calls it `node:<id>`. */
+	id: string,
+} & UtilityParams_Serialize;
+
+/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+export type UtilityParams = UtilityParams_Serialize | UtilityParams_Deserialize;
+
+/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+export type UtilityParams_Deserialize = { kind: "gain"; params: {
+	/**  `null` is silence, which is minus infinity: JSON has no number for it. */
+	gainDb?: number | null,
+} } | { kind: "meter"; params: Record<string, never> } | { kind: "eq"; params: {
+	lowDb: number,
+	midDb: number,
+	highDb: number,
+} } | { kind: "delay"; params: {
+	timeMs: number,
+	feedback: number,
+} } | { kind: "ducker"; params: {
+	thresholdDb: number,
+	depthDb: number,
+	attackMs: number,
+	holdMs: number,
+	releaseMs: number,
+} } | { kind: "agc"; params: {
+	targetDb: number,
+	attackMs: number,
+	releaseMs: number,
+	maxGainDb: number,
+	gateDb: number,
+} };
+
+/**  What a node is, and what it is set to. The engine keeps every value within what the node takes. */
+export type UtilityParams_Serialize = { kind: "gain"; params: {
+	/**  `null` is silence, which is minus infinity: JSON has no number for it. */
+	gainDb: number | null,
+} } | { kind: "meter"; params: Record<string, never> } | { kind: "eq"; params: {
+	lowDb: number,
+	midDb: number,
+	highDb: number,
+} } | { kind: "delay"; params: {
+	timeMs: number,
+	feedback: number,
+} } | { kind: "ducker"; params: {
+	thresholdDb: number,
+	depthDb: number,
+	attackMs: number,
+	holdMs: number,
+	releaseMs: number,
+} } | { kind: "agc"; params: {
+	targetDb: number,
+	attackMs: number,
+	releaseMs: number,
+	maxGainDb: number,
+	gateDb: number,
+} };
 
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */

@@ -262,6 +262,7 @@ pub(crate) mod tests {
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
+    use streamline_core::routing;
     use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -698,6 +699,33 @@ pub(crate) mod tests {
         fixture.remove_window("deck-a");
         assert!(!fixture.has_deck());
         assert_eq!(fixture.deck_state(), Value::Null);
+    }
+
+    #[test]
+    fn the_routing_in_the_store_follows_the_windows_and_a_module_that_is_off_keeps_its_connections()
+    {
+        let fixture = Fixture::new();
+        let connections = || -> Vec<String> {
+            let store = &fixture.decks.store;
+            let routing = test_host::snapshot_entry(store, routing::INSTANCE, routing::INTERFACE);
+            let edges = routing["edges"].as_array().unwrap().iter();
+            let node = |end: &Value| end["node"].as_str().unwrap().to_owned();
+            edges
+                .map(|edge| format!("{} → {}", node(&edge["from"]), node(&edge["to"])))
+                .collect()
+        };
+        let of_deck =
+            |window_id: &str| ["master", "monitor"].map(|bus| format!("{window_id} → host:{bus}"));
+        assert_eq!(connections(), of_deck("deck-a"));
+
+        let added = fixture.add_window(DECK_MODULE_ID);
+        let of_both = [of_deck("deck-a"), of_deck(&added)].concat();
+        assert_eq!(connections(), of_both);
+        fixture.set_enabled(DECK_MODULE_ID, false);
+        assert_eq!(connections(), of_both);
+
+        fixture.remove_window("deck-a");
+        assert_eq!(connections(), of_deck(&added));
     }
 
     #[test]

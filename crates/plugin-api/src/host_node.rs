@@ -1,7 +1,13 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::module_id::is_id_part;
+
+/// How many named buses a layout can have. The engine adds each of them up in every block, also
+/// when nothing goes into it.
+pub const MAX_NAMED_BUSES: usize = 8;
 
 /// A node of the app itself that a connection can go to: `host:master`, `host:monitor` or
 /// `bus:<name>`. It has this name in every graph that it is in.
@@ -15,7 +21,8 @@ pub enum HostNode {
 }
 
 /// The name of a bus, such as `cue`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct BusName(String);
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -47,6 +54,20 @@ impl FromStr for BusName {
         } else {
             Err(InvalidBusName(text.to_owned()))
         }
+    }
+}
+
+impl TryFrom<String> for BusName {
+    type Error = InvalidBusName;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<BusName> for String {
+    fn from(name: BusName) -> Self {
+        name.0
     }
 }
 

@@ -1,14 +1,13 @@
-//! The app's audio engine: the players into the master and the monitor on the render thread. The
-//! devices of the Local Outputs play the monitor (see `outputs`). One of those is the engine's clock,
-//! unless the user picked another one (see `clock`). Players come and go while it runs. Encoders read
-//! taps on the master's out. While there is no clock, the engine runs on the timer and the encoders go
-//! on.
+//! The app's audio engine: the players into the master and the monitor on the render thread, as the
+//! routing of the layout says (see `wiring`). The devices of the Local Outputs play the monitor
+//! (see `outputs`). One of those is the engine's clock, unless the user picked another one (see
+//! `clock`). Players and connections come and go while it runs. Encoders read taps on the master's
+//! out. While there is no clock, the engine runs on the timer and the encoders go on.
 
 use std::io;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
@@ -17,7 +16,6 @@ use streamline_audio::clock::ClockState;
 use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
-use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
 use streamline_audio::master::MasterHandle;
 use streamline_audio::meters::{
@@ -25,9 +23,10 @@ use streamline_audio::meters::{
 };
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
-use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
+use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
+use streamline_core::routing::Routing;
 use streamline_core::settings::{AudioHost, Settings};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
@@ -35,6 +34,7 @@ use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
 use crate::outputs::{Devices, Outputs};
+use crate::wiring::Wiring;
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -45,15 +45,11 @@ const HOST_AT_NEXT_START: &str = "audio_host_next_start";
 /// How often the Local Outputs look at their devices: a lost one shows as missing this late, on top of
 /// the 100 ms watchdog of its clock.
 const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-/// How long players that leave get to ramp to silence. The ramp takes one block, unless the engine
-/// stalls. Some devices ask for sound less often than every 100 ms, and a stalled one gives way to
-/// the timer only after the clock's watchdog.
-const CLOSE_LIMIT: Duration = Duration::from_millis(300);
 
 pub struct AudioEngine {
     store: Arc<Store>,
     stats: StatsHandle,
-    /// The node number of the next player.
+    /// The stable id of the next node with a meter.
     next_node: AtomicU32,
     outputs: Arc<Outputs>,
     parts: Mutex<Option<Parts>>,
@@ -82,20 +78,19 @@ impl Drop for RunningEngine {
 struct Parts {
     engine: Engine,
     _fan_out: FanOut,
-    buses: Buses,
-    players: Vec<EnginePlayer>,
     publishers: PlayerPublishers,
-    taps: Vec<(u64, TapHandle)>,
+    wiring: Wiring,
 }
 
 /// A player for `AudioEngine::set_players`. A clone is the same player.
 #[derive(Clone)]
 pub struct EnginePlayer {
     /// The stable id of its node, which names its meter in `streamline:meters@1`.
-    node: u32,
-    /// Its position and level go out under this instance of `streamline:deck@1`.
-    instance: String,
-    player: Arc<PlayerHandle>,
+    pub(crate) node: u32,
+    /// The window that it is of. Its position and level go out under this instance of
+    /// `streamline:deck@1`, and the routing of the layout has it by this id.
+    pub(crate) instance: String,
+    pub(crate) player: Arc<PlayerHandle>,
 }
 
 impl EnginePlayer {
@@ -227,14 +222,13 @@ impl AudioEngine {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Result<Self, StartFailure> {
-        let buses = Buses::new(MasterHandle::default());
+        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(store, &publishers)?;
         let timer = ClockState::new();
         let engine_clock = backend.clock(Arc::clone(&timer));
         let clock_choice = engine_clock.choice();
-        let engine =
-            Engine::start_without_output_ring(graph(&buses, &[], &[]), engine_clock, levels)?;
+        let engine = Engine::start_without_output_ring(wiring.graph(), engine_clock, levels)?;
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
         let sinks = engine.output_sinks();
         let outputs = Outputs::new(backend, devices, host, sinks, clock_picker, store, toasts);
@@ -247,10 +241,8 @@ impl AudioEngine {
             parts: Mutex::new(Some(Parts {
                 engine,
                 _fan_out: fan_out,
-                buses,
-                players: Vec::new(),
                 publishers,
-                taps: Vec::new(),
+                wiring,
             })),
         })
     }
@@ -260,48 +252,44 @@ impl AudioEngine {
         &self.outputs
     }
 
-    /// A player to give to `set_players`, which publishes its position and level under `instance`.
-    /// Its node number is never used again, so a new player never shows an old one's meter.
+    /// A player to give to `set_players`, of the window `instance`. Its position and level are
+    /// published under that. Its node number is never used again, so a new player never shows an
+    /// old one's meter.
     pub fn new_player(
         &self,
         instance: impl Into<String>,
         player: Arc<PlayerHandle>,
     ) -> EnginePlayer {
         EnginePlayer {
-            node: self.next_node.fetch_add(1, Ordering::Relaxed),
+            node: self.next_stable_id(),
             instance: instance.into(),
             player,
         }
     }
 
-    /// Plays these players and no others, each once in the list, with one new graph. The ones that
-    /// stay play on. The ones that leave ramp to silence first and never play again. That blocks
-    /// for a block or two, and for `CLOSE_LIMIT` at most when the engine stalls.
-    pub fn set_players(&self, players: Vec<EnginePlayer>) {
+    /// Plays these players and no others, each once in the list, connected as `routing` says. What
+    /// stays plays on. What leaves goes silent first, and a player that left never plays again.
+    /// That blocks for two blocks or so, and for 300 ms at most when the engine stalls.
+    pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
-        let leaving: Vec<&EnginePlayer> = parts
-            .players
-            .iter()
-            .filter(|player| !players.iter().any(|kept| kept.node == player.node))
+        let added = players.iter().filter(|it| !parts.wiring.has_player(it));
+        let added: Vec<_> = added
+            .map(|player| (player.node, self.player_publisher(player)))
             .collect();
-        for left in &leaving {
-            left.player.close();
-        }
-        let deadline = Instant::now() + CLOSE_LIMIT;
-        while !leaving.iter().all(|left| left.player.is_closed()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let mut publishers = lock_publishers(&parts.publishers);
-        publishers.retain(|(node, _)| players.iter().any(|kept| kept.node == *node));
-        for added in &players {
-            if !parts.players.iter().any(|player| player.node == added.node) {
-                publishers.push((added.node, self.player_publisher(added)));
-            }
-        }
-        drop(publishers);
-        parts.players = players;
-        parts.send_graph();
+        lock_publishers(&parts.publishers).extend(added);
+        parts.wiring.change(
+            &players,
+            routing,
+            || self.next_stable_id(),
+            |graph| parts.engine.send_graph(graph),
+        );
+        lock_publishers(&parts.publishers)
+            .retain(|(node, _)| players.iter().any(|player| player.node == *node));
+    }
+
+    fn next_stable_id(&self) -> u32 {
+        self.next_node.fetch_add(1, Ordering::Relaxed)
     }
 
     fn player_publisher(&self, player: &EnginePlayer) -> PlayerPublisher {
@@ -328,7 +316,7 @@ impl AudioEngine {
         let mut parts = self.lock();
         let parts = parts.as_mut().ok_or(STOPPED)?;
         let (tap, reader) = tap_ring(ENCODER_TAP_BLOCKS);
-        parts.taps.push((tap_id, tap));
+        parts.wiring.add_tap(tap_id, tap);
         parts.send_graph();
         Ok(reader)
     }
@@ -336,7 +324,7 @@ impl AudioEngine {
     pub fn remove_tap(&self, tap_id: u64) {
         let mut parts = self.lock();
         let Some(parts) = parts.as_mut() else { return };
-        parts.taps.retain(|(id, _)| *id != tap_id);
+        parts.wiring.remove_tap(tap_id);
         parts.send_graph();
     }
 
@@ -344,7 +332,7 @@ impl AudioEngine {
     pub fn tap_ids(&self) -> Vec<u64> {
         self.lock()
             .as_ref()
-            .map(|parts| parts.taps.iter().map(|(tap_id, _)| *tap_id).collect())
+            .map(|parts| parts.wiring.tap_ids())
             .unwrap_or_default()
     }
 
@@ -392,8 +380,7 @@ impl AudioEngine {
 
 impl Parts {
     fn send_graph(&mut self) {
-        self.engine
-            .send_graph(graph(&self.buses, &self.players, &self.taps));
+        self.engine.send_graph(self.wiring.graph());
     }
 }
 
@@ -418,32 +405,16 @@ fn start_fan_out(
     })
 }
 
-/// Every player is streamed and heard: it goes to the master and to the monitor.
-fn graph(buses: &Buses, players: &[EnginePlayer], taps: &[(u64, TapHandle)]) -> Graph {
-    let mut builder = GraphBuilder::new();
-    let nodes = buses.add_to(&mut builder);
-    for EnginePlayer { node, player, .. } in players {
-        let source = builder.add_metered(*node, player.node());
-        builder.connect(source, nodes.master.input);
-        builder.connect(source, nodes.monitor.input);
-    }
-    for (_, tap) in taps {
-        builder.tap(nodes.master.output, tap);
-    }
-    builder
-        .compile(nodes.master.output)
-        .expect("the graph has no cycle, and every tap and every player's node is its own")
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
-    use std::slice;
     use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
     use streamline_audio::engine::Clock;
+    use streamline_audio::graph::GraphBuilder;
     #[cfg(debug_assertions)]
     use streamline_audio::graph::Node;
     use streamline_audio::playhead::DECK_INTERFACE;
@@ -461,7 +432,7 @@ mod tests {
     use crate::outputs::{OutputLayout, OutputSettings, OutputWindow};
     #[cfg(debug_assertions)]
     use crate::test_devices::TestDevices;
-    use crate::test_host::snapshot_entry;
+    use crate::test_host::{deck_routing, snapshot_entry};
 
     struct Host {
         store: Arc<Store>,
@@ -768,15 +739,14 @@ mod tests {
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
-        let buses = Buses::new(MasterHandle::default());
+        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
         let clock = StallableClock {
             timer: TimerClock::new(),
             stall: Arc::clone(stall),
         };
-        let engine =
-            Engine::start_without_output_ring(graph(&buses, &[], &[]), clock, levels).unwrap();
+        let engine = Engine::start_without_output_ring(wiring.graph(), clock, levels).unwrap();
         let timer = ClockState::new();
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
         let outputs = Outputs::new(
@@ -796,10 +766,8 @@ mod tests {
             parts: Mutex::new(Some(Parts {
                 engine,
                 _fan_out: fan_out,
-                buses,
-                players: Vec::new(),
                 publishers,
-                taps: Vec::new(),
+                wiring,
             })),
         }))
     }
@@ -846,7 +814,11 @@ mod tests {
     }
 
     /// Writes 10 s of 48 kHz stereo sound, in which `frame_at` gives the two samples of a frame.
-    fn song(directory: &Path, name: &str, frame_at: impl Fn(u32) -> [i16; 2]) -> PathBuf {
+    pub(crate) fn song(
+        directory: &Path,
+        name: &str,
+        frame_at: impl Fn(u32) -> [i16; 2],
+    ) -> PathBuf {
         const FRAMES: u32 = 10 * SAMPLE_RATE;
         let mut wav = Vec::new();
         wav.extend(b"RIFF");
@@ -870,6 +842,9 @@ mod tests {
         std::fs::write(&path, wav).unwrap();
         path
     }
+
+    /// The 10 ms in which a connection fades in.
+    const FADE_FRAMES: u32 = SAMPLE_RATE / 100;
 
     /// The ramp on the left of `ramp_on_the_left` starts over after this many frames.
     const RAMP_FRAMES: u32 = 16_384;
@@ -895,8 +870,9 @@ mod tests {
     ) -> (Deck, EnginePlayer) {
         let (deck, output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
         let player = audio_engine.new_player(instance, Arc::new(PlayerHandle::new(output)));
-        let buses = Buses::new(MasterHandle::default());
-        let mut loading = graph(&buses, slice::from_ref(&player), &[]);
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(player.player.node());
+        let mut loading = builder.compile(source).unwrap();
         deck.load(song);
         let mut event = None;
         wait_until("the song", || {
@@ -907,6 +883,13 @@ mod tests {
         assert!(matches!(event, Some(DeckEvent::Loaded { .. })), "{event:?}");
         player.player.play();
         (deck, player)
+    }
+
+    /// Plays these as the decks of a layout.
+    fn play(audio_engine: &AudioEngine, players: &[&EnginePlayer]) {
+        let windows = players.iter().map(|player| player.instance.as_str());
+        let routing = deck_routing(windows);
+        audio_engine.set_players(players.iter().copied().cloned().collect(), &routing);
     }
 
     /// What a tap got since the first sound, without the blocks the engine was late for. Those are
@@ -971,14 +954,22 @@ mod tests {
             &level_on_the_right(directory.path()),
         );
 
-        audio_engine.set_players(vec![left, right]);
-        recording.wait_for_blocks(3);
+        play(&audio_engine, &[&left, &right]);
+        recording.wait_for_blocks(4);
 
         let (left, right) = (recording.channel(0), recording.channel(1));
         let start = first_sound(&left);
         assert_eq!(first_sound(&right), start);
-        assert_eq!(left[start], 1.0 / 32_768.0);
-        assert!(right[start..].iter().all(|sample| *sample == 0.25));
+        for frame in 0..3 * BLOCK_FRAMES {
+            let gain = ((frame + 1) as f32 / FADE_FRAMES as f32).min(1.0);
+            let left_expected = gain * (frame + 1) as f32 / 32_768.0;
+            assert!(
+                (left[start + frame] - left_expected).abs() < 1e-6,
+                "{frame}"
+            );
+            assert!((right[start + frame] - gain * 0.25).abs() < 1e-6, "{frame}");
+        }
+        assert_eq!(right.last(), Some(&0.25));
     }
 
     #[test]
@@ -993,11 +984,11 @@ mod tests {
         let (_deck, player) = playing_player(&audio_engine, "deck", &song);
         let mut recording = Recording::on(&audio_engine);
 
-        audio_engine.set_players(vec![player]);
+        play(&audio_engine, &[&player]);
 
-        recording.wait_for_blocks(3);
+        recording.wait_for_blocks(4);
         assert_eq!(
-            recording.blocks[2],
+            recording.blocks[3],
             [[0.0; BLOCK_FRAMES], [0.25; BLOCK_FRAMES]]
         );
         wait_until("the song on the device", || {
@@ -1035,7 +1026,7 @@ mod tests {
             "leaves",
             &level_on_the_right(directory.path()),
         );
-        audio_engine.set_players(vec![staying.clone()]);
+        play(&audio_engine, &[&staying]);
         recording.wait_for_blocks(20);
         let mut positions = Vec::new();
         wait_until("a position", || {
@@ -1043,11 +1034,11 @@ mod tests {
             !positions.is_empty()
         });
 
-        audio_engine.set_players(vec![staying.clone(), leaving.clone()]);
+        play(&audio_engine, &[&staying, &leaving]);
         positions.extend(position(&host, "stays"));
         recording.wait_for_blocks(20);
         positions.extend(position(&host, "stays"));
-        audio_engine.set_players(vec![staying]);
+        play(&audio_engine, &[&staying]);
         positions.extend(position(&host, "stays"));
         recording.wait_for_blocks(20);
         wait_until("the next position", || {
@@ -1056,7 +1047,7 @@ mod tests {
 
         let left = recording.channel(0);
         let left = &left[first_sound(&left)..];
-        for (frame, sample) in left.iter().enumerate() {
+        for (frame, sample) in left.iter().enumerate().skip(FADE_FRAMES as usize) {
             let expected = (frame as u32 % RAMP_FRAMES + 1) as f32 / 32_768.0;
             assert_eq!(*sample, expected, "frame {frame}");
         }
@@ -1087,7 +1078,7 @@ mod tests {
             "leaves",
             &level_on_the_right(directory.path()),
         );
-        audio_engine.set_players(vec![staying.clone(), leaving.clone()]);
+        play(&audio_engine, &[&staying, &leaving]);
         wait_until("both positions", || {
             position(&host, "stays").is_some() && position(&host, "leaves").is_some()
         });
@@ -1095,7 +1086,7 @@ mod tests {
         wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
 
         let started = Instant::now();
-        audio_engine.set_players(vec![staying]);
+        play(&audio_engine, &[&staying]);
         let waited = started.elapsed();
 
         assert!(!leaving.player.is_closed());
@@ -1154,7 +1145,7 @@ mod tests {
 
         devices.hang(AudioHost::PipeWire, true);
         audio_engine.outputs.follow(one_window(), true);
-        audio_engine.set_players(Vec::new());
+        let _tap = audio_engine.add_tap(0).unwrap();
 
         wait_until("the old graph to go", || freed.load(Ordering::Relaxed));
         assert!(audio_engine.outputs.may_play(), "the device still opens");
@@ -1184,8 +1175,8 @@ mod tests {
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let first = audio_engine.new_player("deck-a", silent_player());
         assert_eq!(first.meter(), "node-1");
-        audio_engine.set_players(vec![first]);
-        audio_engine.set_players(Vec::new());
+        play(&audio_engine, &[&first]);
+        play(&audio_engine, &[]);
 
         let after_it_left = audio_engine.new_player("deck-a", silent_player());
 
@@ -1231,7 +1222,7 @@ mod tests {
 
         assert_eq!(blocks(&audio_engine), stopped_at);
         assert_eq!(audio_engine.add_tap(0).err().unwrap(), STOPPED);
-        audio_engine.set_players(vec![player]);
+        play(&audio_engine, &[&player]);
         assert!(audio_engine.lock().is_none());
     }
 }

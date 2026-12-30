@@ -13,3 +13,7 @@ pub mod slow_sink;
 pub mod test_devices;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_host;
+mod utility_nodes;
+mod wiring;
+#[cfg(test)]
+mod wiring_tests;

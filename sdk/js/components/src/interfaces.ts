@@ -364,8 +364,8 @@ export interface LibraryListsChanged {
 }
 
 /**
- * The mix of all decks: what every encoder and the local output get. It has one instance, `master`,
- * which is always there, and no commands and no events.
+ * The mix that every encoder gets. What this computer plays is another mix, the monitor. It has one
+ * instance, `master`, which is always there, and no commands and no events.
  */
 export interface MasterState {
 	/** Live. */

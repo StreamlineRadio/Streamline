@@ -13,6 +13,7 @@ pub mod paths;
 pub mod pool;
 pub mod priority;
 pub mod quit;
+pub mod routing;
 pub mod secrets;
 pub mod settings;
 pub mod single_instance;

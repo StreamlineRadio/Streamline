@@ -12,6 +12,7 @@ pub mod module_instances;
 pub mod module_storage;
 pub mod pending_imports;
 pub mod plugins;
+pub mod routing;
 #[cfg(test)]
 mod schema_tests;
 pub mod secrets;

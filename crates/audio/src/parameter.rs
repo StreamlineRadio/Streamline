@@ -11,14 +11,14 @@ pub(crate) const RAMP_FRAMES: u32 = SAMPLE_RATE / 100;
 
 /// A linear ramp to `end`. Its value is counted back from the end, so it lands on it exactly.
 #[derive(Clone, Copy)]
-struct Ramp {
+pub(crate) struct Ramp {
     end: f32,
     step: f32,
     frames_left: u32,
 }
 
 impl Ramp {
-    fn at(value: f32) -> Self {
+    pub(crate) fn at(value: f32) -> Self {
         Self {
             end: value,
             step: 0.0,
@@ -37,38 +37,65 @@ impl Ramp {
     fn value(&self) -> f32 {
         self.end - self.step * self.frames_left as f32
     }
+
+    /// Goes to `end` from here, unless it already does.
+    pub(crate) fn turn_to(&mut self, end: f32) {
+        if end.to_bits() != self.end.to_bits() {
+            *self = Self::between(self.value(), end);
+        }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.frames_left == 0
+    }
+
+    /// The value for each frame of the next block.
+    pub(crate) fn next_block(&mut self) -> [f32; BLOCK_FRAMES] {
+        let mut values = [0.0; BLOCK_FRAMES];
+        for value in &mut values {
+            self.frames_left = self.frames_left.saturating_sub(1);
+            *value = self.value();
+        }
+        values
+    }
+}
+
+/// Where the last rendered block left a ramp, once there is one. Only the render thread uses it, so
+/// that the ramp goes on in the next graph.
+#[derive(Default)]
+pub(crate) struct LastRamp {
+    has_rendered: AtomicBool,
+    end: AtomicU32,
+    step: AtomicU32,
+    frames_left: AtomicU32,
+}
+
+impl LastRamp {
+    pub(crate) fn get(&self) -> Option<Ramp> {
+        self.has_rendered.load(Ordering::Relaxed).then(|| Ramp {
+            end: f32::from_bits(self.end.load(Ordering::Relaxed)),
+            step: f32::from_bits(self.step.load(Ordering::Relaxed)),
+            frames_left: self.frames_left.load(Ordering::Relaxed),
+        })
+    }
+
+    pub(crate) fn keep(&self, ramp: Ramp) {
+        self.end.store(ramp.end.to_bits(), Ordering::Relaxed);
+        self.step.store(ramp.step.to_bits(), Ordering::Relaxed);
+        self.frames_left.store(ramp.frames_left, Ordering::Relaxed);
+        self.has_rendered.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What the control side and the render sides of a parameter share.
 struct SharedParameter {
     target: AtomicU32,
-    /// Where the last rendered block left the ramp, once there is one. Only the render thread uses
-    /// these, so that a ramp goes on in the next graph.
-    has_rendered: AtomicBool,
-    ramp_end: AtomicU32,
-    ramp_step: AtomicU32,
-    ramp_frames_left: AtomicU32,
+    last_ramp: LastRamp,
 }
 
 impl SharedParameter {
     fn target(&self) -> f32 {
         f32::from_bits(self.target.load(Ordering::Relaxed))
-    }
-
-    fn last_ramp(&self) -> Option<Ramp> {
-        self.has_rendered.load(Ordering::Relaxed).then(|| Ramp {
-            end: f32::from_bits(self.ramp_end.load(Ordering::Relaxed)),
-            step: f32::from_bits(self.ramp_step.load(Ordering::Relaxed)),
-            frames_left: self.ramp_frames_left.load(Ordering::Relaxed),
-        })
-    }
-
-    fn keep(&self, ramp: Ramp) {
-        self.ramp_end.store(ramp.end.to_bits(), Ordering::Relaxed);
-        self.ramp_step.store(ramp.step.to_bits(), Ordering::Relaxed);
-        self.ramp_frames_left
-            .store(ramp.frames_left, Ordering::Relaxed);
-        self.has_rendered.store(true, Ordering::Relaxed);
     }
 }
 
@@ -90,10 +117,7 @@ impl ParameterHandle {
         Self {
             shared: Arc::new(SharedParameter {
                 target: AtomicU32::new(initial.to_bits()),
-                has_rendered: AtomicBool::new(false),
-                ramp_end: AtomicU32::new(0),
-                ramp_step: AtomicU32::new(0),
-                ramp_frames_left: AtomicU32::new(0),
+                last_ramp: LastRamp::default(),
             }),
         }
     }
@@ -142,16 +166,9 @@ impl Parameter {
     /// last block ended on, so a change made mid-ramp has no jump.
     pub fn next_block(&mut self) -> [f32; BLOCK_FRAMES] {
         self.take_over();
-        let target = self.shared.target();
-        if target.to_bits() != self.ramp.end.to_bits() {
-            self.ramp = Ramp::between(self.ramp.value(), target);
-        }
-        let mut values = [0.0; BLOCK_FRAMES];
-        for value in &mut values {
-            self.ramp.frames_left = self.ramp.frames_left.saturating_sub(1);
-            *value = self.ramp.value();
-        }
-        self.shared.keep(self.ramp);
+        self.ramp.turn_to(self.shared.target());
+        let values = self.ramp.next_block();
+        self.shared.last_ramp.keep(self.ramp);
         values
     }
 
@@ -159,7 +176,7 @@ impl Parameter {
     pub fn ramp_from(&mut self, value: f32) {
         self.take_over();
         self.ramp = Ramp::between(value, self.ramp.end);
-        self.shared.keep(self.ramp);
+        self.shared.last_ramp.keep(self.ramp);
     }
 
     /// Is at the target from the next block on, without a ramp.
@@ -172,7 +189,7 @@ impl Parameter {
     fn take_over(&mut self) {
         if !self.has_started {
             self.has_started = true;
-            self.ramp = self.shared.last_ramp().unwrap_or(self.ramp);
+            self.ramp = self.shared.last_ramp.get().unwrap_or(self.ramp);
         }
     }
 }

@@ -9,3 +9,8 @@ implements = ["streamline:deck@1", "streamline:now-playing-source@1"]
 
 [ui]
 defaultSize = { width = 480, height = 208 }
+
+[[ports]]
+name = "out"
+label = { en = "Sound", nl = "Geluid" }
+type = "output"

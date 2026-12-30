@@ -33,6 +33,7 @@ use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
 use crate::package_reader::{PackageReader, ReadPackage};
+use crate::ports::{self, ModulePort};
 use crate::runtime::Ended;
 use crate::switches::{self, Switch};
 use crate::{
@@ -185,6 +186,9 @@ pub struct ModuleSwitch {
     /// Of a new window. A headless module has none, and neither has a plugin that is off or didn't
     /// load, so there is no window of it to add.
     pub window_size: Option<WindowSize>,
+    /// In the order of its manifest. A plugin that is off or didn't load has none here, and its
+    /// connections stay in the routing.
+    pub ports: Vec<ModulePort>,
 }
 
 /// Why a module couldn't be turned on or off, hidden or shown. Nothing changed then.
@@ -270,6 +274,7 @@ struct Loaded {
     module: Module,
     /// Of a new window. A headless module has none.
     window_size: Option<WindowSize>,
+    ports: Vec<ModulePort>,
     brings: Vec<Arc<Description>>,
     requires: Vec<InterfaceId>,
     /// All its windows show the same instance.
@@ -901,6 +906,7 @@ impl ModuleLifecycle {
         let loaded = Loaded {
             module_id: module_id.to_string(),
             module,
+            ports: ports::of_manifest(&manifest),
             brings: descriptions,
             requires: manifest
                 .requires
@@ -1101,15 +1107,20 @@ impl ModuleLifecycle {
             .map(|module_id| {
                 let Switch { enabled, hidden } = state.switch(&module_id);
                 let built_in = self.is_built_in(&module_id);
+                let (window_size, ports) = match state.loads.get(&module_id) {
+                    Some(Load::Ready(loaded)) => (loaded.window_size, loaded.ports.clone()),
+                    _ => (
+                        built_in_window_size(&module_id),
+                        ports::of_built_in(&module_id),
+                    ),
+                };
                 let switch = ModuleSwitch {
                     built_in,
                     enabled,
                     hidden,
                     name: state.names.get(&module_id).filter(|_| !built_in).cloned(),
-                    window_size: match state.loads.get(&module_id) {
-                        Some(Load::Ready(loaded)) => loaded.window_size,
-                        _ => built_in_window_size(&module_id),
-                    },
+                    window_size,
+                    ports,
                 };
                 (module_id, json!(switch))
             })
@@ -1973,14 +1984,21 @@ defaultSize = { width = 480, height = 320 }
         rig.until("deck", RUNNING);
         let deck = |enabled, hidden| {
             let size = json!({"width": 480, "height": 208});
-            json!({"builtIn": true, "enabled": enabled, "hidden": hidden, "name": null, "windowSize": size})
+            let ports = json!([{"name": "out", "label": null, "kind": "output"}]);
+            json!({
+                "builtIn": true, "enabled": enabled, "hidden": hidden, "name": null,
+                "windowSize": size, "ports": ports
+            })
         };
         let jingles = |enabled, hidden| {
             let (name, size) = (
                 json!({"en": "Jingles"}),
                 json!({"width": 480, "height": 320}),
             );
-            json!({"builtIn": false, "enabled": enabled, "hidden": hidden, "name": name, "windowSize": size})
+            json!({
+                "builtIn": false, "enabled": enabled, "hidden": hidden, "name": name,
+                "windowSize": size, "ports": []
+            })
         };
         rig.until_loaded(JINGLES);
         assert_eq!(
@@ -2001,6 +2019,35 @@ defaultSize = { width = 480, height = 320 }
             rig.lifecycle.set_enabled("com.alice.gone", false),
             Err(SwitchError::UnknownModule)
         );
+    }
+
+    #[test]
+    fn a_plugin_shows_the_ports_of_its_manifest_while_its_package_is_loaded() {
+        let rig = Rig::new();
+        let ports = r#"
+[[ports]]
+name = "in"
+label = { en = "Music", nl = "Muziek" }
+type = "input"
+
+[[ports]]
+name = "sc"
+label = "Listens to"
+type = "sidechain"
+"#;
+        let with_ports = rig.package(&(window_manifest("") + ports), PEER_WASM);
+        rig.lifecycle.installed([with_ports]);
+        rig.until_loaded(JINGLES);
+
+        assert_eq!(
+            rig.switches()[JINGLES]["ports"],
+            json!([
+                {"name": "in", "label": {"en": "Music", "nl": "Muziek"}, "kind": "input"},
+                {"name": "sc", "label": {"en": "Listens to"}, "kind": "sidechain"},
+            ])
+        );
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.switches()[JINGLES]["ports"], json!([]));
     }
 
     #[test]

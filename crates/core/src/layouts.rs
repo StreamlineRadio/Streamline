@@ -1,4 +1,4 @@
-//! Layouts v1: named layouts and the module windows in them, kept in SQLite.
+//! Layouts: named layouts, the module windows in them and their routing, kept in SQLite.
 //!
 //! The active layout is also held in memory, restored when the app starts. Window geometry
 //! changes patch that copy and are written to the database once nothing has changed for
@@ -23,6 +23,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
+
+use crate::routing::{Routing, RoutingError};
 
 pub use streamline_db::module_instances::ModuleInstance;
 
@@ -68,6 +70,9 @@ pub struct Layout {
     #[specta(type = Number)]
     pub updated_at: i64,
     pub instances: Vec<ModuleInstance>,
+    /// An export of an older version has none, and gets the connections that the app makes.
+    #[serde(default)]
+    pub routing: Routing,
 }
 
 /// A layout without its module windows, as listed.
@@ -145,6 +150,8 @@ pub enum LayoutError {
     /// Instance ids are unique across all layouts, so a copy needs new ones.
     #[error("module window id {0} is used twice or by another layout")]
     InstanceIdTaken(String),
+    #[error("the routing of the layout can't be used: {0}")]
+    InvalidRouting(String),
     #[error("the database failed: {0}")]
     Db(String),
 }
@@ -155,11 +162,17 @@ impl From<streamline_db::Error> for LayoutError {
     }
 }
 
+impl From<RoutingError> for LayoutError {
+    fn from(err: RoutingError) -> Self {
+        LayoutError::InvalidRouting(err.to_string())
+    }
+}
+
 impl Layout {
     /// Reads a layout export and gives the layout and every module window a new id, so the copy
     /// can be saved next to the original. Ids of module windows in their settings, such as the
-    /// decks a queue follows, become the new ids. An export of an older version gets the module
-    /// ids of now. It is inactive, and made now. The caller saves it.
+    /// decks a queue follows, and in the routing become the new ids. An export of an older version
+    /// gets the module ids of now. It is inactive, and made now. The caller saves it.
     pub fn import(json: &str) -> Result<Layout, LayoutError> {
         let mut layout: Layout =
             serde_json::from_str(json).map_err(|err| LayoutError::InvalidJson(err.to_string()))?;
@@ -179,6 +192,9 @@ impl Layout {
         for instance in &mut layout.instances {
             replace_instance_ids(&mut instance.settings_json, &new_id_by_old_id);
         }
+        layout
+            .routing
+            .replace_window_ids(|old_id| new_id_by_old_id.get(old_id).cloned());
         Ok(layout)
     }
 
@@ -217,6 +233,7 @@ impl Layout {
             created_at: now,
             updated_at: now,
             instances: Vec::new(),
+            routing: Routing::default(),
         }
     }
 
@@ -235,6 +252,13 @@ impl Layout {
             minimized: false,
             settings_json: "{}".to_owned(),
         });
+    }
+
+    /// Fills in what the app decides of a layout: the letters of the decks, and the connections
+    /// that the user didn't make by hand.
+    fn settle(&mut self) {
+        self.letter_decks();
+        self.routing.settle(&self.instances);
     }
 
     /// Gives every Deck window without a title the first letter that no other Deck window of the
@@ -275,7 +299,11 @@ impl Layout {
         }
     }
 
-    fn from_rows(row: streamline_db::layouts::Layout, instances: Vec<ModuleInstance>) -> Layout {
+    fn from_rows(
+        row: streamline_db::layouts::Layout,
+        instances: Vec<ModuleInstance>,
+        routing: Routing,
+    ) -> Layout {
         Layout {
             id: row.id,
             name: row.name,
@@ -283,6 +311,7 @@ impl Layout {
             created_at: row.created_at,
             updated_at: row.updated_at,
             instances,
+            routing,
         }
     }
 }
@@ -433,7 +462,8 @@ impl Layouts {
     /// Writes the layout and replaces its module windows, and waits for the commit. The host
     /// sets `updated_at` and keeps the `created_at` of the stored layout. A layout whose module
     /// windows share an id, or use the id of a window in another layout, is refused: those ids
-    /// are unique across all layouts. A Deck window without a title is saved with a letter.
+    /// are unique across all layouts. So is one whose routing the engine can't play, such as one
+    /// with a loop. A Deck window without a title is saved with a letter.
     ///
     /// Saving an active layout makes it the active one in memory as soon as the write is
     /// queued, so changes made while it commits land on it. When another layout takes over, the
@@ -443,7 +473,8 @@ impl Layouts {
         if let Some(created_at) = self.inner.check_before_save(&layout)? {
             layout.created_at = created_at;
         }
-        layout.letter_decks();
+        layout.settle();
+        layout.routing.check()?;
         layout.updated_at = now_millis();
         let (old_active_write, committed, replaced) = {
             let mut state = lock(&self.inner.state);
@@ -542,7 +573,7 @@ impl Layouts {
             .get_or_insert_with(|| Layout::empty(layout_name));
         self.change(&mut state, |layout| {
             layout.put_on_top(module_id, place);
-            layout.letter_decks();
+            layout.settle();
             layout.instances.last().cloned()
         })
         .expect("the layout has the new window")
@@ -559,14 +590,15 @@ impl Layouts {
         })
     }
 
-    /// Takes a window out of the active layout, with its settings, and schedules a save. Does
-    /// nothing when there is no such window.
+    /// Takes a window out of the active layout, with its settings and its connections, and
+    /// schedules a save. Does nothing when there is no such window.
     pub fn remove_instance(&self, instance_id: &str) {
         self.change(&mut lock(&self.inner.state), |layout| {
             let count = layout.instances.len();
             layout
                 .instances
                 .retain(|instance| instance.id != instance_id);
+            layout.settle();
             (layout.instances.len() < count).then_some(())
         });
     }
@@ -691,9 +723,11 @@ impl Inner {
     fn queue_write(&self, layout: &Layout) -> Result<Committed, streamline_db::Error> {
         let row = layout.row();
         let instances = layout.instances.clone();
+        let routing = layout.routing.rows();
         self.db_writer.write(move |conn| {
             streamline_db::layouts::save(conn, &row)?;
-            streamline_db::module_instances::replace(conn, &row.id, &instances)
+            streamline_db::module_instances::replace(conn, &row.id, &instances)?;
+            streamline_db::routing::replace(conn, &row.id, &routing)
         })
     }
 }
@@ -704,16 +738,23 @@ fn committed_result(
     Ok(received.map_err(|_| streamline_db::Error::WriterStopped)??)
 }
 
-/// A layout and its module windows, read in one transaction so they belong together. A Deck
-/// window stored without a title, as an older version left it, reads with a letter.
+/// A layout, its module windows and its routing, read in one transaction so they belong together. A
+/// Deck window stored without a title, as an older version left it, reads with a letter, and a
+/// layout stored without a routing with the connections that the app makes.
 fn read(conn: &mut Connection, id: &str) -> Result<Option<Layout>, LayoutError> {
     let transaction = conn.transaction().map_err(streamline_db::Error::from)?;
     let Some(row) = streamline_db::layouts::get(&transaction, id)? else {
         return Ok(None);
     };
     let instances = streamline_db::module_instances::list(&transaction, id)?;
-    let mut layout = Layout::from_rows(row, instances);
-    layout.letter_decks();
+    let routing = Routing::from_rows(streamline_db::routing::get(&transaction, id)?);
+    let mut layout = Layout::from_rows(row, instances, routing);
+    layout.settle();
+    if let Err(err) = layout.routing.check() {
+        tracing::warn!(%err, layout = layout.name, "the stored routing can't be used");
+        layout.routing = Routing::default();
+        layout.settle();
+    }
     Ok(Some(layout))
 }
 
@@ -804,9 +845,11 @@ mod tests {
 
     use serde_json::json;
     use streamline_db::{layouts, module_instances};
+    use streamline_plugin_api::HostNode;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::routing::{self, Edge, Endpoint, NodeId, Origin, TargetKind};
 
     /// A database on disk with the writer in front of it, and a runtime for the debounce.
     struct Fixture {
@@ -889,19 +932,26 @@ mod tests {
                 .unwrap();
         }
 
-        /// Writes the layout just as it is, as a version without deck letters left it.
+        /// Writes the layout just as it is, as a version without deck letters or a routing left it.
         fn write_as_it_is(&self, layout: &Layout) {
             let row = layout.row();
             let instances = layout.instances.clone();
+            let routing = layout.routing.rows();
             self.db_writer
                 .write(move |conn| {
                     layouts::save(conn, &row)?;
-                    module_instances::replace(conn, &row.id, &instances)
+                    module_instances::replace(conn, &row.id, &instances)?;
+                    streamline_db::routing::replace(conn, &row.id, &routing)
                 })
                 .unwrap()
                 .blocking_recv()
                 .unwrap()
                 .unwrap();
+        }
+
+        fn stored_routing(&self, id: &str) -> Routing {
+            let conn = streamline_db::open(&self.path).unwrap();
+            Routing::from_rows(streamline_db::routing::get(&conn, id).unwrap())
         }
 
         fn stored_titles(&self, id: &str) -> Vec<String> {
@@ -960,6 +1010,7 @@ mod tests {
             created_at: 1000,
             updated_at: 1000,
             instances: vec![instance(&format!("{id}-deck"), DECK_MODULE_ID, "A")],
+            routing: Routing::default(),
         }
     }
 
@@ -2463,5 +2514,174 @@ mod tests {
         assert!(!restarted.create_first_run_layout(LAYOUT_NAME).unwrap());
         assert!(restarted.list().unwrap().is_empty());
         assert!(restarted.active().is_none());
+    }
+
+    /// The connections of a layout, such as `main-0 → host:master`, in the order they have.
+    fn connections(layout: &Layout) -> Vec<String> {
+        let edges = layout.routing.edges.iter();
+        edges
+            .map(|edge| format!("{} → {}", edge.from.node, edge.to.node))
+            .collect()
+    }
+
+    /// The first deck on the monitor alone, by hand.
+    fn first_deck_on_the_monitor(id: &str, is_active: bool) -> Layout {
+        let mut layout = deck_layout(id, is_active, &["A", "B"]);
+        let deck = NodeId::Module(format!("{id}-0"));
+        let from = Endpoint::new(deck, routing::OUT);
+        layout.routing.edges = vec![Edge {
+            from: from.clone(),
+            to: Endpoint::new(NodeId::Host(HostNode::Monitor), routing::IN),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        }];
+        layout.routing.manual_ports = vec![from];
+        layout
+    }
+
+    #[test]
+    fn a_layout_from_before_opens_with_its_decks_connected_and_the_next_save_stores_it() {
+        let fixture = running();
+        fixture.write_as_it_is(&deck_layout("main", true, &["A", "B"]));
+        let everywhere = [
+            "main-0 → host:master",
+            "main-0 → host:monitor",
+            "main-1 → host:master",
+            "main-1 → host:monitor",
+        ];
+
+        let layouts = fixture.open(Duration::from_secs(3600));
+
+        let active = layouts.active().unwrap();
+        assert_eq!(connections(&active), everywhere);
+        layouts.update_instance("main-0", move_to(99.0));
+        layouts.flush();
+        assert_eq!(fixture.stored_routing("main"), active.routing);
+    }
+
+    #[test]
+    fn a_connection_by_hand_is_there_after_a_restart_and_its_port_is_left_alone() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts
+            .save(first_deck_on_the_monitor("main", true))
+            .unwrap();
+        drop(layouts);
+
+        let restarted = fixture.open(SAVE_DEBOUNCE).active().unwrap();
+
+        assert_eq!(
+            connections(&restarted),
+            [
+                "main-0 → host:monitor",
+                "main-1 → host:master",
+                "main-1 → host:monitor",
+            ]
+        );
+        assert_eq!(restarted.routing.edges[0].origin, Origin::Manual);
+    }
+
+    #[test]
+    fn a_window_that_comes_is_connected_and_one_that_goes_takes_its_connections_along() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts
+            .save(first_deck_on_the_monitor("main", true))
+            .unwrap();
+
+        let added = layouts.add_instance(DECK_MODULE_ID, PLACE, "Default");
+        layouts.remove_instance("main-0");
+        layouts.remove_instance("main-1");
+        layouts.flush();
+
+        let active = layouts.active().unwrap();
+        assert_eq!(
+            connections(&active),
+            [
+                format!("{} → host:master", added.id),
+                format!("{} → host:monitor", added.id),
+            ]
+        );
+        assert_eq!(active.routing.manual_ports, []);
+        assert_eq!(fixture.stored_routing("main"), active.routing);
+    }
+
+    #[test]
+    fn a_layout_with_a_loop_is_refused_and_the_one_that_plays_stays() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("main", true)).unwrap();
+        let mut looped = first_deck_on_the_monitor("other", true);
+        let edge = |from: HostNode, to: HostNode| Edge {
+            from: Endpoint::new(NodeId::Host(from), routing::OUT),
+            to: Endpoint::new(NodeId::Host(to), routing::IN),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        };
+        looped.routing.edges.extend([
+            edge(HostNode::Master, HostNode::Monitor),
+            edge(HostNode::Monitor, HostNode::Master),
+        ]);
+
+        let refused = layouts.save(looped.clone()).unwrap_err();
+
+        assert!(matches!(refused, LayoutError::InvalidRouting(_)));
+        assert!(refused.to_string().contains("loop: host:"), "{refused}");
+        assert_eq!(layouts.active().unwrap().id, "main");
+        assert_eq!(fixture.stored("other"), None);
+
+        // One that got into the database in another way opens as the app would connect it.
+        fixture.write_as_it_is(&looped);
+        let opened = layouts.load("other").unwrap().unwrap();
+        assert_eq!(connections(&opened).len(), 4);
+        assert_eq!(opened.routing.manual_ports, []);
+    }
+
+    #[test]
+    fn an_exported_layout_has_its_routing_and_the_copy_the_same_one_between_its_own_windows() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts
+            .save(first_deck_on_the_monitor("main", true))
+            .unwrap();
+
+        let imported = Layout::import(&layouts.export("main").unwrap()).unwrap();
+        layouts.save(imported.clone()).unwrap();
+
+        let copy = layouts.load(&imported.id).unwrap().unwrap();
+        let [first, second] = [0, 1].map(|index| copy.instances[index].id.clone());
+        assert_eq!(
+            connections(&copy),
+            [
+                format!("{first} → host:monitor"),
+                format!("{second} → host:master"),
+                format!("{second} → host:monitor"),
+            ]
+        );
+        assert_eq!(
+            copy.routing.manual_ports,
+            [Endpoint::new(NodeId::Module(first), routing::OUT)]
+        );
+    }
+
+    #[test]
+    fn an_export_from_before_the_routing_imports_and_gets_its_decks_connected() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        let mut exported = json!(deck_layout("main", true, &["A"]));
+        exported.as_object_mut().unwrap().remove("routing");
+
+        let imported = Layout::import(&exported.to_string()).unwrap();
+        layouts.save(imported.clone()).unwrap();
+
+        let copy = layouts.load(&imported.id).unwrap().unwrap();
+        let deck = &copy.instances[0].id;
+        assert_eq!(
+            connections(&copy),
+            [
+                format!("{deck} → host:master"),
+                format!("{deck} → host:monitor"),
+            ]
+        );
     }
 }

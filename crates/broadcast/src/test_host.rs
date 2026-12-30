@@ -14,7 +14,9 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use streamline_audio::backend::Backend;
 use streamline_core::health::Health;
+use streamline_core::layouts::{DECK_MODULE_ID, ModuleInstance};
 use streamline_core::onair::OnAir;
+use streamline_core::routing::Routing;
 use streamline_core::secrets::{Keychain, KeychainError, Secrets, StreamServer};
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{Store, StoreMessage};
@@ -48,6 +50,28 @@ pub fn null_engine(store: &Arc<Store>, toasts: &Arc<Toasts>) -> RunningEngine {
         &Health::new(Arc::clone(store)),
     )
     .expect("the null backend always starts")
+}
+
+/// The routing of a layout with a Deck window for each of these ids, as the app makes it.
+pub fn deck_routing<'a>(window_ids: impl IntoIterator<Item = &'a str>) -> Routing {
+    let windows: Vec<ModuleInstance> = window_ids
+        .into_iter()
+        .map(|window_id| ModuleInstance {
+            id: window_id.to_owned(),
+            module_id: DECK_MODULE_ID.to_owned(),
+            title: String::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 480.0,
+            height: 208.0,
+            z_index: 1,
+            minimized: false,
+            settings_json: "{}".to_owned(),
+        })
+        .collect();
+    let mut routing = Routing::default();
+    routing.settle(&windows);
+    routing
 }
 
 /// A keychain that is always locked, so a stored password stays in memory.

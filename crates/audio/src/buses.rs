@@ -2,15 +2,12 @@
 //! The encoders read the master, and the output sinks play the monitor. What goes to one of them is
 //! not in the other. A named bus only adds up what goes into it, for other nodes and for encoders.
 
+pub use streamline_plugin_api::MAX_NAMED_BUSES;
 use streamline_plugin_api::{BusName, HostNode};
 
 use crate::graph::{GraphBuilder, NodeId};
 use crate::master::{MasterBus, MasterHandle, add_master_bus};
 use crate::utility::Bus;
-
-/// How many named buses there can be. The render thread adds each of them up in every block, also
-/// when nothing goes into it.
-pub const MAX_NAMED_BUSES: usize = 8;
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum BusError {
@@ -48,6 +45,10 @@ impl Buses {
     pub fn set_muted(&self, muted: bool) {
         self.master.set_muted(muted);
         self.monitor.set_muted(muted);
+    }
+
+    pub fn named(&self) -> &[BusName] {
+        &self.named
     }
 
     /// Adds a bus to the graphs that are built from now on.

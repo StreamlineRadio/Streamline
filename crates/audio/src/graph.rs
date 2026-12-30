@@ -7,10 +7,11 @@ use std::sync::Arc;
 use crossbeam_utils::atomic::AtomicCell;
 
 use crate::collector::RetireQueue;
+use crate::fade::{self, Fade, FadeCounter, FadeHandle, FadesHandle};
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::scheduler::DueEvent;
 use crate::tap::{TapHandle, TapWriter};
-use crate::{Block, SILENCE};
+use crate::{BLOCK_FRAMES, Block, SILENCE};
 
 /// A processing step in the graph. `process` runs on the render thread.
 ///
@@ -72,7 +73,11 @@ struct Edge {
     /// Which input of `to`.
     input: usize,
     is_sidechain: bool,
+    fade: Option<Fade>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeId(usize);
 
 #[derive(Default)]
 pub struct GraphBuilder {
@@ -106,30 +111,42 @@ impl GraphBuilder {
     }
 
     /// Connects `from` to the first input of `to`.
-    pub fn connect(&mut self, from: NodeId, to: NodeId) {
-        self.connect_to_input(from, to, 0);
+    pub fn connect(&mut self, from: NodeId, to: NodeId) -> EdgeId {
+        self.connect_to_input(from, to, 0)
     }
 
     /// Connects `from` to an input of `to`, counted from 0 up to its `Node::input_count`.
-    pub fn connect_to_input(&mut self, from: NodeId, to: NodeId, input: usize) {
-        self.edges.push(Edge {
-            from: from.0,
-            to: to.0,
-            input,
-            is_sidechain: false,
-        });
+    pub fn connect_to_input(&mut self, from: NodeId, to: NodeId, input: usize) -> EdgeId {
+        self.add_edge(from, to, input, false)
     }
 
     /// Connects `from` to an input of `to` that only listens to it: see `Node::is_sidechain`. In
     /// the render order and in the check for cycles it counts as every other edge, so `to` hears
     /// the block that is rendered now.
-    pub fn connect_sidechain(&mut self, from: NodeId, to: NodeId, input: usize) {
+    pub fn connect_sidechain(&mut self, from: NodeId, to: NodeId, input: usize) -> EdgeId {
+        self.add_edge(from, to, input, true)
+    }
+
+    fn add_edge(&mut self, from: NodeId, to: NodeId, input: usize, is_sidechain: bool) -> EdgeId {
         self.edges.push(Edge {
             from: from.0,
             to: to.0,
             input,
-            is_sidechain: true,
+            is_sidechain,
+            fade: None,
         });
+        EdgeId(self.edges.len() - 1)
+    }
+
+    /// The connection goes to full from where `fade` is, over 10 ms. Without this it is at full
+    /// from the first block on.
+    pub fn fade_in(&mut self, edge: EdgeId, fade: &FadeHandle) {
+        self.edges[edge.0].fade = Some(fade.fade_in());
+    }
+
+    /// The connection goes to silence from where `fade` is, over 10 ms.
+    pub fn fade_out(&mut self, edge: EdgeId, fade: &FadeHandle) {
+        self.edges[edge.0].fade = Some(fade.fade_out());
     }
 
     /// Copies the output of `node` into `tap` every time the graph renders. The copy is read
@@ -186,19 +203,15 @@ impl GraphBuilder {
         for (index, &node) in order.iter().enumerate() {
             position[node] = index;
         }
-        let sources = order
-            .iter()
-            .map(|&node| {
-                self.edges
-                    .iter()
-                    .filter(|edge| edge.to == node)
-                    .map(|edge| Source {
-                        input: edge.input,
-                        node: position[edge.from],
-                    })
-                    .collect()
-            })
-            .collect();
+        let fades = FadeCounter::new(self.edges.iter().any(|edge| edge.fade.is_some()));
+        let mut sources: Vec<Vec<Source>> = order.iter().map(|_| Vec::new()).collect();
+        for edge in self.edges {
+            sources[position[edge.to]].push(Source {
+                input: edge.input,
+                node: position[edge.from],
+                fade: edge.fade,
+            });
+        }
         let most_inputs = self.nodes.iter().map(|node| node.input_count()).max();
         if self.stable_ids[output_node.0].is_some() {
             return Err(GraphError::StableIdOnOutputNode);
@@ -238,6 +251,7 @@ impl GraphBuilder {
             monitor_index: position[self.monitor.unwrap_or(output_node).0],
             levels,
             level_sources,
+            fades,
             taps: self
                 .taps
                 .into_iter()
@@ -265,6 +279,7 @@ pub struct Graph {
     levels: Vec<LevelEntry>,
     /// For each of `levels`, the render-order index of the node it measures.
     level_sources: Vec<usize>,
+    fades: FadeCounter,
     taps: Vec<TapPoint>,
 }
 
@@ -273,6 +288,7 @@ struct Source {
     input: usize,
     /// The render-order index of the node it comes from.
     node: usize,
+    fade: Option<Fade>,
 }
 
 struct TapPoint {
@@ -292,16 +308,11 @@ impl Graph {
         for index in 0..self.nodes.len() {
             let inputs = &mut self.inputs[..self.nodes[index].input_count()];
             inputs.fill(SILENCE);
-            for source in &self.sources[index] {
-                for (input_channel, source_channel) in inputs[source.input]
-                    .iter_mut()
-                    .zip(&self.outputs[source.node])
-                {
-                    for (input_sample, source_sample) in
-                        input_channel.iter_mut().zip(source_channel)
-                    {
-                        *input_sample += source_sample;
-                    }
+            for source in &mut self.sources[index] {
+                let (block, sum) = (&self.outputs[source.node], &mut inputs[source.input]);
+                match &mut source.fade {
+                    Some(fade) => fade.add(block, sum),
+                    None => fade::add(block, sum),
                 }
             }
             self.nodes[index].process_events(first_frame, events, inputs, &mut self.outputs[index]);
@@ -312,6 +323,13 @@ impl Graph {
         for tap in &mut self.taps {
             tap.writer.push(&self.outputs[tap.source]);
         }
+        self.fades.rendered(BLOCK_FRAMES as u32);
+    }
+
+    /// Tells the control side when the connections that go are silent, so that the next graph can
+    /// leave them out.
+    pub fn fades(&self) -> FadesHandle {
+        self.fades.handle()
     }
 
     /// Puts a silent block into every tap, for a block the render thread was too late for. The
@@ -676,7 +694,7 @@ mod tests {
 
     #[test]
     fn a_sidechain_edge_only_goes_to_a_sidechain_and_an_edge_with_sound_never_does() {
-        let compiled = |connect: fn(&mut GraphBuilder, NodeId, NodeId)| {
+        let compiled = |connect: fn(&mut GraphBuilder, NodeId, NodeId) -> EdgeId| {
             let mut builder = GraphBuilder::new();
             let output_node = builder.add(TwoInputs);
             let source = builder.add(Constant(0.5));

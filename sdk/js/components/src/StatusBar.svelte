@@ -21,6 +21,8 @@
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import { faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 	import { onMount, onDestroy } from 'svelte';
+	import type { MasterLoudness } from './interfaces';
+	import LoudnessTooltip from './LoudnessTooltip.svelte';
 	import MasterLevel from './MasterLevel.svelte';
 	import OnAirIndicator from './OnAirIndicator.svelte';
 	import { getLocale } from './paraglide/runtime.js';
@@ -37,6 +39,7 @@
 		renderLoad?: number;
 		/** Linear level per channel, `[left, right]`. */
 		masterLevel?: readonly [number, number];
+		masterLoudness?: MasterLoudness;
 		encoderStatuses?: EncoderStatus[];
 		onAir?: boolean;
 		/** Something went wrong in the last 60 seconds. */
@@ -49,6 +52,7 @@
 		cpuUsage,
 		renderLoad,
 		masterLevel = [0, 0],
+		masterLoudness,
 		encoderStatuses = [],
 		onAir = false,
 		warning = false,
@@ -56,6 +60,12 @@
 	}: Props = $props();
 
 	const tooltipId = $props.id();
+	const loudnessId = `${tooltipId}-loudness`;
+
+	let isOnLevel = $state(false);
+	/** A click gives the level the focus too, and the tooltip has to go with the mouse then. */
+	let hasKeyboardFocus = $state(false);
+	const showsLoudness = $derived(isOnLevel || hasKeyboardFocus);
 
 	let time = $state(formatTime(new Date()));
 
@@ -136,7 +146,24 @@
 		</span>
 	</div>
 	<div class="flex flex-1 items-center justify-end gap-4">
-		<span data-slot="master-level"><MasterLevel levels={masterLevel} /></span>
+		<span data-slot="master-level" class="relative">
+			<MasterLevel levels={masterLevel} />
+			<!-- Over the thin bars, for the mouse and the keyboard. -->
+			<button
+				type="button"
+				aria-label={m.status_bar_loudness()}
+				aria-describedby={showsLoudness ? loudnessId : undefined}
+				class="absolute inset-x-0 -inset-y-1.5 rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+				onpointerenter={() => (isOnLevel = true)}
+				onpointerleave={() => (isOnLevel = false)}
+				onfocus={({ currentTarget }) =>
+					(hasKeyboardFocus = currentTarget.matches(':focus-visible'))}
+				onblur={() => (hasKeyboardFocus = false)}
+			></button>
+			{#if showsLoudness}
+				<LoudnessTooltip id={loudnessId} loudness={masterLoudness} />
+			{/if}
+		</span>
 		{@render fixedWidth('cpu', cpuText, m.status_bar_cpu_usage({ percent: MAX_PERCENT }))}
 		{@render fixedWidth('load', loadText, m.status_bar_render_load({ percent: MAX_PERCENT }))}
 		<span data-slot="warning" class="group relative inline-flex size-4 items-center justify-center">
@@ -145,14 +172,14 @@
 					type="button"
 					aria-label={m.status_bar_warning()}
 					aria-describedby={tooltipId}
-					class="rounded-sm text-warning-400 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+					class="peer rounded-sm text-warning-400 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
 				>
 					<FontAwesomeIcon icon={faTriangleExclamation} />
 				</button>
 				<div
 					role="tooltip"
 					id={tooltipId}
-					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left whitespace-normal text-primary-100 shadow-lg group-focus-within:visible group-hover:visible"
+					class="pointer-events-none invisible absolute right-0 bottom-full z-10 mb-2 w-max max-w-80 rounded-sm border border-warning-700 bg-primary-900 px-3 py-2 text-left whitespace-normal text-primary-100 shadow-lg group-hover:visible peer-focus-visible:visible"
 				>
 					<p class="font-semibold text-warning-400">{m.status_bar_warning()}</p>
 					{#if problems.length > 0}

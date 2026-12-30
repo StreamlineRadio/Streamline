@@ -370,10 +370,28 @@ export interface LibraryListsChanged {
 export interface MasterState {
 	/** Live. */
 	level: MasterLevel;
+	/** Live. */
+	loudness: MasterLoudness;
 }
 
 /** Of the left and the right channel, linear. 1 is 0 dBFS. */
 export interface MasterLevel {
 	peak: [number, number];
 	rms: [number, number];
+}
+
+/**
+ * As ITU-R BS.1770 and EBU Tech 3341 measure it. A pause or the start counts as silence, so the
+ * loudness rises to that of the sound within 400 ms and 3 s.
+ */
+export interface MasterLoudness {
+	/**
+	 * The highest of the last 300 ms, also between the samples. Of the left and the right channel,
+	 * linear. 1 is 0 dBTP.
+	 */
+	truePeak: [number, number];
+	/** Over the last 400 ms. Nothing for silence, which is anything below -70 LUFS. */
+	momentaryLufs: number | null;
+	/** Over the last 3 seconds. Nothing for silence. */
+	shortTermLufs: number | null;
 }

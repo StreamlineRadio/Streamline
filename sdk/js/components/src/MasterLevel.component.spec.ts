@@ -13,8 +13,16 @@ const fillPercents = (container: HTMLElement) =>
 		return 100 - parseFloat(hidden[1]);
 	});
 
+const markerPercents = (container: HTMLElement) =>
+	[...container.querySelectorAll<HTMLElement>('[data-channel] .level-peak')].map((marker) => {
+		const left = [...(marker.getAttribute('style') ?? '').matchAll(/([\d.]+)%/g)].at(-1);
+		if (!left) throw new Error(`no place in "${marker.getAttribute('style')}"`);
+		return parseFloat(left[1]);
+	});
+
 describe('MasterLevel', () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
@@ -78,11 +86,55 @@ describe('MasterLevel', () => {
 
 	it('draws only when it gets new levels, with no animation loop of its own', async () => {
 		const animationFrame = vi.spyOn(globalThis, 'requestAnimationFrame');
-		const { rerender } = render(MasterLevel, { levels: [0, 0] });
+		const { rerender } = render(MasterLevel, { levels: [0, 0], holdsPeak: true });
 
 		await rerender({ levels: [0.5, 0.5] });
 
 		expect(animationFrame).not.toHaveBeenCalled();
+	});
+
+	it('marks no highest level, and runs no timer, unless the caller asks for it', async () => {
+		vi.useFakeTimers();
+		const { container, rerender } = render(MasterLevel, { levels: [1, 1] });
+		await rerender({ levels: [0, 0] });
+
+		expect(container.querySelector('.level-peak')).toBeNull();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('marks the highest level of each channel, which falls after two seconds without new levels', async () => {
+		vi.useFakeTimers();
+		const { container, rerender } = render(MasterLevel, {
+			levels: [HALF_SCALE, 1],
+			holdsPeak: true
+		});
+		await rerender({ levels: [0, HALF_SCALE] });
+
+		expect(fillPercents(container)[0]).toBe(0);
+		await vi.advanceTimersByTimeAsync(1900);
+		expect(markerPercents(container)[0]).toBeCloseTo(50);
+		expect(markerPercents(container)[1]).toBeCloseTo(100);
+
+		await vi.advanceTimersByTimeAsync(1100);
+		const [left, right] = markerPercents(container);
+		expect(left).toBeGreaterThan(30);
+		expect(left).toBeLessThan(36);
+		expect(right).toBeGreaterThan(80);
+		expect(right).toBeLessThan(86);
+	});
+
+	it('runs no timer once the markers are down on the bars, and hides that of an empty bar', async () => {
+		vi.useFakeTimers();
+		const { container, rerender } = render(MasterLevel, { levels: [1, 1], holdsPeak: true });
+		await rerender({ levels: [0, HALF_SCALE] });
+
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		const [left, right] = container.querySelectorAll('.level-peak');
+		expect(left).toHaveClass('invisible');
+		expect(right).not.toHaveClass('invisible');
+		expect(markerPercents(container)[1]).toBeCloseTo(50);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it('keeps its size whatever the levels are', () => {

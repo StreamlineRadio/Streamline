@@ -144,7 +144,7 @@
 		<div class="flex min-w-0 flex-1 items-center gap-2 self-stretch overflow-hidden px-1">
 			<FontAwesomeIcon icon={faTowerBroadcast} class="shrink-0 text-primary-300" />
 			<span class="flex min-w-0 shrink" title={m.encoders_input_level()}>
-				<MasterLevel levels={host.masterLevel()} label={m.encoders_input_level()} />
+				<MasterLevel levels={host.masterLevel()} label={m.encoders_input_level()} holdsPeak />
 			</span>
 			<span data-slot="live-count" class="flex h-5 min-w-14 shrink-0 items-center">
 				{#if liveCount > 0}

@@ -1,9 +1,9 @@
+import { toDb } from '@streamline/components/internal';
 import { describe, expect, it } from 'vitest';
 import type { Theme } from '../lib/theme';
 import type { Rect } from '../windows/geometry';
 import { drawMeter } from './draw-meter';
 import { FakeContext } from './fake-canvas';
-import { toDb } from './levels';
 
 const theme: Theme = {
 	'--color-primary-800': 'track',

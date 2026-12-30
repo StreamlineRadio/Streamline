@@ -22,7 +22,7 @@ const WINDOW_BLOCKS: usize = SAMPLE_RATE as usize * 3 / 10 / BLOCK_FRAMES;
 /// Frames without an entry before a meter falls to zero, and a node's meter leaves the store:
 /// about 300 ms. A device callback longer than one frame leaves frames without entries in the
 /// middle of playback.
-const IDLE_FRAMES_BEFORE_SILENCE: u32 = 9;
+pub(crate) const IDLE_FRAMES_BEFORE_SILENCE: u32 = 9;
 
 fn schema() -> InterfaceSchema {
     InterfaceSchema::new()
@@ -31,39 +31,39 @@ fn schema() -> InterfaceSchema {
 }
 
 /// The meter of one node over its last `WINDOW_BLOCKS` blocks.
-struct Window {
+pub(crate) struct Window {
     blocks: [BlockLevel; WINDOW_BLOCKS],
     oldest: usize,
 }
 
 /// What a meter shows: linear values per channel, `[left, right]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Frame {
-    peak: [f32; CHANNELS],
+pub(crate) struct Frame {
+    pub(crate) peak: [f32; CHANNELS],
     rms_level: [f32; CHANNELS],
 }
 
 impl Window {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             blocks: [BlockLevel::default(); WINDOW_BLOCKS],
             oldest: 0,
         }
     }
 
-    fn push(&mut self, level: BlockLevel) {
+    pub(crate) fn push(&mut self, level: BlockLevel) {
         self.blocks[self.oldest] = level;
         self.oldest = (self.oldest + 1) % WINDOW_BLOCKS;
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.blocks = [BlockLevel::default(); WINDOW_BLOCKS];
     }
 
     /// The largest sample, and the true RMS, of each channel over the whole window. A window
     /// that has not filled yet counts the time before its first block as silence. An infinite
     /// sample gives `f32::MAX`, since JSON has no infinity.
-    fn frame(&self) -> Frame {
+    pub(crate) fn frame(&self) -> Frame {
         let mut peak = [0.0_f32; CHANNELS];
         let mut sum_squares = [0.0_f64; CHANNELS];
         for block in &self.blocks {

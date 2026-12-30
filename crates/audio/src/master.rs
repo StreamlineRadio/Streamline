@@ -8,6 +8,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use crate::graph::{GraphBuilder, Node, NodeId};
 use crate::limiter::Limiter;
 use crate::parameter::{Parameter, ParameterHandle};
+use crate::tap::TapHandle;
 use crate::{Block, SILENCE};
 
 /// The control side of the master. Setting either value never locks. It outlives the graphs:
@@ -17,6 +18,7 @@ pub struct MasterHandle {
     level: ParameterHandle,
     mute: ParameterHandle,
     limiter: SharedLimiter,
+    meter_tap: Option<TapHandle>,
 }
 
 /// The limiter holds the last 2 ms of the mix, so a new one in every graph would drop them. The
@@ -30,11 +32,20 @@ impl Default for MasterHandle {
             level: ParameterHandle::new(1.0),
             mute: ParameterHandle::new(0.0),
             limiter: Arc::new(AtomicCell::new(Some(Box::default()))),
+            meter_tap: None,
         }
     }
 }
 
 impl MasterHandle {
+    /// A master whose output also goes into `meter_tap`, in every graph that it is added to.
+    pub fn with_meter_tap(meter_tap: TapHandle) -> Self {
+        Self {
+            meter_tap: Some(meter_tap),
+            ..Self::default()
+        }
+    }
+
     /// Linear gain from 0.0 to 1.0. Anything outside that range is clamped.
     pub fn set_level(&self, level: f32) {
         self.level.set(level.clamp(0.0, 1.0));
@@ -104,6 +115,9 @@ pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> Mast
     let input = builder.add(master.node());
     let output = builder.add(MasterLimiter(Arc::clone(&master.limiter)));
     builder.connect(input, output);
+    if let Some(meter_tap) = &master.meter_tap {
+        builder.tap(output, meter_tap);
+    }
     MasterBus { input, output }
 }
 
@@ -115,6 +129,7 @@ mod tests {
     use crate::BLOCK_FRAMES;
     use crate::collector::uncollected;
     use crate::graph::{Graph, swap_channel};
+    use crate::tap::tap_ring;
     use crate::test_nodes::{CEILING_WITH_ROUNDING, Constant, Gain, Sine, filled, peak};
 
     fn processed(master: &mut Master, input: &Block) -> Block {
@@ -329,6 +344,21 @@ mod tests {
         assert!(loudest <= CEILING_WITH_ROUNDING, "peak {loudest}");
         assert!(loudest > 0.8, "limited too hard: peak {loudest}");
         assert_eq!(*graph.output(), SILENCE);
+    }
+
+    #[test]
+    fn the_meter_tap_gets_the_output_of_the_bus_in_every_graph() {
+        let (meter_tap, mut meter_reader) = tap_ring(8);
+        let handle = MasterHandle::with_meter_tap(meter_tap);
+
+        for _ in 0..2 {
+            let mut graph = bus_graph(&handle, Constant(2.0));
+            for _ in 0..3 {
+                graph.render();
+                assert_eq!(meter_reader.pop(), Some(*graph.output()));
+            }
+        }
+        assert_eq!(meter_reader.pop(), None);
     }
 
     #[test]

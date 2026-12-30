@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/svelte';
+import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LiveValue, StoreMessage, StoreUpdate } from './bindings';
@@ -338,6 +338,29 @@ describe('HostStatusBar', () => {
 				{ instance: 'master', interface: METERS, field: 'rms', value: [0.01, 0.1] }
 			]);
 			expect(meter()).toHaveAttribute('aria-valuenow', '-20');
+		});
+
+		it('shows the loudness of the master in the tooltip', async () => {
+			await showStatusBar();
+			const loudness = { truePeak: [0.5, 0.5], momentaryLufs: null, shortTermLufs: null };
+			await hostSends([
+				snapshot([{ instance: 'master', interface: 'streamline:master@1', state: { loudness } }])
+			]);
+			screen.getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
+			expect(screen.getByRole('tooltip')).toHaveTextContent('-6.0 dBTP');
+
+			await hostSendsLive([
+				{
+					instance: 'master',
+					interface: 'streamline:master@1',
+					field: 'loudness',
+					value: { ...loudness, momentaryLufs: -14, shortTermLufs: -16.5 }
+				}
+			]);
+
+			await waitFor(() => expect(screen.getByRole('tooltip')).toHaveTextContent('-14.0 LUFS'));
+			expect(screen.getByRole('tooltip')).toHaveTextContent('-16.5 LUFS');
 		});
 
 		it('ignores the meter of another node', async () => {

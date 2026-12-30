@@ -21,6 +21,7 @@ use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
+use streamline_audio::loudness::master_loudness_publisher;
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::meters::{
     deck_level_publisher, master_level_publisher, meter_instance, meter_publisher,
@@ -41,6 +42,8 @@ use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToS
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
+/// How far the meters may fall behind: about 170 ms, five frames of the fan-out thread.
+const METER_TAP_BLOCKS: usize = 32;
 
 const STOPPED: &str = "the audio engine has stopped";
 /// The toast when the output doesn't open on a new host, and the old device keeps playing.
@@ -360,10 +363,11 @@ impl AudioEngine {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Result<(Self, Option<HostFallback>), StartFailure> {
-        let master = MasterHandle::default();
+        let (meter_tap, meter_reader) = tap_ring(METER_TAP_BLOCKS);
+        let master = MasterHandle::with_meter_tap(meter_tap);
         let clock = ClockState::new();
         let publishers = PlayerPublishers::default();
-        let (fan_out, levels) = start_fan_out(store, &publishers)?;
+        let (fan_out, levels) = start_fan_out(store, &publishers, meter_reader)?;
         let mut engine = Engine::start_without_output_ring(
             graph(&master, &[], &[]),
             backend.clock(Arc::clone(&clock)),
@@ -860,17 +864,21 @@ fn lock_publishers(publishers: &PlayerPublishers) -> MutexGuard<'_, Vec<(u32, Pl
     publishers.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Publishes the meters, and the position and level of every player, 30 times a second.
+/// Publishes the meters, the loudness of the master from its tap, and the position and level of every
+/// player, 30 times a second.
 fn start_fan_out(
     store: &Arc<Store>,
     publishers: &PlayerPublishers,
+    meter_reader: TapReader,
 ) -> io::Result<(FanOut, LevelWriter)> {
     let mut meters = meter_publisher(Arc::clone(store));
     let mut master_level = master_level_publisher(Arc::clone(store));
+    let mut master_loudness = master_loudness_publisher(Arc::clone(store), meter_reader);
     let publishers = Arc::clone(publishers);
     FanOut::start(move |entries| {
         meters(entries);
         master_level(entries);
+        master_loudness();
         for (_, publish) in lock_publishers(&publishers).iter_mut() {
             publish(entries);
         }
@@ -2101,9 +2109,10 @@ mod tests {
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
-        let master = MasterHandle::default();
+        let (meter_tap, meter_reader) = tap_ring(METER_TAP_BLOCKS);
+        let master = MasterHandle::with_meter_tap(meter_tap);
         let publishers = PlayerPublishers::default();
-        let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
+        let (fan_out, levels) = start_fan_out(&host.store, &publishers, meter_reader).unwrap();
         let clock = StallableClock {
             timer: TimerClock::new(),
             stall: Arc::clone(stall),
@@ -2328,6 +2337,29 @@ mod tests {
             .into_iter()
             .find(|entry| entry.instance == instance && entry.interface == DECK_INTERFACE)
             .and_then(|entry| entry.state["position"].as_f64())
+    }
+
+    fn momentary_lufs(host: &Host) -> Option<f64> {
+        entries(&host.store)
+            .into_iter()
+            .find(|entry| entry.interface == "streamline:master@1")
+            .and_then(|entry| entry.state["loudness"]["momentaryLufs"].as_f64())
+    }
+
+    #[test]
+    fn the_loudness_of_the_out_is_in_the_store_while_it_plays() {
+        let host = host();
+        register_positions(&host);
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        assert_eq!(momentary_lufs(&host), None);
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player) =
+            playing_player(&audio_engine, "deck-a", &ramp_on_the_left(directory.path()));
+        audio_engine.set_players(vec![player]);
+
+        wait_until("the loudness", || momentary_lufs(&host).is_some());
+        audio_engine.set_players(Vec::new());
+        wait_until("silence", || momentary_lufs(&host).is_none());
     }
 
     #[test]

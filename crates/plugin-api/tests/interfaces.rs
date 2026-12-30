@@ -291,7 +291,21 @@ fn the_state_and_the_events_have_these_types() {
     ]);
     assert_eq!(types(LIBRARY_WIT, "state"), library);
 
-    let master = BTreeMap::from([level, ("record live-fields", vec!["level: level,"])]);
+    let master = BTreeMap::from([
+        level,
+        (
+            "record loudness",
+            vec![
+                "true-peak: tuple<f64, f64>,",
+                "momentary-lufs: option<f64>,",
+                "short-term-lufs: option<f64>,",
+            ],
+        ),
+        (
+            "record live-fields",
+            vec!["level: level,", "loudness: loudness,"],
+        ),
+    ]);
     assert_eq!(types(MASTER_WIT, "state"), master);
 
     let now_playing_source = BTreeMap::from([
@@ -385,11 +399,12 @@ fn a_now_playing_source_only_shows_state() {
 }
 
 #[test]
-fn the_master_only_shows_its_level() {
+fn the_master_only_shows_its_level_and_its_loudness() {
     let master = interfaces::master();
 
     assert_eq!(master.commands().count(), 0);
-    assert_fields(&master, true, &[("level", FieldType::Json)]);
+    let live = [("level", FieldType::Json), ("loudness", FieldType::Json)];
+    assert_fields(&master, true, &live);
     assert_eq!(interfaces::MASTER_INSTANCE, "master");
 }
 

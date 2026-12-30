@@ -1,3 +1,4 @@
+import { PeakHold, type ChannelPicture } from '@streamline/components/internal';
 import { getContext, setContext } from 'svelte';
 import { on } from 'svelte/events';
 import { onThemeChange, readTheme, type Theme } from '../lib/theme';
@@ -5,7 +6,7 @@ import type { MeterPlace } from '../module-page/port-messages';
 import type { Rect } from '../windows/geometry';
 import { drawMeter } from './draw-meter';
 import { areaOf, boxAround, intersection, movedBy, outwards, overlaps, without } from './holes';
-import { PeakHold, type ChannelPicture, type Level } from './levels';
+import type { Level } from './levels';
 
 /** 30 times a second at most. A display is never exactly on time, so a bit less than that. */
 const DRAW_INTERVAL = 1000 / 30 - 2;

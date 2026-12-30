@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { MasterLoudness } from '@streamline/components/host-api';
 	import {
 		StatusBar,
 		type EncoderStatus,
@@ -29,6 +30,9 @@
 	);
 	const health = $derived(store.state('host', 'streamline:health@1'));
 	const masterRms = $derived(store.state('master', 'streamline:meters@1')?.rms);
+	const masterLoudness = $derived(
+		store.state('master', 'streamline:master@1')?.loudness as MasterLoudness | undefined
+	);
 
 	const percent = (value: unknown) => (typeof value === 'number' ? value : undefined);
 	const levels = (value: unknown): [number, number] =>
@@ -52,6 +56,7 @@
 	cpuUsage={percent(health?.cpuPercent)}
 	renderLoad={percent(health?.renderLoadPercent)}
 	masterLevel={levels(masterRms)}
+	{masterLoudness}
 	warning={health?.warning === true}
 	{problems}
 />

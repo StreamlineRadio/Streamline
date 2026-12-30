@@ -20,6 +20,7 @@ pub mod graph;
 pub mod levels;
 pub mod limiter;
 pub mod live_key;
+pub mod loudness;
 pub mod master;
 pub mod meters;
 pub mod offline;

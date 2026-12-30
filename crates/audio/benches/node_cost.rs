@@ -1,9 +1,11 @@
 //! What a node costs the render thread per block. Every case renders a chain of the same node, and
 //! the time over a chain without it is divided over its nodes. The last cases are what a timeline
-//! adds to a block of the whole graph, over 64 of them:
+//! adds to a block of the whole graph, over 64 of them. And the loudness meter, which costs the
+//! fan-out thread and not the render thread:
 //! `cargo bench -p streamline-audio --bench node_cost`
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use streamline_audio::agc::AgcHandle;
@@ -13,11 +15,15 @@ use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
 use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
+use streamline_audio::loudness::master_loudness_publisher;
+use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::pipe::{DEFAULT_STOCK, InputPipe, OutputFormat, OutputPipe, Pipes};
 use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
+use streamline_audio::tap::{TapHandle, tap_ring};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+use streamline_core::store::Store;
 
 const NODES: usize = 64;
 const BLOCKS_PER_ROUND: u32 = 200;
@@ -148,6 +154,31 @@ fn playing_pipes_time(ports: &[OutputPipe]) -> Duration {
     rounds[ROUNDS / 2]
 }
 
+/// What the loudness of a block costs, with its place in the store. A frame of the fan-out thread
+/// has about six blocks.
+fn loudness_time() -> Duration {
+    const BLOCKS_PER_FRAME: u32 = 6;
+    let (meter_tap, meter_reader) = tap_ring(BLOCKS_PER_FRAME as usize);
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(Noise::new());
+    let bus = add_master_bus(&mut builder, &MasterHandle::with_meter_tap(meter_tap));
+    builder.connect(source, bus.input);
+    let mut graph = builder.compile(bus.output).unwrap();
+    let mut next_frame = master_loudness_publisher(Arc::new(Store::new(1)), meter_reader);
+    let mut frames: Vec<Duration> = (0..BLOCKS_PER_ROUND * 10)
+        .map(|_| {
+            for _ in 0..BLOCKS_PER_FRAME {
+                graph.render();
+            }
+            let started = Instant::now();
+            next_frame();
+            started.elapsed() / BLOCKS_PER_FRAME
+        })
+        .collect();
+    frames.sort();
+    frames[frames.len() / 2]
+}
+
 fn median_time(mut render_block: impl FnMut(u32)) -> Duration {
     let mut rounds: Vec<Duration> = (0..ROUNDS)
         .map(|_| {
@@ -211,6 +242,14 @@ fn main() {
     let delays: Vec<DelayHandle> = (0..NODES).map(|_| DelayHandle::default()).collect();
     let delay_chain = || chain(|builder, index| builder.add(delays[index as usize].node()));
     let key = LiveKey::new(0.0);
+    let taps: Vec<TapHandle> = (0..NODES).map(|_| tap_ring(32).0).collect();
+    let tapped_chain = || {
+        chain(|builder, index| {
+            let node = builder.add(Bus);
+            builder.tap(node, &taps[index as usize]);
+            node
+        })
+    };
     let pipes = Pipes::default();
     let outputs: Vec<OutputPipe> = (0..NODES).map(|_| pipes.output()).collect();
     let inputs: Vec<InputPipe> = (0..NODES).map(|_| pipes.input()).collect();
@@ -230,6 +269,7 @@ fn main() {
             "bus",
             block_time(chain(|builder, _| builder.add(Bus)), |_| {}),
         ),
+        ("bus with a tap", block_time(tapped_chain(), |_| {})),
         ("gain", block_time(gain_chain(), |_| {})),
         (
             "gain, always in a ramp",
@@ -329,11 +369,15 @@ fn main() {
     let timeline_costs =
         timeline_cases.map(|(name, time)| (name, time.saturating_sub(graphs_alone)));
     let block_nanos = BLOCK_FRAMES as f64 / f64::from(SAMPLE_RATE) * 1e9;
-    for (name, cost) in node_costs.into_iter().chain(timeline_costs) {
-        let nanos = cost.as_nanos() as f64 / NODES as f64;
+    let print = |name: &str, cost: Duration, nodes: usize| {
+        let nanos = cost.as_nanos() as f64 / nodes as f64;
         println!(
             "{name}: {nanos:.0} ns per block, {:.4}% of the time a block has",
             nanos / block_nanos * 100.0
         );
+    };
+    for (name, cost) in node_costs.into_iter().chain(timeline_costs) {
+        print(name, cost, NODES);
     }
+    print("loudness meter, on the fan-out thread", loudness_time(), 1);
 }

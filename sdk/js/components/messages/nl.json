@@ -33,6 +33,13 @@
 	"filename_field_placeholder": "opname",
 	"status_bar_master_level": "Masterniveau",
 	"status_bar_level_db": "{decibels} dB",
+	"status_bar_loudness": "Luidheid van de master",
+	"status_bar_momentary": "Momentaan (0,4 s)",
+	"status_bar_short_term": "Korte termijn (3 s)",
+	"status_bar_true_peak": "True peak",
+	"status_bar_lufs": "{value} LUFS",
+	"status_bar_dbtp": "{value} dBTP",
+	"status_bar_no_loudness": "–",
 	"status_bar_render_load": "Belasting: {percent}%",
 	"status_bar_warning": "Er ging iets mis in de afgelopen 60 seconden",
 	"status_bar_problem_late_blocks": [

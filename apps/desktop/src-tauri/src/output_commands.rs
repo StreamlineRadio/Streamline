@@ -22,12 +22,8 @@ pub async fn output_select(
     let layouts = layouts.inner().clone();
     blocking(move || {
         audio_engine.outputs().pick(&window_id, &device_id, || {
-            layouts.change_settings(&window_id, |settings| {
-                settings.insert(
-                    OutputSettings::DEVICE_ID.to_owned(),
-                    device_id.clone().into(),
-                );
-            });
+            let value = device_id.as_str().into();
+            layouts.keep_setting(&window_id, OutputSettings::DEVICE_ID, value);
         })
     })
     .await
@@ -42,15 +38,11 @@ pub async fn output_set_volume(
     volume: f64,
 ) -> Result<(), OutputError> {
     let audio_engine = engine(&audio_engine)?;
-    let outputs = audio_engine.outputs();
-    outputs.set_volume(&window_id, volume)?;
-    layouts.change_settings(&window_id, |settings| {
-        // Of two changes at the same time, the one that plays is the one that is kept.
-        if let Some(volume) = outputs.volume(&window_id) {
-            settings.insert(OutputSettings::VOLUME.to_owned(), volume.into());
-        }
-    });
-    Ok(())
+    audio_engine
+        .outputs()
+        .set_volume(&window_id, volume, |volume| {
+            layouts.keep_setting(&window_id, OutputSettings::VOLUME, volume.into());
+        })
 }
 
 fn engine(
@@ -68,6 +60,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    use std::sync::mpsc;
+    #[cfg(debug_assertions)]
+    use std::thread;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -75,6 +71,8 @@ mod tests {
     use streamline_audio::device_list::list_devices;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::local_output::INTERFACE;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::TestDevices;
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
     use streamline_core::health::Health;
     use streamline_core::layouts::{LOCAL_OUTPUT_MODULE_ID, WindowPlace};
@@ -262,6 +260,60 @@ mod tests {
         }
         assert_eq!(app.state(first)["volume"], 1.0);
         assert_eq!(app.kept(), [(None, 1.0), (None, 1.0)]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn picks_volumes_and_follows_at_the_same_time_all_end_and_what_plays_is_kept() {
+        type Work = Box<dyn Fn(&App, usize) + Send>;
+        const ROUNDS: usize = 100;
+        let devices = TestDevices::new(&["speakers", "headphones"]);
+        // A command that hangs keeps the app, so that a test that fails doesn't wait to close it.
+        let app = Arc::new(app_with(|store, toasts| {
+            Some(devices.engine(store, toasts))
+        }));
+        let first = app.outputs[0].clone();
+        let device_ids = ["speakers", "headphones"].map(|name| devices.id(name));
+        let (done, all_done) = mpsc::channel();
+        let run = |work: Work| {
+            let (app, done) = (Arc::clone(&app), done.clone());
+            thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    work(&app, round);
+                }
+                done.send(()).unwrap();
+            });
+        };
+
+        for turn in 0..2 {
+            let (window_id, device_ids) = (first.clone(), device_ids.clone());
+            run(Box::new(move |app, round| {
+                let device_id = &device_ids[(round + turn) % 2];
+                let pick = json!({"windowId": window_id, "deviceId": device_id});
+                assert_eq!(app.invoke("output_select", pick), Value::Null);
+            }));
+            let window_id = first.clone();
+            run(Box::new(move |app, round| {
+                let volume = (2 * round + turn) as f64 / (4 * ROUNDS) as f64;
+                let volume = json!({"windowId": window_id, "volume": volume});
+                assert_eq!(app.invoke("output_set_volume", volume), Value::Null);
+            }));
+        }
+        run(Box::new(|app, _round| {
+            let layout = app.layouts.active().as_ref().map(output_layout);
+            let audio_engine = app._audio_engine.as_ref().expect("it runs");
+            audio_engine.outputs().follow(layout, true);
+        }));
+
+        for _ in 0..5 {
+            let done = all_done.recv_timeout(Duration::from_secs(20));
+            done.expect("a command waits for another one");
+        }
+        let plays = app.state(&first);
+        let [(device_id, volume), _] = app.kept();
+        assert_eq!(plays["status"], "open");
+        assert_eq!(plays["deviceId"], json!(device_id));
+        assert_eq!(plays["volume"], json!(volume));
     }
 
     /// Opens the default device of the host, at a volume of 0.

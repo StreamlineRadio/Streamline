@@ -514,14 +514,14 @@ impl Layouts {
         });
     }
 
-    /// Changes the settings of one module window of the active layout, for what the host keeps there,
-    /// and schedules a save. Does nothing when there is no such window. The layout is locked while
-    /// `change` runs, so the last value it reads is the one that stays.
-    pub fn change_settings(&self, instance_id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
+    /// Keeps one value in the settings of a module window of the active layout, for the host, and
+    /// schedules a save. Does nothing when there is no such window.
+    pub fn keep_setting(&self, instance_id: &str, key: &str, value: Value) {
         self.change(&mut lock(&self.inner.state), |layout| {
             let instance = layout.instance_mut(instance_id)?;
-            let mut settings = serde_json::from_str(&instance.settings_json).unwrap_or_default();
-            change(&mut settings);
+            let settings = serde_json::from_str(&instance.settings_json);
+            let mut settings: Map<String, Value> = settings.unwrap_or_default();
+            settings.insert(key.to_owned(), value);
             instance.settings_json = Value::Object(settings).to_string();
             Some(())
         });
@@ -1686,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_settings_leave_the_other_ones_alone_and_are_saved() {
+    fn a_kept_setting_leaves_the_other_ones_alone_and_is_saved() {
         let fixture = running();
         let layouts = fixture.open(Duration::from_secs(3600));
         for (settings_json, expected) in [
@@ -1700,10 +1700,8 @@ mod tests {
             saved.instances[0].settings_json = settings_json.to_owned();
             layouts.save(saved).unwrap();
 
-            layouts.change_settings("main-deck", |settings| {
-                settings.insert("volume".to_owned(), json!(0.5));
-            });
-            layouts.change_settings("inst-99", |_| panic!("there is no such window"));
+            layouts.keep_setting("main-deck", "volume", json!(0.5));
+            layouts.keep_setting("inst-99", "volume", json!(0.5));
             layouts.flush();
 
             let (instances, _) = fixture.stored("main").unwrap();

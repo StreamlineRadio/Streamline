@@ -133,10 +133,13 @@ pub struct Outputs {
     store: Arc<Store>,
     toasts: OutputToasts,
     sinks: OutputSinks,
-    /// When something needs both, `desk` goes first.
-    clock_picker: Arc<Mutex<ClockPicker>>,
+    /// Held while a choice goes into the settings. The locks go in this order: `keeping`, `desk`,
+    /// `clock_picker`. The layouts have a lock too: that goes under `keeping`, and never together with
+    /// `desk`, in either order.
+    keeping: Mutex<()>,
     /// Never held while something waits for an audio host.
     desk: Mutex<Desk>,
+    clock_picker: Arc<Mutex<ClockPicker>>,
     lane_ended: Condvar,
 }
 
@@ -267,7 +270,7 @@ impl Outputs {
             store: Arc::clone(store),
             toasts: OutputToasts::new(toasts),
             sinks,
-            clock_picker: Arc::new(Mutex::new(clock_picker)),
+            keeping: Mutex::default(),
             desk: Mutex::new(Desk {
                 has_stopped: false,
                 host,
@@ -280,6 +283,7 @@ impl Outputs {
                 lanes_at_work: Vec::new(),
                 search_count: 0,
             }),
+            clock_picker: Arc::new(Mutex::new(clock_picker)),
             lane_ended: Condvar::new(),
         })
     }
@@ -652,34 +656,44 @@ impl Outputs {
         };
         answer?;
         // Two picks in one window can both have opened by now, and then the last one is kept.
-        let desk = self.lock();
-        let mut windows = desk.windows.iter();
-        let is_the_pick = |window: &Window| window.picked.as_deref() == Some(device_id);
-        if windows.any(|window| window.id == window_id && is_the_pick(window)) {
+        let _keeping = lock(&self.keeping);
+        let picked = self.of_window(window_id, |window| window.picked.clone());
+        if picked.flatten().as_deref() == Some(device_id) {
             store();
         }
         Ok(())
     }
 
-    /// Linear gain from 0 to 1 for what the window plays. The encoders don't get it.
-    pub fn set_volume(&self, window_id: &str, volume: f64) -> Result<(), OutputError> {
+    /// Linear gain from 0 to 1 for what the window plays. The encoders don't get it. `store` keeps it:
+    /// of two changes at the same time, that gets the one that plays.
+    pub fn set_volume(
+        &self,
+        window_id: &str,
+        volume: f64,
+        store: impl FnOnce(f32),
+    ) -> Result<(), OutputError> {
         if !(0.0..=1.0).contains(&volume) {
             return Err(OutputError::Invalid {
                 message: "the volume is from 0 to 1".to_owned(),
             });
         }
-        let mut desk = self.lock();
-        let index = desk.index_of(window_id)?;
-        desk.windows[index].output.set_volume(volume as f32);
-        desk.play_volumes();
+        {
+            let mut desk = self.lock();
+            let index = desk.index_of(window_id)?;
+            desk.windows[index].output.set_volume(volume as f32);
+            desk.play_volumes();
+        }
+        let _keeping = lock(&self.keeping);
+        if let Some(volume) = self.of_window(window_id, |window| window.output.volume()) {
+            store(volume);
+        }
         Ok(())
     }
 
-    /// The volume that was set last.
-    pub fn volume(&self, window_id: &str) -> Option<f32> {
+    fn of_window<T>(&self, window_id: &str, read: impl FnOnce(&Window) -> T) -> Option<T> {
         let desk = self.lock();
         let index = desk.index_of(window_id).ok()?;
-        Some(desk.windows[index].output.volume())
+        Some(read(&desk.windows[index]))
     }
 
     /// Moves every window to its picked device when that is a device of `host`. One other window goes
@@ -1298,13 +1312,16 @@ mod tests {
                 true,
             );
 
-            outputs.set_volume("b", 0.5).unwrap();
+            let mut kept = None;
+            outputs
+                .set_volume("b", 0.5, |volume| kept = Some(volume))
+                .unwrap();
 
             assert_eq!(state(&app.store, "a")["volume"], 1.0);
             assert_eq!(state(&app.store, "b")["volume"], 0.5);
-            assert_eq!(outputs.volume("b"), Some(0.5));
+            assert_eq!(kept, Some(0.5));
             for (window_id, volume) in [("b", 1.5), ("b", -0.1), ("b", f64::NAN), ("c", 0.5)] {
-                let error = outputs.set_volume(window_id, volume);
+                let error = outputs.set_volume(window_id, volume, |_| panic!("it was stored"));
                 assert!(
                     matches!(error, Err(OutputError::Invalid { .. })),
                     "{window_id} at {volume}: {error:?}"
@@ -1318,7 +1335,7 @@ mod tests {
             let app = app();
             let outputs = app.audio_engine.outputs();
             outputs.follow(layout("main", vec![window("a", None)]), true);
-            outputs.set_volume("a", 0.5).unwrap();
+            outputs.set_volume("a", 0.5, |_| ()).unwrap();
 
             // The settings of the layout can be a moment behind.
             outputs.follow(
@@ -1616,8 +1633,8 @@ mod tests {
             assert_eq!(studio.open(), ["headphones"]);
             assert_eq!([studio.status("a"), studio.status("b")], ["open", "open"]);
             assert_eq!(studio.gain(), 2.0);
-            studio.outputs.set_volume("a", 0.5).unwrap();
-            studio.outputs.set_volume("b", 0.25).unwrap();
+            studio.outputs.set_volume("a", 0.5, |_| ()).unwrap();
+            studio.outputs.set_volume("b", 0.25, |_| ()).unwrap();
             assert_eq!(studio.gain(), 0.75);
         }
 
@@ -1626,7 +1643,7 @@ mod tests {
             let mut studio = studio(&["speakers", "headphones"]);
             studio.follow(&[("a", Some("speakers")), ("b", Some("speakers"))]);
             let clock = studio.clock_of("speakers");
-            studio.outputs.set_volume("b", 0.5).unwrap();
+            studio.outputs.set_volume("b", 0.5, |_| ()).unwrap();
 
             studio.follow(&[("b", Some("speakers"))]);
             let one_left = studio.open();
@@ -1678,7 +1695,7 @@ mod tests {
         fn a_window_that_waits_for_a_pick_keeps_waiting_when_it_becomes_the_first() {
             let mut studio = studio(&["speakers", "headphones", CARD]);
             studio.follow(&[("a", None), ("b", None)]);
-            studio.outputs.set_volume("a", 0.2).unwrap();
+            studio.outputs.set_volume("a", 0.2, |_| ()).unwrap();
 
             studio.follow(&[("b", None)]);
             studio.wait(5);
@@ -1848,7 +1865,7 @@ mod tests {
             let card = studio.devices.id(CARD);
             let mut is_stored = false;
             at_once(|| studio.outputs.pick("d", &card, || is_stored = true)).unwrap();
-            at_once(|| studio.outputs.set_volume("d", 0.5)).unwrap();
+            at_once(|| studio.outputs.set_volume("d", 0.5, |_| ())).unwrap();
             at_once(|| studio.outputs.check(Instant::now()));
             assert!(is_stored);
             assert!(!speakers.is_lost());
@@ -1960,7 +1977,7 @@ mod tests {
             assert!(studio.outputs.may_play(), "it is about to");
 
             for volume in [0.8, 0.4, 0.25] {
-                at_once(|| studio.outputs.set_volume("a", volume)).unwrap();
+                at_once(|| studio.outputs.set_volume("a", volume, |_| ())).unwrap();
             }
             studio.devices.hang(AudioHost::PipeWire, false);
             studio.rest();

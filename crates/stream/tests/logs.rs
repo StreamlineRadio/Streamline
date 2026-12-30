@@ -3,6 +3,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use secrecy::SecretString;
 use streamline_encode::StreamTags;
@@ -59,6 +60,20 @@ async fn serve_in_turn(replies: Vec<&'static [u8]>) -> u16 {
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         for reply in replies {
+            let _ = socket.read(&mut [0; 1024]).await;
+            let _ = socket.write_all(reply).await;
+        }
+    });
+    port
+}
+
+/// A server that reads the request on each connection, answers it with the next reply and hangs up.
+async fn serve_each(replies: Vec<&'static [u8]>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for reply in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
             let _ = socket.read(&mut [0; 1024]).await;
             let _ = socket.write_all(reply).await;
         }
@@ -218,8 +233,8 @@ async fn logs_never_hold_the_password() {
         (&b"HTTP/1.1 200 OK\r\n\r\n"[..], Ok(())),
         (b"HTTP/1.1 401 Unauthorized\r\n\r\n", Err(StreamError::Auth)),
         (
-            b"HTTP/1.1 500 Whatever\r\n\r\n",
-            Err(StreamError::Protocol("unexpected status 500".to_owned())),
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            Err(StreamError::Forbidden),
         ),
     ] {
         let port = serve_once(answer).await;
@@ -228,6 +243,52 @@ async fn logs_never_hold_the_password() {
             expected
         );
     }
+
+    // Of failures in a row, only the first one and one with another reason are warnings.
+    let port = serve_each(vec![b"", b"", b"HTTP/1.1 500 Whatever\r\n\r\n"]).await;
+    let failing = IcecastConfig {
+        mount: "/failing".to_owned(),
+        ..icecast_config(port)
+    };
+    let failures = || {
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let of_the_mount = logs.lines().filter(|line| line.contains("/failing"));
+        of_the_mount
+            .filter(|line| line.contains("title") && line.contains("err="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (titles, mut receiver) = watch::channel(StreamTags {
+        title: Some("Artist - Title".to_owned()),
+        artist: None,
+    });
+    let sending =
+        tokio::spawn(async move { send_titles_trusting(&failing, &mut receiver, &[]).await });
+    for (count, level, reason) in [
+        (1, "WARN", "the server closed the connection"),
+        (2, "DEBUG", "the server closed the connection"),
+        (3, "WARN", "unexpected status 500"),
+    ] {
+        let failed = async {
+            while failures().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), failed)
+            .await
+            .expect("the title goes out again");
+        let failure = failures().pop().unwrap();
+        assert!(
+            failure.contains(level) && failure.contains(reason),
+            "{failure}"
+        );
+        // A new title doesn't wait for a long pause to end.
+        titles.send_replace(StreamTags {
+            title: Some(format!("Artist - Title {count}")),
+            artist: None,
+        });
+    }
+    sending.abort();
 
     let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("/live"), "the client logged nothing: {logs}");
@@ -240,6 +301,7 @@ async fn logs_never_hold_the_password() {
     assert!(logs.contains("stream=127.0.0.1:1#7"), "{logs}");
     assert!(logs.contains("over Ultravox"), "{logs}");
     assert!(logs.contains("refused message 0x1001"), "{logs}");
+    assert!(!logs.contains("Artist"), "a title: {logs}");
     assert!(!logs.contains(PASSWORD), "{logs}");
     assert!(!logs.contains(BASIC_AUTH), "{logs}");
     assert!(!logs.contains(ENCRYPTED_PASSWORD), "{logs}");

@@ -43,7 +43,7 @@ jobs:
         id: cache
         with:
           path: ffmpeg
-          key: ffmpeg-${{ matrix.platform }}-${{ hashFiles('tools/ffmpeg/build.sh', 'tools/ffmpeg/compile.sh', 'tools/ffmpeg/Dockerfile', 'tools/ffmpeg/third-party.txt', 'tools/ffmpeg/ffmpeg-devel.asc') }}
+          key: ffmpeg-${{ matrix.platform }}-${{ hashFiles('tools/ffmpeg/build.sh', 'tools/ffmpeg/compile.sh', 'tools/ffmpeg/Dockerfile', 'tools/ffmpeg/allowed-parts.txt', 'tools/ffmpeg/third-party.txt', 'tools/ffmpeg/ffmpeg-devel.asc') }}
 
       - name: Build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -124,4 +124,4 @@ jobs:
           path: ffmpeg/
           if-no-files-found: error
 
-      - run: tools/ffmpeg/compile.test.sh "$RUNNER_TEMP/ffmpeg-test"
+      - run: tools/ffmpeg/compile.test.sh "$RUNNER_TEMP"

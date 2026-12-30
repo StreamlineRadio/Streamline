@@ -19,18 +19,22 @@ FFmpeg 9.1 of 2026-11-20, the newest stable release. `compile.sh` has its SHA-25
 
 `--disable-everything` turns off every encoder, decoder, format, protocol and filter. These go back on:
 
-| Option                                                  | Why                                                                                 |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `--enable-encoder=aac`                                  | FFmpeg's own AAC encoder                                                            |
-| `--enable-demuxer=pcm_f32le --enable-decoder=pcm_f32le` | The samples as the engine has them, 32-bit float                                    |
-| `--enable-filter=aresample`                             | The encoder wants the channels apart. This is the only part of FFmpeg that does it  |
-| `--enable-muxer=adts`                                   | What Icecast and Shoutcast take                                                     |
-| `--enable-protocol=pipe`                                | stdin and stdout. There is no `file` and no network, so it can't open anything else |
+| Option                                                  | Why                                                                                                 |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `--enable-encoder=aac`                                  | FFmpeg's own AAC encoder                                                                            |
+| `--enable-demuxer=pcm_f32le --enable-decoder=pcm_f32le` | The samples as the engine has them, 32-bit float                                                    |
+| `--enable-filter=aresample`                             | The encoder wants the channels apart. This is the only part of FFmpeg that does it                  |
+| `--enable-muxer=adts`                                   | What Icecast and Shoutcast take                                                                     |
+| `--enable-protocol=pipe`                                | stdin and stdout. There is no `file` and no network, so the sound can only come in and go out there |
 
-- `--disable-autodetect` keeps out every library that happens to be on the computer that builds. `--disable-network`, `--disable-avdevice`, `--disable-swscale` and `--disable-doc` take out the rest.
+- `--disable-autodetect` keeps out every library that happens to be on the computer that builds. It leaves iconv on when the C library has it, so there is a `--disable-iconv` too. `--disable-network`, `--disable-avdevice`, `--disable-swscale` and `--disable-doc` take out the rest.
 - The `ffmpeg` program itself always takes 12 small filters with it, such as `crop` and `trim`. They can't be turned off, and are LGPL.
 - On Apple silicon, `--disable-armv8 --disable-arm-crc --disable-pmull` leave out `libavutil/aarch64/crc.S`. That file is under the GPL, and FFmpeg 9.1 compiles it into an LGPL build without a word: `LICENSE.md` doesn't have it in the list of GPL files. The third check below found it in the first run on a Mac. It computes checksums that AAC doesn't use, and the AAC that comes out is the same without it.
 - `--disable-x86asm` leaves out the assembler code that needs nasm. That costs a quarter more processor time, 1.6% of a core in place of 1.3%. In return no platform needs nasm, and all three are built with the same options.
+
+### What it can still write
+
+FFmpeg writes a log file when `FFREPORT` is in the environment (`FFREPORT=file=/any/path`), and with the option `-report`. That code doesn't go through the protocols, so leaving out `file` doesn't stop it. There is no option of configure that leaves it out, and I don't want to change the source for it. The app picks the options, so what is left is the environment. The app has to start the program with an empty one, and `check.ts` does that too.
 
 ### How it is linked
 
@@ -45,9 +49,9 @@ FFmpeg 9.1 of 2026-11-20, the newest stable release. `compile.sh` has its SHA-25
 `streamline-ffmpeg` is under the LGPL, version 2.1 or later. Four checks look at that, and each of them stops the build or the workflow:
 
 1. What FFmpeg writes in `config.h` has to be "LGPL version 2.1 or later". That refuses `--enable-gpl`, `--enable-version3` and `--enable-nonfree`.
-2. `config.h` may have no external library. This one is needed. With only `--enable-libfdk-aac`, FFmpeg calls the result "LGPL version 2.1 or later" and builds it.
+2. Every part that is on in `config.h` and `config_components.h` has to be in `allowed-parts.txt`. That is needed, because with only `--enable-libfdk-aac` or `--enable-decklink` FFmpeg calls the result "LGPL version 2.1 or later", and both are in its own list of non-free libraries. A list of what isn't allowed would miss the next one.
 3. No file that was compiled may be under the GPL. This reads the files themselves, so it doesn't depend on what FFmpeg says.
-4. `check.ts` asks the program that was built: `-L`, `-buildconf`, and the lists of encoders, decoders, formats and protocols. Anything that isn't on our list is refused, also when its license would be fine.
+4. `check.ts` asks the program that was built. The options that `-buildconf` prints have to be exactly ours, `-L` has to be the LGPL, and the lists of encoders, decoders, formats and protocols may only have what we use.
 
 `compile.test.sh` makes a real build for each refusal of the first three, and for a wrong checksum, a wrong key, a wrong signature and an unknown library. CI runs it with every change. The tests of `check.ts` have what real GPL, version 3 and non-free builds print. I also ran it on those builds themselves, and on one with the real libfdk_aac.
 

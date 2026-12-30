@@ -24,8 +24,9 @@ out_dir="$(cd "$out_dir" && pwd)"
 
 case "$platform" in
 linux | windows | source)
-	image="$(docker build --quiet --tag streamline-ffmpeg-build "$here")"
-	docker run --rm --user "$(id -u):$(id -g)" --volume "$here:/tools:ro" --volume "$out_dir:/out" \
+	# The compilers in the image make programs for x86_64, so this is the platform on an ARM computer too.
+	image="$(docker build --platform linux/amd64 --quiet --tag streamline-ffmpeg-build "$here")"
+	docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" --volume "$here:/tools:ro" --volume "$out_dir:/out" \
 		"$image" /tools/compile.sh "$platform" /out "$@"
 	;;
 macos)

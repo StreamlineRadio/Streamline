@@ -1,16 +1,18 @@
 # The FFmpeg that Streamline ships
 
-Streamline encodes AAC with `streamline-ffmpeg`. That is FFmpeg 9.1 with everything turned off except what this needs: 32-bit float samples come in on stdin, and AAC-LC in ADTS goes out on stdout. It has no libfdk_aac, no GPL parts, no network and no files. [ADR 0008](../../docs/adr/0008-aac-ffmpeg.md) has the reasons and the measurements.
+Streamline encodes AAC with `streamline-ffmpeg`. That is FFmpeg 9.1 with everything turned off except what this needs: 32-bit float samples come in on stdin, and AAC-LC in ADTS goes out on stdout. It has no libfdk_aac, no GPL parts and no network, and the sound can only go through stdin and stdout. [ADR 0008](../../docs/adr/0008-aac-ffmpeg.md) has the reasons and the measurements.
 
-| File               | What it does                                                                                 |
-| ------------------ | -------------------------------------------------------------------------------------------- |
-| `build.sh`         | Builds for one platform. Start here                                                          |
-| `compile.sh`       | The version, the checksum and the options. Downloads, checks and compiles                    |
-| `Dockerfile`       | Debian 12 with the compilers for Linux and Windows                                           |
-| `ffmpeg-devel.asc` | The public key that FFmpeg signs its releases with                                           |
-| `third-party.txt`  | The start of the text about FFmpeg that ships with the app                                   |
-| `check.ts`         | Checks a program that was built: the license, the sound that comes out, the speed, the delay |
-| `compile.test.sh`  | Checks that the build refuses what it has to refuse                                          |
+| File                | What it does                                                                                 |
+| ------------------- | -------------------------------------------------------------------------------------------- |
+| `build.sh`          | Builds for one platform. Start here                                                          |
+| `compile.sh`        | The version, the checksum and the options. Downloads, checks and compiles                    |
+| `Dockerfile`        | Debian 12 with the compilers for Linux and Windows                                           |
+| `ffmpeg-devel.asc`  | The public key that FFmpeg signs its releases with                                           |
+| `third-party.txt`   | The start of the text about FFmpeg that ships with the app                                   |
+| `allowed-parts.txt` | Every part of FFmpeg that may be on. The build refuses any other                             |
+| `check.ts`          | Checks a program that was built: the license, the sound that comes out, the speed, the delay |
+| `program.ts`        | What `check.ts` allows, and how it reads the answers of the program and the ADTS             |
+| `compile.test.sh`   | Checks that the build refuses what it has to refuse                                          |
 
 ## Build it
 
@@ -52,6 +54,7 @@ streamline-ffmpeg -hide_banner -nostdin -loglevel error -probesize 32 \
 - A frame of 1024 samples comes out as soon as FFmpeg has the samples for it. Every frame is written at once.
 - The encoder puts one frame in front. The sound is 1024 samples later than what went in.
 - Close stdin to stop. The last frames come out, and the program ends with 0.
+- Start it with an empty environment, or at least without `FFREPORT`. With `FFREPORT=file=/any/path` it writes a log file there, and nothing in the build can turn that off. `-report` does the same, so don't use that option.
 - NaN or infinity in the samples ends the program with an error. Replace them before you send them.
 - `-probesize 32` makes no difference for this FFmpeg. A full FFmpeg 8.0.1 gave nothing until I closed stdin after 4 seconds without it, so keep it for people who use their own FFmpeg.
 - The only profile is AAC-LC. HE-AAC (AAC+) isn't in FFmpeg's own encoder.
@@ -69,8 +72,9 @@ There are no changes of our own to FFmpeg. If there ever are, they go in the arc
 
 1. Look up the newest stable release on <https://ffmpeg.org/download.html>.
 2. Put its number in `version` in `compile.sh`, and the SHA-256 of `ffmpeg-<version>.tar.xz` in `source_sha256`. The build checks the signature too, so a wrong file can't get in with its own checksum.
-3. Change `9.1` in this file and in ADR 0008. The other texts take the number from `compile.sh`.
-4. Run `build.sh`, `check.ts` and `compile.test.sh`.
+3. When the build says that a part isn't in `allowed-parts.txt`, find out what it is and what its license is. Only add it when we need it and it is LGPL 2.1 or something freer. A new option also goes in `OPTIONS` in `program.ts`.
+4. Change `9.1` in this file and in ADR 0008. The other texts take the number from `compile.sh`.
+5. Run `build.sh`, `check.ts` and `compile.test.sh`.
 
 The key is on the same page of FFmpeg. Its fingerprint is `FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8`, and `compile.sh` has it in `signing_key`. It is from 2011. If a release has another key, find out why before you change it here.
 

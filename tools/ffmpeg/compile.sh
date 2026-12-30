@@ -18,6 +18,7 @@ name=streamline-ffmpeg
 configure_options=(
 	--disable-everything
 	--disable-autodetect
+	--disable-iconv
 	--disable-network
 	--disable-x86asm
 	--disable-doc
@@ -84,13 +85,16 @@ fetch_source() {
 	esac
 }
 
-# FFmpeg says in config.h which license the options and libraries lead to.
+# FFmpeg says in config.h which license the options lead to. It doesn't say so for every library that it can use, so a
+# part is only allowed when allowed-parts.txt has it.
 check_configured_license() {
-	local expected='LGPL version 2.1 or later' license libraries
+	local expected='LGPL version 2.1 or later' license parts other_parts
 	license="$(sed -n 's/^#define FFMPEG_LICENSE "\(.*\)"$/\1/p' config.h)"
 	[ "$license" = "$expected" ] || fail "license refused: this build is under \"$license\", not \"$expected\""
-	libraries="$(sed -n 's/^#define CONFIG_\(LIB[A-Z0-9_]*\) 1$/\1/p' config.h)"
-	[ -z "$libraries" ] || fail "license refused: this build has the external library $libraries"
+	parts="$(sed -n 's/^#define CONFIG_\([A-Z0-9_]*\) 1$/\1/p' config.h config_components.h)"
+	[ -n "$parts" ] || fail "can't read which parts are on"
+	other_parts="$(echo "$parts" | grep -vxFf "$here/allowed-parts.txt" | tr '\n' ' ' || true)"
+	[ -z "$other_parts" ] || fail "license refused: this build has parts that are not in allowed-parts.txt: $other_parts"
 }
 
 # The files of FFmpeg that went into this build, from what the compiler wrote down for make.
@@ -241,7 +245,7 @@ source)
 	mkdir "$work_dir/$source_name"
 	cp "$work_dir/ffmpeg-$version.tar.xz" "$work_dir/ffmpeg-$version.tar.xz.asc" "$work_dir/$source_name/"
 	cp "$here/build.sh" "$here/compile.sh" "$here/Dockerfile" "$here/README.md" "$here/third-party.txt" \
-		"$here/ffmpeg-devel.asc" "$work_dir/$source_name/"
+		"$here/allowed-parts.txt" "$here/ffmpeg-devel.asc" "$work_dir/$source_name/"
 	tar -czf "$out_dir/$source_name.tar.gz" -C "$work_dir" "$source_name"
 	echo "$(sha256 "$out_dir/$source_name.tar.gz")  $source_name.tar.gz" >"$out_dir/$source_name.tar.gz.sha256"
 	;;

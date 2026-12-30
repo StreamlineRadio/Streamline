@@ -3,10 +3,13 @@ import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { canRunSoundServer, OUTPUT_NAME, SoundServer } from './sound-server.ts';
+import { clickSystemMouse, pressSystemKeys, systemWindows } from './system-keys.ts';
 import { waitUntil } from './wait.ts';
+import { appProcessIds } from './webprocess.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const HEADPHONES = 'streamline-e2e-headphones';
+const MONITOR = 'streamline-e2e-monitor';
 const MICROPHONE = 'streamline-e2e-microphone';
 
 const output = (name: string, isDefault: boolean) => ({ id: `pipewire:${name}`, name, isDefault });
@@ -15,6 +18,7 @@ const output = (name: string, isDefault: boolean) => ({ id: `pipewire:${name}`, 
 interface WindowView {
 	options: string[];
 	selected: string;
+	status: string;
 	places: { x: number; y: number; width: number; height: number }[];
 }
 
@@ -45,6 +49,7 @@ describe('audio devices that come and go', { skip: !hasSoundServer }, () => {
 			return {
 				options: [...list.options].map((option) => option.textContent.trim()),
 				selected: list.selectedOptions[0].textContent.trim(),
+				status: root.querySelector('[role=status]').textContent.trim(),
 				places: [root, ...root.querySelectorAll('*:not(option)')].map((element) => {
 					const { x, y, width, height } = element.getBoundingClientRect();
 					return { x, y, width, height };
@@ -126,5 +131,45 @@ describe('audio devices that come and go', { skip: !hasSoundServer }, () => {
 
 		await waitForDevices({ outputs: [output(OUTPUT_NAME, true)], inputs: [] });
 		await assertOnlyOptionsChanged([`${OUTPUT_NAME} (default)`], before);
+	});
+
+	it('never pick another device than the one that was clicked when one goes while the list is open', async () => {
+		await soundServer.addOutput(HEADPHONES);
+		await soundServer.addOutput(MONITOR);
+		const outputs = [`${OUTPUT_NAME} (default)`, HEADPHONES, MONITOR];
+		await waitUntil('the list to show the outputs', async () => {
+			assert.deepEqual((await windowView()).options, outputs);
+			return true;
+		});
+
+		// WebDriver has a pointer of its own, which doesn't reach the popup.
+		const [processId] = await appProcessIds(app.dataDir);
+		assert.ok(processId);
+		const [mainWindow] = await systemWindows(processId);
+		assert.ok(mainWindow);
+		const list = await app.ui.executeScript<{ x: number; y: number }>(
+			`const { x, y, width, height } = document
+				.querySelector('[data-local-output] select')
+				.getBoundingClientRect();
+			return { x: x + width / 2, y: y + height / 2 };`
+		);
+		await clickSystemMouse(mainWindow, list);
+		await waitUntil('the popup', async () => (await systemWindows(processId)).length > 1);
+
+		await soundServer.remove(HEADPHONES);
+		await waitForDevices({
+			outputs: [output(OUTPUT_NAME, true), output(MONITOR, false)],
+			inputs: []
+		});
+		// The popup still shows the headphones, one below the output that plays.
+		await pressSystemKeys('Down', 'Return');
+
+		const view = await waitUntil('the pick to fail', async () => {
+			const seen = await windowView();
+			return seen.status !== '' && seen;
+		});
+		assert.equal(view.status, "That device isn't there any more.");
+		assert.equal(view.selected, `${OUTPUT_NAME} (default)`);
+		assert.deepEqual(view.options, [`${OUTPUT_NAME} (default)`, MONITOR]);
 	});
 });

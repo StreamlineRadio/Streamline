@@ -121,6 +121,78 @@ describe('LocalOutput', () => {
 		expect(select().value).toBe('pipewire:headphones');
 	});
 
+	describe('while its list is open', () => {
+		const [speakers, headphones] = devices;
+		const monitor = { id: 'pipewire:monitor', name: 'Monitor', isDefault: false };
+		const shownAtFirst = ['Speakers (default)', 'Headphones', 'Monitor'];
+
+		/** WebKit gives the focus of the window to the popup. */
+		const popupOpens = async () => {
+			await fireEvent.mouseDown(select());
+			await fireEvent.blur(window);
+		};
+		const popupCloses = () => fireEvent.focus(window);
+
+		it('stays as it was when a device goes and another comes, and then shows the new ones', async () => {
+			const { rerender } = renderOutput(open, { devices: [speakers, headphones, monitor] });
+			await popupOpens();
+
+			await rerender({ devices: [{ ...speakers, isDefault: false }, monitor] });
+			expect(optionLabels()).toEqual(shownAtFirst);
+
+			await popupCloses();
+			expect(optionLabels()).toEqual(['Headphones', 'Speakers', 'Monitor']);
+		});
+
+		it('gets no entry for a device that goes missing', async () => {
+			const { rerender } = renderOutput(open, { devices: [speakers, headphones, monitor] });
+			await popupOpens();
+
+			await rerender({ output: { ...open, status: 'missing' }, devices: [speakers, monitor] });
+
+			expect(optionLabels()).toEqual(shownAtFirst);
+			expect(select().value).toBe('pipewire:headphones');
+			expect(status()).toHaveTextContent('Device missing. The stream keeps going.');
+		});
+
+		it('picks the device that was clicked, and shows the new ones after that', async () => {
+			const { onpick, rerender } = renderOutput(open, {
+				devices: [speakers, headphones, monitor]
+			});
+			await popupOpens();
+			await rerender({ devices: [monitor] });
+
+			await fireEvent.change(select(), { target: { value: 'pipewire:speakers' } });
+
+			expect(onpick).toHaveBeenCalledWith('pipewire:speakers');
+			expect(optionLabels()).toEqual(['Headphones', 'Monitor']);
+		});
+
+		it('is held from the keyboard too, until the focus goes to something else', async () => {
+			const { rerender } = renderOutput(open);
+			select().focus();
+			await fireEvent.keyDown(select(), { key: ' ' });
+
+			await rerender({ devices: [speakers, headphones, monitor] });
+			expect(optionLabels()).toEqual(['Speakers (default)', 'Headphones']);
+
+			screen.getByRole('slider').focus();
+			await tick();
+			expect(optionLabels()).toEqual(shownAtFirst);
+		});
+
+		it('is held when the click also gave the window its focus', async () => {
+			const { rerender } = renderOutput(open);
+			await fireEvent.mouseDown(select());
+			await fireEvent.focus(window);
+			await fireEvent.blur(window);
+
+			await rerender({ devices: [speakers] });
+
+			expect(optionLabels()).toEqual(['Speakers (default)', 'Headphones']);
+		});
+	});
+
 	it('sets the volume and shows it in dB', async () => {
 		const { onvolume, rerender } = renderOutput(open);
 		const slider = screen.getByRole('slider', { name: 'Volume' });

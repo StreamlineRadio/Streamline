@@ -455,8 +455,8 @@ impl Routing {
         }
     }
 
-    /// What this version can't read is left out, with a warning. A port that had a connection to it
-    /// is the app's again: without the connection that the user made, nobody would hear it.
+    /// What this version can't read is left out, with a warning. A module that nobody would hear
+    /// without it is connected again, and never gets on the stream by that.
     pub(crate) fn from_rows(rows: stored::Routing) -> Routing {
         let mut routing = Routing::default();
         for node in rows.nodes {
@@ -467,7 +467,7 @@ impl Routing {
             }
         }
         let mut cut_off = Vec::new();
-        for edge in rows.edges {
+        for edge in rows.edges.clone() {
             let Some(from) = read_port(edge.from) else {
                 continue;
             };
@@ -483,16 +483,60 @@ impl Routing {
                 None => cut_off.push(from),
             }
         }
-        routing.manual_ports = rows
-            .manual_ports
-            .into_iter()
-            .filter_map(read_port)
-            .collect();
+        let manual_ports = rows.manual_ports.into_iter();
+        routing.manual_ports = manual_ports.filter_map(read_port).collect();
+        let mut of_modules = Vec::new();
         while let Some(port) = cut_off.pop() {
-            routing.manual_ports.retain(|manual| *manual != port);
             cut_off.extend(routing.cut_off_before(&port.node));
+            if matches!(port.node, NodeId::Module(_)) {
+                of_modules.push(port);
+            }
+        }
+        let audible = routing.audible(rows.edges);
+        for port in of_modules {
+            routing.connect_again(port, &audible);
         }
         routing
+    }
+
+    /// The stored connections that let sound through: a sidechain only listens, and a gain can be
+    /// silent.
+    fn audible(&self, mut edges: Vec<stored::Edge>) -> Vec<stored::Edge> {
+        let silent: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.params, UtilityParams::Gain { gain_db: None }))
+            .map(|node| NodeId::Utility(node.id.clone()).to_string())
+            .collect();
+        edges.retain(|edge| {
+            edge.target_kind == TargetKind::Input && !silent.contains(&edge.from.node)
+        });
+        edges
+    }
+
+    /// For a port of a module that lost a connection. When it was its last one, a port that was on
+    /// the stream gets what the app makes of it, and any other one gets the monitor. `audible` has
+    /// the connections from before.
+    fn connect_again(&mut self, port: Endpoint, audible: &[stored::Edge]) {
+        if self.edges.iter().any(|edge| edge.from == port) {
+            return;
+        }
+        if is_on_the_stream(&port, audible) {
+            self.manual_ports.retain(|manual| *manual != port);
+            return;
+        }
+        let monitor = |port| Endpoint::new(NodeId::Host(HostNode::Monitor), port);
+        let to_monitor = Edge {
+            from: port,
+            to: monitor(IN),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        };
+        if !is_on_the_stream(&monitor(OUT), audible)
+            && find_loop(self.edges.iter().chain([&to_monitor])).is_none()
+        {
+            self.edges.push(to_monitor);
+        }
     }
 
     /// Takes away the connections into a bus or a utility node that has nowhere to go any more, and
@@ -554,6 +598,25 @@ fn read_node(row: &stored::Node) -> Option<StoredNode> {
         }
         _ => None,
     }
+}
+
+/// Whether what comes out of the port gets to the master.
+fn is_on_the_stream(port: &Endpoint, audible: &[stored::Edge]) -> bool {
+    let master = HostNode::Master.to_string();
+    let port = port_row(port);
+    let mut to_follow: Vec<&stored::Edge> =
+        audible.iter().filter(|edge| edge.from == port).collect();
+    let mut seen = HashSet::new();
+    while let Some(edge) = to_follow.pop() {
+        let node = &edge.to.node;
+        if *node == master {
+            return true;
+        }
+        if seen.insert(node) {
+            to_follow.extend(audible.iter().filter(|next| next.from.node == *node));
+        }
+    }
+    false
 }
 
 fn port_row(port: &Endpoint) -> stored::Port {
@@ -1158,6 +1221,130 @@ mod tests {
         let whole = Routing::from_rows(to_a_meter);
         assert_eq!(settled(whole.clone(), &windows), whole);
         assert_eq!(whole.manual_ports, [port("a")]);
+    }
+
+    #[test]
+    fn what_was_kept_off_the_stream_stays_off_it_when_a_node_is_lost() {
+        let silent = UtilityNode {
+            params: UtilityParams::Gain { gain_db: None },
+            ..gain("silent")
+        };
+        let the_monitor = [("a", "host:monitor")];
+        let the_defaults = [("a", "host:master"), ("a", "host:monitor")];
+        type Connections = [(&'static str, &'static str)];
+        let cases: [(&Connections, &Connections); 11] = [
+            // It was on the stream.
+            (
+                &[("a", "node:lost"), ("node:lost", "host:master")],
+                &the_defaults,
+            ),
+            (
+                &[
+                    ("a", "node:y"),
+                    ("node:y", "node:lost"),
+                    ("node:lost", "bus:cue"),
+                    ("bus:cue", "host:master"),
+                ],
+                &the_defaults,
+            ),
+            // It was only on the monitor.
+            (
+                &[("a", "node:lost"), ("node:lost", "host:monitor")],
+                &the_monitor,
+            ),
+            (
+                &[
+                    ("a", "node:y"),
+                    ("node:y", "node:lost"),
+                    ("node:lost", "host:monitor"),
+                ],
+                &the_monitor,
+            ),
+            // Nobody heard it.
+            (&[("a", "node:lost")], &the_monitor),
+            (
+                &[("a", "node:lost#sidechain"), ("node:lost", "host:master")],
+                &the_monitor,
+            ),
+            (
+                &[
+                    ("a", "node:silent"),
+                    ("node:silent", "node:lost"),
+                    ("node:lost", "host:master"),
+                ],
+                &the_monitor,
+            ),
+            // The monitor is on the stream here.
+            (&[("a", "node:lost"), ("host:monitor", "host:master")], &[]),
+            // Something is left of it.
+            (
+                &[
+                    ("a", "host:monitor"),
+                    ("a", "node:lost"),
+                    ("node:lost", "host:master"),
+                ],
+                &the_monitor,
+            ),
+            (
+                &[
+                    ("a", "node:y"),
+                    ("node:y", "node:lost"),
+                    ("node:y", "host:monitor"),
+                    ("node:lost", "host:master"),
+                ],
+                &[("a", "node:y")],
+            ),
+            (
+                &[("a", "bus:Gone"), ("bus:Gone", "host:master")],
+                &the_defaults,
+            ),
+        ];
+        for (stored, expected) in cases {
+            let mut rows = Routing {
+                buses: vec!["cue".parse().unwrap()],
+                nodes: vec![gain("y"), silent.clone(), ducker("lost")],
+                manual_ports: vec![port("a")],
+                ..Routing::default()
+            }
+            .rows();
+            rows.nodes[3].kind = "reverb".to_owned();
+            let row = |node: &str, port: &str| stored::Port {
+                node: node.to_owned(),
+                port: port.to_owned(),
+            };
+            rows.edges = stored
+                .iter()
+                .map(|(from, to)| {
+                    let (to, port) = to.split_once('#').unwrap_or((to, IN));
+                    stored::Edge {
+                        from: row(from, OUT),
+                        to: row(to, port),
+                        origin: Origin::Manual,
+                        target_kind: match port {
+                            SIDECHAIN => TargetKind::Sidechain,
+                            _ => TargetKind::Input,
+                        },
+                    }
+                })
+                .collect();
+
+            let routing = settled(Routing::from_rows(rows), &[window("a", DECK_MODULE_ID)]);
+
+            let of_deck: Vec<(String, String)> = routing
+                .edges
+                .iter()
+                .filter(|edge| edge.from == port("a"))
+                .map(|edge| (edge.from.node.to_string(), edge.to.node.to_string()))
+                .collect();
+            let expected_edges: Vec<(String, String)> = expected
+                .iter()
+                .map(|(from, to)| (from.to_string(), to.to_string()))
+                .collect();
+            assert_eq!(of_deck, expected_edges, "{stored:?}");
+            let is_default = expected == the_defaults;
+            assert_eq!(routing.manual_ports.is_empty(), is_default, "{stored:?}");
+            assert_eq!(routing.check(), Ok(()));
+        }
     }
 
     #[test]

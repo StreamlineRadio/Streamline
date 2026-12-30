@@ -183,7 +183,8 @@ fn register_interface(store: &Store) {
 fn input_toast(err: &DeviceError) -> Toast {
     match err {
         DeviceError::PermissionDenied => Toast::error("audio_input_denied"),
-        DeviceError::NoDefaultInput | DeviceError::InvalidId(_) | DeviceError::NotFound(_) => {
+        DeviceError::NoDefaultInput => Toast::warning("audio_input_no_device"),
+        DeviceError::InvalidId(_) | DeviceError::NotFound(_) => {
             Toast::warning("audio_input_not_found")
         }
         DeviceError::AlreadyOpen(_) => Toast::warning("audio_input_in_use"),
@@ -705,6 +706,7 @@ mod tests {
     use streamline_core::layouts::MICROPHONE_MODULE_ID;
 
     use super::*;
+    use crate::audio::tests::messages;
     use crate::audio::{self, RunningEngine};
     use crate::test_devices::{CARD_MICROPHONE, TestDevices};
     use crate::test_host::{default_routing, null_engine, open_toasts, snapshot_entry};
@@ -1032,7 +1034,7 @@ mod tests {
             .change("headset", |device| device.is_there = false);
         studio.check(2 * SECOND);
         studio.wait_until("mic", "missing");
-        assert_eq!(studio.toasts(), ["audio_input_not_found"]);
+        assert_eq!(studio.toasts(), ["audio_input_no_device"]);
 
         studio
             .devices
@@ -1043,6 +1045,37 @@ mod tests {
         studio.follow(&[("mic", studio.picked("headset"))]);
         studio.wait_until("mic", "missing");
         assert_eq!(studio.toasts(), ["audio_input_failed"]);
+    }
+
+    #[test]
+    fn every_reason_why_a_microphone_is_silent_has_its_own_text_in_every_language() {
+        let device_id = "alsa:x".to_owned();
+        let toasts = [
+            input_toast(&DeviceError::NoDefaultInput),
+            input_toast(&DeviceError::NotFound(device_id.clone())),
+            input_toast(&DeviceError::AlreadyOpen(device_id)),
+            input_toast(&DeviceError::NoInputConfig),
+            input_toast(&DeviceError::PermissionDenied),
+        ];
+        let [no_device, not_found, in_use, failed, denied] = [
+            "audio_input_no_device",
+            "audio_input_not_found",
+            "audio_input_in_use",
+            "audio_input_failed",
+            "audio_input_denied",
+        ];
+        let warnings = [no_device, not_found, in_use, failed].map(Toast::warning);
+
+        assert_eq!(toasts[..4], warnings);
+        assert_eq!(toasts[4], Toast::error(denied));
+        for language in ["en", "nl"] {
+            let messages = messages(language);
+            for message_key in [no_device, not_found, in_use, failed, denied] {
+                assert!(messages[message_key].is_string(), "{message_key}");
+            }
+            let missing = messages["input_device_missing"].to_string();
+            assert!(missing.contains("{device}"), "{language}: {missing}");
+        }
     }
 
     #[test]

@@ -565,7 +565,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn messages(language: &str) -> Value {
+    pub(crate) fn messages(language: &str) -> Value {
         let messages = match language {
             "en" => include_str!("../../../apps/desktop/ui/messages/en.json"),
             "nl" => include_str!("../../../apps/desktop/ui/messages/nl.json"),

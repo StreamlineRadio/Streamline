@@ -176,6 +176,7 @@ pub async fn layout_update_instance<R: Runtime>(
     layouts.update_instance(&instance_id, patch);
     if has_other_settings {
         module_switches::follow_layout(&webview.state::<Arc<ModuleLifecycle>>(), &layouts);
+        webview.state::<Arc<ModuleSwitches>>().follow_microphones();
     }
 }
 

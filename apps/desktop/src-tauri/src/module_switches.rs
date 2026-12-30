@@ -9,18 +9,22 @@
 //! | Encoders | every stream stops, and none starts |
 //! | Local Output | its devices close, so this computer plays nothing, and the streams go on |
 //! | Library | only its windows go, the library itself is part of the app |
+//! | Microphone | its devices close, and with them goes the sign of the system that the app listens |
 //!
 //! Each Local Output window plays on a device of its own choice, so this computer also plays nothing
-//! while the layout has no such window.
+//! while the layout has no such window. A microphone goes by its window in the same way. The app can be
+//! without the Microphone module, and then a window of it opens no device.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::microphones::{MicrophoneSettings, MicrophoneWindow};
 use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
     DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts,
+    MICROPHONE_MODULE_ID,
 };
 use streamline_core::onair::OnAir;
 use streamline_core::quit::SHOWN_WITHIN;
@@ -46,6 +50,8 @@ pub struct ModuleSwitches {
     layouts: Layouts,
     /// Held while the Local Outputs follow the layout, so what came last counts.
     following_outputs: StdMutex<()>,
+    /// The same for the microphones.
+    following_microphones: StdMutex<()>,
     /// Held for a whole change, the question too. So there is one question at a time, and the
     /// change that came last is the last one done.
     changing: Mutex<()>,
@@ -71,9 +77,15 @@ impl ModuleSwitches {
             dialogs,
             layouts,
             following_outputs: StdMutex::new(()),
+            following_microphones: StdMutex::new(()),
             changing: Mutex::new(()),
         };
-        for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
+        for module_id in [
+            DECK_MODULE_ID,
+            ENCODERS_MODULE_ID,
+            LOCAL_OUTPUT_MODULE_ID,
+            MICROPHONE_MODULE_ID,
+        ] {
             switches.switch_built_in(module_id, switches.lifecycle.is_enabled(module_id));
         }
         switches
@@ -147,6 +159,10 @@ impl ModuleSwitches {
             }
             ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
             LOCAL_OUTPUT_MODULE_ID => self.follow_outputs(),
+            MICROPHONE_MODULE_ID => {
+                self.follow_microphones();
+                self.follow_decks();
+            }
             _ => {}
         }
     }
@@ -156,10 +172,32 @@ impl ModuleSwitches {
     pub fn follow_layout<R: Runtime>(&self, app: &AppHandle<R>) {
         follow_layout(&self.lifecycle, &self.layouts);
         close_pop_outs(app, &self.lifecycle);
+        self.follow_microphones();
+        self.follow_decks();
+        self.follow_outputs();
+    }
+
+    /// Has the engine play what the active layout has, the microphones too.
+    fn follow_decks(&self) {
         if let Some(decks) = &self.decks {
             decks.follow();
         }
-        self.follow_outputs();
+    }
+
+    /// Records from the devices of the Microphone windows of the active layout while the module is on.
+    /// They open after this. What the user chose in a window counts at once, and a new microphone plays
+    /// from the next time that the decks follow the layout.
+    pub fn follow_microphones(&self) {
+        let Some(audio_engine) = &self.audio_engine else {
+            return;
+        };
+        let following = self.following_microphones.lock();
+        let _following = following.unwrap_or_else(PoisonError::into_inner);
+        let is_on = self.lifecycle.is_on(MICROPHONE_MODULE_ID);
+        let layout = self.layouts.active().filter(|_| is_on);
+        audio_engine
+            .microphones()
+            .follow(layout.as_ref().map(microphone_windows).unwrap_or_default());
     }
 
     /// Plays in the Local Output windows of the active layout while the module is on. The devices open
@@ -191,6 +229,18 @@ pub fn output_layout(layout: &Layout) -> OutputLayout {
         id: layout.id.clone(),
         windows: windows.collect(),
     }
+}
+
+/// The Microphone windows of a layout, in its order.
+fn microphone_windows(layout: &Layout) -> Vec<MicrophoneWindow> {
+    let instances = layout.instances.iter();
+    instances
+        .filter(|instance| instance.module_id == MICROPHONE_MODULE_ID)
+        .map(|instance| MicrophoneWindow {
+            id: instance.id.clone(),
+            settings: MicrophoneSettings::from_json(&instance.settings_json),
+        })
+        .collect()
 }
 
 /// Has the modules go by the windows of the active layout.
@@ -258,6 +308,8 @@ pub(crate) mod tests {
     use streamline_audio::device_watch::DeviceWatch;
     use streamline_broadcast::local_output;
     #[cfg(debug_assertions)]
+    use streamline_broadcast::microphones;
+    #[cfg(debug_assertions)]
     use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
@@ -272,7 +324,8 @@ pub(crate) mod tests {
     use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     use streamline_plugin_host::{
-        CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache, test_hooks,
+        Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache,
+        test_hooks,
     };
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -299,12 +352,21 @@ pub(crate) mod tests {
         folder: &Path,
         modules: Arc<Modules>,
     ) -> Arc<ModuleLifecycle> {
+        lifecycle_with(store, folder, modules, crate::plugin_discovery::bundled())
+    }
+
+    fn lifecycle_with(
+        store: &Arc<Store>,
+        folder: &Path,
+        modules: Arc<Modules>,
+        built_ins: Bundled,
+    ) -> Arc<ModuleLifecycle> {
         let database = folder.join("modules.db");
         let parts = LifecycleParts {
             store: Arc::clone(store),
             modules,
             uis: Arc::new(ModuleUis::default()),
-            built_ins: crate::plugin_discovery::bundled(),
+            built_ins,
             unpack_cache: Arc::new(UnpackCache::new(folder.join("unpacked"))),
             compile_program: test_hooks::compile_program(),
             compile_cache: Arc::new(CompileCache::new(folder.join("compiled"))),
@@ -355,18 +417,28 @@ pub(crate) mod tests {
             Self::of(folder, host())
         }
 
-        /// The Local Outputs play on these devices.
+        /// The Local Outputs play on these devices, and the microphones record from them.
         #[cfg(debug_assertions)]
         fn on(devices: &TestDevices) -> Self {
-            let mut host = host();
-            let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
-            host.audio_engine = Some(devices.engine(&host.store, &toasts));
-            Self::of(tempfile::tempdir().unwrap(), host)
+            Self::of(tempfile::tempdir().unwrap(), host_on(devices))
+        }
+
+        /// The app has the Microphone module.
+        #[cfg(debug_assertions)]
+        fn with_microphones(devices: &TestDevices) -> Self {
+            let built_ins = r#"modules = ["streamline.deck", "streamline.microphone"]"#;
+            let folder = tempfile::tempdir().unwrap();
+            Self::with(folder, host_on(devices), Bundled::parse(built_ins).unwrap())
         }
 
         fn of(folder: tempfile::TempDir, host: Host) -> Self {
+            Self::with(folder, host, crate::plugin_discovery::bundled())
+        }
+
+        fn with(folder: tempfile::TempDir, host: Host, built_ins: Bundled) -> Self {
             let decks = Rig::new();
-            let modules = lifecycle(&host.store, folder.path());
+            let modules = Arc::new(Modules::new(Arc::clone(&host.store), []));
+            let modules = lifecycle_with(&host.store, folder.path(), modules, built_ins);
             decks.save(&[("deck-a", "A")]).unwrap();
             follow_layout(&modules, &decks.layouts);
             let dialogs = Arc::new(Dialogs::new(Arc::clone(&host.store)));
@@ -442,6 +514,22 @@ pub(crate) mod tests {
             !test_host::snapshot_entry(store, window_id, local_output::INTERFACE).is_null()
         }
 
+        /// What the store has of the microphone of this window.
+        #[cfg(debug_assertions)]
+        fn microphone(&self, window_id: &str) -> Value {
+            test_host::snapshot_entry(&self.host.store, window_id, microphones::INTERFACE)
+        }
+
+        #[cfg(debug_assertions)]
+        fn wait_for_microphones(&self, count: usize) {
+            let microphones = self.host.audio_engine.as_ref().unwrap().microphones();
+            let deadline = Instant::now() + WAIT;
+            while microphones.devices().len() != count {
+                assert!(Instant::now() < deadline, "never {count} microphones");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn add_window(&self, module_id: &str) -> String {
             let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
             let args = json!({"moduleId": module_id, "place": place});
@@ -464,6 +552,14 @@ pub(crate) mod tests {
         fn has_deck(&self) -> bool {
             self.decks.decks.deck("deck-a").is_ok()
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn host_on(devices: &TestDevices) -> Host {
+        let mut host = host();
+        let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
+        host.audio_engine = Some(devices.engine(&host.store, &toasts));
+        host
     }
 
     fn wait_for_question(store: &Store) -> Value {
@@ -742,6 +838,53 @@ pub(crate) mod tests {
         let (_, open) = audio_engine.outputs().windows_and_devices();
         assert_eq!(open, [devices.id(CARD)]);
         devices.hang(AudioHost::PipeWire, false);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_microphone_records_while_its_window_is_there_and_the_module_is_on() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let fixture = Fixture::with_microphones(&devices);
+
+        let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
+        fixture.wait_for_microphones(1);
+        assert_eq!(fixture.microphone(&window_id)["isTalking"], false);
+
+        // What the user picks counts at once.
+        let settings = json!({"bufferFrames": 64, "deviceId": devices.id("desk")}).to_string();
+        let args = json!({"instanceId": window_id, "patch": {"settingsJson": settings}});
+        assert_eq!(
+            invoke(&fixture.window, "layout_update_instance", args),
+            Value::Null
+        );
+        assert_eq!(fixture.microphone(&window_id)["status"], "opening");
+        fixture.wait_for_microphones(1);
+        assert_eq!(fixture.microphone(&window_id)["bufferFrames"], 64);
+
+        assert_eq!(
+            fixture.set_enabled(MICROPHONE_MODULE_ID, false),
+            json!(true)
+        );
+        fixture.wait_for_microphones(0);
+        assert_eq!(fixture.microphone(&window_id), Value::Null);
+        assert_eq!(fixture.set_enabled(MICROPHONE_MODULE_ID, true), json!(true));
+        fixture.wait_for_microphones(1);
+
+        fixture.remove_window(&window_id);
+        fixture.wait_for_microphones(0);
+    }
+
+    /// A layout can come from an app that has the module.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_microphone_window_opens_no_device_in_an_app_without_the_module() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let fixture = Fixture::on(&devices);
+
+        let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
+
+        assert_eq!(fixture.microphone(&window_id), Value::Null);
+        fixture.wait_for_microphones(0);
     }
 
     #[test]

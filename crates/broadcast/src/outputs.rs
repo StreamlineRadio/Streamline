@@ -133,7 +133,7 @@ impl Devices for Backend {
 /// The part of the engine that plays on devices.
 pub(crate) struct EngineOutputs {
     pub(crate) sinks: OutputSinks,
-    /// Plays these windows on these devices, and nothing on any other.
+    /// Plays these windows on these devices, and nothing on any other. It waits for nothing.
     pub(crate) play: Box<dyn Fn(Vec<PlayingDevice>) + Send + Sync>,
 }
 
@@ -147,8 +147,7 @@ pub struct Outputs {
     /// `clock_picker`. The layouts have a lock too: that goes under `keeping`, and never together with
     /// `desk`, in either order.
     keeping: Mutex<()>,
-    /// Never held while something waits for an audio host. `engine.play` is called with it, which waits
-    /// while the players change.
+    /// Never held while something waits for an audio host or for the engine: runtime workers take it.
     desk: Mutex<Desk>,
     clock_picker: Arc<Mutex<ClockPicker>>,
     lane_ended: Condvar,

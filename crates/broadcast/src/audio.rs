@@ -8,6 +8,7 @@ use std::io;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
@@ -35,7 +36,7 @@ use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
 use crate::outputs::{Devices, EngineOutputs, Outputs};
-use crate::wiring::Wiring;
+use crate::wiring::{Unfinished, Wiring};
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -53,11 +54,15 @@ pub struct AudioEngine {
     /// The stable id of the next node with a meter.
     next_node: AtomicU32,
     outputs: Arc<Outputs>,
+    /// Held for a whole change of the players, also while that waits for the engine. `parts` goes
+    /// under it.
+    changing_players: Mutex<()>,
     parts: SharedParts,
 }
 
-/// `None` once the engine has stopped. The Local Outputs have it too, and take it while they hold their
-/// desk, so who has this lock never asks them for something that takes that one.
+/// `None` once the engine has stopped. It is never held while something waits for the engine. The Local
+/// Outputs have it too, and take it while they hold their desk, so who has this lock never asks them
+/// for something that takes that one.
 type SharedParts = Arc<Mutex<Option<Parts>>>;
 
 /// The engine as `start` returns it. Dropping it stops the engine, also while others still hold the
@@ -227,7 +232,7 @@ impl AudioEngine {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Result<Self, StartFailure> {
-        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
+        let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(store, &publishers)?;
         let timer = ClockState::new();
@@ -259,6 +264,7 @@ impl AudioEngine {
             stats,
             next_node: AtomicU32::new(1),
             outputs,
+            changing_players: Mutex::default(),
             parts,
         })
     }
@@ -286,23 +292,41 @@ impl AudioEngine {
     /// Plays these players and no others, each once in the list, connected as `routing` says. The
     /// Local Outputs go by that routing too, from now on. What stays plays on. What leaves goes silent
     /// first, and a player that left never plays again. That blocks for two blocks or so, and for
-    /// 300 ms at most when the engine stalls.
+    /// 300 ms at most when the engine stalls. Only another change of the players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
+        let changing = self.changing_players.lock();
+        let _changing = changing.unwrap_or_else(PoisonError::into_inner);
+        let Some(change) = self.start_change(&players, routing) else {
+            return;
+        };
+        loop {
+            thread::sleep(Duration::from_millis(1));
+            let mut parts = self.lock();
+            let Some(parts) = parts.as_mut() else { return };
+            let send = |graph| parts.engine.send_graph(graph);
+            if parts.wiring.finish(&change, || self.next_stable_id(), send) {
+                lock_publishers(&parts.publishers)
+                    .retain(|(node, _)| players.iter().any(|player| player.node == *node));
+                return;
+            }
+        }
+    }
+
+    fn start_change<'a>(
+        &self,
+        players: &'a [EnginePlayer],
+        routing: &'a Routing,
+    ) -> Option<Unfinished<'a>> {
         let mut parts = self.lock();
-        let Some(parts) = parts.as_mut() else { return };
+        let parts = parts.as_mut()?;
         let added = players.iter().filter(|it| !parts.wiring.has_player(it));
         let added: Vec<_> = added
             .map(|player| (player.node, self.player_publisher(player)))
             .collect();
         lock_publishers(&parts.publishers).extend(added);
-        parts.wiring.change(
-            &players,
-            routing,
-            || self.next_stable_id(),
-            |graph| parts.engine.send_graph(graph),
-        );
-        lock_publishers(&parts.publishers)
-            .retain(|(node, _)| players.iter().any(|player| player.node == *node));
+        let send = |graph| parts.engine.send_graph(graph);
+        let next_stable_id = || self.next_stable_id();
+        parts.wiring.change(players, routing, next_stable_id, send)
     }
 
     fn next_stable_id(&self) -> u32 {
@@ -387,7 +411,8 @@ impl AudioEngine {
     /// Closes the devices, then stops the render thread.
     pub fn stop(&self) {
         self.outputs.stop();
-        drop(self.lock().take());
+        let parts = self.lock().take();
+        drop(parts);
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Parts>> {
@@ -444,7 +469,6 @@ fn start_fan_out(
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
-    use std::thread;
 
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
@@ -777,7 +801,17 @@ pub(crate) mod tests {
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
-        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
+        stallable_engine_on(Backend::Null, Box::new(Backend::Null), host, stall)
+    }
+
+    /// Its Local Outputs play on these devices.
+    fn stallable_engine_on(
+        backend: Backend,
+        devices: Box<dyn Devices>,
+        host: &Host,
+        stall: &Arc<Stall>,
+    ) -> RunningEngine {
+        let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
         let clock = StallableClock {
@@ -796,8 +830,8 @@ pub(crate) mod tests {
             wiring,
         })));
         let outputs = Outputs::new(
-            Backend::Null,
-            Box::new(Backend::Null),
+            backend,
+            devices,
             AudioHost::Auto,
             outputs_of(sinks, &parts),
             ClockPicker::new(Arc::clone(&host.store), choice, timer),
@@ -809,6 +843,7 @@ pub(crate) mod tests {
             stats,
             next_node: AtomicU32::new(1),
             outputs,
+            changing_players: Mutex::default(),
             parts,
         }))
     }
@@ -1147,6 +1182,45 @@ pub(crate) mod tests {
         let last = recording.blocks.last().unwrap();
         assert!(last[0].iter().all(|sample| *sample != 0.0));
         assert_eq!(last[1], SILENCE[1]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn while_a_player_leaves_an_engine_that_stalls_nothing_else_waits_for_that() {
+        const STEPS: u32 = 20;
+        let host = host();
+        let stall = Arc::new(Stall::default());
+        let devices = Box::new(TestDevices::new(&["speakers"]));
+        let audio_engine = stallable_engine_on(Backend::Device, devices, &host, &stall);
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_on_the_left(directory.path());
+        let (_deck, leaving) = playing_player(&audio_engine, "leaves", &song);
+        play(&audio_engine, &[&leaving]);
+        audio_engine.outputs.follow(one_window(), true);
+        wait_until("the device", || {
+            !audio_engine.outputs.windows_and_devices().1.is_empty()
+        });
+        stall.asked.store(true, Ordering::Relaxed);
+        wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
+
+        thread::scope(|scope| {
+            let change = scope.spawn(|| play(&audio_engine, &[]));
+            wait_until("the change to start", || !leaving.player.is_playing());
+            let mut kept = 0.0;
+            for step in 1..=STEPS {
+                let volume = f64::from(step) / f64::from(2 * STEPS);
+                let outputs = &audio_engine.outputs;
+                outputs
+                    .set_volume(OUTPUT_WINDOW, volume, |volume| kept = volume)
+                    .unwrap();
+            }
+            assert!(audio_engine.outputs.check(Instant::now()));
+            assert!(audio_engine.outputs.may_play());
+            let _tap = audio_engine.add_tap(0).unwrap();
+
+            assert!(!change.is_finished(), "they waited for the engine");
+            assert_eq!(kept, 0.5);
+        });
     }
 
     #[test]

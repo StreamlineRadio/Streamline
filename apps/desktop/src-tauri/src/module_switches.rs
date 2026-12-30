@@ -261,8 +261,12 @@ pub(crate) mod tests {
     use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
-    use streamline_core::layouts::{LIBRARY_MODULE_ID, WindowPlace};
-    use streamline_core::routing::{self, Endpoint, IN, NodeId};
+    use streamline_core::layouts::LIBRARY_MODULE_ID;
+    #[cfg(debug_assertions)]
+    use streamline_core::layouts::WindowPlace;
+    use streamline_core::routing;
+    #[cfg(debug_assertions)]
+    use streamline_core::routing::{Endpoint, IN, NodeId};
     use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -276,7 +280,9 @@ pub(crate) mod tests {
     use tauri::{App, WebviewWindowBuilder};
 
     use super::*;
-    use crate::deck::{self, tests::fixture};
+    use crate::deck;
+    #[cfg(debug_assertions)]
+    use crate::deck::tests::fixture;
     use crate::decks::tests::Rig;
     use crate::page_watch::OpeningWindows;
     use crate::ui_messages::{self, MESSAGE_FILES};

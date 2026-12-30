@@ -9,12 +9,12 @@
 //! volume. When several Local Outputs on one device play the same, that goes there once, at the sum
 //! of their volumes.
 
+use std::mem;
 use std::time::{Duration, Instant};
-use std::{mem, thread};
 
 use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
 use streamline_audio::ducker;
-use streamline_audio::fade::FadeHandle;
+use streamline_audio::fade::{FadeHandle, FadesHandle};
 use streamline_audio::graph::{self, Graph, GraphBuilder};
 use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::tap::TapHandle;
@@ -41,6 +41,10 @@ pub(crate) struct Wiring {
     outputs: Vec<(String, Vec<Endpoint>)>,
     devices: Vec<PlayingDevice>,
     sends: Vec<Send>,
+    /// The nodes that go once they are silent. No device plays them any more.
+    leaving: Vec<NodeId>,
+    /// Of the newest graph.
+    fades: Option<FadesHandle>,
 }
 
 /// An open device, and the Local Outputs that play on it.
@@ -64,6 +68,15 @@ struct Connection {
     edge: Edge,
     fade: FadeHandle,
     fades_out: bool,
+}
+
+/// A change that has to lose something first: see `Wiring::finish`.
+pub(crate) struct Unfinished<'a> {
+    wanted: Wanted<'a>,
+    leaving_players: Vec<EnginePlayer>,
+    /// Whether what comes waits until what leaves is gone.
+    comes_after: bool,
+    deadline: Instant,
 }
 
 /// What to play from now on.
@@ -105,9 +118,9 @@ impl<'a> Wanted<'a> {
         self.routing.has_node(node) && !self.replaced.contains(node)
     }
 
-    /// Whether what comes out of the port stays.
-    fn keeps_output(&self, port: &Endpoint) -> bool {
-        self.keeps(&port.node) || self.players.iter().any(|player| player.has_output(port))
+    /// Whether what comes out of the node stays.
+    fn keeps_output_of(&self, node: &NodeId) -> bool {
+        self.keeps(node) || self.players.iter().any(|player| player.is_of(node))
     }
 
     fn has_connection(&self, connection: &Connection) -> bool {
@@ -120,7 +133,11 @@ impl<'a> Wanted<'a> {
 
 impl EnginePlayer {
     fn has_output(&self, port: &Endpoint) -> bool {
-        port.port == OUT && matches!(&port.node, NodeId::Module(window) if *window == self.instance)
+        port.port == OUT && self.is_of(&port.node)
+    }
+
+    fn is_of(&self, node: &NodeId) -> bool {
+        matches!(node, NodeId::Module(window) if *window == self.instance)
     }
 }
 
@@ -142,6 +159,8 @@ impl Wiring {
             outputs: Vec::new(),
             devices: Vec::new(),
             sends: Vec::new(),
+            leaving: Vec::new(),
+            fades: None,
         }
     }
 
@@ -150,36 +169,58 @@ impl Wiring {
     }
 
     /// Plays these players and no others, each once in the list, connected as `routing` says. What
-    /// stays plays on, and a player that left never plays again. `send` gets the graphs for it, in
-    /// this order, and none when nothing changes. It blocks until what leaves is silent, for
-    /// `CLOSE_LIMIT` at most.
+    /// stays plays on, and a player that left never plays again. `send` gets a graph for it when there
+    /// has to be a new one. When something leaves, that only starts to go silent here: `finish` has to
+    /// do the rest before the next change. Anything else can come in between.
     ///
     /// The routing has to be one that passes its own check, as those of the layouts do.
-    pub(crate) fn change(
+    pub(crate) fn change<'a>(
         &mut self,
-        players: &[EnginePlayer],
-        routing: &Routing,
+        players: &'a [EnginePlayer],
+        routing: &'a Routing,
         next_stable_id: impl Fn() -> u32,
-        mut send: impl FnMut(Graph),
-    ) {
+        send: impl FnOnce(Graph),
+    ) -> Option<Unfinished<'a>> {
         let replaced = self.set_params(routing);
         let wanted = Wanted::new(players, routing, replaced);
         self.connect_outputs(routing);
         let has_to_lose = self.has_to_lose(&wanted);
-        let is_at_once = !has_to_lose || self.fits_next_to(&wanted);
-        let mut is_added = is_at_once && self.add(&wanted, &next_stable_id);
-        is_added |= self.play_outputs(|port| wanted.keeps_output(port));
-        if has_to_lose {
-            self.silence_what_leaves(&wanted, &mut send);
-            self.remove_what_leaves(&wanted);
-        }
-        if !is_at_once {
-            self.add(&wanted, &next_stable_id);
-            self.play_outputs(|_| true);
-        }
+        let comes_after = has_to_lose && !self.fits_next_to(&wanted);
+        let mut is_added = !comes_after && self.add(&wanted, next_stable_id);
+        let leaving_players = self.silence_what_leaves(&wanted);
+        is_added |= self.play_outputs();
         if is_added || has_to_lose {
             send(self.graph());
         }
+        has_to_lose.then(|| Unfinished {
+            wanted,
+            leaving_players,
+            comes_after,
+            deadline: Instant::now() + CLOSE_LIMIT,
+        })
+    }
+
+    /// Does the rest of a change once what leaves is silent, or has had `CLOSE_LIMIT` for that. Returns
+    /// false while it is too early.
+    pub(crate) fn finish(
+        &mut self,
+        change: &Unfinished<'_>,
+        next_stable_id: impl Fn() -> u32,
+        send: impl FnOnce(Graph),
+    ) -> bool {
+        let mut players = change.leaving_players.iter();
+        let is_silent = self.fades.as_ref().is_none_or(FadesHandle::are_over)
+            && players.all(|left| left.player.is_closed());
+        if !is_silent && Instant::now() < change.deadline {
+            return false;
+        }
+        self.remove_what_leaves(&change.wanted);
+        if change.comes_after {
+            self.add(&change.wanted, next_stable_id);
+            self.play_outputs();
+        }
+        send(self.graph());
+        true
     }
 
     /// Plays the Local Outputs on these devices and on no others. `send` gets a graph for it when
@@ -191,7 +232,7 @@ impl Wiring {
         self.sends
             .retain(|it| self.devices.iter().any(|device| device.sink == it.sink));
         let has_closed = self.sends.len() < count;
-        if self.play_outputs(|_| true) || has_closed {
+        if self.play_outputs() || has_closed {
             send(self.graph());
         }
     }
@@ -214,15 +255,16 @@ impl Wiring {
         self.outputs.append(&mut before);
     }
 
-    /// Has every device play what goes into its Local Outputs, from the ports that are here and that
-    /// `stays` has. The rest goes silent. Returns whether there has to be a new graph for it.
-    fn play_outputs(&mut self, stays: impl Fn(&Endpoint) -> bool) -> bool {
+    /// Has every device play what goes into its Local Outputs, from the ports that are here and stay.
+    /// The rest goes silent. Returns whether there has to be a new graph for it.
+    fn play_outputs(&mut self) -> bool {
         let mut wanted: Vec<(usize, &Endpoint, f32)> = Vec::new();
         for device in &self.devices {
             for (window, volume) in &device.windows {
                 let output = self.outputs.iter().find(|(other, _)| other == window);
                 let from = output.into_iter().flat_map(|(_, from)| from);
-                for port in from.filter(|port| self.has_output(port) && stays(port)) {
+                let stays = |port: &&Endpoint| !self.leaving.contains(&port.node);
+                for port in from.filter(|port| self.has_output(port)).filter(stays) {
                     let mut others = wanted.iter_mut();
                     match others.find(|(sink, other, _)| (*sink, *other) == (device.sink, port)) {
                         Some((_, _, sum)) => *sum += volume,
@@ -351,8 +393,8 @@ impl Wiring {
         }
     }
 
-    /// Fades out what isn't wanted any more, and waits for it.
-    fn silence_what_leaves(&mut self, wanted: &Wanted<'_>, send: &mut impl FnMut(Graph)) {
+    /// Has what isn't wanted any more fade out from the next graph on. Returns the players of that.
+    fn silence_what_leaves(&mut self, wanted: &Wanted<'_>) -> Vec<EnginePlayer> {
         let players = self.players.iter();
         let leaving: Vec<EnginePlayer> = players
             .filter(|player| !wanted.has_player(player))
@@ -361,6 +403,14 @@ impl Wiring {
         for left in &leaving {
             left.player.close();
         }
+        let buses = self.buses.named().iter().cloned();
+        let buses = buses.map(|name| NodeId::Host(HostNode::Bus(name)));
+        let utilities = self.utilities.iter();
+        let utilities = utilities.map(|(id, _)| NodeId::Utility(id.clone()));
+        let modules = leaving.iter();
+        let modules = modules.map(|player| NodeId::Module(player.instance.clone()));
+        let nodes = buses.chain(utilities).chain(modules);
+        self.leaving = nodes.filter(|node| !wanted.keeps_output_of(node)).collect();
         for connection in &mut self.connections {
             let edge = &connection.edge;
             // A player that leaves goes silent by itself. What goes into a node that leaves stays,
@@ -369,19 +419,13 @@ impl Wiring {
                 && wanted.keeps(&edge.to.node)
                 && !leaving.iter().any(|player| player.has_output(&edge.from));
         }
-        let graph = self.graph();
-        let fades = graph.fades();
-        send(graph);
-        let deadline = Instant::now() + CLOSE_LIMIT;
-        let is_silent = || fades.are_over() && leaving.iter().all(|left| left.player.is_closed());
-        while !is_silent() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
+        leaving
     }
 
     fn remove_what_leaves(&mut self, wanted: &Wanted<'_>) {
+        let leaving = mem::take(&mut self.leaving);
+        self.sends.retain(|it| !leaving.contains(&it.from.node));
         self.connections.retain(|it| wanted.has_connection(it));
-        self.sends.retain(|it| wanted.keeps_output(&it.from));
         self.players.retain(|it| wanted.has_player(it));
         self.utilities.retain(|(id, _)| wanted.keeps_utility(id));
         for name in self.buses.named().to_vec() {
@@ -405,7 +449,7 @@ impl Wiring {
         self.taps.iter().map(|(tap_id, _)| *tap_id).collect()
     }
 
-    pub(crate) fn graph(&self) -> Graph {
+    pub(crate) fn graph(&mut self) -> Graph {
         let mut builder = GraphBuilder::new();
         let buses = self.buses.add_to(&mut builder);
         let players: Vec<graph::NodeId> = self
@@ -460,8 +504,10 @@ impl Wiring {
         for (_, tap) in &self.taps {
             builder.tap(buses.master.output, tap);
         }
-        builder
+        let graph = builder
             .compile(buses.master.output)
-            .expect("the routing has no loop, and every tap and every node is there once")
+            .expect("the routing has no loop, and every tap and every node is there once");
+        self.fades = Some(graph.fades());
+        graph
     }
 }

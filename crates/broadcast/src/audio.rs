@@ -440,6 +440,7 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
     use streamline_audio::engine::Clock;
+    #[cfg(debug_assertions)]
     use streamline_audio::graph::Node;
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_audio::{Block, SILENCE};
@@ -1086,23 +1087,23 @@ mod tests {
         assert_eq!(last[1], SILENCE[1]);
     }
 
-    struct DropFlag(Arc<AtomicBool>);
-
-    impl Node for DropFlag {
-        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
-            *output = SILENCE;
-        }
-    }
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     #[test]
     #[cfg(debug_assertions)]
     fn a_graph_that_was_replaced_is_freed_also_while_a_device_opens() {
+        struct DropFlag(Arc<AtomicBool>);
+
+        impl Node for DropFlag {
+            fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+                *output = SILENCE;
+            }
+        }
+
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         let host = host();
         let devices = TestDevices::new(&["speakers"]);
         let audio_engine = devices.engine(&host.store, &host.toasts);

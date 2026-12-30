@@ -280,14 +280,14 @@ describe('the modules in the app', () => {
 		const message =
 			'If you turn the Local Output off, this computer goes silent. The stream goes on.';
 		const before = await places();
-		// The null backend has no device to open.
-		await app.inspect.call('open_fake_device', { id: 'speakers' });
 		assert.equal(await setEnabled(LOCAL_OUTPUT, false), true, 'it has no window, so it is silent');
 		await setEnabled(LOCAL_OUTPUT, true);
 		const { id } = await rpc<{ id: string }>('layout_add_instance', {
 			moduleId: LOCAL_OUTPUT,
 			place: { x: 16, y: 16, width: 420, height: 240 }
 		});
+		// The null backend has no device to open.
+		await app.inspect.call('open_fake_device', { id: 'speakers' });
 
 		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
 

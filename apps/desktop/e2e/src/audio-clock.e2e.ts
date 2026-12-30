@@ -132,7 +132,7 @@ describe('the audio clock in Settings', { skip: !hasSoundServer }, () => {
 				SHELL_TIMEOUT_MS
 			);
 			await ignoreFocusLossOfTheSystem(app);
-			assert.equal((await readStats(app.inspect)).engine.outputDevice, OUTPUT_ID);
+			assert.deepEqual((await readStats(app.inspect)).engine.outputDevices, [OUTPUT_ID]);
 		},
 		{ timeout: 120_000 }
 	);

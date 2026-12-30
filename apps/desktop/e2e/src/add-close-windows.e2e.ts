@@ -223,10 +223,10 @@ describe('adding and closing module windows in the app', () => {
 		return isRecord(deck) && isRecord(deck.state) ? deck.state : undefined;
 	};
 
-	/** Whether this computer plays what the decks play, which the null backend counts too. */
+	/** Whether there is a Local Output, which plays here on a computer that has a device. */
 	const playsHere = async () => {
-		const { engine } = await app.inspect.call<{ engine: { outputEnabled: boolean } }>('stats');
-		return engine.outputEnabled;
+		const { engine } = await app.inspect.call<{ engine: { outputWindows: string[] } }>('stats');
+		return engine.outputWindows.length > 0;
 	};
 
 	const clickClose = (id: string) =>

@@ -16,7 +16,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::support::{SILENT_AAC_FRAME, SilentAac, Stream, mp3_codec, shoutcast_config, title};
+use crate::support::{
+    SILENT_AAC_FRAME, SilentAac, Stream, mp3_codec, one_title, shoutcast_config, title,
+    word_of_this_run,
+};
 
 /// The stream that `dev/shoutcast.conf` limits to 64 kbps.
 const LIMITED_STREAM: u32 = 64;
@@ -112,9 +115,11 @@ async fn listeners_hear_mp3_and_see_the_station() {
         ..source_config(&shoutcast, Some(101))
     };
 
-    let stream = Stream::start(shoutcast_config, mp3_codec());
+    let title = format!("Someone - {}", word_of_this_run());
+    let stream = Stream::start(shoutcast_config, mp3_codec(), one_title(&title));
 
     stream.until(StreamState::Live, 1).await;
+    wait_for_stat(&shoutcast, 101, "SONGTITLE", &title).await;
     wait_for_stat(&shoutcast, 101, "SAMPLERATE", "48000").await;
     let (head, audio) = listen(&shoutcast, 101, 8_000).await;
     assert!(head.contains("content-type:audio/mpeg"), "{head}");
@@ -144,8 +149,10 @@ async fn listeners_hear_aac() {
         ..source_config(&shoutcast, Some(102))
     };
 
-    let _stream = Stream::start(shoutcast_config, SilentAac::default());
+    let title = format!("Someone - {}", word_of_this_run());
+    let _stream = Stream::start(shoutcast_config, SilentAac::default(), one_title(&title));
 
+    wait_for_stat(&shoutcast, 102, "SONGTITLE", &title).await;
     wait_for_stat(&shoutcast, 102, "SAMPLERATE", "44100").await;
     let (head, audio) = listen(&shoutcast, 102, 8_000).await;
     assert!(head.contains("content-type:audio/aacp"), "{head}");
@@ -160,14 +167,13 @@ async fn a_source_without_a_stream_number_is_on_stream_1() {
     };
     let shoutcast_config = source_config(&shoutcast, None);
 
-    let _stream = Stream::start(shoutcast_config.clone(), mp3_codec());
+    let _stream = Stream::start(
+        shoutcast_config,
+        mp3_codec(),
+        one_title("Someone - On Stream One"),
+    );
 
     wait_for_stat(&shoutcast, 1, "STREAMSTATUS", "1").await;
-    let (_titles, mut receiver) = watch::channel(title("Someone - On Stream One"));
-    let _sending =
-        tokio::spawn(
-            async move { send_titles_to_shoutcast(&shoutcast_config, &mut receiver).await },
-        );
     wait_for_stat(&shoutcast, 1, "SONGTITLE", "Someone - On Stream One").await;
 }
 
@@ -233,19 +239,15 @@ async fn two_streams_on_one_server_have_titles_of_their_own() {
         (106, "Someone Else - #1?"),
     ] {
         let shoutcast_config = source_config(&shoutcast, Some(stream_id));
-        let stream = Stream::start(shoutcast_config.clone(), mp3_codec());
-        stream.until(StreamState::Live, 1).await;
-        let (titles, mut receiver) = watch::channel(title(&text.replace("&amp;", "&")));
-        let sending = tokio::spawn(async move {
-            send_titles_to_shoutcast(&shoutcast_config, &mut receiver).await
-        });
-        streams.push((stream_id, text, stream, titles, sending));
+        let (titles, receiver) = watch::channel(title(&text.replace("&amp;", "&")));
+        let stream = Stream::start(shoutcast_config, mp3_codec(), receiver);
+        streams.push((stream_id, text, titles, stream));
     }
 
     for (stream_id, text, ..) in &streams {
         wait_for_stat(&shoutcast, *stream_id, "SONGTITLE", text).await;
     }
-    let (.., titles, _) = &streams[0];
+    let (_, _, titles, _) = &streams[0];
     titles.send(title("Tom - Another One")).unwrap();
     wait_for_stat(&shoutcast, 105, "SONGTITLE", "Tom - Another One").await;
     assert_eq!(
@@ -275,8 +277,12 @@ async fn a_source_that_the_server_kicks_comes_back() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
-    let stream = Stream::start(source_config(&shoutcast, Some(108)), mp3_codec());
+    let [before, after] =
+        ["Before", "After"].map(|word| format!("{word} - {}", word_of_this_run()));
+    let (titles, receiver) = watch::channel(title(&before));
+    let stream = Stream::start(source_config(&shoutcast, Some(108)), mp3_codec(), receiver);
     stream.until(StreamState::Live, 1).await;
+    wait_for_stat(&shoutcast, 108, "SONGTITLE", &before).await;
     wait_for_stat(&shoutcast, 108, "SAMPLERATE", "48000").await;
 
     let kick = format!(
@@ -288,7 +294,10 @@ async fn a_source_that_the_server_kicks_comes_back() {
         .read_to_end(&mut Vec::new())
         .await;
 
+    stream.until(StreamState::Reconnecting, 1).await;
+    titles.send(title(&after)).unwrap();
     stream.until(StreamState::Live, 2).await;
+    wait_for_stat(&shoutcast, 108, "SONGTITLE", &after).await;
     listen(&shoutcast, 108, 8_000).await;
     assert!(matches!(
         stream.statuses().last().unwrap().last_error,

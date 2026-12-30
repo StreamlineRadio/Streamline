@@ -195,3 +195,5 @@ Has a title for the listeners. Every Deck window shows this too, under the same 
 | `isPlaying`     | boolean          | Whether it can be heard now. A paused deck keeps its `nowPlaying`.                                  |
 | `lastStartedAt` | number or `null` | When it last started, in milliseconds since 1970. The one that started last is the newest.          |
 | `sendMetadata`  | boolean          | Whether the title may go to the listeners. A Deck always says `true`, it has no setting for it yet. |
+
+The listeners of every stream see the title of one source at a time: of those with both `isPlaying` and `sendMetadata`, the one that started last. When that one stops, the title of the one that still plays comes back. When nothing plays, the last title stays. A title that changes while it plays goes out too, but never more than one every 3 seconds.

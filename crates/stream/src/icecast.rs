@@ -140,7 +140,7 @@ async fn handshake(
 /// The right to do a TLS handshake. Dropping it lets the next one start.
 pub(crate) type Turn = OwnedMutexGuard<()>;
 
-/// The TLS handshakes of one stream, or of one run of title updates.
+/// The TLS handshakes of one stream, or of its title updates.
 pub(crate) struct TlsHandshakes<'a> {
     extra_roots: &'a [Vec<u8>],
     /// Held by the handshake that runs, until its thread is done. A certificate check that
@@ -171,6 +171,17 @@ impl<'a> TlsHandshakes<'a> {
         Self {
             verifier: Some(verifier),
             ..Self::trusting(&[])
+        }
+    }
+
+    /// The same checks, that these don't wait for. A title whose check hangs doesn't hold up the
+    /// stream.
+    pub(crate) fn of_the_titles(&self) -> Self {
+        Self {
+            extra_roots: self.extra_roots,
+            in_flight: Arc::default(),
+            #[cfg(test)]
+            verifier: self.verifier.clone(),
         }
     }
 

@@ -1,10 +1,9 @@
 //! Titles of Opus and Ogg Vorbis on the Icecast test server.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use streamline_encode::{Codec, Encoder, INPUT_SAMPLE_RATE, OpusCodec, StreamTags, VorbisCodec};
-use streamline_stream::{IcecastClient, StreamError, send_titles_in_stream};
+use streamline_stream::{StreamError, stream_with_reconnect};
 use streamline_test_servers::Icecast;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -26,7 +25,7 @@ fn song(title: &str) -> StreamTags {
 /// An encoder on the test server that gets its titles from a channel, as an MP3 stream does.
 struct Station {
     titles: watch::Sender<StreamTags>,
-    sending: JoinHandle<()>,
+    _encoder: Encoder,
     streaming: JoinHandle<StreamError>,
     mount: String,
 }
@@ -36,20 +35,17 @@ impl Station {
     async fn start(icecast: &Icecast, name: &str, codec: Box<dyn Codec>) -> (Station, Program) {
         let mount = mount(name);
         let (encoder, writer, mut reader) = Encoder::start(codec, |_| {}).unwrap();
-        let encoder = Arc::new(encoder);
-        let (titles, mut receiver) = watch::channel(song("First"));
-        let sending =
-            tokio::spawn(async move { send_titles_in_stream(&encoder, &mut receiver).await });
-        let mut client = IcecastClient::connect(&ogg_config(icecast, &mount))
-            .await
-            .unwrap();
-        let streaming = tokio::spawn(async move { client.send_from(&mut reader).await });
+        let (titles, receiver) = watch::channel(song("First"));
+        let icecast_config = ogg_config(icecast, &mount);
+        let streaming = tokio::spawn(async move {
+            stream_with_reconnect(&icecast_config, &mut reader, &receiver, |_| {}).await
+        });
         let mut program = Program::new(writer);
         program.play(4, 2).await;
         wait_for_mount(icecast, &mount, true).await;
         let station = Station {
             titles,
-            sending,
+            _encoder: encoder,
             streaming,
             mount,
         };
@@ -57,9 +53,6 @@ impl Station {
     }
 
     async fn stop(self, icecast: &Icecast) {
-        assert!(!self.sending.is_finished());
-        drop(self.titles);
-        self.sending.await.unwrap();
         hang_up(icecast, &self.mount, self.streaming).await;
     }
 }

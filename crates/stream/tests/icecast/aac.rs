@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use streamline_encode::{AAC_CONTENT_TYPE, AacCodec, AacProgram, Encoder};
-use streamline_stream::{IcecastConfig, StreamState, send_titles, stream_with_reconnect};
+use streamline_stream::{IcecastConfig, StreamState, stream_with_reconnect};
 use streamline_test_ffmpeg::split_frames;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -49,8 +49,9 @@ async fn an_aac_stream_plays_with_its_title_and_goes_on_after_an_outage() {
     let (encoder, writer, mut reader) = Encoder::start(Box::new(codec), |_| {}).unwrap();
     let playing = Program::new(writer).play_on();
     let (state, mut states) = watch::channel(StreamState::Connecting);
+    let (titles, receiver) = watch::channel(title("Test Artist - Title"));
     let streaming = tokio::spawn(async move {
-        stream_with_reconnect(&icecast_config, &mut reader, |status| {
+        stream_with_reconnect(&icecast_config, &mut reader, &receiver, |status| {
             state.send_replace(status.state);
         })
         .await
@@ -63,16 +64,8 @@ async fn an_aac_stream_plays_with_its_title_and_goes_on_after_an_outage() {
         mounts.contains(&(mount.clone(), "audio/aac".to_owned())),
         "{mounts:?}"
     );
-    let title_config = source_config(&icecast, &mount);
-    let (_titles, mut receiver) = watch::channel(title("Test Artist - Title"));
-    let titling = tokio::spawn(async move { send_titles(&title_config, &mut receiver).await });
-    wait_for_title(
-        &icecast,
-        &mount,
-        "Test Artist - Title",
-        Duration::from_secs(5),
-    )
-    .await;
+    let limit = Duration::from_secs(15);
+    wait_for_title(&icecast, &mount, "Test Artist - Title", limit).await;
     let listener = Listener::join(icecast.port, &mount).await;
     assert!(
         listener.head.contains("Content-Type: audio/aac\r\n"),
@@ -87,10 +80,12 @@ async fn an_aac_stream_plays_with_its_title_and_goes_on_after_an_outage() {
         .wait_for(|state| *state == StreamState::Reconnecting)
         .await
         .unwrap();
+    titles.send(title("Test Artist - Next")).unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     relay.restore();
     states.wait_for(is_live).await.unwrap();
     wait_for_mount(&icecast, &mount, true).await;
+    wait_for_title(&icecast, &mount, "Test Artist - Next", limit).await;
     let listener = Listener::join(icecast.port, &mount).await;
     let heard = listener.listen(Duration::from_secs(2)).await;
     assert!(heard_frames(&heard) > FRAMES_PER_SECOND);
@@ -106,7 +101,6 @@ async fn an_aac_stream_plays_with_its_title_and_goes_on_after_an_outage() {
         assert!(split_frames(body).0.len() > 2 * FRAMES_PER_SECOND);
     }
 
-    titling.abort();
     playing.abort();
     streaming.abort();
     let _ = streaming.await;

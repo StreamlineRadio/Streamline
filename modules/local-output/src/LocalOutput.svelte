@@ -34,6 +34,7 @@
 	 */
 	let held = $state.raw<Pick<Props, 'output' | 'devices'> | null>(null);
 	let popupTookFocus = false;
+	let selectElement: HTMLSelectElement;
 	const list = $derived(held ?? { output, devices });
 
 	const deviceLabel = $derived(list.output?.deviceName ?? list.output?.deviceId ?? '');
@@ -82,6 +83,14 @@
 		if (document.hasFocus()) release();
 	}
 
+	/**
+	 * Chromium leaves the focus where it is, and says nothing of a click that closes the popup. The
+	 * page hears of the mouse again after that.
+	 */
+	function releaseClosed() {
+		if (held && CSS.supports('selector(:open)') && !selectElement.matches(':open')) release();
+	}
+
 	function pick(select: HTMLSelectElement) {
 		onpick(select.value).catch(() => {
 			select.value = selected;
@@ -95,16 +104,20 @@
 	onfocus={() => {
 		if (popupTookFocus) release();
 	}}
+	onpointermove={releaseClosed}
 />
 
 <div class="flex h-full flex-col gap-2 overflow-y-auto p-3" data-local-output>
 	<label class="flex flex-col gap-1">
 		<span class="form-field-label">{m.local_output_device()}</span>
 		<select
+			bind:this={selectElement}
 			class="form-input truncate"
 			value={selected}
 			disabled={!list.output || (list.devices.length === 0 && list.output.status !== 'open')}
-			onmousedown={hold}
+			onmousedown={(event) => {
+				if (event.button === 0) hold();
+			}}
 			onkeydown={hold}
 			onkeyup={releaseWithoutPopup}
 			onblur={releaseWithoutPopup}

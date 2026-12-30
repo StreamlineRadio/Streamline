@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import LocalOutput from './LocalOutput.svelte';
@@ -126,6 +126,8 @@ describe('LocalOutput', () => {
 		const monitor = { id: 'pipewire:monitor', name: 'Monitor', isDefault: false };
 		const shownAtFirst = ['Speakers (default)', 'Headphones', 'Monitor'];
 
+		afterEach(() => vi.unstubAllGlobals());
+
 		/** WebKit gives the focus of the window to the popup. */
 		const popupOpens = async () => {
 			await fireEvent.mouseDown(select());
@@ -179,6 +181,46 @@ describe('LocalOutput', () => {
 			screen.getByRole('slider').focus();
 			await tick();
 			expect(optionLabels()).toEqual(shownAtFirst);
+		});
+
+		it('is let go when a click closes its popup, which Chromium tells nothing of', async () => {
+			vi.stubGlobal('CSS', { supports: () => true });
+			const { rerender } = renderOutput(open);
+			await fireEvent.mouseDown(select());
+			await rerender({ devices: [speakers] });
+			let isOpen = true;
+			const list = select();
+			const matches = list.matches.bind(list);
+			vi.spyOn(list, 'matches').mockImplementation((selector: string) =>
+				selector === ':open' ? isOpen : matches(selector)
+			);
+
+			await fireEvent.pointerMove(window);
+			expect(optionLabels()).toEqual(['Speakers (default)', 'Headphones']);
+
+			isOpen = false;
+			await fireEvent.pointerMove(window);
+			expect(optionLabels()).toEqual(['Headphones', 'Speakers (default)']);
+		});
+
+		it('stays held when the mouse moves in an engine that does not know :open', async () => {
+			vi.stubGlobal('CSS', { supports: () => false });
+			const { rerender } = renderOutput(open);
+			await fireEvent.mouseDown(select());
+			await rerender({ devices: [speakers] });
+
+			await fireEvent.pointerMove(window);
+
+			expect(optionLabels()).toEqual(['Speakers (default)', 'Headphones']);
+		});
+
+		it('is not held by a right click, which opens no popup', async () => {
+			const { rerender } = renderOutput(open);
+			await fireEvent.mouseDown(select(), { button: 2 });
+
+			await rerender({ devices: [speakers] });
+
+			expect(optionLabels()).toEqual(['Headphones', 'Speakers (default)']);
 		});
 
 		it('is held when the click also gave the window its focus', async () => {

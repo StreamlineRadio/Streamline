@@ -634,8 +634,8 @@ pub(crate) mod tests {
     fn a_host_that_never_answers_holds_up_no_window_no_volume_and_no_other_host() {
         let devices = TestDevices::new(&["speakers", CARD]);
         let app = Fixture::on(&devices);
-        let waiting = app.add_window(LOCAL_OUTPUT_MODULE_ID);
-        let output = app.add_window(LOCAL_OUTPUT_MODULE_ID);
+        let [playing, waiting, output] = [(); 3].map(|()| app.add_window(LOCAL_OUTPUT_MODULE_ID));
+        app.remove_window(&playing);
         devices.hang(AudioHost::PipeWire, true);
         let audio_engine = Arc::clone(app.host.audio_engine.as_deref().unwrap());
         let speakers = devices.id("speakers");

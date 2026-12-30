@@ -6,8 +6,9 @@
 //! others and the encoders alone.
 //!
 //! The first window of the layout that the app starts with or switches to plays on the default device
-//! of the audio host until the user picks one. Any other window plays on nothing until then, also when
-//! it becomes the first one later: no sound starts or gets louder that nobody asked for.
+//! of the audio host until the user picks one, and so does one that the user adds to a layout without
+//! any. Any other window plays on nothing until then, also when it becomes the first one later: no
+//! sound starts or gets louder that nobody asked for.
 //!
 //! An audio host can take seconds to answer, and one that hangs never does. Its devices are found,
 //! opened and closed on a thread of its own (see `Lane`), which never holds the desk meanwhile. So
@@ -143,9 +144,8 @@ struct Desk {
     has_stopped: bool,
     /// The host that the outputs were last asked to play on.
     host: AudioHost,
-    /// The layout that there was at the last `follow`, also while the module is off. The outer one is
-    /// `None` before the first.
-    layout_id: Option<Option<String>>,
+    /// The one of the last `follow`, also while the module is off.
+    layout: Option<OutputLayout>,
     /// The window that plays on the default device until the user picks one in it. It stays the one
     /// when it closes, so that it can come back.
     default_window: Option<String>,
@@ -271,7 +271,7 @@ impl Outputs {
             desk: Mutex::new(Desk {
                 has_stopped: false,
                 host,
-                layout_id: None,
+                layout: None,
                 default_window: None,
                 windows: Vec::new(),
                 streams: Vec::new(),
@@ -292,7 +292,7 @@ impl Outputs {
         if desk.has_stopped {
             return;
         }
-        if desk.is_switch_to(layout.as_ref()) {
+        if desk.see_layout(layout.as_ref()) {
             desk.handover_until = Some(Instant::now() + HANDOVER_LIMIT);
         }
         let layout = layout.filter(|_| is_on);
@@ -848,26 +848,22 @@ impl Outputs {
 }
 
 impl Desk {
-    /// Whether the app starts with this layout or switches to it. Then its first window is the one that
-    /// plays on the default device. A window that becomes the first one later isn't, and neither is one
-    /// that the user adds.
-    fn is_switch_to(&mut self, layout: Option<&OutputLayout>) -> bool {
-        let layout_id = layout.map(|layout| layout.id.clone());
-        let is_switch = match &self.layout_id {
-            None => true,
-            // The first window that the user adds makes a layout when there is none.
-            Some(None) => false,
-            Some(previous) => layout_id.is_some() && *previous != layout_id,
-        };
-        self.layout_id = Some(layout_id);
+    /// Takes the layout that there is now. Its first window plays on the default device when the app
+    /// starts with the layout or switches to it, or when the layout had no window until now. A window
+    /// that becomes the first one in another way doesn't. Returns whether the layout is another one.
+    fn see_layout(&mut self, layout: Option<&OutputLayout>) -> bool {
+        let previous = mem::replace(&mut self.layout, layout.cloned());
+        let previous_id = previous.as_ref().map(|layout| &layout.id);
+        let is_another = layout.is_some_and(|layout| previous_id != Some(&layout.id));
+        let had_no_window = previous.is_none_or(|layout| layout.windows.is_empty());
         let first = layout.and_then(|layout| layout.windows.first());
-        if is_switch
+        if (is_another || had_no_window)
             && let Some(first) = first
             && self.index_of(&first.id).is_err()
         {
             self.default_window = Some(first.id.clone());
         }
-        is_switch
+        is_another
     }
 
     fn index_of(&self, window_id: &str) -> Result<usize, OutputError> {
@@ -1723,19 +1719,24 @@ mod tests {
         }
 
         #[test]
-        fn a_window_that_the_user_adds_waits_for_a_pick_also_when_it_is_the_only_one() {
-            let with_a_layout = studio(&["speakers"]);
-            with_a_layout.follow(&[]);
-            let without_a_layout = studio(&["speakers"]);
-            without_a_layout.outputs.follow(None, true);
+        fn a_window_that_the_user_adds_plays_when_there_is_no_other_and_waits_next_to_another() {
+            for has_a_layout in [true, false] {
+                let studio = studio(&["speakers"]);
+                let without_windows = studio.layout("main", &[]).filter(|_| has_a_layout);
+                studio.outputs.follow(without_windows, true);
 
-            for studio in [with_a_layout, without_a_layout] {
                 studio.follow(&[("a", None)]);
-
+                assert_eq!(studio.device_of("a"), Some("speakers"));
+                studio.follow(&[("a", None), ("b", None)]);
+                assert_eq!(studio.status("b"), "none");
+                assert_eq!(studio.gain(), 1.0);
+                studio.follow(&[("b", None)]);
+                assert_eq!(studio.open(), Vec::<&str>::new(), "a close starts nothing");
+                studio.follow(&[("b", None), ("c", None)]);
                 assert_eq!(studio.open(), Vec::<&str>::new());
-                assert_eq!(studio.status("a"), "none");
-                studio.pick("a", "speakers").unwrap();
-                assert_eq!(studio.open(), ["speakers"]);
+                studio.follow(&[]);
+                studio.follow(&[("d", None)]);
+                assert_eq!(studio.device_of("d"), Some("speakers"));
             }
         }
 

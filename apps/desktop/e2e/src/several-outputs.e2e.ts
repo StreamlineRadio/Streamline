@@ -258,27 +258,42 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 		assert.equal(outputs.length, 1);
 	});
 
-	it('that wait for a device stay silent when the one that plays closes', async () => {
+	/** Adds a window with the defaults of a new one, and shows it. */
+	const addOutput = async (): Promise<string> => {
 		const added = await rpc('layout_add_instance', {
 			moduleId: 'streamline.local-output',
 			place: { x: 460, y: 40, width: 420, height: 160 }
 		});
 		assert.ok(isRecord(added) && typeof added.id === 'string');
+		const { id } = added;
 		await app.ui.reload();
-		await waitUntil(
-			'the new window',
-			async () => (await windowView(added.id as string)).status,
-			SHELL_TIMEOUT_MS
-		);
+		await waitUntil('the new window', () => windowView(id), SHELL_TIMEOUT_MS);
+		return id;
+	};
+
+	it('that wait for a device stay silent when the one that plays closes', async () => {
+		const waiting = await addOutput();
 
 		await closeOnlyWindowOn(OUTPUT_NAME, FIRST);
 
 		await waitForOpenDevices();
 		await sleep(OPEN_MS);
 		assert.deepEqual(await openDevices(), []);
-		await waitForView(added.id, {
+		await waitForView(waiting, {
 			picked: 'No output device',
 			status: 'Pick a device to play on. The stream keeps going.'
+		});
+		await rpc('layout_remove_instance', { instanceId: waiting });
+	});
+
+	it('play on the default device when there was no window before', async () => {
+		const added = await addOutput();
+
+		await waitForOpenDevices(SPEAKERS_ID);
+		await waitForView(added, {
+			picked: `${OUTPUT_NAME} (default)`,
+			status: '',
+			volume: '0.0 dB'
 		});
 	});
 });

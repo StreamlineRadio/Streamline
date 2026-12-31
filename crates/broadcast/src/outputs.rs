@@ -974,6 +974,13 @@ impl Outputs {
         true
     }
 
+    /// What the app calls the device of this window, also while that is missing.
+    pub fn device_name(&self, window_id: &str) -> Option<String> {
+        let desk = self.lock();
+        let index = desk.index_of(window_id).ok()?;
+        desk.windows[index].output.device_name().map(str::to_owned)
+    }
+
     /// Closes every device, for good. It waits for that, but not for an audio host that hangs.
     pub(crate) fn stop(self: &Arc<Self>) {
         let mut desk = self.lock();
@@ -1715,6 +1722,7 @@ mod tests {
         use streamline_audio::parameter::ParameterHandle;
         use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
         use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS};
+        use streamline_core::device_names::Direction;
 
         use super::*;
         use crate::test_devices::{CARD, TestDevices};
@@ -2049,7 +2057,8 @@ mod tests {
                     .change(name, |device| device.is_there = false);
             }
             let known = studio.devices.id("headphones");
-            studio.outputs.engine.device_names.see(&known, "Headphones");
+            let device_names = &studio.outputs.engine.device_names;
+            device_names.see(Direction::Output, &known, "Headphones");
             let windows = [("a", Some("headphones")), ("b", Some("monitor"))];
 
             studio.follow(&windows);
@@ -2070,6 +2079,34 @@ mod tests {
             );
             assert_eq!(studio.device_of("b"), Some("monitor"));
             assert_eq!(studio.device_name_in("b"), name);
+        }
+
+        #[test]
+        fn windows_on_devices_with_the_same_name_tell_them_apart_also_when_one_is_gone() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            let ids = ["speakers", "headphones"].map(|name| studio.devices.id(name));
+            let device_names = Arc::clone(&studio.outputs.engine.device_names);
+            let list = |ids: &[String]| {
+                let listed = ids.iter().map(|id| (id.as_str(), "USB Audio"));
+                device_names.list(Direction::Output, listed);
+            };
+            list(&ids);
+            studio.follow(&[("a", Some("speakers")), ("b", Some("headphones"))]);
+            let names = ["a", "b"].map(|window_id| studio.device_name_in(window_id));
+            assert_eq!(names, ["USB Audio", "USB Audio (2)"]);
+
+            studio.unplug("speakers");
+            list(&ids[1..]);
+            studio.wait(1);
+            assert_eq!(studio.status("a"), "missing");
+            let names = ["a", "b"].map(|window_id| studio.device_name_in(window_id));
+            assert_eq!(names, ["USB Audio", "USB Audio (2)"]);
+            let of_window = |window_id| studio.outputs.device_name(window_id);
+            assert_eq!(of_window("b").as_deref(), Some("USB Audio (2)"));
+            assert_eq!(of_window("gone"), None);
+
+            studio.pick("a", "headphones").unwrap();
+            assert_eq!(studio.device_name_in("a"), "USB Audio (2)");
         }
 
         #[test]

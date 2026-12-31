@@ -884,7 +884,12 @@ pub(crate) mod tests {
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let runtime = Runtime::new().unwrap();
 
-        let device_watch = DeviceWatch::start(Backend::Null, AudioHost::Auto, host.store.clone());
+        let device_watch = DeviceWatch::start(
+            Backend::Null,
+            AudioHost::Auto,
+            host.store.clone(),
+            Arc::default(),
+        );
 
         follow_outputs(
             &audio_engine,

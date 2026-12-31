@@ -22,7 +22,7 @@ use streamline_audio::graph::GraphBuilder;
 use streamline_audio::input::{DeviceInput, FoundInput};
 use streamline_audio::input_port::{InputPort, Inputs};
 use streamline_audio::meters::meter_instance;
-use streamline_core::device_names::DeviceNames;
+use streamline_core::device_names::{DeviceNames, Direction};
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
@@ -273,8 +273,8 @@ impl Microphones {
 
     /// Has the device of the settings open, once its host answers. No device is open now.
     fn open(&self, desk: &mut Desk, microphone: &mut Microphone) {
-        let device_id = microphone.settings.device_id.as_deref();
-        microphone.device_name = device_id.and_then(|id| self.engine.device_names.get(id));
+        microphone.device_name = None;
+        microphone.follow_name(&self.engine.device_names);
         microphone.retry = None;
         microphone.toast = None;
         if self.backend == Backend::Null {
@@ -329,6 +329,7 @@ impl Microphones {
     pub(crate) fn check(self: &Arc<Self>, now: Instant) {
         let desk = &mut *self.lock();
         for mut microphone in mem::take(&mut desk.microphones) {
+            microphone.follow_name(&self.engine.device_names);
             match microphone.port.device() {
                 Some(device) if !device.is_lost() => {
                     if device.clock().frames_consumed() > 0 {
@@ -615,14 +616,22 @@ impl Microphone {
         self.retry = None;
         self.toast = None;
         if let Some(device) = self.port.device() {
-            self.device_name = Some(device.device_name().to_owned());
-            device_names.see(device.device_id(), device.device_name());
+            device_names.see(Direction::Input, device.device_id(), device.device_name());
             tracing::info!(
                 device = device.device_id(),
                 window_id = self.id,
                 "a microphone records"
             );
         }
+        self.follow_name(device_names);
+    }
+
+    /// Shows what the app calls the device now, or called the one that is missing.
+    fn follow_name(&mut self, device_names: &DeviceNames) {
+        let device_id = self.port.device().map(DeviceInput::device_id);
+        let device_id = device_id.or(self.settings.device_id.as_deref());
+        let name = device_id.and_then(|id| device_names.get(Direction::Input, id));
+        self.device_name = name.or(self.device_name.take());
     }
 
     /// The device that is open gives nothing.
@@ -633,12 +642,13 @@ impl Microphone {
         self.status = Status::Missing;
         let device = self.port.device().map(DeviceInput::device_name);
         let device = device.unwrap_or_default().to_owned();
+        // It can go before it recorded anything, and then the app may not know its name yet.
+        let device = self.device_name.get_or_insert(device).clone();
         tracing::warn!(
             device,
             window_id = self.id,
             "the device of a microphone is missing"
         );
-        self.device_name = Some(device.clone());
         let toast = Toast::warning("input_device_missing").param("device", device);
         self.toast = Some(toasts.hold(toast));
     }
@@ -1032,6 +1042,26 @@ mod tests {
         assert_eq!(studio.state("mic")["deviceName"], name);
         assert_eq!(studio.state("other")["status"], "missing");
         assert_eq!(studio.state("other")["deviceName"], Value::Null);
+    }
+
+    #[test]
+    fn a_microphone_that_shares_its_name_has_its_number_and_so_has_the_warning() {
+        let studio = studio();
+        let ids = ["desk", "headset"].map(|name| studio.devices.id(name));
+        let device_names = &studio.microphones().engine.device_names;
+        let listed = ids.iter().map(|id| (id.as_str(), "USB Audio"));
+        device_names.list(Direction::Input, listed);
+
+        studio.open(studio.picked("headset"));
+        let while_it_records = studio.state("mic")["deviceName"].clone();
+        studio.devices.stand_still("headset", true);
+        studio.wait_until("mic", "missing");
+        studio.devices.stand_still("headset", false);
+
+        assert_eq!(while_it_records, "USB Audio (2)");
+        assert_eq!(studio.state("mic")["deviceName"], "USB Audio (2)");
+        let toasts = open_toasts(&studio.store);
+        assert_eq!(toasts[0]["params"], json!({"device": "USB Audio (2)"}));
     }
 
     #[test]

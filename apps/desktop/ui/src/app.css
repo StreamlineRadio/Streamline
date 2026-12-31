@@ -26,6 +26,21 @@
 }
 
 /*
+ * A title that has yet to get its last part doesn't show, or it would seem to change right after its
+ * window opened. When that part takes long, as with a device that is slow to open, the rest shows.
+ */
+[data-title-pending] {
+	animation: 1s wait-for-title;
+}
+
+@keyframes wait-for-title {
+	from,
+	to {
+		visibility: hidden;
+	}
+}
+
+/*
  * WebKitGTK without compositing, as we run it (ADR 0004), paints its overlay scrollbars after all
  * else, so over any menu, dialog or window that lies on top. A scrollbar with a style of its own is
  * no overlay one: it takes room, and is painted with what it belongs to.

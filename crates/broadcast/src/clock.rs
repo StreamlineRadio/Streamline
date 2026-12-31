@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use streamline_audio::clock::ClockSource;
 use streamline_audio::clock::{ClockChoice, ClockDevice, ClockState};
 use streamline_audio::device_watch::Listed;
-use streamline_core::device_names::DeviceNames;
+use streamline_core::device_names::{DeviceNames, Direction};
 use streamline_core::settings::{AUTOMATIC_CLOCK, TIMER_CLOCK};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
@@ -147,10 +147,6 @@ impl ClockPicker {
         self.choice.choose(&clock);
 
         let offered = self.offer(open_devices, listed);
-        let picked = offered.iter().find(|device| device.id == self.setting);
-        if let Some(picked) = picked.filter(|device| device.is_plugged_in) {
-            self.device_names.see(&picked.id, &picked.name);
-        }
         if offered != self.offered {
             self.offered = offered;
             self.publish();
@@ -163,12 +159,19 @@ impl ClockPicker {
         listed: impl FnOnce(&str) -> Listed,
     ) -> Vec<OfferedDevice> {
         let is_there = |open: &ClockDevice| !open.clock.is_lost();
+        let picked = open_devices.iter().find(|open| open.id == self.setting);
+        if let Some(picked) = picked.filter(|open| is_there(open)) {
+            let direction = direction_of(picked.is_input);
+            self.device_names.see(direction, &picked.id, &picked.name);
+        }
         let mut offered: Vec<OfferedDevice> = open_devices
             .iter()
             .filter(|open| is_there(open) || open.id == self.setting)
             .map(|open| OfferedDevice {
                 id: open.id.clone(),
-                name: open.name.clone(),
+                name: self
+                    .name_of(&open.id, open.is_input)
+                    .unwrap_or_else(|| open.name.clone()),
                 is_input: open.is_input,
                 is_there: is_there(open),
                 is_plugged_in: is_there(open),
@@ -200,24 +203,35 @@ impl ClockPicker {
             .lost_at
             .is_none_or(|lost_at| listed.asked_at.is_some_and(|asked_at| asked_at > lost_at));
         let is_plugged_in = listed.device.is_some() && is_heard_since;
+        if let Some(device) = listed.device.as_ref().filter(|_| is_plugged_in) {
+            let direction = direction_of(device.is_input);
+            self.device_names
+                .see(direction, &self.setting, &device.name);
+        }
         let known = self.offered.iter().find(|known| known.id == self.setting);
         let (name, is_input) = match (listed.device, known) {
             (Some(device), _) => (device.name, device.is_input),
             (None, Some(known)) => (known.name.clone(), known.is_input),
             // It hasn't been there since the start of the app.
             (None, None) => {
-                let last_name = self.device_names.get(&self.setting);
-                (last_name.unwrap_or_else(|| self.setting.clone()), false)
+                let is_output = self.name_of(&self.setting, false).is_some();
+                let is_input = !is_output && self.name_of(&self.setting, true).is_some();
+                (self.setting.clone(), is_input)
             }
         };
         OfferedDevice {
             id: self.setting.clone(),
-            name,
+            name: self.name_of(&self.setting, is_input).unwrap_or(name),
             is_input,
             is_there: false,
             is_plugged_in,
             buffer_frames: None,
         }
+    }
+
+    /// What the app calls the device.
+    fn name_of(&self, device_id: &str, is_input: bool) -> Option<String> {
+        self.device_names.get(direction_of(is_input), device_id)
     }
 
     /// What paces the engine now, for dev-inspect's `stats` and the tests.
@@ -246,6 +260,14 @@ impl ClockPicker {
         self.store
             .publish(INSTANCE, INTERFACE, fields)
             .expect("the audio clock interface is registered with every field");
+    }
+}
+
+fn direction_of(is_input: bool) -> Direction {
+    if is_input {
+        Direction::Input
+    } else {
+        Direction::Output
     }
 }
 
@@ -575,7 +597,8 @@ mod tests {
     #[test]
     fn a_pick_that_is_missing_after_a_start_has_the_name_from_when_it_was_last_there() {
         let mut desk = Desk::new();
-        desk.picker.device_names.see("host:headset", "Headset");
+        let device_names = &desk.picker.device_names;
+        device_names.see(Direction::Output, "host:headset", "Headset");
 
         desk.pick("host:headset");
 
@@ -600,9 +623,49 @@ mod tests {
         desk.hears(Some("Headset"), Duration::ZERO);
         desk.pick("host:headset");
 
-        let kept = |id| desk.picker.device_names.get(id);
+        let kept = |id| desk.picker.device_names.get(Direction::Output, id);
         assert_eq!(kept("host:headphones").as_deref(), Some("headphones"));
         assert_eq!(kept("host:headset").as_deref(), Some("Headset"));
+    }
+
+    /// The names are the same as in the list of a Local Output, which numbers no input with an output.
+    #[test]
+    fn devices_with_the_same_name_have_the_number_that_they_have_everywhere() {
+        let mut desk = Desk::new();
+        for open in &mut desk.open {
+            open.name = "USB Audio".to_owned();
+        }
+        let names = &desk.picker.device_names;
+        let outputs = ["host:headphones", "host:speakers"].map(|id| (id, "USB Audio"));
+        names.list(Direction::Output, outputs);
+        names.list(Direction::Input, [("host:microphone", "USB Audio")]);
+
+        desk.follow();
+        let while_open = desk.is_there();
+        desk.pick("host:speakers");
+        desk.open.remove(0);
+        desk.follow();
+        let picked = desk.offered()[2].clone();
+
+        assert_eq!(
+            while_open,
+            there(&["USB Audio (2)", "USB Audio", "USB Audio"])
+        );
+        assert_eq!(picked["id"], "host:speakers");
+        assert_eq!(picked["name"], "USB Audio (2)");
+        assert_eq!(picked["isThere"], false);
+    }
+
+    #[test]
+    fn a_picked_input_that_is_missing_after_a_start_is_still_an_input() {
+        let mut desk = Desk::new();
+        let device_names = &desk.picker.device_names;
+        device_names.see(Direction::Input, "host:desk", "USB Audio");
+
+        desk.pick("host:desk");
+
+        assert_eq!(desk.offered()[3]["name"], "USB Audio");
+        assert_eq!(desk.offered()[3]["isInput"], true);
     }
 
     #[test]

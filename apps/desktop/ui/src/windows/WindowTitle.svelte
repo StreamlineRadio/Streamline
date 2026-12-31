@@ -8,12 +8,15 @@
 	 */
 	let {
 		title,
+		isKnown,
 		name,
 		moduleName,
 		onrename
 	}: {
 		/** What the title bar shows: the name of the module, and that of the window when it has one. */
 		title: string;
+		/** Whether that is all of it. */
+		isKnown: boolean;
 		/** The name the user or the app gave the window. */
 		name: string;
 		/** What a window without a name is called. */
@@ -82,6 +85,11 @@
 			if (event.key === 'Enter' && event.repeat) event.preventDefault();
 		}}
 	>
-		<span class="cursor-text in-data-dragging:cursor-[inherit]">{title}</span>
+		<span
+			class="cursor-text in-data-dragging:cursor-[inherit]"
+			data-title-pending={isKnown ? undefined : ''}
+		>
+			{title}
+		</span>
 	</button>
 {/if}

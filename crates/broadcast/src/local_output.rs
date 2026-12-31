@@ -11,7 +11,7 @@ use specta::Type;
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::DeviceError;
 use streamline_audio::sink::SinkError;
-use streamline_core::device_names::DeviceNames;
+use streamline_core::device_names::{DeviceNames, Direction};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::Toast;
 
@@ -111,11 +111,10 @@ impl LocalOutput {
         local_output
     }
 
-    fn show(&mut self, status: Status, device_id: Option<&str>, device_name: Option<&str>) {
+    fn show(&mut self, status: Status, device_id: Option<&str>) {
         self.status = status;
         self.device_id = device_id.map(str::to_owned);
-        let known_name = || self.device_names.get(device_id?);
-        self.device_name = device_name.map(str::to_owned).or_else(known_name);
+        self.device_name = self.known_name();
         self.lost_while_open = false;
         self.toast = None;
         self.host_change_toast = None;
@@ -123,15 +122,22 @@ impl LocalOutput {
         self.publish();
     }
 
+    /// What the app calls the device now.
+    fn known_name(&self) -> Option<String> {
+        let device_id = self.device_id.as_deref()?;
+        self.device_names.get(Direction::Output, device_id)
+    }
+
     /// The window is new, and this device opens for it, or the default one for `None`.
     pub(crate) fn opens(&mut self, device_id: Option<&str>) {
-        self.show(Status::Opening, device_id, None);
+        self.show(Status::Opening, device_id);
     }
 
     /// The window plays on this device.
     pub(crate) fn opened(&mut self, device_id: &str, device_name: &str) {
-        self.device_names.see(device_id, device_name);
-        self.show(Status::Open, Some(device_id), Some(device_name));
+        self.device_names
+            .see(Direction::Output, device_id, device_name);
+        self.show(Status::Open, Some(device_id));
     }
 
     /// The device closes, and opens again right after.
@@ -155,7 +161,7 @@ impl LocalOutput {
 
     /// The window plays on nothing until the user picks a device.
     pub(crate) fn waits_for_a_pick(&mut self) {
-        self.show(Status::None, None, None);
+        self.show(Status::None, None);
     }
 
     /// Whether it waits for a pick: it plays nothing, and looks for nothing to play on.
@@ -184,7 +190,7 @@ impl LocalOutput {
         } else {
             Status::None
         };
-        self.show(status, device_id, None);
+        self.show(status, device_id);
         self.toast = Some(self.toasts.hold(toast));
         if let Some(now) = look_from {
             self.retry_from(now);
@@ -194,8 +200,13 @@ impl LocalOutput {
     /// Follows the clock: a device that is lost goes missing, with a toast, and one that calls
     /// back again after a stall plays again. A device that is gone stays lost until a device
     /// opens, and it is looked for from 1 s after `now`. A stalled one is looked at right away,
-    /// to see whether it is still there. See `retry_due`.
+    /// to see whether it is still there. See `retry_due`. The name follows the list of devices.
     pub(crate) fn check(&mut self, clock: &ClockState, now: Instant) {
+        let known_name = self.known_name();
+        if known_name.is_some() && known_name != self.device_name {
+            self.device_name = known_name;
+            self.publish();
+        }
         let is_lost = match self.status {
             // It has stopped on purpose, so it stands still.
             Status::OpeningAgain => clock.is_gone(),
@@ -255,6 +266,11 @@ impl LocalOutput {
     /// The device that plays, or that is missing.
     pub(crate) fn device_id(&self) -> Option<&str> {
         self.device_id.as_deref()
+    }
+
+    /// What the app calls that device.
+    pub(crate) fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
     }
 
     /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
@@ -515,6 +531,59 @@ mod tests {
         assert_eq!(host.state()["status"], "missing");
         assert_eq!(host.state()["deviceId"], "pipewire:headphones");
         assert_eq!(host.state()["deviceName"], "Headphones");
+    }
+
+    #[test]
+    fn a_device_that_shares_its_name_has_its_number_while_it_plays_and_in_the_warning() {
+        let host = host();
+        let [first, second] = ["pipewire:usb-a", "pipewire:usb-b"];
+        let listed = [first, second].map(|device_id| (device_id, "USB Audio"));
+        host.device_names.list(Direction::Output, listed);
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+
+        local_output.opened(second, "USB Audio");
+        let while_it_plays = host.state();
+        host.device_names.list(Direction::Output, [listed[0]]);
+        clock.lose();
+        local_output.check(&clock, Instant::now());
+
+        assert_eq!(while_it_plays["deviceName"], "USB Audio (2)");
+        assert_eq!(host.state()["status"], "missing");
+        assert_eq!(host.state()["deviceName"], "USB Audio (2)");
+        let params = &host.open_toasts()[0]["params"];
+        assert_eq!(*params, json!({"device": "USB Audio (2)"}));
+    }
+
+    #[test]
+    fn the_name_follows_the_list_of_devices_while_nothing_else_changes() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let clock = playing_clock();
+        local_output.opened("pipewire:headphones", "Headphones");
+
+        let renamed = [("pipewire:headphones", "Studio")];
+        host.device_names.list(Direction::Output, renamed);
+        local_output.check(&clock, Instant::now());
+
+        assert_eq!(host.state()["deviceName"], "Studio");
+        assert_eq!(host.state()["status"], "open");
+    }
+
+    /// Such as one that can't play 48 kHz stereo.
+    #[test]
+    fn a_device_that_is_there_but_never_opened_keeps_its_name_when_it_goes() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let toast = Toast::warning("audio_output_unsupported");
+        local_output.not_opened(Some("pipewire:mono"), toast, None);
+        let clock = ClockState::new();
+
+        for listed in [vec![("pipewire:mono", "Mono")], vec![]] {
+            host.device_names.list(Direction::Output, listed);
+            local_output.check(&clock, Instant::now());
+            assert_eq!(host.state()["deviceName"], "Mono");
+        }
     }
 
     #[test]

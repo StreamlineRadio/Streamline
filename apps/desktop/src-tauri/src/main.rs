@@ -241,12 +241,13 @@ fn main() {
         &store,
         &toasts,
         &health,
-        device_names,
+        Arc::clone(&device_names),
     );
     let device_watch = Arc::new(DeviceWatch::start(
         Backend::from_env().unwrap_or(Backend::Null),
         settings.audio_host().expect("the settings load"),
         Arc::clone(&store),
+        device_names,
     ));
     let audio_engine = running_engine.as_deref().cloned();
     stop_audio_at_quit(&lifecycle, running_engine);
@@ -272,6 +273,7 @@ fn main() {
             cache_dir: paths.cache(),
         });
         let named_modules = Arc::clone(&module_lifecycle);
+        let named_outputs = Arc::clone(audio_engine.outputs());
         start_decks(
             &lifecycle,
             Decks::new(
@@ -286,6 +288,7 @@ fn main() {
                 Arc::clone(&toasts),
                 ui_messages::language(),
                 move |module_id| named_modules.name(module_id),
+                move |window_id| named_outputs.device_name(window_id),
             )),
         )
     });

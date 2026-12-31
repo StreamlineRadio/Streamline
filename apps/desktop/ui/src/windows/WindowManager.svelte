@@ -38,6 +38,7 @@
 		content,
 		windowSettings,
 		titleOf = windowTitle,
+		isTitleKnown = () => true,
 		closingNote,
 		isShown = () => true,
 		modules = [],
@@ -53,6 +54,8 @@
 		/** The settings of the module of a window. A window without any gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
 		titleOf?: (moduleWindow: ModuleInstance) => string;
+		/** Whether `titleOf` gives the whole title. Until it does, the title bar waits with it for a moment. */
+		isTitleKnown?: (moduleWindow: ModuleInstance) => boolean;
 		/** What the question before closing a window adds. The second value: no other window has its module. */
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
@@ -335,6 +338,7 @@
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
 					<WindowTitle
 						{title}
+						isKnown={isTitleKnown(moduleWindow)}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
 						onrename={(name) => model.rename(moduleWindow.id, name)}

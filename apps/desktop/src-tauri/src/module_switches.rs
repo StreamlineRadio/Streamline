@@ -540,8 +540,12 @@ pub(crate) mod tests {
                 Arc::clone(&host.on_air),
                 Arc::clone(&dialogs),
             );
-            let device_watch =
-                DeviceWatch::start(Backend::Null, AudioHost::Auto, Arc::clone(&host.store));
+            let device_watch = DeviceWatch::start(
+                Backend::Null,
+                AudioHost::Auto,
+                Arc::clone(&host.store),
+                Arc::default(),
+            );
             let app = mock_builder()
                 .manage(audio_buffer)
                 .manage(modules)

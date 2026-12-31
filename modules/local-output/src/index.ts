@@ -2,6 +2,7 @@ export { default as LocalOutput } from './LocalOutput.svelte';
 export {
 	AUDIO_DEVICES_INTERFACE,
 	LOCAL_OUTPUT_INTERFACE,
+	outputTitle,
 	readLocalOutputState,
 	readOutputDevices,
 	readPickFailure,

@@ -1,3 +1,5 @@
+import { m } from './paraglide/messages.js';
+
 /** The store interface the host publishes the output of each window in, under the id of the window. */
 export const LOCAL_OUTPUT_INTERFACE = 'streamline:local-output@1';
 
@@ -52,6 +54,29 @@ export function readLocalOutputState(state: Fields | undefined): LocalOutputStat
 		status,
 		volume: typeof state.volume === 'number' ? state.volume : 1
 	};
+}
+
+/** What the device of an output is called, or its id when the app never saw it. */
+export const deviceLabel = ({ deviceId, deviceName }: LocalOutputState): string =>
+	deviceName ?? deviceId ?? '';
+
+/**
+ * What tells the window of an output from the others: its device, or nothing without one. `undefined`
+ * while the host has yet to say which device that is.
+ */
+export function outputTitle(output: LocalOutputState | undefined): string | undefined {
+	switch (output?.status) {
+		case undefined:
+			return undefined;
+		case 'opening':
+			return output?.deviceName ?? undefined;
+		case 'open':
+			return deviceLabel(output);
+		case 'missing':
+			return m.local_output_device_missing({ device: deviceLabel(output) });
+		case 'none':
+			return '';
+	}
 }
 
 /** The devices to play on in a `streamline:audio-devices@1` instance. */

@@ -46,14 +46,17 @@ pub fn follow_plugins(
     });
 }
 
-/// Gives the name of a plugin, when it was ever read.
-type PluginName = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Gives the name of what has this id, when that is known.
+type NameOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub struct ConnectionMessages {
     on_air: Arc<OnAir>,
     toasts: Arc<Toasts>,
     language: &'static str,
-    plugin_name: PluginName,
+    /// Known from when the plugin was first read.
+    plugin_name: NameOf,
+    /// Of the device that a Local Output window plays on.
+    device_name: NameOf,
     /// The layout that was the active one the last time, by its id, with its ports.
     last: Mutex<Option<(String, Vec<AutomaticPort>)>>,
 }
@@ -64,12 +67,14 @@ impl ConnectionMessages {
         toasts: Arc<Toasts>,
         language: &'static str,
         plugin_name: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        device_name: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         ConnectionMessages {
             on_air,
             toasts,
             language,
             plugin_name: Box::new(plugin_name),
+            device_name: Box::new(device_name),
             last: Mutex::new(None),
         }
     }
@@ -128,11 +133,15 @@ impl ConnectionMessages {
             MICROPHONE_MODULE_ID => text("module_microphone"),
             plugin => (self.plugin_name)(plugin).unwrap_or_else(|| plugin.to_owned()),
         };
-        match window {
-            Some(window) if !window.title.is_empty() => text("window_title")
+        let own_title = window.map(|window| window.title.clone());
+        let title = own_title
+            .filter(|title| !title.is_empty())
+            .or_else(|| (self.device_name)(id));
+        match title {
+            Some(title) => text("window_title")
                 .replace("{name}", &name)
-                .replace("{title}", &window.title),
-            _ => name,
+                .replace("{title}", &title),
+            None => name,
         }
     }
 }
@@ -157,6 +166,7 @@ mod tests {
     const EFFECT: &str = "com.alice.effect";
     const JINGLES: &str = "com.alice.jingles";
     const MIXER: &str = "com.alice.mixer";
+    const PHONES: &str = "phones";
 
     fn port(name: &str, kind: PortKind, connect: &[&str]) -> PluginPort {
         let targets = connect.iter().map(|target| target.parse().unwrap());
@@ -232,7 +242,9 @@ mod tests {
             on_air.set("encoder", true);
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
             let names = |module_id: &str| (module_id == JINGLES).then(|| "Jingles".to_owned());
-            let messages = ConnectionMessages::new(Arc::clone(&on_air), toasts, language, names);
+            let devices = |window_id: &str| (window_id == PHONES).then(|| "Headphones".to_owned());
+            let messages =
+                ConnectionMessages::new(Arc::clone(&on_air), toasts, language, names, devices);
             Told {
                 store,
                 on_air,
@@ -320,6 +332,31 @@ mod tests {
         assert_eq!(told.follow(&jingles), [(json!(MOVED), gets.to_owned())]);
         let lost = "com.alice.effect isn't connected to anything any more.";
         assert_eq!(told.follow(&nobody), [(json!("warning"), lost.to_owned())]);
+    }
+
+    #[test]
+    fn a_local_output_is_called_after_its_device_unless_it_has_a_name_of_its_own() {
+        let to_output = vec![port("out", PortKind::Output, &[LOCAL_OUTPUT_MODULE_ID])];
+        let mut plugins = plugins(&[JINGLES]);
+        plugins
+            .read
+            .insert(JINGLES.to_owned(), plugin(true, to_output));
+        let jingles = ("j", JINGLES, "");
+        for (output, name) in [
+            (
+                (PHONES, LOCAL_OUTPUT_MODULE_ID, ""),
+                "Local Output: Headphones",
+            ),
+            ((PHONES, LOCAL_OUTPUT_MODULE_ID, "DJ"), "Local Output: DJ"),
+            (("unpicked", LOCAL_OUTPUT_MODULE_ID, ""), "Local Output"),
+        ] {
+            let told = Told::in_language("en");
+            assert_eq!(told.follow(&with_plugins(&[jingles], &plugins)), []);
+            let moved = told.follow(&with_plugins(&[jingles, output], &plugins));
+
+            let text = format!("The sound of Jingles now goes to {name}.");
+            assert_eq!(moved, [(json!(MOVED), text)]);
+        }
     }
 
     #[test]

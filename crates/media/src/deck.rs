@@ -412,7 +412,7 @@ impl DeckOutput {
     }
 
     /// Whether the next frames that it has fade in over 5 ms, like after a switch while playing. For
-    /// a song that goes on after a pause, which clicks otherwise.
+    /// a song that goes on after a pause or after a read that came up short, which clicks otherwise.
     pub fn set_fade_in(&mut self, fades_in: bool) {
         self.fade_in_left = if fades_in { FADE_FRAMES } else { 0 };
     }

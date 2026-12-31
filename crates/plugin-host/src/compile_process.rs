@@ -132,7 +132,9 @@ impl CompileProgram {
     /// future ends it too.
     pub(crate) async fn compile(&self, wasm: &[u8]) -> Result<Vec<u8>, LoadError> {
         let broken = |err: io::Error| LoadError::Compile(format!("the compiler failed: {err}"));
+        let started = std::time::Instant::now(); // QA17
         let mut process = self.start().map_err(broken)?;
+        let start = started.elapsed(); // QA17
         let memory = system::MemoryLimit::of(&process, self.limits.memory_bytes).map_err(broken)?;
         let answer = tokio::select! {
             biased;
@@ -143,7 +145,19 @@ impl CompileProgram {
             }
         };
         // It fails when the process has ended by itself.
+        let answered = started.elapsed(); // QA17
         let _ = process.kill().await;
+        if started.elapsed() > Duration::from_secs(1) {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "QA17 compile {} bytes: start {start:?}, answer {answered:?}, killed {:?}\n",
+                    wasm.len(),
+                    started.elapsed()
+                )
+                .as_bytes(),
+            );
+        } // QA17
         answer
     }
 

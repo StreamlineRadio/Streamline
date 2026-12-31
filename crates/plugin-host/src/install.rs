@@ -183,9 +183,21 @@ impl Installer {
         replaced: Option<Plugin>,
     ) -> Result<(), InstallError> {
         let id = package.manifest().id.clone();
+        let started = std::time::Instant::now(); // QA17
         let copy = self.copy(package).map_err(InstallError::Save)?;
+        let copied = started.elapsed(); // QA17
         // Only this reads all of the package, so one that is damaged ends here.
         self.unpack_cache.unpack(package)?;
+        if started.elapsed() > std::time::Duration::from_secs(1) {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "QA17 put_in_place: copy {copied:?}, unpacked {:?}\n",
+                    started.elapsed()
+                )
+                .as_bytes(),
+            );
+        } // QA17
         let package_file = copy_name(package);
         let path = self.folder.join(&package_file);
         rename(&copy, &path)

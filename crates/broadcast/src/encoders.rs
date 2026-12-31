@@ -801,6 +801,7 @@ impl Encoders {
                 })
                 .collect()
         };
+        let started = Instant::now(); // QA17
         // All of them end at the same time, so the slow ones don't add up.
         for (_, encoder) in &stopped {
             encoder.pump.abort();
@@ -810,7 +811,19 @@ impl Encoders {
             self.retire(&encoder_id, encoder);
         }
         let files = mem::take(self.lock().unfinished_files());
+        let retired = started.elapsed(); // QA17
         wait_for_files(&files);
+        if !files.is_empty() {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "QA17 stop_every: encoders {retired:?}, files {:?}, done {:?}\n",
+                    started.elapsed() - retired,
+                    files.iter().map(|it| it.is_finished()).collect::<Vec<_>>()
+                )
+                .as_bytes(),
+            );
+        } // QA17
     }
 
     /// Stops the encoder of a stream that ended, unless a newer one took its id since. Returns

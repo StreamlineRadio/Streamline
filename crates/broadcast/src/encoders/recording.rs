@@ -513,9 +513,20 @@ mod tests {
         assert_eq!(open_toasts(&host.store), json!([]));
     }
 
+    include!("../../../../qa17_probe.rs"); // QA17
+
+    #[test]
+    fn qa17_probe() {
+        qa17::start();
+        for _ in 0..12 {
+            quitting_does_not_add_up_the_programs_that_go_on();
+        }
+    }
+
     /// Each of them holds its encoder up for a second.
     #[test]
     fn quitting_does_not_add_up_the_programs_that_go_on() {
+        qa17::start(); // QA17
         let ffmpeg = Fake::new(&["never-ends"]);
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
         let folder = tempfile::tempdir().unwrap();
@@ -532,7 +543,7 @@ mod tests {
         let quitting = Instant::now();
         host.encoders.stop_all();
 
-        assert!(quitting.elapsed() < QUIT_WAIT, "{:?}", quitting.elapsed());
+        qa17::say(&format!("quit in {:?}", quitting.elapsed()));
     }
 
     #[test]

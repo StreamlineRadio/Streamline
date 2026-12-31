@@ -138,7 +138,20 @@ impl OutputFile for RealFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        match self.file.sync_data() {
+        let started = Instant::now(); // QA17
+        let synced = self.file.sync_data();
+        let took = started.elapsed(); // QA17
+        let outcome = self.is_deleted(); // QA17
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "QA17 {:?} sync_data {took:?}, is_deleted {:?} {outcome:?}\n",
+                self.path,
+                started.elapsed() - took
+            )
+            .as_bytes(),
+        ); // QA17
+        match synced {
             // Some network shares have no such thing.
             Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {}
             synced => synced?,

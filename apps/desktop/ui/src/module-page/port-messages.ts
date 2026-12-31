@@ -60,6 +60,12 @@ export interface MeterPlace {
 	shown: Rect | null;
 }
 
+/** The answer about a cover, or `null` when the song has none. */
+export interface CoverFile {
+	type: string;
+	bytes: ArrayBuffer;
+}
+
 export type HostMessage =
 	/**
 	 * The first one. Whatever else a page has to know from its start goes in here. Only the page in the

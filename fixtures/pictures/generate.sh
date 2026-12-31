@@ -14,6 +14,9 @@ magick "${halves[@]}" -interlace JPEG progressive.jpg
 magick "${halves[@]}" -scale '1000x1000!' -colorspace CMYK -interlace JPEG large.jpg
 magick "${halves[@]}" -scale '1000x1000!' -interlace PNG \
 	-define png:color-type=6 -define png:bit-depth=16 -define png:exclude-chunks=date,time interlaced.png
+# The same with a colour table, in which the blue is see-through.
+magick "${halves[@]}" -scale '300x300!' -transparent blue \
+	-define png:exclude-chunks=date,time palette.png
 
 # A red frame and then a blue one.
 ffmpeg -hide_banner -loglevel error -y \

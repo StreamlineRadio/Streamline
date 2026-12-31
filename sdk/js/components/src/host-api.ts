@@ -156,7 +156,10 @@ export interface HostApi {
 	 * background, and what the page puts over the element is in front of the meter.
 	 */
 	showMeter(element: HTMLElement, source: StateSource): () => void;
-	/** The cover of a song, as a JPEG of at most this many pixels wide and high. `null` without one. */
+	/**
+	 * The cover of a song, of at most this many pixels wide and high: a PNG when it is see-through
+	 * somewhere, and else a JPEG. `null` without one.
+	 */
 	coverArt(songId: string, size: CoverSize): Promise<Blob | null>;
 }
 

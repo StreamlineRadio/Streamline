@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import type { StoreMessage, StoreUpdate } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
 import { MeterCanvas } from '../meters/meter-canvas';
-import type { HostMessage, PageRequest } from '../module-page/port-messages';
+import type { CoverFile, HostMessage, PageRequest } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { PageOfDialog } from '../windows/page-in-dialog';
 import type { PageSettings } from '../windows/window-settings';
@@ -985,7 +985,7 @@ describe('ModuleConnection', () => {
 			size: 64
 		});
 
-		it('come from the host as bytes, one at a time', async () => {
+		it('come from the host as bytes with their type, one at a time', async () => {
 			const bytes = new Uint8Array([1, 2, 3]);
 			const answers: ((response: Response) => void)[] = [];
 			const fetched = vi.fn(() => new Promise<Response>((resolve) => answers.push(resolve)));
@@ -996,7 +996,7 @@ describe('ModuleConnection', () => {
 				['streamline-media://localhost/art/a%2F..%2Fb%3Fc?size=64']
 			]);
 			for (const [i, response] of [
-				new Response(bytes),
+				new Response(bytes, { headers: { 'Content-Type': 'image/png' } }),
 				new Response(null, { status: 404 }),
 				new Response(null, { status: 400 })
 			].entries()) {
@@ -1005,7 +1005,7 @@ describe('ModuleConnection', () => {
 			}
 
 			expect(page.received.slice(1)).toEqual([
-				{ kind: 'answered', id: 1, value: expect.anything() },
+				{ kind: 'answered', id: 1, value: { type: 'image/png', bytes: expect.anything() } },
 				{ kind: 'answered', id: 2, value: null },
 				{
 					kind: 'refused',
@@ -1013,8 +1013,8 @@ describe('ModuleConnection', () => {
 					error: { kind: 'failed', reason: "the cover can't be read (400)" }
 				}
 			]);
-			const [, { value }] = page.received as { value: ArrayBuffer }[];
-			expect([...new Uint8Array(value)]).toEqual([1, 2, 3]);
+			const [, { value }] = page.received as { value: CoverFile }[];
+			expect([...new Uint8Array(value.bytes)]).toEqual([1, 2, 3]);
 		});
 
 		it('come again when the page of the app subscribed again, as one can have got lost', async () => {

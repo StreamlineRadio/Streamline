@@ -5,7 +5,12 @@ import type { HostStore } from '../lib/store.svelte';
 import { follows, type StorePosition } from '../lib/store-mirror';
 import { onThemeChange, readTheme } from '../lib/theme';
 import type { MeterCanvas } from '../meters/meter-canvas';
-import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
+import {
+	readRequest,
+	type CoverFile,
+	type HostMessage,
+	type PageRequest
+} from '../module-page/port-messages';
 import { getLocale } from '../paraglide/runtime.js';
 import type { PageInDialog, PageOfDialog } from '../windows/page-in-dialog';
 import type { PageSettings } from '../windows/window-settings';
@@ -495,12 +500,13 @@ class StateSubscription {
 }
 
 /** The page of a module can't read this address itself. It has no origin (ADR 0005). */
-async function sendCover({ songId, size }: RequestOf<'coverArt'>): Promise<ArrayBuffer | null> {
+async function sendCover({ songId, size }: RequestOf<'coverArt'>): Promise<CoverFile | null> {
 	const media = convertFileSrc('', 'streamline-media');
 	const response = await fetch(`${media}art/${encodeURIComponent(songId)}?size=${size}`);
 	if (response.status === 404) return null;
 	if (!response.ok) throw new Error(`the cover can't be read (${response.status})`);
-	return response.arrayBuffer();
+	const type = response.headers.get('Content-Type') ?? '';
+	return { type, bytes: await response.arrayBuffer() };
 }
 
 /** Tauri itself refuses what it can't read with a text. Only a cover gives an `Error`. */

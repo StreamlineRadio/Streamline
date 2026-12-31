@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { faForward, faPause, faPlay } from '@fortawesome/free-solid-svg-icons';
+	import { faEject, faForward, faPause, faPlay } from '@fortawesome/free-solid-svg-icons';
 	import {
 		followState,
 		IconButton,
@@ -34,6 +34,17 @@
 		}
 	}
 
+	/** The question is a dialog of Streamline, over the whole window. */
+	async function eject(deckId: string, song: string) {
+		const isSure = await hostApi.ask({
+			title: text('eject'),
+			text: text('ejectQuestion', { song }),
+			confirm: text('eject'),
+			cancel: text('cancel')
+		});
+		if (isSure) await hostApi.rpc(deckId, DECK, 'eject');
+	}
+
 	function jump() {
 		if (jumpingDeckId) void send(hostApi.rpc(jumpingDeckId, DECK, 'seek', { seconds }));
 		jumpingDeckId = undefined;
@@ -65,6 +76,12 @@
 						title={text('jump')}
 						disabled={!currentSong}
 						onclick={() => (jumpingDeckId = deckId)}
+					/>
+					<IconButton
+						icon={faEject}
+						title={text('eject')}
+						disabled={!currentSong}
+						onclick={() => send(eject(deckId, currentSong?.title ?? ''))}
 					/>
 				</div>
 			</li>

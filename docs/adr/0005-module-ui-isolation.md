@@ -73,6 +73,7 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `/<module id>/`                         | The page, which the host writes                                   |
 | `/<module id>/settings`                 | The same page, which starts at `settings.js`                      |
+| `/<module id>/dialog`                   | The same page, which starts at `dialog.js`                        |
 | `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
 | `/page.js`                              | The same script, for the page of an error                         |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
@@ -255,7 +256,26 @@ The app can't always tell a user from a page that takes the focus. #881 settles 
 - The same goes for a user who goes from the mouse to touch with the first tap in the page. After a tap anywhere else in the app it works.
 - The page in the window of a module has no such check.
 
-A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves.
+A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves. A page that hangs never says that it fails, so they also show when it is still loading after 10 seconds. The message has its place at the top from the start. When the page comes after all, it takes its room back.
+
+### A module opens a dialog of the app, one at a time
+
+A page in a window can ask the app for a dialog over that window (#880): a question with two buttons, or a dialog with a page of the module in it. The page is again the same frame in the same sandbox. Around it is the same dialog as around the page for the settings (`PageDialog.svelte`), so what is above about the focus, Escape and something unsaved goes for both. It gets as little as the page for the settings does. In place of the settings it has the value that the window gave along, and it can give one back.
+
+Such a dialog is in front of all windows and takes the keyboard. This keeps it from getting in the way of the user (`page-dialogs.svelte.ts`):
+
+- There is one at a time for a window. The dialog with its settings counts too.
+- It only opens for the window that the user works in, and never while `document.hidden` is true, as in WebKitGTK when the app is minimized. The page of a window that isn't shown is gone, so that one can't ask at all.
+- The X and "Close anyway" always work with the mouse. Escape works unless the page takes it, because a page that has the keyboard can keep every key from the app, Tab too. The page in the window can do that already, and the dialog only gets the keyboard while the user works there. #881 adds a way out by keyboard that no page can take.
+- After the user closed one, the next one waits for 2 seconds, or until the user presses in the page. The app checks that press itself, as it does for a drag of songs. It can't check a key, and it can miss a press: it only sees one while the button is down, and the message about it can come after that. So the next one waits and isn't refused, or a quick press on a busy computer would do nothing.
+- There is one a second at most, however the last one closed, unless the user pressed the button of a question. A module could otherwise replace its dialog all the time, and there would be no X to press.
+- It dims and blocks its own window only. The user can always go elsewhere, and then no new one opens.
+- It goes when the page that opened it does: when the module stops, crashes, gets another package or opens its page again.
+- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit. Characters that nobody sees are left out, by the rule that refuses them in a manifest: a song title can have them, and its author isn't the one of the module. A text of which nothing is left is refused. The direction of the title doesn't move the name.
+
+A module can still take the focus back to its window after the user went elsewhere, once the user has clicked in it. It is then the window that the user works in, as far as the app can tell. #881 settles that for all windows.
+
+The app gives the frame the focus once the page has loaded, as typing at once is what most dialogs are for. It doesn't when the user has gone to another window since, or when the dialog comes right after a question: there the user was at work in the app and not in the page. The focus then stays on the part of the app around the page, where Tab and Escape work. In WebKitGTK that is the frame as a whole: it ignores a `focus()` in a page that the user did nothing in yet, also when the frame has the focus. So the script of the host gives it to a control at the first key. Enter does nothing else then, or it would press a button that never showed the focus. WebKitGTK also takes the focus off a control when another page gets it. When the dialog closes, that script puts it back on the control that opened it.
 
 ### The windows of the app stay on the app
 

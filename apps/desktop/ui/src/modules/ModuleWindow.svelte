@@ -1,11 +1,15 @@
 <script lang="ts">
 	import type { ShowToast } from '@streamline/components';
+	import { getWindowDialogs } from '@streamline/components/internal';
+	import { untrack } from 'svelte';
 	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 	import type { PageSettings } from '../windows/window-settings';
+	import ModuleDialog from './ModuleDialog.svelte';
 	import ModuleFrame from './ModuleFrame.svelte';
+	import { PageDialogs } from './page-dialogs.svelte';
 
 	/**
 	 * The web UI of a module that is not part of the app, or why there is none. The window of a
@@ -30,6 +34,11 @@
 	} = $props();
 
 	const messageId = $props.id();
+	/** Those that the page opens. Here and not in the frame, which can come and go. */
+	const dialogs = new PageDialogs(
+		untrack(() => windowId),
+		getWindowDialogs()
+	);
 	const moduleState = $derived(
 		store.state(windowId, 'streamline:module@1') as ModuleState | undefined
 	);
@@ -138,9 +147,23 @@
 		{moduleId}
 		{store}
 		{showToast}
+		{dialogs}
 		{settings}
 		{resizable}
 		run={moduleState?.run ?? null}
 		instanceId={moduleState?.instanceId ?? null}
 	/>
+{/if}
+{#if dialogs.current}
+	{#key dialogs.current}
+		<ModuleDialog
+			opened={dialogs.current}
+			name={name ?? moduleId}
+			{windowId}
+			{moduleId}
+			{store}
+			run={moduleState?.run ?? null}
+			instanceId={moduleState?.instanceId ?? null}
+		/>
+	{/key}
 {/if}

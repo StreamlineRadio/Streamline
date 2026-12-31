@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `/<module id>/` | the page that a frame opens, which the host writes. Its script loads the module |
 //! | `/<module id>/settings` | the same page, for the part of the settings dialog that the module draws |
+//! | `/<module id>/dialog` | the same page, for a dialog that the module opens |
 //! | `/<module id>/page.js` | that script |
 //! | `/page.js` | the same script, for the page of an error |
 //! | `/<module id>/<SHA-256 of the package>/<path in ui/>` | a file of the module |
@@ -48,13 +49,6 @@ const REQUESTS_PER_SECOND: u64 = 200;
 const PAGES: u64 = 1_000;
 
 const PAGES_PER_SECOND: u64 = 20;
-
-/// The file in `ui/` that the UI in a window starts with.
-const ENTRY: &str = "index.js";
-
-/// The page in the settings dialog, and the file in `ui/` that it starts with.
-const SETTINGS: &str = "settings";
-const SETTINGS_ENTRY: &str = "settings.js";
 
 const HTML: &str = "text/html; charset=utf-8";
 
@@ -233,7 +227,18 @@ pub fn respond(
 pub fn is_page(path: &str) -> bool {
     path.strip_prefix('/')
         .and_then(|path| path.split_once('/'))
-        .is_some_and(|(module_id, page)| !module_id.is_empty() && matches!(page, "" | SETTINGS))
+        .is_some_and(|(module_id, page)| !module_id.is_empty() && entry_of(page).is_some())
+}
+
+/// The file in `ui/` that a page of a module starts with: the one in its window, in the settings
+/// dialog or in a dialog of its own.
+fn entry_of(page: &str) -> Option<&'static str> {
+    match page {
+        "" => Some("index.js"),
+        "settings" => Some("settings.js"),
+        "dialog" => Some("dialog.js"),
+        _ => None,
+    }
 }
 
 enum Asked {
@@ -263,11 +268,8 @@ fn find(uis: &ModuleUis, uri: &Uri) -> Result<Asked, StatusCode> {
     let (module_id, rest) = path.split_once('/').ok_or(StatusCode::NOT_FOUND)?;
     let module_id: ModuleId = module_id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let ui = uis.reader(&module_id).ok_or(StatusCode::NOT_FOUND)?;
-    if rest.is_empty() {
-        return Ok(Asked::Page(module_id, ui, ENTRY));
-    }
-    if rest == SETTINGS {
-        return Ok(Asked::Page(module_id, ui, SETTINGS_ENTRY));
+    if let Some(entry) = entry_of(rest) {
+        return Ok(Asked::Page(module_id, ui, entry));
     }
     if rest == PAGE_SCRIPT {
         return Ok(Asked::PageScript);
@@ -495,19 +497,23 @@ mod tests {
     }
 
     #[test]
-    fn the_page_in_the_settings_dialog_has_the_same_limits_and_a_script_of_its_own() {
+    fn the_page_in_a_dialog_has_the_same_limits_and_a_script_of_its_own() {
         let test = Test::new(&window_module());
-
-        let page = test.get("streamline-module://localhost/com.alice.jingles/");
-        let settings = test.get("streamline-module://localhost/com.alice.jingles/settings");
-
-        assert_eq!(settings.status(), StatusCode::OK);
-        assert_eq!(policy(&settings), policy(&page));
         let html = |page: Response<Vec<u8>>| String::from_utf8(page.into_body()).unwrap();
-        assert_eq!(
-            html(settings),
-            html(page).replace("/index.js\"", "/settings.js\"")
-        );
+
+        for name in ["settings", "dialog"] {
+            let page = test.get("streamline-module://localhost/com.alice.jingles/");
+            let in_dialog = test.get(&format!(
+                "streamline-module://localhost/com.alice.jingles/{name}"
+            ));
+
+            assert_eq!(in_dialog.status(), StatusCode::OK, "{name}");
+            assert_eq!(policy(&in_dialog), policy(&page));
+            assert_eq!(
+                html(in_dialog),
+                html(page).replace("/index.js\"", &format!("/{name}.js\""))
+            );
+        }
     }
 
     #[test]
@@ -651,6 +657,7 @@ mod tests {
             "com.alice.jingles",
             "com.alice.other/",
             "com.alice.jingles/settings/",
+            "com.alice.jingles/dialog/",
             "com.alice.other/settings",
             "com.alice.other/page.js",
             "page.js/",

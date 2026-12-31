@@ -1,5 +1,7 @@
 import type {
 	CoverSize,
+	ModuleDialog,
+	ModuleQuestion,
 	ModuleToast,
 	SettingValue,
 	SettingValues,
@@ -40,8 +42,13 @@ export type PageQuestion =
 	/** A meter has no place yet when it starts. */
 	| { kind: 'moveMeter'; place: MeterPlace }
 	| { kind: 'hideMeter' }
-	/** The last three are of the page in the settings dialog, which has no toasts, songs or meters. */
+	| { kind: 'ask'; question: ModuleQuestion }
+	| { kind: 'openDialog'; dialog: ModuleDialog }
+	/** Of the page in the settings dialog. A page in a dialog has no toasts, songs or meters. */
 	| { kind: 'saveSetting'; key: string; value: SettingValue }
+	/** Of the page in a dialog that the module opened. */
+	| { kind: 'closeDialog'; answer?: unknown }
+	/** The last two are of both. */
 	| { kind: 'setUnsaved'; unsaved: boolean }
 	/** The user pressed Escape there, and the module had no use for it. */
 	| { kind: 'escape' };
@@ -56,7 +63,7 @@ export interface MeterPlace {
 export type HostMessage =
 	/**
 	 * The first one. Whatever else a page has to know from its start goes in here. Only the page in the
-	 * settings dialog gets `settings`.
+	 * settings dialog gets `settings`, and only the one in a dialog that the module opened `dialog`.
 	 */
 	| {
 			kind: 'connected';
@@ -64,6 +71,7 @@ export type HostMessage =
 			language: string;
 			theme: Theme;
 			settings?: SettingValues;
+			dialog?: { value: unknown };
 	  }
 	| { kind: 'themed'; theme: Theme }
 	| { kind: 'answered'; id: number; value: unknown }
@@ -76,6 +84,12 @@ export type HostMessage =
 /** 1 MiB for a payload, as in the host (`MAX_PAYLOAD_BYTES`), and room for the rest. */
 const LONGEST_REQUEST = (1 << 20) + 4096;
 
+/** 64 KiB for the value that goes to a dialog or comes back, and room for the rest. */
+const LONGEST_DIALOG_REQUEST = (1 << 16) + 4096;
+
+const longest = ({ kind }: PageRequest) =>
+	kind === 'openDialog' || kind === 'closeDialog' ? LONGEST_DIALOG_REQUEST : LONGEST_REQUEST;
+
 /** The request as it goes over the port, or `undefined` when it is too long. */
 export function writeRequest(request: PageRequest): string | undefined {
 	// The module can be plain JavaScript, and an answer that never comes is hard to find.
@@ -83,7 +97,7 @@ export function writeRequest(request: PageRequest): string | undefined {
 		throw new TypeError(`hostApi can't take these arguments (${(request as PageRequest).kind})`);
 	}
 	const text = JSON.stringify(request);
-	return text.length > LONGEST_REQUEST ? undefined : text;
+	return text.length > longest(request) ? undefined : text;
 }
 
 /**
@@ -94,7 +108,7 @@ export function readRequest(data: unknown): PageRequest | undefined {
 	if (typeof data !== 'string' || data.length > LONGEST_REQUEST) return undefined;
 	try {
 		const request: unknown = JSON.parse(data);
-		return isPageRequest(request) ? request : undefined;
+		return isPageRequest(request) && data.length <= longest(request) ? request : undefined;
 	} catch {
 		return undefined;
 	}
@@ -136,6 +150,29 @@ function isSongDragPoint(data: unknown): data is SongDragPoint {
 	);
 }
 
+/** Of the page in a dialog, in pixels. The height is that of the page in the settings dialog. */
+const DIALOG_WIDTH = { smallest: 160, largest: 900 };
+const DIALOG_HEIGHT = { smallest: 40, largest: 600 };
+
+const isWithin = (value: unknown, { smallest, largest }: typeof DIALOG_WIDTH) =>
+	typeof value === 'number' && value >= smallest && value <= largest;
+
+const isTextOrNothing = (value: unknown) => value === undefined || isText(value);
+
+function isQuestion(data: unknown): data is ModuleQuestion {
+	const { title, text, confirm, cancel, destructive } = (data ?? {}) as Record<string, unknown>;
+	return (
+		isTextOrNothing(title) &&
+		[text, confirm, cancel].every(isText) &&
+		(destructive === undefined || typeof destructive === 'boolean')
+	);
+}
+
+function isDialog(data: unknown): data is ModuleDialog {
+	const { title, width, height } = (data ?? {}) as Record<string, unknown>;
+	return isTextOrNothing(title) && isWithin(width, DIALOG_WIDTH) && isWithin(height, DIALOG_HEIGHT);
+}
+
 function isPageRequest(data: unknown): data is PageRequest {
 	const request = (data ?? {}) as Record<string, unknown>;
 	if (!Number.isSafeInteger(request.id)) return false;
@@ -162,6 +199,10 @@ function isPageRequest(data: unknown): data is PageRequest {
 			return isStateSource(request.source);
 		case 'moveMeter':
 			return isMeterPlace(request.place);
+		case 'ask':
+			return isQuestion(request.question);
+		case 'openDialog':
+			return isDialog(request.dialog);
 		case 'saveSetting':
 			return isText(request.key) && isSettingValue(request.value);
 		case 'setUnsaved':
@@ -174,6 +215,7 @@ function isPageRequest(data: unknown): data is PageRequest {
 		case 'takeSongs':
 		case 'stopTakingSongs':
 		case 'hideMeter':
+		case 'closeDialog':
 		case 'escape':
 			return true;
 		default:

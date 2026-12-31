@@ -22,11 +22,33 @@ export type MountSettings = (
 	hostApi: SettingsHostApi
 ) => void | Promise<void>;
 
+/**
+ * What the `dialog.js` of a module exports when it opens dialogs with `hostApi.openDialog`. Streamline
+ * calls it for each of them, with an empty element that fills the place of the page in the dialog. The
+ * dialog, its title and its X are of Streamline.
+ */
+export type MountDialog = (element: HTMLElement, hostApi: DialogHostApi) => void | Promise<void>;
+
+/** What a module can do from each of its pages. */
+type EveryHostApi = Pick<HostApi, 'instanceId' | 'language' | 'text' | 'rpc' | 'state'>;
+
+/** What a module can do from its page in a dialog that it opened. */
+export interface DialogHostApi extends EveryHostApi {
+	readonly dialog: {
+		/** What `openDialog` got as `value`. */
+		readonly value: unknown;
+		/**
+		 * Says whether the page has something that isn't saved. Until it says otherwise, Streamline asks
+		 * the user before the X or Escape closes the dialog.
+		 */
+		setUnsaved(unsaved: boolean): void;
+		/** Closes the dialog at once. `openDialog` in the window gives the answer. */
+		close(answer?: unknown): void;
+	};
+}
+
 /** What a module can do from its page in the settings dialog. */
-export interface SettingsHostApi extends Pick<
-	HostApi,
-	'instanceId' | 'language' | 'text' | 'rpc' | 'state'
-> {
+export interface SettingsHostApi extends EveryHostApi {
 	readonly settings: {
 		/**
 		 * Follows the values of the settings in the manifest: at once, and after every change, also one
@@ -97,6 +119,20 @@ export interface HostApi {
 	/** Shows a message in this window, and returns the function that closes it. */
 	readonly showToast: ShowToast;
 	/**
+	 * Asks the user a question in a dialog of Streamline over this window. Gives `true` for the button
+	 * `confirm`, and `false` for `cancel`, the X and Escape. It is refused when `openDialog` is.
+	 */
+	ask(question: ModuleQuestion): Promise<boolean>;
+	/**
+	 * Opens a dialog of Streamline over this window, with the page of the module that `dialog.js` fills.
+	 * Gives what that page closes the dialog with, and `undefined` when the user closes it.
+	 *
+	 * Rejects with a `HostError`. The kind is `busy` when the window has a dialog already, `denied` when
+	 * the user doesn't work in this window, and `wrongPayload` when a text is empty. When the user has
+	 * only just closed the last one, it waits for a moment.
+	 */
+	openDialog(dialog: ModuleDialog): Promise<unknown>;
+	/**
 	 * Lets the user drag songs out of an element, such as a list, onto another window: a deck, or a
 	 * module that takes them. `songsAt` gets what the user pressed, once the drag begins, and gives the
 	 * ids of the songs that go along. Without any there is no drag. Returns the function that stops it.
@@ -125,6 +161,30 @@ export interface HostApi {
 }
 
 export type CoverSize = 64 | 256;
+
+/** The texts show as they are, never as HTML. Streamline puts the name of the module before the title. */
+export interface ModuleQuestion {
+	title?: string;
+	/** The only one with line breaks. */
+	text: string;
+	/** The button for "yes", such as "Delete". */
+	confirm: string;
+	/** The button for "no", which has the focus. */
+	cancel: string;
+	/** Whether `confirm` takes something away, so the button looks like it. */
+	destructive?: boolean;
+}
+
+export interface ModuleDialog {
+	/** Shows after the name of the module. */
+	title?: string;
+	/** Of the page, in pixels: from 160 to 900. It is narrower in a small window. */
+	width: number;
+	/** Of the page, in pixels: from 40 to 600. */
+	height: number;
+	/** For the page, as JSON. With several dialogs it can also say which one this is. */
+	value?: unknown;
+}
 
 /**
  * Songs that the user drags over the window. The window only gets to know which ones when the user

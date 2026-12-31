@@ -7,7 +7,9 @@ import { onThemeChange, readTheme } from '../lib/theme';
 import type { MeterCanvas } from '../meters/meter-canvas';
 import { readRequest, type HostMessage, type PageRequest } from '../module-page/port-messages';
 import { getLocale } from '../paraglide/runtime.js';
+import type { PageInDialog, PageOfDialog } from '../windows/page-in-dialog';
 import type { PageSettings } from '../windows/window-settings';
+import type { PageDialogs } from './page-dialogs.svelte';
 import { PageMeters } from './page-meters';
 import { PageSongDrags } from './page-song-drags';
 
@@ -22,17 +24,27 @@ interface AnyModuleHost {
 
 interface HostOfWindow extends AnyModuleHost {
 	settings?: undefined;
+	dialog?: undefined;
 	showToast: ShowToast;
+	/** Those that the page opens. */
+	dialogs: PageDialogs;
 	/** The one of the window of the system that the page is in. */
 	meterCanvas: MeterCanvas;
 }
 
-/** The page in the settings dialog has nothing to show around it. */
+/** A page in a dialog has nothing to show around it. */
 interface HostOfSettings extends AnyModuleHost {
 	settings: PageSettings;
+	dialog?: undefined;
 }
 
-export type ModuleHost = HostOfWindow | HostOfSettings;
+/** For a dialog that the module opened. */
+interface HostOfDialog extends AnyModuleHost {
+	settings?: undefined;
+	dialog: PageOfDialog;
+}
+
+export type ModuleHost = HostOfWindow | HostOfSettings | HostOfDialog;
 
 /** Commands without an answer. The logic of a module has the same limit. */
 const MOST_COMMANDS = 16;
@@ -71,6 +83,7 @@ export class ModuleConnection {
 	/** Those of a window. */
 	readonly #songDrags?: PageSongDrags;
 	readonly #meters?: PageMeters;
+	readonly #dialogs?: PageDialogs;
 	readonly #commands = new RequestQueue<RequestOf<'rpc'>>(
 		MOST_COMMANDS,
 		({ instanceId }) => instanceId,
@@ -88,7 +101,8 @@ export class ModuleConnection {
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
-		if (!host.settings) {
+		if (!host.settings && !host.dialog) {
+			this.#dialogs = host.dialogs;
 			this.#songDrags = new PageSongDrags(host);
 			this.#meters = new PageMeters({
 				meterCanvas: host.meterCanvas,
@@ -132,13 +146,14 @@ export class ModuleConnection {
 			const request = readRequest(data);
 			if (request) this.#take(request, tell);
 		};
-		const { instanceId, settings } = this.#host;
+		const { instanceId, settings, dialog } = this.#host;
 		tell({
 			kind: 'connected',
 			instanceId,
 			language: getLocale(),
 			theme: readTheme(),
-			settings: settings?.values
+			settings: settings?.values,
+			dialog: dialog && { value: dialog.value }
 		});
 	}
 
@@ -161,7 +176,8 @@ export class ModuleConnection {
 		this.#port?.close();
 		this.#commands.takeWaiting();
 		this.#covers.takeWaiting();
-		this.#host.settings?.setUnsaved(false);
+		(this.#host.settings ?? this.#host.dialog)?.setUnsaved(false);
+		this.#dialogs?.end();
 		this.#songDrags?.end();
 		this.#meters?.end();
 		for (const id of [...this.#subscriptions.keys()]) this.#unsubscribe(id);
@@ -179,21 +195,15 @@ export class ModuleConnection {
 			case 'unsubscribe':
 				return this.#unsubscribe(request.id);
 		}
-		if (this.#host.settings) this.#takeInSettings(request, this.#host.settings, tell);
-		else this.#takeInWindow(request, this.#host, tell);
+		const host = this.#host;
+		if (host.settings) this.#takeInSettings(request, host.settings, tell);
+		else if (host.dialog) takeInDialog(request, host.dialog, tell);
+		else this.#takeInWindow(request, host, tell);
 	}
 
 	#takeInSettings(request: PageRequest, settings: PageSettings, tell: Tell) {
-		switch (request.kind) {
-			case 'saveSetting':
-				return this.#settingSaves.add(request, tell);
-			case 'setUnsaved':
-				return settings.setUnsaved(request.unsaved);
-			case 'escape':
-				return settings.close();
-			default:
-				return refuseHere(request, tell);
-		}
+		if (request.kind === 'saveSetting') this.#settingSaves.add(request, tell);
+		else takeInAnyDialog(request, settings, tell);
 	}
 
 	#takeInWindow(request: PageRequest, host: HostOfWindow, tell: Tell) {
@@ -208,7 +218,11 @@ export class ModuleConnection {
 			case 'moveMeter':
 			case 'hideMeter':
 				return this.#meters?.take(request, tell);
+			case 'ask':
+			case 'openDialog':
+				return host.dialogs.take(request, tell);
 			case 'saveSetting':
+			case 'closeDialog':
 			case 'setUnsaved':
 			case 'escape':
 				return refuseHere(request, tell);
@@ -376,6 +390,17 @@ class RequestQueue<Request extends PageRequest> {
 /** `hostApi` doesn't have it for a page in this place, so only one that goes around that asks. */
 const refuseHere = ({ id }: PageRequest, tell: Tell) =>
 	tell({ kind: 'refused', id, error: { kind: 'unsupported' } });
+
+function takeInAnyDialog(request: PageRequest, dialog: PageInDialog, tell: Tell) {
+	if (request.kind === 'setUnsaved') dialog.setUnsaved(request.unsaved);
+	else if (request.kind === 'escape') dialog.close();
+	else refuseHere(request, tell);
+}
+
+function takeInDialog(request: PageRequest, dialog: PageOfDialog, tell: Tell) {
+	if (request.kind === 'closeDialog') dialog.answer(request.answer);
+	else takeInAnyDialog(request, dialog, tell);
+}
 
 /** The numbers of the subscriptions of all modules in this page. */
 let lastSubscription = 0;

@@ -49,7 +49,7 @@ impl StreamTags {
 /// The most characters of a tag. In a title request to Icecast a character takes up to 12 bytes,
 /// and Icecast drops a request of 4096 bytes or more. In an Ogg stream the tags have to stay far
 /// smaller than the ring to the sink, which drops a chunk that doesn't fit.
-const MAX_TAG_CHARS: usize = 256;
+pub const MAX_TAG_CHARS: usize = 256;
 
 /// A title or an artist as listeners get it: no control characters, no space around it, at most 256
 /// characters.

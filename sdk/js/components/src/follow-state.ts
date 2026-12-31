@@ -14,14 +14,14 @@ export function followState<
 	Name extends InterfaceName,
 	State extends object = Record<string, unknown>
 >(
-	hostApi: HostApi,
+	hostApi: Pick<HostApi, 'state'>,
 	interfaceName: KnownName<Name>,
 	listener: (
 		states: ReadonlyMap<string, Name extends keyof AppInterfaces ? StateOf<Name> : Partial<State>>
 	) => void
 ): () => void;
 export function followState(
-	hostApi: HostApi,
+	hostApi: Pick<HostApi, 'state'>,
 	interfaceName: string,
 	listener: (states: ReadonlyMap<string, Record<string, unknown>>) => void
 ): () => void {

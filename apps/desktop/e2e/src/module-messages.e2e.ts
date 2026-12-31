@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packBackgroundModule } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
@@ -140,10 +141,14 @@ describe('the messages of modules without a window', () => {
 				const file = path.join(dataDir, `${module}.slplugin`);
 				await writeFile(file, packBackgroundModule(`test.${module}`, `Module ${module}`));
 				await app.inspect.call('load_module', { path: file });
-				await waitUntil(`module ${module}`, () => act(module, 'instance id', ''), SHELL_TIMEOUT_MS);
+				await waitUntil(
+					`module ${module}`,
+					() => act(module, 'instance id', ''),
+					COMPILE_TIMEOUT_MS
+				);
 			}
 		},
-		{ timeout: 120_000 }
+		{ timeout: 240_000 }
 	);
 
 	afterEach(async () => {

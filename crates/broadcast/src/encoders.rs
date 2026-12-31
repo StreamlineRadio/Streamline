@@ -1,5 +1,5 @@
 //! The encoders the app runs. Each reads a tap on the engine's out and encodes it on its own
-//! thread. It streams MP3 to an Icecast server, or records to files (see [`recording`]). A start
+//! thread. It streams MP3 or AAC to an Icecast server, or records to files (see [`recording`]). A start
 //! carries the whole config: the app starts no encoder by itself. The password isn't in it, and
 //! only goes to the server it was saved or entered for. The status of each encoder is in the
 //! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
@@ -28,14 +28,15 @@ use streamline_core::store::{FieldType, InterfaceSchema, PublishError, Store};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus,
-    Mp3Codec, PcmFormat, PcmWriter, validate_config,
+    AAC_CONTENT_TYPE, AacCodec, AacError, AacProgram, BitrateMode, ByteReader, Codec, CodecError,
+    ConfigError, ConfigField, Encoder, EncoderState, EncoderStatus, Mp3Codec, PcmFormat, PcmWriter,
+    StreamTags, validate_config,
 };
 use streamline_stream::{
-    FileOutput, IcecastConfig, StreamError, StreamState, stream_with_reconnect,
+    FileOutput, IcecastConfig, StreamError, StreamState, StreamStatus, stream_with_reconnect,
 };
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -56,11 +57,14 @@ const FILES_WAIT: Duration = Duration::from_secs(2);
 
 pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
 
-/// An MP3 stream to an Icecast server.
+/// A stream to an Icecast server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub encoder_id: String,
+    /// The webview has no choice yet, so what it sends is MP3.
+    #[serde(skip)]
+    pub format: StreamFormat,
     pub bitrate_kbps: u32,
     pub sample_rate: u32,
     /// 1 or 2.
@@ -88,6 +92,37 @@ impl StreamConfig {
             host: self.host.clone(),
             port: self.port,
             tls: self.tls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamFormat {
+    #[default]
+    Mp3,
+    Aac,
+}
+
+impl StreamFormat {
+    /// `None` when the encoders can't stream it.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Mp3, Self::Aac]
+            .into_iter()
+            .find(|format| format.name() == name)
+    }
+
+    /// As the `encoder_configs` table has it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Aac => "aac",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp3 => "audio/mpeg",
+            Self::Aac => AAC_CONTENT_TYPE,
         }
     }
 }
@@ -154,13 +189,15 @@ pub enum EncoderFieldError {
 /// The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
 /// instance. The encoder sends its counts twice a second, as live values. The stream sends its
 /// state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
-/// For a recording the file is what the connection is for a stream.
+/// For a recording the file is what the connection is for a stream. While the program that encodes
+/// AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+/// or the file does.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderStatusView {
     pub state: EncoderRunState,
-    /// Why the last connection failed or ended, or why the encoder stopped. It stays once the
-    /// stream is live again.
+    /// Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+    /// send. The error of a connection stays once the stream is live again.
     pub last_error: Option<EncoderFailure>,
     /// Whether the stream was live at any point since the encoder started. A server that answers
     /// "mount in use" to a stream that was live still holds its old connection.
@@ -173,7 +210,7 @@ pub struct EncoderStatusView {
     pub bitrate_kbps: u32,
     /// None until the stream reports a count.
     pub listeners: Option<u32>,
-    /// Input frames at 48 kHz that never reached the encoder.
+    /// Input frames at 48 kHz that never reached the encoder, or that it lost.
     #[specta(type = Number)]
     pub dropouts_pcm: u64,
     /// Encoded bytes the stream fell too far behind to send, or the disk to write.
@@ -190,7 +227,8 @@ pub enum EncoderRunState {
     Connecting,
     /// The stream is on the server, or the recording is written to its file.
     Live,
-    /// The connection was refused or dropped, and a new one is waiting or being made.
+    /// The connection was refused or dropped, and a new one is waiting or being made. Or the
+    /// encoder gives nothing after a crash of its program, which it starts again.
     Reconnecting,
     /// Stopped by an error that a retry can't fix.
     Failed,
@@ -216,6 +254,12 @@ pub enum EncoderFailure {
     NoPassword,
     /// The encoder failed.
     Codec,
+    /// The program that encodes AAC isn't there.
+    AacMissing,
+    /// The system doesn't let the program that encodes AAC start. A virus scanner can do that.
+    AacBlocked,
+    /// The program that encodes AAC stopped or hung. The encoder starts it again until it works.
+    AacFailed,
     /// The folder of the recording isn't there, or its file was deleted.
     FileMissing,
     /// There is no permission to write the recording there.
@@ -242,7 +286,9 @@ impl From<&StreamError> for EncoderFailure {
     fn from(error: &StreamError) -> Self {
         match error {
             StreamError::Auth => Self::Auth,
-            StreamError::Forbidden => Self::Forbidden,
+            StreamError::Forbidden | StreamError::Refused | StreamError::BitrateRefused => {
+                Self::Forbidden
+            }
             StreamError::MountNotFound => Self::MountNotFound,
             StreamError::MountInUse => Self::MountInUse,
             StreamError::ServerFull => Self::ServerFull,
@@ -250,6 +296,17 @@ impl From<&StreamError> for EncoderFailure {
             StreamError::Certificate(_) => Self::Certificate,
             StreamError::Tls(_) => Self::Tls,
             StreamError::Protocol(_) => Self::Protocol,
+        }
+    }
+}
+
+impl From<&CodecError> for EncoderFailure {
+    fn from(error: &CodecError) -> Self {
+        match error {
+            CodecError::Failed(_) => Self::Codec,
+            CodecError::Aac(AacError::Missing(_)) => Self::AacMissing,
+            CodecError::Aac(AacError::Blocked(_)) => Self::AacBlocked,
+            CodecError::Aac(AacError::Ended(_) | AacError::Hung) => Self::AacFailed,
         }
     }
 }
@@ -279,14 +336,29 @@ impl EncoderStatusView {
         self.dropouts_net = status.dropouts.net;
         self.buffered_seconds = status.buffered_seconds;
         if status.state == EncoderState::Failed {
-            self.fail(EncoderFailure::Codec);
+            self.fail(codec_failure(status));
         }
+    }
+
+    fn record_stream(&mut self, status: &StreamStatus, has_been_live: bool) {
+        // The encoder itself failed and is about to be stopped. The user has to see why.
+        if self.state == EncoderRunState::Failed {
+            return;
+        }
+        self.state = status.state.into();
+        self.last_error = status.last_error.as_ref().map(EncoderFailure::from);
+        self.has_been_live = has_been_live;
     }
 
     fn fail(&mut self, failure: EncoderFailure) {
         self.state = EncoderRunState::Failed;
         self.last_error = Some(failure);
     }
+}
+
+fn codec_failure(status: &EncoderStatus) -> EncoderFailure {
+    let error = status.last_error.as_ref();
+    error.map_or(EncoderFailure::Codec, EncoderFailure::from)
 }
 
 /// The counts change twice a second, so only their latest value matters. The state, the last error
@@ -324,7 +396,10 @@ pub struct Encoders {
     toasts: Arc<Toasts>,
     on_air: Arc<OnAir>,
     store: Arc<Store>,
+    /// What every stream tells its listeners. See [`crate::now_playing`].
+    titles: watch::Receiver<StreamTags>,
     runtime: Handle,
+    aac_program: AacProgram,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
     running: Mutex<Running>,
@@ -335,11 +410,29 @@ pub struct Encoders {
 
 struct CurrentRun {
     run: u64,
+    /// What the stream or the file says, with the counts of the encoder.
     status: EncoderStatusView,
+    /// Why the encoder gives nothing, while it tries to get over that.
+    codec_failure: Option<EncoderFailure>,
     /// `None` for a recording.
     server: Option<StreamServer>,
     /// For a restart on the same server, which goes on with it and doesn't wait on the keychain.
     entered_password: Option<SecretString>,
+}
+
+impl CurrentRun {
+    /// What the store shows. A stream that is live has nothing to send while the encoder gives
+    /// nothing, so that comes first.
+    fn shown_status(&self) -> EncoderStatusView {
+        let mut shown = self.status.clone();
+        if let Some(codec_failure) = self.codec_failure
+            && shown.state != EncoderRunState::Failed
+        {
+            shown.state = EncoderRunState::Reconnecting;
+            shown.last_error = Some(codec_failure);
+        }
+        shown
+    }
 }
 
 #[derive(Default)]
@@ -412,11 +505,26 @@ impl Encoders {
             toasts,
             on_air,
             store,
+            titles: watch::channel(StreamTags::default()).1,
             runtime,
+            aac_program: AacProgram::bundled(),
             #[cfg(debug_assertions)]
             slow_sink: SlowSink::default(),
             running: Mutex::default(),
             runs: Mutex::default(),
+        }
+    }
+
+    /// With titles for the listeners of every stream, which has none otherwise.
+    pub fn with_titles(self, titles: watch::Receiver<StreamTags>) -> Self {
+        Self { titles, ..self }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_aac_program(self, aac_program: AacProgram) -> Self {
+        Self {
+            aac_program,
+            ..self
         }
     }
 
@@ -453,9 +561,17 @@ impl Encoders {
             sample_rate: config.sample_rate,
             channels: usize::from(config.channels),
         };
-        let codec =
-            Mp3Codec::new(config.bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?;
-        self.start_with(config, entered, Box::new(codec))
+        let bitrate_kbps = config.bitrate_kbps;
+        let codec: Box<dyn Codec> = match config.format {
+            StreamFormat::Mp3 => Box::new(
+                Mp3Codec::new(bitrate_kbps, BitrateMode::Constant, format).map_err(failed)?,
+            ),
+            StreamFormat::Aac => {
+                let (program, runtime) = (self.aac_program.clone(), self.runtime.clone());
+                Box::new(AacCodec::new(bitrate_kbps, format, program, runtime).map_err(failed)?)
+            }
+        };
+        self.start_with(config, entered, codec)
     }
 
     /// Starts like `start`, and waits until the stream has its password: without one the answer is
@@ -532,9 +648,9 @@ impl Encoders {
                 .raise(Toast::error("encoders_too_many").param("max", MAX_ENCODERS));
             return Err(EncoderError::TooMany { max: MAX_ENCODERS });
         }
-        let replaced_status = replaced.and_then(|(replaced, status)| {
+        let replaced_run = replaced.and_then(|(replaced, run)| {
             self.retire(encoder_id, replaced);
-            status
+            run
         });
         let started = self.start_run(
             &mut running,
@@ -547,9 +663,9 @@ impl Encoders {
         // Not before the start: a restart that showed "stopped" for a moment would have a button
         // that starts under a press that was meant to stop.
         if started.is_err()
-            && let Some(status) = replaced_status
+            && let Some(run) = replaced_run
         {
-            self.show_stopped(encoder_id, &status);
+            self.show_stopped(encoder_id, &run);
         }
         started
     }
@@ -578,8 +694,10 @@ impl Encoders {
             let Some(encoders) = encoders.upgrade() else {
                 return;
             };
-            encoders.report(&status_encoder_id, run, |view| {
-                view.record(&status, tap_dropped_blocks);
+            encoders.report(&status_encoder_id, run, |current| {
+                current.status.record(&status, tap_dropped_blocks);
+                current.codec_failure =
+                    (status.state == EncoderState::Recovering).then(|| codec_failure(&status));
             });
             if status.state == EncoderState::Failed {
                 stop_failed(&encoders, &status_encoder_id, run, &status);
@@ -620,6 +738,7 @@ impl Encoders {
         let current = CurrentRun {
             run,
             status,
+            codec_failure: None,
             server,
             entered_password,
         };
@@ -682,6 +801,11 @@ impl Encoders {
                 })
                 .collect()
         };
+        // All of them end at the same time, so the slow ones don't add up.
+        for (_, encoder) in &stopped {
+            encoder.pump.abort();
+            encoder.encoder.begin_stop();
+        }
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
         }
@@ -728,42 +852,42 @@ impl Encoders {
 
     /// Takes the encoder out of the running ones, which takes it off air and shows it stopped.
     fn take(&self, running: &mut Running, encoder_id: &str) -> Option<RunningEncoder> {
-        let (taken, status) = self.take_quietly(running, encoder_id)?;
-        if let Some(status) = status {
-            self.show_stopped(encoder_id, &status);
+        let (taken, run) = self.take_quietly(running, encoder_id)?;
+        if let Some(run) = run {
+            self.show_stopped(encoder_id, &run);
         }
         Some(taken)
     }
 
-    /// Like `take`, but it gives the status that the store still shows. Only the current run of an
+    /// Like `take`, but it gives the run that the store still shows. Only the current run of an
     /// id reports to `OnAir` and to the store, so a stream that is being stopped can't put it back
     /// on air or change its status.
     fn take_quietly(
         &self,
         running: &mut Running,
         encoder_id: &str,
-    ) -> Option<(RunningEncoder, Option<EncoderStatusView>)> {
+    ) -> Option<(RunningEncoder, Option<CurrentRun>)> {
         let taken = running.encoders.remove(encoder_id)?;
         let mut runs = lock(&self.runs);
-        let status = runs.remove(encoder_id).map(|current| current.status);
+        let run = runs.remove(encoder_id);
         self.on_air.set(encoder_id, false);
         drop(runs);
         if let Sink::Files(files) = &taken.sink {
             running.unfinished_files().push(Arc::clone(files));
         }
-        Some((taken, status))
+        Some((taken, run))
     }
 
-    /// Unless it failed: then it goes on to show that. `status` is what the store shows.
-    fn show_stopped(&self, encoder_id: &str, status: &EncoderStatusView) {
-        if status.state == EncoderRunState::Failed {
+    /// Unless it failed: then it goes on to show that. `run` is what the store shows.
+    fn show_stopped(&self, encoder_id: &str, run: &CurrentRun) {
+        if run.status.state == EncoderRunState::Failed {
             return;
         }
         let stopped = EncoderStatusView {
             state: EncoderRunState::Stopped,
-            ..status.clone()
+            ..run.status.clone()
         };
-        self.publish_status(encoder_id, status, &stopped);
+        self.publish_status(encoder_id, &run.shown_status(), &stopped);
     }
 
     fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
@@ -776,14 +900,14 @@ impl Encoders {
         }
     }
 
-    fn report(&self, encoder_id: &str, run: u64, update: impl FnOnce(&mut EncoderStatusView)) {
+    fn report(&self, encoder_id: &str, run: u64, update: impl FnOnce(&mut CurrentRun)) {
         let mut runs = lock(&self.runs);
         if let Some(current) = runs.get_mut(encoder_id)
             && current.run == run
         {
-            let previous = current.status.clone();
-            update(&mut current.status);
-            self.publish_status(encoder_id, &previous, &current.status);
+            let previous = current.shown_status();
+            update(current);
+            self.publish_status(encoder_id, &previous, &current.shown_status());
         }
     }
 
@@ -837,8 +961,8 @@ impl Encoders {
                 encoder_id,
                 "there is no password for the stream, so its encoder stops"
             );
-            self.report(&encoder_id, run, |view| {
-                view.last_error = Some(EncoderFailure::NoPassword);
+            self.report(&encoder_id, run, |current| {
+                current.status.last_error = Some(EncoderFailure::NoPassword);
             });
             self.runtime.spawn_blocking(move || {
                 if encoders.stop_run(&encoder_id, run) {
@@ -882,14 +1006,12 @@ impl Encoders {
             Err(err) => return format!("the slow sink relay did not start: {err}"),
         };
         let mut has_been_live = false;
-        stream_with_reconnect(&icecast_config, bytes, |status| {
+        stream_with_reconnect(&icecast_config, bytes, &self.titles, |status| {
             has_been_live |= status.state == StreamState::Live;
             self.report_on_air(encoder_id, run, is_on_air(status.state, has_been_live));
-            self.report(encoder_id, run, |view| {
-                view.state = status.state.into();
-                view.last_error = status.last_error.as_ref().map(EncoderFailure::from);
-                view.has_been_live = has_been_live;
-                if view.last_error == Some(EncoderFailure::Auth) {
+            self.report(encoder_id, run, |current| {
+                current.status.record_stream(&status, has_been_live);
+                if current.status.last_error == Some(EncoderFailure::Auth) {
                     self.secrets.forget_refused(&password_ref(encoder_id));
                 }
             });
@@ -1016,7 +1138,7 @@ fn icecast_config(config: &StreamConfig, password: SecretString) -> IcecastConfi
             .clone()
             .unwrap_or_else(|| DEFAULT_USERNAME.to_owned()),
         password,
-        content_type: "audio/mpeg".to_owned(),
+        content_type: config.format.content_type().to_owned(),
         stream_name: config.stream_name.clone(),
         description: config.description.clone(),
         genre: config.genre.clone(),
@@ -1045,7 +1167,7 @@ pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
         id: config.encoder_id.clone(),
         name,
         kind: "icecast".to_owned(),
-        format: "mp3".to_owned(),
+        format: config.format.name().to_owned(),
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
@@ -1126,12 +1248,13 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::{Store, StoreMessage, Subscription};
-    use streamline_encode::CodecError;
+    use streamline_encode::Setbacks;
+    use streamline_test_ffmpeg::Fake;
 
     use super::*;
     use crate::test_host::{
         HACKME_HEADER, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
-        host_with_keychain, open_toasts, server, snapshot, status,
+        host_with_aac, host_with_keychain, open_toasts, server, snapshot, status,
     };
 
     /// A keychain that shows its unlock prompt until the test drops the sender.
@@ -1168,11 +1291,40 @@ mod tests {
         }
 
         fn encode(&mut self, _pcm: &[f32], _out: &mut Vec<u8>) -> Result<(), CodecError> {
-            Err(CodecError("the test codec fails".to_owned()))
+            Err(CodecError::Failed("the test codec fails".to_owned()))
         }
 
         fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
             Ok(())
+        }
+    }
+
+    /// Gives nothing, as while the program that encodes AAC keeps crashing.
+    struct RecoveringCodec;
+
+    impl Codec for RecoveringCodec {
+        fn pcm_format(&self) -> PcmFormat {
+            FailingCodec.pcm_format()
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            FailingCodec.bitrate_kbps()
+        }
+
+        fn encode(&mut self, _pcm: &[f32], _out: &mut Vec<u8>) -> Result<(), CodecError> {
+            Ok(())
+        }
+
+        fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+            Ok(())
+        }
+
+        fn setbacks(&self) -> Setbacks {
+            Setbacks {
+                last_error: Some(AacError::Hung.into()),
+                is_recovering: true,
+                ..Setbacks::default()
+            }
         }
     }
 
@@ -1376,6 +1528,214 @@ mod tests {
         assert_eq!(first_frame[1] & 0xFE, 0xFA);
         assert!(host.encoders.is_running("main"));
         assert!(host.on_air.is_on_air());
+    }
+
+    #[test]
+    fn an_aac_stream_says_what_it_is_and_starts_with_a_whole_frame() {
+        let ffmpeg = Fake::new(&["encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
+
+        host.start(aac(port)).unwrap();
+        let mut source = sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+
+        assert!(
+            source.head.contains("Content-Type: audio/aac\r\n"),
+            "{}",
+            source.head
+        );
+        // The number of the first frame is 0.
+        assert_eq!(
+            source.read(11),
+            [0xFF, 0xF1, 0x50, 0x80, 0x2E, 0x7F, 0xFC, 0, 0, 0, 0]
+        );
+        // The password goes to the server and nowhere else.
+        let start = format!("{:?}", ffmpeg.starts());
+        assert!(!start.contains("hackme"), "{start}");
+    }
+
+    #[test]
+    fn an_aac_encoder_without_its_program_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = host_with_aac(AacProgram::at(folder.path().join("streamline-ffmpeg")));
+        let (port, _sources) = fake_icecast("HTTP/1.1 100 Continue");
+        host.store_password(port, "hackme");
+
+        host.start(aac(port)).unwrap();
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+        let status = status(&host.store, "main");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["lastError"], "aacMissing");
+    }
+
+    fn aac(port: u16) -> StreamConfig {
+        StreamConfig {
+            format: StreamFormat::Aac,
+            ..config(port, "/live")
+        }
+    }
+
+    /// As Icecast hangs up after 10 seconds without any audio. The tries come after 0, 1 and 2
+    /// seconds.
+    #[test]
+    fn a_server_that_hangs_up_while_the_aac_program_keeps_crashing_gets_the_stream_again() {
+        let ffmpeg = Fake::new(&["crash-after 40", "crash-after 0", "crash-after 0", "encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        host.store_password(host.port, "hackme");
+        let mut shown: Vec<(Value, Value)> = Vec::new();
+        let mut wait_until_shown = |state: &str, error: &str| {
+            let last = (json!(state), json!(error));
+            wait_until(&format!("{state} {error}"), || {
+                let status = status(&host.store, "main");
+                let now = (status["state"].clone(), status["lastError"].clone());
+                if shown.last() != Some(&now) {
+                    shown.push(now);
+                }
+                shown.last() == Some(&last)
+            });
+            shown.len()
+        };
+
+        host.start(aac(host.port)).unwrap();
+        let mut first = host.next_source();
+        first.read(4);
+        let crashed_at = wait_until_shown("reconnecting", "aacFailed");
+        assert!(host.on_air.is_on_air());
+        drop(first);
+        // Once there is audio again the stream finds out that the server is gone.
+        wait_until_shown("live", "network");
+
+        let after_the_crash = &shown[crashed_at..];
+        assert!(after_the_crash.len() <= 3, "{shown:?}");
+        assert!(
+            after_the_crash
+                .iter()
+                .all(|(_, error)| error != "aacFailed"),
+            "{shown:?}"
+        );
+        assert_eq!(ffmpeg.starts().len(), 4);
+        assert!(host.on_air.is_on_air());
+        // The stream goes on with a whole frame of the program that works.
+        assert_eq!(host.next_source().read(2), [0xFF, 0xF1]);
+    }
+
+    /// The program would start again 4 seconds after that.
+    fn wait_for_the_fourth_crash(ffmpeg: &Fake) {
+        wait_until("4 tries", || ffmpeg.starts().len() == 4);
+        wait_until("the crash", || !ffmpeg.starts()[3].is_running());
+    }
+
+    #[test]
+    fn other_settings_do_not_wait_for_the_next_try_of_the_aac_program() {
+        let ffmpeg = Fake::new(&[
+            "crash-after 0",
+            "crash-after 0",
+            "crash-after 0",
+            "crash-after 0",
+            "encode",
+        ]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        host.store_password(host.port, "hackme");
+        host.start(aac(host.port)).unwrap();
+        wait_for_the_fourth_crash(&ffmpeg);
+
+        let restarting = Instant::now();
+        host.start(StreamConfig {
+            bitrate_kbps: 96,
+            ..aac(host.port)
+        })
+        .unwrap();
+        wait_until("the new settings", || {
+            status(&host.store, "main")["state"] == "live"
+                && status(&host.store, "main")["bytes"].as_u64() > Some(0)
+        });
+        assert!(restarting.elapsed() < Duration::from_secs(3));
+        assert!(ffmpeg.starts()[4].arguments.contains("-b:a 96k"));
+    }
+
+    #[test]
+    fn a_stop_and_a_quit_do_not_wait_for_the_next_try_of_the_aac_program() {
+        let crashing = || {
+            let ffmpeg = Fake::new(&["crash-after 0"]);
+            let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+            host.store_password(host.port, "hackme");
+            host.start(aac(host.port)).unwrap();
+            (ffmpeg, host)
+        };
+        let (stopped, quit) = (crashing(), crashing());
+        for (what, (ffmpeg, host)) in [("a stop", &stopped), ("a quit", &quit)] {
+            wait_for_the_fourth_crash(ffmpeg);
+            let stopping = Instant::now();
+            if what == "a stop" {
+                host.encoders.stop("main");
+            } else {
+                host.encoders.stop_all();
+            }
+            assert!(stopping.elapsed() < Duration::from_secs(1), "{what}");
+            assert_eq!(status(&host.store, "main")["state"], "stopped", "{what}");
+        }
+        thread::sleep(Duration::from_secs(4));
+        for (ffmpeg, _) in [stopped, quit] {
+            assert_eq!(ffmpeg.starts().len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_password_says_so_when_its_codec_gives_nothing_either() {
+        let (unlock, prompt) = mpsc::channel();
+        let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
+        host.record_password_in_keychain(host.port);
+        {
+            let _entered = host.runtime.enter();
+            let config = config(host.port, "/live");
+            host.encoders
+                .start_with(config, None, Box::new(RecoveringCodec))
+                .unwrap();
+        }
+        wait_until("the trouble of the codec", || {
+            status(&host.store, "main")["lastError"] == "aacFailed"
+        });
+        assert_eq!(status(&host.store, "main")["state"], "reconnecting");
+
+        drop(unlock);
+
+        wait_until("the encoder to stop", || {
+            status(&host.store, "main")["state"] == "stopped"
+        });
+        assert_eq!(status(&host.store, "main")["lastError"], "noPassword");
+    }
+
+    #[test]
+    fn a_stream_that_goes_live_does_not_hide_why_its_encoder_failed() {
+        let live = StreamStatus {
+            state: StreamState::Live,
+            last_error: None,
+            gap_bytes: 0,
+        };
+        let mut view = EncoderStatusView::starting(128);
+        view.fail(EncoderFailure::AacMissing);
+
+        view.record_stream(&live, true);
+
+        assert_eq!(view.state, EncoderRunState::Failed);
+        assert_eq!(view.last_error, Some(EncoderFailure::AacMissing));
+    }
+
+    #[test]
+    fn every_problem_with_the_aac_program_has_its_failure() {
+        for (error, failure) in [
+            (
+                AacError::Missing("ffmpeg".into()),
+                EncoderFailure::AacMissing,
+            ),
+            (AacError::Blocked(String::new()), EncoderFailure::AacBlocked),
+            (AacError::Ended(String::new()), EncoderFailure::AacFailed),
+            (AacError::Hung, EncoderFailure::AacFailed),
+        ] {
+            assert_eq!(EncoderFailure::from(&CodecError::Aac(error)), failure);
+        }
     }
 
     #[test]
@@ -1651,6 +2011,48 @@ mod tests {
             host.start_and_wait(second, None),
             Err(json!({"kind": "noPassword"}))
         );
+    }
+
+    #[test]
+    fn every_stream_sends_the_titles_until_it_stops() {
+        let host = host();
+        let title = |text: &str| StreamTags {
+            title: Some(text.to_owned()),
+            artist: Some("Artist".to_owned()),
+        };
+        let start = |encoder_id: &str, mount: &str| {
+            let stream = StreamConfig {
+                encoder_id: encoder_id.to_owned(),
+                ..config(host.port, mount)
+            };
+            host.begin(stream, Some("hackme")).unwrap();
+            assert!(host.next_head().contains(mount));
+        };
+        start("main", "/live");
+        host.titles.send(title("First")).unwrap();
+        assert!(
+            host.next_head()
+                .contains("mount=%2Flive&song=Artist%20-%20First&")
+        );
+
+        start("second", "/second");
+        assert!(
+            host.next_head()
+                .contains("mount=%2Fsecond&song=Artist%20-%20First&")
+        );
+        host.titles.send(title("Next")).unwrap();
+        let mut heads = [host.next_head(), host.next_head()];
+        heads.sort();
+        assert!(heads[0].contains("mount=%2Flive&song=Artist%20-%20Next&"));
+        assert!(heads[1].contains("mount=%2Fsecond&song=Artist%20-%20Next&"));
+
+        host.encoders.stop("main");
+        host.titles.send(title("Last")).unwrap();
+        assert!(
+            host.next_head()
+                .contains("mount=%2Fsecond&song=Artist%20-%20Last&")
+        );
+        assert!(host.no_source_within(Duration::from_secs(1)));
     }
 
     #[test]
@@ -1941,9 +2343,9 @@ mod tests {
             Some([StoreMessage::Snapshot { .. }])
         ));
 
-        host.encoders.report("main", 0, |view| {
-            view.bytes = 4096;
-            view.seconds_encoded = 2.0;
+        host.encoders.report("main", 0, |current| {
+            current.status.bytes = 4096;
+            current.status.seconds_encoded = 2.0;
         });
 
         assert_eq!(wait(Duration::from_millis(200)), None);
@@ -1958,8 +2360,9 @@ mod tests {
         assert!(fields.contains(&"bytes"), "{fields:?}");
         assert!(fields.contains(&"secondsEncoded"), "{fields:?}");
 
-        host.encoders
-            .report("main", 0, |view| view.fail(EncoderFailure::Network));
+        host.encoders.report("main", 0, |current| {
+            current.status.fail(EncoderFailure::Network)
+        });
 
         let Some(messages) = wait(SOURCE_TIMEOUT) else {
             panic!("the failure made no patch");
@@ -1980,7 +2383,8 @@ mod tests {
         let port = silent_server.local_addr().unwrap().port();
         host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
-        host.encoders.report("main", 0, |view| view.bytes = 4096);
+        host.encoders
+            .report("main", 0, |current| current.status.bytes = 4096);
         host.encoders.stop("main");
         let subscription = host.store.subscribe(256);
         let next_messages = |subscription: &Subscription| {
@@ -2091,6 +2495,15 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_that_shoutcast_refuses_shows_as_forbidden() {
+        for error in [StreamError::Refused, StreamError::BitrateRefused] {
+            let shown = serde_json::to_value(EncoderFailure::from(&error));
+
+            assert_eq!(shown.unwrap(), "forbidden");
+        }
+    }
+
+    #[test]
     fn a_stop_shows_stopped_and_forgetting_the_encoder_removes_its_status() {
         let host = host();
         let (port, sources) = fake_icecast("HTTP/1.1 100 Continue");
@@ -2129,8 +2542,9 @@ mod tests {
         host.start(config(port, "/live")).unwrap();
         host.start(config(port, "/live")).unwrap();
 
-        host.encoders
-            .report("main", 0, |view| view.fail(EncoderFailure::Auth));
+        host.encoders.report("main", 0, |current| {
+            current.status.fail(EncoderFailure::Auth)
+        });
 
         assert_eq!(status(&host.store, "main")["state"], "connecting");
     }

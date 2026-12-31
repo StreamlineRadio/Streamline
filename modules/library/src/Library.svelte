@@ -17,6 +17,7 @@
 		type MenuItem,
 		type ShowToast
 	} from '@streamline/components';
+	import { Question } from '@streamline/components/internal';
 	import { keepTopRow, rowHeightOf } from './drop-spot';
 	import { formatDuration } from './duration';
 	import { listFolders, type FolderNode } from './folder-tree';
@@ -30,7 +31,6 @@
 	import type { FolderChange, SongChange } from './library-state';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import Question from './Question.svelte';
 	import { createQuestions } from './questions.svelte';
 	import { dragRows } from './reorder-drag';
 	import { Selection } from './selection.svelte';
@@ -1268,7 +1268,7 @@
 
 	{#if questions.asking}
 		{#key questions.asking}
-			<Question {...questions.asking} />
+			<Question {...questions.asking} cancelLabel={m.library_cancel()} />
 		{/key}
 	{/if}
 

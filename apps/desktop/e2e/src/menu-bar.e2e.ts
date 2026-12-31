@@ -27,6 +27,7 @@ const TITLE = {
 	help: '[data-testid="menu-help"]'
 };
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
+const INSTALL_ITEM = '[data-testid="menu-settings-install-plugin"]';
 const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
 const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
 const AUDIO_HOST_ITEM = '[data-testid="menu-settings-audio-host"]';
@@ -81,9 +82,16 @@ describe('the menu bar of the real app', () => {
 			selector
 		);
 
-	/** On Linux Graphics comes first in Settings, and Audio host after it. */
-	const moveToAudioHost = async () => {
+	/** From the first entry of Settings. What is between it and Graphics is greyed out. */
+	const moveToGraphics = async () => {
+		await waitUntil('the first entry to have the focus', () => hasFocus(INSTALL_ITEM));
+		await app.ui.typeInFocused(KEYS.down);
 		await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
+	};
+
+	/** On Linux Audio host comes after Graphics. */
+	const moveToAudioHost = async () => {
+		await moveToGraphics();
 		await app.ui.typeInFocused(KEYS.down);
 		await waitUntil('Audio host to have the focus', () => hasFocus(AUDIO_HOST_ITEM));
 	};
@@ -358,7 +366,7 @@ describe('the menu bar of the real app', () => {
 		const openSettings = async () => {
 			await app.ui.click(TITLE.settings);
 			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
-			await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS));
+			await moveToGraphics();
 		};
 
 		const openGraphics = async () => {
@@ -789,7 +797,7 @@ describe('the menu bar of the real app', () => {
 				await app.ui.click(TITLE.settings);
 				await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
 				if (name === 'Audio host') await moveToAudioHost();
-				else await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
+				else await moveToGraphics();
 				await app.ui.typeInFocused(KEYS.right);
 				await waitUntil('the submenu', () => menuIsOpen(name));
 

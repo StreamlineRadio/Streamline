@@ -3,9 +3,12 @@ import {
 	followState,
 	type DeckState,
 	type HostApi,
+	type InterfaceName,
+	type KnownName,
 	type LibraryListsChanged,
 	type LibraryPage,
 	type LibraryState,
+	type MountSettings,
 	type StateMessage
 } from './host-api';
 
@@ -21,6 +24,24 @@ type Listener<State> = (states: ReadonlyMap<string, State>) => void;
 /** `pnpm check` reads what is in here. Nothing runs it. */
 const inAPage = (page: (hostApi: HostApi) => void) => void page;
 
+describe('hostApi in the settings dialog', () => {
+	it('has the settings, and what a page needs for its own state', () => {
+		const mount: MountSettings = (_element, hostApi) => {
+			hostApi.settings.follow((values) => {
+				expectTypeOf(values.fade).toEqualTypeOf<boolean | number | string>();
+			});
+			expectTypeOf(hostApi.settings.save('fade', 3)).resolves.toBeVoid();
+			followState(hostApi, DECK, (states) => {
+				expectTypeOf(states).toEqualTypeOf<ReadonlyMap<string, Partial<DeckState>>>();
+			});
+			expectTypeOf(hostApi.rpc(hostApi.instanceId, DECK, 'play')).resolves.toBeNull();
+			// @ts-expect-error there is no window to show it in
+			hostApi.showToast({ kind: 'info', text: 'Hi' });
+		};
+		void mount;
+	});
+});
+
 describe('hostApi.rpc', () => {
 	it('knows the commands of the app, what they take and what they give', () => {
 		inAPage(({ rpc }) => {
@@ -33,6 +54,14 @@ describe('hostApi.rpc', () => {
 			expectTypeOf(
 				rpc('library', LIBRARY, 'readList', { query })
 			).resolves.toEqualTypeOf<LibraryPage>();
+			const folder = { name: 'Jingles', parentId: null };
+			expectTypeOf(rpc('library', LIBRARY, 'createFolder', folder)).resolves.toBeString();
+			const move = { folderId: 'a', beforeId: 'b' };
+			expectTypeOf(rpc('library', LIBRARY, 'moveFolder', { request: move })).resolves.toBeNull();
+			const add = { folderId: 'a', songs: ['b'], beforeId: 3 };
+			expectTypeOf(rpc('library', LIBRARY, 'addEntries', { request: add })).resolves.toEqualTypeOf<
+				(number | null)[]
+			>();
 			const isPlaying = true as boolean;
 			expectTypeOf(rpc('deck-1', DECK, isPlaying ? 'pause' : 'play')).resolves.toBeNull();
 		});
@@ -52,6 +81,8 @@ describe('hostApi.rpc', () => {
 			void rpc('deck-1', DECK, 'seek', { seconds: 3, exact: true });
 			// @ts-expect-error a song has one of the two
 			void rpc('library', LIBRARY, 'findSongs', { songs: [{ title: 'a' }] });
+			// @ts-expect-error the id of an entry is a number
+			void rpc('library', LIBRARY, 'removeEntries', { folderId: 'a', entries: ['b'] });
 			// @ts-expect-error it has no commands
 			void rpc('master', 'streamline:master@1', 'play');
 		});
@@ -232,5 +263,33 @@ describe('followState', () => {
 			const show: Listener<Partial<Queue>> = () => {};
 			followState(hostApi, later, show);
 		});
+	});
+});
+
+/** The form of `docs/plugins/js-sdk.md` for a generic function of an author. */
+describe('a helper of an author that takes the name of an interface', () => {
+	function followCount<Name extends InterfaceName>(
+		hostApi: HostApi,
+		interfaceName: KnownName<Name>,
+		show: (count: number) => void
+	) {
+		return followState<Name>(hostApi, interfaceName, (states) => show(states.size));
+	}
+
+	it('takes the names that hostApi takes, and no other', () => {
+		inAPage((hostApi) => {
+			followCount(hostApi, DECK, () => {});
+			followCount(hostApi, PLAYLIST, () => {});
+			// @ts-expect-error it is `streamline:deck@1`
+			followCount(hostApi, NOT_THERE, () => {});
+		});
+	});
+
+	it('can not take the name as a plain `Name`', () => {
+		function plain<Name extends InterfaceName>(hostApi: HostApi, interfaceName: Name) {
+			// @ts-expect-error it has to be a `KnownName<Name>`
+			return followState<Name>(hostApi, interfaceName, () => {});
+		}
+		void plain;
 	});
 });

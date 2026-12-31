@@ -3,7 +3,7 @@ import { elementUnderToasts } from '@streamline/components/internal';
 import { commands, type CommandError, type HeldKeys } from '../lib/bindings';
 import { SongDrag, addSongTarget, songTargetAt, type SongsOver } from '../lib/song-drag';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
-import { FramePresses, POINTER_NEWS, doneElsewhere } from './frame-press';
+import { FramePresses, POINTER_NEWS, newsFromElsewhere } from './frame-press';
 
 interface PageHost {
 	windowId: string;
@@ -51,6 +51,12 @@ export class PageSongDrags {
 			case 'stopTakingSongs':
 				return this.#stopTaking();
 		}
+	}
+
+	/** The page says that the user presses or lets go in it. */
+	hear(what: 'pressed' | 'letGo') {
+		const frame = this.#host.frame();
+		if (frame) void this.#presses.hear(what, frame);
 	}
 
 	/** The page is gone, or another one opens in the frame. */
@@ -120,6 +126,8 @@ export class PageSongDrags {
 class PagePress {
 	/** Whether the user pressed in the page at all. On Windows the system has to say so first. */
 	readonly isReal: Promise<boolean>;
+	/** The page that the pointer was over when the app first knew that the button is down. */
+	readonly #beganOver: Promise<MessageEventSource | null>;
 	readonly #frame: HTMLIFrameElement;
 	readonly #presses: FramePresses;
 	readonly #listening = new AbortController();
@@ -138,20 +146,19 @@ class PagePress {
 	#isPressedAgain: Promise<boolean> | undefined;
 	/** What the system says was held when the app saw that the button is up. */
 	#heldKeys: Promise<HeldKeys | null> | undefined;
+	/** And whether the user pressed somewhere else than in the page. */
+	#wasElsewhere: Promise<boolean> | undefined;
 
 	constructor(frame: HTMLIFrameElement, presses: FramePresses) {
 		this.#frame = frame;
 		this.#presses = presses;
 		const listening = { capture: true, signal: this.#listening.signal };
 		for (const type of POINTER_NEWS) {
-			window.addEventListener(
-				type,
-				(event) => doneElsewhere(event, frame) && this.end(),
-				listening
-			);
+			window.addEventListener(type, (event) => this.#hearNews(event), listening);
 		}
 		window.addEventListener('keydown', (event) => this.#cancelOnEscape(event), listening);
 		this.isReal = presses.isIn(frame);
+		this.#beganOver = this.isReal.then((isReal) => (isReal ? presses.pageUnderPointer() : null));
 		this.isReal.then((isReal) => {
 			if (!isReal) return this.end();
 			// Not sooner: the app can hear only now that the pointer came over the page, before the press.
@@ -215,6 +222,22 @@ class PagePress {
 		this.#movedTo = undefined;
 	}
 
+	/** The user presses or lets go elsewhere, so this press is over or was never here. */
+	async #hearNews(event: Event) {
+		const news = newsFromElsewhere(event, this.#frame);
+		if (!news) return;
+		const { what, page } = news;
+		if (page) {
+			// Any page can say this at any time, so it only ends a sure press when it can be true.
+			const beganOver = await this.#beganOver;
+			const isSure = beganOver === this.#frame.contentWindow;
+			if (isSure && this.#presses.isStillDown) return;
+			const hasToBeThere = isSure || (what === 'pressed' && beganOver !== page);
+			if (hasToBeThere && (await this.#presses.pageUnderPointer()) !== page) return;
+		}
+		this.end();
+	}
+
 	/** The user went on before the press, so it was not in this page. */
 	#endWhenBefore(event: PointerEvent): boolean {
 		const isBefore = this.#presses.isFromBefore(event);
@@ -249,6 +272,7 @@ class PagePress {
 		if (this.#isLetGo) return;
 		this.#isLetGo = true;
 		this.#heldKeys = this.#presses.heldKeys();
+		this.#wasElsewhere = this.#presses.wasElsewhere(this.#frame);
 		layOutPage();
 		setTimeout(() => !this.isOver && this.end(), LET_GO_TIMEOUT);
 	}
@@ -262,7 +286,7 @@ class PagePress {
 		const [dropped, heard] = [this.#droppedAt, this.#heardAt];
 		if (!dropped || !heard || !this.#isOutside) return;
 		if (songTargetAt(dropped.x, dropped.y) !== songTargetAt(heard.x, heard.y)) return this.end();
-		if (await this.#isPressedAgain) return this.end();
+		if ((await this.#isPressedAgain) || (await this.#wasElsewhere)) return this.end();
 		const held = (await this.#heldKeys) ?? heard;
 		const [shift, copy] = [dropped.shift && held.shift, dropped.copy && held.copy];
 		this.#finish({ ...dropped, shift, copy });

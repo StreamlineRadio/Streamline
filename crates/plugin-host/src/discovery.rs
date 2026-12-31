@@ -4,7 +4,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ use streamline_plugin_api::{Manifest, ModuleId};
 use crate::{BrokenInterface, Bundled, Description, Package, PackageError, check_update};
 
 /// What the file of a package ends in.
-const EXTENSION: &str = "slplugin";
+pub const EXTENSION: &str = "slplugin";
 
 /// What a scan found.
 #[derive(Debug)]
@@ -74,6 +73,7 @@ pub enum Refusal {
     ReservedId,
     #[error("the module is in {} files of the folder, and only one of them may be there", files.len())]
     SameModule {
+        module_id: ModuleId,
         /// Every file of the folder with this module, this one too, by path. The candidates of
         /// the module share the list.
         files: Arc<[PathBuf]>,
@@ -161,7 +161,7 @@ fn read_drop_in(
             return None;
         }
         match entry {
-            Ok(entry) if is_package_name(&entry.file_name()) => paths.push(entry.path()),
+            Ok(entry) if is_package_file(&entry.path()) => paths.push(entry.path()),
             Ok(_) => {}
             Err(err) => tracing::warn!(%err, "can't read an entry of the drop-in folder"),
         }
@@ -182,9 +182,9 @@ fn read_drop_in(
     Some((read, None))
 }
 
-fn is_package_name(name: &OsStr) -> bool {
-    Path::new(name)
-        .extension()
+/// Whether the file is a package by its name.
+pub fn is_package_file(path: &Path) -> bool {
+    path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
@@ -227,6 +227,7 @@ fn judge(
                 if let Some(files) = modules_in_several_files.get(&manifest.id) {
                     return Err(Refusal::SameModule {
                         files: Arc::clone(files),
+                        module_id: manifest.id,
                     });
                 }
                 let relation = relation(&manifest, installed);
@@ -579,9 +580,12 @@ kind = "headless"
             panic!("{:?}", found.candidates);
         };
         for candidate in [first, second] {
-            assert!(
-                matches!(refusal(candidate), Refusal::SameModule { files } if **files == [one.clone(), two.clone()])
-            );
+            assert!(matches!(
+                refusal(candidate),
+                Refusal::SameModule { module_id, files }
+                    if module_id.as_str() == "com.alice.logger"
+                        && **files == [one.clone(), two.clone()]
+            ));
         }
         assert!(matches!(refusal(broken), Refusal::Package(_)));
         assert_eq!(offer(mixer).manifest.id.as_str(), "com.alice.mixer");
@@ -601,7 +605,7 @@ kind = "headless"
             .candidates
             .iter()
             .map(|candidate| match refusal(candidate) {
-                Refusal::SameModule { files } => files,
+                Refusal::SameModule { files, .. } => files,
                 other => panic!("{other}"),
             })
             .collect();

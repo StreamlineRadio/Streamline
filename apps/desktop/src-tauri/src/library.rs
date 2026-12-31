@@ -927,8 +927,8 @@ pub async fn library_delete_from_device(
             LibraryDeleteItems::Songs { song_ids } => library.items(&song_ids),
         }
         .map_err(db_error)?;
-        let report =
-            delete_files(&library, decks.as_deref(), &songs, permanently).map_err(db_error)?;
+        let report = delete_files(&library, decks.as_deref(), &songs, permanently, false)
+            .map_err(db_error)?;
         let failed = report
             .failed
             .into_iter()
@@ -957,6 +957,7 @@ pub fn delete_files(
     decks: Option<&Decks>,
     songs: &[Song],
     permanently: bool,
+    by_module: bool,
 ) -> Result<DeleteReport, streamline_db::Error> {
     let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
     let in_decks = decks
@@ -967,7 +968,7 @@ pub fn delete_files(
     } else {
         DeleteMode::Trash
     };
-    library.delete_from_device(&song_ids, mode, &in_decks)
+    library.delete_from_device(&song_ids, mode, &in_decks, by_module)
 }
 
 /// The items that are in a deck or on their way into one: by id, or because a deck may have their

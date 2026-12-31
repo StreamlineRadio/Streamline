@@ -8,6 +8,7 @@ use std::thread;
 use crate::graph::{Graph, GraphBuilder, Node};
 use crate::limiter::CEILING;
 use crate::parameter::Parameter;
+use crate::scheduler::Timeline;
 use crate::{BLOCK_FRAMES, Block, CHANNELS};
 
 pub struct Constant(pub f32);
@@ -65,6 +66,48 @@ impl Node for Sine {
 
 pub fn sine_sample(frequency: f64, frame: u64) -> f32 {
     (std::f64::consts::TAU * frequency * frame as f64 / f64::from(crate::SAMPLE_RATE)).sin() as f32
+}
+
+/// The samples of both channels in a frame, for `frame` counted from 0.
+pub struct Signal<F> {
+    pub samples: F,
+    pub frame: usize,
+}
+
+impl<F: Fn(usize) -> [f32; CHANNELS] + Send> Node for Signal<F> {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+        for index in 0..BLOCK_FRAMES {
+            for (channel, sample) in output.iter_mut().zip((self.samples)(self.frame)) {
+                channel[index] = sample;
+            }
+            self.frame += 1;
+        }
+    }
+}
+
+/// Samples from -1.0 to 1.0, the same ones for the same start.
+pub struct Noise(pub u32);
+
+impl Noise {
+    pub fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0 as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+}
+
+/// The next blocks of a graph on a timeline, frame by frame.
+pub fn render_frames(
+    graph: &mut Graph,
+    timeline: &mut Timeline,
+    blocks: usize,
+) -> Vec<[f32; CHANNELS]> {
+    let mut frames = Vec::with_capacity(blocks * BLOCK_FRAMES);
+    for _ in 0..blocks {
+        timeline.render(graph);
+        let [left, right] = graph.output();
+        frames.extend(left.iter().zip(right).map(|(left, right)| [*left, *right]));
+    }
+    frames
 }
 
 /// Silent node that raises its flag when dropped.

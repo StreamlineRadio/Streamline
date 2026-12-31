@@ -23,9 +23,11 @@ mod entries;
 mod files;
 mod folder_undo;
 mod folders;
+mod for_modules;
 mod import;
 mod song_reads;
 mod song_undo;
+mod user_undo;
 
 use folder_undo::FolderUndo;
 use song_undo::SongUndo;
@@ -35,6 +37,7 @@ pub use entries::{Spot, Transfer, read_page};
 pub use files::{DeleteFailure, DeleteMode, DeleteReport, LocateError, Located};
 pub use folder_undo::MissingSongs;
 pub use folders::{FolderLine, NameClash, OnNameClash};
+pub use for_modules::MAX_FOLDERS_FOR_MODULES;
 pub use import::{FolderClash, ImportError, ImportRequest};
 pub use song_undo::UndoneSongs;
 pub use streamline_db::GoBackProblem;
@@ -260,9 +263,17 @@ impl<T> Changed<T> {
     /// Reads the tree after the change, on the writer's connection.
     fn tree(conn: &Connection, value: T, lists: Vec<String>) -> Result<Self, Error> {
         Ok(Self {
-            tree: Some(streamline_db::folders::list(conn)?),
-            ..Self::lists(value, lists)
+            lists,
+            ..Self::with_tree(value, streamline_db::folders::list(conn)?)
         })
+    }
+
+    /// A change of the tree alone, which is this one after it.
+    fn with_tree(value: T, tree: Vec<Folder>) -> Self {
+        Self {
+            tree: Some(tree),
+            ..Self::lists(value, Vec::new())
+        }
     }
 }
 
@@ -396,16 +407,14 @@ fn tree_json(folders: &[Folder]) -> Value {
             .get(&parent_id)
             .into_iter()
             .flatten()
-            .map(|folder| {
-                json!({
-                    "id": folder.id,
-                    "name": folder.name,
-                    "children": nodes(children, Some(&folder.id)),
-                })
-            })
+            .map(|folder| folder_json(folder, nodes(children, Some(&folder.id))))
             .collect()
     }
     nodes(&children, None)
+}
+
+fn folder_json(folder: &Folder, children: Value) -> Value {
+    json!({"id": folder.id, "name": folder.name, "children": children})
 }
 
 impl Library {

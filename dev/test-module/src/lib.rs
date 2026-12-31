@@ -24,7 +24,8 @@ pub const PEER_GATE: &str = "test:peer/gate@1.0.0";
 pub const REMOTE_WASM: &[u8] = include_bytes!(env!("TEST_REMOTE_WASM"));
 
 /// A WASM component that reads and changes the library. It implements `test:librarian@1`, calls
-/// `streamline:library@1`, and imports only the host API. `librarian/wit` says what its commands do.
+/// `streamline:library@1` with the SDK, and imports only the host API. `librarian/wit` says what its
+/// commands do.
 pub const LIBRARIAN_WASM: &[u8] = include_bytes!(env!("TEST_LIBRARIAN_WASM"));
 
 /// A WASM component that brings an interface of its own, `com.alice:playlist@1`, which
@@ -49,7 +50,7 @@ pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");
 /// `background/src/lib.rs` says what its one command does.
 pub const BACKGROUND_WASM: &[u8] = include_bytes!(env!("TEST_BACKGROUND_WASM"));
 
-/// The example of the SDK, `sdk/examples/hello-module`, which plugin authors start from.
+/// The example of the SDK, `sdk/examples/hello-module`.
 pub const HELLO_WASM: &[u8] = include_bytes!(env!("HELLO_MODULE_WASM"));
 
 pub const HELLO_MANIFEST: &str = include_str!("../../../sdk/examples/hello-module/manifest.toml");

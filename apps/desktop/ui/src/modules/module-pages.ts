@@ -11,25 +11,30 @@ const SHORTEST_WAIT_MS = 900;
 /** After this the next one goes, or a module that is slow to load would keep all others away. */
 const LONGEST_TURN_MS = 1000;
 
-const modulePages = new Map<string, () => ModulePageState>();
+/** One per frame: a window and its settings dialog can each have one. */
+const modulePages = new Set<{ windowId: string; pageState: () => ModulePageState }>();
 
-/** Has the host watch the frame of a window until the function it gives is called. */
+/** Has the host watch a frame of a window until the function it gives is called. */
 export function watchModulePage(windowId: string, pageState: () => ModulePageState): () => void {
-	modulePages.set(windowId, pageState);
-	return () => {
-		if (modulePages.get(windowId) === pageState) modulePages.delete(windowId);
-	};
+	const page = { windowId, pageState };
+	modulePages.add(page);
+	return () => void modulePages.delete(page);
 }
 
 /**
- * How the frames in this page do, by window. The host calls this every second (page_watch.rs), and
- * a page that hangs doesn't answer it. Where a frame has a process of its own (WebView2) this page
- * goes on while the frame hangs, so it asks each frame in turn.
+ * How the frames in this page do, by window: a window is hung when one of its frames is. The host
+ * calls this every second (page_watch.rs), and a page that hangs doesn't answer it. Where a frame
+ * has a process of its own (WebView2) this page goes on while the frame hangs, so it asks each
+ * frame in turn.
  */
 export function modulePageStates(): Record<string, ModulePageState> {
-	return Object.fromEntries(
-		[...modulePages].map(([windowId, pageState]) => [windowId, pageState()])
-	);
+	const states: Record<string, ModulePageState> = {};
+	for (const { windowId, pageState } of modulePages) {
+		// Every frame is asked, also when another one of the window hangs already.
+		const state = pageState();
+		if (states[windowId] !== 'hung') states[windowId] = state;
+	}
+	return states;
 }
 
 interface Turn {

@@ -179,6 +179,89 @@ The message shows in the top third of the window that you call it from. `kind` i
 - The same text twice is one message, which starts its time again.
 - Messages that don't fit wait behind a "+N".
 
+## Dialogs
+
+A dialog that you draw yourself, such as the `Modal` of [the SDK](./js-sdk.md), stays inside your frame. For a dialog with more room, or one that blocks your whole window, ask Streamline. That one is in front of all windows. Only your own window waits for it, and the user can go on in the others.
+
+### A question
+
+```js
+const isSure = await hostApi.ask({
+	title: 'Delete',
+	text: 'Delete "Intro"?',
+	confirm: 'Delete',
+	cancel: 'Keep',
+	destructive: true
+});
+if (isSure) deleteSong();
+```
+
+It gives `true` for the button `confirm`. It gives `false` for `cancel`, the X and Escape. The button `cancel` has the focus. `destructive` makes the other one red. Use it when something goes away.
+
+The texts show as they are, never as HTML, so give them in [the language of the user](#languages). Only `text` can have line breaks. The name of your module is always in front of the title, and you can leave the title out.
+
+Streamline leaves out characters that nobody sees, such as those that turn the direction of the text. A song title can have them. When nothing is left of a text, `ask` rejects with `wrongPayload`.
+
+### A dialog with a page of your own
+
+```js
+const answer = await hostApi.openDialog({
+	title: 'Rename',
+	width: 320,
+	height: 84,
+	value: { name: 'Intro' }
+});
+if (answer) rename(answer.name);
+```
+
+Streamline makes the dialog, with the title and the X. What is in it comes from `ui/dialog.js`, which exports `mount` like `index.js` does:
+
+```js
+export function mount(element, hostApi) {
+	const { dialog } = hostApi;
+	const form = document.createElement('form');
+	const input = document.createElement('input');
+	input.autofocus = true;
+	input.value = dialog.value.name;
+	input.oninput = () => dialog.setUnsaved(true);
+	form.append(input);
+	form.onsubmit = (event) => {
+		event.preventDefault();
+		dialog.close({ name: input.value });
+	};
+	element.append(form);
+}
+```
+
+- `dialog.value` is the `value` of `openDialog`. There is one `dialog.js` for all your dialogs, so with more than one, say in there which one it is.
+- `dialog.close(answer)` closes the dialog, and `openDialog` gives that answer. When the user closes it, `openDialog` gives `undefined`.
+- `dialog.setUnsaved(true)` says that the user would lose something. Streamline then asks before the X or Escape closes the dialog. `dialog.close` never asks.
+
+The value and the answer go as JSON. `width` and `height` are those of your page in pixels, from 160 to 900 and from 40 to 600. They stay the same while the dialog is open. In a small window the dialog is smaller, and what doesn't fit scrolls.
+
+It is a page like the one in your window, in a frame of its own with the same limits. `hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` there. It has no messages, covers, songs or meters, and it opens no dialogs.
+
+The control with `autofocus` gets the keyboard, or else the first field or button. On Linux you see that once the user presses a key. When that key is Enter and the control is a button, it doesn't press the button yet.
+
+A dialog that comes within 2 seconds after the user pressed `confirm` in a question doesn't get the keyboard. The user goes into it with Tab or the mouse. The same goes for a user who has gone to another window by the time your page is there.
+
+The X always closes the dialog. Escape does too, unless your page uses it.
+
+### When it doesn't open
+
+`ask` and `openDialog` reject with a `HostError`:
+
+- `busy`: your window has a dialog already, or one that waits. That can be its settings.
+- `denied`: the user works in another window.
+- `wrongPayload`: a text is empty. `message` says which one.
+- `tooLarge`: the value is too large.
+
+So open a dialog when the user does something in your window. For something that happens by itself, use a [message](#messages).
+
+After the user closes a dialog of yours, the next one waits for 2 seconds. When the page closes it, the next one opens a second after that one opened. It opens at once when the user has pressed `confirm`, or presses in your window with the mouse. It doesn't open when the user has gone to another window by then.
+
+The dialog closes when your module stops or its window closes. There is no answer then, because your page is gone too.
+
 ## Cover art
 
 ```js
@@ -280,19 +363,58 @@ An instance that isn't there shows silence, and the meter starts by itself when 
 
 If you want a meter that looks different, `level` is in the [state](#state) and you can draw it yourself. Don't use a canvas for each one then. From about 8 canvases in a window on, macOS shows all meters in it too late, also those of other modules.
 
+## Your own part of the settings dialog
+
+The settings in [your manifest](./manifest.md#settings) show in a dialog of Streamline, and you do nothing for that. With a `[settingsPage]` in the manifest you also get a part of that dialog to draw yourself. It starts at `ui/settings.js`:
+
+```js
+export function mount(element, hostApi) {
+	const input = document.createElement('input');
+	input.type = 'color';
+	element.append(input);
+
+	hostApi.settings.follow((values) => (input.value = values.color));
+	input.onchange = () => hostApi.settings.save('color', input.value);
+}
+```
+
+It is a page like the one in your window, in a frame of its own with the same limits. Streamline calls `mount` each time that the user opens the dialog. The dialog around it is of Streamline: the title, the X, the buttons and the settings in the form.
+
+- `settings.follow(listener)` gives the values of all your settings, by their key. It calls the listener at once, and again after every change, also one in the form. It returns the function that stops it.
+- `settings.save(key, value)` saves one, for the same window as the form does. It rejects with `wrongPayload` when the manifest doesn't have the setting or doesn't allow the value. A save that you called before the dialog closed is still done.
+- `settings.setUnsaved(true)` says that something isn't saved, such as a wrong entry. Call it with `false` once that is over.
+
+There is no Save button. Save a value as soon as it is right, like the form does. While something isn't saved, Streamline asks the user before it closes the dialog. The user can then close it anyway, and what wasn't saved is lost. "Make this the default" and "Use for all windows" don't go on either, and your part gets the focus.
+
+`hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` here, as in your window. It has no messages, covers, songs or meters. Say what is wrong in the page itself.
+
+Keep in mind:
+
+- The page is as high as the `height` in your manifest, and scrolls when you need more. It is about 510 pixels wide at most, and narrower in a small window.
+- Tab goes through your controls and on to the buttons of the dialog.
+- Escape closes the dialog. If you have a use for it yourself, such as a menu that is open, call `preventDefault`. The components of [the SDK](./js-sdk.md) do that.
+- A dialog that you draw covers your own frame, and nothing outside of it.
+- Only call `focus()` while the user works in your part. Streamline takes the focus back when the user is elsewhere, and closes your part when that happens more than 5 times in a second. For now it also takes the focus back from a screen reader that goes into your part without Tab (#881).
+
 ## Limits
 
-These count per window.
+These count per window. A page in a dialog has its own.
 
 | What                                 | At most              | After that                                                        |
 | ------------------------------------ | -------------------- | ----------------------------------------------------------------- |
 | Commands without an answer           | 16                   | `busy`                                                            |
 | Covers without an answer             | 200                  | `busy`                                                            |
+| Settings that wait to be saved       | 16                   | `busy`                                                            |
 | Subscriptions                        | 16                   | The new one is refused, with `busy` in the console                |
 | Meters                               | 32                   | The new one is refused, with `busy` in the console                |
 | Messages that are open               | 20                   | The oldest one closes. One with `lasting` closes after all others |
 | Text of a message                    | 1000 characters      | The rest is cut off                                               |
 | Payload or answer of a command       | 1 MiB                | `tooLarge`                                                        |
+| Dialogs that are open                | 1                    | `busy`                                                            |
+| Value or answer of a dialog          | 64 KiB               | `tooLarge`, which `dialog.close` throws                           |
+| Title of a dialog                    | 100 characters       | The rest is cut off                                               |
+| Text of a question                   | 1000 characters      | The rest is cut off                                               |
+| Button of a question                 | 40 characters        | The rest is cut off                                               |
 | Songs in one drag                    | About 29,000         | The drag doesn't start, with `tooLarge` in the console            |
 | A file in `ui/messages/`             | 1 MiB                | It counts as missing                                              |
 | State that waits for a slow listener | 256 changes, or 4 MB | You get a new `snapshot`                                          |

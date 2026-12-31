@@ -13,6 +13,7 @@ Files the deck has to refuse without panicking or hanging (MED-07). Each one is 
 | `truncated.m4a`         | the first 4096 bytes of `aac-moov-end.m4a`, which lost its index          | `Unsupported`        |
 | `zero-channels.wav`     | the first 100 bytes of `wav.wav`, with 0 channels in the header           | `Corrupt`            |
 | `zero-sample-rate.flac` | the first 100 bytes of `flac.flac`, with a sample rate of 0 in the header | `Corrupt`            |
+| `high-sample-rate.wav`  | the first 100 bytes of `wav.wav`, with 768,001 Hz in the header           | `Corrupt`            |
 | `adpcm.wav`             | 0.1 s of ADPCM in a WAV, a codec the decoder doesn't have                 | `UnsupportedCodec`   |
 | `alac.m4a`              | 0.1 s of ALAC in an M4A, a codec the decoder doesn't have                 | `UnsupportedCodec`   |
 

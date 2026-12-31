@@ -13,7 +13,7 @@ use streamline_media::{
 };
 
 /// The files in `fixtures/audio/bad` that can't play, and why.
-const BAD_FIXTURES: [(&str, LoadError); 11] = [
+const BAD_FIXTURES: [(&str, LoadError); 12] = [
     ("empty.mp3", LoadError::Empty),
     ("not-audio.mp3", LoadError::Unsupported),
     ("truncated-in-tag.mp3", LoadError::Truncated),
@@ -24,6 +24,7 @@ const BAD_FIXTURES: [(&str, LoadError); 11] = [
     ("truncated.m4a", LoadError::Unsupported),
     ("zero-channels.wav", LoadError::Corrupt),
     ("zero-sample-rate.flac", LoadError::Corrupt),
+    ("high-sample-rate.wav", LoadError::Corrupt),
     ("adpcm.wav", LoadError::UnsupportedCodec),
     ("alac.m4a", LoadError::UnsupportedCodec),
 ];
@@ -106,6 +107,20 @@ fn the_analysis_pass_gives_the_same_reasons() {
         let result = analyze(&bad_fixture(name), &read_gate, || false);
         assert_eq!(result, Err(AnalysisError::Failed(reason)), "{name}");
     }
+}
+
+#[test]
+fn a_song_of_768_khz_plays_and_is_analyzed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("song.wav");
+    let mut bytes = fs::read(fixture("wav.wav")).unwrap();
+    bytes[24..28].copy_from_slice(&768_000_u32.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let (deck, mut output) = new_deck();
+    assert_plays_to_the_end(&deck, &mut output, &path);
+    let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false);
+    assert!(analysis.is_ok(), "{analysis:?}");
 }
 
 #[test]

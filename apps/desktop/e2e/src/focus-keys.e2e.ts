@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
+import { loadWithSettings } from './load-module.ts';
+import { packModule, SETTINGS_OF_EVERY_KIND } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** The values WebDriver gives these keys. */
 const KEYS = { enter: '\uE007', space: '\uE00D', f5: '\uE035', escape: '\uE00C' };
+const SETTINGS_MODULE = 'com.example.switch';
 const VIEW_MENU = '[data-testid="menu-view"]';
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const DIALOG_INPUT = '[role="dialog"] input[type="text"]';
@@ -53,6 +56,15 @@ describe('the keys the app captures', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			await loadWithSettings(
+				app,
+				SETTINGS_MODULE,
+				packModule(
+					SETTINGS_MODULE,
+					{ 'index.js': 'export const mount = () => {};' },
+					{ settings: SETTINGS_OF_EVERY_KIND }
+				)
+			);
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {
@@ -77,7 +89,7 @@ describe('the keys the app captures', () => {
 							},
 							{
 								id: 'settings-1',
-								moduleId: 'com.example.settings',
+								moduleId: SETTINGS_MODULE,
 								title: '',
 								// Not at the top right, where the messages of the app show: without a sound
 								// device, as in CI, one says so there and takes the clicks on what is under it.
@@ -173,14 +185,14 @@ describe('the keys the app captures', () => {
 			await waitUntil('the dialog to close', async () => !(await isThere(selector)));
 		};
 
-		const settingsSay = (line: string) =>
-			waitUntil(`"${line}"`, () =>
-				run<boolean>(
-					`return [...document.querySelectorAll('[data-window-id="settings-1"] li')]
-						.some((item) => item.textContent.trim() === arguments[0]);`,
-					line
-				)
-			);
+		const isSaved = (settingsJson: string) =>
+			waitUntil(`the window to have ${settingsJson}`, async () => {
+				const { instances } = await app.inspect.call<{
+					instances: { id: string; settingsJson: string }[];
+				}>('rpc', { command: 'layout_active', args: {} });
+				const saved = instances.find(({ id }) => id === 'settings-1');
+				return saved?.settingsJson === settingsJson;
+			});
 
 		it('turns a switch of the settings on and off with Enter, and saves it', async () => {
 			await app.ui.click('[data-window-id="settings-1"] button[title="Settings"]');
@@ -188,7 +200,7 @@ describe('the keys the app captures', () => {
 
 			await takesEnter(SWITCH);
 			await app.ui.typeInFocused(KEYS.enter);
-			await settingsSay('A switch: true');
+			await isSaved('{"switch":true}');
 
 			await closeDialog(SWITCH);
 		});

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use streamline_encode::{Codec, Encoder, OpusCodec, VorbisCodec};
+use streamline_encode::{Codec, Encoder, OpusCodec, StreamTags, VorbisCodec};
 use streamline_stream::{IcecastConfig, StreamState, stream_with_reconnect};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -12,7 +12,7 @@ use crate::ogg::{
     BITRATE_KBPS, FORMAT, Listener, Program, assert_no_page_is_missing, assert_plays_on,
     ogg_config, pages, streams, titles,
 };
-use crate::relay::Relay;
+use crate::relay::{OGG_PAGE, Relay};
 use crate::support::title;
 
 /// Listeners join every 50 ms until the task is aborted, so some join right when the source is
@@ -49,19 +49,20 @@ async fn every_connection_starts_a_new_stream(name: &str, codec: Box<dyn Codec>)
     };
     let _turn = SOURCES.lock().await;
     let mount = mount(name);
-    let relay = Relay::start(icecast.port).await;
+    let relay = Relay::start(icecast.port, OGG_PAGE).await;
     let icecast_config = IcecastConfig {
         port: relay.port,
         ..ogg_config(&icecast, &mount)
     };
-    let (encoder, writer, mut reader) = Encoder::start(codec, |_| {}).unwrap();
+    let (_encoder, writer, mut reader) = Encoder::start(codec, |_| {}).unwrap();
     let playing = Program::new(writer).play_on();
     let (state, mut states) = watch::channel(StreamState::Connecting);
+    let (song_titles, receiver) = watch::channel(title("First title"));
     let streaming = tokio::spawn(async move {
         let on_status = |status: streamline_stream::StreamStatus| {
             state.send_replace(status.state);
         };
-        stream_with_reconnect(&icecast_config, &mut reader, on_status).await
+        stream_with_reconnect(&icecast_config, &mut reader, &receiver, on_status).await
     });
     states
         .wait_for(|&state| state == StreamState::Live)
@@ -83,7 +84,7 @@ async fn every_connection_starts_a_new_stream(name: &str, codec: Box<dyn Codec>)
             .unwrap();
         if connection == 2 {
             sleep(Duration::from_secs(1)).await;
-            encoder.start_stream(title("Second title"));
+            song_titles.send(title("Second title")).unwrap();
         }
         relay.restore();
         states
@@ -137,12 +138,12 @@ async fn every_connection_starts_a_new_stream(name: &str, codec: Box<dyn Codec>)
 
 #[tokio::test]
 async fn every_opus_connection_starts_a_new_stream() {
-    let codec = OpusCodec::new(BITRATE_KBPS, FORMAT, title("First title")).unwrap();
+    let codec = OpusCodec::new(BITRATE_KBPS, FORMAT, StreamTags::default()).unwrap();
     every_connection_starts_a_new_stream("opus-again", Box::new(codec)).await;
 }
 
 #[tokio::test]
 async fn every_vorbis_connection_starts_a_new_stream() {
-    let codec = VorbisCodec::new(BITRATE_KBPS, FORMAT, title("First title")).unwrap();
+    let codec = VorbisCodec::new(BITRATE_KBPS, FORMAT, StreamTags::default()).unwrap();
     every_connection_starts_a_new_stream("vorbis-again", Box::new(codec)).await;
 }

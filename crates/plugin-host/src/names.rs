@@ -8,7 +8,7 @@ use streamline_db::{Connection, Error, Writer, settings};
 const KEY_PREFIX: &str = "moduleName.";
 
 /// The name of a module by language, as its manifest has it.
-pub(crate) type Name = BTreeMap<String, String>;
+pub type Name = BTreeMap<String, String>;
 
 /// By module id.
 pub(crate) fn load(conn: &Connection) -> Result<HashMap<String, Name>, Error> {

@@ -232,11 +232,11 @@ impl FileFilter {
     }
 }
 
-type SendPicked = Box<dyn FnOnce(Vec<FilePath>) + Send>;
+pub(crate) type SendPicked = Box<dyn FnOnce(Vec<FilePath>) + Send>;
 
 /// The dialog plugin answers through a callback. This awaits it, so no thread waits on the
 /// dialog.
-async fn picked<R: Runtime>(
+pub(crate) async fn picked<R: Runtime>(
     dialog: FileDialogBuilder<R>,
     show: impl FnOnce(FileDialogBuilder<R>, SendPicked),
 ) -> Result<Vec<PathBuf>, String> {

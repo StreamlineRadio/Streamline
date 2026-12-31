@@ -48,6 +48,8 @@
 	let openSubmenuId = $state<string>();
 	let lastFocusedId = $state<string>();
 	let dialogOpen = $state(hasDialog());
+	/** The menu whose title had the focus when a dialog took it. */
+	let menuBehindDialog: string | undefined;
 	let viewport = $state(measureViewport());
 
 	const tabStopId = $derived(menus.find((menu) => menu.id === lastFocusedId)?.id ?? menus[0]?.id);
@@ -182,6 +184,12 @@
 		if (menuId) lastFocusedId = menuId;
 	}
 
+	function handleFocusout({ relatedTarget }: FocusEvent) {
+		const isTakenByDialog =
+			relatedTarget instanceof Element && relatedTarget.closest('[data-modal]');
+		menuBehindDialog = isTakenByDialog ? lastFocusedId : undefined;
+	}
+
 	function handleWindowKeydown(event: KeyboardEvent) {
 		if (event.key !== 'Escape') return;
 		if (openSubmenuId !== undefined) closeSubmenu(true);
@@ -203,11 +211,18 @@
 	 * A dialog that covers the page takes the bar too: it closes its menu and can't be used until the
 	 * dialog is gone. A dialog of a module window leaves the bar alone.
 	 */
-	function syncDialog() {
+	async function syncDialog() {
 		dialogOpen = hasDialog();
-		if (!dialogOpen) return;
-		openId = undefined;
-		openSubmenuId = undefined;
+		if (dialogOpen) {
+			openId = undefined;
+			openSubmenuId = undefined;
+		} else if (menuBehindDialog !== undefined) {
+			const menuId = menuBehindDialog;
+			menuBehindDialog = undefined;
+			// The dialog gives the focus back when it closes, but the bar can't take it before this.
+			await tick();
+			if (document.activeElement === document.body) titleOf(menuId)?.focus();
+		}
 	}
 
 	$effect(() => {
@@ -287,7 +302,7 @@
 			disabled={entry.disabled}
 			tabindex="-1"
 			data-testid={testId}
-			class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-primary-100 hover:bg-primary-800 focus:bg-primary-800 focus:outline-none disabled:text-primary-500 disabled:hover:bg-transparent"
+			class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs wrap-anywhere text-primary-100 hover:bg-primary-800 focus:bg-primary-800 focus:outline-none disabled:text-primary-500 disabled:hover:bg-transparent"
 			onclick={() => choose(entry)}
 			onpointerenter={inSubmenu ? undefined : hoverEntryWithoutSubmenu}
 		>
@@ -332,6 +347,7 @@
 	class="relative flex shrink-0 items-center gap-1 border-b border-primary-800 px-2 py-0.5 focus:outline-none"
 	onkeydown={handleKeydown}
 	onfocusin={handleFocusin}
+	onfocusout={handleFocusout}
 >
 	{#each menus as menu (menu.id)}
 		<div role="none" class="relative" data-menu={menu.id}>

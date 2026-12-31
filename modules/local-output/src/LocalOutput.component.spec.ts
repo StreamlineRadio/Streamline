@@ -114,8 +114,22 @@ describe('LocalOutput', () => {
 		expect(onpick).toHaveBeenCalledWith('pipewire:speakers');
 	});
 
+	it('says nothing until its state is known, and keeps everything in its place then', async () => {
+		const { container, rerender } = renderOutput(undefined);
+		const elements = () => Array.from(container.querySelectorAll('*:not(option)'));
+		const elementsBefore = elements();
+		expect(status().textContent!.trim()).toBe('');
+		expect(optionLabels()).toEqual(['', 'Speakers (default)', 'Headphones']);
+		expect(select()).toBeDisabled();
+
+		await rerender({ output: open });
+
+		expect(elements()).toEqual(elementsBefore);
+		expect(select().value).toBe('pipewire:headphones');
+	});
+
 	it('has nothing to pick or turn without an audio engine', () => {
-		renderOutput(undefined, { devices: [] });
+		renderOutput(undefined, { devices: [], hasEngine: false });
 
 		expect(select()).toBeDisabled();
 		expect(screen.getByRole('slider', { name: 'Volume' })).toBeDisabled();

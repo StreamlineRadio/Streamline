@@ -70,6 +70,13 @@ const layout = (id: string, name: string, isActive: boolean, instances: object[]
 const rpc = (inspect: DevInspect, command: string, args: object) =>
 	inspect.call('rpc', { command, args });
 
+/** What the windows of `evening` show, in every state of the page that they were in. */
+interface Shown {
+	texts: string[];
+	/** Where the lines with those texts are. */
+	places: string[];
+}
+
 /** What a test does in the window of an app that has the layouts `main` and `evening`. */
 class Page {
 	readonly app: RunningApp;
@@ -153,6 +160,62 @@ class Page {
 
 	focusedText(): Promise<string> {
 		return this.run(`return document.activeElement.textContent.trim();`);
+	}
+
+	/** From here on, every change of the page and not only what is there when a test looks. */
+	recordShown(): Promise<null> {
+		return this.run(
+			`const shown = { texts: new Set(), places: new Set() };
+			const record = () => {
+				const windows = '[data-window-id="deck-b"], [data-window-id="output-b"]';
+				const found = [...document.querySelectorAll(windows)];
+				const lines = found.flatMap((moduleWindow) => [
+					...moduleWindow.querySelectorAll(
+						'[data-testid="deck-title"], [data-testid="local-output-status"], select'
+					)
+				]);
+				for (const element of found) shown.texts.add(element.innerText);
+				if (found.length === 0) return;
+				shown.places.add(JSON.stringify(lines.map((line) => line.getBoundingClientRect())));
+			};
+			new MutationObserver(record).observe(document.body, {
+				childList: true, characterData: true, subtree: true
+			});
+			window.shownInEvening = shown;
+			return null;`
+		);
+	}
+
+	shownInEvening(): Promise<Shown> {
+		return this.run(
+			`const { texts, places } = window.shownInEvening;
+			return { texts: [...texts], places: [...places] };`
+		);
+	}
+
+	/** The host sends no state until the page has acknowledged the last one, so this holds that back. */
+	async holdStatesBack(): Promise<void> {
+		await this.run(
+			`const send = window.fetch;
+			const states = { isHeld: false, taken: 0 };
+			const released = new Promise((resolve) => (states.release = resolve));
+			window.fetch = async (request, options) => {
+				if (String(request).endsWith('/store_ack')) {
+					if (states.isHeld) states.taken += 1;
+					states.isHeld = true;
+					await released;
+				}
+				return send(request, options);
+			};
+			window.heldStates = states;
+			return null;`
+		);
+		await waitUntil('the last state', () => this.run(`return window.heldStates.isHeld;`));
+	}
+
+	async releaseStates(): Promise<void> {
+		await this.run(`window.heldStates.release(); return null;`);
+		await waitUntil('the next state', () => this.run(`return window.heldStates.taken > 0;`));
 	}
 
 	/** Of the menu bar, the status bar, and every window and everything in it. */
@@ -363,6 +426,53 @@ describe('the layouts in a small window, in Dutch', () => {
 			assert.deepEqual(await page.places(), placesBefore);
 		});
 	}
+});
+
+describe('another layout off air', () => {
+	let page: Page;
+
+	before(async () => {
+		page = await startWithLayouts();
+	});
+
+	after(async () => {
+		await page?.app.stop();
+	});
+
+	it('shows an empty deck until the new deck and output are known, and nothing moves then', async () => {
+		await page.recordShown();
+		await page.holdStatesBack();
+
+		await page.pick('evening');
+		await waitUntil('the windows of evening', () => page.shows('deck-b'));
+		const before = await page.shownInEvening();
+		await page.releaseStates();
+		const after = await page.shownInEvening();
+
+		assert.ok(before.texts.some((text) => text.includes('Drop a song here')));
+		for (const text of after.texts) assert.doesNotMatch(text, /No audio engine/);
+		assert.ok(after.texts.length > before.texts.length, 'the output is known now');
+		assert.equal(after.places.length, 1, after.places.join('\n'));
+	});
+});
+
+describe('another layout in an app without an audio engine', () => {
+	it('says in the new deck and output that there is none', async () => {
+		const page = await startWithLayouts({ STREAMLINE_AUDIO_BACKEND: 'unknown' });
+		try {
+			await page.recordShown();
+
+			await page.pick('evening');
+			await waitUntil('the windows of evening', () => page.shows('deck-b'));
+
+			const { texts } = await page.shownInEvening();
+			assert.ok(texts.some((text) => text.includes("No audio engine, so the deck can't play")));
+			assert.ok(texts.some((text) => text.includes('No audio engine, so nothing plays here.')));
+			assert.ok(texts.every((text) => !text.includes('Drop a song here')));
+		} finally {
+			await page.app.stop();
+		}
+	});
 });
 
 describe('quitting right after a switch', () => {

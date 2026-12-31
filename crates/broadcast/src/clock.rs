@@ -3,7 +3,8 @@
 //! that has none that plays. While a picked device isn't there, the timer paces the engine, and the
 //! setting keeps the pick.
 //!
-//! The devices to pick from are the `audio-clock` instance of `streamline:audio-clock@1`.
+//! The devices to pick from are the `audio-clock` instance of `streamline:audio-clock@1`. It is there as
+//! long as the app has an engine, and that is how the page knows of one (`audio-clock.ts`).
 
 use std::sync::Arc;
 use std::time::Instant;

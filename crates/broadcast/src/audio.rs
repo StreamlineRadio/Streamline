@@ -907,6 +907,8 @@ pub(crate) mod tests {
         let audio_engine = start_on(&host, "nul".parse());
 
         assert!(audio_engine.is_none());
+        let has_clock = |entry: &StoreEntry| entry.interface == clock::INTERFACE;
+        assert!(!entries(&host.store).iter().any(has_clock));
         assert_eq!(
             open_toasts(&host.store)[0]["messageKey"],
             "audio_backend_unknown"

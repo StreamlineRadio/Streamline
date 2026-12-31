@@ -8,6 +8,7 @@
 	import { elementUnderToasts } from '@streamline/components/internal';
 	import { DECK_INTERFACE, Deck, readDeckState, readLoadFailed } from '@streamline/module-deck';
 	import { onMount } from 'svelte';
+	import { hasAudioEngine } from '../lib/audio-clock';
 	import { commands, type DeckError } from '../lib/bindings';
 	import DbMeter from '../lib/DbMeter.svelte';
 	import { FILE_DROP_INTERFACE, readDropped } from '../lib/file-drop';
@@ -130,6 +131,7 @@
 >
 	<Deck
 		{deck}
+		hasEngine={hasAudioEngine(store)}
 		fadeOutMs={FADE_OUT_MS}
 		{inFocus}
 		onplay={() => warnIfRefused(commands.deckPlay(deckId))}

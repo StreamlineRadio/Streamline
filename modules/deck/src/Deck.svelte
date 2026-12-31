@@ -16,8 +16,10 @@
 	import type { DeckState } from './deck-state';
 
 	interface Props {
-		/** `undefined` while the app has no audio engine. */
+		/** `undefined` until the host has published the deck: it looks empty until then. */
 		deck: DeckState | undefined;
+		/** Whether the app has an audio engine. Without one no deck is ever published. */
+		hasEngine?: boolean;
 		/** How long the fade-out lasts, which `onfadeout` asks the host for. */
 		fadeOutMs: number;
 		/** The level meter of the deck. */
@@ -41,6 +43,7 @@
 
 	const {
 		deck,
+		hasEngine = true,
 		fadeOutMs,
 		meter,
 		onplay,
@@ -278,7 +281,7 @@
 
 <svelte:window onkeydown={seekByKey} />
 
-{#if deck === undefined || deck.startFailed}
+{#if deck ? deck.startFailed : !hasEngine}
 	<div
 		class="flex h-full w-full items-center justify-center bg-primary-950 p-3 text-center text-sm text-primary-300"
 	>
@@ -328,7 +331,7 @@
 						{/if}
 					</div>
 				</div>
-				{#if song && deck.isBuffering}
+				{#if song && deck?.isBuffering}
 					<span class="shrink-0 text-xs text-warning-400">{m.deck_buffering()}</span>
 				{/if}
 			</div>

@@ -1,4 +1,13 @@
+import type { HostStore } from './store.svelte';
+
 export const AUDIO_CLOCK_INTERFACE = 'streamline:audio-clock@1';
+
+/**
+ * Whether the app has an audio engine. The host publishes the clock when the engine starts, before
+ * any deck or output, and never without one.
+ */
+export const hasAudioEngine = (store: HostStore) =>
+	store.state('audio-clock', AUDIO_CLOCK_INTERFACE) !== undefined;
 
 /** A device that can pace the audio engine. */
 export interface ClockDevice {

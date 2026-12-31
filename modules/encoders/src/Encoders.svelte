@@ -264,11 +264,13 @@
 				</div>
 			</li>
 		{:else}
-			<li class="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
-				<FontAwesomeIcon icon={faTowerBroadcast} class="text-3xl text-primary-400" />
-				<span class="text-sm font-medium text-primary-200">{m.encoders_empty_title()}</span>
-				<span class="text-xs text-primary-300">{m.encoders_empty_hint()}</span>
-			</li>
+			{#if encodersState.hasAnswer}
+				<li class="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
+					<FontAwesomeIcon icon={faTowerBroadcast} class="text-3xl text-primary-400" />
+					<span class="text-sm font-medium text-primary-200">{m.encoders_empty_title()}</span>
+					<span class="text-xs text-primary-300">{m.encoders_empty_hint()}</span>
+				</li>
+			{/if}
 		{/each}
 	</ul>
 </div>

@@ -849,7 +849,7 @@ describe('Deck', () => {
 		it.each([
 			['an empty deck', empty],
 			['a deck without the length of its song', { ...loaded, duration: 0 }],
-			['a deck without an audio engine', undefined],
+			['a deck that is not known yet', undefined],
 			['a deck that could not start', { ...empty, startFailed: true }]
 		])('does nothing on %s', async (_name, deck) => {
 			const { onseek } = renderDeck(deck);
@@ -1306,8 +1306,21 @@ describe('Deck', () => {
 		});
 	});
 
+	it('is an empty deck until its state is known, and nothing of it changes then', async () => {
+		const { container, rerender } = renderDeck(undefined);
+		const elements = () => Array.from(container.querySelectorAll('*'));
+		const elementsBefore = elements();
+		const htmlBefore = container.innerHTML;
+		expect(screen.getByText('Drop a song here')).toBeInTheDocument();
+
+		await rerender({ deck: empty });
+
+		expect(elements()).toEqual(elementsBefore);
+		expect(container.innerHTML).toBe(htmlBefore);
+	});
+
 	it('says so when the app has no audio engine', () => {
-		renderDeck(undefined);
+		renderDeck(undefined, { hasEngine: false });
 
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();

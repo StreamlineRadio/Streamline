@@ -1,17 +1,20 @@
 //! What a module does with folders and songs, where that differs from what the user does in the
-//! Library window. A module has limits and no Undo, and the Undo of the user stays while it fits.
+//! Library window. A module has limits and no Undo, and the Undo of the user stays while it fits, see
+//! [`crate::user_undo`].
 
 use std::collections::HashMap;
 
 use serde_json::json;
+use streamline_db::folder_entries::{self, MovedEntry};
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
-use streamline_db::{Error, folder_entries};
+use streamline_db::{Connection, Error};
 
-use crate::entries::{changed_if, existing_list};
+use crate::entries::{changed_if, existing_list, transfer_to};
 use crate::folders::{
     clash_error, create, folder_to_move, folder_to_rename, new_folder, trimmed_name,
 };
-use crate::{Changed, Library, Spot, UndoChange, folder_json};
+use crate::user_undo::{Touched, UserUndo};
+use crate::{Changed, Library, Spot, Transfer, UndoChange, folder_json};
 
 /// A module makes no folder in a library that has this many. Every window gets the whole tree with
 /// every change of it.
@@ -81,7 +84,7 @@ impl Library {
     ) -> Result<(), Error> {
         let folder_id = folder_id.to_owned();
         let (parent_id, before_id) = (parent_id.map(str::to_owned), before_id.map(str::to_owned));
-        self.change(move |conn| {
+        self.change_for_module(move |conn, undo| {
             let parent_id = parent_id.as_deref();
             let folder = folder_to_move(conn, &folder_id, parent_id)?;
             let old_tree = folders::list(conn)?;
@@ -93,7 +96,7 @@ impl Library {
             }
             refuse_too_deep(&tree, &folder_id)?;
             Ok(Changed {
-                undo: UndoChange::MovedByModule(folder_id),
+                undo: undo.after(conn, &Touched::MovedFolder(&folder_id))?,
                 ..Changed::with_tree((), tree)
             })
         })
@@ -131,6 +134,103 @@ impl Library {
             Ok(Changed::lists(added, lists))
         })
     }
+
+    /// Moves entries as [`Library::transfer_entries`] does with [`Transfer::Move`].
+    pub fn move_entries_for_module(
+        &self,
+        from_folder_id: &str,
+        entry_ids: &[i64],
+        to_folder_id: &str,
+        spot: Spot,
+    ) -> Result<Vec<MovedEntry>, Error> {
+        let (from, to) = (from_folder_id.to_owned(), to_folder_id.to_owned());
+        let entry_ids = entry_ids.to_vec();
+        self.change_for_module(move |conn, undo| {
+            let entries = folder_entries::entries_of(conn, &from, &entry_ids)?;
+            let (moved, lists) = transfer_to(conn, &from, &entries, &to, spot, Transfer::Move)?;
+            // Not when they are in that place already, and not out of All media, where they stay.
+            let undo = if lists.contains(&from) {
+                let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
+                undo.after(conn, &Touched::Entries(&entry_ids))?
+            } else {
+                UndoChange::Keep
+            };
+            Ok(Changed {
+                undo,
+                ..Changed::lists(moved, lists)
+            })
+        })
+    }
+
+    /// Removes entries as [`Library::remove_entries`] does.
+    pub fn remove_entries_for_module(
+        &self,
+        folder_id: &str,
+        entry_ids: &[i64],
+    ) -> Result<(), Error> {
+        let (folder_id, entry_ids) = (folder_id.to_owned(), entry_ids.to_vec());
+        self.change_for_module(move |conn, undo| {
+            if folder_id == ALL_MEDIA {
+                let song_ids = folder_entries::song_ids_of(conn, ALL_MEDIA, &entry_ids)?;
+                return remove_songs(conn, undo, &song_ids);
+            }
+            let there: Vec<i64> = folder_entries::entries_of(conn, &folder_id, &entry_ids)?
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect();
+            folder_entries::remove(conn, &folder_id, &there)?;
+            Ok(Changed {
+                undo: undo.after(conn, &Touched::Entries(&there))?,
+                ..Changed::lists((), changed_if(!there.is_empty(), [folder_id]))
+            })
+        })
+    }
+
+    /// Removes items from the library as [`Library::remove_from_library`] does.
+    pub fn remove_from_library_for_module(&self, song_ids: &[String]) -> Result<(), Error> {
+        let song_ids = song_ids.to_vec();
+        self.change_for_module(move |conn, undo| remove_songs(conn, undo, &song_ids))
+    }
+
+    /// Deletes a folder as [`Library::delete_folder`] does.
+    pub fn delete_folder_for_module(&self, folder_id: &str) -> Result<(), Error> {
+        let folder_id = folder_id.to_owned();
+        self.change_for_module(move |conn, undo| {
+            let undo = undo.after(conn, &Touched::DeletedFolder(&folder_id))?;
+            if !folders::delete(conn, &folder_id)? {
+                return Err(Error::FolderNotFound);
+            }
+            Ok(Changed {
+                undo,
+                ..Changed::tree(conn, (), Vec::new())?
+            })
+        })
+    }
+
+    /// As [`Library::change`], for a change that can end the Undo of the user, which it gets. No other
+    /// change comes in between.
+    fn change_for_module<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&Connection, &UserUndo) -> Result<Changed<T>, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut changes = self.shared.changes();
+        let undo = UserUndo::of(&changes);
+        self.shared
+            .change_in(&mut changes, move |conn| write(conn, &undo))
+    }
+}
+
+fn remove_songs(
+    conn: &Connection,
+    undo: &UserUndo,
+    song_ids: &[String],
+) -> Result<Changed<()>, Error> {
+    let undo = undo.after(conn, &Touched::Songs(song_ids))?;
+    let lists = folder_entries::remove_songs(conn, song_ids)?;
+    Ok(Changed {
+        undo,
+        ..Changed::lists((), lists)
+    })
 }
 
 /// Refuses a tree that is too large for the modules that follow it. A move never makes it larger.
@@ -169,9 +269,9 @@ mod tests {
     use streamline_db::folder_entries::{SortDirection, SortField};
 
     use super::*;
+    use crate::FolderLine;
     use crate::OnNameClash::{Merge, Refuse};
     use crate::testing::TestLibrary;
-    use crate::{FolderLine, Transfer};
 
     fn level(test: &TestLibrary, parent_id: Option<&str>) -> Vec<String> {
         folders::list(&test.reader)
@@ -489,7 +589,7 @@ mod tests {
             ] {
                 let moved = test
                     .library
-                    .transfer_entries(&show, entry_ids, &show, spot, Transfer::Move)
+                    .move_entries_for_module(&show, entry_ids, &show, spot)
                     .unwrap();
                 let now: Vec<i64> = moved.iter().map(|entry| entry.after).collect();
                 assert_eq!(now, expected);
@@ -505,7 +605,7 @@ mod tests {
             .unwrap();
         let ends = [ids[0], ids[2]];
         test.library
-            .transfer_entries(&show, &ends, &show, Spot::Before(ids[1]), Transfer::Move)
+            .move_entries_for_module(&show, &ends, &show, Spot::Before(ids[1]))
             .unwrap();
         assert_eq!(revision(), before + 2);
         assert_eq!(test.entry_ids_of(&show), [ids[0], ids[2], ids[1]]);
@@ -614,7 +714,7 @@ mod tests {
         assert_eq!(undo_sort(), json!(show));
         let spot = Spot::Before(ids[1].unwrap());
         test.library
-            .transfer_entries(&show, &[ids[0].unwrap()], &show, spot, Transfer::Move)
+            .move_entries_for_module(&show, &[ids[0].unwrap()], &show, spot)
             .unwrap();
         assert_eq!(undo_sort(), Value::Null);
     }

@@ -203,6 +203,18 @@ pub fn entries_of(
     Ok(entries)
 }
 
+/// The entries of these songs in every folder, also in `all-media`.
+pub fn entries_of_songs(conn: &Connection, song_ids: &[String]) -> Result<Vec<Entry>, Error> {
+    let mut entries_of = conn.prepare("SELECT * FROM folder_entries WHERE song_id = ?1")?;
+    let mut entries = Vec::new();
+    for song_id in song_ids {
+        for entry in entries_of.query_map([song_id], from_row)? {
+            entries.push(entry?);
+        }
+    }
+    Ok(entries)
+}
+
 /// The songs of the folder's entries with these ids, in the order of the folder. An id that is
 /// not an entry of this folder is skipped.
 pub fn song_ids_of(

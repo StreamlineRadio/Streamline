@@ -102,6 +102,17 @@ pub fn came_in(conn: &Connection) -> Result<Option<(String, Vec<i64>)>, Error> {
     Ok(found)
 }
 
+/// Whether one of these entries came into a list, also when it is gone by now.
+pub fn any_came_in(conn: &Connection, entry_ids: &[i64]) -> Result<bool, Error> {
+    let mut came_in = conn.prepare("SELECT 1 FROM merged_entries WHERE id = ?1")?;
+    for entry_id in entry_ids {
+        if came_in.exists([entry_id])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Goes on with the entries that a merge gave other ids.
 pub fn follow_merge(conn: &Connection, moved: &[MovedEntry]) -> Result<(), Error> {
     let mut follow = conn.prepare("UPDATE merged_entries SET id = ?2 WHERE id = ?1")?;

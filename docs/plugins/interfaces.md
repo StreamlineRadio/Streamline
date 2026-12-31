@@ -169,7 +169,16 @@ An id that is no longer in the list isn't an error. `moveEntries` answers `null`
 
 #### Undo
 
-There is no undo for what a plugin does. The Library has an Undo button for the last sort or move of the user, and your changes don't show up there. That button stays, except when you move the folder that the user moved last, or change the list or the level of folders that they sorted last. If you deleted that folder or the one it was in, the Library tells the user that it can't go back.
+There is no undo for what a plugin does. The Library has an Undo button for the last change of the user, and your changes don't show up there. That button stays, except when you change something that it is for:
+
+- You move or remove one of the songs that the user moved or added last, or take a song out of the library that they moved, added or removed last.
+- You delete the folder that those songs would go back to, or the one that they are in now.
+- You move the folder that the user moved last.
+- You change the list or the level of folders that the user sorted last.
+
+Putting something where it is already doesn't count. The button also stays when you add a song that the user just removed. Undo then puts theirs back too, so the folder has the song twice.
+
+If you delete the folder that the user moved last, or the one it was in, the button stays and the Library tells the user that the folder can't go back.
 
 #### Reasons
 

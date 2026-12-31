@@ -24,6 +24,7 @@ mod folders;
 mod for_modules;
 mod import;
 mod song_undo;
+mod user_undo;
 
 use folder_undo::FolderUndo;
 use song_undo::SongUndo;
@@ -215,9 +216,6 @@ enum UndoChange {
     SetFolders(Arc<FolderUndo>),
     /// Forgets the last change of folders.
     ClearFolders,
-    /// A module moved this folder. The undo of a move of the user goes when that was the same folder,
-    /// because it is no longer where the user moved it to.
-    MovedByModule(String),
     /// A change to what is in a list, which replaces the change that could be undone, or goes on with
     /// it when both are of one row of key presses.
     SetSongs(SongUndo),
@@ -312,13 +310,6 @@ impl Changes {
                 self.song_undo = None;
             }
             UndoChange::ClearFolders => self.folder_undo = None,
-            UndoChange::MovedByModule(folder_id) => {
-                if let Some(FolderUndo::Move(moved)) = self.folder_undo.as_deref()
-                    && moved.kept_id() == folder_id
-                {
-                    self.folder_undo = None;
-                }
-            }
             UndoChange::SetSongs(undo) => {
                 let undo = undo.going_on_from(self.song_undo.as_deref());
                 self.song_undo = Some(Arc::new(undo));

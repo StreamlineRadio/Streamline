@@ -278,6 +278,11 @@ fn the_largest_changes_of_a_module_stay_within_their_time_limits() {
     });
     let songs: Vec<String> = (0..SIZE).map(|number| format!("s{number}")).collect();
     let entries = library.add_entries(&full, 0, &songs).unwrap();
+    // Each change of a module is checked against the undo of the user.
+    let copy = library.create_folder(None, "Copy").unwrap();
+    library
+        .transfer_entries(&full, &entries, &copy, Spot::Bottom, Transfer::Add)
+        .unwrap();
 
     let batch = &songs[..1_000];
     let added = timed("add 1,000 at the top of 100,000", limit, || {
@@ -288,20 +293,22 @@ fn the_largest_changes_of_a_module_stay_within_their_time_limits() {
     assert_eq!(added.len(), 1_000);
     timed("move 1,000 to the bottom of 100,000", limit, || {
         library
-            .transfer_entries(&full, &added, &full, Spot::Bottom, Transfer::Move)
+            .move_entries_for_module(&full, &added, &full, Spot::Bottom)
             .unwrap()
     });
     let moved = timed("move 1,000 to another folder", limit, || {
         library
-            .transfer_entries(&full, &added, &other, Spot::Bottom, Transfer::Move)
+            .move_entries_for_module(&full, &added, &other, Spot::Bottom)
             .unwrap()
     });
     assert_eq!(moved.len(), 1_000);
     timed("remove 1,000 of 100,000", limit, || {
-        library.remove_entries(&full, &entries[..1_000]).unwrap()
+        library
+            .remove_entries_for_module(&full, &entries[..1_000])
+            .unwrap()
     });
     timed("delete a folder with 99,000", limit, || {
-        library.delete_folder(&full).unwrap()
+        library.delete_folder_for_module(&full).unwrap()
     });
 }
 

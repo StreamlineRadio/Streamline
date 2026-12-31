@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use streamline_db::folder_entries::{self, MovedEntry, SortDirection, SortField, Sorted};
+use streamline_db::folder_entries::{self, Entry, MovedEntry, SortDirection, SortField, Sorted};
 use streamline_db::folders::{self, ALL_MEDIA};
 use streamline_db::song_search::{self, SearchPage, SearchQuery};
 use streamline_db::songs::{self, Song};
@@ -46,6 +46,13 @@ pub enum Transfer {
     /// Their items go into the list too, and the entries stay. The list may then hold an item
     /// more than once.
     Add,
+}
+
+impl Transfer {
+    /// Whether the entries stay. Out of All media a move adds, since the items stay in the library.
+    fn adds(self, from: &str, to: &str) -> bool {
+        self == Self::Add || (from == ALL_MEDIA && from != to)
+    }
 }
 
 impl Library {
@@ -151,50 +158,28 @@ impl Library {
         let (from, to) = (from_folder_id.to_owned(), to_folder_id.to_owned());
         let entry_ids = entry_ids.to_vec();
         self.change(move |conn| {
-            existing_list(conn, &from)?;
-            existing_list(conn, &to)?;
-            let position = spot.position(conn, &to)?;
             let entries = folder_entries::entries_of(conn, &from, &entry_ids)?;
-            let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
-            let (new_ids, lists, undo) = if transfer == Transfer::Add
-                || (from == ALL_MEDIA && from != to)
-            {
-                let song_ids: Vec<&String> = entries.iter().map(|entry| &entry.song_id).collect();
-                let added = folder_entries::insert(conn, &to, position, &song_ids)?;
-                (added, vec![to], SongUndo::Add)
+            let undo = if transfer.adds(&from, &to) {
+                SongUndo::Add
             } else if from == to {
-                let before = folder_entries::order(conn, &from)?;
-                let moved = folder_entries::move_to(conn, &from, &entry_ids, position)?;
-                // When these keep their places, so do the others.
-                let stayed = folder_entries::entries_of(conn, &from, &entry_ids)? == entries;
-                let undo = SongUndo::Order(Reordered {
+                SongUndo::Order(Reordered {
                     folder_id: from.clone(),
-                    before,
-                    moved: moved.iter().copied().collect(),
+                    before: folder_entries::order(conn, &from)?,
+                    moved: entries.iter().map(|entry| entry.id).collect(),
                     key_row,
-                });
-                (moved, changed_if(!stayed, [from]), undo)
+                })
             } else {
-                let left = LeftSongs {
+                SongUndo::Move(LeftSongs {
+                    folder_id: from.clone(),
                     before: folder_entries::order(conn, &from)?,
                     entries: folder_entries::leaving(conn, &from, &entry_ids)?,
-                    folder_id: from.clone(),
-                };
-                let moved = folder_entries::move_to_folder(conn, &from, &entry_ids, &to, position)?;
-                (moved, vec![from, to], SongUndo::Move(left))
-            };
-            let lists = changed_if(!new_ids.is_empty(), lists);
-            let moved = entry_ids
-                .into_iter()
-                .zip(&new_ids)
-                .map(|(before, after)| MovedEntry {
-                    before,
-                    after: *after,
                 })
-                .collect();
+            };
+            let (moved, lists) = transfer_to(conn, &from, &entries, &to, spot, transfer)?;
             if lists.is_empty() {
                 return Ok(Changed::lists(moved, lists));
             }
+            let new_ids: Vec<i64> = moved.iter().map(|entry| entry.after).collect();
             undo.watch(conn, &new_ids)?;
             Ok(Changed {
                 undo: UndoChange::SetSongs(undo),
@@ -397,6 +382,42 @@ fn cut_search_text(text: &str) -> String {
         .map(|term| term.chars().take(MAX_SEARCH_TERM_CHARS).collect::<String>())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Does what [`Library::transfer_entries`] says, for these entries of `from`. Returns each with its id
+/// in the new place, and the lists that changed: none when every entry stays in its place.
+pub(crate) fn transfer_to(
+    conn: &Connection,
+    from: &str,
+    entries: &[Entry],
+    to: &str,
+    spot: Spot,
+    transfer: Transfer,
+) -> Result<(Vec<MovedEntry>, Vec<String>), Error> {
+    existing_list(conn, from)?;
+    existing_list(conn, to)?;
+    let position = spot.position(conn, to)?;
+    let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
+    let (new_ids, lists) = if transfer.adds(from, to) {
+        let song_ids: Vec<&String> = entries.iter().map(|entry| &entry.song_id).collect();
+        let added = folder_entries::insert(conn, to, position, &song_ids)?;
+        (added, vec![to.to_owned()])
+    } else if from == to {
+        let moved = folder_entries::move_to(conn, from, &entry_ids, position)?;
+        // When these keep their places, so do the others.
+        let stayed = folder_entries::entries_of(conn, from, &entry_ids)? == entries;
+        (moved, changed_if(!stayed, [from.to_owned()]))
+    } else {
+        let moved = folder_entries::move_to_folder(conn, from, &entry_ids, to, position)?;
+        (moved, vec![from.to_owned(), to.to_owned()])
+    };
+    let lists = changed_if(!new_ids.is_empty(), lists);
+    let moved = entry_ids
+        .into_iter()
+        .zip(new_ids)
+        .map(|(before, after)| MovedEntry { before, after })
+        .collect();
+    Ok((moved, lists))
 }
 
 pub(crate) fn existing_list(conn: &Connection, folder_id: &str) -> Result<(), Error> {

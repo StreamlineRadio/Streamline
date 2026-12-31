@@ -22,7 +22,7 @@ use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, folders};
 use streamline_library::{
     ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath,
-    SearchQuery, Spot, Transfer, read_page,
+    SearchQuery, Spot, read_page,
 };
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
@@ -315,7 +315,9 @@ impl Desk {
             LibraryCommand::RemoveSongs { songs } => {
                 at_most(MAX_CHANGED, &songs)?;
                 queues.change(sender, move || {
-                    library.remove_from_library(&songs).map_err(refusal)?;
+                    library
+                        .remove_from_library_for_module(&songs)
+                        .map_err(refusal)?;
                     Ok(Value::Null)
                 })
             }
@@ -357,7 +359,9 @@ impl Desk {
             LibraryCommand::DeleteFolder { folder_id } => {
                 let module_id = sender.module_id().to_owned();
                 queues.change(sender, move || {
-                    library.delete_folder(&folder_id).map_err(refusal)?;
+                    library
+                        .delete_folder_for_module(&folder_id)
+                        .map_err(refusal)?;
                     tracing::info!(module = %module_id, folder_id, "a module deleted a folder");
                     Ok(Value::Null)
                 })
@@ -381,7 +385,7 @@ impl Desk {
                 queues.change(sender, move || {
                     let entry_ids: Vec<i64> = entries.into_iter().filter_map(row_id).collect();
                     library
-                        .remove_entries(&folder_id, &entry_ids)
+                        .remove_entries_for_module(&folder_id, &entry_ids)
                         .map_err(refusal)?;
                     Ok(Value::Null)
                 })
@@ -527,12 +531,11 @@ fn move_entries(library: &Library, request: &MoveEntriesRequest) -> Result<Value
     let entry_ids: Vec<Option<i64>> = request.entries.iter().copied().map(row_id).collect();
     let known: Vec<i64> = entry_ids.iter().copied().flatten().collect();
     let moved = library
-        .transfer_entries(
+        .move_entries_for_module(
             &request.from_folder_id,
             &known,
             &request.to_folder_id,
             spot_before(request.before_id),
-            Transfer::Move,
         )
         .map_err(refusal)?;
     let now: HashMap<i64, i64> = moved
@@ -654,7 +657,7 @@ fn delete(
     permanently: bool,
 ) -> Result<DeleteOutcome, CommandError> {
     let songs = library.items(song_ids).map_err(refusal)?;
-    let report = delete_files(library, decks, &songs, permanently).map_err(refusal)?;
+    let report = delete_files(library, decks, &songs, permanently, true).map_err(refusal)?;
     let unknown = song_ids
         .iter()
         .filter(|song_id| !songs.iter().any(|song| song.id == **song_id))
@@ -1032,6 +1035,11 @@ mod tests {
             let page = self.window("readList", query(folder_id, "", 0)).unwrap();
             let entries = page["entries"].as_array().unwrap().iter();
             entries.map(|entry| entry["id"].as_u64().unwrap()).collect()
+        }
+
+        fn entry_of(&self, folder_id: &str, path: &str) -> u64 {
+            let place = self.paths_in(folder_id).iter().position(|it| it == path);
+            self.entry_ids(folder_id)[place.unwrap()]
         }
 
         /// The titles in a list as a Library window shows them.
@@ -1842,6 +1850,71 @@ mod tests {
         assert_eq!(undo(), json!("move"));
         place(&intro, Some(&show));
         assert_eq!(undo(), Value::Null);
+    }
+
+    /// Each command that moves or takes songs, first with another song and then with one that the undo
+    /// is for.
+    #[test]
+    fn a_plugin_leaves_the_undo_of_songs_until_it_moves_or_takes_one_of_them() {
+        type Command = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let commands: [Command; 6] = [
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                let request = json!({"fromFolderId": pop, "toFolderId": pop, "entries": entries});
+                ("moveEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                (
+                    "removeEntries",
+                    json!({"folderId": pop, "entries": entries}),
+                )
+            },
+            |shop, _, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let gone = json!({"folderId": ALL_MEDIA, "entries": entries});
+                ("removeEntries", gone)
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("removeSongs", json!({"songs": songs}))
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("deleteFiles", json!({"songs": songs, "permanently": true}))
+            },
+            |shop, pop, path| {
+                let is_other = path.ends_with("other.ogg");
+                let folder_id = if is_other {
+                    shop.make(None, "Other")
+                } else {
+                    pop.to_owned()
+                };
+                ("deleteFolder", json!({"folderId": folder_id}))
+            },
+        ];
+        for command in commands {
+            let shop = Shop::new();
+            let [other, moved, last] = ["other", "moved", "last"]
+                .map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in [&other, &moved, &last] {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = [&other, &moved, &last].map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library
+                .move_entries(&pop, &entries[1..2], &pop, 0)
+                .unwrap();
+            let undo = || shop.state()["undoSongs"].clone();
+
+            for (path, expected) in [(&other, json!("order")), (&moved, Value::Null)] {
+                assert_eq!(undo(), json!("order"));
+                let (name, payload) = command(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(undo(), expected, "{name} {path}");
+            }
+        }
     }
 
     #[test]

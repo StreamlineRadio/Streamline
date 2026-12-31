@@ -5,16 +5,47 @@ use std::mem;
 use std::sync::Arc;
 
 use crossbeam_utils::atomic::AtomicCell;
-use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::collector::RetireQueue;
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::scheduler::DueEvent;
 use crate::tap::{TapHandle, TapWriter};
 use crate::{Block, SILENCE};
 
 /// A processing step in the graph. `process` runs on the render thread.
+///
+/// What the control side sets goes in through a `Parameter`, and what the node shows while it
+/// renders comes out through a `LiveKey`. The other ends are in a handle that makes the node, and
+/// outlives the graphs: see `GainHandle`.
 pub trait Node: Send {
-    /// `input` is the sum of every edge into this node, or silence when there are none.
-    fn process(&mut self, input: &Block, output: &mut Block);
+    /// How many inputs the node has, always the same number. They stay apart, so a node can listen
+    /// to one without passing it on.
+    fn input_count(&self) -> usize {
+        1
+    }
+
+    /// Whether the input is a sidechain: the node only listens to it, and nothing of it is in the
+    /// output.
+    fn is_sidechain(&self, _input: usize) -> bool {
+        false
+    }
+
+    /// `inputs` has a block for each input: the sum of every edge into it, or silence when there
+    /// are none.
+    fn process(&mut self, inputs: &[Block], output: &mut Block);
+
+    /// Like `process`, for a node that needs the engine frame that the block starts at, or that the
+    /// scheduler has events for. `events` has the ones of every node that are due in this block, in
+    /// the order they run in.
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
+        self.process(inputs, output);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +54,10 @@ pub struct NodeId(usize);
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphError {
     Cycle,
+    /// An edge goes to an input past the last one of its node.
+    UnknownInput,
+    /// A sidechain edge goes to an input for sound, or an edge with sound goes to a sidechain.
+    SidechainMismatch,
     RepeatedTapHandle,
     /// Two nodes have the same stable id, or a node has `MASTER_NODE`: the output node's level
     /// is already `MASTER_NODE`.
@@ -31,12 +66,20 @@ pub enum GraphError {
     StableIdOnOutputNode,
 }
 
+struct Edge {
+    from: usize,
+    to: usize,
+    /// Which input of `to`.
+    input: usize,
+    is_sidechain: bool,
+}
+
 #[derive(Default)]
 pub struct GraphBuilder {
     nodes: Vec<Box<dyn Node>>,
     /// For each node, the id its level goes out under. Parallel to `nodes`.
     stable_ids: Vec<Option<u32>>,
-    edges: Vec<(NodeId, NodeId)>,
+    edges: Vec<Edge>,
     taps: Vec<(NodeId, TapWriter)>,
 }
 
@@ -61,8 +104,31 @@ impl GraphBuilder {
         node_id
     }
 
+    /// Connects `from` to the first input of `to`.
     pub fn connect(&mut self, from: NodeId, to: NodeId) {
-        self.edges.push((from, to));
+        self.connect_to_input(from, to, 0);
+    }
+
+    /// Connects `from` to an input of `to`, counted from 0 up to its `Node::input_count`.
+    pub fn connect_to_input(&mut self, from: NodeId, to: NodeId, input: usize) {
+        self.edges.push(Edge {
+            from: from.0,
+            to: to.0,
+            input,
+            is_sidechain: false,
+        });
+    }
+
+    /// Connects `from` to an input of `to` that only listens to it: see `Node::is_sidechain`. In
+    /// the render order and in the check for cycles it counts as every other edge, so `to` hears
+    /// the block that is rendered now.
+    pub fn connect_sidechain(&mut self, from: NodeId, to: NodeId, input: usize) {
+        self.edges.push(Edge {
+            from: from.0,
+            to: to.0,
+            input,
+            is_sidechain: true,
+        });
     }
 
     /// Copies the output of `node` into `tap` every time the graph renders. The copy is read
@@ -75,8 +141,15 @@ impl GraphBuilder {
     pub fn compile(self, output_node: NodeId) -> Result<Graph, GraphError> {
         let node_count = self.nodes.len();
         let mut incoming_edges = vec![0usize; node_count];
-        for (_, to) in &self.edges {
-            incoming_edges[to.0] += 1;
+        for edge in &self.edges {
+            let target = &self.nodes[edge.to];
+            if edge.input >= target.input_count() {
+                return Err(GraphError::UnknownInput);
+            }
+            if edge.is_sidechain != target.is_sidechain(edge.input) {
+                return Err(GraphError::SidechainMismatch);
+            }
+            incoming_edges[edge.to] += 1;
         }
         let mut ready: Vec<usize> = (0..node_count)
             .filter(|&node| incoming_edges[node] == 0)
@@ -84,12 +157,10 @@ impl GraphBuilder {
         let mut order = Vec::with_capacity(node_count);
         while let Some(node) = ready.pop() {
             order.push(node);
-            for (from, to) in &self.edges {
-                if from.0 == node {
-                    incoming_edges[to.0] -= 1;
-                    if incoming_edges[to.0] == 0 {
-                        ready.push(to.0);
-                    }
+            for edge in self.edges.iter().filter(|edge| edge.from == node) {
+                incoming_edges[edge.to] -= 1;
+                if incoming_edges[edge.to] == 0 {
+                    ready.push(edge.to);
                 }
             }
         }
@@ -114,11 +185,15 @@ impl GraphBuilder {
             .map(|&node| {
                 self.edges
                     .iter()
-                    .filter(|(_, to)| to.0 == node)
-                    .map(|(from, _)| position[from.0])
+                    .filter(|edge| edge.to == node)
+                    .map(|edge| Source {
+                        input: edge.input,
+                        node: position[edge.from],
+                    })
                     .collect()
             })
             .collect();
+        let most_inputs = self.nodes.iter().map(|node| node.input_count()).max();
         if self.stable_ids[output_node.0].is_some() {
             return Err(GraphError::StableIdOnOutputNode);
         }
@@ -152,7 +227,7 @@ impl GraphBuilder {
             nodes: ordered_nodes.into_iter().map(|(_, boxed)| boxed).collect(),
             sources,
             outputs: vec![SILENCE; node_count],
-            input: Box::new(SILENCE),
+            inputs: vec![SILENCE; most_inputs.unwrap_or_default()],
             output_index: position[output_node.0],
             levels,
             level_sources,
@@ -172,16 +247,24 @@ impl GraphBuilder {
 pub struct Graph {
     /// In render order: every node comes after its inputs.
     nodes: Vec<Box<dyn Node>>,
-    /// For each node, the render-order indexes of the nodes feeding it.
-    sources: Vec<Vec<usize>>,
+    /// For each node, what feeds it.
+    sources: Vec<Vec<Source>>,
     outputs: Vec<Block>,
-    input: Box<Block>,
+    /// The inputs of the node that renders: room for those of the node with the most.
+    inputs: Vec<Block>,
     output_index: usize,
     /// What the last render measured of the output of the output node and of each metered node.
     levels: Vec<LevelEntry>,
     /// For each of `levels`, the render-order index of the node it measures.
     level_sources: Vec<usize>,
     taps: Vec<TapPoint>,
+}
+
+struct Source {
+    /// Which input of the node it feeds.
+    input: usize,
+    /// The render-order index of the node it comes from.
+    node: usize,
 }
 
 struct TapPoint {
@@ -191,12 +274,20 @@ struct TapPoint {
 }
 
 impl Graph {
+    /// Renders a block at engine frame 0, in which nothing is scheduled. `Timeline::render` renders one
+    /// on a timeline.
     pub fn render(&mut self) {
+        self.render_with(0, &[]);
+    }
+
+    pub(crate) fn render_with(&mut self, first_frame: u64, events: &[DueEvent]) {
         for index in 0..self.nodes.len() {
-            *self.input = SILENCE;
-            for &source in &self.sources[index] {
-                for (input_channel, source_channel) in
-                    self.input.iter_mut().zip(&self.outputs[source])
+            let inputs = &mut self.inputs[..self.nodes[index].input_count()];
+            inputs.fill(SILENCE);
+            for source in &self.sources[index] {
+                for (input_channel, source_channel) in inputs[source.input]
+                    .iter_mut()
+                    .zip(&self.outputs[source.node])
                 {
                     for (input_sample, source_sample) in
                         input_channel.iter_mut().zip(source_channel)
@@ -205,7 +296,7 @@ impl Graph {
                     }
                 }
             }
-            self.nodes[index].process(&self.input, &mut self.outputs[index]);
+            self.nodes[index].process_events(first_frame, events, inputs, &mut self.outputs[index]);
         }
         for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
             entry.level = BlockLevel::of(&self.outputs[source]);
@@ -235,67 +326,50 @@ impl Graph {
     }
 }
 
-/// The graphs the render thread swapped out, on their way back to the sender. A send collects
-/// first and the slot holds one graph, so the render thread retires at most two between sends: the
-/// one that waited in the slot when the send collected, and the one the send put in.
-const RETIRED_GRAPHS: usize = 2;
-
 /// The graph the render thread takes at its next block. Every graph is complete, so a newer one
 /// replaces one it hasn't taken yet.
 type NextGraph = Arc<AtomicCell<Option<Box<Graph>>>>;
 
-/// The control side of the swap: sends compiled graphs and drops the ones swapped out.
-pub struct GraphSender {
+/// The control side of the swap: sends compiled graphs.
+pub(crate) struct GraphSender {
     next: NextGraph,
-    retired: Consumer<Box<Graph>>,
 }
 
 /// The render thread's side of the swap.
-pub struct GraphReceiver {
+pub(crate) struct GraphReceiver {
     next: NextGraph,
-    retired: Producer<Box<Graph>>,
+    retired: RetireQueue,
 }
 
-pub fn swap_channel() -> (GraphSender, GraphReceiver) {
+/// The graphs that are swapped out go into `retired`.
+pub(crate) fn swap_channel(retired: RetireQueue) -> (GraphSender, GraphReceiver) {
     let next = NextGraph::default();
-    let (retired_producer, retired_consumer) = RingBuffer::new(RETIRED_GRAPHS);
     (
         GraphSender {
             next: Arc::clone(&next),
-            retired: retired_consumer,
         },
-        GraphReceiver {
-            next,
-            retired: retired_producer,
-        },
+        GraphReceiver { next, retired },
     )
 }
 
 impl GraphSender {
     /// Hands a graph to the render thread for its next block, in place of one it hasn't taken
     /// yet, which is dropped here. A stalled render thread never makes a send wait or fail.
-    pub fn send(&mut self, graph: Graph) {
-        self.collect();
+    pub(crate) fn send(&mut self, graph: Graph) {
         self.next.store(Some(Box::new(graph)));
-    }
-
-    /// Drops the graphs the render thread has swapped out.
-    pub fn collect(&mut self) {
-        while self.retired.pop().is_ok() {}
     }
 }
 
 impl GraphReceiver {
     /// Swaps in the graph sent last, if there is one it hasn't taken. Never frees memory: the old
-    /// graph goes back to the sender, and the new one waits while the way back is full.
-    pub fn swap_in(&mut self, current: &mut Box<Graph>) {
-        if self.retired.is_full() {
+    /// graph goes to the drop collector, and the new one waits while the collector has no room.
+    pub(crate) fn swap_in(&mut self, current: &mut Box<Graph>) {
+        if !self.retired.has_room() {
             return;
         }
-        if let Some(mut next) = self.next.take() {
-            mem::swap(current, &mut next);
-            // Can't fail: this is the only producer and the ring isn't full.
-            let _ = self.retired.push(next);
+        if let Some(next) = self.next.take() {
+            let previous = mem::replace(current, next);
+            self.retired.retire(previous);
         }
     }
 }
@@ -303,8 +377,11 @@ impl GraphReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::{retire_queue, uncollected};
     use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
+    use crate::xruns::XrunCounters;
+    use crate::{BLOCK_FRAMES, CHANNELS};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -480,6 +557,112 @@ mod tests {
         let block = rendered(builder.compile(output_node).unwrap());
 
         assert_eq!(block, SILENCE);
+    }
+
+    /// Two inputs, `[dry, detected]`: the dry one passes on the left, the other one on the right.
+    struct TwoInputs;
+
+    impl TwoInputs {
+        const DETECTED: usize = 1;
+    }
+
+    impl Node for TwoInputs {
+        fn input_count(&self) -> usize {
+            2
+        }
+
+        fn is_sidechain(&self, input: usize) -> bool {
+            input == Self::DETECTED
+        }
+
+        fn process(&mut self, inputs: &[Block], output: &mut Block) {
+            let [dry, detected] = inputs else {
+                unreachable!("the graph gives one block per input");
+            };
+            *output = [dry[0], detected[1]];
+        }
+    }
+
+    fn left_and_right(block: &Block) -> [f32; CHANNELS] {
+        assert_eq!(*block, block.map(|channel| [channel[0]; BLOCK_FRAMES]));
+        block.map(|channel| channel[0])
+    }
+
+    #[test]
+    fn each_input_of_a_node_gets_the_sum_of_its_own_edges() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let quarter = builder.add(Constant(0.25));
+        let half = builder.add(Constant(0.5));
+        builder.connect(quarter, output_node);
+        builder.connect(half, output_node);
+        builder.connect_sidechain(quarter, output_node, TwoInputs::DETECTED);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(left_and_right(&block), [0.75, 0.25]);
+    }
+
+    #[test]
+    fn an_input_without_edges_is_silent_also_after_a_node_with_a_louder_one() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let before = builder.add(TwoInputs);
+        let source = builder.add(Constant(0.5));
+        builder.connect_sidechain(source, before, TwoInputs::DETECTED);
+        builder.connect(before, output_node);
+
+        let block = rendered(builder.compile(output_node).unwrap());
+
+        assert_eq!(left_and_right(&block), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_edge_to_an_input_that_the_node_does_not_have_is_rejected() {
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(TwoInputs);
+        let source = builder.add(Constant(0.5));
+        builder.connect_to_input(source, output_node, 2);
+
+        assert_eq!(
+            builder.compile(output_node).err(),
+            Some(GraphError::UnknownInput)
+        );
+    }
+
+    #[test]
+    fn a_sidechain_edge_that_makes_a_cycle_is_rejected() {
+        let mut builder = GraphBuilder::new();
+        let first = builder.add(Gain(1.0));
+        let second = builder.add(TwoInputs);
+        builder.connect(second, first);
+        builder.connect_sidechain(first, second, TwoInputs::DETECTED);
+
+        assert_eq!(builder.compile(second).err(), Some(GraphError::Cycle));
+    }
+
+    #[test]
+    fn a_sidechain_edge_only_goes_to_a_sidechain_and_an_edge_with_sound_never_does() {
+        let compiled = |connect: fn(&mut GraphBuilder, NodeId, NodeId)| {
+            let mut builder = GraphBuilder::new();
+            let output_node = builder.add(TwoInputs);
+            let source = builder.add(Constant(0.5));
+            connect(&mut builder, source, output_node);
+            builder.compile(output_node).err()
+        };
+
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_sidechain(from, to, 0)),
+            Some(GraphError::SidechainMismatch)
+        );
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_to_input(from, to, TwoInputs::DETECTED)),
+            Some(GraphError::SidechainMismatch)
+        );
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_sidechain(from, to, 2)),
+            Some(GraphError::UnknownInput)
+        );
     }
 
     #[test]
@@ -662,10 +845,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_graph_is_swapped_in_and_the_old_one_dropped_by_the_sender() {
+    fn a_sent_graph_is_swapped_in_and_the_old_one_is_retired() {
         let old_dropped = Arc::new(AtomicBool::new(false));
         let mut current = Box::new(drop_flag_graph(old_dropped.clone()));
-        let (mut sender, mut receiver) = swap_channel();
+        let (queue, mut retired) = retire_queue(&XrunCounters::default());
+        let (mut sender, mut receiver) = swap_channel(queue);
 
         receiver.swap_in(&mut current);
         current.render();
@@ -677,7 +861,7 @@ mod tests {
         assert_eq!(*current.output(), filled(0.5));
         assert!(!old_dropped.load(Ordering::SeqCst));
 
-        sender.collect();
+        drop(retired.pop().unwrap());
         assert!(old_dropped.load(Ordering::SeqCst));
     }
 
@@ -685,7 +869,7 @@ mod tests {
     fn a_graph_the_render_thread_has_not_taken_is_replaced_and_dropped_by_the_next_send() {
         let skipped_dropped = Arc::new(AtomicBool::new(false));
         let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
 
         sender.send(drop_flag_graph(skipped_dropped.clone()));
         sender.send(constant_graph(0.5));
@@ -697,37 +881,24 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_between_collect_and_store_leaves_no_graph_waiting() {
-        let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
-        sender.send(constant_graph(1.0));
-
-        // The render thread swaps in the graph that waited, between the next send's collect and
-        // its store.
-        sender.collect();
-        receiver.swap_in(&mut current);
-        sender.next.store(Some(Box::new(constant_graph(2.0))));
-        receiver.swap_in(&mut current);
-        current.render();
-
-        assert_eq!(current.output()[0][0], 2.0);
-    }
-
-    #[test]
-    fn a_full_way_back_leaves_the_next_graph_in_the_slot_until_the_sender_collects() {
-        let mut current = Box::new(constant_graph(0.0));
-        let (mut sender, mut receiver) = swap_channel();
-        for value in [1.0, 2.0] {
-            sender.next.store(Some(Box::new(constant_graph(value))));
-            receiver.swap_in(&mut current);
+    fn while_the_collector_has_no_room_the_old_graph_plays_on_and_the_newest_one_waits() {
+        let xruns = XrunCounters::default();
+        let (mut queue, mut retired) = retire_queue(&xruns);
+        while queue.has_room() {
+            queue.retire(Box::new(()));
         }
-        sender.next.store(Some(Box::new(constant_graph(3.0))));
+        let (mut sender, mut receiver) = swap_channel(queue);
+        let mut current = Box::new(constant_graph(1.0));
 
-        receiver.swap_in(&mut current);
-        current.render();
-        assert_eq!(current.output()[0][0], 2.0);
+        for value in [2.0, 3.0] {
+            sender.send(constant_graph(value));
+            receiver.swap_in(&mut current);
+            current.render();
+            assert_eq!(current.output()[0][0], 1.0);
+        }
+        assert_eq!(xruns.full_collector_queues(), 3);
 
-        sender.collect();
+        drop(retired.pop().unwrap());
         receiver.swap_in(&mut current);
         current.render();
         assert_eq!(current.output()[0][0], 3.0);

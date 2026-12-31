@@ -13,6 +13,7 @@
 			"default": "./src/index.ts"
 		},
 		"./host-api": "./src/host-api.ts",
+		"./testing": "./src/testing.ts",
 		"./internal": {
 			"types": "./src/internal.ts",
 			"svelte": "./src/internal.ts",

@@ -65,6 +65,10 @@ const HELD_FOR_AT_MOST: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
+/// How long the first launch waits before it tries again to write its endpoint file, when that was
+/// held for longer.
+const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(3);
+
 /// How long a launch waits for each answer of the first one: that it is the app, that it has the
 /// arguments, and that its window came to the front.
 const ANSWER_TIMEOUT: Duration = if cfg!(test) {
@@ -246,7 +250,8 @@ fn not_answering(root: &Path, may_have_the_arguments: bool) -> ClaimError {
 
 /// A launch that reads what a gone app left only finds a port that nothing, or another program,
 /// has, and the proofs keep its arguments from that program. So a file that stays is no reason to
-/// stop: `Instance::listen` logs it, and replaces the file.
+/// stop: `Instance::listen` logs it, and replaces the file. When it can't, it keeps trying while the
+/// app runs, and later launches don't reach the app until then.
 fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
     until_let_go(|| match fs::remove_file(root.join(ENDPOINT_FILE)) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -255,10 +260,19 @@ fn remove_stale_endpoint(root: &Path) -> io::Result<()> {
 }
 
 fn until_let_go<T>(attempt: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    until_let_go_or_stopped(&AtomicBool::new(false), attempt)
+}
+
+fn until_let_go_or_stopped<T>(
+    stopped: &AtomicBool,
+    attempt: impl Fn() -> io::Result<T>,
+) -> io::Result<T> {
     let started = Instant::now();
     loop {
         match attempt() {
-            Err(_) if started.elapsed() < HELD_FOR_AT_MOST => thread::sleep(POLL),
+            Err(_) if started.elapsed() < HELD_FOR_AT_MOST && !stopped.load(Ordering::Acquire) => {
+                thread::sleep(POLL);
+            }
             outcome => return outcome,
         }
     }
@@ -476,9 +490,14 @@ impl WaitingForTheWindow {
 }
 
 struct Answering {
+    /// Keeps the port open until the shutdown has connected to it, also when the accept loop ended
+    /// before that: Windows takes 2 seconds to refuse a connection to a closed port.
+    _listener: Arc<TcpListener>,
     address: SocketAddr,
     stopped: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    /// Still tries to write the endpoint file.
+    writing: Option<JoinHandle<()>>,
 }
 
 impl Instance {
@@ -491,21 +510,31 @@ impl Instance {
         on_handover: impl Fn(Handover) + Send + 'static,
         show_window: impl Fn(WaitingForTheWindow) + Send + 'static,
     ) -> io::Result<()> {
+        self.listen_and_write_again_after(WRITE_AGAIN_AFTER, on_handover, show_window)
+    }
+
+    fn listen_and_write_again_after(
+        &self,
+        write_again_after: Duration,
+        on_handover: impl Fn(Handover) + Send + 'static,
+        show_window: impl Fn(WaitingForTheWindow) + Send + 'static,
+    ) -> io::Result<()> {
         if let Some(err) = &self.stale_endpoint {
             tracing::warn!(%err, "cannot remove the endpoint file of an app that is gone");
         }
         if let Err(err) = &self.owner_file {
             tracing::warn!(%err, "a later launch cannot end this app when it hangs");
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?);
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
-        write_endpoint(&self.root, address.port(), &token)?;
         let stopped = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
             .name("single-instance".into())
             .spawn({
+                let listener = Arc::clone(&listener);
                 let stopped = Arc::clone(&stopped);
+                let token = token.clone();
                 move || {
                     let waiting = WaitingForTheWindow::default();
                     accept(&listener, &stopped, &|stream, deadline| {
@@ -521,13 +550,30 @@ impl Instance {
                     waiting.app_closes();
                 }
             })?;
+        let writing = match write_endpoint(&self.root, address.port(), &token, &stopped) {
+            Ok(()) => None,
+            Err(err) => {
+                tracing::warn!(%err, "later launches cannot reach this app until its endpoint file can be written");
+                write_endpoint_later(
+                    write_again_after,
+                    self.root.clone(),
+                    address.port(),
+                    token,
+                    Arc::clone(&stopped),
+                )
+                .inspect_err(|err| tracing::warn!(%err, "later launches cannot reach this app"))
+                .ok()
+            }
+        };
         *self
             .answering
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Answering {
+            _listener: listener,
             address,
             stopped,
             thread,
+            writing,
         });
         Ok(())
     }
@@ -544,6 +590,11 @@ impl Instance {
             return;
         };
         answering.stopped.store(true, Ordering::Release);
+        // Nothing writes the file any more once it is removed.
+        if let Some(writing) = answering.writing {
+            writing.thread().unpark();
+            let _ = writing.join();
+        }
         let _ = fs::remove_file(self.root.join(ENDPOINT_FILE));
         // The accept loop only looks at the flag when a connection comes in.
         let _ = TcpStream::connect(answering.address);
@@ -557,9 +608,33 @@ impl Drop for Instance {
     }
 }
 
+/// Tries on a thread of its own until it works or the app stops.
+fn write_endpoint_later(
+    write_again_after: Duration,
+    root: PathBuf,
+    port: u16,
+    token: String,
+    stopped: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("single-instance-file".into())
+        .spawn(move || {
+            loop {
+                thread::park_timeout(write_again_after);
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                if write_endpoint(&root, port, &token, &stopped).is_ok() {
+                    tracing::info!("later launches can reach this app now");
+                    return;
+                }
+            }
+        })
+}
+
 /// The token is the only gate, so the file is owner-only. It is renamed into place, so a second
 /// launch never reads half of it.
-fn write_endpoint(root: &Path, port: u16, token: &str) -> io::Result<()> {
+fn write_endpoint(root: &Path, port: u16, token: &str, stopped: &AtomicBool) -> io::Result<()> {
     let contents = serde_json::to_vec(&Endpoint {
         port,
         token: token.to_owned(),
@@ -572,8 +647,17 @@ fn write_endpoint(root: &Path, port: u16, token: &str) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(&contents)?;
-    fs::rename(temporary, root.join(ENDPOINT_FILE))
+    let written =
+        until_let_go_or_stopped(stopped, || options.open(&temporary)?.write_all(&contents))
+            .and_then(|()| {
+                until_let_go_or_stopped(stopped, || {
+                    fs::rename(&temporary, root.join(ENDPOINT_FILE))
+                })
+            });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 fn accept(listener: &TcpListener, stopped: &AtomicBool, serve: &dyn Fn(TcpStream, Instant)) {
@@ -634,6 +718,7 @@ fn read_handover(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Read;
 
     use super::*;
@@ -761,6 +846,25 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(received.lock().unwrap().len(), waiting.len());
+    }
+
+    #[test]
+    fn the_shutdown_finds_the_port_open_when_the_accept_loop_ended_before_it_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let instance = first_instance(folder.path());
+        instance.listen(|_| {}, shows_at_once).unwrap();
+        let (port, _) = endpoint_of(folder.path());
+        let answering = instance.answering.lock().unwrap();
+        let accept_loop = answering.as_ref().unwrap();
+        accept_loop.stopped.store(true, Ordering::Release);
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        while !accept_loop.thread.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let wake_up = TcpStream::connect(("127.0.0.1", port));
+
+        assert!(wake_up.is_ok(), "{wake_up:?}");
     }
 
     #[test]
@@ -1029,30 +1133,141 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_file_that_is_held_for_a_moment_is_removed_once_it_is_free() {
-        let folder = tempfile::tempdir().unwrap();
-        let held = folder.path().join(ENDPOINT_FILE);
-        fs::create_dir(&held).unwrap();
-        let release = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            fs::remove_dir(&held).unwrap();
+    fn a_file_that_is_held_for_a_moment_is_had_once_it_is_free() {
+        let held = Cell::new(true);
+
+        let outcome = until_let_go(|| {
+            if held.replace(false) {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
         });
 
-        let instance = first_instance(folder.path());
-
-        release.join().unwrap();
-        assert!(!folder.path().join(ENDPOINT_FILE).exists());
-        assert!(instance.stale_endpoint.is_none());
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
 
     #[test]
     fn an_endpoint_file_that_cannot_be_removed_does_not_stop_the_start() {
         let folder = tempfile::tempdir().unwrap();
         fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+        let started = Instant::now();
 
         let instance = first_instance(folder.path());
 
+        assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
         assert!(instance.stale_endpoint.is_some(), "kept for the log");
+    }
+
+    #[test]
+    fn an_endpoint_file_that_cannot_be_replaced_is_tried_again_and_leaves_no_token_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+        let started = Instant::now();
+
+        let written = write_endpoint(folder.path(), 1, "token", &AtomicBool::new(false));
+
+        assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
+        assert!(written.is_err());
+        assert!(!folder.path().join("instance.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_temporary_endpoint_file_that_cannot_be_opened_is_tried_again() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join("instance.json.tmp")).unwrap();
+        let started = Instant::now();
+
+        let written = write_endpoint(folder.path(), 1, "token", &AtomicBool::new(false));
+
+        assert!(started.elapsed() >= HELD_FOR_AT_MOST, "it gave up too soon");
+        assert!(written.is_err());
+    }
+
+    #[test]
+    fn an_app_whose_endpoint_file_is_held_keeps_the_folder_and_is_reached_once_it_is_free() {
+        let folder = tempfile::tempdir().unwrap();
+        let held = folder.path().join(ENDPOINT_FILE);
+        fs::create_dir(&held).unwrap();
+        let instance = first_instance(folder.path());
+        let (received, record) = recorder();
+        let second_launch = handover(&["streamline", "a.wav"]);
+
+        instance
+            .listen_and_write_again_after(POLL, record, shows_at_once)
+            .unwrap();
+
+        let too_early = claim_within(folder.path(), &second_launch, SHORT);
+        assert!(matches!(too_early, Err(ClaimError::NotAnswering(_))));
+        fs::remove_dir(&held).unwrap();
+        let claim = claim_within(folder.path(), &second_launch, LONG).unwrap();
+        assert!(matches!(claim, Claim::HandedOver));
+        assert_eq!(*received.lock().unwrap(), vec![second_launch]);
+    }
+
+    #[test]
+    fn an_app_that_stopped_listening_writes_no_endpoint_file_any_more() {
+        let folder = tempfile::tempdir().unwrap();
+        let held = folder.path().join(ENDPOINT_FILE);
+        fs::create_dir(&held).unwrap();
+        let instance = first_instance(folder.path());
+        instance
+            .listen_and_write_again_after(POLL, |_| {}, shows_at_once)
+            .unwrap();
+
+        instance.stop_listening();
+
+        fs::remove_dir(&held).unwrap();
+        thread::sleep(POLL * 6);
+        assert!(!held.exists());
+    }
+
+    #[test]
+    fn the_shutdown_does_not_wait_for_the_next_try_to_write_the_endpoint_file() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(ENDPOINT_FILE)).unwrap();
+        let instance = first_instance(folder.path());
+        instance
+            .listen_and_write_again_after(LONG, |_| {}, shows_at_once)
+            .unwrap();
+        let started = Instant::now();
+
+        instance.stop_listening();
+
+        assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_held_file_is_not_tried_again_once_the_app_stops() {
+        let tries = Cell::new(0);
+
+        let outcome = until_let_go_or_stopped(&AtomicBool::new(true), || {
+            tries.set(tries.get() + 1);
+            Err::<(), _>(io::ErrorKind::PermissionDenied.into())
+        });
+
+        assert!(outcome.is_err());
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_endpoint_file_that_another_program_has_open_is_replaced_once_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let held = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(folder.path().join(ENDPOINT_FILE))
+            .unwrap();
+
+        assert!(write_endpoint(folder.path(), 1, "token", &AtomicBool::new(false)).is_err());
+        drop(held);
+
+        write_endpoint(folder.path(), 1, "token", &AtomicBool::new(false)).unwrap();
+        assert_eq!(endpoint_of(folder.path()), (1, "token".to_owned()));
     }
 
     #[test]
@@ -1420,7 +1635,13 @@ mod tests {
         fn start(root: &Path, token: &str, behaviour: Behaviour) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
-            write_endpoint(root, listener.local_addr().unwrap().port(), token).unwrap();
+            write_endpoint(
+                root,
+                listener.local_addr().unwrap().port(),
+                token,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             let stopped = Arc::new(AtomicBool::new(false));
             let token = token.to_owned();
             let thread = thread::spawn({

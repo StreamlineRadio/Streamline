@@ -180,6 +180,7 @@
 						isGone && inPlaceOfPage ? 'overflow-y-auto' : 'overflow-hidden',
 						inPlaceOfPage && '[scrollbar-gutter:stable_both-edges]'
 					]}
+					data-place-of-page={inPlaceOfPage && ''}
 				>
 					<div class={[!inPlaceOfPage && 'h-full']}>
 						{#if pageIsClosed}

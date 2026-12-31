@@ -1,16 +1,22 @@
-//! Keeps an Icecast stream up. A refused or dropped connection is retried with a backoff, and the
-//! encoder keeps running meanwhile.
+//! Keeps a stream up, with its titles. A refused or dropped connection is retried with a backoff,
+//! and the encoder keeps running meanwhile.
 
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
-use streamline_encode::ByteReader;
+use streamline_encode::{ByteReader, OGG_CONTENT_TYPE, StreamTags};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::connection::Connection;
 use crate::icecast::TlsHandshakes;
-use crate::{IcecastClient, IcecastConfig, StreamError};
+use crate::metadata::{send_titles_in_stream, send_titles_to_shoutcast, send_titles_with};
+use crate::{
+    IcecastClient, IcecastConfig, ShoutcastClient, ShoutcastConfig, StreamError, UltravoxClient,
+};
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A connection that lasted this long was healthy, so the next drop starts the backoff over.
 const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 /// How much audio goes out at once when the stream connects. Older audio is skipped.
@@ -18,14 +24,14 @@ const BURST: Duration = Duration::from_secs(2);
 
 /// The delay before each retry: 1, 2, 4 ... seconds, up to a maximum. Ported as-is from
 /// `reconnect.ts` of the Electron app, `electron-final` tag.
-struct ExponentialBackoff {
+pub(crate) struct ExponentialBackoff {
     attempt: u32,
     base: Duration,
     max_delay: Duration,
 }
 
 impl ExponentialBackoff {
-    fn new(base: Duration, max_delay: Duration) -> Self {
+    pub(crate) fn new(base: Duration, max_delay: Duration) -> Self {
         Self {
             attempt: 0,
             base,
@@ -33,7 +39,7 @@ impl ExponentialBackoff {
         }
     }
 
-    fn next_delay(&mut self) -> Duration {
+    pub(crate) fn next_delay(&mut self) -> Duration {
         let delay = self
             .base
             .saturating_mul(2_u32.saturating_pow(self.attempt))
@@ -42,7 +48,7 @@ impl ExponentialBackoff {
         delay
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.attempt = 0;
     }
 }
@@ -81,23 +87,31 @@ pub struct StreamStatus {
 /// error.
 ///
 /// The audio the encoder wrote while there was no connection waits in its byte ring. A new
-/// connection sends the newest 2 seconds of it at once, and skips the rest. The 2 seconds are
-/// counted at the encoder's bitrate.
+/// connection sends the newest 2 seconds of it at once, and skips the rest. For Ogg they come after
+/// header pages, as a new logical stream, so everybody who joins from then on can play it.
 ///
 /// Only one TLS handshake runs at a time. On Windows and macOS a certificate check can outlast its
 /// connect, and then the next connects wait for it, each for as long as a connect may take. A check
 /// that never returns keeps the stream down. Dropping the future and calling this again starts a
 /// new check at once.
 ///
+/// Listeners see the newest value of `titles`. For Ogg it is in the stream, as `docs/ogg-titles.md`
+/// says. For the other formats it goes to the server as [`crate::send_titles`] does, from the start
+/// of every connection, since the server shows no title until it hears one. A title that the server
+/// refuses, or never answers, holds up neither the sound nor the connection. Pass a channel without
+/// a title for a stream that sends none.
+///
 /// `on_status` runs on every change, inside this future, so it mustn't block.
 pub async fn stream_with_reconnect(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
 ) -> StreamError {
     stream_with(
         icecast_config,
         reader,
+        titles,
         on_status,
         &TlsHandshakes::trusting(&[]),
     )
@@ -110,25 +124,158 @@ pub async fn stream_with_reconnect(
 pub async fn stream_with_reconnect_trusting(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
     on_status: impl FnMut(StreamStatus),
     extra_roots: &[Vec<u8>],
 ) -> StreamError {
     stream_with(
         icecast_config,
         reader,
+        titles,
         on_status,
         &TlsHandshakes::trusting(extra_roots),
     )
     .await
 }
 
+/// [`stream_with_reconnect`] for a Shoutcast server, with the same rules. There is no certificate to
+/// check, so [`StreamError::Certificate`] doesn't happen. The titles go out as
+/// [`send_titles_to_shoutcast`] says.
+pub async fn stream_to_shoutcast_with_reconnect(
+    shoutcast_config: &ShoutcastConfig,
+    reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
+    on_status: impl FnMut(StreamStatus),
+) -> StreamError {
+    let connect = || async {
+        let client = ShoutcastClient::connect(shoutcast_config).await?;
+        let mut titles = titles.clone();
+        Ok(SourceWithTitles {
+            connection: client.connection,
+            titles: Box::pin(async move {
+                send_titles_to_shoutcast(shoutcast_config, &mut titles).await
+            }),
+        })
+    };
+    let stream = shoutcast_config.label(shoutcast_config.source_port);
+    keep_connected(&stream, connect, reader, on_status).await
+}
+
+/// [`stream_to_shoutcast_with_reconnect`] over Ultravox, for a Shoutcast 2 server. It goes to
+/// [`ShoutcastConfig::port`]. The server gives a reason when it doesn't allow the bitrate, and that
+/// is [`StreamError::BitrateRefused`], which ends the stream too.
+///
+/// The titles go out in the stream, as [`UltravoxClient::send_from`] says, and the newest one again
+/// after every connect.
+pub async fn stream_to_ultravox_with_reconnect(
+    shoutcast_config: &ShoutcastConfig,
+    reader: &mut ByteReader,
+    titles: &watch::Receiver<StreamTags>,
+    on_status: impl FnMut(StreamStatus),
+) -> StreamError {
+    let connect = || async {
+        let client = UltravoxClient::connect(shoutcast_config).await?;
+        Ok(UltravoxSource {
+            client,
+            titles: titles.clone(),
+        })
+    };
+    let stream = shoutcast_config.label(shoutcast_config.port);
+    keep_connected(&stream, connect, reader, on_status).await
+}
+
+/// A source that a server let on, of any protocol. Dropping it hangs up.
+trait Source {
+    /// Sends what the encoder writes until the connection fails.
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError;
+}
+
+impl Source for Connection {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        Connection::send_from(self, reader).await
+    }
+}
+
+/// A source whose titles go to the server in requests of their own.
+struct SourceWithTitles<'a> {
+    connection: Connection,
+    /// It ends when the server takes no titles from this source. The log says why.
+    titles: Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>,
+}
+
+impl Source for SourceWithTitles<'_> {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        next_to(&mut self.titles, self.connection.send_from(reader)).await
+    }
+}
+
+/// Runs `titles` for as long as `streaming` takes. The end of the titles doesn't end the stream.
+async fn next_to(titles: impl Future, streaming: impl Future<Output = StreamError>) -> StreamError {
+    let mut streaming = pin!(streaming);
+    tokio::select! {
+        failure = &mut streaming => return failure,
+        _ = titles => {}
+    }
+    streaming.await
+}
+
+struct UltravoxSource {
+    client: UltravoxClient,
+    titles: watch::Receiver<StreamTags>,
+}
+
+impl Source for UltravoxSource {
+    async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
+        self.client.send_from(reader, &mut self.titles).await
+    }
+}
+
 async fn stream_with(
     icecast_config: &IcecastConfig,
     reader: &mut ByteReader,
-    mut on_status: impl FnMut(StreamStatus),
+    titles: &watch::Receiver<StreamTags>,
+    on_status: impl FnMut(StreamStatus),
     tls_handshakes: &TlsHandshakes<'_>,
 ) -> StreamError {
-    let burst_bytes = reader.bytes_per_second() * BURST.as_secs() as usize;
+    let stream = &icecast_config.mount;
+    if icecast_config.content_type == OGG_CONTENT_TYPE {
+        let connect = || async {
+            IcecastClient::connect_with(icecast_config, tls_handshakes)
+                .await
+                .map(|client| client.connection)
+        };
+        // Also while there is no connection: the title belongs to the sound that goes out later.
+        let stream_starter = reader.stream_starter();
+        return next_to(
+            send_titles_in_stream(stream, &stream_starter, &mut titles.clone()),
+            keep_connected(stream, connect, reader, on_status),
+        )
+        .await;
+    }
+    let title_handshakes = &tls_handshakes.of_the_titles();
+    let connect = || async {
+        let client = IcecastClient::connect_with(icecast_config, tls_handshakes).await?;
+        let mut titles = titles.clone();
+        Ok(SourceWithTitles {
+            connection: client.connection,
+            titles: Box::pin(async move {
+                send_titles_with(icecast_config, &mut titles, title_handshakes).await
+            }),
+        })
+    };
+    keep_connected(stream, connect, reader, on_status).await
+}
+
+/// The loop of [`stream_with_reconnect`], for any protocol. The log calls the stream `stream`.
+async fn keep_connected<Connecting, Connected: Source>(
+    stream: &str,
+    connect: impl Fn() -> Connecting,
+    reader: &mut ByteReader,
+    mut on_status: impl FnMut(StreamStatus),
+) -> StreamError
+where
+    Connecting: Future<Output = Result<Connected, StreamError>>,
+{
     let mut backoff = ExponentialBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
     let mut status = StreamStatus {
         state: StreamState::Connecting,
@@ -140,12 +287,11 @@ async fn stream_with(
     let mut dropped_while_up = 0;
     on_status(status.clone());
     loop {
-        let connected = IcecastClient::connect_with(icecast_config, tls_handshakes).await;
-        let (failure, was_live) = match connected {
-            Ok(mut client) => {
+        let (failure, was_live) = match connect().await {
+            Ok(mut source) => {
                 let gap_before = status.gap_bytes;
                 // Trimming first, so a drop between the two calls is still in the count.
-                status.gap_bytes += reader.trim_to(burst_bytes) as u64;
+                status.gap_bytes += reader.start_over(BURST) as u64;
                 status.gap_bytes += reader.dropped_bytes() - dropped_while_up;
                 if status.gap_bytes > gap_before {
                     reader.record_buffering_event();
@@ -153,7 +299,7 @@ async fn stream_with(
                 status.state = StreamState::Live;
                 on_status(status.clone());
                 let connected_at = Instant::now();
-                let failure = client.send_from(reader).await;
+                let failure = source.send_from(reader).await;
                 dropped_while_up = reader.dropped_bytes();
                 if connected_at.elapsed() >= HEALTHY_AFTER {
                     backoff.reset();
@@ -167,6 +313,7 @@ async fn stream_with(
             StreamError::Auth
                 | StreamError::Forbidden
                 | StreamError::MountNotFound
+                | StreamError::BitrateRefused
                 | StreamError::Certificate(_)
         ) {
             status.state = StreamState::Failed;
@@ -177,9 +324,9 @@ async fn stream_with(
         let delay = backoff.next_delay();
         // A failed connect is already in the log, from the client.
         if was_live {
-            tracing::warn!(mount = %icecast_config.mount, %failure, "the connection dropped");
+            tracing::warn!(%stream, %failure, "the connection dropped");
         }
-        tracing::info!(mount = %icecast_config.mount, ?delay, "retrying the stream");
+        tracing::info!(%stream, ?delay, "retrying the stream");
         status.state = StreamState::Reconnecting;
         status.last_error = Some(failure);
         on_status(status.clone());
@@ -196,7 +343,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::icecast::HANDSHAKE_TIMEOUT;
+    use crate::connection::HANDSHAKE_TIMEOUT;
     use crate::test_tls::{Checks, Server, WaitingVerifier, settle, until};
 
     #[test]
@@ -255,7 +402,15 @@ mod tests {
             let task = tokio::spawn(async move {
                 let on_status = |status| recorded.lock().unwrap().push(status);
                 let tls_handshakes = TlsHandshakes::checked_by(verifier);
-                stream_with(&icecast_config, &mut reader, on_status, &tls_handshakes).await
+                let titles = watch::channel(StreamTags::default()).1;
+                stream_with(
+                    &icecast_config,
+                    &mut reader,
+                    &titles,
+                    on_status,
+                    &tls_handshakes,
+                )
+                .await
             });
             Self {
                 _encoder: encoder,

@@ -28,6 +28,9 @@ export interface DeckCommands {
 	 *
 	 * Fails with `playing` on a deck that plays, and with `unknownSong` when the library doesn't
 	 * have the song. When the file can't be played, the event `loadFailed` says so.
+	 *
+	 * A module can have 16 loads on their way, and all modules together 64. Any more are `busy`. The
+	 * loads of the user don't count. What the app didn't look up yet is dropped when the module stops.
 	 */
 	load(payload: { song: string }): number;
 	/**
@@ -130,6 +133,8 @@ export interface DeckLoadFailed {
 	reason: string;
 	/** The name of the file. */
 	file: string;
+	/** `true` when a plugin asked for the load, and `false` when the user did. */
+	byModule: boolean;
 }
 
 /**
@@ -159,7 +164,7 @@ export interface NowPlayingSourceSong {
  * A module can have 16 reads and 16 changes waiting. Any more are `busy`, and so is a change while
  * the database has no room. The changes of a module are done in the order in which it sends them.
  * The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
- * the module stops or the app quits.
+ * the module stops or the app quits. An add that has begun is finished.
  *
  * More songs, entries or paths than a command takes fail with `tooMany`, and then nothing is done.
  * More reasons can come.
@@ -177,8 +182,9 @@ export interface LibraryCommands {
 	findSongs(payload: { songs: LibrarySongRef[] }): (LibrarySong | null)[];
 	/**
 	 * Adds files and folders. The app reads them after it answered, one add after another, and
-	 * `imports` in the state shows how far it is. A module can have 8 adds there, and any more are
-	 * `busy`. Fails with `folderGone` when the list isn't there.
+	 * `imports` in the state shows how far it is. The adds of the user go first: one of a module that
+	 * runs waits for them, and then goes on where it was. A module can have 8 adds there, and any
+	 * more are `busy`. Fails with `folderGone` when the list isn't there.
 	 */
 	addFiles(payload: { request: LibraryAddRequest }): LibraryAddOutcome;
 	/** Stops an add, also one that waits. What it added stays. */
@@ -452,3 +458,9 @@ export interface MasterLevel {
 	peak: [number, number];
 	rms: [number, number];
 }
+
+/** The fields that Streamline sends in `live` messages, by the name of the interface. */
+export const LIVE_FIELDS: Record<string, readonly string[]> = {
+	'streamline:deck@1': ['position', 'level'],
+	'streamline:master@1': ['level']
+};

@@ -124,6 +124,27 @@ A name such as `streamline:dekc@1`, which the app doesn't have, is an error too.
 
 You can import each type by its name, such as `DeckState`, `DeckSong` or `LibraryPage`. `AppInterfaces` has them all.
 
+A function of your own that takes the name of an interface is generic. Give its parameter the type `KnownName<Name>`, and pass `<Name>` on. With a parameter of the type `Name` it doesn't compile.
+
+```ts
+import {
+	followState,
+	type HostApi,
+	type InterfaceName,
+	type KnownName
+} from '@streamline/components';
+
+function followCount<Name extends InterfaceName>(
+	hostApi: HostApi,
+	interfaceName: KnownName<Name>,
+	show: (count: number) => void
+) {
+	return followState<Name>(hostApi, interfaceName, (states) => show(states.size));
+}
+
+followCount(hostApi, 'streamline:deck@1', (count) => (deckCount = count));
+```
+
 An interface of another plugin works the same, without types: the fields and the answers are `unknown`. Write down what its maker says about the state, and make that the type of what your function takes. Nothing checks it:
 
 ```ts
@@ -186,6 +207,85 @@ Your editor shows the other props. The three fields take an `error`, which shows
 The icons are those of [Font Awesome](https://fontawesome.com/search?o=r&m=free&s=solid), from `@fortawesome/free-solid-svg-icons`. Only the ones that you import end up in your file.
 
 You give the texts yourself. The few that a component has of its own, such as the tooltip on the X of a dialog, are in English and Dutch. They follow the `lang` of your page, which Streamline sets to the language of your [texts](./ui.md#languages). Without files in `ui/messages/` nothing sets it, and they are in the language of Streamline. For a window that is only in English, set it yourself with `document.documentElement.lang = 'en'`.
+
+## Testing your window
+
+`fakeHostApi` from `@streamline/components/testing` gives your window a `hostApi` without Streamline. You set the state, you send the events and you see the commands. It has the types of the real one, so a wrong name or field is an error in `pnpm check`.
+
+As in Streamline, what you set or send reaches your window after the call, as a copy. So wait with `await tick()` before you look, also right after `render`.
+
+Add the test packages in `ui/`:
+
+```bash
+pnpm add -D vitest jsdom @testing-library/svelte
+```
+
+Then make `ui/vitest.config.ts`:
+
+```ts
+import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { svelteTesting } from '@testing-library/svelte/vite';
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+	plugins: [svelte(), svelteTesting()],
+	test: { environment: 'jsdom' }
+});
+```
+
+This is a test of the window that [`streamline-plugin new com.alice.jingles`](./getting-started.md#a-new-plugin) makes, as `ui/src/App.spec.ts`:
+
+```ts
+import { fakeHostApi } from '@streamline/components/testing';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { expect, it } from 'vitest';
+import messages from '../public/messages/en.json';
+import App from './App.svelte';
+
+const COUNTER = 'com.alice:jingles-counter@1';
+
+it('shows the count of the logic and asks for one more', async () => {
+	const fake = fakeHostApi({ messages: { en: messages } });
+	render(App, { hostApi: fake.hostApi });
+
+	fake.setState('window-1', COUNTER, { count: 2 });
+	await tick();
+	screen.getByText('Counted to 2');
+
+	await fireEvent.click(screen.getByRole('button', { name: 'Count one more' }));
+	expect(fake.commands).toMatchObject([{ instance: 'window-1', command: 'add' }]);
+});
+```
+
+`pnpm exec vitest run` runs it. `window-1` is the id of your window, unless you give another one.
+
+| On the fake                                       | What it does                                                        |
+| ------------------------------------------------- | ------------------------------------------------------------------- |
+| `hostApi`                                         | What your window gets                                               |
+| `setState(instance, interface, fields)`           | Sets these fields. Your window gets them as it does from Streamline |
+| `removeState(instance, interface)`                | The instance is gone                                                |
+| `sendEvent(instance, interface, event, payload)`  | Sends an event                                                      |
+| `commands`                                        | The commands that your window sent, the first one first             |
+| `answer(interface, command, (payload) => answer)` | What a command gives. Throw in there to refuse it                   |
+| `toasts`                                          | The [messages](./ui.md#messages) that are open                      |
+
+A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages`, `theme` and `liveFields`:
+
+```ts
+const fake = fakeHostApi({
+	language: 'nl',
+	messages: { en, nl },
+	theme: { '--color-primary-900': '#111827' },
+	liveFields: { 'com.alice:playlist@1': ['position'] }
+});
+```
+
+[Live fields](./ui.md#state), such as the `position` of a deck, reach your window in messages of their own. The fake knows those of the app. Name those of an interface of a plugin in `liveFields`.
+
+A question of `hostApi.ask` is cancelled. To say yes, use `vi.spyOn(fake.hostApi, 'ask').mockResolvedValue(true)`. A dialog closes at once, and there are no songs to drag, no meters and no covers. The fake is for a window, not for a [part of the settings dialog](#a-part-of-the-settings-dialog) or a [page in a dialog](#a-page-in-a-dialog).
+
+`sdk/examples/hello-window` and `sdk/examples/now-playing` have such a test.
 
 ## Without Svelte
 

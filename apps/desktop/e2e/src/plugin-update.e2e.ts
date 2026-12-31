@@ -262,13 +262,13 @@ describe('updating and removing a plugin', () => {
 
 	it('goes back to an older version, and has that one after a restart', async () => {
 		await drop('jingles-1.slplugin');
-		const asked = await dialogSays('Do you want to go back to version 1.0.0?');
-		assert.match(asked, /What version 2\.0\.0 saved may not work in the older version\./);
+		const asked = await dialogSays('Do you want to downgrade it to version 1.0.0?');
+		assert.match(asked, /may break on settings that version 2\.0\.0 saved\./);
 		await press('Cancel');
 		await dialogIsGone();
 		await pageIsOf('2.0.0');
 
-		await update('jingles-1.slplugin', 'Go back', '1.0.0');
+		await update('jingles-1.slplugin', 'Downgrade', '1.0.0');
 		await app.stop();
 		await start();
 

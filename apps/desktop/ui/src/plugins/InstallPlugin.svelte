@@ -121,6 +121,7 @@
 	const confirmLabel = $derived(
 		update ? updateLabels[update.change]() : m.plugin_install_confirm()
 	);
+	const isDowngrade = $derived(update?.change === 'older' && !isInstalled);
 	/** Before the question the button shows what is to come, and it holds the focus while it installs. */
 	const hasAction = $derived(
 		canOpenWindow || ['checking', 'asking', 'installing'].includes(step.kind)
@@ -280,7 +281,10 @@
 				bind:this={actionButton}
 				type="button"
 				class={[
-					'rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 not-aria-disabled:hover:bg-primary-700 focus:border-secondary-500 focus:outline-none aria-disabled:opacity-50',
+					'rounded border px-3 py-1.5 focus:border-secondary-500 focus:outline-none aria-disabled:opacity-50',
+					isDowngrade
+						? 'border-danger-500 bg-danger-500 text-white not-aria-disabled:hover:bg-danger-600'
+						: 'border-primary-700 bg-primary-800 text-primary-100 not-aria-disabled:hover:bg-primary-700',
 					!hasAction && 'invisible'
 				]}
 				aria-disabled={!isAsking && !canOpenWindow}

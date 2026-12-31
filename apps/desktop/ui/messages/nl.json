@@ -89,6 +89,7 @@
 	"plugins_open_folder": "Pluginmap openen",
 	"plugins_install_file": "Installeren: {file}",
 	"plugins_version": "Versie {version}",
+	"plugins_author": "van {author}",
 	"plugins_on": "Aan",
 	"plugins_on_of": "Aan: {name}",
 	"plugins_show_windows": "Vensters tonen",

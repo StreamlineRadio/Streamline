@@ -186,6 +186,8 @@ pub struct ListedModule {
     pub hidden: bool,
     /// By language. Only of a plugin, once it was read here.
     pub name: Option<Name>,
+    /// Who made a plugin, as its manifest says it. Only once it was read here.
+    pub author: Option<String>,
     /// Only of a plugin. A built-in module has that of the app.
     pub version: Option<String>,
     /// Of the package of a plugin. It changes with every other package, also one of the same version.
@@ -302,6 +304,8 @@ struct State {
     on_trial: Option<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
+    /// Who made each of those, without the spaces around the name.
+    authors: HashMap<String, String>,
     windows: Vec<ModuleWindow>,
     /// What the user chose for all windows of a module, by module id, as a JSON object.
     defaults: HashMap<String, String>,
@@ -499,6 +503,7 @@ impl ModuleLifecycle {
             state: Mutex::new(State {
                 switches: switches::load(conn)?,
                 names: names::load(conn)?,
+                authors: names::load_authors(conn)?,
                 ..State::default()
             }),
             changes: watch::Sender::new(()),
@@ -567,13 +572,17 @@ impl ModuleLifecycle {
         package: InstalledPackage,
     ) -> Result<(), UpdateError> {
         let module_id = plugin.module_id.clone();
-        let name = self.lock().names.get(&module_id).cloned();
+        let (name, author) = {
+            let state = self.lock();
+            let author = state.authors.get(&module_id).cloned();
+            (state.names.get(&module_id).cloned(), author)
+        };
         let outcome = self
             .parts
             .tasks
             .block_on(self.try_to_replace(plugin, package));
         if let (Err(_), Some(name)) = (&outcome, name) {
-            self.remember_name(&module_id, &name);
+            self.remember(&module_id, &name, author.as_deref().unwrap_or_default());
         }
         outcome
     }
@@ -1273,7 +1282,8 @@ impl ModuleLifecycle {
             ui_files,
             texts,
         } = self.reader.read(package).await?;
-        self.remember_name(module_id.as_str(), manifest.name.by_language());
+        let author = manifest.author.trim();
+        self.remember(module_id.as_str(), manifest.name.by_language(), author);
         let host_functions = Arc::clone(&self.parts.host_functions);
         // On a busy computer a module can take too long that is fine at another moment. Nothing
         // shows that one without a window isn't there, so nobody would ask for it.
@@ -1318,13 +1328,17 @@ impl ModuleLifecycle {
         })
     }
 
-    /// Keeps the name for when the module is gone.
-    fn remember_name(&self, module_id: &str, name: &Name) {
+    /// Keeps the name and the maker for when the module is gone, or isn't read again.
+    fn remember(&self, module_id: &str, name: &Name, author: &str) {
         let mut state = self.lock();
-        if state.names.get(module_id) != Some(name) {
+        let known_author = state.authors.get(module_id).map(String::as_str);
+        if state.names.get(module_id) != Some(name) || known_author != Some(author) {
             state.names.insert(module_id.to_owned(), name.clone());
+            state
+                .authors
+                .insert(module_id.to_owned(), author.to_owned());
             self.publish_list(&mut state);
-            names::save(&self.parts.db_writer, module_id, name);
+            names::save(&self.parts.db_writer, module_id, name, author);
         }
     }
 
@@ -1539,6 +1553,11 @@ impl ModuleLifecycle {
             enabled,
             hidden,
             name: state.names.get(module_id).cloned(),
+            author: state
+                .authors
+                .get(module_id)
+                .filter(|author| !author.is_empty())
+                .cloned(),
             version: state.package(module_id).map(|it| it.version.clone()),
             sha256: state.package(module_id).map(|it| it.sha256.clone()),
             has_windows,
@@ -2079,6 +2098,27 @@ defaultSize = { width = 480, height = 320 }
     }
 
     #[test]
+    fn the_list_says_who_made_a_plugin_also_when_it_is_not_read_after_a_restart() {
+        let author = |rig: &Rig| rig.listed()[JINGLES]["author"].clone();
+        let by = |author: &str| window_manifest("").replace("Alice", author);
+        let rig = Rig::new();
+        rig.lifecycle
+            .installed([rig.package(&by(" Alice Radio "), PEER_WASM)]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", RUNNING);
+        assert_eq!(author(&rig), "Alice Radio");
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        rig.until_the_name_is_saved();
+
+        let rig = rig.restart();
+        let package = rig.package(&by("Alice Radio"), PEER_WASM);
+        fs::remove_file(&package.path).unwrap();
+        rig.lifecycle.installed([package]);
+
+        assert_eq!(author(&rig), "Alice Radio");
+    }
+
+    #[test]
     fn a_crash_stops_one_instance_until_it_is_loaded_again() {
         let rig = Rig::new();
         rig.run_jingles(&["a", "b"]);
@@ -2427,13 +2467,15 @@ defaultSize = { width = 480, height = 320 }
         let deck = |enabled, status| {
             json!({
                 "builtIn": true, "enabled": enabled, "hidden": false, "name": null,
-                "version": null, "sha256": null, "hasWindows": true, "status": status, "stop": null
+                "author": null, "version": null, "sha256": null, "hasWindows": true, "status": status,
+                "stop": null
             })
         };
         let jingles = |hidden| {
             json!({
                 "builtIn": false, "enabled": true, "hidden": hidden, "name": {"en": "Jingles"},
-                "version": "1.0.0", "sha256": sha256, "hasWindows": true, "status": "running", "stop": null
+                "author": "Alice", "version": "1.0.0", "sha256": sha256, "hasWindows": true,
+                "status": "running", "stop": null
             })
         };
         assert_eq!(

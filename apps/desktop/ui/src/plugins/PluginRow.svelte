@@ -83,6 +83,12 @@
 				{#if version}
 					<span class="shrink-0">{m.plugins_version({ version })}</span>
 				{/if}
+				<!-- It gets what the id and the version leave, and at least enough to hover it. -->
+				{#if listed.author}
+					<span class="min-w-16 flex-1 truncate" title={listed.author} translate="no">
+						{m.plugins_author({ author: isolated(listed.author) })}
+					</span>
+				{/if}
 			</p>
 		</div>
 		<div class="flex items-center gap-x-4 gap-y-1 whitespace-nowrap @max-xs:flex-wrap">

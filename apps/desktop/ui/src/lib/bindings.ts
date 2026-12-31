@@ -1148,6 +1148,8 @@ export type ListedModule_Deserialize = {
 	hidden: boolean,
 	/**  By language. Only of a plugin, once it was read here. */
 	name?: { [key in string]: string } | null,
+	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
+	author?: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version?: string | null,
 	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
@@ -1172,6 +1174,8 @@ export type ListedModule_Serialize = {
 	hidden: boolean,
 	/**  By language. Only of a plugin, once it was read here. */
 	name: { [key in string]: string } | null,
+	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
+	author: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version: string | null,
 	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */

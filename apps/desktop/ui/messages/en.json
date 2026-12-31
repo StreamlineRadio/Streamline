@@ -89,6 +89,7 @@
 	"plugins_open_folder": "Open plugin folder",
 	"plugins_install_file": "Install {file}",
 	"plugins_version": "Version {version}",
+	"plugins_author": "by {author}",
 	"plugins_on": "On",
 	"plugins_on_of": "On: {name}",
 	"plugins_show_windows": "Show windows",

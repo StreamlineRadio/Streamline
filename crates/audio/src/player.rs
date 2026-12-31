@@ -20,8 +20,8 @@ use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 /// it before the master bus.
 pub const MAX_VOLUME: f64 = 1.412_537_544_622_754_4;
 
-/// A player that stops or closes ramps to silence over 5 ms. That fits in one block, so a graph
-/// change can't cut it.
+/// A player that pauses, stops or closes ramps to silence over 5 ms. That fits in one block, so a
+/// graph change can't cut it.
 pub(crate) const RAMP_DOWN_FRAMES: usize = 240;
 
 /// The lowest bit of `PlayerState::play`, and one pause or stop in the bits above it.
@@ -165,6 +165,9 @@ impl PlayerHandle {
         self.state.play.fetch_or(PLAYS, Ordering::Relaxed);
     }
 
+    /// Ramps what plays to silence over 5 ms in the next block, also during a fade-out, which this
+    /// drops. A play after it goes on with the frame after the ramp. A pause in the last 5 ms of a
+    /// song leaves it at its end, and only the play after it counts as `ended`.
     pub fn pause(&self) {
         self.state.clear_play();
         self.cancel_fade();
@@ -298,9 +301,11 @@ impl Node for Player {
         let asked_to_play = asked & PLAYS != 0;
         let stops = self.state.stops.load(Ordering::Relaxed);
         let stopped = self.state.stops_seen.swap(stops, Ordering::Relaxed) != stops;
-        // Both only ramp down what the last block played. A play that comes with a close starts
-        // nothing, and one that comes with a stop starts in the next block.
-        let ramps_down = closing || stopped;
+        let paused = was_playing && !asked_to_play;
+        // All three only ramp down what the last block played. A play that comes with a close starts
+        // nothing, and one that comes with a stop starts in the next block. A pause with a play
+        // right after it doesn't show here: the song plays on.
+        let ramps_down = closing || stopped || paused;
         let waits = ramps_down || deck.is_rewinding();
         let playing = if ramps_down {
             was_playing
@@ -431,7 +436,12 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Plays `frames` of the block, or nothing when the player rests.
-    fn render(&mut self, frames: Range<usize>) {
+    fn render(&mut self, mut frames: Range<usize>) {
+        if self.ramps_down {
+            // The ramp is silent from there on, and a song that goes on after a pause mustn't miss
+            // what it would read.
+            frames.end = frames.end.min(RAMP_DOWN_FRAMES - 1);
+        }
         if frames.is_empty() {
             return;
         }
@@ -450,6 +460,7 @@ impl Run<'_> {
         let read = if self.ramps_down {
             self.deck.read_out(samples)
         } else {
+            self.deck.look_ahead(frames.len());
             self.deck.read(samples)
         };
         if self.deck.is_starved() {
@@ -643,7 +654,7 @@ impl Fade {
     }
 }
 
-/// The gain of the frame `index` frames into the block in which a player stops or closes.
+/// The gain of the frame `index` frames into the block in which a player pauses, stops or closes.
 pub(crate) fn ramp_down_gain(index: usize) -> f32 {
     (RAMP_DOWN_FRAMES - 1).saturating_sub(index) as f32 / RAMP_DOWN_FRAMES as f32
 }
@@ -655,13 +666,13 @@ mod tests {
     use crate::graph::{Graph, GraphBuilder, swap_channel};
     use crate::scheduler::timeline;
     use crate::test_decks::{
-        new_deck, ramp_block, ramp_sample, ramp_song, render_until_event, render_until_loaded,
-        soft_start_gain, write_song,
+        new_deck, ramp_block, ramp_sample, ramp_samples, ramp_song, render_until_event,
+        render_until_loaded, soft_start_gain, write_song,
     };
     use crate::xruns::XrunCounters;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    use streamline_media::{Deck, DeckEvent, SeekMode};
+    use streamline_media::{Deck, DeckEvent, DeckFeed, ReadGate, SeekMode};
 
     fn player_graph(player: &PlayerHandle) -> Graph {
         let mut builder = GraphBuilder::new();
@@ -700,23 +711,99 @@ mod tests {
         assert_eq!(*graph.output(), ramp_block(256));
     }
 
+    /// The frames that a song still plays on its way down to a pause. It goes on after them.
+    const PAUSE_FRAMES: usize = 239;
+
     #[test]
-    fn pausing_stops_the_song_where_it_is_and_playing_goes_on_from_there() {
+    fn a_pause_ramps_the_song_to_silence_and_a_play_goes_on_with_the_frame_after_the_ramp() {
+        let directory = tempfile::tempdir().unwrap();
+        for blocks_paused in [1, 3] {
+            let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 4_000));
+            player.play();
+            render(&mut graph, 2);
+
+            player.pause();
+            assert!(!player.is_playing());
+            graph.render();
+            assert_ramps_down(&graph, |index| ramp_sample((512 + index) as u64));
+            for _ in 1..blocks_paused {
+                graph.render();
+                assert_eq!(*graph.output(), SILENCE);
+            }
+            assert_eq!(position_of(&player), 512 + PAUSE_FRAMES);
+
+            player.play();
+            graph.render();
+            assert_eq!(*graph.output(), soft_block(512 + PAUSE_FRAMES));
+            graph.render();
+            assert_eq!(*graph.output(), ramp_block(768 + PAUSE_FRAMES as u64));
+            assert_eq!((player.ended(), player.faded()), (0, 0));
+            assert_eq!(player.underruns(), 0);
+        }
+    }
+
+    #[test]
+    fn a_second_pause_changes_nothing_of_the_first() {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 4_000));
         player.play();
         render(&mut graph, 2);
 
         player.pause();
-        render(&mut graph, 3);
+        player.pause();
+        graph.render();
+        assert_ramps_down(&graph, |index| ramp_sample((512 + index) as u64));
+        player.pause();
+        graph.render();
         assert_eq!(*graph.output(), SILENCE);
-        assert!(!player.is_playing());
 
         player.play();
         graph.render();
-        assert_eq!(*graph.output(), soft_block(512));
+        assert_eq!(*graph.output(), soft_block(512 + PAUSE_FRAMES));
+    }
+
+    #[test]
+    fn a_pause_in_the_last_5_ms_of_a_song_does_not_end_it_and_the_play_after_it_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 612));
+        player.play();
+        render(&mut graph, 2);
+
+        player.pause();
         graph.render();
-        assert_eq!(*graph.output(), ramp_block(768));
+        assert_ramps_down(&graph, |index| {
+            if index < 100 {
+                ramp_sample((512 + index) as u64)
+            } else {
+                0.0
+            }
+        });
+        render(&mut graph, 3);
+        assert_eq!(position_of(&player), 612);
+        assert!(!player.state.song_over.load(Ordering::Relaxed));
+        assert_eq!((player.ended(), player.underruns()), (0, 0));
+
+        player.play();
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        assert!(!player.is_playing());
+        assert_eq!(player.ended(), 1);
+    }
+
+    /// In frames of the song.
+    fn position_of(player: &PlayerHandle) -> usize {
+        player.state.consumed_frames.load(Ordering::Relaxed) as usize
+    }
+
+    /// Checks that the last block is what `left` gives, on its way to silence.
+    fn assert_ramps_down(graph: &Graph, left: impl Fn(usize) -> f32) {
+        let [left_samples, right_samples] = graph.output();
+        assert_close(left_samples, |index| {
+            left(index) * expected_ramp_down_gain(index)
+        });
+        assert_close(right_samples, |index| {
+            -left(index) * expected_ramp_down_gain(index)
+        });
     }
 
     /// Half scale, with a peak in every 256th frame.
@@ -764,12 +851,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tone_that_was_paused_at_its_peak_comes_in_over_5_ms_without_a_step() {
+    fn a_tone_that_is_paused_at_its_peak_goes_and_comes_back_over_5_ms_without_a_step() {
         let directory = tempfile::tempdir().unwrap();
         let song = tone_song(directory.path());
         let (_deck, unpaused, mut graph) = loaded(&song);
         unpaused.play();
-        let tone = left_of(&mut graph, 5);
+        let tone = left_of(&mut graph, 6);
         let largest_step = |samples: &[f32]| {
             let steps = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs());
             steps.fold(0.0, f32::max)
@@ -777,22 +864,27 @@ mod tests {
 
         let (_deck, player, mut graph) = loaded(&song);
         player.play();
-        assert_eq!(left_of(&mut graph, 2), tone[..2 * BLOCK_FRAMES]);
+        let mut samples = left_of(&mut graph, 2);
+        let paused_at = samples.len();
+        assert_eq!(samples, tone[..paused_at]);
+        assert_eq!(tone[paused_at], 0.5);
         player.pause();
-        let mut samples = left_of(&mut graph, 1);
+        samples.extend(left_of(&mut graph, 2));
         player.play();
-        samples.extend(left_of(&mut graph, 3));
+        samples.extend(left_of(&mut graph, 2));
 
-        let after_play = &samples[BLOCK_FRAMES..];
-        assert_eq!(tone[2 * BLOCK_FRAMES], 0.5);
-        // From the silence of the pause into the song.
-        let step = largest_step(&samples[BLOCK_FRAMES - 1..]);
+        let step = largest_step(&samples);
         assert!(step < 1.1 * largest_step(&tone), "a step of {step}");
-        assert_close(after_play, |index| {
-            tone[2 * BLOCK_FRAMES + index] * soft_start_gain(index)
+        let (paused, after_play) = samples[paused_at..].split_at(2 * BLOCK_FRAMES);
+        assert_close(&paused[..PAUSE_FRAMES], |index| {
+            tone[paused_at + index] * expected_ramp_down_gain(index)
         });
-        assert_eq!(after_play[240..], tone[2 * BLOCK_FRAMES + 240..]);
-        assert_eq!(player.position(), unpaused.position());
+        assert!(paused[PAUSE_FRAMES..].iter().all(|sample| *sample == 0.0));
+        let goes_on_at = paused_at + PAUSE_FRAMES;
+        assert_close(after_play, |index| {
+            tone[goes_on_at + index] * soft_start_gain(index)
+        });
+        assert_eq!(after_play[240..], tone[goes_on_at + 240..][..272]);
         assert_eq!(player.underruns(), 0);
     }
 
@@ -835,6 +927,296 @@ mod tests {
         assert_eq!(*graph.output(), SILENCE);
         assert_eq!(player.underruns(), 2);
         assert!(player.is_playing());
+    }
+
+    /// A ramp song on a deck that reads nothing more, like one whose disk hangs, up to the first
+    /// blocks without sound. The deck reads on once the flag is cleared.
+    fn buffering(directory: &Path) -> (Deck, PlayerHandle, Graph, Arc<AtomicBool>) {
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stalls = Arc::clone(&stalled);
+        let clock = move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while stalls.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Instant::now()
+        };
+        let (deck, output) = Deck::with_clock(Arc::new(ReadGate::new()), Arc::new(clock)).unwrap();
+        let player = PlayerHandle::new(output);
+        let mut graph = player_graph(&player);
+        // Longer than the 10 s read-ahead, so the song is never all in the ring.
+        deck.load(ramp_song(directory, 30 * 48_000));
+        render_until_loaded(&deck, &mut graph);
+
+        // A deck looks at its clock before it does anything for a load.
+        stalled.store(true, Ordering::Relaxed);
+        deck.load(directory.join("missing.wav"));
+        player.play();
+        let mut blocks = 0;
+        while player.underruns() < 2 {
+            graph.render();
+            blocks += 1;
+            assert!(
+                blocks <= 480_000 / BLOCK_FRAMES + 2,
+                "the ring never ran dry"
+            );
+        }
+        assert_eq!(*graph.output(), SILENCE);
+        assert!(deck.is_buffering());
+        (deck, player, graph, stalled)
+    }
+
+    #[test]
+    fn a_song_that_comes_back_after_a_read_that_was_too_late_comes_in_over_5_ms() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph, stalled) = buffering(directory.path());
+        let went_silent_at = position_of(&player);
+
+        stalled.store(false, Ordering::Relaxed);
+        render_until_sound(&mut graph);
+
+        assert_eq!(*graph.output(), soft_block(went_silent_at));
+        graph.render();
+        assert_eq!(
+            *graph.output(),
+            ramp_block((went_silent_at + BLOCK_FRAMES) as u64)
+        );
+        assert!(player.is_playing());
+    }
+
+    #[test]
+    fn a_song_that_is_paused_while_it_buffers_goes_on_softly_from_where_it_went_silent() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, player, mut graph, stalled) = buffering(directory.path());
+        let went_silent_at = position_of(&player);
+
+        player.pause();
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        assert!(!deck.is_buffering());
+        player.play();
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        stalled.store(false, Ordering::Relaxed);
+        render_until_sound(&mut graph);
+
+        assert_eq!(*graph.output(), soft_block(went_silent_at));
+    }
+
+    /// A player that plays, and a graph with it. The deck has what the test gives it.
+    fn fed_by_hand() -> (DeckFeed, PlayerHandle, Graph) {
+        let (feed, output) = DeckFeed::new();
+        let player = PlayerHandle::new(output);
+        let graph = player_graph(&player);
+        player.play();
+        (feed, player, graph)
+    }
+
+    /// The frames that a song needs to play a block, with a whole ramp left after it.
+    const ENOUGH: usize = BLOCK_FRAMES + 240;
+
+    #[test]
+    fn a_read_that_stalls_ramps_the_song_to_silence_and_it_goes_on_softly_with_the_next_frame() {
+        // What the ramp starts with in the third block, from the least to the most there can be.
+        for queued in [240, 241, 256, 400, ENOUGH - 1] {
+            let read = 512 + queued;
+            let (mut feed, player, mut graph) = fed_by_hand();
+            feed.push(&ramp_samples(0..read));
+
+            graph.render();
+            assert_eq!(*graph.output(), ramp_block(0));
+            graph.render();
+            assert_eq!(*graph.output(), ramp_block(256));
+            assert_eq!(player.underruns(), 0);
+            graph.render();
+            assert_ramps_down(&graph, |index| ramp_sample((512 + index) as u64));
+            assert_eq!(player.underruns(), 1);
+            let silent_at = 512 + PAUSE_FRAMES;
+            assert_eq!(position_of(&player), silent_at);
+
+            // Too little for a block and a ramp after it.
+            feed.push(&ramp_samples(read..silent_at + ENOUGH - 1));
+            for _ in 0..3 {
+                graph.render();
+                assert_eq!(*graph.output(), SILENCE);
+            }
+            assert_eq!(position_of(&player), silent_at);
+            assert_eq!(player.underruns(), 4);
+            assert!(player.is_playing());
+
+            feed.push(&ramp_samples(silent_at + ENOUGH - 1..4_000));
+            graph.render();
+            assert_eq!(*graph.output(), soft_block(silent_at));
+            graph.render();
+            assert_eq!(*graph.output(), ramp_block((silent_at + 256) as u64));
+            assert_eq!((player.ended(), player.underruns()), (0, 4));
+        }
+    }
+
+    #[test]
+    fn a_read_that_stalls_again_right_after_the_soft_start_ramps_down_again_and_skips_nothing() {
+        let (mut feed, player, mut graph) = fed_by_hand();
+        feed.push(&ramp_samples(0..ENOUGH));
+        graph.render();
+        assert_eq!(*graph.output(), ramp_block(0));
+        let mut read = ENOUGH;
+        let mut played = BLOCK_FRAMES;
+
+        for _ in 0..4 {
+            graph.render();
+            assert_ramps_down(&graph, |index| ramp_sample((played + index) as u64));
+            played += PAUSE_FRAMES;
+
+            // Just enough for the soft start and the ramp after it.
+            feed.push(&ramp_samples(read..played + ENOUGH));
+            read = played + ENOUGH;
+            graph.render();
+            assert_eq!(*graph.output(), soft_block(played));
+            played += BLOCK_FRAMES;
+            assert_eq!(position_of(&player), played);
+        }
+    }
+
+    #[test]
+    fn a_tone_has_no_step_wherever_its_reads_stall() {
+        let tone = |frames: Range<usize>| -> Vec<f32> {
+            frames
+                .flat_map(|frame| {
+                    let sample = 0.5 * (frame as f32 / 256.0 * std::f32::consts::TAU).cos();
+                    [sample, -sample]
+                })
+                .collect()
+        };
+        let largest_step_of_the_tone = 0.5 * std::f32::consts::TAU / 256.0;
+        for late_frames in (1..=768).step_by(13) {
+            let (mut feed, _player, mut graph) = fed_by_hand();
+            feed.push(&tone(0..ENOUGH));
+            let mut samples = left_of(&mut graph, 1);
+            let mut read = ENOUGH;
+            for _ in 0..12 {
+                feed.push(&tone(read..read + late_frames));
+                read += late_frames;
+                samples.extend(left_of(&mut graph, 1));
+            }
+
+            for (index, pair) in samples.windows(2).enumerate() {
+                let step = (pair[1] - pair[0]).abs();
+                assert!(
+                    step < 1.2 * largest_step_of_the_tone,
+                    "a step of {step} at {index}, with {late_frames} frames for each block"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_stalls_in_the_last_5_ms_of_a_song_leaves_the_end_for_when_it_answers() {
+        for rest in [1, 61, 240, ENOUGH - 1] {
+            let length = 256 + PAUSE_FRAMES + rest;
+            let (mut feed, player, mut graph) = fed_by_hand();
+            feed.push(&ramp_samples(0..length.min(256 + ENOUGH - 1)));
+            graph.render();
+            // The deck doesn't know yet that nothing comes after it.
+            graph.render();
+            assert_ramps_down(&graph, |index| ramp_sample((256 + index) as u64));
+            graph.render();
+            assert_eq!(*graph.output(), SILENCE);
+            assert_eq!(player.ended(), 0);
+
+            feed.push(&ramp_samples(length.min(256 + ENOUGH - 1)..length));
+            feed.end();
+            let end = left_of(&mut graph, 2);
+
+            let goes_on_at = 256 + PAUSE_FRAMES;
+            assert_close(&end, |index| {
+                if index < rest {
+                    ramp_sample((goes_on_at + index) as u64) * soft_start_gain(index)
+                } else {
+                    0.0
+                }
+            });
+            assert_eq!(position_of(&player), length);
+            assert_eq!(player.ended(), 1);
+            assert!(!player.is_playing());
+        }
+    }
+
+    #[test]
+    fn a_song_plays_to_its_real_end_without_a_ramp() {
+        for length in [1, 239, 240, 256, 300, ENOUGH - 1, ENOUGH, 700, 1_000] {
+            let (mut feed, player, mut graph) = fed_by_hand();
+            feed.push(&ramp_samples(0..length));
+            feed.end();
+
+            let samples = left_of(&mut graph, 5);
+
+            for (frame, sample) in samples.iter().enumerate() {
+                let expected = if frame < length {
+                    ramp_sample(frame as u64)
+                } else {
+                    0.0
+                };
+                assert_eq!(*sample, expected, "frame {frame} of {length}");
+            }
+            assert_eq!((player.ended(), player.underruns()), (1, 0));
+            assert_eq!(position_of(&player), length);
+        }
+    }
+
+    #[test]
+    fn a_pause_while_the_read_stalls_ramps_once_and_the_play_after_it_waits_for_enough() {
+        let (mut feed, player, mut graph) = fed_by_hand();
+        feed.push(&ramp_samples(0..256 + ENOUGH - 1));
+        graph.render();
+
+        player.pause();
+        graph.render();
+        assert_ramps_down(&graph, |index| ramp_sample((256 + index) as u64));
+        assert_eq!(player.underruns(), 0);
+        let rests_at = 256 + PAUSE_FRAMES;
+        assert_eq!(position_of(&player), rests_at);
+
+        player.play();
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        assert_eq!(player.underruns(), 1);
+        // A pause while the song is silent has nothing to ramp down.
+        player.pause();
+        feed.push(&ramp_samples(256 + ENOUGH - 1..2_000));
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        assert_eq!(position_of(&player), rests_at);
+
+        player.play();
+        graph.render();
+        assert_eq!(*graph.output(), soft_block(rests_at));
+    }
+
+    #[test]
+    fn a_song_whose_very_first_read_is_too_late_starts_as_it_is_in_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 6_000);
+        // The deck queues the song up to 1 ms after the block that lets go of the old audio, so most
+        // of these play before there is any.
+        for _ in 0..20 {
+            let (deck, output) = new_deck();
+            let player = PlayerHandle::new(output);
+            let mut graph = player_graph(&player);
+            deck.load(&song);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                graph.render();
+                if switches_of(&player) > 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the song did not load");
+            }
+
+            player.play();
+            render_until_sound(&mut graph);
+
+            assert_eq!(*graph.output(), ramp_block(0));
+        }
     }
 
     #[test]
@@ -1050,18 +1432,26 @@ mod tests {
     #[test]
     fn pausing_drops_a_fade_and_the_song_plays_on_at_full_volume() {
         let directory = tempfile::tempdir().unwrap();
-        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
-        player.play();
-        player.fade_out(Duration::from_secs(1));
-        graph.render();
+        // The second fade would be over in the block of the pause.
+        for fade_blocks in [4, 2] {
+            let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+            player.play();
+            player.fade_out(blocks(fade_blocks));
+            graph.render();
 
-        player.pause();
-        graph.render();
-        player.play();
-        graph.render();
+            player.pause();
+            graph.render();
+            assert_ramps_down(&graph, |index| {
+                let frame = BLOCK_FRAMES + index;
+                let fade_gain = expected_fade_gain(frame, fade_blocks * BLOCK_FRAMES);
+                ramp_sample(frame as u64) * fade_gain
+            });
+            player.play();
+            graph.render();
 
-        assert_eq!(*graph.output(), soft_block(BLOCK_FRAMES));
-        assert_eq!(player.faded(), 0);
+            assert_eq!(*graph.output(), soft_block(BLOCK_FRAMES + PAUSE_FRAMES));
+            assert_eq!(player.faded(), 0);
+        }
     }
 
     /// Fades for half a fade of 4 blocks, which leaves a quarter of the gain, then calls `cancel`
@@ -1156,8 +1546,8 @@ mod tests {
         }
     }
 
-    fn four_blocks() -> Duration {
-        Duration::from_secs_f64(4.0 * BLOCK_FRAMES as f64 / f64::from(crate::SAMPLE_RATE))
+    fn blocks(count: usize) -> Duration {
+        Duration::from_secs_f64((count * BLOCK_FRAMES) as f64 / f64::from(crate::SAMPLE_RATE))
     }
 
     #[test]
@@ -1171,12 +1561,11 @@ mod tests {
         render(&mut graph, 3);
         assert_eq!(*graph.output(), SILENCE);
 
-        player.play_fading_out(four_blocks());
+        player.play_fading_out(blocks(4));
 
         assert!(player.is_playing());
-        assert_fades_from(&mut graph, 2 * BLOCK_FRAMES as u64, |index| {
-            0.5 * soft_start_gain(index)
-        });
+        let resting = (2 * BLOCK_FRAMES + PAUSE_FRAMES) as u64;
+        assert_fades_from(&mut graph, resting, |index| 0.5 * soft_start_gain(index));
         assert!(!player.is_playing());
         assert_eq!((player.faded(), player.ended()), (1, 0));
         graph.render();
@@ -1191,7 +1580,7 @@ mod tests {
         render(&mut graph, 2);
 
         player.pause();
-        player.play_fading_out(four_blocks());
+        player.play_fading_out(blocks(4));
 
         assert_fades_from(&mut graph, 2 * BLOCK_FRAMES as u64, |_| 1.0);
         assert_eq!(player.faded(), 1);
@@ -1205,7 +1594,7 @@ mod tests {
         let event = render_until_event(&deck, &mut graph);
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
 
-        player.play_fading_out(four_blocks());
+        player.play_fading_out(blocks(4));
 
         assert_fades_from(&mut graph, 48_000, soft_start_gain);
     }
@@ -1216,7 +1605,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
 
-        player.fade_out(four_blocks());
+        player.fade_out(blocks(4));
         graph.render();
         assert_eq!(*graph.output(), SILENCE);
         player.play();
@@ -1435,7 +1824,7 @@ mod tests {
             assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
         }
         graph.render();
-        assert_eq!(*graph.output(), soft_block(2 * BLOCK_FRAMES));
+        assert_eq!(*graph.output(), soft_block(BLOCK_FRAMES + PAUSE_FRAMES));
         assert_eq!(player.faded(), 0);
     }
 
@@ -1652,7 +2041,7 @@ mod tests {
             assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
 
             if fades_out {
-                player.play_fading_out(four_blocks());
+                player.play_fading_out(blocks(4));
                 assert_fades_from(&mut graph, 0, |_| 1.0);
             } else {
                 player.play();
@@ -1676,9 +2065,9 @@ mod tests {
         for blocks_before_play in 0..4 {
             let (deck, player, mut graph) = loaded(&song);
             player.play();
-            render(&mut graph, 2);
+            let mut samples = left_of(&mut graph, 2);
             player.pause();
-            let mut samples = left_of(&mut graph, 1);
+            samples.extend(left_of(&mut graph, 1));
 
             deck.seek(Duration::from_secs(1), SeekMode::Exact);
             samples.extend(left_of(&mut graph, blocks_before_play));
@@ -1692,11 +2081,94 @@ mod tests {
             }
 
             assert_eq!(*samples.last().unwrap(), 0.5);
-            for (index, pair) in samples.windows(2).enumerate() {
-                let step = (pair[1] - pair[0]).abs();
-                assert!(step < 0.5 * 1.1 / 240.0, "a step of {step} at {index}");
+            assert_no_step(&samples);
+        }
+    }
+
+    /// Of a level song.
+    fn assert_no_step(samples: &[f32]) {
+        for (index, pair) in samples.windows(2).enumerate() {
+            let step = (pair[1] - pair[0]).abs();
+            assert!(step < 0.5 * 1.1 / 240.0, "a step of {step} at {index}");
+        }
+    }
+
+    #[test]
+    fn what_comes_right_after_a_pause_makes_no_step_and_leaves_nothing_of_the_old_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_song(directory.path());
+        // What moves the audio, and the first sample of a play after it.
+        type Move = fn(&Deck, &PlayerHandle, &Path);
+        let moves: [(Move, Option<f32>); 4] = [
+            (
+                |deck, _, _| deck.seek(Duration::from_secs(1), SeekMode::Exact),
+                Some(0.5 / 240.0),
+            ),
+            (
+                |deck, player, _| {
+                    player.stop();
+                    deck.rewind_song(1);
+                },
+                Some(0.5),
+            ),
+            (
+                |deck, _, song| {
+                    deck.load(song);
+                },
+                Some(0.5),
+            ),
+            (
+                |deck, player, _| {
+                    player.stop();
+                    deck.unload();
+                },
+                None,
+            ),
+        ];
+        for (moves_audio, first_sample) in moves {
+            // In the block of the pause or after it, and with the new audio ready by then or not.
+            for (is_after_the_ramp, is_ready) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let (deck, player, mut graph) = loaded(&song);
+                player.play();
+                let mut samples = left_of(&mut graph, 2);
+                let switches = switches_of(&player);
+
+                player.pause();
+                if is_after_the_ramp {
+                    samples.extend(left_of(&mut graph, 1));
+                }
+                moves_audio(&deck, &player, &song);
+                if is_ready {
+                    // Long enough for the deck to wait for the next block to switch.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while switches_of(&player) == switches {
+                    samples.extend(left_of(&mut graph, 1));
+                    assert!(Instant::now() < deadline, "the audio did not move");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_no_step(&samples);
+                assert_eq!(samples[2 * BLOCK_FRAMES + PAUSE_FRAMES], 0.0);
+                assert_eq!(*samples.last().unwrap(), 0.0);
+
+                if let Some(first_sample) = first_sample {
+                    player.play();
+                    render_until_sound(&mut graph);
+                    assert_eq!(graph.output()[0][0], first_sample);
+                }
+                assert_eq!((player.ended(), player.underruns()), (0, 0));
             }
         }
+    }
+
+    fn switches_of(player: &PlayerHandle) -> u64 {
+        let output = player.state.deck.take().unwrap();
+        let switches = output.switches();
+        player.state.deck.store(Some(output));
+        switches
     }
 
     #[test]

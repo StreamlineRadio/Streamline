@@ -22,6 +22,7 @@
 
 	setWindowDialogs({
 		open: (dialog) => layer.open(windowId, dialog, content),
+		isOpen: () => layer.has(windowId),
 		isInFocus: () => inFocus
 	});
 </script>

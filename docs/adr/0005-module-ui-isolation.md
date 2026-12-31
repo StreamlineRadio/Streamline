@@ -3,7 +3,7 @@
 - Status: accepted. On Windows and macOS only drags are measured, of songs, and of files and links (#833). The other findings there are from source and docs (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app, and the settings page), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
 
 ## Context
 
@@ -72,6 +72,8 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | Path                                    | What it gives                                                     |
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `/<module id>/`                         | The page, which the host writes                                   |
+| `/<module id>/settings`                 | The same page, which starts at `settings.js`                      |
+| `/<module id>/dialog`                   | The same page, which starts at `dialog.js`                        |
 | `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
 | `/page.js`                              | The same script, for the page of an error                         |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
@@ -141,6 +143,8 @@ This is what WebKitGTK does (2026-12-26, with a real X11 pointer and through Web
 - After a press in a frame, that frame has the pointer until the user lets go. Its page also gets the moves outside of the frame. The page of the app and the other frames hear nothing. Only `display: none` on the frame ends that, and it blanks the page.
 - In that time the app does see `:active` on the frame, for as long as the button is down, and `:hover` while the pointer is over it. The page can't change either.
 - After the user lets go, the app gets a `pointerover` with the place and the keys. When the pointer keeps still, that only comes about 0.2 seconds after something in the page changes. Without our help that is the clock in the status bar, up to a second later. So the app changes something itself as soon as the button is up (`layOutPage`). Nothing of that shows.
+- `:active` is on the frame for a press with any button. It also stays there when the press opens a list of a `<select>` or a menu: that has the mouse when the user lets go, so WebKit never hears of it. When it closes, the app hears of the pointer again, and `:active` goes away. That looks just like the end of a drag.
+- WebKit also goes on thinking that the main button is down after a press that opens the list of a `<select>`. So it takes the next press for that of a second button. The page gets a `mousedown` and a `pointermove` for it, and no `pointerdown`. A `click` does come. I read that in the source of 2.52.6 (`pointerIsPressed` in `PointerCaptureController.cpp`) and saw it in a window with only WebKitGTK in it.
 - With a still pointer, the keys in that event are those of the last key that went down or up. After the user lets go of Shift, it keeps saying Shift until the next key.
 - A drag of the browser itself (HTML5) doesn't leave the frame at all: WebKit refuses it between frames with different origins.
 - `navigator.userActivation` says nothing here. It turns on and off with every script that Tauri runs in the page.
@@ -157,6 +161,14 @@ So the page passes the pointer on, and the app trusts little of it. Take a hosti
 - The browser itself tells it where the pointer is until the user lets go, also outside of the frame. That is so for every press in a frame, and we can't stop it. The app never tells.
 - It can send as many moves as it likes. The app looks at one for each frame that it draws.
 
+So a press outside of an open list, or a click after Escape closed it, could drop a song of a hostile module on what is under the pointer. A drag with the middle button could too. The system does know where a press was, with which button, and what had the mouse. So on Linux and macOS the app also keeps the last press in its main window (`last_press.rs`, #876). When the button is up, that has to be a press of the main button in the frame, with no list or menu open since. Otherwise nothing drops. GTK tells about a press before WebKit hears of it (`button-press-event`), and that something else has the mouse (`grab-notify`). On macOS that is a monitor of the events of the app (`NSEvent`) and the notification that a menu opens. The app asks for this in `module_drag_input`, at the moment that it also asks for the keys. When there was no press yet, as with WebDriver, it goes on without. Another button during a press of the main one changes nothing there, because the user can bump the wheel while dragging.
+
+That list also cost the user the first press after it (#886). After a choice or after Escape the page got no `pointerdown`, so nothing started that waits for one: a drag of songs out of a module or out of the Library, a drag of a window by its title, or what a module does at a `pointerdown` of its own. A button still worked, because that waits for the `click`. So the app keeps the last press of the main button in each of its windows (`lost_release.rs`). When that very press opens a list and WebKit doesn't hear of its release, the app gives WebKit that release right before the next press, at the place of the `<select>`. For the page that looks like a quick click on the box, which is over before the list has the mouse: it gets a `pointerup`, a `mouseup` and a `click` there, only later. The app never makes up a press. A release can get lost in other ways, as when the screen locks or a right click opens a menu during the press. A late `click` could then push the button that the user held, so there the app does nothing. WebKitGTK says which press opened a list: `show-option-menu` has its event, with the same time, and the place of the box. When the keyboard opened the list there is no event. That is the same on X11 and on Wayland. An older press never counts because a list opens later.
+
+WebKit has two open bugs that come close: a press on a `<select>` gives no `mouseup` ([197612](https://bugs.webkit.org/show_bug.cgi?id=197612)), and the first press after a drag of the browser itself gives no `pointerdown` ([202287](https://bugs.webkit.org/show_bug.cgi?id=202287)), by the same `pointerIsPressed`. I didn't find one about the list of WebKitGTK. Once WebKit hears of the release by itself, `lost_release.rs` can go.
+
+A finger and a pen count as a press there on Linux. GTK makes a press of the main button out of the first finger, and a pen gives one itself. I read that in the source of GTK 3.24.52 and WebKitGTK 2.52.6. With a finger I only tried a drag on Wayland. It didn't arrive, 0 of 3 before #876 and with it. I didn't try a pen.
+
 WKWebView on macOS does what WebKitGTK does. WebView2 on Windows does not:
 
 - It never shows the app `:active` on the frame.
@@ -167,7 +179,7 @@ WKWebView on macOS does what WebKitGTK does. WebView2 on Windows does not:
 - An open context menu has the mouse for as long as it is open, also outside of the menu. So the app hears nothing when the pointer goes from the frame to a deck. The menu of the app itself (Alt+Space) does the same. The press that closes the menu does arrive where the pointer is: in the page of the app, or in the page of another module. An open list or date picker doesn't do this. The app hears where the pointer goes outside of those.
 - After a click with the middle button in a page that can scroll, the page scrolls along with the pointer until the next press. In that time the app hears nothing of the pointer. When the next press is on a deck, the app doesn't hear that one either, only that the user lets go. In another module it looks the same.
 
-So on Windows the page of the app can't tell a drag from a click, and it asks the system (`modules/frame-press.ts`). The command `module_drag_input` says where the pointer is in the window for as long as the main mouse button is down for a press in that window, and which of Shift, Ctrl and Alt are held (`system_input.rs`). The user presses in a frame when the button is down, and that frame is what the pointer was over when the button was last up. `:hover` can't say that, because a quick drag can take it off the frame before the message of the page arrives. The pointer is outside when the element at its place is not that frame. The app asks at most once for each frame that it draws, and only from when a module says that the user presses in it until the user lets go.
+So on Windows the page of the app can't tell a drag from a click, and it asks the system (`modules/frame-press.ts`). The command `module_drag_input` says where the pointer is in the window, whether the main mouse button is down for a press in that window, and which of Shift, Ctrl and Alt are held (`system_input.rs`). The user presses in a frame when the button is down, and that frame is what the pointer was over when the button was last up. `:hover` can't say that, because a quick drag can take it off the frame before the message of the page arrives. The pointer is outside when the element at its place is not that frame. The app asks at most once for each frame that it draws, and only when a module says that the user presses or lets go in it, and from such a press until the user lets go.
 
 The answer of the system can overtake what the app hears of the pointer. The app mostly hears of an event within 17 ms, but I also saw 37 ms. Say that the pointer rests on a hostile frame, and the user goes on to a deck and presses there. Then the answer can say that the button is down before the app hears that the pointer left the frame. So the app goes by the time in each event (`timeStamp`), and not by when it hears of it:
 
@@ -181,9 +193,11 @@ A click on an option in an open list is no press in the frame, but it looks like
 
 The user can also press on the `<select>` itself, and let go in the list. That is a press in the frame, and the webview keeps the mouse. So the system also says whether another window covers the place of the pointer. Then the pointer is not over what the app has there, and nothing drops.
 
-The press that closes a context menu, or that ends the scrolling after a click with the middle button, is a press in the window of the app again. But for the app the pointer is still over the frame that it was in before. So a press or a letting go anywhere else ends what a module says about a press in its frame (`doneElsewhere` in `modules/frame-press.ts`). The app hears that itself when it is in its own page. For another module the script of the host says it from the page of that module (`pressed` and `letGo` in `module-page/page-message.ts`). That script listens before the code of the module runs, so the module can't keep it quiet. A module can also say it when it isn't so. Then the drag of another module ends, and it can't do more than that.
+The press that closes a context menu, or that ends the scrolling after a click with the middle button, is a press in the window of the app again. But for the app the pointer is still over the frame that it was in before. So a press or a letting go anywhere else ends what a module says about a press in its frame (`newsFromElsewhere` in `modules/frame-press.ts`). The app hears that itself when it is in its own page. For another module the script of the host says it from the page of that module (`pressed` and `letGo` in `module-page/page-message.ts`). That script listens before the code of the module runs, so the module can't keep it quiet.
 
-On Linux and macOS the checks with `:active` and `:hover` stay, and only the keys at the drop come from the command.
+A module can also say it when it isn't so, a thousand times a second, and so end each drag of another module. So the app only believes a press that a page reports when the system says that the pointer is over that page (#876). While a drag goes on that surely began in its frame, which is when the pointer was still in it at the first answer of the system, that isn't enough: the pointer can also be over the other page because the user drags over it. The app sees the button down in every frame that it draws. So a report only ends such a drag when the app didn't see it down for 100 ms, as when it hung. Nobody lets go, goes to another page and presses there in less.
+
+On Linux and macOS the checks with `:active` and `:hover` stay, and only the keys at the drop and the last press come from the command.
 
 A module gains nothing by it:
 
@@ -200,22 +214,70 @@ I measured this on 2026-12-26 in the debug app, with a mouse and keys that a pro
 - A hostile module said all the time that the user pressed in it. It was refused while the pointer was only over it, and while the user dragged over it from another module, from the Library or from another program. On Windows I also had the pointer go over it 0 to 20 ms after a press in another module, 45 times. A click in it gave it no drop either.
 - On Windows the pointer also rested on the hostile module, and then the user went on and pressed on a deck, in another module or in another program, 0 to 30 ms after the pointer got there. The module got nothing in 435 tries. Before the checks on the time, its songs dropped in 10 of 330.
 - A quick drag still works there. Of 84 drags from a module to a deck in 40 to 120 ms, and 35 that left the window of the module 0 to 10 ms after the press, all arrived.
-- An open list of a `<select>` hung over a deck and over another module on Windows, and the user clicked on an option while the hostile module said all the time that the user pressed in it. The same with a context menu, and with a date picker over the deck. A song of that module dropped in all 24 tries of each. It also did when the user pressed on an option and let go on the deck beside the list, and when the user pressed on the `<select>`, let go in the list and then went on to the deck. With the checks of #870 nothing dropped in 360 tries, also not over the background or with a `<datalist>`. I didn't try this on Linux and macOS.
-- The user also pressed outside of what was open, on the deck or in the other module, while the hostile module said all the time that the user pressed in it. 24 tries each, or 48 where it says so. Before `doneElsewhere` its song dropped in these cases:
+- An open list of a `<select>` hung over a deck and over another module on Windows, and the user clicked on an option while the hostile module said all the time that the user pressed in it. The same with a context menu, and with a date picker over the deck. A song of that module dropped in all 24 tries of each. It also did when the user pressed on an option and let go on the deck beside the list, and when the user pressed on the `<select>`, let go in the list and then went on to the deck. With the checks of #870 nothing dropped in 360 tries, also not over the background or with a `<datalist>`.
+- The user also pressed outside of what was open, on the deck or in the other module, while the hostile module said all the time that the user pressed in it. 24 tries each, or 48 where it says so. Before a press elsewhere ended that, its song dropped in these cases:
   - With a context menu open: in 24 tries on the deck, and in none in the other module. In 8 when the user went on to the deck right after the press in the other module.
   - While the page scrolled along with the pointer: in 24 on the deck and in 24 in the other module. In 8 when the user went on to the deck after that, and in all 48 of both when the user went on at once.
   - With the menu of the app itself open: in 1 on the deck and in none in the other module.
   - With a list or a date picker open, after Escape closed a menu, or after a press on the title bar: in none.
-- With `doneElsewhere` nothing dropped in any of those cases.
+- Now nothing drops in any of those cases.
 - The app hung on Windows for 150 to 400 ms while the user clicked in the hostile module, went on and pressed on the deck or in another module. Nothing dropped in 96 tries, and also not in 96 tries before the app asked the system once more. So I only saw that case in a test.
 - For #870 I did 300 more drags of 40 and 60 ms on Windows, before it and three times with it. 295 arrived before it, and 295, 296 and 295 with it. In the 21 drags of 40 ms of the series above I once missed 2 with it, and another time 1. All of these misses took 40 ms and only left the window of the module in the last 15 ms, so the app never got an answer with the pointer outside. Only a program is that quick.
 
+On 2026-12-27 I did the same on Linux and macOS for #876: the pointer in what a hostile module opened over a deck or over another module, while that module said all the time that the user pressed in it and dropped songs. 24 tries each, on X11, on Wayland (the fake input of KWin) and on macOS 26. Before the app looked at the last press, this many of its songs dropped:
+
+| What the user does                                               | X11 | Wayland | macOS |
+| ---------------------------------------------------------------- | --- | ------- | ----- |
+| presses on the deck with a list open                             | 19  | 14      | 0     |
+| presses in the other module with a list open                     | 14  | 11      | 0     |
+| closes a list with Escape, pointer over the deck                 | 16  | 0       | 16    |
+| closes a list with Escape, pointer over the other module         | 14  | 10      | 12    |
+| presses on the deck with a context menu open                     | 0   | 1       | 0     |
+| closes a context menu with Escape, pointer over the deck         | 2   | 0       | 3     |
+| closes a context menu with Escape, pointer over the other module | 15  | 9       | 10    |
+| drags to the deck with the middle button                         | 15  | 12      | 3     |
+| drags to the other module with the middle button                 | 14  | 12      | 1     |
+
+Now none does: 0 in 912 tries on X11, 0 in 912 on Wayland and 0 in 1056 on macOS. That is with the cases above, and with these, where nothing dropped before either:
+
+- A click on an option, in a context menu, on a day in a date picker and on a suggestion of a `<datalist>`.
+- A press in one of those that the user lets go beside it, on the deck or on the other module.
+- A press on the `<select>` or with the right button that the user lets go in the list or menu.
+- A press outside of an open date picker or `<datalist>`, and a press after a click with the middle button.
+
+On macOS the list of a `<datalist>` is as wide as its field, so it never hung over anything else.
+
+Real drags work as before, 216 on each: to a deck, to the other module, in 40 to 120 ms, out of the window at once, and after a list or a menu was open. On X11 and macOS all arrived. On Wayland 214 arrived before and 215 now. The one that didn't took 60 ms, and the app drew nothing while the pointer was outside of the module. For macOS I have no count from before, because GitHub had no machine for it.
+
+For #886 I measured the first press after a list on Linux, on 2026-12-27, with a drag of a song out of a module and out of the Library to a deck, and of a window by its title. This many arrived, after a choice in the list and after Escape together:
+
+| System                       | Before  | Now        |
+| ---------------------------- | ------- | ---------- |
+| X11 with KWin                | 0 of 60 | 120 of 120 |
+| X11 without a window manager | 0 of 12 | 120 of 120 |
+| Wayland (KWin)               | 0 of 60 | 120 of 120 |
+
+After a press beside the list all of them arrived, before and now, because WebKit does hear the user let go of that press. In a window with only WebKitGTK in it, 10 tries each with KWin, with xfwm4 and without a window manager, the page got no `pointerdown` after a choice or Escape in a list. It always got the `click` on a button there. After a context menu or a date picker it got everything, and also when the keyboard opened the list (5 tries each).
+
+The hostile module of #876 also got nothing out of the release that comes late. It said every 30 ms that the user dragged its song to the deck, while the user chose something or pressed Escape and then clicked on the deck, or clicked in the module and went to the deck. 0 songs dropped in 216 tries on X11.
+
+The late release pushed no button either, 20 tries each on X11 with and without KWin and on Wayland: a button that the user held during a right click, before the keyboard opened a list, and a button that comes in the place of the box, or over it, after the choice.
+
+On Windows a hostile module also said all the time that the user pressed or let go in it, while the user dragged songs from another module to a deck, some of them over the hostile one and some in 60 ms. Before #876 none of 288 arrived. Now all 288 do. Of 200 drags of 40 and 60 ms without that, all arrived before and after.
+
 These checks depend on what a webview does later on. On Linux and macOS, if `:active` works but `:hover` stays true, every drag out of a module ends after a second and nobody hears why. If `:hover` stays false, nothing keeps a module from turning a click into a drop, because the pointer then always counts as outside. On Windows, if the app no longer hears the pointer come over a frame, every drag out of a module is refused. If it no longer hears the pointer leave, a module can take a press elsewhere for its own. If WebView2 no longer takes the mouse for a press in a page, every drag out of a module is refused as well.
 
-Two limits stay on Windows:
+These limits stay on Windows:
 
-- When a press in one module closes the context menu of another, the first can't drag songs yet. It can once the pointer has left it and come back. That was so before `doneElsewhere` as well: 0 of 10 drags arrived with the press that closed the menu, and 0 of 10 after a click that closed it.
+- When a press in one module closes the context menu of another, that same press can't drag songs: 0 of 48 arrived. The next one can: 24 of 24. Before #876 that one was refused too, 0 of 10.
+- When a program goes from one module to another and presses there in the same moment, the answer of the system can overtake the event of the pointer. Then that drag is refused: 4 of 8 before #876 and 5 of 8 with it. With 10 ms or more in between, all 88 arrived, before and with it.
+- A page that hangs says late that the user pressed or let go in it. That can refuse or end a drag elsewhere, and a hostile page can do the same on purpose. It takes one of these: the pointer was already outside of the module where the drag began at the first answer of the system, or the pointer is over the page that hangs and the app itself didn't see the button for 100 ms.
 - When the user ends the scrolling with a press on a deck or on another module, that window can show until the user lets go that it takes the songs of a hostile module. Nothing drops.
+
+And these on Linux and macOS:
+
+- While a list or a menu of a hostile module is open, the window under the pointer can show that it takes songs. Nothing drops.
+- When the user presses the wheel or the right button during a drag, the songs go nowhere: 0 of 40 arrived on X11 with each, and 0 of 40 on Wayland. With the wheel that was so before #876 as well. The cause is not the one of #886. At that second press WebKitGTK gives the mouse to the page that is under the pointer then, and when the second button goes up, `:active` leaves the frame. So the page of the module hears nothing more, or the app thinks that the user let go. Turning the wheel does no harm: 80 of 80 arrived. Neither does a side button, 40 of 40. I tried it once with each button in a window with only WebKitGTK in it: a drag goes on when the program keeps the other buttons from WebKit while the main one is down. That isn't built. I didn't try any of this on macOS.
 
 One more thing can go wrong for a module that means well. After a drag of the browser itself, such as of selected text from one frame to another, `:active` stays on the wrong frame until the next press. The first drag of songs after that is refused. The script of the host keeps the browser from dragging anything out of an element that has songs.
 
@@ -228,6 +290,52 @@ The names of the variables are in `sdk/js/components/src/theme.css`, which the a
 The messages of a module are files in `ui/messages/`, one per language. The page that the host writes names the languages that the package has, so nothing asks for a file that isn't there and the manifest needs no list. The script of the host loads the file for the language of the app and the English one, and `mount` waits for them. It runs in the page of the module, and that is fine: what goes wrong there only changes the texts of that module. A file that can't be used never keeps the module from loading.
 
 The language doesn't change while a page is open, because `mount` has put the texts in the page by then. A language picker has to open the pages of the modules again.
+
+### The settings dialog is of the app, with a page of the module in it
+
+The app draws the settings from the manifest itself (#639). It also has the frame of a window, the title bar, the gear and the dialog around the settings. A module can only fill a frame, so there is nothing for its CSS or its script to change. A dialog that it draws covers its own frame.
+
+A module that needs more than the form gets a second page in that dialog (`[settingsPage]`). It is the same frame in the same sandbox, from the same component (`ModuleFrame.svelte`), and the same goes for a pop-out later on. It gets less than the page in a window:
+
+- It can save a setting of its own manifest, with a value that the manifest allows. The app checks both, and saves it as the form does. The page never says which window it is about.
+- It has no messages, covers, songs or meters. The app refuses those there with `unsupported`, also when the page asks for them without `hostApi`.
+- The height comes from the manifest. The page has no way to ask for another one, so it can't move the dialog or push its buttons away.
+- It can say that something isn't saved. The app then asks before it closes the dialog, and that question is of the app. "Close anyway" always works, so a module can't keep the user in there.
+- It can close the dialog, because Escape in a frame has to come from the page. The dialog closes itself then, and no key goes to the rest of the app. A module that lies about it closes its own settings and nothing else.
+
+The app doesn't hear Tab in a frame either. An empty stop after the page gives the focus to the next button of the dialog. Without that it goes to what is behind the dialog.
+
+In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So that stop doesn't go by it.
+
+A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab, has the pointer on the page or used touch last. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+
+The app can't always tell a user from a page that takes the focus. #881 settles the keyboard for all windows of modules, and with it these limits:
+
+- A page can still take the focus while the pointer rests on it, when the user used touch last, and right at a Tab.
+- A screen reader can move the focus into the page without Tab and without the pointer. That looks like a page that takes it, so the dialog takes the focus back. Tab does work.
+- The same goes for a user who goes from the mouse to touch with the first tap in the page. After a tap anywhere else in the app it works.
+- The page in the window of a module has no such check.
+
+A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves. A page that hangs never says that it fails, so they also show when it is still loading after 10 seconds. The message has its place at the top from the start. When the page comes after all, it takes its room back.
+
+### A module opens a dialog of the app, one at a time
+
+A page in a window can ask the app for a dialog over that window (#880): a question with two buttons, or a dialog with a page of the module in it. The page is again the same frame in the same sandbox. Around it is the same dialog as around the page for the settings (`PageDialog.svelte`), so what is above about the focus, Escape and something unsaved goes for both. It gets as little as the page for the settings does. In place of the settings it has the value that the window gave along, and it can give one back.
+
+Such a dialog is in front of all windows and takes the keyboard. This keeps it from getting in the way of the user (`page-dialogs.svelte.ts`):
+
+- There is one at a time for a window. The dialog with its settings counts too.
+- It only opens for the window that the user works in, and never while `document.hidden` is true, as in WebKitGTK when the app is minimized. The page of a window that isn't shown is gone, so that one can't ask at all.
+- The X and "Close anyway" always work with the mouse. Escape works unless the page takes it, because a page that has the keyboard can keep every key from the app, Tab too. The page in the window can do that already, and the dialog only gets the keyboard while the user works there. #881 adds a way out by keyboard that no page can take.
+- After the user closed one, the next one waits for 2 seconds, or until the user presses in the page. The app checks that press itself, as it does for a drag of songs. It can't check a key, and it can miss a press: it only sees one while the button is down, and the message about it can come after that. So the next one waits and isn't refused, or a quick press on a busy computer would do nothing.
+- There is one a second at most, however the last one closed, unless the user pressed the button of a question. A module could otherwise replace its dialog all the time, and there would be no X to press.
+- It dims and blocks its own window only. The user can always go elsewhere, and then no new one opens.
+- It goes when the page that opened it does: when the module stops, crashes, gets another package or opens its page again.
+- The title starts with the name from the manifest and the id is above it, both from the app. All texts are plain text with a length limit. Characters that nobody sees are left out, by the rule that refuses them in a manifest: a song title can have them, and its author isn't the one of the module. A text of which nothing is left is refused. The direction of the title doesn't move the name.
+
+A module can still take the focus back to its window after the user went elsewhere, once the user has clicked in it. It is then the window that the user works in, as far as the app can tell. #881 settles that for all windows.
+
+The app gives the frame the focus once the page has loaded, as typing at once is what most dialogs are for. It doesn't when the user has gone to another window since, or when the dialog comes right after a question: there the user was at work in the app and not in the page. The focus then stays on the part of the app around the page, where Tab and Escape work. In WebKitGTK that is the frame as a whole: it ignores a `focus()` in a page that the user did nothing in yet, also when the frame has the focus. So the script of the host gives it to a control at the first key. Enter does nothing else then, or it would press a button that never showed the focus. WebKitGTK also takes the focus off a control when another page gets it. When the dialog closes, that script puts it back on the control that opened it.
 
 ### The windows of the app stay on the app
 

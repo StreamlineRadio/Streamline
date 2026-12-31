@@ -2,22 +2,22 @@
 
 `streamline-sdk` is the crate to write the logic of a plugin with. It has the calls of the host in Rust types, and the commands and the state of the [interfaces of the app](./interfaces.md).
 
-`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch. Copy that folder to start your own.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this crate. `sdk/examples/hello-module` is an example without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch.
 
 ## Building
 
-Add the WASM target once:
+[`streamline-plugin pack`](./getting-started.md#building-and-packing) builds the logic and makes the package. It uses Cargo with the target `wasm32-wasip2`, which you add once:
 
 ```bash
 rustup target add wasm32-wasip2
 ```
 
-The crate isn't on crates.io yet, so take it from the repository. Outside of the repository this goes in the `Cargo.toml` of the copy, in place of the `path`:
+The crate isn't on crates.io yet, so a new plugin has the path of your clone of Streamline in its `Cargo.toml`:
 
 ```toml
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-streamline-sdk = { git = "https://github.com/StreamlineRadio/Streamline" }
+streamline-sdk = { path = "/home/alice/Streamline/sdk/rust" }
 
 [profile.release]
 opt-level = "s"
@@ -27,12 +27,6 @@ strip = true
 ```
 
 The profile only makes the file smaller: the hello-module is 210 KB with it.
-
-```bash
-cargo build --release --target wasm32-wasip2
-```
-
-That gives `target/wasm32-wasip2/release/hello_module.wasm`. In the package it is `logic.wasm`, next to `manifest.toml` and the folders `interfaces/` and `ui/`. A plugin without a window only has a `ui/` when it has [texts](#languages).
 
 ## The module
 
@@ -74,7 +68,9 @@ let playing = self.decks.all()?.values().filter(|deck| deck.is_playing).count();
 
 A command can come before the first snapshot, just after the start. Your plugin doesn't know then which decks there are. So `all()` fails with `NotReady` until the snapshot is there, and with `?` the sender of the command gets the reason `notReady` and can try again. In `receive` it is there once `apply` had the first message.
 
-`deck::State`, `library::State` and `now_playing_source::State` have the fields of the app. For an interface of another plugin, write a struct with `#[derive(Default, Deserialize)]` and `#[serde(rename_all = "camelCase", default)]`.
+`deck::State`, `library::State`, `master::State` and `now_playing_source::State` have the fields of the app. They have the same names as [in TypeScript](./js-sdk.md#the-types-of-the-interfaces), with a module in place of the prefix: `DeckSong` is `deck::Song`. A field that an instance doesn't show is `None`, `false`, 0 or empty.
+
+For an interface of another plugin, write a struct with `#[derive(Default, Deserialize)]` and `#[serde(rename_all = "camelCase", default)]`.
 
 `apply` fails when an instance shows something that the struct can't have. That instance is left out until it fits again, and the others go on. While you write a struct of your own, look at that error first when an instance seems to be missing.
 
@@ -82,13 +78,32 @@ An event comes once, as a message:
 
 ```rust
 if let Message::Event(event) = &message
-    && let Some(deck::Event::Ended { load_id, .. }) = deck::Event::read(event)
+    && let Some(deck::Event::Ended(ended)) = deck::Event::read(event)
 {
-    // `event.source.instance` says which deck.
+    // `event.source.instance` says which deck, and `ended.load_id` which load.
 }
 ```
 
 For an event of another plugin, `event.name` and `event.read::<T>()` give the name and the payload.
+
+### Values that you don't know
+
+A later Streamline can have more fields, events and values than the SDK that you built with. Your plugin keeps working then: it doesn't see a new field, and `Event::read` gives `None` for a new event.
+
+A new value of a text does reach you, such as another `reason` of `loadFailed` or another `state` of an import. These are a `String` with the text as the app sends it. Match on that, and Rust asks for a branch for all others:
+
+```rust
+if let Some(deck::Event::LoadFailed(failed)) = deck::Event::read(event) {
+    let problem = match &*failed.reason {
+        "missing" => "is gone",
+        "unsupported" | "unsupported_codec" => "is of a kind that doesn't play",
+        _ => "can't be played",
+    };
+    log::warn(format_args!("{} {problem}", failed.file));
+}
+```
+
+Put in that branch what is true for every reason, also for one that comes later. The values of now are in the documentation of the field, and in [interfaces.md](./interfaces.md).
 
 ## Sending commands
 
@@ -97,6 +112,7 @@ The commands of the app are functions with the id of the instance in front:
 ```rust
 deck::load(deck_id, song_id)?;
 let page = library::read_list(library::INSTANCE, &query)?;
+let jingles = library::create_folder(library::INSTANCE, "Jingles", None)?;
 ```
 
 The manifest needs `access = "control"` for that. A plugin only asks for the interfaces whose functions it uses, so the rest of the SDK doesn't have to be in your manifest.
@@ -132,6 +148,10 @@ The functions of the trait have no `self`. `Hello::with` gives the instance, and
 To call a plugin of another maker, put its WIT file in `path`, import its `client` in the world, and add `generate_all` as an option. `dev/test-module/wall` does that.
 
 `state::publish` shows fields, from a struct with `#[derive(Serialize)]`. A field that the struct doesn't have stays as it is. `state::emit` sends an event.
+
+A plugin with a title for the listeners can show `streamline:now-playing-source@1` itself. Fill in `now_playing_source::State` for that, and end with `..Default::default()`. Your code then still builds with a later SDK that has more fields.
+
+`publish` sends every field of that struct, also the ones that you didn't fill in. When your SDK has a field that an older Streamline doesn't know, `publish` fails there with `UnknownField` and shows nothing. You can ask for a newer Streamline with [`hostApi`](./manifest.md#host-api-versions) in your manifest. Or publish a struct of your own, with only the fields that you use.
 
 ## Settings
 
@@ -283,7 +303,7 @@ The app keeps the machine code. So the first start of a new version takes longer
 
 ## Later versions
 
-A plugin that you built keeps working with every later Streamline of the same major host API. It doesn't see new fields, and `Event::read` gives `None` for a new event.
+A plugin that you built keeps working with every later Streamline of the same major host API. What it does with [values that you don't know](#values-that-you-dont-know) is up to you.
 
 In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps that version in every 1.x of the host API, so your files, and those of other makers, also build with a later SDK. Say in `hostApi` of the manifest which version your plugin needs.
 

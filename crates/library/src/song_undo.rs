@@ -4,10 +4,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use streamline_db::folder_entries::{self, LeavingEntry};
-use streamline_db::{Connection, Error, merged_adds};
+use streamline_db::folder_entries::{self, Entry, LeavingEntry};
+use streamline_db::{Connection, Error, folders, merged_adds};
 
 use crate::entries::existing_list;
+use crate::folders::is_inside;
+use crate::user_undo::Touched;
 use crate::{Changed, Library, UndoChange};
 
 /// The last change to what is in a list, as long as it is the one that Undo is for. Which entries
@@ -69,6 +71,75 @@ impl SongUndo {
                 merged_adds::watch_songs(conn, came_in, Some(&left.folder_id))
             }
             Self::Add => merged_adds::watch_songs(conn, came_in, None),
+        }
+    }
+
+    /// Whether it is about something that a module moves or takes: one of its songs, or the folder that
+    /// they go back to.
+    pub fn is_about(&self, conn: &Connection, touched: &Touched<'_>) -> Result<bool, Error> {
+        match touched {
+            Touched::Nothing | Touched::MovedFolder(_) => Ok(false),
+            Touched::DeletedFolder(deleted) => {
+                let now_in = match self {
+                    Self::Move(_) | Self::Add => merged_adds::came_in(conn)?,
+                    Self::Order(_) | Self::Remove(_) => None,
+                };
+                for folder_id in self
+                    .back_to()
+                    .into_iter()
+                    .chain(now_in.iter().map(|it| &it.0))
+                {
+                    if folder_id == deleted
+                        || (folders::get(conn, folder_id)?.is_some()
+                            && is_inside(conn, folder_id, deleted)?)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Touched::Entries(entry_ids) => self.has_any(conn, entry_ids),
+            Touched::Songs(song_ids) => {
+                let entries = folder_entries::entries_of_songs(conn, song_ids)?;
+                let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
+                Ok(self.has_any(conn, &entry_ids)?
+                    || self.left().is_some_and(|left| left.needs_any(&entries)))
+            }
+        }
+    }
+
+    /// Whether modules put back all that it brings back. Songs that moved still have to leave the list
+    /// that they went to.
+    pub fn is_done(&self, conn: &Connection) -> Result<bool, Error> {
+        match self {
+            Self::Remove(left) => {
+                folder_entries::are_put_back_by_modules(conn, &left.folder_id, &left.entries)
+            }
+            Self::Order(_) | Self::Move(_) | Self::Add => Ok(false),
+        }
+    }
+
+    /// Whether one of the entries is a song that it takes back from where it is now.
+    fn has_any(&self, conn: &Connection, entry_ids: &[i64]) -> Result<bool, Error> {
+        match self {
+            Self::Order(moved) => Ok(entry_ids.iter().any(|id| moved.moved.contains(id))),
+            Self::Move(_) | Self::Add => merged_adds::any_came_in(conn, entry_ids),
+            Self::Remove(_) => Ok(false),
+        }
+    }
+
+    fn left(&self) -> Option<&LeftSongs> {
+        match self {
+            Self::Move(left) | Self::Remove(left) => Some(left),
+            Self::Order(_) | Self::Add => None,
+        }
+    }
+
+    /// The folder that the songs go back to.
+    fn back_to(&self) -> Option<&String> {
+        match self {
+            Self::Order(moved) => Some(&moved.folder_id),
+            _ => self.left().map(|left| &left.folder_id),
         }
     }
 
@@ -137,12 +208,22 @@ impl LeftSongs {
     fn put_back(&self, conn: &Connection) -> Result<usize, Error> {
         folder_entries::put_back(conn, &self.folder_id, &self.entries, &self.before)
     }
+
+    /// Whether it puts back the song of one of these entries, which are all the entries of their songs.
+    fn needs_any(&self, entries: &[Entry]) -> bool {
+        let entry_ids: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
+        let song_ids: HashSet<&String> = entries.iter().map(|entry| &entry.song_id).collect();
+        self.entries.iter().any(|left| {
+            entry_ids.contains(&left.library_entry_id) || song_ids.contains(&left.song_id)
+        })
+    }
 }
 
 impl Library {
     /// Undoes the last change to what is in a list. Songs that were moved in it or removed from it go
     /// back to their places, around what came and went since. Songs that were moved to another list
-    /// go back too, and songs that were added to one leave it again.
+    /// go back too, and songs that were added to one leave it again. A song that a module put back stays
+    /// where that put it.
     ///
     /// This is refused with [`Error::NothingToUndo`] without such a change, or when none of the added
     /// songs are there any more, and with [`Error::FolderNotFound`] when the list the songs were in is

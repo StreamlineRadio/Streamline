@@ -143,13 +143,18 @@ impl<T: DeserializeOwned> Followed<T> {
         }
         let instance = &source.instance;
         let shown = self.fields.entry(instance.clone()).or_default();
-        for Field { name, value } in fields {
-            match serde_json::from_str(value)? {
-                Value::Null => shown.remove(name),
-                value => shown.insert(name.clone(), value),
-            };
-        }
+        // The old values go first. The folders of a library are so large that a plugin can lack the
+        // memory for the old and the new ones together.
         states.remove(instance);
+        for Field { name, value } in fields {
+            shown.remove(name);
+            match serde_json::from_str(value)? {
+                Value::Null => {}
+                value => {
+                    shown.insert(name.clone(), value);
+                }
+            }
+        }
         states.insert(instance.clone(), T::deserialize(&*shown)?);
         Ok(())
     }

@@ -1,0 +1,14 @@
+{
+	"empty": "Lege deck",
+	"noDecks": "Er is geen deck.",
+	"play": "Afspelen",
+	"pause": "Pauzeren",
+	"jump": "Ga naar een positie",
+	"position": "Positie",
+	"go": "Ga",
+	"eject": "Haal het liedje eruit",
+	"ejectQuestion": "\"{song}\" uit de deck halen?",
+	"cancel": "Annuleren",
+	"refused": "De deck kan dat nu niet.",
+	"level": "Niveau"
+}

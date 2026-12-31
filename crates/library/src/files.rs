@@ -457,6 +457,9 @@ impl Library {
     /// library can't know: they are refused. It does not check that a deck still has the item
     /// when the file goes, so a deck that starts to load it just now fails to load.
     ///
+    /// `by_module` says that a module asked for it, so the Undo of the user goes when it is for one of
+    /// the items.
+    ///
     /// It reads and deletes on the caller's thread: call it off the async runtime. Once a file is
     /// deleted this always returns the report. A full writer queue is waited for, about 3 seconds,
     /// and if it stays full or the write fails, the report says `removal_failed`.
@@ -465,8 +468,9 @@ impl Library {
         song_ids: &[String],
         mode: DeleteMode,
         in_decks: &[String],
+        by_module: bool,
     ) -> Result<DeleteReport, Error> {
-        self.delete_with(song_ids, mode, in_decks, &move_to_trash)
+        self.delete_with(song_ids, mode, in_decks, by_module, &move_to_trash)
     }
 
     fn delete_with(
@@ -474,6 +478,7 @@ impl Library {
         song_ids: &[String],
         mode: DeleteMode,
         in_decks: &[String],
+        by_module: bool,
         trash: &dyn Fn(&Path) -> Result<(), DeleteFailure>,
     ) -> Result<DeleteReport, Error> {
         let mut once = HashSet::new();
@@ -496,7 +501,7 @@ impl Library {
             }
         }
         if !report.deleted.is_empty()
-            && let Err(err) = self.remove_deleted(&report.deleted)
+            && let Err(err) = self.remove_deleted(&report.deleted, by_module)
         {
             tracing::warn!(%err, "deleted files were not taken out of the library");
             report.removal_failed = true;
@@ -506,8 +511,14 @@ impl Library {
 
     /// Takes the items out of the library. Waits while the writer queue is full, so a file that
     /// is gone doesn't keep its item.
-    fn remove_deleted(&self, song_ids: &[String]) -> Result<(), Error> {
-        until_written(|| self.remove_from_library(song_ids))
+    fn remove_deleted(&self, song_ids: &[String], by_module: bool) -> Result<(), Error> {
+        until_written(|| {
+            if by_module {
+                self.remove_from_library_for_module(song_ids)
+            } else {
+                self.remove_from_library(song_ids)
+            }
+        })
     }
 }
 
@@ -1429,7 +1440,7 @@ mod tests {
         let song_ids: Vec<String> = names.iter().map(|name| item(test, name)).collect();
         let in_decks: Vec<String> = in_decks.iter().map(|name| item(test, name)).collect();
         test.library
-            .delete_with(&song_ids, mode, &in_decks, trash)
+            .delete_with(&song_ids, mode, &in_decks, false, trash)
             .unwrap()
     }
 
@@ -1663,6 +1674,7 @@ mod tests {
                 &[a.clone(), a.clone()],
                 DeleteMode::Permanent,
                 &[],
+                false,
                 &no_trash_call,
             )
             .unwrap();
@@ -1691,6 +1703,7 @@ mod tests {
                 &["unknown".to_owned(), removed],
                 DeleteMode::Permanent,
                 &[],
+                false,
                 &no_trash_call,
             )
             .unwrap();

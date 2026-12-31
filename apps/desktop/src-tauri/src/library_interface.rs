@@ -22,7 +22,7 @@ use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, folders};
 use streamline_library::{
     ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath,
-    SearchQuery, read_page,
+    SearchQuery, Spot, read_page,
 };
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
@@ -30,8 +30,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::decks::Decks;
 use crate::library::{
-    DeleteProblem, MAX_SEARCH_CHARS, PathProblem, checked_paths, cut, delete_files, problem_with,
-    spelling, title_of,
+    DeleteProblem, MAX_FOLDER_NAME_CHARS, MAX_SEARCH_CHARS, PathProblem, checked_paths, cut,
+    delete_files, problem_with, spelling, title_of,
 };
 
 /// The most commands of a module that wait in each of its queues.
@@ -43,8 +43,9 @@ const MAX_ADDS: usize = 8;
 /// The most songs to look up or to delete the files of with one command, and the most paths to add.
 const MAX_SONGS: usize = PAGE_SIZE as usize;
 
-/// The most songs to take out of the library with one command.
-const MAX_REMOVED_SONGS: usize = 1_000;
+/// The most songs to take out of the library with one command, and the most entries to add, to move or
+/// to remove.
+const MAX_CHANGED: usize = 1_000;
 
 /// The text of a tag is cut to this many characters, so a page with long ones still fits in what a
 /// module can get.
@@ -81,6 +82,30 @@ enum LibraryCommand {
         songs: Vec<String>,
         permanently: bool,
     },
+    CreateFolder {
+        name: String,
+        parent_id: Option<String>,
+    },
+    RenameFolder {
+        folder_id: String,
+        name: String,
+    },
+    MoveFolder {
+        request: MoveFolderRequest,
+    },
+    DeleteFolder {
+        folder_id: String,
+    },
+    AddEntries {
+        request: AddEntriesRequest,
+    },
+    MoveEntries {
+        request: MoveEntriesRequest,
+    },
+    RemoveEntries {
+        folder_id: String,
+        entries: Vec<u64>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +129,31 @@ enum SongRef {
 struct AddRequest {
     paths: Vec<PathBuf>,
     folder_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MoveFolderRequest {
+    folder_id: String,
+    parent_id: Option<String>,
+    before_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddEntriesRequest {
+    folder_id: String,
+    songs: Vec<String>,
+    before_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MoveEntriesRequest {
+    from_folder_id: String,
+    entries: Vec<u64>,
+    to_folder_id: String,
+    before_id: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -263,9 +313,11 @@ impl Desk {
                 })
             }
             LibraryCommand::RemoveSongs { songs } => {
-                at_most(MAX_REMOVED_SONGS, &songs)?;
+                at_most(MAX_CHANGED, &songs)?;
                 queues.change(sender, move || {
-                    library.remove_from_library(&songs).map_err(refusal)?;
+                    library
+                        .remove_from_library_for_module(&songs)
+                        .map_err(refusal)?;
                     Ok(Value::Null)
                 })
             }
@@ -278,6 +330,64 @@ impl Desk {
                     let deleted = outcome.deleted.len();
                     tracing::info!(module = %module_id, deleted, "a module deleted files");
                     Ok(json!(outcome))
+                })
+            }
+            LibraryCommand::CreateFolder { name, parent_id } => queues.change(sender, move || {
+                let name = cut(&name, MAX_FOLDER_NAME_CHARS);
+                let folder_id = library
+                    .create_folder_for_module(parent_id.as_deref(), &name)
+                    .map_err(refusal)?;
+                Ok(json!(folder_id))
+            }),
+            LibraryCommand::RenameFolder { folder_id, name } => queues.change(sender, move || {
+                let name = cut(&name, MAX_FOLDER_NAME_CHARS);
+                library
+                    .rename_folder_for_module(&folder_id, &name)
+                    .map_err(refusal)?;
+                Ok(Value::Null)
+            }),
+            LibraryCommand::MoveFolder { request } => queues.change(sender, move || {
+                library
+                    .move_folder_for_module(
+                        &request.folder_id,
+                        request.parent_id.as_deref(),
+                        request.before_id.as_deref(),
+                    )
+                    .map_err(refusal)?;
+                Ok(Value::Null)
+            }),
+            LibraryCommand::DeleteFolder { folder_id } => {
+                let module_id = sender.module_id().to_owned();
+                queues.change(sender, move || {
+                    library
+                        .delete_folder_for_module(&folder_id)
+                        .map_err(refusal)?;
+                    tracing::info!(module = %module_id, folder_id, "a module deleted a folder");
+                    Ok(Value::Null)
+                })
+            }
+            LibraryCommand::AddEntries { request } => {
+                at_most(MAX_CHANGED, &request.songs)?;
+                queues.change(sender, move || {
+                    let spot = spot_before(request.before_id);
+                    let entry_ids = library
+                        .add_songs(&request.folder_id, &request.songs, spot)
+                        .map_err(refusal)?;
+                    Ok(json!(entry_ids))
+                })
+            }
+            LibraryCommand::MoveEntries { request } => {
+                at_most(MAX_CHANGED, &request.entries)?;
+                queues.change(sender, move || move_entries(&library, &request))
+            }
+            LibraryCommand::RemoveEntries { folder_id, entries } => {
+                at_most(MAX_CHANGED, &entries)?;
+                queues.change(sender, move || {
+                    let entry_ids: Vec<i64> = entries.into_iter().filter_map(row_id).collect();
+                    library
+                        .remove_entries_for_module(&folder_id, &entry_ids)
+                        .map_err(refusal)?;
+                    Ok(Value::Null)
                 })
             }
         }
@@ -407,6 +517,38 @@ fn find_songs(conn: &Connection, songs: Vec<SongRef>) -> Result<Value, CommandEr
     Ok(json!(found))
 }
 
+/// The id as the database has it. One that is too large for that is of no entry.
+fn row_id(entry_id: u64) -> Option<i64> {
+    i64::try_from(entry_id).ok()
+}
+
+fn spot_before(entry_id: Option<u64>) -> Spot {
+    entry_id.and_then(row_id).map_or(Spot::Bottom, Spot::Before)
+}
+
+/// Answers with the ids that the entries have now, in the order of the request.
+fn move_entries(library: &Library, request: &MoveEntriesRequest) -> Result<Value, CommandError> {
+    let entry_ids: Vec<Option<i64>> = request.entries.iter().copied().map(row_id).collect();
+    let known: Vec<i64> = entry_ids.iter().copied().flatten().collect();
+    let moved = library
+        .move_entries_for_module(
+            &request.from_folder_id,
+            &known,
+            &request.to_folder_id,
+            spot_before(request.before_id),
+        )
+        .map_err(refusal)?;
+    let now: HashMap<i64, i64> = moved
+        .into_iter()
+        .map(|entry| (entry.before, entry.after))
+        .collect();
+    let new_ids: Vec<Option<&i64>> = entry_ids
+        .iter()
+        .map(|entry_id| now.get(entry_id.as_ref()?))
+        .collect();
+    Ok(json!(new_ids))
+}
+
 /// Nobody handed the paths over, so they are checked like the ones of a drop and have to be whole.
 fn add_files(
     library: &Arc<Library>,
@@ -515,7 +657,7 @@ fn delete(
     permanently: bool,
 ) -> Result<DeleteOutcome, CommandError> {
     let songs = library.items(song_ids).map_err(refusal)?;
-    let report = delete_files(library, decks, &songs, permanently).map_err(refusal)?;
+    let report = delete_files(library, decks, &songs, permanently, true).map_err(refusal)?;
     let unknown = song_ids
         .iter()
         .filter(|song_id| !songs.iter().any(|song| song.id == **song_id))
@@ -542,6 +684,13 @@ fn refusal(err: streamline_db::Error) -> CommandError {
     match err {
         Error::WriterFull => CommandError::Busy,
         Error::FolderNotFound => failed("folderGone"),
+        Error::FolderNameTaken | Error::FolderNameOfAllMedia => failed("nameTaken"),
+        Error::FolderNameEmpty => failed("nameEmpty"),
+        Error::FolderIntoItself => failed("intoItself"),
+        Error::AllMediaFixed | Error::AlreadyInLibrary => failed("allMedia"),
+        Error::FolderTooDeep => failed("tooDeep"),
+        Error::FolderTreeTooLarge => failed("treeTooLarge"),
+        Error::TooManyFolders => failed("tooManyFolders"),
         err => {
             tracing::error!(%err, "the library couldn't do a command of a module");
             failed("internal")
@@ -562,13 +711,13 @@ mod tests {
     use streamline_db::{Error, Writer, folder_entries, pending_imports, song_id};
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
-    use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
+    use streamline_plugin_host::{Limits, LoadError, ModuleRuntime, test_hooks};
     use streamline_sdk::{library, state};
-    use streamline_test_module::LIBRARIAN_WASM;
+    use streamline_test_module::{BACKGROUND_WASM, LIBRARIAN_WASM};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::decks::tests::Rig;
+    use crate::decks::tests::{Rig, read_with_the_sdk};
 
     const LIBRARIAN: &str = "test:librarian@1";
     /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
@@ -622,7 +771,8 @@ mod tests {
 
             let librarian = interfaces::library()
                 .commands()
-                .chain(["titles", "follow", "shown", "events"])
+                .chain(["titles", "follow", "shown", "events", "watch", "watched"])
+                .chain(["followWithTheSdk", "folderCount"])
                 .fold(InterfaceSchema::new(), InterfaceSchema::command);
             let all = interfaces::all()
                 .into_iter()
@@ -679,6 +829,22 @@ mod tests {
         }
 
         fn start_plugin(&self, module_id: &str, instance_id: &str) {
+            let requires = "implements = [\"test:librarian@1\"]
+                [[requires]]
+                interface = \"streamline:library@1\"
+                access = \"control\"";
+            self.try_to_start(module_id, instance_id, LIBRARIAN_WASM, requires)
+                .unwrap();
+        }
+
+        /// `requires` is what the manifest says of interfaces.
+        fn try_to_start(
+            &self,
+            module_id: &str,
+            instance_id: &str,
+            wasm: &'static [u8],
+            requires: &str,
+        ) -> Result<(), LoadError> {
             let manifest = Manifest::parse(&format!(
                 r#"
                 id = "{module_id}"
@@ -687,10 +853,7 @@ mod tests {
                 author = "Example"
                 hostApi = "^1.0.0"
                 kind = "window"
-                implements = ["{LIBRARIAN}"]
-                [[requires]]
-                interface = "{LIBRARY_INTERFACE}"
-                access = "control"
+                {requires}
                 [ui]
                 defaultSize = {{ width = 300, height = 200 }}
                 "#
@@ -698,13 +861,12 @@ mod tests {
             .unwrap();
             self.runtime.block_on(async {
                 let runtime = &self.module_runtime;
-                let module = self
-                    .modules
-                    .load(runtime, &manifest, &[], LIBRARIAN_WASM, |_| Ok(()));
-                let module = module.await.unwrap();
+                let module = self.modules.load(runtime, &manifest, &[], wasm, |_| Ok(()));
+                let module = module.await?;
                 let started = self.modules.start(runtime, instance_id, &module);
                 started.await.unwrap();
-            });
+                Ok(())
+            })
         }
 
         /// Has the logic of the plugin do something.
@@ -857,6 +1019,29 @@ mod tests {
             found[0]["id"].as_str().map(str::to_owned)
         }
 
+        /// Has the logic of the plugin make a folder.
+        fn make(&self, parent_id: Option<&str>, name: &str) -> String {
+            let folder = json!({"name": name, "parentId": parent_id});
+            let folder_id = self.logic("createFolder", folder).unwrap();
+            folder_id.as_str().unwrap().to_owned()
+        }
+
+        /// The names in the tree that the store has, such as `["Show", ["Intro"]]`.
+        fn tree(&self) -> Value {
+            names_in(&self.state()["folders"])
+        }
+
+        fn entry_ids(&self, folder_id: &str) -> Vec<u64> {
+            let page = self.window("readList", query(folder_id, "", 0)).unwrap();
+            let entries = page["entries"].as_array().unwrap().iter();
+            entries.map(|entry| entry["id"].as_u64().unwrap()).collect()
+        }
+
+        fn entry_of(&self, folder_id: &str, path: &str) -> u64 {
+            let place = self.paths_in(folder_id).iter().position(|it| it == path);
+            self.entry_ids(folder_id)[place.unwrap()]
+        }
+
         /// The titles in a list as a Library window shows them.
         fn titles_in(&self, folder_id: &str) -> Vec<String> {
             self.songs_in(folder_id).iter().map(title_of).collect()
@@ -916,6 +1101,17 @@ mod tests {
             analysis_failed_key: None,
             artwork_key: None,
         }
+    }
+
+    fn names_in(folders: &Value) -> Value {
+        let mut names = Vec::new();
+        for folder in folders.as_array().unwrap() {
+            names.push(folder["name"].clone());
+            if folder["children"] != json!([]) {
+                names.push(names_in(&folder["children"]));
+            }
+        }
+        names.into()
     }
 
     fn query(folder_id: &str, text: &str, offset: usize) -> Value {
@@ -1087,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sdk_reads_what_the_library_shows_and_sends() {
+    fn the_sdk_has_the_types_of_what_the_library_shows_and_sends() {
         let shop = Shop::new();
         shop.logic("follow", Value::Null).unwrap();
         let pop = shop.library.create_folder(None, "Pop").unwrap();
@@ -1095,10 +1291,13 @@ mod tests {
         let song_ids = shop.seed(["Intro".to_owned()]);
         shop.library.add_entries(&loud, 0, &song_ids).unwrap();
 
-        let shown = shop.wait_until_shown("the folders", |library| {
+        let mut shown = shop.wait_until_shown("the folders", |library| {
             library["folders"][0]["children"][0].is_object()
         });
-        let shown: library::State = serde_json::from_value(Value::Object(shown)).unwrap();
+        for name in ["undoSortFolderId", "undoFolders", "undoSongs"] {
+            shown.remove(name).expect("it is for the app itself");
+        }
+        let shown: library::State = read_with_the_sdk(Value::Object(shown));
         assert_eq!(shown.folders[0].name, "Pop");
         assert_eq!(shown.folders[0].children[0].id, loud);
         assert!(shown.revision > 0);
@@ -1113,11 +1312,10 @@ mod tests {
             name: name.to_owned(),
             payload: payload.to_owned(),
         };
-        assert!(matches!(
-            library::Event::read(&event),
-            Some(library::Event::ListsChanged { folder_ids: Some(folder_ids), .. })
-                if folder_ids == [loud]
-        ));
+        let changed: library::ListsChanged = read_with_the_sdk(event.read().unwrap());
+        assert_eq!(changed.folder_ids, Some(vec![loud]));
+        let changed = library::Event::ListsChanged(changed);
+        assert_eq!(library::Event::read(&event), Some(changed));
     }
 
     #[test]
@@ -1185,9 +1383,7 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), MAX_ADDS, "{ids:?}");
         assert!(!ids.contains(&first), "{ids:?}");
-        // As a plugin with the SDK reads it.
-        let imports: Vec<library::Import> =
-            serde_json::from_value(state["imports"].clone()).unwrap();
+        let imports: Vec<library::Import> = read_with_the_sdk(state["imports"].clone());
         assert!(imports.iter().all(|import| import.state == "waiting"));
         assert!(add(PLUGIN).is_ok());
         drop(release);
@@ -1276,6 +1472,13 @@ mod tests {
         let request = json!({"paths": many(201), "folderId": ALL_MEDIA});
         too_many("addFiles", json!({"request": request}));
         too_many("removeSongs", json!({"songs": many(1_001)}));
+        let request = json!({"folderId": "gone", "songs": many(1_001)});
+        too_many("addEntries", json!({"request": request}));
+        let entries = vec![1; 1_001];
+        let request = json!({"fromFolderId": "a", "toFolderId": "b", "entries": entries});
+        too_many("moveEntries", json!({"request": request}));
+        let removed = json!({"folderId": ALL_MEDIA, "entries": entries});
+        too_many("removeEntries", removed);
         assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
 
         for (command, payload) in [
@@ -1302,6 +1505,518 @@ mod tests {
             assert_eq!(shop.within_time(sent), Err(CommandError::Unavailable));
         }
         assert_eq!(shop.titles_in(ALL_MEDIA), ["Kept"]);
+    }
+
+    #[test]
+    fn a_plugin_makes_renames_moves_and_deletes_folders_and_sees_them_in_the_state() {
+        let shop = Shop::new();
+        shop.logic("follow", Value::Null).unwrap();
+        let show = shop.make(None, " Show ");
+        let news = shop.make(None, "News");
+        let intro = shop.make(Some(&show), "Intro");
+        let song_ids = shop.seed(["Song".to_owned()]);
+        shop.library.add_entries(&intro, 0, &song_ids).unwrap();
+        assert_eq!(shop.tree(), json!(["Show", ["Intro"], "News"]));
+
+        let request = json!({"folderId": news, "beforeId": show});
+        let moved = shop.logic("moveFolder", json!({"request": request}));
+        assert_eq!(moved, Ok(Value::Null));
+        assert_eq!(shop.tree(), json!(["News", "Show", ["Intro"]]));
+        // The window of a plugin does the same, and can leave out what is optional.
+        let request = json!({"folderId": intro, "parentId": news});
+        let moved = shop.window("moveFolder", json!({"request": request}));
+        assert_eq!(moved, Ok(Value::Null));
+        let renamed = json!({"folderId": intro, "name": "Opening"});
+        assert_eq!(shop.logic("renameFolder", renamed), Ok(Value::Null));
+        // Only the capitals differ, and it is the same folder.
+        let renamed = json!({"folderId": intro, "name": "OPENING"});
+        assert_eq!(shop.window("renameFolder", renamed), Ok(Value::Null));
+        assert_eq!(shop.tree(), json!(["News", ["OPENING"], "Show"]));
+        assert_eq!(shop.titles_in(&intro), ["Song"]);
+        let of_the_window = shop.window("createFolder", json!({"name": "Jingles"}));
+        assert!(of_the_window.unwrap().is_string());
+
+        let shown = shop.wait_until_shown("the folders", |library| {
+            library["folders"][2]["name"] == "Jingles"
+        });
+        assert_eq!(shown["folders"][0]["id"], json!(news));
+        assert_eq!(shown["folders"][0]["children"][0]["id"], json!(intro));
+
+        let deleted = shop.logic("deleteFolder", json!({"folderId": news}));
+        assert_eq!(deleted, Ok(Value::Null));
+        assert_eq!(shop.tree(), json!(["Show", "Jingles"]));
+        assert_eq!(
+            shop.logic("readList", query(&intro, "", 0)),
+            Err(failed("folderGone"))
+        );
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["Song"]);
+        shop.wait_until_shown("the deleted folders", |library| {
+            library["folders"].as_array().map(Vec::len) == Some(2)
+        });
+    }
+
+    #[test]
+    fn a_change_of_a_folder_that_cannot_be_says_why_and_changes_nothing() {
+        let shop = Shop::new();
+        let show = shop.make(None, "Show");
+        let intro = shop.make(Some(&show), "Intro");
+        let other = shop.make(None, "intro");
+        let gone = shop.make(None, "Gone");
+        shop.logic("deleteFolder", json!({"folderId": gone}))
+            .unwrap();
+        let before = shop.state();
+        let create = |name: &str, parent_id: Option<&str>| {
+            let folder = json!({"name": name, "parentId": parent_id});
+            shop.logic("createFolder", folder)
+        };
+        let rename = |folder_id: &str, name: &str| {
+            shop.logic("renameFolder", json!({"folderId": folder_id, "name": name}))
+        };
+        let place = |folder_id: &str, parent_id: Option<&str>| {
+            let request = json!({"folderId": folder_id, "parentId": parent_id});
+            shop.logic("moveFolder", json!({"request": request}))
+        };
+        let delete = |folder_id: &str| shop.logic("deleteFolder", json!({"folderId": folder_id}));
+
+        for (refused, reason) in [
+            (create("SHOW", None), "nameTaken"),
+            (create("All media", None), "nameTaken"),
+            (rename(&other, "show"), "nameTaken"),
+            (rename(&other, "all MEDIA"), "nameTaken"),
+            (place(&other, Some(&show)), "nameTaken"),
+            (create(" \t", None), "nameEmpty"),
+            (rename(&show, ""), "nameEmpty"),
+            (create("New", Some(&gone)), "folderGone"),
+            (rename(&gone, "New"), "folderGone"),
+            (place(&gone, None), "folderGone"),
+            (place(&show, Some(&gone)), "folderGone"),
+            (delete(&gone), "folderGone"),
+            (delete(""), "folderGone"),
+            (place(&show, Some(&show)), "intoItself"),
+            (place(&show, Some(&intro)), "intoItself"),
+            (create("New", Some(ALL_MEDIA)), "allMedia"),
+            (rename(ALL_MEDIA, "New"), "allMedia"),
+            (place(ALL_MEDIA, None), "allMedia"),
+            (place(&show, Some(ALL_MEDIA)), "allMedia"),
+            (delete(ALL_MEDIA), "allMedia"),
+        ] {
+            assert_eq!(refused, Err(failed(reason)));
+        }
+        assert_eq!(shop.state(), before);
+    }
+
+    #[test]
+    fn a_plugin_cannot_make_a_tree_that_is_too_large() {
+        let shop = Shop::new();
+        let long = shop.make(None, &"\u{1F3B5}".repeat(300));
+        let name = shop.state()["folders"][0]["name"].clone();
+        assert_eq!(name.as_str().unwrap().chars().count(), 255);
+
+        let mut deepest = long;
+        for level in 2..=32 {
+            deepest = shop.make(Some(&deepest), &level.to_string());
+        }
+        let deeper = json!({"name": "33", "parentId": deepest});
+        assert_eq!(shop.logic("createFolder", deeper), Err(failed("tooDeep")));
+        let other = shop.make(None, "Other");
+        let request = json!({"folderId": other, "parentId": deepest});
+        assert_eq!(
+            shop.logic("moveFolder", json!({"request": request})),
+            Err(failed("tooDeep"))
+        );
+
+        shop.write(|conn| {
+            conn.execute(
+                "WITH RECURSIVE numbers (number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < 9966
+                 )
+                 INSERT INTO folders (id, name, name_key, created_at, position)
+                 SELECT 'f' || number, 'f' || number, 'f' || number, 0, number FROM numbers",
+                [],
+            )?;
+            Ok(())
+        });
+        // The 32 levels, the other one and this one make 10,000.
+        shop.make(None, "Last");
+        assert_eq!(
+            shop.logic("createFolder", json!({"name": "Over"})),
+            Err(failed("tooManyFolders"))
+        );
+    }
+
+    /// The logic of a plugin has 16 MiB. It has the tree as text, as values and in the types of the SDK
+    /// while it reads it.
+    #[test]
+    fn a_plugin_that_follows_the_largest_tree_that_plugins_can_make_goes_on() {
+        let shop = Shop::new();
+        // 32 levels take the most memory, because each folder has a list of its own in it.
+        shop.write(|conn| {
+            conn.execute(
+                "WITH RECURSIVE numbers (number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < 9999
+                 )
+                 INSERT INTO folders (id, parent_id, name, name_key, created_at, position)
+                 SELECT printf('%036d', number),
+                     iif(number % 32 = 1, NULL, printf('%036d', number - 1)),
+                     printf('%033d', number), number, 0, number FROM numbers",
+                [],
+            )?;
+            Ok(())
+        });
+        shop.logic("followWithTheSdk", Value::Null).unwrap();
+
+        let wait_for_folders = |count: u32| {
+            let deadline = Instant::now() + WAIT;
+            while shop.logic("folderCount", Value::Null).unwrap() != json!(count) {
+                assert!(Instant::now() < deadline, "no {count} folders");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let last = shop.make(None, "Last");
+        wait_for_folders(10_000);
+        let long = "\u{1F3B5}".repeat(255);
+        let refused = (1..=20).find_map(|number| {
+            let renamed = json!({"folderId": format!("{number:036}"), "name": long});
+            shop.logic("renameFolder", renamed).err()
+        });
+
+        assert_eq!(refused, Some(failed("treeTooLarge")));
+        let bytes = shop.state()["folders"].to_string().len();
+        assert!((1_030_000..=1 << 20).contains(&bytes), "{bytes} bytes");
+        shop.logic("deleteFolder", json!({"folderId": last}))
+            .unwrap();
+        wait_for_folders(9_999);
+    }
+
+    #[test]
+    fn a_plugin_adds_moves_and_removes_entries_by_their_ids() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["a", "b", "c", "d"].map(str::to_owned));
+        let (pop, rock) = (shop.make(None, "Pop"), shop.make(None, "Rock"));
+        let add = |folder_id: &str, songs: &[&str], before: Option<&Value>| {
+            let request = json!({"folderId": folder_id, "songs": songs, "beforeId": before});
+            shop.logic("addEntries", json!({"request": request}))
+                .unwrap()
+        };
+        let [a, b, c, d] = [0, 1, 2, 3].map(|place| song_ids[place].as_str());
+
+        let first = add(&pop, &[c, a], None);
+        let more = add(&pop, &[b, "unknown", c], Some(&first[1]));
+        assert_eq!(shop.titles_in(&pop), ["c", "b", "c", "a"]);
+        assert_eq!(more[1], Value::Null);
+        assert_eq!(
+            json!(shop.entry_ids(&pop)),
+            json!([first[0], more[0], more[2], first[1]])
+        );
+
+        // Within the list they keep their ids. One that was never there is nothing.
+        let request = json!({
+            "fromFolderId": pop, "toFolderId": pop,
+            "entries": [first[1], u64::MAX, more[0], first[1]], "beforeId": first[0],
+        });
+        let moved = shop.logic("moveEntries", json!({"request": request}));
+        assert_eq!(moved.unwrap(), json!([first[1], null, more[0], first[1]]));
+        assert_eq!(shop.titles_in(&pop), ["b", "a", "c", "c"]);
+
+        // To another list they get new ones, in the order of the request.
+        let request = json!({
+            "fromFolderId": pop, "toFolderId": rock, "entries": [first[0], more[0], 9_999],
+        });
+        let moved = shop.window("moveEntries", json!({"request": request.clone()}));
+        let moved = moved.unwrap();
+        assert_eq!(shop.titles_in(&rock), ["b", "c"]);
+        assert_eq!(shop.titles_in(&pop), ["a", "c"]);
+        let in_rock = shop.entry_ids(&rock);
+        assert_eq!(moved, json!([in_rock[1], in_rock[0], null]));
+        assert!(!in_rock.contains(&first[0].as_u64().unwrap()));
+        // Their old ids are of nothing now.
+        let again = shop.window("moveEntries", json!({"request": request}));
+        assert_eq!(again, Ok(json!([null, null, null])));
+
+        // Out of the whole library a move adds.
+        let all = shop.entry_ids(ALL_MEDIA);
+        let request = json!({
+            "fromFolderId": ALL_MEDIA, "toFolderId": rock, "entries": [all[3]],
+            "beforeId": in_rock[0],
+        });
+        shop.logic("moveEntries", json!({"request": request}))
+            .unwrap();
+        assert_eq!(shop.titles_in(&rock), ["d", "b", "c"]);
+        assert_eq!(shop.entry_ids(ALL_MEDIA), all);
+
+        // The other list still has the song, and so has the library.
+        let gone = json!({"folderId": rock, "entries": [in_rock[1], first[1], u64::MAX]});
+        assert_eq!(shop.logic("removeEntries", gone), Ok(Value::Null));
+        assert_eq!(shop.titles_in(&rock), ["d", "b"]);
+        assert_eq!(shop.titles_in(&pop), ["a", "c"]);
+        // Out of the whole library it leaves every list.
+        let gone = json!({"folderId": ALL_MEDIA, "entries": [all[3]]});
+        assert_eq!(shop.window("removeEntries", gone), Ok(Value::Null));
+        assert_eq!(shop.titles_in(&rock), ["b"]);
+        assert_eq!(shop.titles_in(ALL_MEDIA), ["a", "b", "c"]);
+        assert_eq!(add(&rock, &[d], None), json!([null]));
+    }
+
+    #[test]
+    fn entries_go_nowhere_without_a_list_that_takes_them() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["a".to_owned()]);
+        let pop = shop.make(None, "Pop");
+        shop.library.add_entries(&pop, 0, &song_ids).unwrap();
+        let entries = shop.entry_ids(&pop);
+        let before = shop.state();
+        let add = |folder_id: &str| {
+            let request = json!({"folderId": folder_id, "songs": song_ids});
+            shop.logic("addEntries", json!({"request": request}))
+        };
+        let moved = |from: &str, to: &str| {
+            let request = json!({"fromFolderId": from, "toFolderId": to, "entries": entries});
+            shop.logic("moveEntries", json!({"request": request}))
+        };
+
+        for (refused, reason) in [
+            (add("gone"), "folderGone"),
+            (moved("gone", &pop), "folderGone"),
+            (moved(&pop, "gone"), "folderGone"),
+            (add(ALL_MEDIA), "allMedia"),
+            (moved(&pop, ALL_MEDIA), "allMedia"),
+        ] {
+            assert_eq!(refused, Err(failed(reason)));
+        }
+        let gone = json!({"folderId": "gone", "entries": entries});
+        assert_eq!(shop.logic("removeEntries", gone), Ok(Value::Null));
+        assert_eq!(shop.state(), before);
+        assert_eq!(shop.entry_ids(&pop), entries);
+    }
+
+    #[test]
+    fn a_plugin_that_follows_a_folder_reads_it_again_after_each_change() {
+        let shop = Shop::new();
+        let titles: Vec<String> = (0..250).map(|number| format!("Song {number}")).collect();
+        let song_ids = shop.seed(titles.clone());
+        let pop = shop.make(None, "Pop");
+        shop.logic("watch", json!({"folderId": pop})).unwrap();
+        let wait_for = |expected: Result<Value, CommandError>| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let watched = shop.logic("watched", Value::Null);
+                if watched == expected {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{watched:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(Ok(json!([])));
+        let revision = |shop: &Shop| shop.state()["revision"].as_u64().unwrap();
+        let before = revision(&shop);
+
+        // By another plugin, more than a page of them.
+        let request = json!({"folderId": pop, "songs": song_ids});
+        let added = shop.send(OTHER_PLUGIN, "addEntries", &json!({"request": request}));
+        shop.within_time(added).unwrap();
+        assert_eq!(revision(&shop), before + 1);
+        wait_for(Ok(json!(titles)));
+
+        // By the user.
+        let first = shop.entry_ids(&pop)[0] as i64;
+        shop.library.remove_entries(&pop, &[first]).unwrap();
+        wait_for(Ok(json!(titles[1..])));
+
+        shop.library.delete_folder(&pop).unwrap();
+        wait_for(Err(failed("folderGone")));
+    }
+
+    /// The one Undo of the Library window is for what the user did.
+    #[test]
+    fn a_plugin_leaves_the_undo_of_the_user_and_has_none_itself() {
+        let shop = Shop::new();
+        let (show, intro) = (shop.make(None, "Show"), shop.make(None, "Intro"));
+        let place = |folder_id: &str, parent_id: Option<&str>| {
+            let request = json!({"folderId": folder_id, "parentId": parent_id});
+            shop.logic("moveFolder", json!({"request": request}))
+                .unwrap();
+        };
+        let undo = || shop.state()["undoFolders"].clone();
+
+        place(&intro, Some(&show));
+        assert_eq!(undo(), Value::Null);
+
+        shop.library
+            .move_folder(&intro, None, None, streamline_library::OnNameClash::Refuse)
+            .unwrap();
+        shop.make(None, "New");
+        assert_eq!(undo(), json!("move"));
+        place(&intro, Some(&show));
+        assert_eq!(undo(), Value::Null);
+    }
+
+    /// Each command that moves or takes songs, first with another song and then with one that the undo
+    /// is for.
+    #[test]
+    fn a_plugin_leaves_the_undo_of_songs_until_it_moves_or_takes_one_of_them() {
+        type Command = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let commands: [Command; 6] = [
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                let request = json!({"fromFolderId": pop, "toFolderId": pop, "entries": entries});
+                ("moveEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                (
+                    "removeEntries",
+                    json!({"folderId": pop, "entries": entries}),
+                )
+            },
+            |shop, _, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let gone = json!({"folderId": ALL_MEDIA, "entries": entries});
+                ("removeEntries", gone)
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("removeSongs", json!({"songs": songs}))
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("deleteFiles", json!({"songs": songs, "permanently": true}))
+            },
+            |shop, pop, path| {
+                let is_other = path.ends_with("other.ogg");
+                let folder_id = if is_other {
+                    shop.make(None, "Other")
+                } else {
+                    pop.to_owned()
+                };
+                ("deleteFolder", json!({"folderId": folder_id}))
+            },
+        ];
+        for command in commands {
+            let shop = Shop::new();
+            let [other, moved, last] = ["other", "moved", "last"]
+                .map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in [&other, &moved, &last] {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = [&other, &moved, &last].map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library
+                .move_entries(&pop, &entries[1..2], &pop, 0)
+                .unwrap();
+            let undo = || shop.state()["undoSongs"].clone();
+
+            for (path, expected) in [(&other, json!("order")), (&moved, Value::Null)] {
+                assert_eq!(undo(), json!("order"));
+                let (name, payload) = command(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(undo(), expected, "{name} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_puts_back_what_the_user_removed_leaves_nothing_to_undo() {
+        type PutBack = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let ways: [PutBack; 2] = [
+            |shop, pop, path| {
+                let request = json!({"folderId": pop, "songs": [shop.song_at(path)]});
+                ("addEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let request =
+                    json!({"fromFolderId": ALL_MEDIA, "entries": entries, "toFolderId": pop});
+                ("moveEntries", json!({"request": request}))
+            },
+        ];
+        for put_back in ways {
+            let shop = Shop::new();
+            let paths = ["one", "two"].map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in &paths {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = paths.each_ref().map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library.remove_entries(&pop, &entries).unwrap();
+
+            for (path, expected) in [(&paths[1], json!("remove")), (&paths[0], Value::Null)] {
+                let (name, payload) = put_back(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(shop.state()["undoSongs"], expected, "{name} {path}");
+            }
+            assert!(shop.library.undo_songs().is_err());
+            assert_eq!(shop.paths_in(&pop), [paths[1].clone(), paths[0].clone()]);
+        }
+    }
+
+    #[test]
+    fn a_plugin_without_control_changes_nothing() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["Kept".to_owned()]);
+        let pop = shop.make(None, "Pop");
+        shop.library.add_entries(&pop, 0, &song_ids).unwrap();
+        let entries = shop.entry_ids(&pop);
+        let commands = [
+            ("createFolder", json!({"name": "New"})),
+            ("renameFolder", json!({"folderId": pop, "name": "New"})),
+            (
+                "moveFolder",
+                json!({"request": {"folderId": pop, "beforeId": pop}}),
+            ),
+            ("deleteFolder", json!({"folderId": pop})),
+            (
+                "addEntries",
+                json!({"request": {"folderId": pop, "songs": song_ids}}),
+            ),
+            (
+                "moveEntries",
+                json!({"request": {"fromFolderId": pop, "toFolderId": pop, "entries": entries}}),
+            ),
+            (
+                "removeEntries",
+                json!({"folderId": pop, "entries": entries}),
+            ),
+            ("removeSongs", json!({"songs": song_ids})),
+            (
+                "deleteFiles",
+                json!({"songs": song_ids, "permanently": true}),
+            ),
+            (
+                "addFiles",
+                json!({"request": {"paths": [], "folderId": pop}}),
+            ),
+            ("stopAdding", json!({"importId": 1})),
+            ("readList", query(&pop, "", 0)),
+            ("findSongs", json!({"songs": [{"id": song_ids[0]}]})),
+        ];
+        let all: Vec<_> = commands.iter().map(|(command, _)| *command).collect();
+        assert!(interfaces::library().commands().all(|it| all.contains(&it)));
+        let read = "[[requires]]
+            interface = \"streamline:library@1\"
+            access = \"read\"";
+        let before = shop.state();
+
+        for (plugin, requires) in [("reader", read), ("stranger", "")] {
+            let module_id = format!("com.example.{plugin}");
+            shop.try_to_start(&module_id, plugin, BACKGROUND_WASM, requires)
+                .unwrap();
+            for (command, payload) in &commands {
+                let refused = shop.within_time(shop.send(plugin, command, payload));
+                assert_eq!(refused, Err(CommandError::Denied), "{command}");
+            }
+            // Logic that has one of the commands in it doesn't even start.
+            let refused = shop.try_to_start("com.example.sly", "sly", LIBRARIAN_WASM, requires);
+            let Err(LoadError::Unsatisfied(problem)) = refused else {
+                panic!("it is loaded");
+            };
+            assert!(problem.contains("doesn't require control"), "{problem}");
+        }
+
+        assert_eq!(shop.state(), before);
     }
 
     /// A delete that runs, with its file gone and the song still in the library because the writer

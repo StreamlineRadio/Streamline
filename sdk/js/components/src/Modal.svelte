@@ -1,8 +1,16 @@
 <script lang="ts" module>
 	import type { WindowDialogs } from './window-dialogs';
 
-	/** The open dialogs, the last one opened last. One without `windowDialogs` covers the page. */
-	const openDialogs: { element: HTMLElement; windowDialogs?: WindowDialogs }[] = [];
+	interface OpenDialog {
+		element: HTMLElement;
+		/** One without these covers the page. */
+		windowDialogs?: WindowDialogs;
+		/** What gets the focus back. */
+		opener: Element | null;
+	}
+
+	/** The last one opened last. */
+	const openDialogs: OpenDialog[] = [];
 
 	/** The top dialog of a window, or without one the top dialog of those that cover the page. */
 	const topDialog = (windowDialogs?: WindowDialogs) =>
@@ -14,7 +22,9 @@
 		).filter(
 			(control) =>
 				control.tabIndex >= 0 &&
-				!control.matches(':disabled, [hidden] *, [inert] *, [hidden], [inert]')
+				!control.matches(':disabled, [hidden] *, [inert] *, [hidden], [inert]') &&
+				// Older versions of WebKit don't have it.
+				control.checkVisibility?.({ visibilityProperty: true }) !== false
 		);
 
 	/** The browser moves Tab through the dialog. At its ends, and from outside it, Tab goes round. */
@@ -68,23 +78,23 @@
 
 	function open(dialog: HTMLElement) {
 		openDialog = dialog;
-		openDialogs.push({ element: dialog, windowDialogs });
+		const own: OpenDialog = { element: dialog, windowDialogs, opener };
+		openDialogs.push(own);
 		// What the layer reads must not open the dialog again when it changes.
 		const takeOut = untrack(() => windowDialogs?.open(dialog));
 		if (windowDialogs) void tick().then(() => (hasContent = true));
 		return () => {
-			openDialogs.splice(
-				openDialogs.findIndex(({ element }) => element === dialog),
-				1
-			);
+			openDialogs.splice(openDialogs.indexOf(own), 1);
+			// One over this one that closes after it, as when both go at once, has nothing here to go back to.
+			for (const over of openDialogs) if (dialog.contains(over.opener)) over.opener = own.opener;
 			const active = document.activeElement;
-			const hadFocus =
-				dialog.contains(active) ||
-				(active === document.body && (windowDialogs?.isInFocus() ?? true));
+			// A press on the title bar of another window can leave the focus in this dialog.
+			const isAtWork = windowDialogs?.isInFocus() ?? true;
+			const hadFocus = isAtWork && (dialog.contains(active) || active === document.body);
 			takeOut?.();
-			// The user has put the focus elsewhere by now.
+			// The user works elsewhere by now.
 			if (!hadFocus) return;
-			if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+			if (own.opener instanceof HTMLElement && own.opener.isConnected) own.opener.focus();
 			if (document.activeElement === document.body) topDialog(windowDialogs)?.focus();
 		};
 	}
@@ -110,7 +120,12 @@
 
 	function handleWindowKeydown(event: KeyboardEvent) {
 		if (!openDialog || !hasKeys(openDialog)) return;
-		if (event.key === 'Escape') onClose();
+		if (event.key === 'Escape') {
+			// In a page of a plugin, Streamline then knows that the key was for this dialog.
+			event.preventDefault();
+			// A key that is held was for the dialog that was here before.
+			if (!event.repeat) onClose();
+		}
 		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
 		if (event.key === 'Tab' || event.code === 'Tab') keepTabInside(event, openDialog);
 	}
@@ -125,7 +140,7 @@
 	<!-- A press beside the dialog would take the focus out of it. -->
 	<div
 		role="presentation"
-		class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+		class="[container-type:size] fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
 		data-modal
 		onmousedown={(event) => {
 			if (event.target === event.currentTarget) event.preventDefault();
@@ -144,7 +159,10 @@
 		tabindex="-1"
 		style:width
 		class={[
-			'flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			'group/dialog flex scroll-pt-13 flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			// With `data-scrolls-along` in the actions, a dialog with little height scrolls as a whole. That is
+			// for actions of Streamline itself that would leave hardly any room for the rest.
+			'[@container_(max-height:20rem)]:has-data-scrolls-along:overflow-y-auto',
 			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-h-full max-w-[92vw]'
 		]}
 		{@attach open}
@@ -153,7 +171,7 @@
 			<div class="contents" {@attach takeFocus}>
 				<div
 					bind:this={header}
-					class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
+					class="sticky top-0 z-10 flex shrink-0 items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
 					data-drag-handle={windowDialogs ? '' : undefined}
 				>
 					{#if icon}
@@ -176,16 +194,30 @@
 							{title}
 						</span>
 					</div>
-					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
+					<!-- The second click of a double-click was for the dialog that was here before. -->
+					<IconButton
+						icon={faXmark}
+						title={m.modal_close()}
+						onclick={(event) => event.detail > 1 || onClose()}
+						size="xs"
+					/>
 				</div>
 
-				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm" data-dialog-body>
+				<div
+					class={[
+						'flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:max-h-none',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:shrink-0',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:overflow-visible'
+					]}
+					data-dialog-body
+				>
 					{@render children()}
 				</div>
 
 				{#if actions}
 					<div
-						class="flex items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
+						class="flex shrink-0 items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
 					>
 						{@render actions()}
 					</div>

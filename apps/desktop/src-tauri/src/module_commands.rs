@@ -16,10 +16,12 @@ use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview};
 use tokio::sync::oneshot;
 
+use crate::last_press::{self, LastPress};
+use crate::lifecycle::MAIN_WINDOW;
 use crate::module_switches::{self, ModuleSwitches};
 use crate::page_watch::OpeningWindows;
 use crate::state::StoreSubscriptions;
-use crate::system_input::{self, HeldKeys, PointerPlace};
+use crate::system_input::{self, HeldKeys, Pointer};
 
 /// The window of a module that popped out has this and the id of its instance as its label.
 const POPOUT_LABEL: &str = "module-";
@@ -141,11 +143,12 @@ fn check_may_drag_songs<R: Runtime>(
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DragInput {
-    /// Where the pointer is in the window that asks, while the main mouse button is down for a press
-    /// in it. Always null on Linux and macOS, where the webview shows it.
-    pressed_at: Option<PointerPlace>,
+    /// In the window that asks. Always null on Linux and macOS, where the webview shows a press.
+    pointer: Option<Pointer>,
     /// Null where the system can't tell, as under Wayland.
     keys: Option<HeldKeys>,
+    /// Of the main window, on Linux and macOS. Null when it saw none yet.
+    last_press: Option<LastPress>,
 }
 
 /// What the page of the app has to know to check a drag of songs out of the window `window_id`. The
@@ -161,8 +164,11 @@ pub async fn module_drag_input<R: Runtime>(
     // GTK only answers there.
     let sent = webview.run_on_main_thread(move || {
         let _ = answer.send(DragInput {
-            pressed_at: system_input::pressed_at(&window),
+            pointer: system_input::pointer(&window),
             keys: system_input::knows_held_keys().then(system_input::held_keys),
+            last_press: (window.label() == MAIN_WINDOW)
+                .then(last_press::get)
+                .flatten(),
         });
     });
     sent.map_err(|_| CommandError::Unavailable)?;

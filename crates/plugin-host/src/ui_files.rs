@@ -10,7 +10,7 @@ use streamline_plugin_api::is_language;
 
 /// The files in `ui/` of an unpacked package. A file goes by the exact name that the package has
 /// for it, so a name never says where on the disk to look.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UiFiles {
     package_sha256: String,
     folder: PathBuf,
@@ -18,7 +18,7 @@ pub struct UiFiles {
 }
 
 /// What a file holds, according to its package.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Content {
     pub size: u64,
     pub crc32: u32,

@@ -252,23 +252,28 @@ pub struct BrokenInterface {
 }
 
 /// Whether a plugin that brings `new` can take the place of its version that brings `old`. It may
-/// leave an interface out, as when it goes on with a new major version.
+/// leave an interface out, as when it goes on with a new major version. Only going back to an older
+/// version may break one, which is for the user to say.
 pub fn check_update(
     old: &[Arc<Description>],
     new: &[Arc<Description>],
 ) -> Result<(), BrokenInterface> {
-    for newer in new {
-        let Some(older) = old.iter().find(|it| it.interface == newer.interface) else {
-            continue;
-        };
-        newer
-            .check_growth_from(older)
-            .map_err(|problem| BrokenInterface {
-                interface: newer.interface.clone(),
-                problem,
-            })?;
-    }
-    Ok(())
+    broken_interfaces(old, new).next().map_or(Ok(()), Err)
+}
+
+/// The interfaces that both have, and that miss something in `new`.
+pub(crate) fn broken_interfaces(
+    old: &[Arc<Description>],
+    new: &[Arc<Description>],
+) -> impl Iterator<Item = BrokenInterface> {
+    new.iter().filter_map(|newer| {
+        let older = old.iter().find(|it| it.interface == newer.interface)?;
+        let problem = newer.check_growth_from(older).err()?;
+        Some(BrokenInterface {
+            interface: newer.interface.clone(),
+            problem,
+        })
+    })
 }
 
 fn check_kept<T: PartialEq>(kind: &str, old: &Names<T>, new: &Names<T>) -> Result<(), String> {

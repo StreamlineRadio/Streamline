@@ -10,6 +10,9 @@ const BOX = { x: -3.5, y: 4, width: 12, height: 80 };
 const FARTHEST = 2 ** 25;
 const LONGEST = { x: 0, y: -FARTHEST, width: 12, height: FARTHEST };
 
+const QUESTION = { text: 'Delete "Intro"?', confirm: 'Delete', cancel: 'Keep' };
+const DIALOG = { width: 320, height: 160 };
+
 const rpc = (payload: unknown): PageRequest => ({
 	id: 1,
 	kind: 'rpc',
@@ -39,7 +42,20 @@ describe('the requests of a page', () => {
 		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: BOX } },
 		{ id: 7, kind: 'moveMeter', place: { box: BOX, shown: null } },
 		{ id: 7, kind: 'moveMeter', place: { box: LONGEST, shown: BOX } },
-		{ id: 7, kind: 'hideMeter' }
+		{ id: 7, kind: 'hideMeter' },
+		{ id: 8, kind: 'saveSetting', key: 'fade', value: 0.5 },
+		{ id: 8, kind: 'saveSetting', key: 'titles', value: false },
+		{ id: 8, kind: 'saveSetting', key: 'greeting', value: '' },
+		{ id: 9, kind: 'setUnsaved', unsaved: true },
+		{ id: 9, kind: 'escape' },
+		{ id: 10, kind: 'ask', question: QUESTION },
+		{ id: 10, kind: 'ask', question: { ...QUESTION, title: 'Jingles', destructive: true } },
+		{ id: 11, kind: 'openDialog', dialog: DIALOG },
+		{ id: 11, kind: 'openDialog', dialog: { ...DIALOG, title: 'Rename', value: { songs: [1] } } },
+		{ id: 11, kind: 'openDialog', dialog: { width: 160, height: 40, value: null } },
+		{ id: 11, kind: 'openDialog', dialog: { width: 900, height: 600 } },
+		{ id: 12, kind: 'closeDialog' },
+		{ id: 12, kind: 'closeDialog', answer: { name: 'Outro' } }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});
@@ -53,9 +69,29 @@ describe('the requests of a page', () => {
 		expect(readRequest(JSON.stringify(tooLarge))).toBeUndefined();
 	});
 
+	it('take a small value to a dialog and back', () => {
+		const withValue = (length: number): PageRequest[] => [
+			{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, value: 'x'.repeat(length) } },
+			{ id: 1, kind: 'closeDialog', answer: 'x'.repeat(length) }
+		];
+		for (const request of withValue(64_000)) {
+			expect(readRequest(writeRequest(request))).toEqual(request);
+		}
+		for (const request of withValue(70_000)) {
+			expect(writeRequest(request)).toBeUndefined();
+			expect(readRequest(JSON.stringify(request))).toBeUndefined();
+		}
+	});
+
 	it.each([
 		{ ...rpc({}), instanceId: undefined },
 		{ id: 1, kind: 'coverArt', songId: 'song', size: 1024 },
+		{ id: 1, kind: 'saveSetting', key: 7, value: true },
+		{ id: 1, kind: 'saveSetting', key: 'fade' },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: null },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: Infinity },
+		{ id: 1, kind: 'saveSetting', key: 'fade', value: { fade: 1 } },
+		{ id: 1, kind: 'setUnsaved', unsaved: 'yes' },
 		{ id: 1, kind: 'coverArt', songId: 7, size: 64 },
 		{ id: 1, kind: 'subscribe', interfaces: 'streamline:deck@1' },
 		{ id: 1, kind: 'subscribe', interfaces: [7] },
@@ -78,6 +114,20 @@ describe('the requests of a page', () => {
 		{ id: 1, kind: 'moveMeter', place: { box: { ...BOX, width: FARTHEST + 1 }, shown: BOX } },
 		{ id: 1, kind: 'moveMeter', place: { box: BOX, shown: { ...BOX, x: -FARTHEST - 1 } } },
 		{ id: 1, kind: 'moveSongs', at: { ...AT, x: 1.7e308 } },
+		{ id: 1, kind: 'ask' },
+		{ id: 1, kind: 'ask', question: { ...QUESTION, text: undefined } },
+		{ id: 1, kind: 'ask', question: { ...QUESTION, confirm: 7 } },
+		{ id: 1, kind: 'ask', question: { ...QUESTION, cancel: { html: '' } } },
+		{ id: 1, kind: 'ask', question: { ...QUESTION, title: 7 } },
+		{ id: 1, kind: 'ask', question: { ...QUESTION, destructive: 'yes' } },
+		{ id: 1, kind: 'openDialog' },
+		{ id: 1, kind: 'openDialog', dialog: { height: 160 } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, width: 159 } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, width: 901 } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, height: 39 } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, height: 601 } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, height: '160' } },
+		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, title: 7 } },
 		{ id: 1, kind: 'reboot' },
 		{ id: 'one', kind: 'acknowledge' },
 		null

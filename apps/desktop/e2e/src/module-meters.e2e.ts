@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { decodePng } from './ink.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { toneWav } from './tone-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -137,7 +138,7 @@ describe('the meters of a module', () => {
 		await waitUntil(
 			'the pages of the modules',
 			async () => (await run<number>('return Object.keys(window.heard).length;')) === pages,
-			SHELL_TIMEOUT_MS
+			COMPILE_TIMEOUT_MS
 		);
 	};
 

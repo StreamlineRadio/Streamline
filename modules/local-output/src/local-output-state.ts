@@ -61,8 +61,8 @@ export const deviceLabel = ({ deviceId, deviceName }: LocalOutputState): string 
 	deviceName ?? deviceId ?? '';
 
 /**
- * What tells the window of an output from the others: its device, or nothing without one. `undefined`
- * while the host has yet to say which device that is.
+ * What tells the window of an output from the others: its device, or that it has none. `undefined` while
+ * the host has yet to say which device that is.
  */
 export function outputTitle(output: LocalOutputState | undefined): string | undefined {
 	switch (output?.status) {
@@ -75,7 +75,7 @@ export function outputTitle(output: LocalOutputState | undefined): string | unde
 		case 'missing':
 			return m.local_output_device_missing({ device: deviceLabel(output) });
 		case 'none':
-			return '';
+			return m.local_output_title_no_device();
 	}
 }
 

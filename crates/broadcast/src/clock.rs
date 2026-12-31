@@ -637,8 +637,8 @@ mod tests {
         }
         let names = &desk.picker.device_names;
         let outputs = ["host:headphones", "host:speakers"].map(|id| (id, "USB Audio"));
-        names.list(Direction::Output, outputs);
-        names.list(Direction::Input, [("host:microphone", "USB Audio")]);
+        names.list(Direction::Output, outputs, None);
+        names.list(Direction::Input, [("host:microphone", "USB Audio")], None);
 
         desk.follow();
         let while_open = desk.is_there();

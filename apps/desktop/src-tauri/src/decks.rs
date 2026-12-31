@@ -434,7 +434,11 @@ pub(crate) mod tests {
                 Arc::clone(&toasts),
                 "en",
                 |_| None,
-                |_| None,
+                {
+                    let outputs = Arc::clone(engine.outputs());
+                    move |window_id| outputs.device_of(window_id)
+                },
+                runtime.handle().clone(),
             );
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),

@@ -773,7 +773,7 @@ describe('App', () => {
 			await hostSends('a', { status: 'opening' });
 			expect(moduleWindow).toHaveAccessibleName('Local Output: USB Audio (2)');
 			await hostSends('a', noDevice);
-			expect(moduleWindow).toHaveAccessibleName('Local Output');
+			expect(moduleWindow).toHaveAccessibleName('Local Output: no device');
 			expect(moduleWindow.querySelector(PENDING)).toBeNull();
 		});
 
@@ -784,6 +784,7 @@ describe('App', () => {
 
 			await hostSends('a', { ...noDevice, status: 'opening' });
 			expect(pending()).toEqual(['Local Output']);
+			expect(moduleWindow).toHaveAccessibleName('Local Output');
 			await hostSends('a', headphones);
 
 			expect(pending()).toEqual([]);

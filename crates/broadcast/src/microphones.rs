@@ -382,6 +382,13 @@ impl Microphones {
         }
     }
 
+    /// The device of each microphone that has one, also while that is missing.
+    pub(crate) fn device_ids(&self) -> Vec<String> {
+        let desk = self.lock();
+        let device_ids = desk.microphones.iter().filter_map(Microphone::device_id);
+        device_ids.map(str::to_owned).collect()
+    }
+
     /// The ids of the devices that are open, for dev-inspect's `stats`.
     #[cfg(debug_assertions)]
     pub fn devices(&self) -> Vec<String> {
@@ -626,11 +633,17 @@ impl Microphone {
         self.follow_name(device_names);
     }
 
+    /// The device that is open, or the one to open.
+    fn device_id(&self) -> Option<&str> {
+        let device_id = self.port.device().map(DeviceInput::device_id);
+        device_id.or(self.settings.device_id.as_deref())
+    }
+
     /// Shows what the app calls the device now, or called the one that is missing.
     fn follow_name(&mut self, device_names: &DeviceNames) {
-        let device_id = self.port.device().map(DeviceInput::device_id);
-        let device_id = device_id.or(self.settings.device_id.as_deref());
-        let name = device_id.and_then(|id| device_names.get(Direction::Input, id));
+        let name = self
+            .device_id()
+            .and_then(|id| device_names.get(Direction::Input, id));
         self.device_name = name.or(self.device_name.take());
     }
 
@@ -687,9 +700,8 @@ impl Microphone {
 
     fn publish(&mut self) {
         let device = self.port.device();
-        let device_id = device.map(DeviceInput::device_id);
         let state = json!({
-            "deviceId": device_id.or(self.settings.device_id.as_deref()),
+            "deviceId": self.device_id(),
             "deviceName": self.device_name,
             "status": self.status.as_str(),
             "channelCount": device.map(DeviceInput::channels),
@@ -1050,7 +1062,7 @@ mod tests {
         let ids = ["desk", "headset"].map(|name| studio.devices.id(name));
         let device_names = &studio.microphones().engine.device_names;
         let listed = ids.iter().map(|id| (id.as_str(), "USB Audio"));
-        device_names.list(Direction::Input, listed);
+        device_names.list(Direction::Input, listed, None);
 
         studio.open(studio.picked("headset"));
         let while_it_records = studio.state("mic")["deviceName"].clone();

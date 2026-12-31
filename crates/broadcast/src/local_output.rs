@@ -46,6 +46,16 @@ impl Status {
     }
 }
 
+/// What tells the window of an output from the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceOfWindow {
+    /// What the app calls it, or its id when the app never saw it.
+    Named(String),
+    /// Nobody knows yet which one it is, or what it is called.
+    Opens,
+    NoDevice,
+}
+
 /// What the store shows of one window. It goes when this is dropped.
 pub(crate) struct LocalOutput {
     store: Arc<Store>,
@@ -85,7 +95,7 @@ pub(crate) fn register_interface(store: &Store) {
 }
 
 impl LocalOutput {
-    /// A window with no device. `register_interface` goes before it.
+    /// It isn't in the store before it says which device it has. `register_interface` goes before it.
     pub(crate) fn new(
         store: Arc<Store>,
         toasts: WindowToasts,
@@ -93,7 +103,7 @@ impl LocalOutput {
         window_id: String,
         volume: f32,
     ) -> Self {
-        let local_output = Self {
+        Self {
             store,
             toasts,
             device_names,
@@ -106,9 +116,7 @@ impl LocalOutput {
             host_change_toast: None,
             volume,
             retry: None,
-        };
-        local_output.publish();
-        local_output
+        }
     }
 
     fn show(&mut self, status: Status, device_id: Option<&str>) {
@@ -268,9 +276,13 @@ impl LocalOutput {
         self.device_id.as_deref()
     }
 
-    /// What the app calls that device.
-    pub(crate) fn device_name(&self) -> Option<&str> {
-        self.device_name.as_deref()
+    pub(crate) fn device(&self) -> DeviceOfWindow {
+        match (&self.device_name, &self.device_id) {
+            (Some(name), _) => DeviceOfWindow::Named(name.clone()),
+            _ if self.status == Status::Opening => DeviceOfWindow::Opens,
+            (None, Some(device_id)) => DeviceOfWindow::Named(device_id.clone()),
+            (None, None) => DeviceOfWindow::NoDevice,
+        }
     }
 
     /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
@@ -374,6 +386,7 @@ mod tests {
     use serde_json::Value;
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
+    use streamline_core::device_names::Picked;
     use streamline_core::toasts::Toasts;
 
     use super::*;
@@ -435,11 +448,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_output_has_no_device_and_full_volume() {
+    fn a_new_output_has_no_device_and_full_volume_once_it_waits_for_a_pick() {
         let host = host();
+        let mut local_output = host.local_output();
+        assert_eq!(host.state(), Value::Null, "it can still open a device");
 
-        let _local_output = host.local_output();
+        local_output.waits_for_a_pick();
 
+        assert_eq!(local_output.device(), DeviceOfWindow::NoDevice);
         assert_eq!(
             host.state(),
             json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0})
@@ -464,6 +480,14 @@ mod tests {
         );
         assert!(!local_output.is_idle());
         assert!(!local_output.is_open());
+        assert_eq!(local_output.device(), DeviceOfWindow::Opens);
+        local_output.not_opened(
+            Some("pipewire:headphones"),
+            Toast::warning("audio_output_not_found"),
+            None,
+        );
+        let its_id = DeviceOfWindow::Named("pipewire:headphones".to_owned());
+        assert_eq!(local_output.device(), its_id);
     }
 
     #[test]
@@ -538,13 +562,15 @@ mod tests {
         let host = host();
         let [first, second] = ["pipewire:usb-a", "pipewire:usb-b"];
         let listed = [first, second].map(|device_id| (device_id, "USB Audio"));
-        host.device_names.list(Direction::Output, listed);
+        host.device_names.list(Direction::Output, listed, None);
         let mut local_output = host.local_output();
         let clock = playing_clock();
 
         local_output.opened(second, "USB Audio");
         let while_it_plays = host.state();
-        host.device_names.list(Direction::Output, [listed[0]]);
+        let picked = Picked::from([(Direction::Output, second.to_owned())]);
+        host.device_names
+            .list(Direction::Output, [listed[0]], Some(&picked));
         clock.lose();
         local_output.check(&clock, Instant::now());
 
@@ -563,7 +589,7 @@ mod tests {
         local_output.opened("pipewire:headphones", "Headphones");
 
         let renamed = [("pipewire:headphones", "Studio")];
-        host.device_names.list(Direction::Output, renamed);
+        host.device_names.list(Direction::Output, renamed, None);
         local_output.check(&clock, Instant::now());
 
         assert_eq!(host.state()["deviceName"], "Studio");
@@ -580,7 +606,8 @@ mod tests {
         let clock = ClockState::new();
 
         for listed in [vec![("pipewire:mono", "Mono")], vec![]] {
-            host.device_names.list(Direction::Output, listed);
+            host.device_names
+                .list(Direction::Output, listed, Some(&Picked::new()));
             local_output.check(&clock, Instant::now());
             assert_eq!(host.state()["deviceName"], "Mono");
         }

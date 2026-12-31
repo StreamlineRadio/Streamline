@@ -393,6 +393,8 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
+    #[cfg(debug_assertions)]
+    use streamline_core::autoconnect::{PluginPort, PluginPorts, Plugins};
     use streamline_core::dialogs;
     use streamline_core::health::Health;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
@@ -406,6 +408,8 @@ pub(crate) mod tests {
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
+    #[cfg(debug_assertions)]
+    use streamline_plugin_api::{Connect, PortKind};
     use streamline_plugin_host::{
         Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache,
         test_hooks,
@@ -552,6 +556,7 @@ pub(crate) mod tests {
                 AudioHost::Auto,
                 Arc::clone(&host.store),
                 Arc::default(),
+                || None,
             );
             let app = mock_builder()
                 .manage(audio_buffer)
@@ -1397,6 +1402,85 @@ pub(crate) mod tests {
         while devices.loudest("speakers") == 0.0 {
             assert!(Instant::now() < deadline, "the song isn't on the device");
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The decks follow the layout before the outputs do, and the device opens later still.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_message_about_a_new_local_output_has_the_name_of_its_device() {
+        const JINGLES: &str = "com.alice.jingles";
+        let devices = TestDevices::new(&["speakers", "booth"]);
+        let (rig, host) = (Rig::on(&devices), host());
+        let out = PluginPort {
+            name: OUT.to_owned(),
+            kind: PortKind::Output,
+            connect: Some(Connect::All(vec![LOCAL_OUTPUT_MODULE_ID.parse().unwrap()])),
+        };
+        let jingles = PluginPorts {
+            has_window: true,
+            implements: Vec::new(),
+            ports: vec![out],
+        };
+        rig.layouts.set_plugins(Arc::new(Plugins {
+            read: [(JINGLES.to_owned(), jingles)].into(),
+            installed: [JINGLES.to_owned()].into(),
+        }));
+        let folder = tempfile::tempdir().unwrap();
+        let switches = ModuleSwitches::new(
+            lifecycle(&host.store, folder.path()),
+            Some(Arc::clone(&rig.decks)),
+            Arc::clone(&host.encoders),
+            Some(Arc::clone(&rig.engine)),
+            Arc::clone(&host.on_air),
+            Arc::new(Dialogs::new(Arc::clone(&host.store))),
+            rig.layouts.clone(),
+        );
+        let app = mock_builder()
+            .build(mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let output = |title: &str, name: Option<&str>| ModuleInstance {
+            module_id: LOCAL_OUTPUT_MODULE_ID.to_owned(),
+            title: title.to_owned(),
+            settings_json: json!({"deviceId": name.map(|name| devices.id(name))}).to_string(),
+            ..layout("main", &[("output", "")]).instances[0].clone()
+        };
+        let follow = |output: Option<ModuleInstance>| {
+            let mut layout = layout("main", &[("jingles", "")]);
+            layout.instances[0].module_id = JINGLES.to_owned();
+            layout.instances.extend(output);
+            rig.layouts.save(layout).unwrap();
+            switches.follow_layout(app.handle());
+        };
+        rig.on_air.set("encoder", true);
+
+        // Each test calls its devices something else.
+        let on = |name: &str| {
+            let device_id = devices.id(name);
+            format!("Local Output: {}", device_id.split_once(':').unwrap().1)
+        };
+        for (output, name) in [
+            (output("", None), on("speakers")),
+            (output("", Some("booth")), on("booth")),
+            (output("DJ", None), "Local Output: DJ".to_owned()),
+        ] {
+            follow(None);
+            let before = test_host::open_toasts(&rig.store);
+            let before = before.as_array().map_or(0, Vec::len);
+            follow(Some(output));
+
+            let deadline = Instant::now() + WAIT;
+            let toast = loop {
+                let open = test_host::open_toasts(&rig.store);
+                let newest = open.as_array().and_then(|open| open.get(before));
+                if let Some(toast) = newest {
+                    break toast.clone();
+                }
+                assert!(Instant::now() < deadline, "no message about {name}");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(toast["messageKey"], "connection_moved_output");
+            assert_eq!(toast["params"], json!({"name": JINGLES, "others": name}));
         }
     }
 

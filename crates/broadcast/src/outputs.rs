@@ -44,7 +44,7 @@ use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
 use crate::clock::ClockPicker;
-use crate::local_output::{self, LocalOutput, OutputError};
+use crate::local_output::{self, DeviceOfWindow, LocalOutput, OutputError};
 use crate::window_toasts::WindowToasts;
 use crate::wiring::PlayingDevice;
 
@@ -355,9 +355,13 @@ impl Outputs {
         before.into_iter().for_each(Window::close);
         for index in added {
             let device_id = self.device_to_open(desk, index);
-            let window = &desk.windows[index];
-            if device_id.is_some() || desk.default_window.as_ref() == Some(&window.id) {
+            let window = &mut desk.windows[index];
+            let has_a_device =
+                device_id.is_some() || desk.default_window.as_ref() == Some(&window.id);
+            if has_a_device && self.backend != Backend::Null {
                 self.play_in(desk, index, device_id, Reason::Start);
+            } else {
+                window.output.waits_for_a_pick();
             }
         }
         self.settle(desk);
@@ -392,9 +396,6 @@ impl Outputs {
     /// Has the window play on the device with this id, or on the default one: at once when it is open,
     /// and otherwise when its host has opened it. `settle` goes after it.
     fn play_in(&self, desk: &mut Desk, index: usize, device_id: Option<String>, reason: Reason) {
-        if self.backend == Backend::Null && !matches!(reason, Reason::Pick(_)) {
-            return;
-        }
         let open = device_id.as_deref().and_then(|id| desk.stream_on(id));
         let clock = open.map(|stream| Arc::clone(stream.clock()));
         if let Some(clock) = clock.filter(|clock| !clock.is_lost()) {
@@ -974,11 +975,21 @@ impl Outputs {
         true
     }
 
-    /// What the app calls the device of this window, also while that is missing.
-    pub fn device_name(&self, window_id: &str) -> Option<String> {
+    /// The device of this window, also while that is missing.
+    pub fn device_of(&self, window_id: &str) -> DeviceOfWindow {
         let desk = self.lock();
-        let index = desk.index_of(window_id).ok()?;
-        desk.windows[index].output.device_name().map(str::to_owned)
+        let index = desk.index_of(window_id);
+        index.map_or(DeviceOfWindow::Opens, |index| {
+            desk.windows[index].output.device()
+        })
+    }
+
+    /// The device of each window that has one, also while that is missing.
+    pub(crate) fn device_ids(&self) -> Vec<String> {
+        let desk = self.lock();
+        let outputs = desk.windows.iter().map(|window| &window.output);
+        let device_ids = outputs.filter_map(LocalOutput::device_id);
+        device_ids.map(str::to_owned).collect()
     }
 
     /// Closes every device, for good. It waits for that, but not for an audio host that hangs.
@@ -1723,6 +1734,7 @@ mod tests {
         use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
         use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS};
         use streamline_core::device_names::Direction;
+        use streamline_core::store::QUEUE_CAPACITY;
 
         use super::*;
         use crate::test_devices::{CARD, TestDevices};
@@ -1994,6 +2006,43 @@ mod tests {
             assert_eq!(studio.gain(), 0.75);
         }
 
+        /// The title of the window would show it for a moment.
+        #[test]
+        fn a_new_window_only_says_that_it_has_no_device_when_none_opens() {
+            let studio = studio(&["speakers", "headphones"]);
+            let updates = studio.store.subscribe(QUEUE_CAPACITY);
+
+            studio.follow(&[("default", None), ("picked", Some("headphones"))]);
+            studio.follow(&[
+                ("default", None),
+                ("picked", Some("headphones")),
+                ("shared", Some("headphones")),
+                ("idle", None),
+            ]);
+
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let updates = runtime.unwrap().block_on(updates.messages()).into_iter();
+            let updates: Vec<_> = updates
+                .filter_map(|update| match update {
+                    StoreMessage::Patch {
+                        instance, changes, ..
+                    } => Some((instance, changes.get("status")?.as_str()?.to_owned())),
+                    _ => None,
+                })
+                .collect();
+            for (window_id, statuses) in [
+                ("default", &["opening", "open"][..]),
+                ("picked", &["opening", "open"]),
+                ("shared", &["open"]),
+                ("idle", &["none"]),
+            ] {
+                let updates = updates.iter().filter(|(instance, _)| instance == window_id);
+                let mut shown: Vec<_> = updates.map(|(_, status)| status.as_str()).collect();
+                shown.dedup();
+                assert_eq!(shown, statuses, "{window_id}");
+            }
+        }
+
         #[test]
         fn a_device_closes_with_its_last_window_and_not_before() {
             let mut studio = studio(&["speakers", "headphones"]);
@@ -2086,9 +2135,12 @@ mod tests {
             let mut studio = studio(&["speakers", "headphones"]);
             let ids = ["speakers", "headphones"].map(|name| studio.devices.id(name));
             let device_names = Arc::clone(&studio.outputs.engine.device_names);
+            let outputs = Arc::clone(&studio.outputs);
             let list = |ids: &[String]| {
                 let listed = ids.iter().map(|id| (id.as_str(), "USB Audio"));
-                device_names.list(Direction::Output, listed);
+                let on_windows = outputs.device_ids().into_iter();
+                let picked = on_windows.map(|id| (Direction::Output, id)).collect();
+                device_names.list(Direction::Output, listed, Some(&picked));
             };
             list(&ids);
             studio.follow(&[("a", Some("speakers")), ("b", Some("headphones"))]);
@@ -2101,9 +2153,10 @@ mod tests {
             assert_eq!(studio.status("a"), "missing");
             let names = ["a", "b"].map(|window_id| studio.device_name_in(window_id));
             assert_eq!(names, ["USB Audio", "USB Audio (2)"]);
-            let of_window = |window_id| studio.outputs.device_name(window_id);
-            assert_eq!(of_window("b").as_deref(), Some("USB Audio (2)"));
-            assert_eq!(of_window("gone"), None);
+            let of_window = |window_id| studio.outputs.device_of(window_id);
+            let second = DeviceOfWindow::Named("USB Audio (2)".to_owned());
+            assert_eq!(of_window("b"), second);
+            assert_eq!(of_window("gone"), DeviceOfWindow::Opens);
 
             studio.pick("a", "headphones").unwrap();
             assert_eq!(studio.device_name_in("a"), "USB Audio (2)");

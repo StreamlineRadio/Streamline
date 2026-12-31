@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use streamline_core::device_names::{DeviceNames, Direction};
+use streamline_core::device_names::{DeviceNames, Direction, Picked};
 use streamline_core::priority::lower_to_lowest;
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
@@ -34,6 +34,9 @@ const MAX_THREADS: usize = 16;
 /// `None` when nothing changed.
 type Answer = Result<Option<Listing>, DeviceError>;
 
+/// Says which devices are in use now, or `None` when it can't. It can take as long as the disk does.
+type PickedNow = dyn Fn() -> Option<Picked> + Send + Sync;
+
 /// The devices in the store. Dropping it ends the watch.
 pub struct DeviceWatch {
     backend: Backend,
@@ -43,6 +46,7 @@ pub struct DeviceWatch {
 struct Shared {
     store: Arc<Store>,
     device_names: Arc<DeviceNames>,
+    picked: Box<PickedNow>,
     state: Mutex<State>,
     turn_changed: Condvar,
 }
@@ -51,8 +55,6 @@ struct State {
     /// Only the thread that started last may change the list.
     turn: u64,
     devices: DeviceList,
-    /// What the store has of them.
-    published: Map<String, Value>,
     /// When the host was asked for this list, or last said that it is still right.
     asked_at: Option<Instant>,
 }
@@ -75,19 +77,26 @@ pub struct ListedDevice {
 
 impl DeviceWatch {
     /// Publishes an empty list, and fills it once `host` has answered. The null backend has no
-    /// devices, and never asks the host.
+    /// devices, and never asks the host. `device_names` hears which devices there are, and forgets the
+    /// ones that are gone and not `picked`, which gives `None` when it can't tell.
     pub fn start(
         backend: Backend,
         host: AudioHost,
         store: Arc<Store>,
         device_names: Arc<DeviceNames>,
+        picked: impl Fn() -> Option<Picked> + Send + Sync + 'static,
     ) -> Self {
-        let watch = Self::new(backend, store, device_names);
+        let watch = Self::new(backend, store, device_names, Box::new(picked));
         watch.set_host(host);
         watch
     }
 
-    fn new(backend: Backend, store: Arc<Store>, device_names: Arc<DeviceNames>) -> Self {
+    fn new(
+        backend: Backend,
+        store: Arc<Store>,
+        device_names: Arc<DeviceNames>,
+        picked: Box<PickedNow>,
+    ) -> Self {
         store.register_interface(
             INTERFACE,
             InterfaceSchema::new()
@@ -97,15 +106,15 @@ impl DeviceWatch {
         let shared = Shared {
             store,
             device_names,
+            picked,
             state: Mutex::new(State {
                 turn: 0,
                 devices: DeviceList::default(),
-                published: Map::new(),
                 asked_at: None,
             }),
             turn_changed: Condvar::new(),
         };
-        shared.publish(&mut shared.lock());
+        shared.publish(&DeviceList::default());
         Self {
             backend,
             shared: Arc::new(shared),
@@ -209,41 +218,47 @@ impl Shared {
     }
 
     fn take(&self, turn: u64, answer: Option<Listing>, asked_at: Instant) {
+        let is_other = |listing: &Listing| listing.devices != self.lock().devices;
+        let has_changed = answer.as_ref().is_some_and(is_other);
+        // Before the lock is taken, because this can wait for the disk.
+        let picked = has_changed.then(|| (self.picked)()).flatten();
         let mut state = self.lock();
         if state.turn != turn {
             return;
         }
         state.asked_at = Some(asked_at);
-        if let Some(listing) = answer {
-            OPEN_DEVICES.lose_gone(&listing, asked_at);
+        let Some(listing) = answer else { return };
+        OPEN_DEVICES.lose_gone(&listing, asked_at);
+        if has_changed {
+            let DeviceList { outputs, inputs } = &listing.devices;
+            let listed = outputs.iter().map(|device| (&*device.id, &*device.name));
+            let names = &self.device_names;
+            names.list(Direction::Output, listed, picked.as_ref());
+            let listed = inputs.iter().map(|device| (&*device.id, &*device.name));
+            names.list(Direction::Input, listed, picked.as_ref());
+            self.publish(&listing.devices);
             state.devices = listing.devices;
         }
-        self.publish(&mut state);
     }
 
-    /// Publishes the devices with what the app calls them, when that isn't in the store yet.
-    fn publish(&self, state: &mut State) {
-        let DeviceList { outputs, inputs } = &state.devices;
-        let names = &self.device_names;
-        let listed = outputs.iter().map(|device| (&*device.id, &*device.name));
-        names.list(Direction::Output, listed);
-        let listed = inputs.iter().map(|device| (&*device.id, &*device.name));
-        names.list(Direction::Input, listed);
-        let shown = |direction, device_id: &str, name: &String| {
-            let shown = names.get(direction, device_id);
-            shown.unwrap_or_else(|| name.clone())
+    /// Publishes the devices with what the app calls them. One that the system has no name for goes by
+    /// its id.
+    fn publish(&self, devices: &DeviceList) {
+        let shown = |direction, device_id: &str| {
+            let name = self.device_names.get(direction, device_id);
+            name.unwrap_or_else(|| device_id.to_owned())
         };
-        let outputs = outputs.iter().map(|device| {
+        let outputs = devices.outputs.iter().map(|device| {
             json!({
                 "id": device.id,
-                "name": shown(Direction::Output, &device.id, &device.name),
+                "name": shown(Direction::Output, &device.id),
                 "isDefault": device.is_default,
             })
         });
-        let inputs = inputs.iter().map(|device| {
+        let inputs = devices.inputs.iter().map(|device| {
             json!({
                 "id": device.id,
-                "name": shown(Direction::Input, &device.id, &device.name),
+                "name": shown(Direction::Input, &device.id),
                 "isDefault": device.is_default,
                 "channels": device.channels,
             })
@@ -252,10 +267,6 @@ impl Shared {
             ("outputs".to_owned(), Value::from_iter(outputs)),
             ("inputs".to_owned(), Value::from_iter(inputs)),
         ]);
-        if fields == state.published {
-            return;
-        }
-        state.published.clone_from(&fields);
         self.store
             .publish(INSTANCE, INTERFACE, fields)
             .expect("the audio devices interface is registered with every field");
@@ -358,8 +369,17 @@ mod tests {
     }
 
     fn setup() -> Setup {
+        setup_with(|| Some(Picked::new()))
+    }
+
+    fn setup_with(picked: impl Fn() -> Option<Picked> + Send + Sync + 'static) -> Setup {
         let store = Arc::new(Store::new(1));
-        let watch = DeviceWatch::new(Backend::Device, Arc::clone(&store), Arc::default());
+        let watch = DeviceWatch::new(
+            Backend::Device,
+            Arc::clone(&store),
+            Arc::default(),
+            Box::new(picked),
+        );
         let updates = store.subscribe(64);
         assert_eq!(names(&updates), [Vec::<String>::new()]);
         Setup { watch, updates }
@@ -410,6 +430,7 @@ mod tests {
             AudioHost::Auto,
             Arc::clone(&store),
             Arc::default(),
+            || None,
         );
 
         assert_eq!(
@@ -456,7 +477,8 @@ mod tests {
 
     #[test]
     fn devices_with_the_same_name_have_a_number_in_the_store_and_keep_it() {
-        let Setup { watch, updates } = setup();
+        let picked = Picked::from([(Direction::Output, output("a").id)]);
+        let Setup { watch, updates } = setup_with(move || Some(picked.clone()));
         let host = Host::watched_by(&watch);
         let usb = |own_name: &str| OutputDevice {
             name: "USB Audio".to_owned(),
@@ -475,7 +497,13 @@ mod tests {
             Ok(Some(listing))
         };
 
-        for outputs in [&["a", "b"][..], &["b"], &["b", "a"]] {
+        for outputs in [
+            &["a", "b"][..],
+            &["b"],
+            &["b", "a"],
+            &["a"],
+            &["a", "c", "b"],
+        ] {
             host.answers(listing(outputs));
         }
 
@@ -492,8 +520,11 @@ mod tests {
             [
                 vec!["USB Audio", "USB Audio (2)"],
                 vec!["USB Audio (2)"],
-                vec!["USB Audio (2)", "USB Audio"]
-            ]
+                vec!["USB Audio (2)", "USB Audio"],
+                vec!["USB Audio"],
+                vec!["USB Audio", "USB Audio (2)", "USB Audio (3)"],
+            ],
+            "only the first one is picked, so another device can have the number of the second one"
         );
         for state in &updates {
             assert_eq!(
@@ -504,6 +535,18 @@ mod tests {
         }
         let listed = watch.listed(&usb("b").id).device.unwrap();
         assert_eq!(listed.name, "USB Audio", "as the system has it");
+    }
+
+    #[test]
+    fn a_device_that_the_system_has_no_name_for_goes_by_its_id() {
+        let Setup { watch, updates } = setup();
+        let host = Host::watched_by(&watch);
+        let mut nameless = listing(&["Speakers"]);
+        nameless.devices.outputs[0].name = " ".to_owned();
+
+        host.answers(Ok(Some(nameless)));
+
+        assert_eq!(names(&updates), [[output("Speakers").id]]);
     }
 
     #[test]

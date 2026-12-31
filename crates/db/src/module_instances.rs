@@ -63,6 +63,16 @@ pub fn module_of(conn: &Connection, instance_id: &str) -> Result<Option<String>,
         .optional()?)
 }
 
+/// The layout and the settings of every instance of a module, in all layouts.
+pub fn settings_of(conn: &Connection, module_id: &str) -> Result<Vec<(String, String)>, Error> {
+    let mut statement =
+        conn.prepare("SELECT layout_id, settings_json FROM module_instances WHERE module_id = ?1")?;
+    let settings = statement
+        .query_map([module_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(settings)
+}
+
 /// Replaces every instance of a layout with `instances`. Run it inside a transaction, as
 /// the writer does, so readers never see the layout half replaced.
 pub fn replace(
@@ -192,6 +202,23 @@ mod tests {
         assert_eq!(layout_of(&conn, "deck-b").unwrap(), None);
         assert_eq!(module_of(&conn, "deck-a").unwrap().as_deref(), Some("deck"));
         assert_eq!(module_of(&conn, "deck-b").unwrap(), None);
+    }
+
+    #[test]
+    fn the_settings_of_a_module_come_from_every_layout() {
+        let (_dir, conn) = test_db();
+        for (layout_id, instance_id) in [("main", "deck-a"), ("other", "deck-b")] {
+            save_layout(&conn, layout_id);
+            let library = instance(&format!("library-{layout_id}"), "library");
+            replace(&conn, layout_id, &[instance(instance_id, "deck"), library]).unwrap();
+        }
+
+        let gain = r#"{"gain":1}"#;
+        assert_eq!(
+            settings_of(&conn, "deck").unwrap(),
+            [("main", gain), ("other", gain)].map(|(id, json)| (id.to_owned(), json.to_owned()))
+        );
+        assert_eq!(settings_of(&conn, "encoder").unwrap(), []);
     }
 
     #[test]

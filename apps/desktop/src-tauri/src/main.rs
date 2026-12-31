@@ -6,6 +6,7 @@ mod connections;
 mod deck;
 mod deck_interface;
 mod decks;
+mod device_picks;
 mod encoder_commands;
 mod encoder_configs;
 mod file_drop;
@@ -190,6 +191,7 @@ fn main() {
     let device_names = Arc::new(DeviceNames::open(
         Arc::clone(&db_writer),
         &streamline_db::open(&paths.db()).expect("the database opens"),
+        device_picks::picked(&layouts, &settings).as_ref(),
     ));
     let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
     let dialogs = Arc::new(Dialogs::new(Arc::clone(&store)));
@@ -243,13 +245,22 @@ fn main() {
         &health,
         Arc::clone(&device_names),
     );
+    let audio_engine = running_engine.as_deref().cloned();
     let device_watch = Arc::new(DeviceWatch::start(
         Backend::from_env().unwrap_or(Backend::Null),
         settings.audio_host().expect("the settings load"),
         Arc::clone(&store),
         device_names,
+        {
+            let (layouts, settings) = (layouts.clone(), Arc::clone(&settings));
+            let audio_engine = audio_engine.clone();
+            move || {
+                let mut picked = device_picks::picked(&layouts, &settings)?;
+                picked.extend(audio_engine.iter().flat_map(|it| it.devices_of_windows()));
+                Some(picked)
+            }
+        },
     ));
-    let audio_engine = running_engine.as_deref().cloned();
     stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
         audio::follow_outputs(
@@ -288,7 +299,8 @@ fn main() {
                 Arc::clone(&toasts),
                 ui_messages::language(),
                 move |module_id| named_modules.name(module_id),
-                move |window_id| named_outputs.device_name(window_id),
+                move |window_id| named_outputs.device_of(window_id),
+                runtime.handle().clone(),
             )),
         )
     });

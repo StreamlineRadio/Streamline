@@ -6,6 +6,7 @@ import {
 	readPickFailure,
 	type LocalOutputState
 } from './local-output-state';
+import { m } from './paraglide/messages.js';
 import { getLocale, overwriteGetLocale } from './paraglide/runtime.js';
 
 describe('readLocalOutputState', () => {
@@ -71,8 +72,12 @@ describe('outputTitle', () => {
 		expect(outputTitle({ ...open, status: 'missing' })).toBe('Headphones (ontbreekt)');
 	});
 
-	it('is empty without a device', () => {
-		expect(outputTitle(none)).toBe('');
+	it('says so without a device, in Dutch with the words of the list of devices', () => {
+		expect(outputTitle(none)).toBe('no device');
+
+		overwriteGetLocale(() => 'nl');
+		expect(outputTitle(none)).toBe('geen uitvoerapparaat');
+		expect(m.local_output_device_none().toLowerCase()).toBe(outputTitle(none));
 	});
 
 	it('is not known until the host says which device it is and what that is called', () => {

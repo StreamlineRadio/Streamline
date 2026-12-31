@@ -163,6 +163,7 @@ mod tests {
                 AudioHost::Auto,
                 Arc::new(Store::new(1)),
                 Arc::default(),
+                || None,
             )))
             .manage(toasts)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())

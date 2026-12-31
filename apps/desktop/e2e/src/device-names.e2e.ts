@@ -3,26 +3,31 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { readStats } from './health.ts';
 import { canRunSoundServer, SoundServer } from './sound-server.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
 /** How long the title bar waits for the device at most. */
 const TITLE_WAIT_MS = 1_000;
+/** How long the pointer rests on a title before all of it shows. */
+const TOOLTIP_WAIT_MS = 500;
 const USB_NODES = ['streamline-e2e-usb-a', 'streamline-e2e-usb-b'];
 const THIRD_USB_NODE = 'streamline-e2e-usb-c';
+const FOURTH_USB_NODE = 'streamline-e2e-usb-d';
 const LONG_NODE = 'streamline-e2e-monitor';
 const LONG_NAME =
 	'A very long name of a monitor with speakers, digital stereo over a very long cable';
 const NORMAL_WINDOW = { width: 1200, height: 640 };
 const SMALL_WINDOW = { width: 320, height: 240 };
-const KEYS = { end: '\uE010', up: '\uE013', right: '\uE014', escape: '\uE00C' };
+const MODULES = '[data-testid="menu-modules"]';
 const SETTINGS = '[data-testid="menu-settings"]';
 const CLOCK_ITEM = '[data-testid="menu-settings-audio-clock"]';
 
@@ -56,7 +61,9 @@ const MAIN = layout('main', 'Main', true, [
 	outputWindow('usb-b', USB_NODES[1], 460, 40),
 	outputWindow('booth', USB_NODES[1], 20, 220, { title: 'Booth' }),
 	outputWindow('narrow', USB_NODES[1], 460, 220, { width: 200 }),
-	outputWindow('folded', LONG_NODE, 680, 220, { width: 200, minimized: true })
+	outputWindow('folded', LONG_NODE, 680, 220, { width: 200, minimized: true }),
+	// In view when the app is as small as it can be.
+	outputWindow('corner', LONG_NODE, 110, 130, { width: 200, minimized: true })
 ]);
 const EVENING = layout('evening', 'Evening', false, [
 	outputWindow('evening-a', USB_NODES[0], 20, 40),
@@ -77,7 +84,8 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 	const rpc = (command: string, args: object) => app.inspect.call('rpc', { command, args });
 
 	const start = async (language: string) => {
-		const environment = { ...soundServer.appEnvironment, LANGUAGE: language };
+		const locale = language === 'nl' ? 'nl_NL.UTF-8' : 'en_US.UTF-8';
+		const environment = { ...soundServer.appEnvironment, LANGUAGE: language, LC_ALL: locale };
 		app = await startApp({ dataDir, environment });
 		await ignoreFocusLossOfTheSystem(app);
 		await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
@@ -176,7 +184,7 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 			return {
 				buttons: all.filter((button) => button !== title).map(placeOf),
 				title: placeOf(title),
-				isCut: title.scrollWidth > title.clientWidth,
+				isCut: title.firstElementChild.scrollWidth > title.firstElementChild.clientWidth,
 				width: moduleWindow.clientWidth
 			};`,
 			windowId
@@ -191,7 +199,7 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 				for (const moduleWindow of document.querySelectorAll('[data-window-id]')) {
 					const id = moduleWindow.dataset.windowId;
 					if (!openedAt.has(id)) openedAt.set(id, performance.now());
-					const title = moduleWindow.querySelector('[data-drag-handle] span');
+					const title = moduleWindow.querySelector('[data-title-text]');
 					if (!title || getComputedStyle(title).visibility === 'hidden') continue;
 					const titles = seen.get(id) ?? {};
 					titles[title.textContent] ??= performance.now() - openedAt.get(id);
@@ -270,6 +278,110 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 		assert.deepEqual(clocks.slice(2).sort(), [LONG_NAME, 'USB Audio', 'USB Audio (2)']);
 	});
 
+	/** The tooltip that shows now, with where it is and what else is there. */
+	const tooltip = () =>
+		app.ui.executeScript<{ text: string; edges: number[]; page: number[] } | null>(
+			`const tooltip = document.querySelector('[role="tooltip"]');
+			if (!tooltip || getComputedStyle(tooltip).visibility === 'hidden') return null;
+			const { left, top, right, bottom } = tooltip.getBoundingClientRect();
+			return {
+				text: tooltip.innerText,
+				edges: [left, top, right, bottom],
+				page: [innerWidth, innerHeight]
+			};`
+		);
+
+	/** Of every window and all that is in it, but the tooltip. */
+	const places = () =>
+		app.ui.executeScript<number[][]>(
+			`return [...document.querySelectorAll('[data-window-id], [data-window-id] *')]
+				.filter((element) => !element.closest('[role="tooltip"]'))
+				.map((element) => {
+					const { x, y, width, height } = element.getBoundingClientRect();
+					return [x, y, width, height];
+				});`
+		);
+
+	const pointAtTitle = async (windowId: string) => {
+		const at = await waitUntil(`the title of ${windowId} to be in view`, () =>
+			app.ui.executeScript<{ x: number; y: number } | null>(
+				`const title = document.querySelector('[data-window-id="' + arguments[0] + '"] [data-drag-handle]');
+				const { x, y, height } = title.getBoundingClientRect();
+				const at = { x: x + 20, y: y + height / 2 };
+				return title.contains(document.elementFromPoint(at.x, at.y)) ? at : null;`,
+				windowId
+			)
+		);
+		await app.ui.movePointer(at);
+	};
+
+	const pointAtNothing = async () => {
+		await app.ui.movePointer({ x: 5, y: 5 });
+		await waitUntil('the tooltip to go', async () => (await tooltip()) === null);
+	};
+
+	it('show in full when the user points at a title that is cut, and nothing moves for it', async () => {
+		await pick('narrow', LONG_NODE);
+		await waitForTitle('narrow', `Local Output: ${LONG_NAME}`);
+		await pointAtNothing();
+		for (const [windowId, { width, height }] of [
+			['narrow', NORMAL_WINDOW],
+			['folded', NORMAL_WINDOW],
+			['corner', SMALL_WINDOW]
+		] as const) {
+			await app.ui.resizeWindow(width, height);
+			await waitUntil('the size of the page', () =>
+				app.ui.executeScript<boolean>(`return innerWidth === arguments[0];`, width)
+			);
+			await pointAtTitle(windowId);
+
+			const shown = await waitUntil(`all of the title of ${windowId}`, tooltip);
+
+			assert.match(shown.text, new RegExp(`^Local Output: ${LONG_NAME}\\s`));
+			const [left, top, right, bottom] = shown.edges;
+			assert.ok(left >= 0 && top >= 0, JSON.stringify(shown));
+			assert.ok(right <= shown.page[0] && bottom <= shown.page[1], JSON.stringify(shown));
+			const withTooltip = await places();
+			await pointAtNothing();
+			assert.deepEqual(await places(), withTooltip);
+		}
+		await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
+	});
+
+	it('show in full for the keyboard too, until Escape', async () => {
+		const focused = '[data-window-id="folded"] [data-drag-handle]';
+		// Nothing matches `:focus-visible` here: the app starts behind the other windows of the system.
+		await app.ui.executeScript(
+			`const title = document.querySelector(arguments[0]);
+			title.matches = (selector) =>
+				selector === ':focus-visible' || Element.prototype.matches.call(title, selector);
+			title.closest('[data-window-id]').querySelector('button[title="Restore"]').focus();
+			return null;`,
+			focused
+		);
+		await app.ui.press(KEYS.shift, KEYS.tab);
+		assert.ok(await hasFocus(focused));
+
+		const shown = await waitUntil('all of the title', tooltip);
+		assert.match(shown.text, new RegExp(LONG_NAME));
+		await app.ui.typeInFocused(KEYS.escape);
+
+		await waitUntil('the tooltip to go', async () => (await tooltip()) === null);
+		assert.ok(await hasFocus(focused));
+	});
+
+	it('show no more than the title when all of that fits', async () => {
+		await pointAtTitle('booth');
+		await setTimeout(TOOLTIP_WAIT_MS * 2);
+
+		assert.equal(await tooltip(), null);
+		const hint = await app.ui.executeScript<string>(
+			`return document.querySelector('[data-window-id="booth"] [data-drag-handle]').title;`
+		);
+		assert.equal(hint, 'Double-click or press Enter to rename');
+		await pointAtNothing();
+	});
+
 	it('are in the question before their window closes', async () => {
 		const windowId = windowOn(plain);
 		await app.ui.click(`[data-window-id="${windowId}"] button[title="Close window"]`);
@@ -345,6 +457,39 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 		assert.ok(seen['Local Output'] > TITLE_WAIT_MS * 0.8, JSON.stringify(seen));
 	});
 
+	it('say nothing of a device in a new window before that has one, or has to wait for a pick', async () => {
+		const windowIds = () =>
+			app.ui.executeScript<string[]>(
+				`return [...document.querySelectorAll('[data-window-id]')].map((it) => it.dataset.windowId);`
+			);
+		const before = await windowIds();
+		await recordTitles();
+		await app.ui.click(MODULES);
+		await waitUntil('the Modules menu', () => hasFocus('[role="menu"]'));
+		await app.ui.typeInFocused(KEYS.enter);
+		await waitUntil('the modules', () => hasFocus('[data-level="sub"]'));
+		// Local Output is the last one.
+		await app.ui.typeInFocused(KEYS.end);
+		await app.ui.typeInFocused(KEYS.enter);
+		const id = await waitUntil('the new window', async () =>
+			(await windowIds()).find((windowId) => !before.includes(windowId))
+		);
+
+		await waitForTitle(id, 'Local Output: no device');
+		assert.deepEqual(Object.keys(await seenTitles(id)), ['Local Output: no device']);
+		assert.equal((await listedNames(id)).get(''), 'No output device');
+
+		await pick(id, USB_NODES[0]);
+		await waitForTitle(id, `Local Output: ${nameOf(USB_NODES[0])}`);
+		assert.deepEqual(Object.keys(await seenTitles(id)), [
+			'Local Output: no device',
+			`Local Output: ${nameOf(USB_NODES[0])}`
+		]);
+		await rpc('layout_remove_instance', { instanceId: id });
+		await app.ui.reload();
+		await ignoreFocusLossOfTheSystem(app);
+	});
+
 	it('keep their number while one is unplugged, over a restart and when it is back', async () => {
 		await soundServer.remove(plain);
 		await waitForToast('USB Audio is gone, so nothing plays on it.');
@@ -367,9 +512,29 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 		});
 	});
 
+	it('leave their number to the next one when they are gone and picked nowhere', async () => {
+		await soundServer.remove(THIRD_USB_NODE);
+		await waitUntil(
+			'the third one to go',
+			async () => !(await listedNames('booth')).has(deviceId(THIRD_USB_NODE))
+		);
+
+		await soundServer.addOutput(FOURTH_USB_NODE, 'USB Audio');
+		await waitUntil('the fourth one', async () => {
+			const listed = await listedNames('booth');
+			return listed.get(deviceId(FOURTH_USB_NODE)) === 'USB Audio (3)';
+		});
+
+		await soundServer.addOutput(THIRD_USB_NODE, 'USB Audio');
+		await waitUntil('the third one again', async () => {
+			const listed = await listedNames('booth');
+			return listed.get(deviceId(THIRD_USB_NODE)) === 'USB Audio (4)';
+		});
+	});
+
 	it('play by their id, whatever their number is', async () => {
 		await pick('narrow', THIRD_USB_NODE);
-		await waitForTitle('narrow', 'Local Output: USB Audio (3)');
+		await waitForTitle('narrow', 'Local Output: USB Audio (4)');
 
 		await waitUntil('its device to be open', async () => {
 			const { outputDevices } = (await readStats(app.inspect)).engine;

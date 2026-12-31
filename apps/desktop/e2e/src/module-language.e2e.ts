@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packBackgroundModule } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
-const SHELL_TIMEOUT_MS = 30_000;
 const MODULE = 'test.language';
 const ENGLISH = { added: '{count} jingles added to {folder}', onlyInEnglish: 'Drop songs here' };
 const DUTCH = { added: '{count} jingles toegevoegd aan {folder}' };
@@ -92,7 +92,7 @@ for (const { language, variables, texts } of RUNS) {
 			const shown = await waitUntil(
 				'the module',
 				() => run<Record<string, string[]> | null>('return window.shown ?? null;'),
-				SHELL_TIMEOUT_MS
+				COMPILE_TIMEOUT_MS
 			);
 
 			const around = await run<string>('return document.documentElement.lang;');

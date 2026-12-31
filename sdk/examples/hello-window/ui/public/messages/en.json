@@ -1,0 +1,14 @@
+{
+	"empty": "Empty deck",
+	"noDecks": "There is no deck.",
+	"play": "Play",
+	"pause": "Pause",
+	"jump": "Go to a position",
+	"position": "Position",
+	"go": "Go",
+	"eject": "Take the song out",
+	"ejectQuestion": "Take \"{song}\" out of the deck?",
+	"cancel": "Cancel",
+	"refused": "The deck can't do that now.",
+	"level": "Level"
+}

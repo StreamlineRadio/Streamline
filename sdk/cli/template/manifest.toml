@@ -1,0 +1,10 @@
+id = "com.example.my-plugin"
+name = "My plugin"
+version = "0.1.0"
+author = "Example"
+hostApi = "^1.1.0"
+kind = "window"
+implements = ["com.example:my-plugin-counter@1"]
+
+[ui]
+defaultSize = { width = 360, height = 240 }

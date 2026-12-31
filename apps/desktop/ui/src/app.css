@@ -6,6 +6,13 @@
 @source '../../../../modules/local-output/src';
 @source '../../../../modules/library/src';
 
+/* For a module window near its smallest size, where buttons below each other leave no room for a text. */
+@custom-variant cramped {
+	@container (max-width: 19rem) and (max-height: 9.5rem) {
+		@slot;
+	}
+}
+
 @layer base {
 	body {
 		@apply select-none;
@@ -63,6 +70,7 @@
 		[data-folder-tree],
 		[data-encoder-list],
 		[data-dialog-body],
+		[data-place-of-page],
 		[data-local-output],
 		[data-module-toasts] [role='presentation']
 	) {

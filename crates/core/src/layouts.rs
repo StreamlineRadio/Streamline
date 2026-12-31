@@ -580,6 +580,21 @@ impl Layouts {
         Some(changed)
     }
 
+    /// Takes the settings off every window of the module in the active layout, as the database has
+    /// already done for all layouts.
+    pub fn forget_settings(&self, module_id: &str) {
+        let instances = self.active().map(|active| active.instances);
+        for instance in instances.unwrap_or_default() {
+            if instance.module_id == module_id {
+                let patch = InstancePatch {
+                    settings_json: Some("{}".to_owned()),
+                    ..InstancePatch::default()
+                };
+                self.update_instance(&instance.id, patch);
+            }
+        }
+    }
+
     /// The layout as pretty-printed JSON, including its module windows.
     pub fn export(&self, id: &str) -> Result<String, LayoutError> {
         let layout = self
@@ -1009,6 +1024,26 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_settings_of_a_module_that_is_forgotten_do_not_come_back_with_the_next_change() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::ZERO);
+        let mut two = layout("main", true);
+        two.instances[0].settings_json = r#"{"deck":1}"#.to_owned();
+        two.instances.push(ModuleInstance {
+            settings_json: r#"{"text":"Mine"}"#.to_owned(),
+            ..instance("jingles-1", "com.alice.jingles", "")
+        });
+        layouts.save(two).unwrap();
+
+        layouts.forget_settings("com.alice.jingles");
+        layouts.flush();
+
+        let settings = |id| fixture.stored_instance("main", id).unwrap().settings_json;
+        assert_eq!(settings("jingles-1"), "{}");
+        assert_eq!(settings("main-deck"), r#"{"deck":1}"#);
     }
 
     #[test]

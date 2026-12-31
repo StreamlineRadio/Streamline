@@ -7,28 +7,48 @@ use std::path::Path;
 use streamline_plugin_api::{InterfaceId, InvalidInterfaceId, ModuleId};
 
 macro_rules! template {
-    ($($path:literal,)*) => {
-        [$(($path, include_str!(concat!("../template/", $path))),)*]
+    ($folder:literal, [$($path:literal,)*]) => {
+        [$(($path, include_str!(concat!("../", $folder, "/", $path))),)*]
     };
 }
 
 /// The files of `template/`. That is a plugin in itself, so everything that checks this repository
 /// checks it too. `words` in `new` are what is different in another one.
-const TEMPLATE: [(&str, &str); 13] = template![
-    ".gitignore",
-    "Cargo.toml",
-    "README.md",
-    "interfaces/counter.wit",
-    "manifest.toml",
-    "src/lib.rs",
-    "ui/package.json",
-    "ui/public/messages/en.json",
-    "ui/src/App.svelte",
-    "ui/src/index.ts",
-    "ui/src/style.css",
-    "ui/tsconfig.json",
-    "ui/vite.config.ts",
-];
+const TEMPLATE: [(&str, &str); 13] = template!(
+    "template",
+    [
+        ".gitignore",
+        "Cargo.toml",
+        "README.md",
+        "interfaces/counter.wit",
+        "manifest.toml",
+        "src/lib.rs",
+        "ui/package.json",
+        "ui/public/messages/en.json",
+        "ui/src/App.svelte",
+        "ui/src/index.ts",
+        "ui/src/style.css",
+        "ui/tsconfig.json",
+        "ui/vite.config.ts",
+    ]
+);
+
+/// The files of `template-page/`, a plugin that is only a page. It is one in itself too.
+const PAGE_TEMPLATE: [(&str, &str); 10] = template!(
+    "template-page",
+    [
+        ".gitignore",
+        "README.md",
+        "manifest.toml",
+        "ui/package.json",
+        "ui/public/messages/en.json",
+        "ui/src/App.svelte",
+        "ui/src/index.ts",
+        "ui/src/style.css",
+        "ui/tsconfig.json",
+        "ui/vite.config.ts",
+    ]
+);
 
 /// The words of WIT and Rust. In the template the publisher is a name on its own in both languages. The
 /// name of the plugin always has something behind it there, so that can be any word.
@@ -55,7 +75,7 @@ strip = true
 [workspace]
 "#;
 
-pub fn new(module_id: &str) -> Result<String, String> {
+pub fn new(module_id: &str, page_only: bool) -> Result<String, String> {
     let module_id: ModuleId = module_id.parse().map_err(|err| format!("{err}"))?;
     if module_id.is_reserved() {
         return Err(format!(
@@ -65,20 +85,9 @@ pub fn new(module_id: &str) -> Result<String, String> {
     }
     let maker = module_id.maker();
     let name = &module_id.as_str()[maker.len() + 1..];
-    let interface = format!("{maker}:{name}-counter@1");
-    interface
-        .parse::<InterfaceId>()
-        .map_err(|err: InvalidInterfaceId| {
-            format!(
-                "no new plugin can be made for {module_id}, because of the interface in it: {err}"
-            )
-        })?;
     let maker_in_wit = maker.replace('.', "-");
-    if KEYWORDS.split(' ').any(|word| word == maker_in_wit) {
-        return Err(format!(
-            "no new plugin can be made for {module_id}, because `{maker_in_wit}` is a word of Rust or WIT, \
-             the languages of its logic. Put something in front, such as com.{module_id}"
-        ));
+    if !page_only {
+        check_names_of_logic(&module_id, name, &maker_in_wit)?;
     }
     // Nothing is on crates.io or npm yet, so a plugin uses what this program was built next to.
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -112,7 +121,12 @@ pub fn new(module_id: &str) -> Result<String, String> {
         ),
         _ => format!("can't make the folder {name}: {err}"),
     })?;
-    for (file, text) in TEMPLATE {
+    let template = if page_only {
+        &PAGE_TEMPLATE[..]
+    } else {
+        &TEMPLATE[..]
+    };
+    for (file, text) in template {
         let mut text = fill_in(text, &words);
         if let Some(end) = text.find(IN_THE_WORKSPACE) {
             text.replace_range(end.., ON_ITS_OWN);
@@ -125,6 +139,28 @@ pub fn new(module_id: &str) -> Result<String, String> {
     Ok(format!(
         "Made a plugin in {name}/. To pack it:\n\n  cd {name}\n  streamline-plugin pack\n"
     ))
+}
+
+/// The template with logic has an interface with the id in its name, in WIT and in Rust.
+fn check_names_of_logic(
+    module_id: &ModuleId,
+    name: &str,
+    maker_in_wit: &str,
+) -> Result<(), String> {
+    format!("{}:{name}-counter@1", module_id.maker())
+        .parse::<InterfaceId>()
+        .map_err(|err: InvalidInterfaceId| {
+            format!(
+                "no new plugin can be made for {module_id}, because of the interface in it: {err}"
+            )
+        })?;
+    if KEYWORDS.split(' ').any(|word| word == maker_in_wit) {
+        return Err(format!(
+            "no new plugin can be made for {module_id}, because `{maker_in_wit}` is a word of Rust or WIT, \
+             the languages of its logic. Put something in front, such as com.{module_id}"
+        ));
+    }
+    Ok(())
 }
 
 /// `jingle-box` is "Jingle box".

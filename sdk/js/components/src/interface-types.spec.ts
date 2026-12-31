@@ -3,6 +3,8 @@ import {
 	followState,
 	type DeckState,
 	type HostApi,
+	type InterfaceName,
+	type KnownName,
 	type LibraryListsChanged,
 	type LibraryPage,
 	type LibraryState,
@@ -261,5 +263,33 @@ describe('followState', () => {
 			const show: Listener<Partial<Queue>> = () => {};
 			followState(hostApi, later, show);
 		});
+	});
+});
+
+/** The form of `docs/plugins/js-sdk.md` for a generic function of an author. */
+describe('a helper of an author that takes the name of an interface', () => {
+	function followCount<Name extends InterfaceName>(
+		hostApi: HostApi,
+		interfaceName: KnownName<Name>,
+		show: (count: number) => void
+	) {
+		return followState<Name>(hostApi, interfaceName, (states) => show(states.size));
+	}
+
+	it('takes the names that hostApi takes, and no other', () => {
+		inAPage((hostApi) => {
+			followCount(hostApi, DECK, () => {});
+			followCount(hostApi, PLAYLIST, () => {});
+			// @ts-expect-error it is `streamline:deck@1`
+			followCount(hostApi, NOT_THERE, () => {});
+		});
+	});
+
+	it('can not take the name as a plain `Name`', () => {
+		function plain<Name extends InterfaceName>(hostApi: HostApi, interfaceName: Name) {
+			// @ts-expect-error it has to be a `KnownName<Name>`
+			return followState<Name>(hostApi, interfaceName, () => {});
+		}
+		void plain;
 	});
 });

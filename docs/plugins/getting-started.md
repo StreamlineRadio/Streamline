@@ -15,7 +15,7 @@ cd ..
 rustup target add wasm32-wasip2
 ```
 
-The last line is for the logic of your plugin, which is WebAssembly. Run it outside of the clone, because the clone has its own version of Rust. When you update the clone, repeat the third and the fourth line.
+The last line is for the logic of your plugin, which is WebAssembly. [A plugin that is only a page](#a-plugin-that-is-only-a-page) has none. Run it outside of the clone, because the clone has its own version of Rust. When you update the clone, repeat the third and the fourth line.
 
 Keep the clone where it is. A new plugin uses the toolkits in it by their path.
 
@@ -45,7 +45,17 @@ The texts are only in English. For another language, copy `en.json` to a file su
 
 There is no licence in it. Choose one before you share the plugin.
 
-`sdk/examples` has three more plugins to look at. `hello-window` controls the decks from its window. `hello-module` and `song-list` have no window: the first one counts songs, and the second one reads and writes files.
+`sdk/examples` has four more plugins to look at. `hello-window` controls the decks from its window, and `now-playing` shows the song that can be heard now without any logic of its own. `hello-module` and `song-list` have no window: the first one counts songs, and the second one reads and writes files.
+
+### A plugin that is only a page
+
+Does your plugin do everything in its window? Then it needs no logic, and no interface of its own:
+
+```bash
+streamline-plugin new com.alice.jingles --page-only
+```
+
+It has a window with a button that counts in the page itself. There is no `Cargo.toml`, `src/` or `interfaces/`, and `pack` doesn't need Rust for it. The count is gone when the window closes.
 
 ## Building and packing
 

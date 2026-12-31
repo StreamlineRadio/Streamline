@@ -1,22 +1,31 @@
 <script lang="ts">
+	import { faPlus } from '@fortawesome/free-solid-svg-icons';
 	import { m } from '../paraglide/messages.js';
+	import type { AddableModule } from '../modules/addable-modules';
 	import { commands, type AudioHost } from './bindings';
 	import MenuBar, { type Menu } from './MenuBar.svelte';
 
 	let {
 		audioHost,
 		snapWindows,
+		askBeforeClosing,
 		dmabufRenderer,
 		version,
+		modules,
 		onbringwindowsintoview,
-		onopenplugins
+		onopenplugins,
+		onaddmodule
 	}: {
 		audioHost: AudioHost;
 		snapWindows: boolean;
+		askBeforeClosing: boolean;
 		dmabufRenderer: boolean;
 		version: string;
+		/** The modules the user can add a window of. */
+		modules: AddableModule[];
 		onbringwindowsintoview: () => void;
 		onopenplugins: () => void;
+		onaddmodule: (module: AddableModule) => void;
 	} = $props();
 
 	const hostLabels: Record<AudioHost, () => string> = {
@@ -76,6 +85,12 @@
 		commands
 			.settingsSet('ui.snapWindows', !snapWindows)
 			.catch((err) => console.warn('cannot save the snap setting', err));
+	}
+
+	function chooseAskBeforeClosing() {
+		commands
+			.settingsSet('ui.askBeforeClosingWindow', !askBeforeClosing)
+			.catch((err) => console.warn('cannot save the setting of the close question', err));
 	}
 
 	// Until the Settings window has an Audio section, and a page for the plugins (#314). Where there is
@@ -142,10 +157,36 @@
 					onchoose: chooseSnapWindows
 				},
 				{
+					id: 'ask-before-closing-window',
+					label: m.ask_before_closing_window(),
+					kind: 'check',
+					checked: askBeforeClosing,
+					onchoose: chooseAskBeforeClosing
+				},
+				{
 					id: 'bring-windows-into-view',
 					label: m.bring_windows_into_view(),
 					apart: true,
 					onchoose: onbringwindowsintoview
+				}
+			]
+		},
+		{
+			id: 'modules',
+			label: m.menu_modules(),
+			entries: [
+				{
+					id: 'add-window',
+					label: m.menu_add_window(),
+					entries:
+						modules.length > 0
+							? modules.map((module) => ({
+									id: module.id,
+									label: module.name,
+									icon: faPlus,
+									onchoose: () => onaddmodule(module)
+								}))
+							: [{ id: 'none', label: m.no_modules_to_add(), kind: 'info' }]
 				}
 			]
 		},

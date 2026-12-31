@@ -1,3 +1,4 @@
+import { Modal } from '@streamline/components';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -56,5 +57,20 @@ describe('PageDialog', () => {
 		inDialog.close();
 
 		expect(onclose).toHaveBeenCalledOnce();
+	});
+
+	it('puts no question over a dialog that covers it, when its page asks to close then', async () => {
+		render(Modal, {
+			title: 'Quit',
+			onClose: vi.fn(),
+			children: createRawSnippet(() => ({ render: () => '<button>Cancel</button>' }))
+		});
+		inDialog.setUnsaved(true);
+
+		inDialog.close();
+		await settled();
+
+		expect(screen.queryByRole('dialog', { name: 'Not everything is saved' })).toBeNull();
+		expect(onclose).not.toHaveBeenCalled();
 	});
 });

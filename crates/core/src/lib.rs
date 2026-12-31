@@ -22,3 +22,4 @@ pub mod single_instance;
 pub mod store;
 pub mod toasts;
 pub mod window_defaults;
+pub mod window_place;

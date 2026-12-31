@@ -9,7 +9,7 @@ import type {
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
 import { connectHostApi } from './host-api';
-import type { PageMessage } from './page-message';
+import { ARE_YOU_THERE, type PageMessage } from './page-message';
 import { loadTexts } from './texts';
 
 export interface ModulePage {
@@ -44,6 +44,15 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	captureAppKeys();
 	refuseFileDrags();
 	refuseOtherDrags();
+	window.addEventListener(
+		'message',
+		(event) => {
+			if (event.source !== host || event.data !== ARE_YOU_THERE) return;
+			event.stopImmediatePropagation();
+			tell('here');
+		},
+		{ capture: true }
+	);
 	window.addEventListener('focus', () => tell('focused'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	window.addEventListener('pointerdown', () => tell('pressed'), { capture: true });
@@ -56,9 +65,12 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	);
 	tell('opened', [portOfHost]);
 	try {
+		// First, so that no message is on its way when the module hangs from the start. WebKit can
+		// crash on one, and then the page of the app is gone too (ADR 0005).
+		const api = await hostApi;
 		const { mount } = await importModule(entryUrl);
 		if (!mount) throw new Error(`${entry} doesn't export mount(element, hostApi)`);
-		await mount(document.querySelector<HTMLElement>('#module')!, await hostApi);
+		await mount(document.querySelector<HTMLElement>('#module')!, api);
 		tell('loaded');
 	} catch (err) {
 		console.error('the module does not load', err);

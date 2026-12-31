@@ -14,7 +14,7 @@ use streamline_core::settings::{SettingKey, Settings};
 use streamline_core::toasts::{Toast, Toasts};
 use tauri::State;
 
-use crate::encoder_configs::EncoderConfigs;
+use crate::encoder_configs::{EncoderConfigs, RunConfig};
 use crate::server_question::{PasswordMove, ServerQuestions};
 
 /// Stores the password of a saved encoder, which goes to `server` and to no other one. On
@@ -187,16 +187,18 @@ pub async fn secret_delete(
     blocking(move || secrets.delete(&password_ref(&encoder_id))).await
 }
 
-/// The ref for the password of an encoder that is saved. Without one, deleting the encoder would
-/// never remove the password.
+/// The ref for the password of an encoder that is saved and streams. Without one, deleting the
+/// encoder would never remove the password.
 fn ref_of_saved(configs: &EncoderConfigs, encoder_id: &str) -> Result<String, SecretError> {
-    if let Err(err) = configs.get(encoder_id) {
-        tracing::warn!(?err, "a password came in for an encoder that isn't there");
-        return Err(SecretError::Invalid(
-            "no encoder is saved under this id".to_owned(),
-        ));
+    match configs.get(encoder_id) {
+        Ok(RunConfig::Stream(_)) => Ok(password_ref(encoder_id)),
+        other => {
+            tracing::warn!(?other, "a password came in for an encoder that has none");
+            Err(SecretError::Invalid(
+                "no encoder that streams is saved under this id".to_owned(),
+            ))
+        }
     }
-    Ok(password_ref(encoder_id))
 }
 
 /// The keychain may wait on its unlock prompt, and storing waits for the DB writer.

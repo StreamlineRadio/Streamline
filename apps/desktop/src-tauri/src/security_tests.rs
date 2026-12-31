@@ -113,6 +113,7 @@ fn a_pop_out_calls_only_the_commands_of_the_module_host() {
         "module_may_drag_songs",
         "module_drag_input",
         "module_load_again",
+        "module_opening",
         "store_ack",
         "store_subscribe",
     ];
@@ -124,6 +125,7 @@ fn a_pop_out_calls_only_the_commands_of_the_module_host() {
     .flat_map(commands_in);
     let app = app();
     app.manage(StoreSubscriptions::default());
+    app.manage(crate::page_watch::OpeningWindows::default());
     let pop_out = WebviewWindowBuilder::new(&app, "module-wall-1", Default::default())
         .build()
         .expect("mock webview builds");
@@ -182,9 +184,11 @@ fn main_window_reaches_the_library() {
         "library_stop_import",
         "library_entry_ids",
         "library_move",
+        "library_move_by_keys",
         "library_sort",
         "library_shuffle",
         "library_undo_sort",
+        "library_undo_songs",
         "library_remove",
         "library_check_add",
         "library_add_to",

@@ -70,7 +70,8 @@ export class DialogLayer {
 		const below = this.#of(windowId)
 			.filter((candidate) => candidate.id < id)
 			.at(-1);
-		const under = below ? this.rectOf(below) : this.#windowOf(windowId);
+		const owner = this.#windowOf(windowId);
+		const under = below ? this.rectOf(below) : owner && this.#model.rectOf(owner);
 		if (!under) return undefined;
 		const { x, y } = moveInside(
 			{

@@ -331,7 +331,7 @@ fn merge_target(
 }
 
 /// Whether `folder_id` is somewhere below `outer_id`.
-fn is_inside(conn: &Connection, folder_id: &str, outer_id: &str) -> Result<bool, Error> {
+pub(crate) fn is_inside(conn: &Connection, folder_id: &str, outer_id: &str) -> Result<bool, Error> {
     let mut parent_id = existing(conn, folder_id)?.parent_id;
     while let Some(id) = parent_id {
         if id == outer_id {
@@ -360,6 +360,7 @@ fn merge(conn: &Connection, source: Folder, target_id: &str) -> Result<MergedFol
         .zip(new_ids)
         .map(|(before, after)| MovedEntry { before, after })
         .collect();
+    merged_adds::follow_merge(conn, &entries)?;
     let mut subfolders = Vec::new();
     for subfolder_id in folders::level_ids(conn, Some(source_id))? {
         let subfolder = existing(conn, &subfolder_id)?;

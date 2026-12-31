@@ -200,7 +200,8 @@ impl Wasi {
         deadline: Deadline,
     ) -> Result<(Socket, OpenPlace), HttpError> {
         let server = outgoing.server();
-        let place = self.open_place().await.ok_or_else(|| {
+        let place = timeout_at(deadline.end, self.open_place()).await;
+        let place = place.ok().flatten().ok_or_else(|| {
             let reason = format!(
                 "can't connect to {server}, because too many files and connections are open"
             );
@@ -416,8 +417,10 @@ fn text(bytes: &[u8]) -> String {
 mod tests {
     use rustix::net::{AddressFamily, SocketType, bind, getsockname, listen, socket};
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     use super::*;
+    use crate::wasi::{Closing, OPEN_OF_ONE_PLUGIN};
 
     /// As a server whose first address is one of IPv6, on a network where that goes nowhere.
     #[tokio::test]
@@ -442,5 +445,32 @@ mod tests {
         let failed = connect_to_one(&[silent_address; 2], "a", deadline()).await;
         let failed = failed.unwrap_err();
         assert_eq!(failed.reason, "connecting to a took longer than 600ms");
+    }
+
+    /// One of them is of a file that hangs while it closes.
+    #[tokio::test]
+    async fn the_wait_for_a_place_is_in_the_time_of_a_request() {
+        let mut wasi = Wasi::of_a_test();
+        let places = Arc::clone(&wasi.calls.open);
+        let all = u32::try_from(OPEN_OF_ONE_PLUGIN).unwrap();
+        let _all_places = places.try_acquire_many(all).unwrap();
+        let (_hangs, closed) = watch::channel(());
+        let file = Closing::new("/dead/a.txt".into(), closed);
+        wasi.closing.push(file);
+        let request = Request {
+            method: "GET".to_owned(),
+            url: "http://127.0.0.1:1".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout: 100,
+        };
+
+        let started = Instant::now();
+        let refused = wasi.send(request).await.err().unwrap();
+        let took = started.elapsed();
+        assert!(matches!(refused.kind, ErrorKind::NoRoom), "{refused:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // Whoever deletes the file still waits for it.
+        assert_eq!(wasi.closing.len(), 1);
     }
 }

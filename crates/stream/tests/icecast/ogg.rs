@@ -264,8 +264,24 @@ fn tone(samples: &[f32]) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// How many packets of audio a stream has. One ends at every segment that isn't full.
+fn audio_packets(stream: &[Page<'_>]) -> usize {
+    stream
+        .iter()
+        .filter(|page| page.granule > 0)
+        .flat_map(|page| &page.bytes[27..27 + usize::from(page.bytes[26])])
+        .filter(|&&length| length < 255)
+        .count()
+}
+
 /// Checks that a listener hears the tone all the way, also from one stream to the next.
 pub fn assert_plays_on(streams: &[Vec<Page<'_>>]) {
+    let streams = match streams {
+        // Vorbis makes no sound of a packet without the one before it. So a listener that joins at
+        // the last packet of a stream hears nothing of that stream.
+        [first, rest @ ..] if audio_packets(first) < 2 => rest,
+        _ => streams,
+    };
     let samples: Vec<f32> = streams.iter().flat_map(|stream| play(stream)).collect();
     // The decoder is still settling in the first tenth of a second.
     let heard = &tone(&samples)[1..];

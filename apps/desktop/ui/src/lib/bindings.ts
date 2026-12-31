@@ -105,9 +105,9 @@ export const commands = {
 	/**
 	 * Saves the layout and replaces its module windows, and its routing when there is one in
 	 * `layout`. An active layout becomes the active one.
-	 * The modules and the decks follow the layout that is active then, also after a failed save, which
-	 * can leave either layout active. A save that has another layout take over, or the active one close,
-	 * asks like `layout_switch`, and answers `false` when nothing was saved.
+	 * The modules and the decks follow the layout that is active then. After a failed save that is the
+	 * one from before. A save that has another layout take over, or the active one close, asks like
+	 * `layout_switch`, and answers `false` when nothing was saved.
 	 */
 	layoutSave: (layout: LayoutToSave_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("layout_save", { layout }, options),
 	/**
@@ -134,8 +134,8 @@ export const commands = {
 	layoutRenameInstance: (instanceId: string, title: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("layout_rename_instance", { instanceId, title }, options),
 	/**
 	 * Changes one module window, such as its position, size or settings, which the module in it hears of.
-	 * The database follows once nothing has changed for half a second, and at once for a window of a layout
-	 * that isn't the active one: the page still shows those while a switch is under way.
+	 * The database follows once nothing has changed for half a second. It can be a window of the layout
+	 * that was active before too: the page still shows those while a switch is under way.
 	 */
 	layoutUpdateInstance: (instanceId: string, patch: InstancePatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<void>("layout_update_instance", { instanceId, patch }, options),
 	/** The layout as JSON text, to write to a file. */

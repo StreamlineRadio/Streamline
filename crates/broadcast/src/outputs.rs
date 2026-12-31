@@ -20,6 +20,7 @@
 //! the devices open again, on the thread of their host. The windows keep their device meanwhile, and the
 //! old stream plays until the new one is there.
 
+use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -150,10 +151,10 @@ pub struct Outputs {
     engine: EngineOutputs,
     store: Arc<Store>,
     toasts: WindowToasts,
-    /// Held while a choice goes into the settings. The locks go in this order: `keeping`, `desk`,
-    /// `clock_picker`. The layouts have a lock too: that goes under `keeping`, and never together with
-    /// `desk`, in either order.
-    keeping: Mutex<()>,
+    /// The number of the last choice that went into the settings, for each window and setting. Held while
+    /// one does. The locks go in this order: `keeping`, `desk`, `clock_picker`. The layouts have a lock
+    /// too: that goes under `keeping`, and never together with `desk`, in either order.
+    keeping: Mutex<HashMap<(String, &'static str), u64>>,
     /// Never held while something waits for an audio host or for the engine: runtime workers take it.
     desk: Mutex<Desk>,
     clock_picker: Arc<Mutex<ClockPicker>>,
@@ -185,7 +186,8 @@ struct Desk {
     reopening: Vec<Reopening>,
     /// The lanes that have a thread.
     lanes_at_work: Vec<Lane>,
-    search_count: u64,
+    /// Numbers the searches, and what the user chooses in the windows.
+    count: u64,
 }
 
 struct Window {
@@ -320,7 +322,7 @@ impl Outputs {
                 closing: Vec::new(),
                 reopening: Vec::new(),
                 lanes_at_work: Vec::new(),
-                search_count: 0,
+                count: 0,
             }),
             clock_picker: Arc::new(Mutex::new(clock_picker)),
             lane_ended: Condvar::new(),
@@ -350,7 +352,7 @@ impl Outputs {
                 }
             }
         }
-        drop(before);
+        before.into_iter().for_each(Window::close);
         for index in added {
             let device_id = self.device_to_open(desk, index);
             let window = &desk.windows[index];
@@ -785,8 +787,9 @@ impl Outputs {
 
     /// Plays the window on the device with this id, which names its own host. `store` keeps the pick.
     /// When the device doesn't open, the window plays on where it did. It waits for the host of the
-    /// device and for no other, and no longer than until the window has another pick, another host or
-    /// is gone: then the pick is off, and `store` is not called.
+    /// device and for no other, and no longer than until the window has another pick or another host:
+    /// then the pick is off, and `store` is not called. Nor does it wait once the window is gone, but
+    /// then the pick is kept for when that comes back.
     pub fn pick(
         self: &Arc<Self>,
         window_id: &str,
@@ -799,12 +802,13 @@ impl Outputs {
             });
         }
         let (answer, answers) = mpsc::sync_channel(1);
-        {
+        let number = {
             let desk = &mut *self.lock();
             if desk.has_stopped {
                 return Err(OutputError::NoEngine);
             }
             let index = desk.index_of(window_id)?;
+            let number = desk.next_number();
             let pick = Pick {
                 device_id: device_id.to_owned(),
                 answer,
@@ -812,17 +816,13 @@ impl Outputs {
             };
             self.play_in(desk, index, Some(device_id.to_owned()), Reason::Pick(pick));
             self.settle(desk);
-        }
+            number
+        };
         let Ok(answer) = answers.recv() else {
             return Ok(());
         };
         answer?;
-        // Two picks in one window can both have opened by now, and then the last one is kept.
-        let _keeping = lock(&self.keeping);
-        let picked = self.of_window(window_id, |window| window.picked.clone());
-        if picked.flatten().as_deref() == Some(device_id) {
-            store();
-        }
+        self.keep(window_id, OutputSettings::DEVICE_ID, number, store);
         Ok(())
     }
 
@@ -839,23 +839,27 @@ impl Outputs {
                 message: "the volume is from 0 to 1".to_owned(),
             });
         }
-        {
+        let number = {
             let desk = &mut *self.lock();
             let index = desk.index_of(window_id)?;
             desk.windows[index].output.set_volume(volume as f32);
             self.play(desk);
-        }
-        let _keeping = lock(&self.keeping);
-        if let Some(volume) = self.of_window(window_id, |window| window.output.volume()) {
-            store(volume);
-        }
+            desk.next_number()
+        };
+        let store = || store(volume as f32);
+        self.keep(window_id, OutputSettings::VOLUME, number, store);
         Ok(())
     }
 
-    fn of_window<T>(&self, window_id: &str, read: impl FnOnce(&Window) -> T) -> Option<T> {
-        let desk = self.lock();
-        let index = desk.index_of(window_id).ok()?;
-        Some(read(&desk.windows[index]))
+    /// Two choices for one setting can get here at the same time, also when the window is gone by now.
+    /// The one that the user made last is kept.
+    fn keep(&self, window_id: &str, setting: &'static str, number: u64, store: impl FnOnce()) {
+        let mut keeping = lock(&self.keeping);
+        let last = keeping.entry((window_id.to_owned(), setting)).or_default();
+        if number > *last {
+            *last = number;
+            store();
+        }
     }
 
     /// Moves every window to its picked device when that is a device of `host`. One other window goes
@@ -974,7 +978,7 @@ impl Outputs {
     pub(crate) fn stop(self: &Arc<Self>) {
         let mut desk = self.lock();
         desk.has_stopped = true;
-        desk.windows.clear();
+        desk.windows.drain(..).for_each(Window::close);
         self.settle(&mut desk);
         let is_closing = |desk: &mut Desk| !desk.lanes_at_work.is_empty();
         let waited = self
@@ -1266,11 +1270,16 @@ impl Desk {
         others.any(|other| plays_there(other) || (other.search.is_some() && picked_it(other)))
     }
 
+    fn next_number(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
     /// The window wants this device, and not the one that it wanted before.
     fn search(&mut self, index: usize, lane: Lane, step: Step, reason: Reason) {
-        self.search_count += 1;
+        let number = self.next_number();
         self.windows[index].search = Some(Search {
-            number: self.search_count,
+            number,
             lane,
             step: Some(step),
             reason,
@@ -1391,6 +1400,13 @@ impl Desk {
 }
 
 impl Window {
+    /// A device that the user picked counts as picked, though nothing opens it any more.
+    fn close(self) {
+        if let Some(Reason::Pick(pick)) = self.search.map(|search| search.reason) {
+            let _ = pick.answer.send(Ok(()));
+        }
+    }
+
     fn wait_for_a_pick(&mut self) {
         self.clock = ClockState::new();
         self.failed_move = None;
@@ -2293,7 +2309,7 @@ mod tests {
         }
 
         #[test]
-        fn a_pick_ends_with_its_window() {
+        fn a_pick_ends_with_its_window_and_is_kept_for_when_that_comes_back() {
             let studio = studio(&["speakers", "headphones"]);
             studio.follow(&[("a", None), ("b", None)]);
             studio.devices.hang(AudioHost::PipeWire, true);
@@ -2305,10 +2321,57 @@ mod tests {
                     .follow(studio.layout("main", &[("a", None)]), true)
             });
 
-            assert!(!hanging_pick.recv_timeout(5 * SECOND).unwrap());
+            assert!(hanging_pick.recv_timeout(5 * SECOND).unwrap());
             studio.devices.hang(AudioHost::PipeWire, false);
             studio.rest();
             assert_eq!(studio.open(), ["speakers"]);
+        }
+
+        #[test]
+        fn what_the_user_chose_last_is_kept_when_the_window_goes_before_that() {
+            let studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None), ("b", None)]);
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            let keep = |what: &str| {
+                let (kept, what) = (Arc::clone(&kept), what.to_owned());
+                move || lock(&kept).push(what)
+            };
+            let keeping = lock(&studio.outputs.keeping);
+            let mut choices = Vec::new();
+            for name in ["speakers", "headphones"] {
+                let (outputs, device_id) = (Arc::clone(&studio.outputs), studio.devices.id(name));
+                let keep = keep(name);
+                choices.push(thread::spawn(move || outputs.pick("b", &device_id, keep)));
+                studio.wait_for(name, |desk| {
+                    let playing = &desk.windows[1];
+                    playing.picked.as_deref() == Some(&studio.devices.id(name))
+                });
+            }
+            for volume in [0.25, 0.5] {
+                let outputs = Arc::clone(&studio.outputs);
+                let keep = keep(&volume.to_string());
+                choices.push(thread::spawn(move || {
+                    outputs.set_volume("b", volume, |_| keep())
+                }));
+                studio.wait_for("the volume", |desk| {
+                    desk.windows[1].output.volume() == volume as f32
+                });
+            }
+
+            studio.follow(&[("a", None)]);
+            drop(keeping);
+
+            for choice in choices {
+                assert_eq!(choice.join().unwrap(), Ok(()));
+            }
+            let kept = lock(&kept);
+            let last_of = |choices: [&str; 2]| {
+                let mut kept = kept.iter().rev();
+                kept.find(|what| choices.contains(&what.as_str())).cloned()
+            };
+            let last_kept = [["speakers", "headphones"], ["0.25", "0.5"]].map(last_of);
+            let chosen_last = ["headphones", "0.5"].map(|what| Some(what.to_owned()));
+            assert_eq!(last_kept, chosen_last);
         }
 
         #[test]

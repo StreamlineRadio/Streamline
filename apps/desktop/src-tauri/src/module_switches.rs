@@ -143,8 +143,8 @@ impl ModuleSwitches {
 
     /// Does `save`, after which the layout with this id is the open one, or isn't. When it takes over
     /// from another one or closes, this goes like `switch_layout`, and nothing is saved when the user
-    /// says no. The decks follow the layout that is open then, also after a failed save, which can
-    /// leave either one open.
+    /// says no. The decks follow the layout that is open then. After a failed save that is the one from
+    /// before.
     pub async fn save_layout<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
@@ -980,6 +980,33 @@ pub(crate) mod tests {
         assert_eq!(main[0].x, 99.0);
         assert_eq!(main[0].settings_json, r#"{"volume":0.5}"#);
         assert_eq!(main[1].title, "FX");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_device_picked_late_in_a_switch_opens_when_the_layout_comes_back() {
+        let devices = TestDevices::new(&["speakers", "booth"]);
+        let fixture = Fixture::on(&devices).with_another_layout();
+        let outputs = Arc::clone(fixture.host.audio_engine.as_ref().unwrap().outputs());
+        let [playing, output] = [(); 2].map(|()| fixture.add_window(LOCAL_OUTPUT_MODULE_ID));
+        fixture.remove_window(&playing);
+        assert!(!outputs.may_play(), "the other one waits for a pick");
+        devices.hang(AudioHost::PipeWire, true);
+        let switch = fixture.hold_a_switch();
+
+        let window = fixture.window.clone();
+        let pick = json!({"windowId": output, "deviceId": devices.id("booth")});
+        let picking = thread::spawn(move || invoke(&window, "output_select", pick));
+        fixture.wait_until("the pick", || outputs.may_play());
+        switch.end();
+
+        assert_eq!(picking.join().unwrap(), Value::Null);
+        assert!(!fixture.has_output(&output));
+        devices.hang(AudioHost::PipeWire, false);
+        assert_eq!(fixture.switch_to("main"), true);
+        fixture.wait_until("the booth", || {
+            outputs.windows_and_devices().1 == [devices.id("booth")]
+        });
     }
 
     #[test]

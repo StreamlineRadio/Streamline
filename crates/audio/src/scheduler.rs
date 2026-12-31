@@ -333,7 +333,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use streamline_media::{Deck, DeckEvent, SeekMode};
+    use streamline_media::{Deck, DeckEvent, DeckFeed, SeekMode};
 
     use super::*;
     use crate::Block;
@@ -342,7 +342,8 @@ mod tests {
     use crate::graph::{GraphBuilder, Node, NodeId, swap_channel};
     use crate::offline::{Script, render_on_timeline};
     use crate::test_decks::{
-        new_deck, ramp_sample, ramp_song, render_until_loaded, soft_start_gain, write_song,
+        new_deck, ramp_sample, ramp_samples, ramp_song, render_until_loaded, soft_start_gain,
+        write_song,
     };
     use crate::test_nodes::constant_graph;
     use crate::utility::Bus;
@@ -707,6 +708,15 @@ mod tests {
             }
         }
 
+        /// One player, whose deck has what the test gives it.
+        fn fed_by_hand() -> (DeckFeed, Self) {
+            let (feed, output) = DeckFeed::new();
+            let mut show = Self::with_empty_decks(0, None);
+            show.players = vec![PlayerHandle::new(output)];
+            show.graph = Box::new(graph_of(&show.players, None));
+            (feed, show)
+        }
+
         fn play_at(&mut self, player: usize, frame: u64) -> EventId {
             self.scheduler
                 .play_at(&self.players[player], frame)
@@ -929,6 +939,58 @@ mod tests {
 
         let resting = 66 + PAUSE_FRAMES as u64;
         assert_samples(&show.render(2)[0], silence_then_goes_on(0, resting));
+    }
+
+    #[test]
+    fn a_read_that_stalls_during_the_soft_start_goes_down_from_there() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..400));
+        show.players[0].play();
+        show.stop_at(0, 10, 0);
+        show.play_at(0, 200);
+        assert_samples(&show.render(1)[0][200..], silence_then_goes_on(0, 10));
+
+        // It played 10 frames, and 56 after the start.
+        assert_close(&show.render(1)[0], |frame| {
+            ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
+        });
+        feed.push(&ramp_samples(400..2_000));
+
+        let silent_at = 66 + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, silent_at));
+    }
+
+    #[test]
+    fn a_planned_start_waits_in_silence_while_the_deck_has_too_little_to_ramp_down_again() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        // 6 frames to play in the block of the start, and a frame too few for a ramp after them.
+        feed.push(&ramp_samples(0..6 + 239));
+        show.play_at(0, 250);
+        assert_samples(&show.render(2)[0], |_| 0.0);
+        assert!(show.players[0].is_playing());
+
+        feed.push(&ramp_samples(245..2_000));
+        assert_samples(&show.render(2)[0], silence_then_ramp(0));
+    }
+
+    #[test]
+    fn an_event_inside_the_block_of_a_stalled_read_does_not_cut_the_ramp_short() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..256 + 400));
+        show.players[0].play();
+        show.play_at(0, BLOCK + 100);
+        show.render(1);
+
+        // The 400 frames are enough up to the event and not after it, so the ramp starts there and
+        // goes on in the next block, here in another graph.
+        let mut left = show.render(1)[0].clone();
+        *show.graph = graph_of(&show.players, None);
+        left.extend_from_slice(&show.render(1)[0]);
+        assert_close(&left, |frame| {
+            let gain = frame.checked_sub(100).map_or(1.0, ramp_down_gain);
+            ramp_sample(BLOCK + frame as u64) * gain
+        });
+        assert_eq!(position_of(&show.players[0]), 256 + 100 + 239);
     }
 
     #[test]

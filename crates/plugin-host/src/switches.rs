@@ -47,6 +47,11 @@ pub(crate) fn write(conn: &Connection, module_id: &str, switch: Switch) -> Resul
     settings::set(conn, &format!("{KEY_PREFIX}{module_id}"), &stored)
 }
 
+/// The module is on and shown again when it comes back. For the thread that writes.
+pub(crate) fn forget(conn: &Connection, module_id: &str) -> Result<(), Error> {
+    settings::remove(conn, &format!("{KEY_PREFIX}{module_id}"))
+}
+
 /// Waits for the commit.
 pub(crate) fn save(writer: &Writer, module_id: &str, switch: Switch) -> Result<(), Error> {
     let module_id = module_id.to_owned();

@@ -112,9 +112,21 @@ There are four ways to install a `.slplugin`:
 
 Each one opens the same window. It shows the name, version, maker, website and id from your manifest, and says that installing a plugin is at the user's own risk. The user has to agree. Then Streamline keeps a copy of the package, and the plugin runs at once. The file itself stays where it is.
 
-Streamline refuses a package that `streamline-plugin validate` refuses, and an id that starts with `streamline.`. It can't replace an installed plugin with another version yet (#267). To try a new build of your own plugin, first delete the copy, `plugins/<id>.slplugin` in the data folder. Then install the new file.
+Streamline refuses a package that `streamline-plugin validate` refuses, and an id that starts with `streamline.`.
+
+## Updating and removing
+
+A user updates a plugin by installing a file of a newer version, and goes back by installing an older one. Streamline asks first, and then the new version takes the place of the old one without a restart:
+
+- the windows stay where they are, and the settings and what your plugin stored stay too. Whatever is only in the page or in the memory of the logic is lost
+- the old version runs until the new one is loaded. When the new one can't run or crashes at its start, the old one is back at once, and the user reads why
+- an update that takes something away from an interface of your plugin is refused, as [own-interfaces.md](own-interfaces.md) says
+- after going back, an older version can find what a newer one stored. Let your plugin cope with values it doesn't know
+
+To try a new build of your own plugin you don't need a new version: Streamline also asks to replace a plugin with another file of the same version.
+
+**Remove plugin** in the Settings menu lists the installed plugins. A window of a plugin that doesn't run has the same button. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that.
 
 ## What there isn't yet
 
-- updating a plugin and removing one (#267)
 - signing a package, and putting it in an index

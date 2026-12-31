@@ -10,7 +10,7 @@
 		type ModuleInstance,
 		type ModuleMessages as MessagesOfModule,
 		type ModuleState,
-		type ModuleSwitch_Serialize,
+		type ModuleSwitch_Serialize as ModuleSwitch,
 		type OpenDialog,
 		type OpenInstall_Serialize as OpenInstall,
 		type OpenToast,
@@ -34,6 +34,8 @@
 	import { windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
 	import InstallPlugin from './plugins/InstallPlugin.svelte';
+	import { PluginRemoval } from './plugins/plugin-removal.svelte';
+	import RemovePlugin from './plugins/RemovePlugin.svelte';
 	import type { ClosingNote } from './windows/CloseWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
@@ -78,8 +80,7 @@
 	);
 
 	const moduleSwitches = $derived(
-		store.state('host', 'streamline:modules@1')?.modules as
-			Record<string, ModuleSwitch_Serialize> | undefined
+		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
 	);
 	const modules = $derived(addableModules(moduleSwitches ?? {}));
 
@@ -100,6 +101,31 @@
 	/** The one of those whose settings are open. */
 	let openModuleId = $state<string>();
 	const openModule = $derived(backgroundModules.find(({ moduleId }) => moduleId === openModuleId));
+
+	const plugins = $derived(
+		Object.entries(moduleSwitches ?? {})
+			.filter(([, { builtIn }]) => !builtIn)
+			.map(([moduleId, { name }]) => ({ moduleId, name: name ? inLanguageOfApp(name) : moduleId }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
+	/** The one that the user is asked about, also while it is no longer one of `plugins`. */
+	let removal = $state.raw<PluginRemoval>();
+	function askToRemove(moduleId: string) {
+		const plugin = plugins.find((plugin) => plugin.moduleId === moduleId);
+		removal =
+			plugin &&
+			new PluginRemoval(moduleId, plugin.name, (keepsData) => {
+				windowManager?.pluginRemoved(moduleId, keepsData);
+				removal = undefined;
+			});
+	}
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
+
+	function useOf(moduleId: string) {
+		if (windowManager?.hasWindowOf(moduleId)) return 'inWindows';
+		// Only a plugin without a window has its state under its own id.
+		return store.state(moduleId, 'streamline:module@1')?.available ? 'inBackground' : 'none';
+	}
 
 	// One that is turned off takes its settings along, and doesn't open them when it comes back.
 	$effect(() => {
@@ -182,9 +208,11 @@
 		{dmabufRenderer}
 		{version}
 		{backgroundModules}
+		{plugins}
 		{modules}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 		onopensettings={(moduleId) => (openModuleId = moduleId)}
+		onremoveplugin={askToRemove}
 		onaddmodule={(module) => windowManager?.addWindow(module)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
@@ -222,6 +250,7 @@
 						moduleId={moduleWindow.moduleId}
 						{store}
 						{showToast}
+						onremove={() => askToRemove(moduleWindow.moduleId)}
 						resizable
 					/>
 				{/if}
@@ -257,15 +286,28 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
-<!-- A question of the app goes first. Next to each other the two would share the focus and the keys. -->
-{#if openInstall && openDialogs.length === 0}
-	{#key openInstall.id}
-		<InstallPlugin
-			install={openInstall}
-			showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
-			onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+<!-- One question at a time, and one of the app goes first. Next to each other they would share the
+focus and the keys. -->
+{#if openDialogs.length === 0}
+	{#if removal}
+		<RemovePlugin
+			{removal}
+			use={useOf(removal.moduleId)}
+			{onAir}
+			onclose={() => (removal = undefined)}
 		/>
-	{/key}
+	{:else if openInstall}
+		{#key openInstall.id}
+			<InstallPlugin
+				install={openInstall}
+				{onAir}
+				isOff={!!openInstall.plugin &&
+					moduleSwitches?.[openInstall.plugin.moduleId]?.enabled === false}
+				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
+				onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+			/>
+		{/key}
+	{/if}
 {/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

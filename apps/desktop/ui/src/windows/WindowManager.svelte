@@ -157,6 +157,18 @@
 		focusedId = await model.open(moduleId, size);
 	}
 
+	export function hasWindowOf(moduleId: string) {
+		return model.windows.some((moduleWindow) => moduleWindow.moduleId === moduleId);
+	}
+
+	/** The plugin is gone. Its windows stay, and their settings don't open by themselves when it is back. */
+	export function pluginRemoved(moduleId: string, keepsData: boolean) {
+		for (const { id } of model.windows.filter((it) => it.moduleId === moduleId)) {
+			settingsOpenIn.delete(id);
+		}
+		if (!keepsData) model.forgetSettings(moduleId);
+	}
+
 	/** What the user chose for all windows of a module, or for a module without one, as JSON. */
 	export function defaultsOf(moduleId: string) {
 		return model.defaultsOf(moduleId);

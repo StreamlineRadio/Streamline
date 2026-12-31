@@ -73,6 +73,7 @@ pub enum Refusal {
     ReservedId,
     #[error("the module is in {} files of the folder, and only one of them may be there", files.len())]
     SameModule {
+        module_id: ModuleId,
         /// Every file of the folder with this module, this one too, by path. The candidates of
         /// the module share the list.
         files: Arc<[PathBuf]>,
@@ -226,6 +227,7 @@ fn judge(
                 if let Some(files) = modules_in_several_files.get(&manifest.id) {
                     return Err(Refusal::SameModule {
                         files: Arc::clone(files),
+                        module_id: manifest.id,
                     });
                 }
                 let relation = relation(&manifest, installed);
@@ -578,9 +580,12 @@ kind = "headless"
             panic!("{:?}", found.candidates);
         };
         for candidate in [first, second] {
-            assert!(
-                matches!(refusal(candidate), Refusal::SameModule { files } if **files == [one.clone(), two.clone()])
-            );
+            assert!(matches!(
+                refusal(candidate),
+                Refusal::SameModule { module_id, files }
+                    if module_id.as_str() == "com.alice.logger"
+                        && **files == [one.clone(), two.clone()]
+            ));
         }
         assert!(matches!(refusal(broken), Refusal::Package(_)));
         assert_eq!(offer(mixer).manifest.id.as_str(), "com.alice.mixer");
@@ -600,7 +605,7 @@ kind = "headless"
             .candidates
             .iter()
             .map(|candidate| match refusal(candidate) {
-                Refusal::SameModule { files } => files,
+                Refusal::SameModule { files, .. } => files,
                 other => panic!("{other}"),
             })
             .collect();

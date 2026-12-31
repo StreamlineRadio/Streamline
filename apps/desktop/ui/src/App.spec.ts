@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
 import type {
@@ -9,6 +9,7 @@ import type {
 	SettingsForm_Serialize as SettingsForm
 } from './lib/bindings';
 import { overwriteGetLocale } from './paraglide/runtime.js';
+import { WindowModel } from './windows/window-model.svelte';
 
 const {
 	appVersion,
@@ -28,9 +29,10 @@ const {
 	settingsSet,
 	libraryPage,
 	libraryCheck,
-	layoutSave,
 	layoutUpdateInstance,
 	pluginInstallClose,
+	pluginNeededBy,
+	pluginRemove,
 	windowDefaults,
 	windowDefaultsMerge,
 	deckSeek,
@@ -54,9 +56,10 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	libraryCheck: vi.fn(async () => null),
-	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	pluginInstallClose: vi.fn(async () => null),
+	pluginNeededBy: vi.fn(async () => []),
+	pluginRemove: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
@@ -83,9 +86,10 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet,
 		libraryPage,
 		libraryCheck,
-		layoutSave,
 		layoutUpdateInstance,
 		pluginInstallClose,
+		pluginNeededBy,
+		pluginRemove,
 		windowDefaults,
 		windowDefaultsMerge,
 		deckSeek,
@@ -1831,6 +1835,7 @@ describe('App', () => {
 						homepage: null,
 						windowSize: { width: 400, height: 300 }
 					},
+					update: null,
 					step
 				}
 			}
@@ -1869,6 +1874,13 @@ describe('App', () => {
 		});
 
 		it('makes way for the window of that plugin', async () => {
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: object) => ({
+				...deckLayout.instances[0],
+				id: 'new',
+				moduleId,
+				title: '',
+				...place
+			}));
 			render(App);
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(installWindow()).toBeInTheDocument();
@@ -1877,7 +1889,31 @@ describe('App', () => {
 			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
 
 			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
-			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+			await vi.waitFor(() => expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5));
+		});
+
+		it.each([
+			[{ enabled: false, hidden: false }, 'The plugin is still turned off.'],
+			[{ enabled: true, hidden: true }, 'which is still hidden.'],
+			[{ enabled: true, hidden: false }, 'The button below opens it.']
+		])('says after an update what the switches of the plugin are: %o', async (switches, text) => {
+			const jingles = { builtIn: false, name: { en: 'Jingles' }, ...switches };
+			const installed = install({ kind: 'installed', isStarting: false, stopReason: null });
+			const update = { installedVersion: '0.9.0', change: 'newer', affected: [] };
+			const open = { ...installed.state.open, update };
+			render(App);
+
+			await theStoreHas(
+				{
+					instance: 'host',
+					interface: 'streamline:modules@1',
+					state: { modules: { 'com.alice.jingles': jingles }, settings: {} }
+				},
+				{ ...installed, state: { open } }
+			);
+
+			const dialog = screen.getByRole('dialog', { name: 'Update a plugin' });
+			expect(dialog).toHaveTextContent(text);
 		});
 
 		it('waits for a question of the app, which keeps the focus and the keys', async () => {
@@ -1958,6 +1994,180 @@ describe('App', () => {
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(question()).not.toBeInTheDocument();
 			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		describe('and the question about removing one', () => {
+			const jingles = { builtIn: false, enabled: true, hidden: false, name: { en: 'Jingles' } };
+			const deck = { builtIn: true, enabled: true, hidden: false, name: null };
+			const installed = (modules: object) => ({
+				instance: 'host',
+				interface: 'streamline:modules@1',
+				state: { modules, settings: {} }
+			});
+			const crashed = {
+				instance: 'jingles-1',
+				interface: 'streamline:module@1',
+				state: { moduleId: 'com.alice.jingles', status: 'stopped', stopReason: 'crashed' }
+			};
+			const entries = [
+				installed({ 'com.alice.jingles': jingles, 'streamline.deck': deck }),
+				crashed
+			];
+			const removeWindow = () => screen.queryByRole('dialog', { name: 'Remove a plugin' });
+			let forgetSettings: MockInstance<WindowModel['forgetSettings']>;
+
+			beforeEach(() => {
+				pluginRemove.mockClear();
+				forgetSettings = vi.spyOn(WindowModel.prototype, 'forgetSettings');
+				const settingsJson = '{"volume":3}';
+				const window = { ...deckLayout.instances[0], id: 'jingles-1', settingsJson };
+				layoutActive.mockResolvedValue({
+					...deckLayout,
+					instances: [{ ...window, moduleId: 'com.alice.jingles' }]
+				});
+			});
+
+			it('removes the plugin of a window that does not run', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				expect(removeWindow()).toHaveTextContent('It is in use.');
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', true);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+			});
+
+			it('says that a plugin without a window works once it does, also when it starts late', async () => {
+				layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+				const running = {
+					instance: 'com.alice.jingles',
+					interface: 'streamline:module@1',
+					state: { moduleId: 'com.alice.jingles', status: 'running', available: true }
+				};
+				render(App);
+				await theStoreHas(entries[0]);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Jingles' }));
+				expect(removeWindow()).not.toHaveTextContent('works in the background');
+
+				const [{ onmessage }] = subscriptions[0];
+				const { state: changes, ...entry } = running;
+				onmessage([{ kind: 'patch', epoch: 1, seq: 1, ...entry, changes }]);
+				await tick();
+
+				expect(removeWindow()).toHaveTextContent('It works in the background now');
+			});
+
+			it('stays until the plugin is gone for good, and says so when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(installed({}));
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries);
+				fail();
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+			});
+
+			it('empties the settings of its windows here too, when the user does not keep them', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				pluginRemove.mockImplementationOnce(async () => {
+					await theStoreHas(installed({}));
+					return null;
+				});
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', false);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+				expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles');
+			});
+
+			it('is as the user left it after a question of the app', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+
+				await theStoreHas(...entries, quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries);
+
+				expect(within(removeWindow()!).getByRole('checkbox')).not.toBeChecked();
+			});
+
+			it('goes on behind a question of the app, and says it when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				await theStoreHas(...entries);
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries, quitQuestion);
+				fail();
+				await theStoreHas(...entries);
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+				expect(pluginRemove).toHaveBeenCalledOnce();
+			});
+
+			it('is over when the plugin went away behind a question of the app', async () => {
+				let finish = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((done) => (finish = () => done(null))));
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				finish();
+				await vi.waitFor(() =>
+					expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles')
+				);
+				await theStoreHas(installed({}));
+
+				expect(removeWindow()).not.toBeInTheDocument();
+			});
+
+			it('lists only plugins in the menu, and is alone until it is answered', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
+				expect(within(submenu).getAllByRole('menuitem')).toHaveLength(1);
+				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Jingles' }));
+
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+				expect(removeWindow()).toBeInTheDocument();
+				expect(installWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }), quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(question()).toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Cancel' }));
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			});
 		});
 	});
 });

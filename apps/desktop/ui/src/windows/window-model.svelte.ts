@@ -63,14 +63,41 @@ export class WindowModel {
 	 * because each one takes a spot that the next can't have.
 	 */
 	add(moduleId: string, size: Size) {
-		return this.#inTurn(async () => {
+		return this.#inTurn(() => {
 			const taken = this.shown.map((candidate) => this.rectOf(candidate));
-			const place = { ...freeSpot(size, taken, this.viewport), ...size };
-			const added = await commands.layoutAddInstance(moduleId, place);
-			this.windows.push(added);
-			this.#putOnTop(this.#find(added.id)!);
-			return added.id;
+			return this.#add(moduleId, { ...freeSpot(size, taken, this.viewport), ...size });
 		});
+	}
+
+	/**
+	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
+	 * id. In turn, so it finds a window of the module that is still being added.
+	 */
+	open(moduleId: string, size: Size) {
+		return this.#inTurn(async () => {
+			const existing = this.#stackingOrder()
+				.reverse()
+				.find((candidate) => candidate.moduleId === moduleId);
+			if (existing) {
+				this.bringToFront(existing.id);
+				return existing.id;
+			}
+			const width = Math.min(size.width, this.viewport.width);
+			const height = Math.min(size.height, this.viewport.height);
+			return this.#add(moduleId, {
+				x: Math.round((this.viewport.width - width) / 2),
+				y: Math.round((this.viewport.height - height) / 2),
+				width,
+				height
+			});
+		});
+	}
+
+	async #add(moduleId: string, place: Rect) {
+		const added = await commands.layoutAddInstance(moduleId, place);
+		this.windows.push(added);
+		this.#putOnTop(this.#find(added.id)!);
+		return added.id;
 	}
 
 	remove(instanceId: string) {
@@ -285,39 +312,6 @@ export class WindowModel {
 		}
 	}
 
-	/**
-	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
-	 * id.
-	 */
-	async open(moduleId: string, size: Size) {
-		const existing = this.#stackingOrder()
-			.reverse()
-			.find((candidate) => candidate.moduleId === moduleId);
-		if (existing) {
-			this.bringToFront(existing.id);
-			return existing.id;
-		}
-		const layout = await commands.layoutActive();
-		if (!layout) throw new Error('there is no active layout');
-		const width = Math.min(size.width, this.viewport.width);
-		const height = Math.min(size.height, this.viewport.height);
-		const added: ModuleInstance = {
-			id: crypto.randomUUID(),
-			moduleId,
-			title: '',
-			x: Math.round((this.viewport.width - width) / 2),
-			y: Math.round((this.viewport.height - height) / 2),
-			width,
-			height,
-			zIndex: this.windows.length + 1,
-			minimized: false,
-			settingsJson: '{}'
-		};
-		await commands.layoutSave({ ...layout, instances: [...layout.instances, added] });
-		this.windows.push(added);
-		return added.id;
-	}
-
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (moduleWindow && this.frontId !== instanceId) this.#putOnTop(moduleWindow);
@@ -373,6 +367,14 @@ export class WindowModel {
 			if (saves.idle && this.#settingsSaves.get(moduleWindow.id) === saves) {
 				this.#settingsSaves.delete(moduleWindow.id);
 			}
+		}
+	}
+
+	/** The host has forgotten what the user chose for the module and its windows. */
+	forgetSettings(moduleId: string) {
+		delete this.windowDefaults[moduleId];
+		for (const moduleWindow of this.windows) {
+			if (moduleWindow.moduleId === moduleId) moduleWindow.settingsJson = '{}';
 		}
 	}
 

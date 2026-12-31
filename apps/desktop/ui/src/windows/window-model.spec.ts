@@ -1407,6 +1407,23 @@ describe('WindowModel', () => {
 		});
 	});
 
+	it('forgets the settings of a module that is gone, and of no other', async () => {
+		const settingsJson = '{"x":3}';
+		const model = await modelWithDefaults(
+			{ 'com.a': '{"x":1}', 'com.b': '{"x":2}' },
+			instance('a', { moduleId: 'com.a', settingsJson }),
+			instance('b', { moduleId: 'com.b', settingsJson })
+		);
+
+		model.forgetSettings('com.a');
+
+		expect(model.windows.map((moduleWindow) => moduleWindow.settingsJson)).toEqual([
+			'{}',
+			settingsJson
+		]);
+		expect([model.defaultsOf('com.a'), model.defaultsOf('com.b')]).toEqual(['{}', '{"x":2}']);
+	});
+
 	describe('bringIntoView', () => {
 		async function smallAppWith(...instances: ModuleInstance[]) {
 			const model = await modelWith(...instances);
@@ -1854,33 +1871,42 @@ describe('WindowModel', () => {
 	describe('opening a window of a module', () => {
 		const size = { width: 400, height: 300 };
 
+		beforeEach(() => {
+			layoutSave.mockClear();
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: Rect) =>
+				instance('new', { moduleId, title: '', zIndex: 9, ...place })
+			);
+		});
+
 		it('adds one in the middle, in front of the others', async () => {
 			const model = await modelWith(instance('a', { zIndex: 1 }));
 			model.viewport = { width: 1000, height: 600 };
-			layoutSave.mockResolvedValue(null);
 
-			const instanceId = await model.open('com.alice.jingles', size);
+			expect(await model.open('com.alice.jingles', size)).toBe('new');
 
-			const added = windowOf(model, instanceId);
-			expect(added).toMatchObject({
-				moduleId: 'com.alice.jingles',
-				title: '',
-				x: 300,
-				y: 150,
-				...size
-			});
-			expect(model.frontId).toBe(instanceId);
-			expect(layoutSave).toHaveBeenCalledExactlyOnceWith(layoutOf(instance('a'), added));
+			const place = { x: 300, y: 150, ...size };
+			expect(layoutAddInstance).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', place);
+			expect(windowOf(model, 'new')).toMatchObject({ ...place, zIndex: 2 });
+			expect(model.frontId).toBe('new');
+			expect(windowOf(model, 'a').zIndex).toBe(1);
+		});
+
+		it('leaves the rest of the layout alone, which others can change at the same time', async () => {
+			const model = await modelWith(instance('a'));
+
+			await model.open('com.alice.jingles', size);
+
+			expect(layoutActive).toHaveBeenCalledOnce();
+			expect(layoutSave).not.toHaveBeenCalled();
 		});
 
 		it('keeps one that is larger than the workspace inside it', async () => {
 			const model = await modelWith();
 			model.viewport = { width: 320, height: 200 };
-			layoutSave.mockResolvedValue(null);
 
-			const instanceId = await model.open('com.alice.jingles', size);
+			await model.open('com.alice.jingles', size);
 
-			expect(windowOf(model, instanceId)).toMatchObject({ x: 0, y: 0, width: 320, height: 200 });
+			expect(windowOf(model, 'new')).toMatchObject({ x: 0, y: 0, width: 320, height: 200 });
 		});
 
 		it('brings the one that is there to the front', async () => {
@@ -1888,18 +1914,30 @@ describe('WindowModel', () => {
 				instance('a', { moduleId: 'com.alice.jingles', zIndex: 1 }),
 				instance('b', { zIndex: 2 })
 			);
-			layoutSave.mockClear();
 
 			expect(await model.open('com.alice.jingles', size)).toBe('a');
 
 			expect(model.frontId).toBe('a');
 			expect(model.windows).toHaveLength(2);
-			expect(layoutSave).not.toHaveBeenCalled();
+			expect(layoutAddInstance).not.toHaveBeenCalled();
+		});
+
+		it('finds the one that is still being added', async () => {
+			const model = await modelWith();
+
+			const opened = await Promise.all([
+				model.add('com.alice.jingles', size),
+				model.open('com.alice.jingles', size),
+				model.open('com.alice.jingles', size)
+			]);
+
+			expect(opened).toEqual(['new', 'new', 'new']);
+			expect(layoutAddInstance).toHaveBeenCalledOnce();
 		});
 
 		it('adds none when it is not saved', async () => {
 			const model = await modelWith();
-			layoutSave.mockRejectedValue(new Error('the disk is full'));
+			layoutAddInstance.mockRejectedValue(new Error('the disk is full'));
 
 			await expect(model.open('com.alice.jingles', size)).rejects.toThrow('the disk is full');
 

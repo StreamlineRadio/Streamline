@@ -114,14 +114,18 @@ export const packBackgroundModule = (
 	moduleId: string,
 	name: string,
 	ui: Record<string, string> = {},
-	{ isSingleton = false, settings = '' }: { isSingleton?: boolean; settings?: string } = {}
+	{
+		isSingleton = false,
+		settings = '',
+		version = '1.0.0'
+	}: { isSingleton?: boolean; settings?: string; version?: string } = {}
 ): Buffer => {
 	const hasWindow = 'index.js' in ui;
 	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
 	return pack({
 		'manifest.toml': `id = "${moduleId}"
 name = "${name}"
-version = "1.0.0"
+version = "${version}"
 author = "E2E"
 hostApi = "^1.1.0"
 kind = "${hasWindow ? 'window' : 'headless'}"
@@ -136,6 +140,22 @@ ${settings}`,
 		...inUi(ui)
 	});
 };
+
+/**
+ * A `.slplugin` of a module without a window that does nothing. That of `packBackgroundModule` can take
+ * more than ten seconds to compile on a busy computer, and runs only after that. This one doesn't.
+ */
+export const packIdleModule = (moduleId: string, name: string): Buffer =>
+	pack({
+		'manifest.toml': `id = "${moduleId}"
+name = "${name}"
+version = "1.0.0"
+author = "E2E"
+hostApi = "^1.0.0"
+kind = "headless"
+`,
+		'logic.wasm': EMPTY_COMPONENT
+	});
 
 /**
  * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `ui/dist/`.

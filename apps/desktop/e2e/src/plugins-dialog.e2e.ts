@@ -536,6 +536,8 @@ describe('the list of plugins', () => {
 			await closeList();
 		} finally {
 			await restart(ENVIRONMENT);
+			// The app opens with the size that it had, which is the small one.
+			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
 		}
 	});
 

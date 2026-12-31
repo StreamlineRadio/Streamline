@@ -121,6 +121,20 @@ describe('the check for breaks in the tone', () => {
 		}
 	});
 
+	it('fails on a lost block close to a late one, also right after the start or right before the end', () => {
+		new Stream().tone(6).silence(1).tone().silence(1).tone(6).check(2);
+		for (let first = 1; first < 8; first++) {
+			for (let second = 0; second < 8; second++) {
+				if (first + second < 2) continue;
+				const blocks = `${first} and ${second} blocks`;
+				const atStart = new Stream().tone(first).lose(1).tone(second).silence(1).tone();
+				assert.throws(() => atStart.check(1), /: (breaks|shifted by)/, `${blocks} at the start`);
+				const atEnd = new Stream().tone().silence(1).tone(second).lose(1).tone(first);
+				assert.throws(() => atEnd.check(1), /: (breaks|shifted by)/, `${blocks} at the end`);
+			}
+		}
+	});
+
 	it('finds the length of a fade also when the listener comes with a late block', () => {
 		const stream = new Stream().tone(20).silence(1).tone(20).fade().silence(200);
 		for (let frames = 0; frames < 30 * BLOCK_FRAMES; frames += 41) {

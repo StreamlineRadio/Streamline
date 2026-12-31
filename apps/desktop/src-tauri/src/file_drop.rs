@@ -8,6 +8,8 @@
 //! subscriber of the store, so a pop-out would hit-test it in the wrong window. The webview doesn't
 //! hear of a plugin that is dropped, wherever that is: it goes to whoever installs it.
 
+#[cfg(target_os = "macos")]
+mod appkit;
 #[cfg(not(target_os = "windows"))]
 mod native;
 #[cfg(target_os = "linux")]
@@ -24,10 +26,8 @@ use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_plugin_host::is_package_file;
 
-#[cfg(target_os = "macos")]
-pub use native::on_window_event;
-#[cfg(target_os = "linux")]
-pub use webkitgtk::take_file_drags;
+#[cfg(not(target_os = "windows"))]
+pub use native::take_file_drags;
 #[cfg(target_os = "windows")]
 pub use webview2::listen;
 

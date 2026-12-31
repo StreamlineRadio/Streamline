@@ -1,6 +1,10 @@
 <script lang="ts" module>
+	import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
+
 	export interface MenuItem {
 		label: string;
+		/** Shows before the label. Screen readers skip it. */
+		icon?: IconDefinition;
 		/** What the item does. The menu closes after it. */
 		onselect?: () => void;
 		/** Makes the item open a submenu, which it holds. */

@@ -24,7 +24,8 @@ pub const SCHEME: &str = "streamline-media";
 /// instead.
 const LOCAL_HOST: &str = "localhost";
 
-const ART_SIZES: [u32; 2] = [64, 256];
+/// The thumbnails of a cover, by the length of their longest side in pixels.
+pub const ART_SIZES: [u32; 2] = [64, 256];
 const PEAK_LEVELS: [u8; 3] = [0, 1, 2];
 
 /// `songs.id`: 32 lowercase hex digits.

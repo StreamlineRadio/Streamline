@@ -8,6 +8,8 @@ export const stopMessages: Record<
 > = {
 	crashed: m.module_crashed,
 	hung: m.module_hung,
+	flooded: m.module_flooded,
+	suspected: m.module_suspected,
 	changed: m.module_changed,
 	failed: m.module_load_failed,
 	untested: m.module_untested,

@@ -267,7 +267,7 @@ describe('the settings of modules, in the real app', () => {
 	};
 	const openFromList = async (moduleId: string) => {
 		await openList();
-		await app.ui.click(`[data-control="settings ${moduleId}"] button`);
+		await app.ui.scrollAndClick(`[data-control="settings ${moduleId}"] button`);
 		await waitUntil('the dialog', () => isThere(DIALOG));
 	};
 	/** With the focus on the button that opened the settings. */

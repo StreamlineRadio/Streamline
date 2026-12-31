@@ -101,7 +101,7 @@
 	"encoders_no_keychain_dont_save": "Niet opslaan",
 	"encoders_no_keychain_dont_save_hint": "Streamline onthoudt het tot het afsluit. Daarna vul je het opnieuw in.",
 	"encoders_no_keychain_local_file": "In een lokaal bestand opslaan",
-	"encoders_no_keychain_local_file_hint": "Iedereen met toegang tot dit account kan het bestand lezen.",
+	"encoders_no_keychain_local_file_hint": "Iedereen met toegang tot dit account kan het bestand lezen. Plugins kunnen het wachtwoord ook lezen.",
 	"encoders_password_title": "Wachtwoord voor {name}",
 	"encoders_password_message": "Streamline heeft het bronwachtwoord nodig om deze encoder te starten. Wat je invult, wordt niet opgeslagen.",
 	"encoders_password_remember": "Onthouden tot Streamline afsluit",

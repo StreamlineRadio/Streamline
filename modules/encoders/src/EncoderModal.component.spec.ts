@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 
@@ -6,6 +6,7 @@ vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }))
 
 import EncoderModal from './EncoderModal.svelte';
 import { fakeHost, places, savedEncoder } from './fake-host';
+import { overwriteGetLocale } from './paraglide/runtime.js';
 
 function input(container: HTMLElement, label: string): HTMLInputElement {
 	const field = within(container).getByText(label).closest('label');
@@ -32,6 +33,8 @@ async function storedPasswordKnown(baseElement: HTMLElement) {
 const findUsed = (baseElement: HTMLElement) => within(baseElement).findByText(WILL_BE_USED);
 
 describe('EncoderModal', () => {
+	afterEach(() => overwriteGetLocale(() => 'en'));
+
 	it('saves a new encoder without a password, which the host then asks for at its start', async () => {
 		const { host } = fakeHost();
 		const onClose = vi.fn();
@@ -481,6 +484,38 @@ describe('EncoderModal', () => {
 		expect(host.chooseFallback).toHaveBeenCalledWith('askAtStart');
 		expect(host.storePassword).toHaveBeenCalledTimes(2);
 	});
+
+	it.each([
+		[
+			'en',
+			'Password',
+			'Save',
+			'Anyone with access to this account can read the file. Plugins can read the password too.'
+		],
+		[
+			'nl',
+			'Wachtwoord',
+			'Opslaan',
+			'Iedereen met toegang tot dit account kan het bestand lezen. Plugins kunnen het wachtwoord ook lezen.'
+		]
+	] as const)(
+		'says who can read a password that goes to a local file, in %s',
+		async (language, passwordLabel, saveLabel, hint) => {
+			overwriteGetLocale(() => language);
+			const { host } = fakeHost();
+			host.storePassword.mockRejectedValueOnce({ kind: 'noKeychain' });
+			const { getByText, findByText, baseElement } = render(EncoderModal, {
+				host,
+				encoder: savedEncoder(),
+				onClose: vi.fn()
+			});
+
+			await fireEvent.input(input(baseElement, passwordLabel), { target: { value: 'hackme' } });
+			await fireEvent.click(getByText(saveLabel));
+
+			expect(await findByText(hint)).toBeInTheDocument();
+		}
+	);
 
 	it('hands onSaved the encoder it saved, whatever the form says by the time the keychain is answered', async () => {
 		const { host } = fakeHost();

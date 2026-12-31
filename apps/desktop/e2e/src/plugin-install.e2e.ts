@@ -5,16 +5,43 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { launchAgain, startApp, type RunningApp } from './app.ts';
+import { dialogsArePlaced } from './dialogs.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packBackgroundModule, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const JINGLES = 'com.example.jingles';
 const SCRIPT = `export const mount = (element) => (element.textContent = 'the jingles');`;
 const TITLE = 'Install a plugin';
 const TOAST = 'There is a new file in the plugin folder';
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LC_ALL: 'C.UTF-8', LANGUAGE: 'en' };
+const TRUST_TITLE = 'Only install plugins you fully trust';
+const SMALL_WINDOW = { width: 320, height: 240 };
+/** What the window of a plugin that is new says, and its button to install. */
+const IN_LANGUAGE = {
+	en: {
+		environment: ENVIRONMENT,
+		texts: [
+			TRUST_TITLE,
+			'Installing a plugin is at your own risk. A plugin can do almost everything that you can do on this computer',
+			"Streamline doesn't check plugins"
+		],
+		install: 'Install',
+		installed: 'The plugin is installed.'
+	},
+	nl: {
+		environment: { ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' },
+		texts: [
+			'Installeer alleen plugins die je volledig vertrouwt',
+			'Een plugin installeren doe je op eigen risico. Een plugin kan bijna alles wat jij op deze computer kunt',
+			'Streamline controleert plugins niet'
+		],
+		install: 'Installeren',
+		installed: 'De plugin is geïnstalleerd.'
+	}
+};
 
 type Place = { x: number; y: number; width: number; height: number };
 
@@ -26,8 +53,8 @@ describe('installing a plugin', () => {
 
 	const file = (name: string) => path.join(folder, name);
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
-	const start = async (args: string[] = []) => {
-		app = await startApp({ environment: ENVIRONMENT, dataDir, args });
+	const start = async (args: string[] = [], environment = ENVIRONMENT) => {
+		app = await startApp({ environment, dataDir, args });
 	};
 	const drop = (...names: string[]) =>
 		app.inspect.call('drop_files', { paths: names.map(file), at: { x: 200, y: 200 } });
@@ -111,6 +138,12 @@ describe('installing a plugin', () => {
 				file('background.slplugin'),
 				packBackgroundModule('test.background', 'Worker')
 			);
+			for (const language of Object.keys(IN_LANGUAGE)) {
+				await writeFile(
+					file(`small-${language}.slplugin`),
+					pack(`com.example.${language}`, '1.0.0')
+				);
+			}
 			// What a crash leaves when it comes half way an install.
 			await writeFile(path.join(dataDir, 'plugins', '.installing_1'), 'half');
 			await start();
@@ -129,7 +162,7 @@ describe('installing a plugin', () => {
 
 		await press('Install');
 
-		await dialogSays('Installing a plugin is at your own risk.');
+		await dialogSays(TRUST_TITLE);
 		await waitUntil('the message to go', async () => !(await pageText()).includes(TOAST));
 		await press('Cancel');
 		await dialogIsGone();
@@ -148,7 +181,7 @@ describe('installing a plugin', () => {
 			at
 		});
 
-		await dialogSays('Installing a plugin is at your own risk.');
+		await dialogSays(TRUST_TITLE);
 		assert.ok(
 			await run<boolean>(
 				`return !!document.elementFromPoint(arguments[0].x, arguments[0].y).closest('[role="dialog"]');`,
@@ -162,7 +195,7 @@ describe('installing a plugin', () => {
 
 	it('asks about a file that is dropped on the window, installs it, and opens its window', async () => {
 		await drop('jingles.slplugin');
-		const asked = await dialogSays('Installing a plugin is at your own risk.');
+		const asked = await dialogSays(TRUST_TITLE);
 		for (const text of ['Jingles', '1.0.0', JINGLES, 'jingles.slplugin']) {
 			assert.ok(asked.includes(text), text);
 		}
@@ -209,7 +242,7 @@ describe('installing a plugin', () => {
 		await app.ui.clickAt({ x, y });
 		await sleep(1000);
 
-		await dialogSays('Installing a plugin is at your own risk.');
+		await dialogSays(TRUST_TITLE);
 		assert.equal((await copies()).length, 1);
 		assert.equal(await run<string>('return document.activeElement.innerText.trim();'), 'Cancel');
 		await press('Cancel');
@@ -251,4 +284,53 @@ describe('installing a plugin', () => {
 		await press('Close');
 		await dialogIsGone();
 	});
+
+	for (const [language, words] of Object.entries(IN_LANGUAGE)) {
+		it(`says it in the smallest app in ${language}, with buttons that stay in place and in reach`, async () => {
+			const dialogHas = (text: string, timeoutMs?: number) =>
+				waitUntil(
+					`the window with "${text}"`,
+					async () => (await dialogText()).includes(text),
+					timeoutMs
+				);
+			await app.stop();
+			await start([], words.environment);
+			await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);
+			await waitUntil('the small window', () =>
+				run<boolean>('return innerWidth <= arguments[0];', SMALL_WINDOW.width)
+			);
+
+			await drop(`small-${language}.slplugin`);
+			for (const text of words.texts) await dialogHas(text);
+			await dialogsArePlaced(app.ui);
+
+			// The window scrolls as a whole, and every control comes into view when it gets the focus.
+			const seen = new Set<string>();
+			for (let presses = 1; presses <= 4; presses++) {
+				await app.ui.press(KEYS.tab);
+				// The text is taller than the window, so for that any part of it counts.
+				const stop = await run<{ html: string; isInView: boolean }>(
+					`const { activeElement } = document;
+					const { x, y, width, height } = activeElement.getBoundingClientRect();
+					const top = Math.max(y, 0);
+					const bottom = Math.min(y + height, innerHeight);
+					const there = document.elementFromPoint(x + width / 2, (top + bottom) / 2);
+					return { html: activeElement.outerHTML.slice(0, 200), isInView: activeElement.contains(there) };`
+				);
+				assert.ok(stop.isInView, `after ${presses} times Tab: ${stop.html}`);
+				seen.add(stop.html);
+			}
+			assert.equal(seen.size, 4);
+
+			await run(
+				`const dialog = document.querySelector('[role="dialog"]');
+				dialog.scrollTo(0, dialog.scrollHeight); return null;`
+			);
+			const whileAsked = await places();
+			await sleep(700);
+			await press(words.install);
+			await dialogHas(words.installed, COMPILE_TIMEOUT_MS);
+			assert.deepEqual(await places(), whileAsked);
+		});
+	}
 });

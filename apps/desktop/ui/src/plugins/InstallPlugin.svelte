@@ -14,6 +14,7 @@
 	import { focusInPlace, isLeftOver } from './question-buttons';
 	import { listOfNames } from './plugin-names';
 	import PluginFacts from './PluginFacts.svelte';
+	import PluginTrust from './PluginTrust.svelte';
 
 	/**
 	 * The window that installs a plugin or another version of it, from the first look at the file to how
@@ -201,7 +202,7 @@
 	</span>
 {/snippet}
 
-<Modal {title} onClose={close} width="34rem">
+<Modal {title} onClose={close} width="42rem">
 	<!-- What Streamline says comes first, so a small window shows it without scrolling. -->
 	<!-- It has room for the longest usual question, so nothing moves between the steps. In a window too
 	low for that it grows with its text and only the dialog scrolls. -->
@@ -236,12 +237,10 @@
 					{m.plugin_update_restarts()}
 					{#if plugin?.windowSize}{m.plugin_update_windows()}{/if}
 				</p>
-				<p>{m.plugin_install_own_risk()} {m.plugin_install_trust()}</p>
+				<PluginTrust />
 			{:else if step.kind === 'asking'}
-				<p class="text-base font-semibold text-warning-300">{m.plugin_install_own_risk()}</p>
+				<PluginTrust />
 				<p>{m.plugin_install_not_checked()}</p>
-				<p>{m.plugin_install_access()}</p>
-				<p>{m.plugin_install_trust()}</p>
 			{:else if step.kind === 'installing'}
 				<p>{update ? m.plugin_update_installing(versions) : m.plugin_install_installing()}</p>
 			{:else if step.kind === 'installed'}

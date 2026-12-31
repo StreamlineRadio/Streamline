@@ -169,6 +169,11 @@ describe('the list of plugins', () => {
 			`the window ${windowId} to ${isExpected ? 'show' : 'go'}`,
 			async () => (await isThere(`[data-window-id="${windowId}"]`)) === isExpected
 		);
+	const restart = async (environment: Record<string, string>) => {
+		await app.stop();
+		app = await startApp({ environment, dataDir });
+		await windowIsThere('deck', true);
+	};
 	/** The dialog that came over the list, which stays where it was. */
 	const comesOverTheList = async (text: string) => {
 		await says(TOP, text);
@@ -188,7 +193,8 @@ describe('the list of plugins', () => {
 		assert.ok(left.scrolled > 0);
 		const under = await placesOf(LIST);
 		await app.ui.click(fileButton);
-		await comesOverTheList('Installing a plugin is at your own risk.');
+		// Only the question about one file says this. The list says the rest of it too.
+		await comesOverTheList("Streamline doesn't check plugins");
 		await sleep(700);
 		await pressButton('Install');
 		await says(TOP, done, COMPILE_TIMEOUT_MS);
@@ -258,6 +264,10 @@ describe('the list of plugins', () => {
 	it('installs what is in the plugin folder, one after the other, and is back each time', async () => {
 		await openList();
 		await says(LIST, 'You have no plugins installed.');
+		assert.match(
+			await textOf(LIST),
+			/Installed plugins[\s\S]*Only install plugins you fully trust\s+Installing a plugin is at your own risk\. A plugin can do almost everything[\s\S]*You have no plugins installed\./
+		);
 		await says(LIST, 'worker.slplugin');
 		assert.equal(await inFocus(), 'Close');
 		assert.match(await textOf(row(DECK)), /Deck\s+streamline\.deck\s+Version \d/);
@@ -506,6 +516,31 @@ describe('the list of plugins', () => {
 		}
 	});
 
+	it('says it in Dutch in the smallest app, where nothing moves for a status line', async () => {
+		await restart({ ...ENVIRONMENT, LC_ALL: 'nl_NL.UTF-8', LANGUAGE: 'nl' });
+		await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);
+		try {
+			await openList();
+			await says(LIST, 'Installeer alleen plugins die je volledig vertrouwt');
+			await says(LIST, 'Een plugin installeren doe je op eigen risico.');
+			await says(row(WORKER), 'Dit werkt op de achtergrond, zonder venster.');
+			await scrollTo(row(WORKER));
+			const inList = await listPlaces();
+
+			await crash(WORKER);
+			await says(row(WORKER), 'Deze module is gecrasht en gestopt.');
+			assert.deepEqual(await listPlaces(), inList);
+			// Loading it again gives the switch the focus, and the list scrolls to that.
+			await press(loadAgain(WORKER));
+			await says(row(WORKER), 'Dit werkt op de achtergrond, zonder venster.');
+			await closeList();
+		} finally {
+			await restart(ENVIRONMENT);
+			// The app opens with the size that it had, which is the small one.
+			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
+		}
+	});
+
 	it('stays under the question about removing a plugin, which one Escape closes alone', async () => {
 		await openList();
 		await scrollTo(control('remove', JINGLES));
@@ -577,7 +612,8 @@ describe('the list of plugins', () => {
 			paths: [path.join(dataDir, 'dropped.slplugin')],
 			at: { x: 200, y: 200 }
 		});
-		await comesOverTheList('Installing a plugin is at your own risk.');
+		// Only the question about one file says this. The list says the rest of it too.
+		await comesOverTheList("Streamline doesn't check plugins");
 		await sleep(700);
 		await pressButton('Install');
 		await says(TOP, 'It works in a window of its own.', COMPILE_TIMEOUT_MS);

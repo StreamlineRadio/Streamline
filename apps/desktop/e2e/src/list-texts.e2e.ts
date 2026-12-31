@@ -72,9 +72,12 @@ describe('a long text in a drop-down list', { skip: process.platform !== 'linux'
 		return { text: columns(0, arrowStart), arrow: columns(arrowStart, picture.width) };
 	};
 
-	const assertEndsBeforeTheArrow = async (selector: string) => {
+	const assertKeepsItsPlace = async (selector: string) => {
 		const [placeBefore, placeAfter] = await showLongText(selector);
 		assert.deepEqual(placeAfter, placeBefore);
+	};
+
+	const assertEndsBeforeTheArrow = async (selector: string) => {
 		const withText = await paintedList(selector);
 		await run(
 			`document.querySelector(arguments[0]).style.color = 'transparent';
@@ -145,18 +148,112 @@ describe('a long text in a drop-down list', { skip: process.platform !== 'linux'
 
 	after(() => app?.stop());
 
-	it('ends before the arrow beside the search field of the Library', () =>
-		assertEndsBeforeTheArrow('[data-window-id="library"] select'));
+	it('ends before the arrow beside the search field of the Library', async () => {
+		await showLongText('[data-window-id="library"] select');
+		await assertEndsBeforeTheArrow('[data-window-id="library"] select');
+	});
 
 	it('ends before the arrow in the settings of a module', async () => {
 		await openDialog('[data-window-id="plugin"] button[title="Settings"]');
+		await assertKeepsItsPlace('[role="dialog"] select');
 		await assertEndsBeforeTheArrow('[role="dialog"] select');
 		await closeDialog();
 	});
 
 	it('ends before the arrow in the dialog of an encoder', async () => {
 		await openDialog('[data-window-id="encoders"] button[title="Add encoder"]');
+		await assertKeepsItsPlace('[role="dialog"] select');
 		await assertEndsBeforeTheArrow('[role="dialog"] select');
 		await closeDialog();
 	});
 });
+
+for (const { language, code, locale } of [
+	{ language: 'English', code: 'en', locale: 'en_US.UTF-8' },
+	{ language: 'Dutch', code: 'nl', locale: 'nl_NL.UTF-8' }
+]) {
+	describe(`the list beside the search field of the Library, in ${language}`, () => {
+		let app: RunningApp;
+
+		const showLibrary = async (width: number) => {
+			await app.inspect.call('rpc', {
+				command: 'layout_save',
+				args: {
+					layout: {
+						id: 'main',
+						name: 'Main',
+						isActive: true,
+						createdAt: 0,
+						updatedAt: 0,
+						instances: [moduleWindow('library', 20, width)]
+					}
+				}
+			});
+			await app.ui.reload();
+			await waitUntil(
+				'the list',
+				() =>
+					app.ui.executeScript<boolean>(
+						`return document.querySelector('[data-window-id="library"]')?.offsetWidth === arguments[0] &&
+							!!document.querySelector('[data-window-id="library"] select');`,
+						width
+					),
+				SHELL_TIMEOUT_MS
+			);
+		};
+
+		/** The widths in the row of the search field, with the entry that is picked. */
+		const rowWith = (entry: string) =>
+			app.ui.executeScript<{ search: number; list: number; textRoom: number; texts: number[] }>(
+				`const list = document.querySelector('[data-window-id="library"] select');
+				list.value = arguments[0];
+				const { font, paddingLeft, paddingRight } = getComputedStyle(list);
+				const canvasCtx = document.createElement('canvas').getContext('2d');
+				canvasCtx.font = font;
+				return {
+					search: document.querySelector('[data-window-id="library"] input[type="search"]').offsetWidth,
+					list: list.getBoundingClientRect().width,
+					textRoom: list.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight),
+					texts: [...list.options].map(({ text }) => canvasCtx.measureText(text).width)
+				};`,
+				entry
+			);
+
+		before(
+			async () => {
+				app = await startApp({
+					environment: {
+						STREAMLINE_AUDIO_BACKEND: 'null',
+						LANGUAGE: code,
+						LANG: locale,
+						LC_ALL: locale
+					}
+				});
+				await app.ui.resizeWindow(1280, 800);
+			},
+			{ timeout: 120_000 }
+		);
+
+		after(() => app?.stop());
+
+		for (const width of [480, 900]) {
+			it(`has room for each of its texts at ${width} px, and the same width for each`, async () => {
+				await showLibrary(width);
+
+				const { list, textRoom, texts } = await rowWith('list');
+
+				assert.ok(Math.max(...texts) <= textRoom, `${texts} do not fit in ${textRoom}`);
+				assert.equal((await rowWith('library')).list, list);
+			});
+		}
+
+		it('leaves the search field some room in the narrowest Library', async () => {
+			await showLibrary(200);
+
+			const { search, list } = await rowWith('library');
+
+			assert.ok(search >= 40, `the search field is ${search} px wide`);
+			assert.equal((await rowWith('list')).list, list);
+		});
+	});
+}

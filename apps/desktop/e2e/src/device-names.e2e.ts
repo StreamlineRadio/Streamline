@@ -13,7 +13,7 @@ import { waitUntil } from './wait.ts';
 import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
-/** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
+/** The app looks for a lost output after 1, 2, 4 and 8 s, and at once when it is in the list again. */
 const RETURN_TIMEOUT_MS = 20_000;
 /** How long the title bar waits for the device at most. */
 const TITLE_WAIT_MS = 1_000;

@@ -9,7 +9,11 @@
 //! The first window of the layout that the app starts with or switches to plays on the default device
 //! of the audio host until the user picks one, and so does one that the user adds to a layout without
 //! any. Any other window plays on nothing until then, also when it becomes the first one later: no
-//! sound starts or gets louder that nobody asked for.
+//! sound starts or gets louder that nobody asked for. When the default device goes, its window plays on
+//! the next default one, also when another window plays there.
+//!
+//! A device that is gone is looked for with longer and longer pauses, and at once when the list of
+//! devices has it again.
 //!
 //! An audio host can take seconds to answer, and one that hangs never does. Its devices are found,
 //! opened and closed on a thread of its own (see `Lane`), which never holds the desk meanwhile. So
@@ -36,7 +40,7 @@ use streamline_audio::device::{
     self, ClosingOutput, DeviceError, FoundOutput, HostFallback, find_default_on_host_of,
     find_output, has_output_device,
 };
-use streamline_audio::device_watch::DeviceWatch;
+use streamline_audio::device_watch::{DeviceWatch, SeenDevices};
 use streamline_audio::sink::{ENGINE_LIMIT, OutputSink, OutputSinks, PreparedSink, SinkError};
 use streamline_core::device_names::DeviceNames;
 use streamline_core::settings::{AudioHost, DEFAULT_BUFFER_FRAMES, Settings, SettingsError};
@@ -245,9 +249,15 @@ enum Reason {
     /// The window is new.
     Start,
     NewHost,
-    /// The device of the window is gone, or it never had one. The look was due at this time.
-    Look(Instant),
+    /// The device of the window is gone, or it never had one.
+    Look(Look),
     Pick(Pick),
+}
+
+struct Look {
+    due: Instant,
+    /// What to play on when the default device doesn't open: the one that is gone, once it is back.
+    or_lost: Option<String>,
 }
 
 struct Pick {
@@ -469,13 +479,13 @@ impl Outputs {
                     window.output.host_change_failed(toast);
                 }
             }
-            Reason::Look(due) => {
+            Reason::Look(look) => {
                 let is_there = !matches!(err, SinkError::Device(DeviceError::NoDefault));
                 if is_there && window.output.first_failure() {
                     let lost = window.output.device_id();
                     tracing::warn!(%err, lost, "the device for the output is there but did not open");
                 }
-                window.output.retry_later(now.max(due));
+                desk.found_nothing(index, look);
             }
             Reason::Pick(pick) => {
                 let device = pick.device_id;
@@ -639,6 +649,12 @@ impl Outputs {
         if let Some(device_id) = &device_id {
             search.lane = Lane::of(device_id);
         }
+        // The default device is the one that was gone, and it is tried once.
+        if let Reason::Look(look) = &mut search.reason
+            && look.or_lost == device_id
+        {
+            look.or_lost = None;
+        }
         search.step = Some(Step::Open(Box::new(found)));
     }
 
@@ -778,10 +794,10 @@ impl Outputs {
         };
         if is_there {
             desk.give_up(index);
-        } else if let Reason::Look(due) = desk.end_search(index) {
+        } else if let Reason::Look(look) = desk.end_search(index) {
             let window = &mut desk.windows[index];
             window.clock.lose();
-            window.output.retry_from(due.max(Instant::now()));
+            window.output.retry_from(look.due.max(Instant::now()));
         }
         self.settle(desk);
     }
@@ -956,8 +972,9 @@ impl Outputs {
     }
 
     /// Lets the windows show what became of their devices, and looks for a device for every window that
-    /// is due for it. Returns false when the engine has stopped.
-    pub(crate) fn check(self: &Arc<Self>, now: Instant) -> bool {
+    /// is due for it, or whose device is back among the `seen` ones. Returns false when the engine has
+    /// stopped.
+    pub(crate) fn check(self: &Arc<Self>, seen: &SeenDevices, now: Instant) -> bool {
         let desk = &mut *self.lock();
         if desk.has_stopped {
             return false;
@@ -966,7 +983,14 @@ impl Outputs {
             let window = &mut desk.windows[index];
             window.leave_gone_device(now);
             window.output.check(&window.clock, now);
-            if window.search.is_none() && window.output.retry_due(now) {
+            if window.search.is_some() {
+                continue;
+            }
+            if !window.output.is_stalled(&window.clock) {
+                let takes_the_default = window.takes_the_default();
+                window.output.see(seen, takes_the_default, now);
+            }
+            if window.output.retry_due(now) {
                 desk.look_for_device(index, now);
             }
         }
@@ -1264,23 +1288,17 @@ impl Desk {
         windows.any(|window| Arc::ptr_eq(&window.clock, stream.clock()))
     }
 
-    /// Whether the window would make the sound on this device louder, without anyone who asked for that:
+    /// Whether a new host would make the sound on this device louder, without anyone who asked for that:
     /// another window plays there, or is about to, and this one only goes there because it is the
-    /// default device now.
+    /// default device of that host.
     fn would_double(&self, device_id: &str, index: usize) -> bool {
         let plays_there = |window: &Window| {
             window.output.device_id() == Some(device_id) && self.stream_of(window).is_some()
         };
         let picked_it = |window: &Window| window.picked.as_deref() == Some(device_id);
         let window = &self.windows[index];
-        let is_moved = window
-            .search
-            .as_ref()
-            .is_some_and(|search| match search.reason {
-                Reason::NewHost => true,
-                Reason::Look(_) => window.output.device_id().is_some(),
-                _ => false,
-            });
+        let search = window.search.as_ref();
+        let is_moved = search.is_some_and(|search| matches!(search.reason, Reason::NewHost));
         if !is_moved || picked_it(window) || plays_there(window) {
             return false;
         }
@@ -1328,34 +1346,47 @@ impl Desk {
 
     /// There is no device for the window now.
     fn give_up(&mut self, index: usize) {
-        let reason = self.end_search(index);
-        let window = &mut self.windows[index];
-        match reason {
-            Reason::Look(due) => window.output.retry_later(due.max(Instant::now())),
-            _ => window.wait_for_a_pick(),
+        match self.end_search(index) {
+            Reason::Look(look) => self.found_nothing(index, look),
+            _ => self.windows[index].wait_for_a_pick(),
         }
     }
 
-    /// Looks for the device that the window misses if the user picked it, once its host lists it, and
-    /// otherwise for the default device its host has now. A window that never had a device looks for
-    /// the default one of the chosen host. Following the default isn't a pick, so the settings stay as
-    /// they were.
+    /// This look has nothing to play on. After the default device it goes on with the one that was gone.
+    fn found_nothing(&mut self, index: usize, look: Look) {
+        let Look { due, or_lost } = look;
+        let Some(lost_id) = or_lost else {
+            let now = due.max(Instant::now());
+            return self.windows[index].output.retry_later(now);
+        };
+        let look = Look { due, or_lost: None };
+        let (lane, step) = (Lane::of(&lost_id), Step::FindListed(lost_id));
+        self.search(index, lane, step, Reason::Look(look));
+    }
+
+    /// Looks for the device that the window misses if the user picked it, once its host lists it. Otherwise
+    /// it looks for the default device its host has now, also when another window plays there, and then for
+    /// the one that it misses. A window that never had a device looks for the default one of the chosen
+    /// host. Following the default isn't a pick, so the settings stay as they were.
     fn look_for_device(&mut self, index: usize, now: Instant) {
         let window = &self.windows[index];
+        let mut or_lost = None;
         let (lane, step) = match window.output.device_id().map(str::to_owned) {
             None => (Lane::DefaultOf(self.host), Step::Find(None)),
             Some(lost_id) => {
                 let lane = Lane::of(&lost_id);
                 if window.output.is_stalled(&window.clock) {
                     (lane, Step::Check(lost_id))
-                } else if window.picked.as_ref() == Some(&lost_id) {
-                    (lane, Step::FindListed(lost_id))
-                } else {
+                } else if window.takes_the_default() {
+                    or_lost = Some(lost_id.clone());
                     (lane, Step::FindBeside(lost_id))
+                } else {
+                    (lane, Step::FindListed(lost_id))
                 }
             }
         };
-        self.search(index, lane, step, Reason::Look(now));
+        let look = Look { due: now, or_lost };
+        self.search(index, lane, step, Reason::Look(look));
     }
 
     fn leave(&mut self, lane: &Lane) {
@@ -1423,6 +1454,13 @@ impl Window {
         if let Some(Reason::Pick(pick)) = self.search.map(|search| search.reason) {
             let _ = pick.answer.send(Ok(()));
         }
+    }
+
+    /// Whether any default device will do once it has none. Otherwise it waits for the one that the user
+    /// picked.
+    fn takes_the_default(&self) -> bool {
+        let device_id = self.output.device_id();
+        device_id.is_none() || device_id != self.picked.as_deref()
     }
 
     fn wait_for_a_pick(&mut self) {
@@ -1689,12 +1727,12 @@ mod tests {
             let app = app();
             let outputs = app.audio_engine.outputs();
             outputs.follow(layout("main", vec![window("a", None)]), true);
-            assert!(outputs.check(Instant::now()));
+            assert!(outputs.check(&SeenDevices::default(), Instant::now()));
 
             app.audio_engine.stop();
             outputs.follow(layout("main", vec![window("a", None)]), true);
 
-            assert!(!outputs.check(Instant::now()));
+            assert!(!outputs.check(&SeenDevices::default(), Instant::now()));
             assert_eq!(state(&app.store, "a"), Value::Null);
             assert_eq!(
                 outputs.pick("a", "alsa:x", || panic!("it was stored")),
@@ -1747,6 +1785,8 @@ mod tests {
             store: Arc<Store>,
             tap: TapReader,
             now: Instant,
+            /// The devices that PipeWire listed last.
+            seen: SeenDevices,
             /// What the engine is asked to play.
             playing: Arc<Mutex<Vec<PlayingDevice>>>,
             _fan_out: FanOut,
@@ -1822,6 +1862,7 @@ mod tests {
                 store,
                 tap,
                 now: Instant::now(),
+                seen: SeenDevices::default(),
                 playing,
                 _fan_out: fan_out,
             }
@@ -1956,6 +1997,11 @@ mod tests {
                 self.outputs.drop_device(&self.devices.id(name)).unwrap();
             }
 
+            /// The device goes while nothing plays on it.
+            fn plug_out(&self, name: &str) {
+                self.devices.change(name, |device| device.is_there = false);
+            }
+
             fn plug_in(&self, name: &str) {
                 self.devices.change(name, |device| device.is_there = true);
             }
@@ -1963,10 +2009,47 @@ mod tests {
             /// What the watcher does over the next seconds.
             fn wait(&mut self, seconds: u64) {
                 for _ in 0..seconds * 10 {
-                    self.now += SECOND / 10;
-                    self.outputs.check(self.now);
-                    self.rest();
+                    self.look();
                 }
+            }
+
+            fn look(&mut self) {
+                self.now += SECOND / 10;
+                self.check();
+                self.rest();
+            }
+
+            fn check(&self) {
+                self.outputs.check(&self.seen, self.now);
+            }
+
+            /// PipeWire lists its devices again.
+            fn list(&mut self) {
+                self.seen = self.devices.seen(AudioHost::PipeWire, self.now);
+            }
+
+            /// When the app wants to play on the device over the next looks, by their number. There are
+            /// 10 in a second. PipeWire lists its devices every 2 s, and `is_there` says for each list
+            /// whether it has this one.
+            fn tries(
+                &mut self,
+                name: &str,
+                looks: usize,
+                is_there: impl Fn(usize) -> bool,
+            ) -> Vec<usize> {
+                let mut tries = Vec::new();
+                for look in 1..=looks {
+                    if look % 20 == 0 {
+                        let is_there = is_there(look / 20);
+                        self.devices
+                            .change(name, |device| device.is_there = is_there);
+                        self.list();
+                    }
+                    let before = self.devices.tries(name);
+                    self.look();
+                    tries.extend((self.devices.tries(name) > before).then_some(look));
+                }
+                tries
             }
 
             fn wait_until(&mut self, what: &str, reached: impl Fn(&Self) -> bool) {
@@ -1974,7 +2057,7 @@ mod tests {
                 while !reached(self) {
                     assert!(Instant::now() < deadline, "timed out waiting for {what}");
                     thread::sleep(Duration::from_millis(5));
-                    self.outputs.check(self.now);
+                    self.check();
                 }
             }
 
@@ -2298,7 +2381,7 @@ mod tests {
                 "there is no place for it yet"
             );
             studio.now = Instant::now() + SECOND;
-            studio.outputs.check(studio.now);
+            studio.check();
             studio.wait_for("the card", |desk| !desk.streams.is_empty());
 
             assert_eq!(at_first, names[..MAX_OUTPUT_SINKS]);
@@ -2337,7 +2420,7 @@ mod tests {
             let mut is_stored = false;
             at_once(|| studio.outputs.pick("d", &card, || is_stored = true)).unwrap();
             at_once(|| studio.outputs.set_volume("d", 0.5, |_| ())).unwrap();
-            at_once(|| studio.outputs.check(Instant::now()));
+            at_once(|| studio.check());
             assert!(is_stored);
             assert!(!speakers.is_lost());
             assert_eq!(studio.open(), ["speakers", CARD]);
@@ -2755,11 +2838,96 @@ mod tests {
         }
 
         #[test]
-        fn a_default_device_that_is_gone_gives_way_to_the_next_unless_a_window_plays_there() {
-            for (other_window, plays_on) in [
-                (("b", None), Some("headphones")),
-                (("b", Some("headphones")), None),
-            ] {
+        fn a_device_that_is_back_between_two_looks_plays_right_after_the_list_has_it() {
+            for picked in [None, Some("speakers")] {
+                for was_there_at_the_start in [true, false] {
+                    let mut studio = studio(&["speakers"]);
+                    if !was_there_at_the_start {
+                        studio.plug_out("speakers");
+                    }
+                    studio.follow(&[("a", picked)]);
+                    if was_there_at_the_start {
+                        studio.unplug("speakers");
+                    }
+
+                    // It is looked for after 1 s, after 3 s and after 7 s.
+                    studio.wait(4);
+                    studio.list();
+                    studio.plug_in("speakers");
+                    studio.wait(1);
+                    let before_the_list_has_it = studio.open();
+                    studio.list();
+                    studio.look();
+
+                    assert_eq!(before_the_list_has_it, Vec::<&str>::new());
+                    assert_eq!(
+                        studio.open(),
+                        ["speakers"],
+                        "{picked:?}, {was_there_at_the_start}"
+                    );
+                    assert_eq!(studio.status("a"), "open");
+                    assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+                }
+            }
+        }
+
+        #[test]
+        fn a_list_from_before_the_device_was_lost_does_not_say_that_it_is_back() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", Some("speakers")), ("b", Some("headphones"))]);
+            studio.list();
+            studio.unplug("headphones");
+            studio.plug_in("headphones");
+
+            for _ in 0..10 {
+                studio.look();
+            }
+            let within_a_second = studio.open();
+            studio.look();
+
+            assert_eq!(within_a_second, ["speakers"]);
+            assert_eq!(studio.open(), ["speakers", "headphones"]);
+        }
+
+        #[test]
+        fn a_device_that_is_there_but_does_not_open_is_tried_with_longer_and_longer_pauses() {
+            for picked in [None, Some("speakers")] {
+                let mut studio = studio(&["speakers"]);
+                studio.follow(&[("a", picked)]);
+                studio
+                    .devices
+                    .change("speakers", |device| device.opens = false);
+                let lost = studio.devices.id("speakers");
+                studio.outputs.drop_device(&lost).unwrap();
+
+                let tries = studio.tries("speakers", 400, |_| true);
+
+                // The first list after the loss has it, and it is no news in the ones after that.
+                assert_eq!(tries, [11, 20, 40, 80, 160, 260, 360], "{picked:?}");
+                assert_eq!(studio.status("a"), "missing");
+            }
+        }
+
+        #[test]
+        fn a_device_that_comes_and_goes_without_opening_is_tried_once_every_time_that_it_is_back() {
+            for picked in [None, Some("speakers")] {
+                let mut studio = studio(&["speakers"]);
+                studio.follow(&[("a", picked)]);
+                studio.unplug("speakers");
+                studio
+                    .devices
+                    .change("speakers", |device| device.opens = false);
+
+                let tries = studio.tries("speakers", 400, |list| list % 2 == 0);
+
+                let every_other_list: Vec<_> = (1..=10).map(|time| time * 40).collect();
+                assert_eq!(tries, every_other_list, "{picked:?}");
+            }
+        }
+
+        #[test]
+        fn a_default_device_that_is_gone_gives_way_to_the_next_also_when_a_window_plays_there() {
+            for (other_window, gain) in [(("b", None), 1.0), (("b", Some("headphones")), 2.0)] {
                 let mut studio = studio(&["speakers", "headphones"]);
                 studio.follow(&[("a", None), other_window]);
 
@@ -2767,14 +2935,57 @@ mod tests {
                 studio.wait(3);
 
                 assert_eq!(studio.open(), ["headphones"]);
-                assert_eq!(studio.gain(), 1.0, "never twice as loud by itself");
-                let status = if plays_on.is_some() {
-                    "open"
-                } else {
-                    "missing"
-                };
-                assert_eq!(studio.status("a"), status);
+                assert_eq!(studio.gain(), gain);
+                assert_eq!(studio.status("a"), "open");
+                assert_eq!(studio.device_of("a"), Some("headphones"));
+                let name = studio.device_name_in("a");
+                assert!(name.as_str().unwrap().starts_with("headphones"), "{name}");
+                assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+
+                studio.plug_in("speakers");
+                studio.list();
+                studio.wait(20);
+                assert_eq!(studio.open(), ["headphones"], "it plays there now");
             }
+        }
+
+        #[test]
+        fn a_new_default_device_plays_right_after_the_list_has_it() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            studio.plug_out("headphones");
+            studio.follow(&[("a", None)]);
+            studio.unplug("speakers");
+            studio.wait(4);
+            studio.list();
+
+            studio.plug_in("headphones");
+            studio.list();
+            studio.look();
+
+            assert_eq!(studio.open(), ["headphones"]);
+            assert_eq!(studio.device_of("a"), Some("headphones"));
+        }
+
+        #[test]
+        fn a_default_device_that_is_back_plays_when_the_new_default_one_does_not_open() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", None)]);
+            studio
+                .devices
+                .change("headphones", |device| device.opens = false);
+            studio.devices.make_default("headphones");
+            studio.unplug("speakers");
+            studio.wait(4);
+            studio.list();
+            let while_it_is_gone = (studio.open(), studio.device_of("a"));
+
+            studio.plug_in("speakers");
+            studio.list();
+            studio.look();
+
+            assert_eq!(while_it_is_gone, (vec![], Some("speakers")));
+            assert_eq!(studio.open(), ["speakers"]);
+            assert_eq!(studio.status("a"), "open");
         }
 
         #[test]
@@ -2827,6 +3038,33 @@ mod tests {
                 let same_stream = Arc::ptr_eq(&clock, &studio.clock_of("headphones"));
                 assert_eq!(same_stream, !is_unplugged);
             }
+        }
+
+        #[test]
+        fn a_device_that_stood_still_for_long_plays_with_the_first_list_after_it_was_plugged_in_again()
+         {
+            let mut studio = studio(&["speakers", "headphones"]);
+            studio.follow(&[("a", Some("speakers")), ("b", Some("headphones"))]);
+            let clock = studio.clock_of("headphones");
+            studio.wait_until("a callback", |_| clock.frames_consumed() > 0);
+            studio.devices.stand_still("headphones", true);
+            studio.wait_until("the stall", |studio| studio.status("b") == "missing");
+            for _ in 0..5 {
+                studio.list();
+                studio.wait(2);
+            }
+
+            // It went and came between two lists. The watch knows from its serial.
+            studio.devices.stand_still("headphones", false);
+            studio
+                .outputs
+                .drop_device(&studio.devices.id("headphones"))
+                .unwrap();
+            studio.list();
+            studio.look();
+
+            assert_eq!(studio.open(), ["speakers", "headphones"]);
+            assert!(!Arc::ptr_eq(&clock, &studio.clock_of("headphones")));
         }
 
         #[test]
@@ -3073,7 +3311,7 @@ mod tests {
                     .change(CARD, |device| device.is_there = !is_unplugged);
 
                 clock.lose();
-                studio.outputs.check(studio.now);
+                studio.check();
                 assert_eq!(studio.statuses(["a", "b"]), ["missing"; 2]);
                 studio.devices.hang_device(CARD, false);
                 studio.rest();
@@ -3179,7 +3417,7 @@ mod tests {
                     if is_lost {
                         clock.lose();
                     }
-                    studio.outputs.check(studio.now);
+                    studio.check();
                     studio.devices.hang_device(CARD, false);
                     studio.rest();
                     studio.now = Instant::now();

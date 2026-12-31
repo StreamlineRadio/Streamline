@@ -54,9 +54,16 @@ struct Shared {
 struct State {
     /// Only the thread that started last may change the list.
     turn: u64,
-    devices: DeviceList,
-    /// When the host was asked for this list, or last said that it is still right.
-    asked_at: Option<Instant>,
+    seen: SeenDevices,
+}
+
+/// The devices that the host listed last.
+#[derive(Clone, Debug, Default)]
+pub struct SeenDevices {
+    /// When the host was asked for this list, or last said that it is still right. `None` until it has
+    /// answered.
+    pub asked_at: Option<Instant>,
+    pub devices: Arc<DeviceList>,
 }
 
 /// What the host says of a device.
@@ -109,8 +116,7 @@ impl DeviceWatch {
             picked,
             state: Mutex::new(State {
                 turn: 0,
-                devices: DeviceList::default(),
-                asked_at: None,
+                seen: SeenDevices::default(),
             }),
             turn_changed: Condvar::new(),
         };
@@ -138,11 +144,16 @@ impl DeviceWatch {
         });
     }
 
+    /// What the store shows, as the system has it. It asks no host.
+    pub fn seen(&self) -> SeenDevices {
+        self.shared.lock().seen.clone()
+    }
+
     /// The device with this id in the list. It asks no host.
     pub fn listed(&self, device_id: &str) -> Listed {
-        let state = self.shared.lock();
-        let mut inputs = state.devices.inputs.iter();
-        let mut outputs = state.devices.outputs.iter();
+        let SeenDevices { asked_at, devices } = self.seen();
+        let mut inputs = devices.inputs.iter();
+        let mut outputs = devices.outputs.iter();
         let input = inputs
             .find(|device| device.id == device_id)
             .map(|device| (&device.name, true));
@@ -151,7 +162,7 @@ impl DeviceWatch {
             Some((&output.name, false))
         });
         Listed {
-            asked_at: state.asked_at,
+            asked_at,
             device: device.map(|(name, is_input)| ListedDevice {
                 name: name.clone(),
                 is_input,
@@ -218,7 +229,7 @@ impl Shared {
     }
 
     fn take(&self, turn: u64, answer: Option<Listing>, asked_at: Instant) {
-        let is_other = |listing: &Listing| listing.devices != self.lock().devices;
+        let is_other = |listing: &Listing| listing.devices != *self.lock().seen.devices;
         let has_changed = answer.as_ref().is_some_and(is_other);
         // Before the lock is taken, because this can wait for the disk.
         let picked = has_changed.then(|| (self.picked)()).flatten();
@@ -226,7 +237,7 @@ impl Shared {
         if state.turn != turn {
             return;
         }
-        state.asked_at = Some(asked_at);
+        state.seen.asked_at = Some(asked_at);
         let Some(listing) = answer else { return };
         OPEN_DEVICES.lose_gone(&listing, asked_at);
         if has_changed {
@@ -237,7 +248,7 @@ impl Shared {
             let listed = inputs.iter().map(|device| (&*device.id, &*device.name));
             names.list(Direction::Input, listed, picked.as_ref());
             self.publish(&listing.devices);
-            state.devices = listing.devices;
+            state.seen.devices = Arc::new(listing.devices);
         }
     }
 
@@ -579,6 +590,7 @@ mod tests {
         let first = watch.listed(&speakers);
         host.answers(Ok(None));
         let second = watch.listed(&speakers);
+        let seen = watch.seen();
 
         let device = ListedDevice {
             name: "Speakers".to_owned(),
@@ -593,6 +605,8 @@ mod tests {
             "nothing changed, and it was asked again"
         );
         assert_eq!(watch.listed("host:gone").device, None);
+        assert_eq!(seen.devices.outputs, [output("Speakers")]);
+        assert_eq!(seen.asked_at, second.asked_at);
     }
 
     #[test]

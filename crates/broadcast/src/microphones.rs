@@ -18,6 +18,8 @@ use std::{mem, thread};
 use serde_json::{Map, Value, json};
 use streamline_audio::backend::Backend;
 use streamline_audio::device::DeviceError;
+use streamline_audio::device_list::InputDevice;
+use streamline_audio::device_watch::SeenDevices;
 use streamline_audio::graph::GraphBuilder;
 use streamline_audio::input::{DeviceInput, FoundInput};
 use streamline_audio::input_port::{InputPort, Inputs};
@@ -31,7 +33,7 @@ pub use crate::microphone::MicrophoneSettings;
 
 use crate::microphone::EngineMicrophone;
 use crate::outputs::Lane;
-use crate::retry::{FIRST_RETRY, Retry};
+use crate::retry::Retry;
 use crate::window_toasts::{WindowToast, WindowToasts};
 
 /// What the engine does for each microphone window, under the id of the window: `deviceId`,
@@ -326,7 +328,7 @@ impl Microphones {
 
     /// Lets the windows show what became of their devices, and looks for a device for every window that
     /// is due for it.
-    pub(crate) fn check(self: &Arc<Self>, now: Instant) {
+    pub(crate) fn check(self: &Arc<Self>, seen: &SeenDevices, now: Instant) {
         let desk = &mut *self.lock();
         for mut microphone in mem::take(&mut desk.microphones) {
             microphone.follow_name(&self.engine.device_names);
@@ -346,12 +348,14 @@ impl Microphones {
                         microphone.look_later(now);
                     }
                 }
-                None => {
-                    let is_due = microphone.retry.is_some_and(|retry| retry.is_due(now));
-                    if is_due && microphone.search.is_none() {
+                None if microphone.search.is_none() => {
+                    microphone.see(seen, now);
+                    let retry = microphone.retry.as_ref();
+                    if retry.is_some_and(|retry| retry.is_due(now)) {
                         desk.look_for_device(&mut microphone);
                     }
                 }
+                None => {}
             }
             desk.microphones.push(microphone);
         }
@@ -684,6 +688,20 @@ impl Microphone {
         }
     }
 
+    /// Goes by the devices that there are. Its own one is looked for at once when it is back, and comes
+    /// back off air.
+    fn see(&mut self, seen: &SeenDevices, now: Instant) {
+        let Some(retry) = &mut self.retry else {
+            return;
+        };
+        let would_do = |device: &&InputDevice| match &self.settings.device_id {
+            Some(device_id) => device.id == *device_id,
+            None => device.is_default,
+        };
+        let inputs = seen.devices.inputs.iter().filter(would_do);
+        retry.see(seen.asked_at, inputs.map(|device| &*device.id), now);
+    }
+
     /// Plans the next look for the device. Returns whether to log why.
     fn look_later(&mut self, now: Instant) -> bool {
         match &mut self.retry {
@@ -692,7 +710,7 @@ impl Microphone {
                 retry.first_failure()
             }
             None => {
-                self.retry = Some(Retry::new(now + FIRST_RETRY));
+                self.retry = Some(Retry::new(now));
                 true
             }
         }
@@ -831,7 +849,15 @@ mod tests {
 
         /// The microphones look at their devices as if this much time has gone by.
         fn check(&self, after: Duration) {
-            self.microphones().check(Instant::now() + after);
+            let now = Instant::now() + after;
+            self.microphones().check(&SeenDevices::default(), now);
+        }
+
+        /// The same, right after PipeWire listed its devices.
+        fn check_the_list(&self, after: Duration) {
+            let now = Instant::now() + after;
+            let seen = self.devices.seen(AudioHost::PipeWire, now);
+            self.microphones().check(&seen, now);
         }
 
         fn wait_for(&self, what: &str, reached: impl Fn() -> bool) {
@@ -845,7 +871,8 @@ mod tests {
         /// Looks at the devices until the microphone is this. No time goes by for them.
         fn wait_until(&self, window_id: &str, status: &str) {
             self.wait_for(status, || {
-                self.microphones().check(self.opened_at);
+                self.microphones()
+                    .check(&SeenDevices::default(), self.opened_at);
                 self.state(window_id)["status"] == status
             });
         }
@@ -1028,6 +1055,52 @@ mod tests {
         assert!(studio.is_silent());
         studio.talk(true).unwrap();
         studio.wait_to_hear(microphone_sample(0));
+    }
+
+    #[test]
+    fn a_microphone_that_is_back_between_two_looks_records_right_after_the_list_has_it_off_air() {
+        for is_picked in [true, false] {
+            let mut studio = studio();
+            let settings = if is_picked {
+                studio.picked("desk")
+            } else {
+                on(None)
+            };
+            studio.open(settings);
+            studio.talk(true).unwrap();
+            studio.wait_to_hear(microphone_sample(0));
+            for name in ["desk", "headset"] {
+                studio
+                    .devices
+                    .change(name, |device| device.is_there = false);
+            }
+            studio.devices.stand_still("desk", true);
+            studio.wait_until("mic", "missing");
+            studio.check(SECOND);
+            // Three looks, so the next one is 8 s later.
+            for seconds in [3, 6, 9] {
+                studio.check(seconds * SECOND);
+                studio.rest();
+            }
+            studio.check_the_list(4 * SECOND);
+            studio.devices.stand_still("desk", false);
+            studio
+                .devices
+                .change("desk", |device| device.is_there = true);
+            studio.check(5 * SECOND);
+            studio.rest();
+            let before_the_list_has_it = studio.microphones().devices();
+            studio.wait_for_silence();
+
+            studio.check_the_list(5 * SECOND);
+            studio.rest();
+            studio.wait_until("mic", "open");
+
+            assert_eq!(before_the_list_has_it, Vec::<String>::new());
+            assert_eq!(studio.device("mic"), Some("desk"));
+            assert_eq!(studio.state("mic")["isTalking"], false, "{is_picked}");
+            assert!(studio.is_silent());
+        }
     }
 
     #[test]
@@ -1291,7 +1364,8 @@ mod tests {
             id: "mic".to_owned(),
             settings: on(None),
         }]);
-        engine.microphones().check(Instant::now() + 5 * SECOND);
+        let later = Instant::now() + 5 * SECOND;
+        engine.microphones().check(&SeenDevices::default(), later);
 
         assert_eq!(
             snapshot_entry(&store, "mic", INTERFACE)["status"],

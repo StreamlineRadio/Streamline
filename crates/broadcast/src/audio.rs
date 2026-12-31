@@ -235,8 +235,9 @@ pub fn follow_outputs(
                 return;
             };
             audio_engine.outputs.follow_clock(&device_watch);
-            audio_engine.microphones.check(Instant::now());
-            if !audio_engine.outputs.check(Instant::now()) {
+            let seen = device_watch.seen();
+            audio_engine.microphones.check(&seen, Instant::now());
+            if !audio_engine.outputs.check(&seen, Instant::now()) {
                 return;
             }
         }
@@ -658,6 +659,8 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
     use streamline_audio::device::DeviceError;
+    #[cfg(debug_assertions)]
+    use streamline_audio::device_watch::SeenDevices;
     use streamline_audio::engine::Clock;
     use streamline_audio::graph::GraphBuilder;
     #[cfg(debug_assertions)]
@@ -1544,7 +1547,8 @@ pub(crate) mod tests {
                     .set_volume(OUTPUT_WINDOW, volume, |volume| kept = volume)
                     .unwrap();
             }
-            assert!(audio_engine.outputs.check(Instant::now()));
+            let seen = SeenDevices::default();
+            assert!(audio_engine.outputs.check(&seen, Instant::now()));
             assert!(audio_engine.outputs.may_play());
             let _tap = audio_engine.add_master_tap(0).unwrap();
 

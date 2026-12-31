@@ -9,13 +9,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
 use streamline_audio::clock::ClockState;
-use streamline_audio::device::DeviceError;
+use streamline_audio::device::{DeviceError, OutputDevice};
+use streamline_audio::device_watch::SeenDevices;
 use streamline_audio::sink::SinkError;
 use streamline_core::device_names::{DeviceNames, Direction};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::Toast;
 
-use crate::retry::{FIRST_RETRY, Retry};
+use crate::retry::Retry;
 use crate::window_toasts::{WindowToast, WindowToasts};
 
 pub const INTERFACE: &str = "streamline:local-output@1";
@@ -241,19 +242,33 @@ impl LocalOutput {
             if clock.is_gone() {
                 self.retry_from(now);
             } else {
-                self.retry = Some(Retry::new(now));
+                self.retry = Some(Retry::at_once(now));
             }
         }
     }
 
     /// There is no device at `now`, so the looks for one start.
     pub(crate) fn retry_from(&mut self, now: Instant) {
-        self.retry = Some(Retry::new(now + FIRST_RETRY));
+        self.retry = Some(Retry::new(now));
+    }
+
+    /// Goes by the devices that there are, while none plays. The one that is missing is looked for at
+    /// once when it is back, and so is a new default device for a window that `takes_the_default`.
+    pub(crate) fn see(&mut self, seen: &SeenDevices, takes_the_default: bool, now: Instant) {
+        let Some(retry) = &mut self.retry else {
+            return;
+        };
+        let would_do = |device: &&OutputDevice| {
+            let is_missing = self.device_id.as_ref() == Some(&device.id);
+            is_missing || (takes_the_default && device.is_default)
+        };
+        let outputs = seen.devices.outputs.iter().filter(would_do);
+        retry.see(seen.asked_at, outputs.map(|device| &*device.id), now);
     }
 
     /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
     pub(crate) fn retry_due(&self, now: Instant) -> bool {
-        self.retry.is_some_and(|retry| retry.is_due(now))
+        self.retry.as_ref().is_some_and(|retry| retry.is_due(now))
     }
 
     /// Whether a device plays, or has only stalled.

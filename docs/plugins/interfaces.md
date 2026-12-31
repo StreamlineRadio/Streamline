@@ -155,7 +155,14 @@ The user has no limit on how deep, how many or how large the folders are. Every 
 
 Use the `id` of an entry to move it, to remove it, or to put something above it with `beforeId`. Without a `beforeId`, or when that entry is no longer there, songs go to the bottom.
 
-An entry keeps its id for as long as it is in its list, also when the user sorts the list or edits the tags of the file. In another list it gets a new id, which is in the answer of `moveEntries`. An id is never used again for another entry. There is one way in which an old id comes back: the user moved a folder onto one with the same name, which joined the two, and undoes that.
+An entry keeps its id for as long as it is in its list, also when the user sorts the list or edits the tags of the file. In another list it gets a new id, which is in the answer of `moveEntries`. An id is never used again for another entry.
+
+An old id can come back, for the same song in the same list. That happens when the user undoes one of these:
+
+- They moved songs to another folder, or removed them from one.
+- They moved a folder onto one with the same name, which joined the two.
+
+So don't throw away what you keep for an entry as soon as its id is gone.
 
 An id that is no longer in the list isn't an error. `moveEntries` answers `null` for it, and `removeEntries` skips it. `removeEntries` does nothing for a folder that is gone either.
 

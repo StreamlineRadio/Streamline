@@ -134,14 +134,16 @@ describe('Deck', () => {
 		expect(remaining()).toHaveTextContent('-3:00.0');
 	});
 
-	it('fades out a playing song, and only a playing one', async () => {
-		const { onfadeout, rerender } = renderDeck({ ...loaded, isPlaying: true });
+	it('fades out a playing song and a paused one', async () => {
+		for (const deck of [{ ...loaded, isPlaying: true }, loaded]) {
+			const { onfadeout, unmount } = renderDeck(deck);
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
-		expect(onfadeout).toHaveBeenCalledOnce();
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
 
-		await rerender({ deck: loaded });
-		expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			expect(onfadeout).toHaveBeenCalledOnce();
+			unmount();
+		}
 	});
 
 	it('cancels the first load with Eject, and has nothing to stop', async () => {
@@ -906,6 +908,50 @@ describe('Deck', () => {
 			await pass(1000);
 			expect(onfadeout).toHaveBeenCalledOnce();
 			expect(remaining()).toHaveTextContent('-0:02.0');
+		});
+
+		/** A paused song has yet to start when the fade is asked for. The deck says so a moment later. */
+		async function startPausedFade() {
+			vi.useFakeTimers();
+			const rendered = renderDeck(loaded);
+			await fireEvent.click(screen.getByRole('button', { name: 'Fade out' }));
+			return rendered;
+		}
+
+		const started: DeckState = { ...playing, startedAt: 2000 };
+
+		it('counts the fade of a paused song down from the click, before and after it plays', async () => {
+			const { rerender } = await startPausedFade();
+
+			expect(remaining()).toHaveTextContent('-0:03.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+			await pass(200);
+			await rerender({ deck: { ...loaded, volume: 0.5 } });
+			await rerender({ deck: started });
+			await pass(800);
+
+			expect(remaining()).toHaveTextContent('-0:02.0');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeDisabled();
+		});
+
+		it('shows the time left in the song again when the fade of a paused song is paused', async () => {
+			const { rerender } = await startPausedFade();
+			await rerender({ deck: started });
+			await pass(1000);
+
+			await rerender({ deck: { ...loaded, startedAt: 2000 } });
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
+		});
+
+		it('gives a paused song its time left back when the deck never starts it', async () => {
+			await startPausedFade();
+
+			await pass(4000);
+
+			expect(remaining()).toHaveTextContent('-1:54.6');
+			expect(screen.getByRole('button', { name: 'Fade out' })).toBeEnabled();
 		});
 
 		it('shows the time left in the song again when a pause drops the fade', async () => {

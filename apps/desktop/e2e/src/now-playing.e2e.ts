@@ -19,7 +19,7 @@ const TOOL = path.join(
 );
 const EXAMPLE = path.join(repoRoot, 'sdk/examples/now-playing');
 const PLUGIN = 'com.example.now-playing';
-const WINDOW = `section[aria-label="${PLUGIN}"]`;
+const WINDOW = `section:has(iframe[title="${PLUGIN}"])`;
 const NOTHING = 'Er speelt niets';
 const LONG_TITLE =
 	'A title that goes on and on, far past the edge of the window (Extended Club Mix, 2027)';

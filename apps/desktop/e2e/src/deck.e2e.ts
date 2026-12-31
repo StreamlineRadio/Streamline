@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { silentWav } from './silent-wav.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
@@ -653,16 +654,23 @@ describe('the messages in the deck window', () => {
 			return toasts.filter((toast) => getComputedStyle(toast).visibility === 'visible').length;`
 		);
 
-	/** Waits until the message shows, and has slid in all the way, so its buttons are in the window. */
+	/**
+	 * Waits until the message shows, and has slid in all the way, so its buttons are in the window. It
+	 * takes one look at all of it: between two looks a next message can come in on top.
+	 */
 	const waitForToast = (expected: RegExp) =>
 		waitUntil(`the message ${expected}`, async () => {
-			const inPlace = await app.ui.executeScript<boolean>(
+			const textInPlace = await app.ui.executeScript<string | null>(
 				`const toast = document.querySelector(arguments[0]);
-				const layer = toast?.closest('[data-module-toasts]');
-				return toast !== null && toast.getBoundingClientRect().x === layer.getBoundingClientRect().x;`,
+				if (!toast) return null;
+				const layer = toast.closest('[data-module-toasts]');
+				if (toast.getBoundingClientRect().x !== layer.getBoundingClientRect().x) return null;
+				const isMoving = (other) => other.getAnimations().length > 0;
+				if ([...layer.querySelectorAll('[data-toast-id]')].some(isMoving)) return null;
+				return toast.textContent;`,
 				TOAST
 			);
-			return inPlace && (await toastsAtRest()) !== null && expected.test(await toastText());
+			return textInPlace !== null && expected.test(textInPlace);
 		});
 
 	const waitForNoToast = () =>
@@ -687,6 +695,19 @@ describe('the messages in the deck window', () => {
 	const middleOf = async (selector: string) => {
 		const { x, y, width, height } = await place(selector);
 		return { x: x + width / 2, y: y + height / 2 };
+	};
+
+	/**
+	 * Drops the broken files at `at`, each once the message of the one before is in its place: a drop
+	 * cancels the load of a file the deck still reads, and a cancelled load gives no message. Under
+	 * the pointer a new message would wait, so the pointer goes off the messages first.
+	 */
+	const dropBroken = async (files: string[], at: { x: number; y: number }) => {
+		await app.ui.movePointer(await middleOf('input[aria-label="Volume"]'));
+		for (const file of files) {
+			await dropAt(file, at);
+			await waitForToast(new RegExp(path.basename(file)));
+		}
 	};
 
 	/** Where the title and every control of the deck are, and how big. */
@@ -851,6 +872,7 @@ describe('the messages in the deck window', () => {
 		);
 
 	const dismissTheMessage = async () => {
+		await toastsAreInPlace(app.ui);
 		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
 		await waitForNoToast();
 	};
@@ -935,8 +957,7 @@ describe('the messages in the deck window', () => {
 			await loadFile(empty, false);
 			await waitForToast(/empty\.mp3/);
 			assert.deepEqual(await deckPlaces(), before, 'while the failed load shows');
-			await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
-			await waitForNoToast();
+			await dismissTheMessage();
 			assert.deepEqual(await deckPlaces(), before, 'after the failed load');
 
 			await refuseADrop();
@@ -1071,6 +1092,32 @@ describe('the messages in the deck window', () => {
 		await pause();
 	});
 
+	it('fades out a paused song from where it is paused, and moves no control', async () => {
+		const position = async () => Number((await deckState()).position);
+		await showDeck(480, 208);
+		await play();
+		await waitUntil('the song to be a second in', async () => (await position()) > 1);
+		await pause();
+		const pausedAt = await position();
+		const before = await deckPlaces();
+
+		await clickButton('Fade out');
+
+		await waitUntil('the song to play on', async () => (await position()) > pausedAt + 0.2);
+		assert.equal((await deckState()).isPlaying, true);
+		assert.ok((await position()) < pausedAt + FADE_OUT_SECONDS + 0.5);
+		const remaining = seconds(await textOf('[data-testid="deck-remaining"]'));
+		assert.ok(remaining > 0 && remaining < FADE_OUT_SECONDS, `the fade has ${remaining} s left`);
+		assert.deepEqual(await deckPlaces(), before, 'while it fades');
+
+		await waitUntil('the deck to empty', async () => (await deckState()).currentSong === null);
+		await waitUntil(
+			'the end of the countdown',
+			async () => (await textOf('[data-testid="deck-remaining"]')) === '-0:00.0'
+		);
+		assert.deepEqual(await deckPlaces(), before, 'after the fade');
+	});
+
 	it('keeps Play and the slider usable at 240x224 while a long message shows', async () => {
 		await showDeck(240, 224);
 		await refuseADrop();
@@ -1106,8 +1153,7 @@ describe('the messages in the deck window', () => {
 		);
 		assert.deepEqual(message, { cutOff: false, expanded: 'true' });
 		assert.deepEqual(await deckPlaces(), before);
-		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
-		await waitForNoToast();
+		await dismissTheMessage();
 		await pause();
 	});
 
@@ -1136,9 +1182,9 @@ describe('the messages in the deck window', () => {
 		await showDeck(480, 320);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
 		const offTheMessages = await middleOf('input[aria-label="Volume"]');
-		for (const file of [empty, emptyTwo, emptyThree]) await dropAt(file, onTheDeck);
+		await dropBroken([empty, emptyTwo, emptyThree], onTheDeck);
 		await waitUntil('the third message to be counted', async () => (await waitingCount()) === '+1');
-		await waitForToast(/empty-three\.mp3/);
+		await toastsAreInPlace(app.ui);
 		const onTheX = await middleOf(`${TOAST} button[aria-label="Dismiss"]`);
 		/** Whether the countdown under the pointer holds, as it does on a hover. */
 		const holdsUnderThePointer = () =>
@@ -1147,6 +1193,21 @@ describe('the messages in the deck window', () => {
 				return toast?.querySelector('.toast-ring')?.style.animationPlayState === 'paused';`,
 				onTheX.x,
 				onTheX.y
+			);
+		await app.ui.executeScript(
+			`window.addEventListener(
+				'pointermove',
+				(event) => (window.pointerAt = { x: event.clientX, y: event.clientY }),
+				true
+			);
+			return null;`
+		);
+		/** Whether the page has the pointer somewhere else than on the X, where the test left it. */
+		const pointerWasTaken = () =>
+			app.ui.executeScript<boolean>(
+				'return window.pointerAt.x !== arguments[0] || window.pointerAt.y !== arguments[1];',
+				Math.round(onTheX.x),
+				Math.round(onTheX.y)
 			);
 		const showsAtRest = (count: number) =>
 			waitUntil(`${count} messages at rest`, async () => (await toastsAtRest()) === count);
@@ -1157,7 +1218,16 @@ describe('the messages in the deck window', () => {
 
 		await showsAtRest(1);
 		assert.equal(await waitingCount(), '');
-		await waitUntil('the countdown of the message that moved there to hold', holdsUnderThePointer);
+		await waitUntil('the countdown of the message that moved there to hold', async () => {
+			// When an app of another test file opens or closes its window, the page gets a move to where
+			// the mouse of the display is, and the message rightly lets go. Only then it is put back, by
+			// way of another place: the driver sends no move to where it last put the pointer.
+			if (await pointerWasTaken()) {
+				await app.ui.movePointer(offTheMessages, 0);
+				await app.ui.movePointer(onTheX, 0);
+			}
+			return holdsUnderThePointer();
+		});
 
 		// The bottom message goes from under the pointer, so the page hears no pointer leave.
 		await app.ui.movePointer(offTheMessages);
@@ -1204,14 +1274,14 @@ describe('the messages in the deck window', () => {
 
 		await showDeck(480, 320);
 		const onTheDeck = await middleOf('[data-testid="deck-duration"]');
-		for (const file of [empty, emptyTwo]) await dropAt(file, onTheDeck);
+		await dropBroken([empty, emptyTwo], onTheDeck);
 		await waitUntil('two messages', async () => (await shownToasts()) === 2);
 		assert.ok(await lowestIsWholeAfterClosingTheTop(), 'the sliding message is cut off');
 
 		// Under an opened message the stack can scroll, which cuts off what reaches past it.
 		await showDeck(240, 440);
 		const onTheNarrowDeck = await middleOf('[data-testid="deck-duration"]');
-		for (const file of [empty, long, emptyTwo]) await dropAt(file, onTheNarrowDeck);
+		await dropBroken([empty, long, emptyTwo], onTheNarrowDeck);
 		await waitUntil('three messages', async () => (await shownToasts()) === 3);
 		await waitUntil('the arrow', async () =>
 			app.ui.executeScript<boolean>(

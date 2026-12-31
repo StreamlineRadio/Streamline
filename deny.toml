@@ -12,6 +12,7 @@ all-features = true
 [advisories]
 # Unmaintained crates deeper in the tree (like the GTK 3 bindings under Tauri) are not ours to replace.
 unmaintained = "workspace"
+unused-ignored-advisory = "deny"
 ignore = []
 
 [licenses]

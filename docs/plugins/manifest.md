@@ -2,7 +2,7 @@
 
 Every plugin has a `manifest.toml`. It says what the plugin is, what it uses and what the user can set. It is a [TOML](https://toml.io) file in the folder of your plugin, and it goes into the package as it is.
 
-Here is a window plugin with every field but those of the settings, which have [a part of their own](#settings) below:
+Here is a window plugin with every field but those of the [settings](#settings) and the [ports](#ports), which have parts of their own below:
 
 ```toml
 id = "com.alice.jingles"
@@ -40,6 +40,7 @@ access = "control"
 | `[[requires]]`   | no           | [The interfaces that it uses](#requires)                              |
 | `[[settings]]`   | no           | [The settings that the user can change](#settings)                    |
 | `[settingsPage]` | no           | [Your own part of the settings dialog](#your-own-part-of-the-dialog)  |
+| `[[ports]]`      | no           | [Where sound goes in and out](#ports)                                 |
 
 [`streamline-plugin validate`](./getting-started.md#checking) checks the file and says what is wrong and, where it can, on which line. Streamline checks a package by the same rules. A field that isn't on this page is refused, and the file is 64 KiB at most. In TOML, what comes after a `[table]` belongs to that table. So put the fields without one above the first table.
 
@@ -201,6 +202,39 @@ The package then has a `ui/settings.js` as well, also for a module without a win
 ### No passwords
 
 A `text` setting is not for a password or a token. The app keeps it as plain text and shows it on screen. Passwords belong to the secrets API of the host, which keeps them away from plugins. The host API doesn't have a secrets API yet (#836).
+
+## Ports
+
+A port is where sound goes into your module or comes out of it. Each `[[ports]]` table is one port:
+
+```toml
+[[ports]]
+name = "in"
+label = { en = "Music", nl = "Muziek" }
+type = "input"
+
+[[ports]]
+name = "sc"
+label = { en = "Listens to", nl = "Luistert naar" }
+type = "sidechain"
+
+[[ports]]
+name = "out"
+label = { en = "Sound", nl = "Geluid" }
+type = "output"
+```
+
+Every port has these fields:
+
+- `name`: what the routing graph knows the port by. Letters and digits, a letter first, and dots in between as in `in.a`. It has 100 characters at most, and no other port of the module has the same name.
+- `label`: a text, or one per language with at least `en`. One line of 100 characters at most.
+- `type`: `input`, `output` or `sidechain`.
+
+A `sidechain` is an input your module only listens to. A plugin that turns the music down while someone talks has the microphone on its sidechain. Nothing of a sidechain may be in what your module puts out.
+
+A module has 50 ports at most.
+
+Streamline checks the ports, but doesn't connect them yet (#203).
 
 ## Host API versions
 

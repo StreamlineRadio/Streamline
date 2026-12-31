@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use crate::certificates::Certificate;
 use crate::fake_server::{Answer, CONTINUE, FakeServer, Recorded};
 use crate::ports::ClosedPort;
-use crate::support::{PASSWORD, eventually, icecast_config};
+use crate::support::{PASSWORD, eventually, icecast_config, title};
 
 fn tls_config(port: u16) -> IcecastConfig {
     IcecastConfig {
@@ -274,7 +274,7 @@ async fn a_title_goes_over_tls() {
     let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
     let (server, root) =
         FakeServer::start_tls(Answer::Reply(reply.to_vec()), Certificate::Valid).await;
-    let (titles, mut receiver) = watch::channel("Artist - Title".to_owned());
+    let (titles, mut receiver) = watch::channel(title("Artist - Title"));
     drop(titles);
 
     let outcome = send_titles_trusting(&tls_config(server.port), &mut receiver, &[root]).await;
@@ -295,7 +295,7 @@ async fn a_title_goes_over_tls() {
 async fn a_title_is_not_sent_to_a_server_that_fails_the_certificate_check() {
     let (server, _root) =
         FakeServer::start_tls(Answer::Reply(Vec::new()), Certificate::Valid).await;
-    let (titles, mut receiver) = watch::channel("Artist - Title".to_owned());
+    let (titles, mut receiver) = watch::channel(title("Artist - Title"));
     drop(titles);
 
     let outcome = send_titles_trusting(&tls_config(server.port), &mut receiver, &[]).await;

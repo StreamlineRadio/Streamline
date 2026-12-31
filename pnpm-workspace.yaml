@@ -7,3 +7,4 @@ packages:
   - 'sdk/examples/*/ui'
   - 'modules/*'
   - 'scripts'
+  - 'tools/ffmpeg'

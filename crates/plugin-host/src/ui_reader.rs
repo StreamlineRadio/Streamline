@@ -64,7 +64,11 @@ impl UiReader {
             .expect("the module-ui thread starts");
         UiReader {
             files,
-            budget: Mutex::new(Budget::full(Instant::now())),
+            budget: Mutex::new(Budget::full(
+                MAX_PACKAGE_BYTES,
+                BYTES_PER_SECOND,
+                Instant::now(),
+            )),
             reads,
         }
     }
@@ -98,28 +102,32 @@ impl UiReader {
     }
 }
 
-/// The bytes that a module may still load.
+/// How much of something a module may still have. It fills up again as time goes by.
 #[derive(Debug)]
-struct Budget {
-    bytes: f64,
+pub(crate) struct Budget {
+    size: f64,
+    per_second: f64,
+    left: f64,
     filled_at: Instant,
 }
 
 impl Budget {
-    fn full(now: Instant) -> Self {
+    pub fn full(size: u64, per_second: u64, now: Instant) -> Self {
         Budget {
-            bytes: MAX_PACKAGE_BYTES as f64,
+            size: size as f64,
+            per_second: per_second as f64,
+            left: size as f64,
             filled_at: now,
         }
     }
 
-    fn take(&mut self, size: u64, now: Instant) -> bool {
-        let earned = (now - self.filled_at).as_secs_f64() * BYTES_PER_SECOND as f64;
-        self.bytes = (self.bytes + earned).min(MAX_PACKAGE_BYTES as f64);
+    pub fn take(&mut self, amount: u64, now: Instant) -> bool {
+        let earned = (now - self.filled_at).as_secs_f64() * self.per_second;
+        self.left = (self.left + earned).min(self.size);
         self.filled_at = now;
-        let is_enough = self.bytes >= size as f64;
+        let is_enough = self.left >= amount as f64;
         if is_enough {
-            self.bytes -= size as f64;
+            self.left -= amount as f64;
         }
         is_enough
     }
@@ -189,11 +197,11 @@ mod tests {
     #[test]
     fn a_module_that_asks_for_too_much_is_refused_at_once_and_gets_more_later() {
         let (_directory, reader) = reader();
-        reader.budget().bytes = -(MAX_PACKAGE_BYTES as f64);
+        reader.budget().left = -(MAX_PACKAGE_BYTES as f64);
 
         assert!(matches!(read(&reader, "index.js"), Err(NotRead::TooMuch)));
 
-        reader.budget().bytes = 10.0;
+        reader.budget().left = 10.0;
         assert_eq!(read(&reader, "index.js").unwrap(), b"the window");
     }
 
@@ -217,7 +225,7 @@ mod tests {
     #[test]
     fn a_budget_is_enough_for_a_whole_package_and_fills_up_again_by_the_second() {
         let start = Instant::now();
-        let mut budget = Budget::full(start);
+        let mut budget = Budget::full(200 * MB, MB, start);
 
         assert!(!budget.take(200 * MB + 1, start));
         assert!(budget.take(200 * MB, start));
@@ -236,7 +244,7 @@ mod tests {
     #[test]
     fn a_budget_fills_up_while_the_module_keeps_asking() {
         let start = Instant::now();
-        let mut budget = Budget::full(start);
+        let mut budget = Budget::full(200 * MB, MB, start);
         assert!(budget.take(200 * MB, start));
 
         for step in 1..=10_000_u32 {

@@ -63,6 +63,7 @@
 		[data-folder-tree],
 		[data-encoder-list],
 		[data-dialog-body],
+		[data-place-of-page],
 		[data-local-output],
 		[data-module-toasts] [role='presentation']
 	) {

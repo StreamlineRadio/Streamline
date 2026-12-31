@@ -70,11 +70,15 @@ describe('the audio buffer in Settings', { skip: !hasSoundServer }, () => {
 			selector
 		);
 
-	/** Of the menu bar, the status bar, and every window and everything in it. */
+	/**
+	 * Of the menu bar, the status bar, and every window and everything in it. On a busy machine the warning
+	 * about sound that was late can come up at any time. Its room in the status bar is always there.
+	 */
 	const places = () =>
 		app.ui.executeScript<number[][]>(
 			`return [...document.querySelectorAll('body *:not(option)')]
 				.filter((element) => !element.closest('[role="menu"], [data-modal]'))
+				.filter((element) => !element.parentElement.closest('[data-slot="warning"]'))
 				.map((element) => {
 					const { x, y, width, height } = element.getBoundingClientRect();
 					return [x, y, width, height];

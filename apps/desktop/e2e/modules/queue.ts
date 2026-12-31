@@ -11,7 +11,9 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 			ul { height: 100%; margin: 0; padding: 0; list-style: none; box-sizing: border-box; border: 2px solid transparent; }
 			ul.over { border-color: var(--color-secondary-500); }
 			li { height: 24px; user-select: none; }
-		</style><ul></ul>`;
+			select { position: absolute; left: 200px; top: 4px; width: 80px; }
+		</style><ul></ul>
+		<select><option>one</option><option>two</option><option>three</option></select>`;
 	const list = element.querySelector('ul')!;
 	/** Every kind of message about a drag, without those that only say that it is still there. */
 	const heard: string[] = [];

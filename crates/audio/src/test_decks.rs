@@ -39,6 +39,13 @@ pub fn ramp_block(first_frame: u64) -> Block {
     block
 }
 
+/// The next `frames` of a ramp song, interleaved, for a deck that is fed by hand.
+pub fn ramp_samples(frames: Range<usize>) -> Vec<f32> {
+    frames
+        .flat_map(|frame| [ramp_sample(frame as u64), -ramp_sample(frame as u64)])
+        .collect()
+}
+
 /// The gain of the frame `index` frames into a song that goes on after a rest: it comes in over 5 ms.
 pub fn soft_start_gain(index: usize) -> f32 {
     ((index + 1) as f32 / 240.0).min(1.0)

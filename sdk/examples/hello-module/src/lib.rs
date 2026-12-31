@@ -59,7 +59,7 @@ impl Module for Hello {
             log::warn(format_args!("a deck is left out: {error}"));
         }
         if let Message::Event(event) = &message
-            && let Some(deck::Event::Ended { .. }) = deck::Event::read(event)
+            && let Some(deck::Event::Ended(_)) = deck::Event::read(event)
         {
             self.songs_played += 1;
             self.show();

@@ -166,8 +166,8 @@ export interface NowPlayingSourceSong {
  * The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when
  * the module stops or the app quits. An add that has begun is finished.
  *
- * More songs or paths than a command takes fail with `tooMany`, and then nothing is done. More
- * reasons can come.
+ * More songs, entries or paths than a command takes fail with `tooMany`, and then nothing is done.
+ * More reasons can come.
  */
 export interface LibraryCommands {
 	/**
@@ -199,6 +199,49 @@ export interface LibraryCommands {
 	 * The files go to the trash of the system, or for good with `permanently`. The user isn't asked.
 	 */
 	deleteFiles(payload: { songs: string[]; permanently: boolean }): LibraryDeleteOutcome;
+	/**
+	 * Makes a folder at the bottom of another one, or of the top without `parentId`, and gives its
+	 * id. The name loses the spaces around it, and is cut to 255 characters. Fails with `nameTaken`
+	 * when a folder there has that name, ignoring capitals, with `nameEmpty`, with `folderGone` when
+	 * the other folder isn't there, with `allMedia` for a folder in that list, with `tooDeep` for one
+	 * at more than 32 levels, with `tooManyFolders` when the library has 10,000, and with
+	 * `treeTooLarge` when the state `folders` would take more than 1 MiB.
+	 */
+	createFolder(payload: { name: string; parentId?: string | null }): string;
+	/**
+	 * Gives a folder another name, with the rules and the reasons of `createFolder`. A name that isn't
+	 * longer never fails with `treeTooLarge`.
+	 */
+	renameFolder(payload: { folderId: string; name: string }): null;
+	/**
+	 * Moves a folder with everything in it, into another folder or to another place in its own. It
+	 * keeps its id. Fails like `createFolder`, and with `intoItself` when the other folder is the
+	 * folder itself or one in it.
+	 */
+	moveFolder(payload: { request: LibraryMoveFolderRequest }): null;
+	/**
+	 * Deletes a folder with the folders in it. The songs stay in the library. The user isn't asked,
+	 * and there is no undo. Fails with `folderGone`, and with `allMedia` for that list.
+	 */
+	deleteFolder(payload: { folderId: string }): null;
+	/**
+	 * Puts songs in a folder, in the order given. Gives the ids of their entries in the same order,
+	 * with nothing for a song that isn't in the library. Fails with `folderGone`, and with `allMedia`
+	 * for that list.
+	 */
+	addEntries(payload: { request: LibraryAddEntriesRequest }): (number | null)[];
+	/**
+	 * Moves entries to another list, or to another place in their own. Out of `all-media` it adds
+	 * their songs to the folder, and they stay there too. Gives the ids that the entries have now, in
+	 * the order of the request, with nothing for one that wasn't in the list. Fails with `folderGone`
+	 * when one of the lists isn't there, and with `allMedia` for a move from a folder to that list.
+	 */
+	moveEntries(payload: { request: LibraryMoveEntriesRequest }): (number | null)[];
+	/**
+	 * Takes at most 1,000 entries out of a folder, by their ids. Their songs stay in the library. Out
+	 * of `all-media` it does what `removeSongs` does. An entry that isn't in the list is skipped.
+	 */
+	removeEntries(payload: { folderId: string; entries: number[] }): null;
 }
 
 export interface LibraryState {
@@ -245,6 +288,10 @@ export interface LibrarySong {
 
 /** A song in a list. A folder can have the same song twice, so the place has an id too. */
 export interface LibraryEntry {
+	/**
+	 * It stays the same when the entry gets another place in its list, and when the file of the
+	 * song changes. In another list the entry gets a new one. No other entry ever gets it.
+	 */
 	id: number;
 	song: LibrarySong;
 }
@@ -330,6 +377,40 @@ export interface LibraryDeleteOutcome {
 	removalFailed: boolean;
 }
 
+export interface LibraryMoveFolderRequest {
+	folderId: string;
+	/** The folder that it goes into. Nothing for the top. */
+	parentId?: string | null;
+	/**
+	 * The folder there that it goes above. It goes to the bottom without one, and also when that
+	 * one isn't there any more.
+	 */
+	beforeId?: string | null;
+}
+
+export interface LibraryAddEntriesRequest {
+	/** A folder. `all-media` has every song already. */
+	folderId: string;
+	/** The ids of at most 1,000 songs. A folder can have the same song twice. */
+	songs: string[];
+	/**
+	 * The entry of the folder that they go above. They go to the bottom without one, and also when
+	 * that one isn't there any more.
+	 */
+	beforeId?: number | null;
+}
+
+export interface LibraryMoveEntriesRequest {
+	/** The list that they are in. */
+	fromFolderId: string;
+	/** The ids of at most 1,000 entries. They keep the order of their list, whatever the order here. */
+	entries: number[];
+	/** The list that they go to, which can be the same one. */
+	toFolderId: string;
+	/** The entry of that list that they go above, as in `LibraryAddEntriesRequest`. */
+	beforeId?: number | null;
+}
+
 /** A folder of the user. */
 export interface LibraryFolder {
 	/** What `folderId` is in a command. */
@@ -377,3 +458,9 @@ export interface MasterLevel {
 	peak: [number, number];
 	rms: [number, number];
 }
+
+/** The fields that Streamline sends in `live` messages, by the name of the interface. */
+export const LIVE_FIELDS: Record<string, readonly string[]> = {
+	'streamline:deck@1': ['position', 'level'],
+	'streamline:master@1': ['level']
+};

@@ -56,7 +56,7 @@ impl LaunchRequests {
             files = request.files.len(),
             links = request.links.len(),
             dropped,
-            "a second launch handed over its arguments"
+            "took the arguments of a launch"
         );
         if request.files.is_empty() && request.links.is_empty() {
             return;
@@ -67,6 +67,17 @@ impl LaunchRequests {
             tracing::warn!("too many launch requests are waiting, dropped the oldest");
         }
         pending.push_back(request);
+    }
+
+    /// Takes out the files that `is_wanted` says yes to, for whoever acts on them.
+    pub fn take_files(&self, is_wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = Vec::new();
+        for request in pending.iter_mut() {
+            taken.extend(request.files.extract_if(.., |file| is_wanted(file)));
+        }
+        pending.retain(|request| !(request.files.is_empty() && request.links.is_empty()));
+        taken
     }
 
     /// The requests that have not been acted on, oldest first.
@@ -195,6 +206,25 @@ mod tests {
         let requests = LaunchRequests::default();
         requests.receive(handover);
         requests.pending()
+    }
+
+    #[test]
+    fn whoever_acts_on_some_files_takes_them_and_leaves_the_rest() {
+        let folder = tempfile::tempdir().unwrap();
+        let [plugin, other, song] =
+            ["a.slplugin", "b.slplugin", "c.mp3"].map(|name| file_in(folder.path(), name));
+        let requests = LaunchRequests::default();
+        requests.receive(&handover(&["a.slplugin", "c.mp3"], folder.path()));
+        requests.receive(&handover(&["b.slplugin"], folder.path()));
+
+        let taken = requests.take_files(|file| file.extension().unwrap() == "slplugin");
+
+        assert_eq!(taken, [plugin, other]);
+        let left = LaunchRequest {
+            files: vec![song],
+            links: Vec::new(),
+        };
+        assert_eq!(requests.pending(), [left]);
     }
 
     fn file_in(folder: &Path, name: &str) -> PathBuf {

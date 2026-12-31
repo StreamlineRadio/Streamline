@@ -240,6 +240,21 @@ async fn leaves_space_around_the_title_out() {
 }
 
 #[tokio::test]
+async fn a_title_that_a_shoutcast_server_skips_goes_out_as_it_is() {
+    for (text, song) in [
+        ("Track 1", "Track%201"),
+        ("(Song)", "%28Song%29"),
+        ("Radio Online", "Radio%20Online"),
+    ] {
+        let server = MetadataServer::ok().await;
+
+        let (_titles, _sending) = send_titles_to(&server, text);
+
+        assert_eq!(server.first_request().await[0].song(), song);
+    }
+}
+
+#[tokio::test]
 async fn cuts_a_title_that_would_make_the_request_too_long_for_icecast() {
     let server = MetadataServer::ok().await;
 

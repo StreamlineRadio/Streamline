@@ -30,7 +30,7 @@ kind = "headless"
 const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TestEntry {
     name: Vec<u8>,
     data: Vec<u8>,

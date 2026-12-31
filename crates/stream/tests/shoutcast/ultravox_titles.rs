@@ -84,7 +84,7 @@ fn tags(artist: &str, title: &str) -> StreamTags {
 
 #[tokio::test]
 async fn the_title_goes_before_the_audio_and_the_next_one_between_it() {
-    let sending = Sending::start(tags("Artist", "Title")).await;
+    let sending = Sending::start(tags("Band", "Title")).await;
     sending.until_audio().await;
     assert_eq!(sending.received().frames[REQUESTS.len()].message, TITLE);
 
@@ -95,7 +95,7 @@ async fn the_title_goes_before_the_audio_and_the_next_one_between_it() {
     assert_eq!(
         titles,
         [
-            xml("<TIT2>Title</TIT2><TPE1>Artist</TPE1>"),
+            xml("<TIT2>Title</TIT2><TPE1>Band</TPE1>"),
             xml("<TIT2>Next</TIT2><TPE1>Another</TPE1>")
         ]
     );
@@ -149,6 +149,76 @@ async fn a_title_without_text_is_not_sent() {
     sending.titles.send(title("Title")).unwrap();
 
     assert_eq!(sending.until_titles(1).await, [xml("<TIT2>Title</TIT2>")]);
+}
+
+/// The server puts the artist in front of the title and looks at the whole line.
+#[tokio::test]
+async fn only_a_line_that_the_server_skips_gets_an_invisible_space_in_front() {
+    for (tags, expected) in [
+        (title("Track 1"), "<TIT2>\u{A0}Track 1</TIT2>"),
+        (
+            tags("'Til Tuesday", "Voices Carry"),
+            "<TIT2>Voices Carry</TIT2><TPE1>\u{A0}'Til Tuesday</TPE1>",
+        ),
+        (
+            tags("Artist", "Song"),
+            "<TIT2>Song</TIT2><TPE1>\u{A0}Artist</TPE1>",
+        ),
+        (tags("(Band)", ""), "<TPE1>\u{A0}(Band)</TPE1>"),
+        (title("\u{FFFE}(Song)"), "<TIT2>\u{A0}(Song)</TIT2>"),
+        (title("\u{FEFF}Track 1"), "<TIT2>\u{A0}Track 1</TIT2>"),
+        (tags("Artist", ""), "<TPE1>Artist</TPE1>"),
+        (
+            tags("Someone", "Track 1"),
+            "<TIT2>Track 1</TIT2><TPE1>Someone</TPE1>",
+        ),
+        (
+            tags("Radio Online", "Radio Online Jingle"),
+            "<TIT2>Radio\u{A0}Online Jingle</TIT2><TPE1>Radio\u{A0}Online</TPE1>",
+        ),
+    ] {
+        let sending = Sending::start(tags).await;
+
+        assert_eq!(sending.until_titles(1).await, [xml(expected)]);
+    }
+}
+
+/// The server skips "%] " anywhere, and it puts a space behind the artist itself.
+#[tokio::test]
+async fn an_artist_that_ends_in_a_percentage_gets_an_invisible_space_behind_it() {
+    for (tags, expected) in [
+        (
+            tags("Band [50%]", "Song"),
+            "<TIT2>Song</TIT2><TPE1>Band [50%]\u{A0}</TPE1>",
+        ),
+        (
+            tags("[50%]", "Song"),
+            "<TIT2>Song</TIT2><TPE1>\u{A0}[50%]\u{A0}</TPE1>",
+        ),
+        (tags("Band [50%]", ""), "<TPE1>Band [50%]</TPE1>"),
+    ] {
+        let sending = Sending::start(tags).await;
+
+        assert_eq!(sending.until_titles(1).await, [xml(expected)]);
+    }
+}
+
+#[tokio::test]
+async fn the_invisible_space_counts_in_the_longest_artist() {
+    for (artist, expected) in [
+        ("(".repeat(300), format!("\u{A0}{}", "(".repeat(255))),
+        (
+            format!("{}%]", "a".repeat(254)),
+            format!("{}%\u{A0}", "a".repeat(254)),
+        ),
+    ] {
+        let sending = Sending::start(tags(&artist, "Song")).await;
+
+        assert_eq!(
+            sending.until_titles(1).await,
+            [xml(&format!("<TIT2>Song</TIT2><TPE1>{expected}</TPE1>"))]
+        );
+    }
 }
 
 /// Listeners get at most 4080 bytes of title from the DNAS, and what is over that in their audio.

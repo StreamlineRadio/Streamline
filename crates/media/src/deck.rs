@@ -137,8 +137,8 @@ struct Shared {
     loads_over: AtomicU64,
     /// Set from the end of a load to the start of an unload, also once the song has ended.
     has_song: AtomicBool,
-    /// Nothing more is coming: the deck's thread has pushed the last audio of the song, or no
-    /// song is loaded.
+    /// Nothing comes after what is in the ring: the deck's thread has pushed the last audio of the
+    /// song, or no song is loaded. While a seek runs it says so of the audio from before it.
     at_end: AtomicBool,
     /// Set by the deck's thread until the new audio is queued: from the start of a seek, and for a
     /// load from the moment it asks for the old audio to be dropped.
@@ -182,14 +182,57 @@ pub struct Deck {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Fills the read-ahead of a [`DeckOutput`] by hand, in place of a deck, so a test says which block
+/// finds how much of the song.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct DeckFeed {
+    ring: Producer<f32>,
+    shared: Arc<Shared>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl DeckFeed {
+    pub fn new() -> (DeckFeed, DeckOutput) {
+        let (producer, consumer) = RingBuffer::new(2 * RING_FRAMES);
+        let shared = Arc::new(Shared {
+            has_song: AtomicBool::new(true),
+            ..Shared::default()
+        });
+        let feed = DeckFeed {
+            ring: producer,
+            shared: Arc::clone(&shared),
+        };
+        let mut output = DeckOutput::new(consumer, shared);
+        // The switch to the song.
+        output.flushes_seen = 1;
+        feed.shared.flush_requested.store(1, Ordering::Release);
+        (feed, output)
+    }
+
+    /// Queues the next frames of the song, interleaved.
+    pub fn push(&mut self, samples: &[f32]) {
+        self.ring.push_entire_slice(samples).unwrap();
+    }
+
+    /// The song ends after what was pushed.
+    pub fn end(&self) {
+        self.shared.at_end.store(true, Ordering::Release);
+    }
+}
+
 /// The engine side of a deck. Real-time safe: it never locks, allocates or waits.
 pub struct DeckOutput {
     ring: Consumer<f32>,
     shared: Arc<Shared>,
     flushes_seen: u64,
     position: u64,
-    /// Frames still to fade in, after a switch while playing or a `set_fade_in`.
+    /// Frames still to fade in, after a switch while playing, a ramp down or a `set_fade_in`.
     fade_in_left: usize,
+    /// Whether anything has played since the last switch or rest.
+    sounds: bool,
+    /// Set by `look_ahead` while there is too little audio to play on: the frames left of the ramp to
+    /// silence, and 0 once it is silent.
+    ramp_down_left: Option<usize>,
 }
 
 impl Deck {
@@ -255,14 +298,7 @@ impl Deck {
             shared: Arc::clone(&shared),
             thread: Some(thread),
         };
-        let output = DeckOutput {
-            ring: consumer,
-            shared,
-            flushes_seen: 0,
-            position: 0,
-            fade_in_left: 0,
-        };
-        Ok((deck, output))
+        Ok((deck, DeckOutput::new(consumer, shared)))
     }
 
     /// Starts loading a file, and returns the id of the load, which its event carries. A load that
@@ -399,6 +435,18 @@ impl Drop for Deck {
 }
 
 impl DeckOutput {
+    fn new(ring: Consumer<f32>, shared: Arc<Shared>) -> Self {
+        Self {
+            ring,
+            shared,
+            flushes_seen: 0,
+            position: 0,
+            fade_in_left: 0,
+            sounds: false,
+            ramp_down_left: None,
+        }
+    }
+
     /// Drops the audio of a previous load or position. Call it every engine block while the deck
     /// is paused: a load or seek only becomes ready once the old audio is gone. `read` does it
     /// while the deck plays, with a fade. What plays after this doesn't fade in.
@@ -409,6 +457,27 @@ impl DeckOutput {
             self.flush(flush);
         }
         self.fade_in_left = 0;
+        self.sounds = false;
+        self.ramp_down_left = None;
+    }
+
+    /// Call it before a `read` of `frames` frames, so a song whose read-ahead falls behind goes silent
+    /// over 5 ms. The read plays in full while a whole ramp is left after it, or when the song ends
+    /// before that. Otherwise it ramps down: the read after it may find nothing new, and then it is too
+    /// late for a ramp. The song is silent until there is enough, and comes back over 5 ms with the next
+    /// frame.
+    pub fn look_ahead(&mut self, frames: usize) {
+        // The ring goes first: all of the song is in it once `at_end` says so.
+        let has_enough = self.ring.slots() / 2 >= frames + FADE_FRAMES
+            || self.shared.at_end.load(Ordering::Acquire);
+        match self.ramp_down_left {
+            // The last frame of the ramp would be silent, so it stays for when the song goes on.
+            None if !has_enough => {
+                self.ramp_down_left = Some(if self.sounds { FADE_FRAMES - 1 } else { 0 });
+            }
+            Some(0) if has_enough => self.ramp_down_left = None,
+            _ => {}
+        }
     }
 
     /// Whether the next frames that it has fade in over 5 ms, like after a switch while playing. For
@@ -444,9 +513,7 @@ impl DeckOutput {
     /// `switches` is whether the ring switched to new audio when the block began.
     fn take(&mut self, out: &mut [f32], switches: bool) -> usize {
         let wanted = out.len() / 2;
-        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * wanted]);
-        let frames = read.len() / 2;
-        self.fade_in(&mut out[..2 * frames]);
+        let frames = self.pop(out);
         self.position += frames as u64;
         // While the ring switches to new audio, a short read isn't buffering. The switch can also
         // end between taking the audio and here. `at_end` is read before `switching`: the deck's
@@ -471,9 +538,11 @@ impl DeckOutput {
         self.position
     }
 
-    /// Everything up to the end of the song has been read, or no song is loaded.
+    /// Everything up to the end of the song has been read and no seek runs, or no song is loaded.
     pub fn is_finished(&self) -> bool {
-        self.shared.at_end.load(Ordering::Acquire) && self.ring.is_empty()
+        self.shared.at_end.load(Ordering::Acquire)
+            && !self.shared.switching.load(Ordering::Acquire)
+            && self.ring.is_empty()
     }
 
     /// The audio it has is from before a [`Deck::rewind_song`], so it mustn't play. Call `sync`
@@ -518,6 +587,8 @@ impl DeckOutput {
         self.flushes_seen = requested;
         self.position = self.shared.flush_position.load(Ordering::Relaxed);
         self.fade_in_left = 0;
+        self.sounds = false;
+        self.ramp_down_left = None;
         self.shared.flush_done.store(requested, Ordering::Release);
     }
 
@@ -525,9 +596,7 @@ impl DeckOutput {
     /// written.
     fn fade_out(&mut self, out: &mut [f32]) -> usize {
         let length = FADE_FRAMES.min(out.len() / 2);
-        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * length]);
-        let frames = read.len() / 2;
-        self.fade_in(&mut out[..2 * frames]);
+        let frames = self.pop(&mut out[..2 * length]);
         for (index, frame) in out[..2 * frames]
             .as_chunks_mut::<2>()
             .0
@@ -539,6 +608,35 @@ impl DeckOutput {
             frame[1] *= gain;
         }
         frames
+    }
+
+    /// Moves the next frames that sound into `out`, with the fade-in and the ramp down on them.
+    /// Returns the frames written.
+    fn pop(&mut self, out: &mut [f32]) -> usize {
+        let most = self
+            .ramp_down_left
+            .map_or(out.len() / 2, |left| left.min(out.len() / 2));
+        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * most]);
+        let frames = read.len() / 2;
+        self.fade_in(&mut out[..2 * frames]);
+        self.ramp_down(&mut out[..2 * frames]);
+        self.sounds |= frames > 0;
+        frames
+    }
+
+    fn ramp_down(&mut self, samples: &mut [f32]) {
+        let Some(left) = &mut self.ramp_down_left else {
+            return;
+        };
+        for frame in samples.as_chunks_mut::<2>().0 {
+            let gain = *left as f32 / FADE_FRAMES as f32;
+            frame[0] *= gain;
+            frame[1] *= gain;
+            *left -= 1;
+            if *left == 0 {
+                self.fade_in_left = FADE_FRAMES;
+            }
+        }
     }
 
     fn fade_in(&mut self, samples: &mut [f32]) {
@@ -1048,7 +1146,6 @@ impl DeckThread {
         let busy_until = (self.clock)() + SEEK_GATE_LIMIT;
         let deck_busy = Some(self.read_gate.deck_busy());
         self.shared.switching.store(true, Ordering::Release);
-        self.shared.at_end.store(false, Ordering::Release);
         self.shared.ready.store(false, Ordering::Release);
         playing.ask(
             Read::Seek(position, mode),
@@ -1971,21 +2068,13 @@ mod tests {
 
     #[test]
     fn a_fade_in_starts_at_the_first_frame_there_is_and_goes_on_in_the_next_read() {
-        let (mut audio, ring) = RingBuffer::new(2 * 300);
-        let mut output = DeckOutput {
-            ring,
-            shared: Arc::default(),
-            flushes_seen: 0,
-            position: 1_000,
-            fade_in_left: 0,
-        };
+        let (mut feed, mut output) = DeckFeed::new();
+        output.position = 1_000;
         let mut samples = [0.0; 2 * 300];
         output.set_fade_in(true);
         assert_eq!(output.read(&mut samples), 0);
 
-        for _ in 0..2 * 300 {
-            audio.push(1.0).unwrap();
-        }
+        feed.push(&[1.0; 2 * 300]);
         let (first, rest) = samples.split_at_mut(2 * 100);
         assert_eq!((output.read(first), output.read(rest)), (100, 200));
 
@@ -1994,6 +2083,78 @@ mod tests {
             assert_eq!(*frame, [gain; 2], "frame {index}");
         }
         assert_eq!(output.position(), 1_300);
+    }
+
+    #[test]
+    fn a_song_that_runs_out_while_it_seeks_ramps_down_and_none_of_it_plays_after_that() {
+        let (mut feed, mut output) = DeckFeed::new();
+        let shared = Arc::clone(&feed.shared);
+        let mut block = [0.0; 2 * 256];
+        let mut read = |block: &mut [f32]| {
+            output.look_ahead(256);
+            (output.read(block), output.position(), output.is_starved())
+        };
+        feed.push(&[0.5; 2 * 1_000]);
+        shared.switching.store(true, Ordering::Release);
+        for position in [256, 512] {
+            assert_eq!(read(&mut block), (256, position, false));
+            assert_eq!(block, [0.5; 2 * 256]);
+        }
+
+        assert_eq!(read(&mut block), (FADE_FRAMES - 1, 751, false));
+        for (index, frame) in block.as_chunks::<2>().0[..FADE_FRAMES - 1]
+            .iter()
+            .enumerate()
+        {
+            let gain = (FADE_FRAMES - 1 - index) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [0.5 * gain; 2], "frame {index}");
+        }
+        assert_eq!(read(&mut block), (0, 751, false));
+
+        // 249 frames of it are left.
+        shared.flush_position.store(5_000, Ordering::Relaxed);
+        shared.flush_requested.store(2, Ordering::Release);
+        assert_eq!(read(&mut block), (0, 5_000, false));
+        assert_eq!(read(&mut block), (0, 5_000, false));
+        feed.push(&[0.25; 2 * 1_000]);
+        shared.switching.store(false, Ordering::Release);
+        assert_eq!(read(&mut block), (256, 5_256, false));
+        for (index, frame) in block.as_chunks::<2>().0.iter().enumerate() {
+            let gain = (index + 1).min(FADE_FRAMES) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [0.25 * gain; 2], "frame {index}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_reaches_its_end_while_it_seeks_plays_to_its_last_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let play_all = |seeks: bool| {
+            let stalled = Arc::new(AtomicBool::new(false));
+            let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+            if seeks {
+                stalled.store(true, Ordering::Relaxed);
+                deck.seek(Duration::from_secs(1), SeekMode::Exact);
+                wait_until(|| !deck.is_ready(), "the seek did not start");
+            }
+            let mut samples = Vec::new();
+            let mut block = [0.0; 2 * 256];
+            loop {
+                output.look_ahead(256);
+                let read = output.read(&mut block);
+                samples.extend_from_slice(&block[..2 * read]);
+                if read < 256 {
+                    break;
+                }
+            }
+            assert_ne!(output.is_finished(), seeks);
+            stalled.store(false, Ordering::Relaxed);
+            samples
+        };
+
+        let whole = play_all(false);
+        assert_eq!(whole.len(), 2 * 3 * 48_000);
+        assert!(play_all(true) == whole);
     }
 
     #[test]

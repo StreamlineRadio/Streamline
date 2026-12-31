@@ -41,12 +41,17 @@ pub(crate) fn load(conn: &Connection) -> Result<HashMap<String, Switch>, Error> 
         .collect())
 }
 
+/// For the thread that writes.
+pub(crate) fn write(conn: &Connection, module_id: &str, switch: Switch) -> Result<(), Error> {
+    let stored = serde_json::to_string(&switch).expect("a switch is JSON");
+    settings::set(conn, &format!("{KEY_PREFIX}{module_id}"), &stored)
+}
+
 /// Waits for the commit.
 pub(crate) fn save(writer: &Writer, module_id: &str, switch: Switch) -> Result<(), Error> {
-    let key = format!("{KEY_PREFIX}{module_id}");
-    let stored = serde_json::to_string(&switch).expect("a switch is JSON");
+    let module_id = module_id.to_owned();
     writer
-        .write(move |conn| settings::set(conn, &key, &stored))?
+        .write(move |conn| write(conn, &module_id, switch))?
         .blocking_recv()
         .map_err(|_| Error::WriterStopped)?
 }

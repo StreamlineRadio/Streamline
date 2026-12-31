@@ -68,9 +68,9 @@ export class Session {
 	}
 
 	/** Starts the app at `application` and waits until the driver has its window. */
-	static async create(driverUrl: string, application: string): Promise<Session> {
+	static async create(driverUrl: string, application: string, args: string[]): Promise<Session> {
 		const { sessionId } = await send<{ sessionId: string }>('POST', `${driverUrl}/session`, {
-			capabilities: { alwaysMatch: { 'tauri:options': { application } } }
+			capabilities: { alwaysMatch: { 'tauri:options': { application, args } } }
 		});
 		return new Session(`${driverUrl}/session/${sessionId}`);
 	}

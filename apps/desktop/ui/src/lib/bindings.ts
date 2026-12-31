@@ -350,6 +350,12 @@ export const commands = {
 	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
 	 */
 	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
+	/** Lets the user pick a plugin, and opens the window for it. */
+	pluginInstallPick: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_pick", undefined, options),
+	/** The user agrees to install the plugin that the window shows. */
+	pluginInstallConfirm: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_confirm", { installId }, options),
+	/** The user closes the window, which also says no when it asks something. */
+	pluginInstallClose: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_close", { installId }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -853,6 +859,51 @@ export type HeldKeys = {
 /**  The pages the Help menu links to. The webview names one, and the URL stays here. */
 export type HelpLink = "documentation" | "reportIssue" | "releases";
 
+export type InstallRefusal = "unreadable" | 
+/**  It is something else, or damaged. */
+"notAPlugin" | "tooLarge" | 
+/**
+ *  There is a file in it that no package may have, such as a link or one with a path that leaves
+ *  the package.
+ */
+"forbiddenFile" | 
+/**  It needs another version of the host API. */
+"otherStreamline" | 
+/**  Its maker has to repair it. */
+"mistake" | 
+/**  It has an id that is for what comes with the app. */
+"reservedId" | "alreadyInstalled" | "otherVersion" | "notSaved";
+
+export type InstallStep = InstallStep_Serialize | InstallStep_Deserialize;
+
+export type InstallStep_Deserialize = 
+/**  The file is being read. */
+{ kind: "checking" } | 
+/**  It waits for the user. */
+{ kind: "asking" } | { kind: "installing" } | { kind: "installed"; 
+/**  Whether it runs is not known yet. */
+isStarting: boolean; 
+/**  Why it can't run. */
+stopReason?: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
+/**  What exactly is wrong, in English, for the maker of the plugin. */
+detail?: string | null; 
+/**  For `otherVersion`. */
+installedVersion?: string | null };
+
+export type InstallStep_Serialize = 
+/**  The file is being read. */
+{ kind: "checking" } | 
+/**  It waits for the user. */
+{ kind: "asking" } | { kind: "installing" } | { kind: "installed"; 
+/**  Whether it runs is not known yet. */
+isStarting: boolean; 
+/**  Why it can't run. */
+stopReason: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
+/**  What exactly is wrong, in English, for the maker of the plugin. */
+detail: string | null; 
+/**  For `otherVersion`. */
+installedVersion: string | null };
+
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
 
@@ -1320,6 +1371,29 @@ export type OpenDialog = {
 	isWarning: boolean,
 };
 
+/**  What the window shows. */
+export type OpenInstall = OpenInstall_Serialize | OpenInstall_Deserialize;
+
+/**  What the window shows. */
+export type OpenInstall_Deserialize = {
+	id: number,
+	/**  The name of the file. */
+	file: string,
+	/**  `null` until the file is read, and when it isn't a package. */
+	plugin?: PluginDetails_Deserialize | null,
+	step: InstallStep_Deserialize,
+};
+
+/**  What the window shows. */
+export type OpenInstall_Serialize = {
+	id: number,
+	/**  The name of the file. */
+	file: string,
+	/**  `null` until the file is read, and when it isn't a package. */
+	plugin: PluginDetails_Serialize | null,
+	step: InstallStep_Serialize,
+};
+
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */
 export type OpenToast = OpenToast_Serialize | OpenToast_Deserialize;
 
@@ -1398,6 +1472,33 @@ export type PathProblem =
 "unreadable" | 
 /**  A located file that is not of a kind the decoders play. */
 "notAudio";
+
+/**  What a plugin says about itself. */
+export type PluginDetails = PluginDetails_Serialize | PluginDetails_Deserialize;
+
+/**  What a plugin says about itself. */
+export type PluginDetails_Deserialize = {
+	moduleId: string,
+	/**  By language, and always in English. */
+	name: { [key in string]: string },
+	version: string,
+	author: string,
+	homepage?: string | null,
+	/**  Of a new window. `null` for a plugin without one. */
+	windowSize?: WindowSize | null,
+};
+
+/**  What a plugin says about itself. */
+export type PluginDetails_Serialize = {
+	moduleId: string,
+	/**  By language, and always in English. */
+	name: { [key in string]: string },
+	version: string,
+	author: string,
+	homepage: string | null,
+	/**  Of a new window. `null` for a plugin without one. */
+	windowSize: WindowSize | null,
+};
 
 /**  Where the pointer is in a window, in physical pixels from the top left of what the webview fills. */
 export type Pointer = {

@@ -92,7 +92,23 @@
 			.moduleLoadAgain(windowId)
 			.catch((err) => console.warn('cannot load the module again', err));
 	}
+
+	function pickPlugin() {
+		commands
+			.pluginInstallPick()
+			.catch((err) => console.warn('cannot let the user pick a plugin', err));
+	}
 </script>
+
+{#snippet button(label: string, onclick: () => void)}
+	<button
+		type="button"
+		class="shrink-0 rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+		{onclick}
+	>
+		{label}
+	</button>
+{/snippet}
 
 {#if stopReason && placeholderReasons.includes(stopReason)}
 	<!-- In the tab order although it does nothing: the keyboard then brings its window to the front,
@@ -107,16 +123,18 @@
 			messagePlace
 		]}
 	>
-		<div
-			role="status"
-			class="m-auto flex max-w-full flex-col gap-2 text-center text-sm select-text"
-		>
-			<p id={messageId} class="wrap-anywhere text-primary-300">{message}</p>
-			{#if stopReason === 'notInstalled'}
-				{#if name}
-					<p class="wrap-anywhere text-primary-100">{name}</p>
+		<div class="m-auto flex max-w-full flex-col items-center gap-3 text-center text-sm">
+			<div role="status" class="flex max-w-full flex-col gap-2 select-text">
+				<p id={messageId} class="wrap-anywhere text-primary-300">{message}</p>
+				{#if stopReason === 'notInstalled'}
+					{#if name}
+						<p class="wrap-anywhere text-primary-100">{name}</p>
+					{/if}
+					<p class="font-mono text-xs break-all text-primary-300" translate="no">{moduleId}</p>
 				{/if}
-				<p class="font-mono text-xs break-all text-primary-300" translate="no">{moduleId}</p>
+			</div>
+			{#if stopReason === 'notInstalled'}
+				{@render button(m.plugin_install_menu(), pickPlugin)}
 			{/if}
 		</div>
 	</div>
@@ -132,13 +150,7 @@
 			>
 				{message}
 			</p>
-			<button
-				type="button"
-				class="shrink-0 rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
-				onclick={loadAgain}
-			>
-				{m.module_load_again()}
-			</button>
+			{@render button(m.module_load_again(), loadAgain)}
 		</div>
 	</div>
 {:else}

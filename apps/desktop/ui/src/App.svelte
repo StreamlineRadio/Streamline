@@ -12,6 +12,7 @@
 		type ModuleState,
 		type ModuleSwitch_Serialize,
 		type OpenDialog,
+		type OpenInstall_Serialize as OpenInstall,
 		type OpenToast,
 		type SettingsForm_Serialize as SettingsForm
 	} from './lib/bindings';
@@ -32,6 +33,7 @@
 	import { pluginSettings } from './modules/plugin-settings';
 	import { windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
+	import InstallPlugin from './plugins/InstallPlugin.svelte';
 	import type { ClosingNote } from './windows/CloseWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
@@ -52,6 +54,9 @@
 
 	const openToasts = $derived(
 		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
+	);
+	const openInstall = $derived(
+		(store.state('host', 'streamline:plugin-install@1')?.open ?? null) as OpenInstall | null
 	);
 	const moduleMessages = $derived(
 		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
@@ -102,7 +107,7 @@
 	});
 
 	/** No window shows before the host said what is off, or some would come and go at the start. */
-	function isShown({ moduleId }: ModuleInstance) {
+	function isShown({ moduleId }: { moduleId: string }) {
 		if (!moduleSwitches) return false;
 		const moduleSwitch = moduleSwitches[moduleId];
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
@@ -252,5 +257,15 @@
 	{/key}
 {/if}
 <ModuleMessages messagesByModule={moduleMessages} />
+<!-- A question of the app goes first. Next to each other the two would share the focus and the keys. -->
+{#if openInstall && openDialogs.length === 0}
+	{#key openInstall.id}
+		<InstallPlugin
+			install={openInstall}
+			showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
+			onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+		/>
+	{/key}
+{/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

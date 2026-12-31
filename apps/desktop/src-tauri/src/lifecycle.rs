@@ -2,6 +2,8 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use crate::plugin_installs::PluginInstalls;
 #[cfg(target_os = "linux")]
 use crate::{module_ui, page_start};
 use crate::{native_quit, navigation, ui_messages, window_place};
@@ -10,6 +12,8 @@ use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
 use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
 use streamline_core::window_place::WindowPlace;
+#[cfg(target_os = "macos")]
+use streamline_plugin_host::{PluginSource, is_package_file};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     App, AppHandle, Manager, RunEvent, Runtime, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -297,6 +301,15 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         RunEvent::Exit => {
             window_place::read(app);
             app.state::<Lifecycle>().shutdown();
+        }
+        // Linux and Windows start the app with the file as an argument.
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            let installs = app.state::<Arc<PluginInstalls>>();
+            let files = urls.iter().filter_map(|url| url.to_file_path().ok());
+            for file in files.filter(|file| is_package_file(file)) {
+                installs.open(file, PluginSource::File);
+            }
         }
         _ => {}
     }

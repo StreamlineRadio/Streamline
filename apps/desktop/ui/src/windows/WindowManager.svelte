@@ -13,6 +13,7 @@
 	import type { AddableModule } from '../modules/addable-modules';
 	import { windowTitle } from '../modules/window-title';
 	import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
+	import type { Size } from './geometry';
 	import { clipAround, movedBy, overlaps, without, withShadow } from '../meters/holes';
 	import { MeterCanvas, setMeterCanvas, type MeterHoles } from '../meters/meter-canvas';
 	import { m } from '../paraglide/messages.js';
@@ -149,6 +150,11 @@
 
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
+	}
+
+	/** Opens a window of the module, or brings the one it has to the front, and gives it the focus. */
+	export async function openWindow(moduleId: string, size: Size) {
+		focusedId = await model.open(moduleId, size);
 	}
 
 	/** What the user chose for all windows of a module, or for a module without one, as JSON. */

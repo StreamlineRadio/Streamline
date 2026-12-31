@@ -218,6 +218,5 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 ## What there isn't yet
 
-- [installing a package](./getting-started.md#what-there-isnt-yet) (#266)
 - a level for each encoder (#343). They all send the master, which has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can

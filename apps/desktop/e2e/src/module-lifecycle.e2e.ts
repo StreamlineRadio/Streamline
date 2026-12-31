@@ -3,13 +3,15 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { startApp, type RunningApp } from './app.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { launchAgain, startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { windowShowsDialog } from './dialogs.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const SONG_SECONDS = 60;
@@ -23,6 +25,7 @@ const PLAYLIST_INTERFACE = 'com.example:playlist@1';
 /** The `index.js` of the jingles, and that of a module that shows nothing. */
 const JINGLES_SCRIPT = `export const mount = (element) => (element.textContent = 'jingles');`;
 const EMPTY_SCRIPT = 'export const mount = () => {};';
+const DECK_PLAYS = 'A deck is playing. If you turn the Deck off, it stops at once.';
 const CRASHED = 'This module crashed and has stopped.';
 
 type Place = { x: number; y: number; width: number; height: number; zIndex: string };
@@ -338,7 +341,6 @@ describe('the modules in the app', () => {
 	});
 
 	it('asks in red before it turns off a Deck that plays, and hides it without a question', async () => {
-		const message = 'A deck is playing. If you turn the Deck off, it stops at once.';
 		await dropSongOnDeck();
 		const play = '[data-window-id="deck-1"] button[title="Play"]:enabled';
 		await waitUntil('the Play button', () =>
@@ -353,11 +355,68 @@ describe('the modules in the app', () => {
 		await setHidden(DECK, false);
 		await windowsAre('the Deck', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
 
-		assert.equal(await turnOffAndPress(DECK, message, 'Cancel'), false);
+		assert.equal(await turnOffAndPress(DECK, DECK_PLAYS, 'Cancel'), false);
 		assert.equal(await deckIsPlaying(), true);
 
-		assert.equal(await turnOffAndPress(DECK, message, 'Turn off'), true);
+		assert.equal(await turnOffAndPress(DECK, DECK_PLAYS, 'Turn off'), true);
 		assert.equal(await deckIsPlaying(), false);
+		await windowsAre('the Deck to go', 'encoders-1', 'library-1', 'jingles-1');
+	});
+
+	it('shows the window that installs a plugin after a question of the app, not under it', async () => {
+		await setEnabled(DECK, true);
+		await windowsAre('the Deck', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
+		await dropSongOnDeck();
+		const play = '[data-window-id="deck-1"] button[title="Play"]:enabled';
+		await waitUntil('the Play button', () =>
+			run<boolean>('return document.querySelector(arguments[0]) !== null', play)
+		);
+		await app.ui.click(play);
+		await waitUntil('the deck to play', deckIsPlaying);
+		/** The titles of all dialogs, and what has the focus in which one. */
+		const dialogs = () =>
+			run<{ titles: string[]; focused: string }>(
+				`const titleOf = (dialog) =>
+					document.getElementById(dialog.getAttribute('aria-labelledby')).textContent.trim();
+				const focused = document.activeElement;
+				const owner = focused.closest('[role="dialog"]');
+				return {
+					titles: [...document.querySelectorAll('[role="dialog"]')].map(titleOf),
+					focused: owner && titleOf(owner) + ': ' + focused.innerText.trim()
+				};`
+			);
+		const dialogsBecome = async (titles: string[], focused: string) => {
+			const expected = JSON.stringify({ titles, focused });
+			let last = '';
+			await waitUntil(expected, async () => {
+				const { titles: shown, focused: inFocus } = await dialogs();
+				last = JSON.stringify({ titles: shown, focused: inFocus });
+				return last === expected;
+			}).catch((err: unknown) => assert.fail(`${String(err)}, there is ${last}`));
+		};
+		const QUESTION = 'Turn off the Deck';
+		const INSTALL = 'Install a plugin';
+
+		const first = setEnabled(DECK, false);
+		await dialogsBecome([QUESTION], `${QUESTION}: Cancel`);
+		const launch = await launchAgain(dataDir, [packageFile], dataDir);
+		assert.equal(launch.exitCode, 0, launch.output);
+		await sleep(1000);
+		await dialogsBecome([QUESTION], `${QUESTION}: Cancel`);
+		await app.ui.press(KEYS.escape);
+		assert.equal(await first, false);
+		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
+
+		const second = setEnabled(DECK, false);
+		await dialogsBecome([QUESTION], `${QUESTION}: Cancel`);
+		await app.ui.press(KEYS.escape);
+		assert.equal(await second, false);
+		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
+		await app.ui.press(KEYS.escape);
+
+		await waitUntil('no dialog', async () => (await dialogs()).titles.length === 0);
+		assert.equal(await deckIsPlaying(), true);
+		assert.equal(await turnOffAndPress(DECK, DECK_PLAYS, 'Turn off'), true);
 		await windowsAre('the Deck to go', 'encoders-1', 'library-1', 'jingles-1');
 	});
 

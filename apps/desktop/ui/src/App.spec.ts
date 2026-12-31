@@ -28,10 +28,13 @@ const {
 	settingsSet,
 	libraryPage,
 	libraryCheck,
+	layoutSave,
 	layoutUpdateInstance,
+	pluginInstallClose,
 	windowDefaults,
 	windowDefaultsMerge,
 	deckSeek,
+	deckLoadFile,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -51,10 +54,13 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	libraryCheck: vi.fn(async () => null),
+	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
+	pluginInstallClose: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
+	deckLoadFile: vi.fn(async () => null),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -77,10 +83,13 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet,
 		libraryPage,
 		libraryCheck,
+		layoutSave,
 		layoutUpdateInstance,
+		pluginInstallClose,
 		windowDefaults,
 		windowDefaultsMerge,
 		deckSeek,
+		deckLoadFile,
 		moduleOpening: () => Promise.resolve(null)
 	}
 }));
@@ -1803,6 +1812,152 @@ describe('App', () => {
 
 			expect(screen.getByRole('heading', { name: 'Streamline' })).toBeInTheDocument();
 			await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+		});
+	});
+
+	describe('the window that installs a plugin', () => {
+		const install = (step: object) => ({
+			instance: 'host',
+			interface: 'streamline:plugin-install@1',
+			state: {
+				open: {
+					id: 5,
+					file: 'jingles.slplugin',
+					plugin: {
+						moduleId: 'com.alice.jingles',
+						name: { en: 'Jingles' },
+						version: '1.0.0',
+						author: 'Alice',
+						homepage: null,
+						windowSize: { width: 400, height: 300 }
+					},
+					step
+				}
+			}
+		});
+		const quitQuestion = {
+			instance: 'host',
+			interface: 'streamline:dialogs@1',
+			state: {
+				open: [
+					{
+						id: 3,
+						titleKey: 'quit_on_air_title',
+						messageKey: 'quit_on_air_message',
+						buttons: [
+							{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+							{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+						],
+						cancelChoice: 'cancel',
+						isWarning: false
+					}
+				]
+			}
+		};
+		const theStoreHas = async (...entries: object[]) => {
+			const [{ onmessage }] = subscriptions[0];
+			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries }]);
+			await tick();
+		};
+		const installWindow = () => screen.queryByRole('dialog', { name: 'Install a plugin' });
+		const question = () => screen.queryByRole('dialog', { name: 'On air' });
+
+		beforeEach(() => {
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+			pluginInstallClose.mockClear();
+			dialogAnswer.mockClear();
+		});
+
+		it('makes way for the window of that plugin', async () => {
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(installWindow()).toBeInTheDocument();
+			await theStoreHas(install({ kind: 'installed', isStarting: false, stopReason: null }));
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+
+			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
+			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+		});
+
+		it('waits for a question of the app, which keeps the focus and the keys', async () => {
+			render(App);
+			await theStoreHas(quitQuestion);
+			const cancel = within(question()!).getByRole('button', { name: 'Cancel' });
+			expect(cancel).toHaveFocus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(cancel).toHaveFocus();
+			await fireEvent.keyDown(cancel, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		it.each([
+			['that window', install({ kind: 'asking' })],
+			['a question of the app', quitQuestion]
+		])(
+			'takes a dropped song to where the user dropped it, before %s covers it',
+			async (_, over) => {
+				layoutActive.mockResolvedValue(deckLayout);
+				const { container } = render(App);
+				await theStoreHas();
+				await vi.waitFor(() =>
+					expect(container.querySelector('[data-deck-window]')).not.toBeNull()
+				);
+				document.elementsFromPoint = () => [
+					document.querySelector('[data-modal]') ??
+						container.querySelector('[data-deck-window] div')!
+				];
+				const [{ onmessage }] = subscriptions[0];
+
+				onmessage([
+					{
+						kind: 'event',
+						epoch: 1,
+						seq: 1,
+						instance: 'host',
+						interface: 'streamline:file-drop@1',
+						event: 'dropped',
+						payload: { paths: ['/music/a.mp3'], x: 40, y: 30, shift: false }
+					},
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 2,
+						instance: over.instance,
+						interface: over.interface,
+						changes: over.state
+					}
+				]);
+
+				await screen.findByRole('dialog');
+				expect(deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.mp3', false);
+				deckLoadFile.mockClear();
+			}
+		);
+
+		it('goes away for a question of the app, and is back after it with the focus on Cancel', async () => {
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			within(installWindow()!).getByRole('button', { name: 'Install' }).focus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(within(question()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(question()).not.toBeInTheDocument();
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
 		});
 	});
 });

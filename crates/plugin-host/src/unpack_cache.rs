@@ -100,9 +100,9 @@ impl UnpackCache {
     }
 }
 
-/// On Windows a folder can't be renamed while anyone has a file in it open, and a virus scanner
+/// On Windows nothing can be renamed while anyone has it, or a file in it, open, and a virus scanner
 /// opens every new file for a moment.
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_denied(|| fs::rename(from, to))
 }
 

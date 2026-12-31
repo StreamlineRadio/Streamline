@@ -45,6 +45,18 @@ describe('Modal', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('stays open for a held Escape and for the rest of a double-click, which were for the one before it', async () => {
+		const onClose = vi.fn();
+		const { getByTitle } = render(Modal, { title: 'T', onClose, children: childrenSnippet });
+
+		expect(await fireEvent.keyDown(window, { key: 'Escape', repeat: true })).toBe(false);
+		await fireEvent.click(getByTitle('Close'), { detail: 2 });
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.click(getByTitle('Close'), { detail: 1 });
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('says that the Escape was for it, so what is around a page of a plugin leaves it alone', async () => {
 		render(Modal, { title: 'T', onClose: vi.fn(), children: childrenSnippet });
 

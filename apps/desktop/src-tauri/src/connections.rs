@@ -59,8 +59,15 @@ pub struct ConnectionMessages {
     toasts: Arc<Toasts>,
     names: Arc<Names>,
     runtime: Handle,
+    last: Arc<Mutex<Last>>,
+}
+
+#[derive(Default)]
+struct Last {
     /// The layout that was the active one the last time, by its id, with its ports.
-    last: Mutex<Option<(String, Vec<AutomaticPort>)>>,
+    active: Option<(String, Vec<AutomaticPort>)>,
+    /// How many changes there were to tell.
+    changes: u64,
 }
 
 /// Tells something of what has this id.
@@ -93,7 +100,7 @@ impl ConnectionMessages {
                 device_of: Box::new(device_of),
             }),
             runtime,
-            last: Mutex::new(None),
+            last: Arc::default(),
         }
     }
 
@@ -102,16 +109,18 @@ impl ConnectionMessages {
     pub fn follow(&self, active: Option<&(Layout, Vec<AutomaticPort>)>) {
         let now = active.map(|(layout, ports)| (layout.id.clone(), ports.clone()));
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = mem::replace(&mut *last, now);
+        let before = mem::replace(&mut last.active, now);
         let (Some((layout, ports)), Some((layout_id, before))) = (active, before) else {
             return;
         };
         if layout.id != layout_id || !self.on_air.is_on_air() {
             return;
         }
-        match autoconnect::moved(&before, ports).as_slice() {
+        let moved = autoconnect::moved(&before, ports);
+        last.changes += u64::from(!moved.is_empty());
+        match moved.as_slice() {
             [] => {}
-            [port] => self.tell(layout, port),
+            [port] => self.tell(layout, port, last.changes),
             moved => {
                 let toast = Toast::info("connections_moved").param("count", moved.len());
                 self.toasts.raise(toast);
@@ -120,13 +129,15 @@ impl ConnectionMessages {
     }
 
     /// Tells it once the devices in the message are known. A Local Output that the user just added only
-    /// opens its device after the decks have followed the layout.
-    fn tell(&self, layout: &Layout, port: &AutomaticPort) {
+    /// opens its device after the decks have followed the layout. By then it can be closed again, or
+    /// there is something newer to tell.
+    fn tell(&self, layout: &Layout, port: &AutomaticPort, change: u64) {
         if !self.names.waits_for_a_device(layout, port) {
             self.toasts.raise(self.names.message(layout, port));
             return;
         }
         let (names, toasts) = (Arc::clone(&self.names), Arc::clone(&self.toasts));
+        let last = Arc::clone(&self.last);
         let (layout, port) = (layout.clone(), port.clone());
         self.runtime.spawn(async move {
             let known = async {
@@ -136,8 +147,23 @@ impl ConnectionMessages {
             };
             // Without the device when it takes too long.
             let _ = timeout(DEVICE_LIMIT, known).await;
-            toasts.raise(names.message(&layout, &port));
+            let last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.changes == change && last.has(&layout, &port) {
+                toasts.raise(names.message(&layout, &port));
+            }
         });
+    }
+}
+
+impl Last {
+    /// Whether the port is still connected to the same ones in this layout.
+    fn has(&self, layout: &Layout, port: &AutomaticPort) -> bool {
+        let Some((layout_id, ports)) = &self.active else {
+            return false;
+        };
+        let is_same =
+            |now: &AutomaticPort| now.port == port.port && now.connected_to == port.connected_to;
+        *layout_id == layout.id && ports.iter().any(is_same)
     }
 }
 
@@ -220,6 +246,7 @@ mod tests {
     use streamline_core::toasts;
     use streamline_plugin_api::{Connect, PortKind};
     use streamline_plugin_host::InstalledPackage;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::decks::tests::{Rig, layout};
@@ -420,25 +447,64 @@ mod tests {
         plugins
     }
 
+    fn runtime() -> Runtime {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_time().build().unwrap()
+    }
+
     #[test]
     fn a_message_goes_without_the_device_when_that_takes_too_long_to_open() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
+        let runtime = runtime();
         let told = Told::on("en", runtime.handle().clone());
         let jingles = ("j", JINGLES, "");
         let output = (HANGS, LOCAL_OUTPUT_MODULE_ID, "");
+        let connected = with_plugins(&[jingles, output], &to_an_output());
         told.follow(&with_plugins(&[jingles], &to_an_output()));
 
-        let at_once = told.follow(&with_plugins(&[jingles, output], &to_an_output()));
+        assert_eq!(told.follow(&connected), []);
+        // As when the user moves a window.
+        assert_eq!(told.follow(&connected), []);
         while open_toasts(&told.store).is_empty() {
             runtime.block_on(async { sleep(DEVICE_PACE).await });
         }
 
-        assert_eq!(at_once, []);
         let toasts = open_toasts(&told.store);
         assert_eq!(toasts[0]["params"]["others"], "Local Output");
+    }
+
+    #[test]
+    fn a_message_that_waits_is_dropped_when_its_connection_goes_or_a_newer_one_is_told() {
+        let jingles = ("j", JINGLES, "");
+        let output = (HANGS, LOCAL_OUTPUT_MODULE_ID, "");
+        let mut plugins = to_an_output();
+        let effect = vec![port("sc", PortKind::Sidechain, &[MIXER])];
+        plugins
+            .read
+            .insert(EFFECT.to_owned(), plugin(false, effect));
+        plugins.installed.extend([EFFECT, MIXER].map(str::to_owned));
+        for (windows, newer) in [
+            (
+                &[jingles][..],
+                Some("The sound of Jingles now goes to Monitor."),
+            ),
+            (&[output], None),
+            (
+                &[jingles, output, ("m", MIXER, "")],
+                Some("com.alice.effect now gets the sound of com.alice.mixer."),
+            ),
+        ] {
+            let runtime = runtime();
+            let told = Told::on("en", runtime.handle().clone());
+            told.follow(&with_plugins(&[jingles], &plugins));
+            assert_eq!(told.follow(&with_plugins(&[jingles, output], &plugins)), []);
+
+            let texts = told.follow(&with_plugins(windows, &plugins)).into_iter();
+            assert_eq!(texts.map(|(_, text)| text).next().as_deref(), newer);
+            runtime.block_on(async { sleep(DEVICE_LIMIT + 10 * DEVICE_PACE).await });
+
+            let toasts = open_toasts(&told.store).len();
+            assert_eq!(toasts, newer.iter().count(), "after {newer:?}");
+        }
     }
 
     #[test]

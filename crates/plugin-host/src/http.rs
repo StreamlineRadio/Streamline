@@ -65,12 +65,13 @@ pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     http.func_wrap_async("send", |mut store, (request,): (Request,)| {
         Box::new(async move {
             let wasi = &mut store.data_mut().wasi;
-            let (status, headers, body) = match wasi.send(request).await {
+            let (url, status, headers, body) = match wasi.send(request).await {
                 Ok(answer) => answer,
                 Err(err) => return Ok((Err(err),)),
             };
             let body = wasi.table.push(body)?;
             Ok((Ok(Response {
+                url,
                 status,
                 headers,
                 body,
@@ -126,7 +127,10 @@ trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 impl Wasi {
-    async fn send(&mut self, request: Request) -> Result<(u16, Vec<Header>, Body), HttpError> {
+    async fn send(
+        &mut self,
+        request: Request,
+    ) -> Result<(String, u16, Vec<Header>, Body), HttpError> {
         let limit = Duration::from_millis(request.timeout.into());
         let deadline = Deadline {
             end: Instant::now() + limit,
@@ -150,13 +154,14 @@ impl Wasi {
                 name: name.to_string(),
                 value: text(value.as_bytes()),
             });
+            let url = outgoing.address();
             let body = Body {
                 server,
                 limit,
                 rest: Bytes::new(),
                 reading: Reading::new(open, outgoing.upload_places),
             };
-            return Ok((head.status.as_u16(), headers.collect(), body));
+            return Ok((url, head.status.as_u16(), headers.collect(), body));
         }
         let server = outgoing.server();
         Err(failed(

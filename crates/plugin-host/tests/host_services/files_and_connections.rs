@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Weak;
 
+use tokio::net::TcpSocket;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -467,12 +468,19 @@ fn a_module_connects_to_a_server() {
     }
 }
 
+/// An address that refuses connections for as long as the socket is there. It keeps the port from the
+/// servers of other tests, and doesn't listen.
+pub fn refuses() -> (TcpSocket, String) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    (socket, address)
+}
+
 #[test]
 fn a_server_that_refuses_is_an_error() {
     let rig = any_module();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let (_socket, address) = refuses();
 
     assert_fails(rig.act("connect", &address), "ConnectionRefused");
     assert!(rig.act("connect", "no-such-host.invalid:80").is_err());

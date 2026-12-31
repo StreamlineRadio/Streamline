@@ -32,6 +32,16 @@ const FOR_ONE_SERVER: [HeaderName; 4] = [
     header::HOST,
 ];
 
+/// All that goes along with a redirect from HTTPS to HTTP.
+const FOR_EVERYONE: [HeaderName; 6] = [
+    header::ACCEPT,
+    header::ACCEPT_ENCODING,
+    header::ACCEPT_LANGUAGE,
+    HeaderName::from_static("icy-metadata"),
+    header::RANGE,
+    header::USER_AGENT,
+];
+
 /// About the body, so they go with it.
 const ABOUT_THE_BODY: [HeaderName; 4] = [
     header::CONTENT_TYPE,
@@ -57,6 +67,11 @@ fn wrong(reason: impl Display) -> HttpError {
 
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
+}
+
+/// Such as `example.org`, or `example.org:8443` when it isn't the usual port.
+fn server_of(url: &Url) -> &str {
+    &url[Position::BeforeHost..Position::AfterPort]
 }
 
 impl Outgoing {
@@ -127,9 +142,12 @@ impl Outgoing {
         port.expect("HTTP has a port of its own")
     }
 
-    /// Such as `example.org`, or `example.org:8443` when it isn't the usual port.
     pub(super) fn server(&self) -> String {
-        self.url[Position::BeforeHost..Position::AfterPort].to_owned()
+        server_of(&self.url).to_owned()
+    }
+
+    pub(super) fn address(&self) -> String {
+        self.url.to_string()
     }
 
     pub(super) fn to_send(&self) -> Result<http::Request<Full<Bytes>>, HttpError> {
@@ -184,12 +202,36 @@ impl Outgoing {
             self.upload_places.clear();
             remove(&mut self.headers, &ABOUT_THE_BODY);
         }
+        let ends_encryption = self.is_encrypted() && next.scheme() == "http";
+        if ends_encryption && !self.body.is_empty() {
+            let reason = format!(
+                "{} sends on to {} without encryption, and the body of a request doesn't go along \
+                 to that",
+                self.server(),
+                server_of(&next)
+            );
+            return Err(failed(ErrorKind::Insecure, reason));
+        }
         if next.origin() != self.url.origin() {
             remove(&mut self.headers, &FOR_ONE_SERVER);
         }
         self.url = next;
         self.take_password();
+        if ends_encryption {
+            self.keep_headers_for_everyone();
+        }
         Ok(true)
+    }
+
+    fn keep_headers_for_everyone(&mut self) {
+        // Without `If-Range` a part can be of another version of the file than the module has.
+        if self.headers.contains_key(header::IF_RANGE) {
+            self.headers.remove(header::RANGE);
+        }
+        let names = self.headers.keys();
+        let others = names.filter(|name| !FOR_EVERYONE.contains(name));
+        let others: Vec<_> = others.cloned().collect();
+        remove(&mut self.headers, &others);
     }
 }
 

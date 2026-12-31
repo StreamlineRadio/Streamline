@@ -242,7 +242,8 @@ interface http {
 		invalid-request,
 		/// No server has that name, it refuses the connection, or there is no network.
 		unreachable,
-		/// The certificate of the server isn't right, or it doesn't do HTTPS.
+		/// The certificate of the server isn't right, it doesn't do HTTPS, or it redirects a request
+		/// with its body from HTTPS to HTTP.
 		insecure,
 		/// The server took longer than the `timeout` of the request.
 		too-late,
@@ -264,6 +265,10 @@ interface http {
 	}
 
 	record response {
+		/// Where the answer came from: the last address when it was redirected, and otherwise the one
+		/// that was asked for. It is written out in full, such as `https://example.org/` for
+		/// `https://example.org`, and has no user name and password.
+		url: string,
 		status: u16,
 		/// Those with the same name are in the order in which they came. A value that isn't UTF-8 is
 		/// read as Latin-1.
@@ -284,8 +289,13 @@ interface http {
 	/// Sends a request and waits until the answer starts. Every status is an answer, also 404.
 	///
 	/// It follows redirects, 10 at most. `Authorization`, `Cookie`, `Proxy-Authorization` and `Host`
-	/// don't go to another server, another port, or from HTTPS to HTTP. After 303, and after 301 and
-	/// 302 of a `POST`, the next request is a `GET` without the body.
+	/// don't go to another server or another port. After 303, and after 301 and 302 of a `POST`, the
+	/// next request is a `GET` without the body.
+	///
+	/// From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range`
+	/// and `User-Agent` go along, and `Range` only without an `If-Range`. A request that would send
+	/// its body again is `insecure` there. What doesn't go along isn't sent after a later redirect
+	/// either.
 	send: func(request: request) -> result<response, http-error>;
 }
 

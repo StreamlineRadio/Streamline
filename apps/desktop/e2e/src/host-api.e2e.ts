@@ -99,6 +99,48 @@ describe('what a module does with hostApi, in the real app', () => {
 		error: { name: 'HostError', kind, ...(reason && { reason }) }
 	});
 
+	/**
+	 * What WebKit does once in a while when it cuts off a module that hangs: the host does the command,
+	 * the page never gets the answer, and the host then has the page subscribe again (page_watch.rs).
+	 */
+	const loseAnswersTo = (command: string) =>
+		run(
+			`const [command] = arguments;
+			const send = window.fetch;
+			window.fetch = (...request) => {
+				const answer = send(...request);
+				if (!String(request[0]).endsWith('/' + command)) return answer;
+				setTimeout(() => {
+					if (window.fetch === send) return;
+					window.fetch = send;
+					window.dispatchEvent(new Event('host-updates-lost'));
+				}, 300);
+				return new Promise(() => {});
+			};
+			return null;`,
+			command
+		);
+
+	/** Holds the next answer back until the page has subscribed again, as if the command took that long. */
+	const delayAnswerTo = (command: string) =>
+		run(
+			`const [command] = arguments;
+			const send = window.fetch;
+			let subscribed;
+			const subscribesAgain = new Promise((resolve) => (subscribed = resolve));
+			window.fetch = async (...request) => {
+				const answer = await send(...request);
+				if (String(request[0]).endsWith('/store_subscribe')) setTimeout(subscribed, 500);
+				if (!String(request[0]).endsWith('/' + command)) return answer;
+				window.dispatchEvent(new Event('host-updates-lost'));
+				await subscribesAgain;
+				window.fetch = send;
+				return answer;
+			};
+			return null;`,
+			command
+		);
+
 	const deckIn = async (windowId: string) => (await shownIn(windowId)).decks['deck-1'] ?? {};
 	const toastsIn = (windowId: string) =>
 		run<string[]>(
@@ -214,6 +256,38 @@ describe('what a module does with hostApi, in the real app', () => {
 			const tooLarge = { song: 'x'.repeat(2 ** 20) };
 			assert.deepEqual(await rpc(windowId, 'load', tooLarge), refused('tooLarge'));
 			assert.deepEqual((await shownIn(windowId)).errors, ['unknownInterface']);
+		});
+
+		it('gets the answer to a command that takes longer than the page needs to subscribe again', async () => {
+			await delayAnswerTo('module_rpc');
+
+			assert.deepEqual(await rpc(windowId, 'seek', { seconds: 13 }), { value: null });
+		});
+
+		it('hears that the answer to a command got lost, and the next one is done', async () => {
+			await loseAnswersTo('module_rpc');
+
+			assert.deepEqual(
+				await rpc(windowId, 'seek', { seconds: 17 }),
+				refused('failed', 'the answer got lost, so nobody knows whether it was done')
+			);
+			assert.deepEqual(await rpc(windowId, 'seek', { seconds: 41 }), { value: null });
+		});
+
+		it('follows the deck again when the answer to a subscription got lost', async () => {
+			await loseAnswersTo('module_subscribe');
+			await run(`window.dispatchEvent(new Event('host-updates-lost')); return null;`);
+			await waitUntil('the page to subscribe again', () =>
+				run<boolean>(`return !String(window.fetch).includes('host-updates-lost');`)
+			);
+
+			for (const seconds of [29, 23]) {
+				await rpc(windowId, 'seek', { seconds });
+				await waitUntil(
+					`the deck at ${seconds} seconds`,
+					async () => (await deckIn(windowId)).position === seconds
+				);
+			}
 		});
 
 		it('gets the cover of a song', async () => {

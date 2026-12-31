@@ -8,6 +8,10 @@ const FILES_IN_WEBKITGTK = ['text/uri-list', 'text/html'];
 /** An image of a web page in WebView2: the browser offers it as a file as well. */
 const IMAGE_IN_WEBVIEW2 = ['text/uri-list', 'text/html', 'Files'];
 
+const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)';
+const MACOS = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML)';
+
 /** jsdom has no `DataTransfer`. */
 function drag(type: string, target: Element, types: string[]) {
 	const dataTransfer = { types, dropEffect: 'copy' };
@@ -25,6 +29,7 @@ describe('refuseOtherDrags', () => {
 		document.body.innerHTML = '<ul></ul><input />';
 		field = document.querySelector('input')!;
 		list = document.querySelector('ul')!;
+		vi.stubGlobal('navigator', { userAgent: LINUX });
 		stop = refuseOtherDrags();
 	});
 
@@ -114,13 +119,18 @@ describe('refuseOtherDrags', () => {
 		}
 	});
 
-	it('refuses an image of a page in WebView2, where the page passes files on', () => {
+	it.each([
+		{ system: 'Windows', userAgent: WINDOWS },
+		{ system: 'macOS', userAgent: MACOS }
+	])('refuses the address of a file on $system, where no page has to leave it', ({ userAgent }) => {
 		stop();
-		vi.stubGlobal('chrome', { webview: {} });
+		vi.stubGlobal('navigator', { userAgent });
 		stop = refuseOtherDrags();
 
-		for (const type of ['dragenter', 'dragover', 'drop']) {
-			expect(drag(type, list, IMAGE_IN_WEBVIEW2).isRefused, type).toBe(true);
+		for (const types of [FILES_IN_WEBKITGTK, IMAGE_IN_WEBVIEW2]) {
+			for (const type of ['dragenter', 'dragover', 'drop']) {
+				expect(drag(type, list, types).isRefused, type).toBe(true);
+			}
 		}
 	});
 

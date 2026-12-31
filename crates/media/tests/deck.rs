@@ -1112,6 +1112,8 @@ fn an_exact_seek_sent_with_the_load_plays_the_same_audio() {
     }
 }
 
+const OPUS_FORMATS: [&str; 4] = ["opus.opus", "opus-mono.opus", "opus.m4a", "opus-5.1.opus"];
+
 const OPUS_FRAMES: usize = 3 * ENGINE_SAMPLE_RATE as usize;
 
 /// How far `audio` is from `expected` relative to `expected`, as the root of the mean squares.
@@ -1127,7 +1129,7 @@ fn relative_error(expected: &[f32], audio: &[f32]) -> f32 {
 
 #[test]
 fn an_opus_song_is_as_long_as_what_was_encoded() {
-    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+    for name in OPUS_FORMATS {
         let (deck, mut output) = new_deck();
         deck.load(fixture(name));
         let event = next_event(&deck, &mut output);
@@ -1150,7 +1152,7 @@ fn an_opus_song_starts_where_the_same_song_in_flac_does() {
     next_event(&flac_deck, &mut flac_output);
     let flac = read_to_end(&mut flac_output);
 
-    for name in ["opus.opus", "opus.m4a"] {
+    for name in ["opus.opus", "opus.m4a", "opus-5.1.opus"] {
         let (opus_deck, mut opus_output) = new_deck();
         opus_deck.load(fixture(name));
         next_event(&opus_deck, &mut opus_output);
@@ -1162,13 +1164,16 @@ fn an_opus_song_starts_where_the_same_song_in_flac_does() {
                 offset.abs() <= 2,
                 "{name} at frame {frame}: {offset} frames off"
             );
+            let samples = 2 * frame..2 * (frame + 4_800);
+            let error = relative_error(&flac[samples.clone()], &opus[samples]);
+            assert!(error < 0.05, "{name} at frame {frame}: {error} off");
         }
     }
 }
 
 #[test]
 fn an_exact_opus_seek_plays_the_audio_of_the_position_from_its_first_frame() {
-    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+    for name in OPUS_FORMATS {
         let (deck, mut output) = new_deck();
         deck.load(fixture(name));
         assert_loaded(next_event(&deck, &mut output), &fixture(name));
@@ -1193,7 +1198,7 @@ fn an_exact_opus_seek_plays_the_audio_of_the_position_from_its_first_frame() {
 
 #[test]
 fn an_opus_song_plays_on_to_its_end_after_a_seek() {
-    for name in ["opus.opus", "opus-mono.opus", "opus.m4a"] {
+    for name in OPUS_FORMATS {
         let (deck, mut output) = new_deck();
         deck.load(fixture(name));
         assert_loaded(next_event(&deck, &mut output), &fixture(name));
@@ -1206,11 +1211,165 @@ fn an_opus_song_plays_on_to_its_end_after_a_seek() {
     }
 }
 
+/// The tones of the channels in `fixtures/audio/surround`, in Hz, the front left and right first.
+const TONES: [f32; 8] = [
+    400.0, 600.0, 1_000.0, 1_400.0, 1_800.0, 2_200.0, 2_600.0, 3_000.0,
+];
+
+/// The one tone in each channel of a file from `fixtures/audio/surround`, or `None` for silence.
+fn tones_of(path: &Path) -> [Option<f32>; 2] {
+    let (_, samples) = play_whole(path);
+    assert_eq!(samples.len(), 2 * 12_000, "{}", path.display());
+    // Every tone has a whole number of cycles in 100 ms, so none of them counts for another.
+    let frames = &samples.as_chunks::<2>().0[4_800..9_600];
+    [0, 1].map(|channel| {
+        let audible: Vec<f32> = TONES
+            .into_iter()
+            .filter(|tone| {
+                let (sine, cosine) = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, frame)| {
+                        let phase = index as f32 * tone / 48_000.0 * std::f32::consts::TAU;
+                        (frame[channel] * phase.sin(), frame[channel] * phase.cos())
+                    })
+                    .fold((0.0, 0.0), |sum, part| (sum.0 + part.0, sum.1 + part.1));
+                // The tones have an amplitude of 0.3.
+                2.0 * f32::hypot(sine, cosine) / frames.len() as f32 > 0.02
+            })
+            .collect();
+        assert!(audible.len() < 2, "{}: {audible:?}", path.display());
+        audible.first().copied()
+    })
+}
+
+#[test]
+fn a_surround_opus_song_plays_its_front_left_and_front_right() {
+    for name in [
+        "3.0.opus", "4.0.opus", "5.0.opus", "5.1.opus", "5.1.m4a", "6.1.opus", "7.1.opus",
+    ] {
+        let tones = tones_of(&fixture("surround").join(name));
+        assert_eq!(tones, [Some(TONES[0]), Some(TONES[1])], "{name}");
+    }
+}
+
+#[test]
+fn an_opus_song_whose_channels_have_no_position_plays_the_first_two() {
+    for name in ["discrete.opus", "discrete.m4a"] {
+        let path = fixture("surround").join(name);
+        assert_eq!(tones_of(&path), [Some(TONES[0]), Some(TONES[1])], "{name}");
+
+        let (deck, mut output) = new_deck();
+        deck.load(&path);
+        assert_loaded(next_event(&deck, &mut output), &path);
+        let reference = read_to_end(&mut output);
+        for seconds in [0.1, 0.0] {
+            let position = Duration::from_secs_f64(seconds);
+            deck.seek(position, SeekMode::Exact);
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { position },
+                "{name}"
+            );
+            let frame = engine_frames(seconds) as usize;
+            let audio = read_frames(&mut output, 4_800);
+            let error = relative_error(&reference[2 * frame..2 * frame + audio.len()], &audio);
+            assert!(error < 0.01, "{name} at {seconds} s: {error} off");
+        }
+    }
+}
+
+#[test]
+fn the_mapping_table_of_an_opus_header_says_where_the_front_pair_is() {
+    let directory = tempfile::tempdir().unwrap();
+    // The file has the front pair in its first stream, the rear pair (1,800 and 2,200 Hz) in the
+    // second, and the centre (1,000 Hz) in the third. The entries of the front left and the front
+    // right are the first and the third.
+    for (front_left, front_right, tones) in [
+        (0, 1, [Some(400.0), Some(600.0)]),
+        (1, 0, [Some(600.0), Some(400.0)]),
+        (0, 0, [Some(400.0), Some(400.0)]),
+        (4, 2, [Some(1_000.0), Some(1_800.0)]),
+        (3, 4, [Some(2_200.0), Some(1_000.0)]),
+        (255, 3, [None, Some(2_200.0)]),
+        (255, 255, [None, None]),
+    ] {
+        let path = changed_ogg(directory.path(), "surround/5.1.opus", |pages| {
+            pages[0].packets[0][21] = front_left;
+            pages[0].packets[0][23] = front_right;
+        });
+        assert_eq!(tones_of(&path), tones, "{front_left} and {front_right}");
+    }
+}
+
+#[test]
+fn an_opus_file_with_a_mapping_table_plays_with_one_and_two_channels() {
+    let directory = tempfile::tempdir().unwrap();
+    // More streams than channels: the header leaves out the rear pair, which the packets still have.
+    for family in [1, 255] {
+        for (channels, tones) in [
+            (1, [Some(TONES[0]), Some(TONES[0])]),
+            (2, [Some(TONES[0]), Some(TONES[1])]),
+        ] {
+            let path = changed_ogg(directory.path(), "surround/4.0.opus", |pages| {
+                let header = &mut pages[0].packets[0];
+                header[9] = channels;
+                header[18] = family;
+                header.truncate(21 + usize::from(channels));
+            });
+            assert_eq!(tones_of(&path), tones, "{channels} in family {family}");
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_surround_opus_streams_plays_like_a_chain_of_stereo_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain = |first: &str, second: &str| {
+        let mut bytes = fs::read(fixture(first)).unwrap();
+        let mut pages = ogg::read_pages(&fs::read(fixture(second)).unwrap());
+        for page in &mut pages {
+            page.serial += 1;
+        }
+        bytes.extend(ogg::write_pages(&pages));
+        let path = directory.path().join("chain.opus");
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let (stereo_duration, stereo_audio) = play_whole(&chain("opus.opus", "opus.opus"));
+
+    for (first, second) in [
+        ("opus-5.1.opus", "opus-5.1.opus"),
+        ("opus-5.1.opus", "opus.opus"),
+        ("opus.opus", "opus-5.1.opus"),
+    ] {
+        let path = chain(first, second);
+        let (duration, audio) = play_whole(&path);
+        assert_eq!(duration, stereo_duration, "{first} and {second}");
+        assert_eq!(audio.len(), stereo_audio.len(), "{first} and {second}");
+
+        // Back into the first stream after the end of it.
+        let (deck, mut output) = new_deck();
+        deck.load(&path);
+        assert_loaded(next_event(&deck, &mut output), &path);
+        read_to_end(&mut output);
+        let position = Duration::from_secs(1);
+        deck.seek(position, SeekMode::Exact);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::Seeked { position }
+        );
+        let heard = read_frames(&mut output, 4_800);
+        let error = relative_error(&audio[2 * 48_000..2 * 52_800], &heard);
+        assert!(error < 0.01, "{first} and {second}: {error} off");
+    }
+}
+
 /// A copy of an Ogg fixture with its pages changed.
 fn changed_ogg(directory: &Path, name: &str, change: impl FnOnce(&mut Vec<ogg::Page>)) -> PathBuf {
     let mut pages = ogg::read_pages(&fs::read(fixture(name)).unwrap());
     change(&mut pages);
-    let path = directory.join(name);
+    let path = directory.join(Path::new(name).file_name().unwrap());
     fs::write(&path, ogg::write_pages(&pages)).unwrap();
     path
 }
@@ -1228,23 +1387,25 @@ fn play_whole(path: &Path) -> (Option<Duration>, Vec<f32>) {
 #[test]
 fn an_opus_output_gain_is_applied() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, plain) = play_whole(&fixture("opus.opus"));
+    for name in ["opus.opus", "opus-5.1.opus"] {
+        let (_, plain) = play_whole(&fixture(name));
 
-    // The gain is the i16 at byte 16 of the OpusHead packet, in 1/256 dB.
-    for gain in [-1_536_i16, 1_280] {
-        let path = changed_ogg(directory.path(), "opus.opus", |pages| {
-            pages[0].packets[0][16..18].copy_from_slice(&gain.to_le_bytes());
-        });
+        // The gain is the i16 at byte 16 of the OpusHead packet, in 1/256 dB.
+        for gain in [-1_536_i16, 1_280] {
+            let path = changed_ogg(directory.path(), name, |pages| {
+                pages[0].packets[0][16..18].copy_from_slice(&gain.to_le_bytes());
+            });
 
-        let (_, played) = play_whole(&path);
+            let (_, played) = play_whole(&path);
 
-        let factor = 10_f32.powf(f32::from(gain) / 5_120.0);
-        assert_eq!(played.len(), plain.len());
-        for (index, (sample, plain_sample)) in played.iter().zip(&plain).enumerate() {
-            assert!(
-                (sample - plain_sample * factor).abs() < 1e-5,
-                "gain {gain}, sample {index}: {sample} for {plain_sample}"
-            );
+            let factor = 10_f32.powf(f32::from(gain) / 5_120.0);
+            assert_eq!(played.len(), plain.len(), "{name}");
+            for (index, (sample, plain_sample)) in played.iter().zip(&plain).enumerate() {
+                assert!(
+                    (sample - plain_sample * factor).abs() < 1e-5,
+                    "{name}, gain {gain}, sample {index}: {sample} for {plain_sample}"
+                );
+            }
         }
     }
 }
@@ -1252,26 +1413,47 @@ fn an_opus_output_gain_is_applied() {
 #[test]
 fn an_empty_opus_packet_plays_nothing() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, plain) = play_whole(&fixture("opus.opus"));
-    let path = changed_ogg(directory.path(), "opus.opus", |pages| {
-        pages[2].packets.insert(10, Vec::new());
-    });
+    for name in ["opus.opus", "opus-5.1.opus"] {
+        let (_, plain) = play_whole(&fixture(name));
+        let path = changed_ogg(directory.path(), name, |pages| {
+            pages[2].packets.insert(10, Vec::new());
+        });
 
-    let (_, played) = play_whole(&path);
+        let (_, played) = play_whole(&path);
 
-    assert!(
-        played == plain,
-        "{} samples for {}",
-        played.len(),
-        plain.len()
-    );
+        assert!(
+            played == plain,
+            "{name}: {} samples for {}",
+            played.len(),
+            plain.len()
+        );
+    }
+}
+
+#[test]
+fn a_damaged_opus_packet_is_skipped_and_the_song_plays_on() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["opus.opus", "opus-5.1.opus"] {
+        // Three frames of one length, where what is left of the packet doesn't divide by three.
+        let path = changed_ogg(directory.path(), name, |pages| {
+            pages[2].packets[10] = vec![0xFF, 0x03, 0x01, 0x02];
+        });
+
+        let (_, played) = play_whole(&path);
+
+        assert_eq!(played.len(), 2 * (OPUS_FRAMES - 960), "{name}");
+    }
 }
 
 #[test]
 fn a_stream_cut_from_a_longer_one_plays_and_seeks_like_a_whole_file() {
     let directory = tempfile::tempdir().unwrap();
     // Where the cut starts in the stream, in frames of the file's sample rate: 10 s.
-    for (name, offset) in [("opus.opus", 480_000), ("vorbis.ogg", 441_000)] {
+    for (name, offset) in [
+        ("opus.opus", 480_000),
+        ("opus-5.1.opus", 480_000),
+        ("vorbis.ogg", 441_000),
+    ] {
         let cut = changed_ogg(directory.path(), name, |pages| {
             for page in pages.iter_mut().filter(|page| page.granule > 0) {
                 page.granule += offset;

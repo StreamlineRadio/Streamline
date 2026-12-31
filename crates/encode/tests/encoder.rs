@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_encode::{
-    Codec, CodecError, Encoder, EncoderState, EncoderStatus, INPUT_SAMPLE_RATE, PcmFormat,
-    PcmWriter, STATUS_INTERVAL,
+    Codec, CodecError, Encoder, EncoderState, EncoderStatus, INPUT_SAMPLE_RATE, MakeCodec,
+    PcmFormat, PcmWriter, Rotation, STATUS_INTERVAL, Setbacks,
 };
 
 /// Writes one byte per input frame, optionally slowly, with an error or with a panic.
@@ -42,7 +42,7 @@ impl Codec for FakeCodec {
 
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.fail {
-            return Err(CodecError("broken codec".into()));
+            return Err(CodecError::Failed("broken codec".into()));
         }
         assert!(!self.panic, "codec bug");
         thread::sleep(self.delay);
@@ -52,6 +52,40 @@ impl Codec for FakeCodec {
 
     fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
         Ok(())
+    }
+}
+
+/// Gives nothing until it `works`.
+struct BrokenCodec {
+    setbacks: Setbacks,
+    works: bool,
+}
+
+impl Codec for BrokenCodec {
+    fn pcm_format(&self) -> PcmFormat {
+        PcmFormat {
+            sample_rate: INPUT_SAMPLE_RATE,
+            channels: 2,
+        }
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        128
+    }
+
+    fn encode(&mut self, _pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if self.works {
+            out.push(0);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), CodecError> {
+        Ok(())
+    }
+
+    fn setbacks(&self) -> Setbacks {
+        self.setbacks.clone()
     }
 }
 
@@ -108,24 +142,26 @@ fn a_slow_sink_drops_the_oldest_bytes_and_counts_dropouts_net() {
     assert!(status.dropouts.net > 0);
     assert!(kept <= 30_000);
     assert_eq!(kept + status.dropouts.net, status.bytes);
-    assert_eq!(status.buffered_seconds, kept as f64 / 1_000.0);
+    let kept_seconds = kept as f64 / f64::from(INPUT_SAMPLE_RATE);
+    assert!((status.buffered_seconds - kept_seconds).abs() < 0.000_1);
 }
 
 #[test]
-fn trimming_the_reader_drops_the_oldest_bytes_without_counting_dropouts_net() {
+fn starting_over_drops_the_oldest_audio_without_counting_dropouts_net() {
     let (encoder, mut writer, mut reader, statuses) = start(FakeCodec::new(128));
     push_seconds(&mut writer, 1.5);
     drop(encoder);
 
-    let trimmed = reader.trim_to(30_000);
+    let trimmed = reader.start_over(Duration::from_secs(1));
 
     let status = last_status(&statuses);
     let mut kept = 0;
     while let Some(chunk) = reader.pop() {
         kept += chunk.len();
     }
-    assert!(trimmed > 0);
-    assert!(kept <= 30_000);
+    // The fake codec writes 48,000 bytes a second, and the ring holds whole chunks of up to 4,096.
+    assert!(kept <= 48_000, "{kept}");
+    assert!(kept > 48_000 - 4_096, "{kept}");
     assert_eq!(kept + trimmed, status.bytes as usize);
     assert_eq!(status.dropouts.net, 0);
 }
@@ -191,7 +227,10 @@ fn a_codec_error_fails_the_encoder() {
         .iter()
         .find(|(_, status)| status.state == EncoderState::Failed)
         .unwrap();
-    assert_eq!(status.last_error, Some(CodecError("broken codec".into())));
+    assert_eq!(
+        status.last_error,
+        Some(CodecError::Failed("broken codec".into()))
+    );
 
     // The input never blocks, even with the encoder thread gone.
     push_seconds(&mut writer, 3.0);
@@ -213,9 +252,50 @@ fn a_codec_panic_fails_the_encoder() {
         .expect("the status stays Running after a codec panic");
     assert_eq!(
         status.last_error,
-        Some(CodecError("panicked: codec bug".into()))
+        Some(CodecError::Failed("panicked: codec bug".into()))
     );
     drop(encoder);
+}
+
+/// The codec of the next file knows nothing of what went wrong in the one before.
+#[test]
+fn an_encoder_recovers_until_there_is_output_also_in_the_next_file() {
+    let mut file = 0;
+    let make_codec: MakeCodec = Box::new(move || {
+        file += 1;
+        Ok(Box::new(BrokenCodec {
+            setbacks: Setbacks {
+                is_recovering: file == 1,
+                ..Setbacks::default()
+            },
+            works: file == 3,
+        }))
+    });
+    let rotation = Rotation {
+        every: Some(Duration::from_secs(1)),
+        max_bytes: None,
+    };
+    let (sender, statuses) = mpsc::channel();
+    let (_encoder, mut writer, _reader) =
+        Encoder::start_files(make_codec, rotation, move |status| {
+            let _ = sender.send(status);
+        })
+        .unwrap();
+
+    let mut seconds = 0.0;
+    for (more, state) in [
+        (0.5, EncoderState::Recovering),
+        (1.0, EncoderState::Recovering),
+        (1.0, EncoderState::Running),
+    ] {
+        push_seconds(&mut writer, more);
+        seconds += more;
+        let status = statuses
+            .iter()
+            .find(|status| status.seconds_encoded == seconds)
+            .unwrap();
+        assert_eq!(status.state, state, "at {seconds}");
+    }
 }
 
 #[test]

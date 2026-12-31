@@ -1,9 +1,19 @@
-//! Files for the tests whose open or read waits until the test ends the wait: a named pipe that
-//! nothing writes to, and a file that another program holds a write lease on.
+//! Files for the tests: songs with pictures in their tags, and files whose open or read waits until
+//! the test ends the wait. Those are a named pipe that nothing writes to, and a file that another
+//! program holds a write lease on.
 
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use lofty::config::WriteOptions;
+use lofty::file::TaggedFileExt;
+use lofty::picture::{MimeType, Picture, PictureType};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, Tag, TagExt};
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::WriteLease;
@@ -235,4 +245,34 @@ mod windows {
             wait_until(asked_back, "the oplock was not asked back");
         }
     }
+}
+
+/// The bytes of the file `name` in `fixtures/audio`, with `pictures` in its tags instead of those
+/// it has.
+pub(crate) fn song_with_pictures(name: &str, pictures: Vec<Picture>) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/audio")
+        .join(name);
+    let mut song = Cursor::new(fs::read(path).unwrap());
+    let tag_type = Probe::new(&mut song)
+        .guess_file_type()
+        .unwrap()
+        .read()
+        .unwrap()
+        .primary_tag_type();
+    let mut tag = Tag::new(tag_type);
+    tag.set_title("A title".to_owned());
+    for picture in pictures {
+        tag.push_picture(picture);
+    }
+    song.set_position(0);
+    tag.save_to(&mut song, WriteOptions::default()).unwrap();
+    song.into_inner()
+}
+
+pub(crate) fn picture(kind: PictureType, mime_type: MimeType, data: Vec<u8>) -> Picture {
+    Picture::unchecked(data)
+        .pic_type(kind)
+        .mime_type(mime_type)
+        .build()
 }

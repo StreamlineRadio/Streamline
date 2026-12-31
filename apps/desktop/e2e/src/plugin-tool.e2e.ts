@@ -20,6 +20,7 @@ const TOOL = path.join(
  */
 const FOLDERS = path.join(repoRoot, 'target');
 const PLUGIN = 'com.example.jingles';
+const PAGE_PLUGIN = 'com.example.board';
 const BUTTON = 'main button';
 
 /** What an author does first, from `streamline-plugin new` to the window in the app. */
@@ -49,23 +50,31 @@ describe('a new plugin', () => {
 		}
 	};
 
+	/** With the packages of its template, which are here already. */
+	const pack = async (project: string, template: string, pluginId: string) => {
+		await symlink(
+			path.join(repoRoot, `sdk/cli/${template}/ui/node_modules`),
+			path.join(project, 'ui/node_modules'),
+			'junction'
+		);
+		await tool(project, 'pack');
+		const packageFile = path.join(project, `dist/${pluginId}-0.1.0.slplugin`);
+		assert.ok((await tool(project, 'validate', packageFile)).includes(`is fine: ${pluginId}`));
+		return packageFile;
+	};
+
 	before(
 		async () => {
 			await mkdir(FOLDERS, { recursive: true });
 			folder = await mkdtemp(path.join(FOLDERS, 'e2e-plugin-'));
 			await tool(folder, 'new', PLUGIN);
+			await tool(folder, 'new', PAGE_PLUGIN, '--page-only');
 			const project = path.join(folder, 'jingles');
 			// The versions of this repository, so a new version of someone else's package can't break
 			// this test. The template has the same packages.
 			await copyFile(path.join(repoRoot, 'Cargo.lock'), path.join(project, 'Cargo.lock'));
-			await symlink(
-				path.join(repoRoot, 'sdk/cli/template/ui/node_modules'),
-				path.join(project, 'ui/node_modules'),
-				'junction'
-			);
-			await tool(project, 'pack');
-			const packageFile = path.join(project, `dist/${PLUGIN}-0.1.0.slplugin`);
-			assert.match(await tool(project, 'validate', packageFile), /is fine: com\.example\.jingles/);
+			const packageFile = await pack(project, 'template', PLUGIN);
+			const pageFile = await pack(path.join(folder, 'board'), 'template-page', PAGE_PLUGIN);
 
 			app = await startApp({ environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' } });
 			await waitUntil(
@@ -74,11 +83,12 @@ describe('a new plugin', () => {
 				SHELL_TIMEOUT_MS
 			);
 			await app.inspect.call('load_module', { path: packageFile });
-			const instances = ['jingles-1', 'jingles-2'].map((id, index) => ({
+			await app.inspect.call('load_module', { path: pageFile });
+			const instances = ['jingles-1', 'jingles-2', 'board-1'].map((id, index) => ({
 				id,
-				moduleId: PLUGIN,
+				moduleId: id === 'board-1' ? PAGE_PLUGIN : PLUGIN,
 				title: '',
-				x: 16 + index * 400,
+				x: 16 + index * 376,
 				y: 16,
 				width: 360,
 				height: 240,
@@ -102,7 +112,7 @@ describe('a new plugin', () => {
 			await app.ui.reload();
 			await waitUntil(
 				'the frames',
-				() => run<boolean>(`return document.querySelectorAll('iframe').length === 2;`),
+				() => run<boolean>(`return document.querySelectorAll('iframe').length === 3;`),
 				COMPILE_TIMEOUT_MS
 			);
 		},
@@ -133,6 +143,14 @@ describe('a new plugin', () => {
 		});
 		await inWindow('jingles-2', async () => {
 			assert.equal(await app.ui.text('main p'), 'Counted to 0');
+		});
+	});
+
+	it('also counts when it is only a page, without logic', async () => {
+		await inWindow('board-1', async () => {
+			await waitUntil('the window', async () => (await app.ui.text('main p')) === 'Counted to 0');
+			await app.ui.click(BUTTON);
+			await waitUntil('the count', async () => (await app.ui.text('main p')) === 'Counted to 1');
 		});
 	});
 });

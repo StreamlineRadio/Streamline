@@ -73,19 +73,36 @@
 	bind:this={row}
 	class="@container rounded border border-primary-700 bg-primary-900 px-3 py-2 text-sm"
 >
-	<div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-1 @max-md:grid-cols-1">
-		<div class="min-w-0 select-text">
-			<h3 class="truncate font-semibold text-primary-100" title={name}>
-				<bdi translate={listed.builtIn ? undefined : 'no'}>{name}</bdi>
-			</h3>
-			<p class="flex items-baseline gap-3 text-xs text-primary-300">
-				<span class="truncate font-mono" title={moduleId} translate="no">{moduleId}</span>
-				{#if version}
-					<span class="shrink-0">{m.plugins_version({ version })}</span>
-				{/if}
-			</p>
-		</div>
-		<div class="flex items-center gap-x-4 gap-y-1 whitespace-nowrap @max-xs:flex-wrap">
+	<div
+		class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 @max-md:grid-cols-1 @max-md:gap-y-1"
+	>
+		<h3 class="min-w-0 truncate font-semibold text-primary-100 select-text" title={name}>
+			<bdi translate={listed.builtIn ? undefined : 'no'}>{name}</bdi>
+		</h3>
+		<!-- The maker is there for credits: the id is cut first, and has a line of its own in a narrow
+		row. -->
+		<p
+			class="col-span-full flex items-baseline gap-x-3 text-xs text-primary-300 select-text @max-xs:min-h-8 @max-xs:flex-wrap @max-xs:content-start"
+		>
+			<span class="truncate font-mono @max-xs:basis-full" title={moduleId} translate="no">
+				{moduleId}
+			</span>
+			{#if version}
+				<span class="shrink-0">{m.plugins_version({ version })}</span>
+			{/if}
+			{#if listed.author}
+				<span
+					class="max-w-1/2 shrink-0 truncate @max-xs:max-w-3/5"
+					title={listed.author}
+					translate="no"
+				>
+					{m.plugins_author({ author: isolated(listed.author) })}
+				</span>
+			{/if}
+		</p>
+		<div
+			class="flex items-center gap-x-4 gap-y-1 whitespace-nowrap @max-xs:flex-wrap @md:col-start-2 @md:row-start-1"
+		>
 			<span data-control="enabled {moduleId}">
 				<Switch
 					label={m.plugins_on()}

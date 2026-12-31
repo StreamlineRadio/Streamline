@@ -26,12 +26,16 @@ mod module_ui;
 mod native_quit;
 mod navigation;
 mod output_commands;
+#[cfg(target_os = "linux")]
+mod page_start;
+mod page_watch;
 mod plugin_crashes;
 mod plugin_discovery;
 mod plugin_folder;
 mod plugin_installs;
 mod plugin_removal;
 mod plugins;
+mod process_usage;
 mod second_launch;
 mod secrets;
 #[cfg(test)]
@@ -45,6 +49,7 @@ mod system;
 mod system_input;
 mod system_message;
 mod ui_messages;
+mod window_place;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -58,6 +63,7 @@ use streamline_audio::backend::Backend;
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::audio::{self, RunningEngine};
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::now_playing;
 #[cfg(debug_assertions)]
 use streamline_broadcast::slow_sink::SlowSink;
 use streamline_core::dialogs::Dialogs;
@@ -78,6 +84,7 @@ use streamline_core::single_instance::Handover;
 use streamline_core::store::Store;
 use streamline_core::toasts::Toasts;
 use streamline_core::window_defaults::WindowDefaults;
+use streamline_core::window_place::PlaceKeeper;
 use streamline_db::Writer;
 use streamline_library::Library;
 use streamline_media::{Deck, ReadGate};
@@ -97,6 +104,7 @@ use crate::module_switches::ModuleSwitches;
 use crate::plugin_discovery::PluginDiscovery;
 use crate::plugin_folder::PluginFolder;
 use crate::plugin_installs::PluginInstalls;
+use crate::window_place::MainWindowPlace;
 
 /// Debug builds count every allocation inside a real-time section, and warn when they find one.
 #[cfg(debug_assertions)]
@@ -118,7 +126,7 @@ fn main() {
     // process is gone.
     let instance = second_launch::claim_data_folder(&paths);
     #[cfg(target_os = "linux")]
-    graphics::keep_dmabuf_off(&paths.db());
+    graphics::set_webkit_variables(&paths.db());
     let log_guard = logging::init(&paths.logs())
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();
@@ -163,6 +171,10 @@ fn main() {
         Arc::clone(&db_writer),
         streamline_db::open(&paths.db()).expect("the database opens"),
     );
+    let main_window_place = MainWindowPlace::new(PlaceKeeper::open(
+        Arc::clone(&db_writer),
+        &streamline_db::open(&paths.db()).expect("the database opens"),
+    ));
     let secrets = Arc::new(
         Secrets::open(
             Box::new(OsKeychain::new(keychain_service(
@@ -316,6 +328,7 @@ fn main() {
         "library changes of modules",
         move || library_desk.close(),
     );
+    let titles = now_playing::follow(&lifecycle, &store, layouts.clone(), runtime.handle());
     let encoders = start_encoders(
         &lifecycle,
         Encoders::new(
@@ -326,7 +339,8 @@ fn main() {
             Arc::clone(&on_air),
             Arc::clone(&store),
             runtime.handle().clone(),
-        ),
+        )
+        .with_titles(titles),
     );
     let module_switches = Arc::new(ModuleSwitches::new(
         Arc::clone(&module_lifecycle),
@@ -335,6 +349,7 @@ fn main() {
         audio_engine.clone(),
         Arc::clone(&on_air),
         Arc::clone(&dialogs),
+        layouts.clone(),
     ));
 
     let plugin_discovery = PluginDiscovery::new(
@@ -433,10 +448,12 @@ fn main() {
         .manage(settings)
         .manage(layouts)
         .manage(window_defaults)
+        .manage(main_window_place)
         .manage(library)
         .manage(modules)
         .manage(module_lifecycle)
         .manage(module_switches)
+        .manage(page_watch::OpeningWindows::default())
         .manage(plugin_installs)
         .manage(plugin_folder)
         .manage(plugin_discovery)
@@ -444,8 +461,6 @@ fn main() {
         .manage(paths)
         .on_window_event(|window, event| {
             state::on_window_event(window, event);
-            #[cfg(target_os = "macos")]
-            file_drop::on_window_event(window, event);
         })
         .setup(move |app| {
             #[cfg(debug_assertions)]
@@ -456,6 +471,7 @@ fn main() {
                 server_question::NativeQuestion(app.handle().clone()),
             ))));
             lifecycle::start(app, in_background)?;
+            page_watch::start(app.handle(), module_uis);
             second_launch::listen(&instance_at_start, app.handle(), {
                 let take_launch = take_launch.clone();
                 move |handover| take_launch(&handover)
@@ -574,6 +590,7 @@ fn dev_inspect_hooks(
     launch_requests: Arc<LaunchRequests>,
 ) -> streamline_dev_inspect::Hooks {
     let stats_engine = audio_engine.clone();
+    let fake_device_engine = audio_engine.clone();
     let dragged_files = Arc::clone(&dropped_files);
     streamline_dev_inspect::Hooks {
         engine_stats: Some(Box::new(move || {
@@ -586,6 +603,12 @@ fn dev_inspect_hooks(
                 .as_ref()
                 .ok_or("the app runs without an audio engine")?
                 .drop_device(device_id)
+        })),
+        open_fake_device: Some(Box::new(move |device_id| {
+            fake_device_engine
+                .as_ref()
+                .ok_or("the app runs without an audio engine")?
+                .open_fake_device(device_id)
         })),
         slow_sink: Some(Box::new(move |kbps| {
             slow_sink.set(kbps);
@@ -743,6 +766,7 @@ mod tests {
         assert!(stats["blocks"].is_u64(), "{stats}");
         assert!(stats["lateBlocks"].is_u64(), "{stats}");
         assert!(stats["deviceBackendErrors"].is_u64(), "{stats}");
+        assert!(stats["deviceRealtimeRefusals"].is_u64(), "{stats}");
         assert_eq!(
             dropped.unwrap_err(),
             "the null backend has no output devices"

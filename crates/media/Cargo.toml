@@ -9,8 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Adds `Deck::with_open_hook`, which lets a test hold up the opens of a deck as a share that doesn't answer does. The
-# tests turn it on through their dev-dependency on this crate, and the app never does.
+# Adds `Deck::with_open_hook`, which lets a test hold up the opens of a deck as a share that doesn't answer does,
+# `DeckFeed`, which gives a deck's output its audio by hand, and `analyze_broken_file`, the analysis pass over a file
+# that breaks partway. The tests turn it on through their dev-dependency on this crate, and the app never does.
 test-hooks = []
 
 [lints]
@@ -18,7 +19,10 @@ workspace = true
 
 [dependencies]
 audioadapter-buffers = "5.2.0"
-lofty = "0.26"
+ebur128 = "0.1.11"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Without compressed ID3v2 frames.
+lofty = { version = "0.26", default-features = false }
 rtrb = "0.4.1"
 rubato = "5.1"
 streamline-core = { path = "../core" }
@@ -61,5 +65,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Tests count allocations on real-time paths instead of aborting.
 assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+flate2 = "1"
 http = "1"
 peak_alloc = "0.3"

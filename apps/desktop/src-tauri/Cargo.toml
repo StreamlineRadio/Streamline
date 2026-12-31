@@ -21,6 +21,7 @@ streamline-library = { path = "../../../crates/library" }
 streamline-media = { path = "../../../crates/media" }
 streamline-plugin-api = { path = "../../../crates/plugin-api" }
 streamline-plugin-host = { path = "../../../crates/plugin-host" }
+memory-stats = { version = "1", features = ["always_use_statm"] }
 os_info = "3"
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6", "gtk3"] }
 same-file = "1"
@@ -53,8 +54,30 @@ sys-locale = "0.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSMenu", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSDragging",
+    "NSEvent",
+    "NSMenu",
+    "NSPasteboard",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "NSURL",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"

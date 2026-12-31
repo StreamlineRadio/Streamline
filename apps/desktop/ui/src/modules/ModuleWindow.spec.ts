@@ -11,15 +11,18 @@ import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { PageSettings } from '../windows/window-settings';
 import ModuleWindow from './ModuleWindow.svelte';
 
-const { moduleLoadAgain, pluginInstallPick, storeAck, storeSubscribe } = vi.hoisted(() => ({
-	pluginInstallPick: vi.fn(async () => null),
-	moduleLoadAgain: vi.fn(),
-	storeAck: vi.fn(),
-	storeSubscribe: vi.fn()
-}));
+const { moduleLoadAgain, moduleOpening, pluginInstallPick, storeAck, storeSubscribe } = vi.hoisted(
+	() => ({
+		pluginInstallPick: vi.fn(async () => null),
+		moduleLoadAgain: vi.fn(),
+		moduleOpening: vi.fn(),
+		storeAck: vi.fn(),
+		storeSubscribe: vi.fn()
+	})
+);
 
 vi.mock('../lib/bindings', () => ({
-	commands: { moduleLoadAgain, pluginInstallPick, storeAck, storeSubscribe }
+	commands: { moduleLoadAgain, moduleOpening, pluginInstallPick, storeAck, storeSubscribe }
 }));
 
 const MODULE_ID = 'com.alice.jingles';
@@ -52,7 +55,8 @@ async function renderWindow(
 			messages: [{ kind: 'snapshot', epoch: 1, seq: 0, entries: [{ ...entry, state: full }] }],
 			live: []
 		} as unknown as StoreUpdate);
-		await tick();
+		// The frame opens once the host knows of it.
+		for (let i = 0; i < 10; i++) await tick();
 	};
 	await becomes(first);
 	const { container } = render(ModuleWindow, {
@@ -67,6 +71,7 @@ async function renderWindow(
 		},
 		context: new Map([[METER_CANVAS, new MeterCanvas()]])
 	});
+	for (let i = 0; i < 10; i++) await tick();
 	return { container, becomes };
 }
 
@@ -79,6 +84,7 @@ describe('ModuleWindow', () => {
 		mockIPC(() => undefined);
 		mockConvertFileSrc('linux');
 		moduleLoadAgain.mockReset().mockResolvedValue(null);
+		moduleOpening.mockReset().mockResolvedValue(null);
 		storeAck.mockReset().mockResolvedValue(null);
 		storeSubscribe.mockReset().mockResolvedValue(null);
 	});
@@ -216,6 +222,11 @@ describe('ModuleWindow', () => {
 
 	it.each<[StopReason, string]>([
 		['hung', 'This module stopped responding, so it was stopped.'],
+		['flooded', 'This module asked for more than Streamline can handle, so it was stopped.'],
+		[
+			'suspected',
+			"One of your modules made Streamline hang or used too much memory. It isn't clear which one, so this one was stopped too."
+		],
 		[
 			'changed',
 			"The file of this module isn't the one that was installed, so the module wasn't started."
@@ -421,6 +432,7 @@ describe('ModuleWindow', () => {
 
 		it('opens the page of the module for a dialog, in the size that it asked for', async () => {
 			await renderWindow(running);
+			await loaded(frame() as HTMLIFrameElement);
 			const dialog = { title: 'Rename', width: 320, height: 160, value: 'Intro' };
 			const received = await pageAsks(frame(), { id: 1, kind: 'openDialog', dialog });
 
@@ -430,7 +442,7 @@ describe('ModuleWindow', () => {
 			expect(screen.getByRole('group', { name: titled('Rename') })).toHaveStyle({
 				height: '160px'
 			});
-			const page = screen.getByTitle(`${MODULE_ID}: Rename`);
+			const page = await screen.findByTitle(`${MODULE_ID}: Rename`);
 			expect(page).toHaveAttribute('src', expect.stringMatching(/\/com\.alice\.jingles\/dialog$/));
 			expect(page).toHaveAttribute('sandbox', 'allow-scripts allow-forms');
 			const ofDialog = await pageAsks(page, { id: 5, kind: 'closeDialog', answer: 'Outro' });
@@ -444,14 +456,15 @@ describe('ModuleWindow', () => {
 
 		it('gives the keyboard to the page, but not to one that comes right after a question', async () => {
 			await renderWindow(running);
+			await loaded(frame() as HTMLIFrameElement);
 			const dialog = { title: 'Rename', width: 320, height: 160 };
 			const pageArea = () => screen.findByRole('group', { name: titled('Rename') });
-			const page = () => screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Rename`);
+			const page = () => screen.findByTitle<HTMLIFrameElement>(`${MODULE_ID}: Rename`);
 
 			await pageAsks(frame(), { id: 1, kind: 'openDialog', dialog });
 			expect(await pageArea()).toHaveFocus();
-			await loaded(page());
-			expect(page()).toHaveFocus();
+			await loaded(await page());
+			expect(await page()).toHaveFocus();
 			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
 
 			const later = Date.now() + 5000;
@@ -460,7 +473,7 @@ describe('ModuleWindow', () => {
 			await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
 			await pageAsks(frame(), { id: 3, kind: 'openDialog', dialog });
 			expect(await pageArea()).toHaveFocus();
-			await loaded(page());
+			await loaded(await page());
 
 			expect(await pageArea()).toHaveFocus();
 		});

@@ -68,8 +68,8 @@ const PARTS: usize = 10;
 /// What an instance may use. A call that needs more time ends the instance.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// How long a call may have the thread. Waiting in a host function doesn't count, and neither
-    /// does the time that other modules had it.
+    /// How long a call may compute. Waiting in a host function doesn't count, and neither does the
+    /// time that something else on the computer had the thread.
     pub time: Duration,
     /// The memory of the instance. It gets no more, and may go on without.
     pub memory_bytes: usize,

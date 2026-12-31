@@ -16,6 +16,8 @@ pub mod plugins;
 mod schema_tests;
 pub mod secrets;
 pub mod settings;
+#[cfg(test)]
+mod song_index_tests;
 pub mod song_search;
 pub mod songs;
 mod writer;

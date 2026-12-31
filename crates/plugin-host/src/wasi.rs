@@ -187,14 +187,15 @@ impl Wasi {
 
     /// Waits until these files are closed, and only once for one that doesn't.
     pub(crate) async fn wait_for_closes(&mut self, is_one: impl Fn(&Path) -> bool) {
-        let closing = self.closing.extract_if(.., |closing| is_one(&closing.path));
-        let closing: Vec<_> = closing.collect();
         let closed = async {
-            for mut closing in closing {
-                while closing.closed.changed().await.is_ok() {}
+            for closing in &mut self.closing {
+                if is_one(&closing.path) {
+                    while closing.closed.changed().await.is_ok() {}
+                }
             }
         };
         let _ = timeout(CLOSE_LIMIT, closed).await;
+        self.closing.retain(|closing| !is_one(&closing.path));
     }
 }
 

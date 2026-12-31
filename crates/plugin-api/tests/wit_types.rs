@@ -644,7 +644,25 @@ fn export_interface_types_for_javascript() {
         assert!(names.insert(line.to_owned()), "there are two of {line}");
         write!(text, "\n{definition}").unwrap();
     }
+    let live: Vec<_> = described.iter().filter_map(live_entry).collect();
+    write!(
+        text,
+        "\n/** The fields that Streamline sends in `live` messages, by the name of the interface. */\n\
+         export const LIVE_FIELDS: Record<string, readonly string[]> = {{\n{}\n}};\n",
+        live.join(",\n")
+    )
+    .unwrap();
     fs::write(TYPESCRIPT_PATH, text).unwrap();
+}
+
+/// Its line in the list of the live fields, when it has any.
+fn live_entry(described: &Described) -> Option<String> {
+    let names: Vec<_> = described
+        .fields("live-fields")
+        .iter()
+        .map(|field| format!("'{}'", camel_case(&field.name)))
+        .collect();
+    (!names.is_empty()).then(|| format!("\t'{}': [{}]", described.name, names.join(", ")))
 }
 
 #[test]

@@ -16,6 +16,7 @@ test-hooks = []
 [dependencies]
 base64 = "0.23"
 bytes = "1"
+cpu-time = "1"
 dirs = "7"
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
@@ -80,7 +81,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-cpu-time = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 streamline-plugin-host = { path = ".", features = ["test-hooks"] }
 streamline-test-module = { path = "../../dev/test-module" }

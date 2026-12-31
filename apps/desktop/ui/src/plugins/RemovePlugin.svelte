@@ -2,7 +2,7 @@
 	import { Modal } from '@streamline/components';
 	import { commands } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
-	import { dropHeldKey, isLeftOver, takeFocus } from './question-buttons';
+	import { takeFocus } from './question-buttons';
 	import { listOfNames } from './plugin-names';
 	import type { PluginRemoval } from './plugin-removal.svelte';
 	import PluginFacts from './PluginFacts.svelte';
@@ -98,8 +98,7 @@
 				type="button"
 				class={buttonClass}
 				aria-disabled={step === 'removing'}
-				onclick={(event) => isLeftOver(event) || close()}
-				onkeydown={dropHeldKey}
+				onclick={close}
 				{@attach takeFocus}
 			>
 				{m.plugin_install_cancel()}
@@ -108,8 +107,7 @@
 				type="button"
 				class={buttonClass}
 				aria-disabled={step === 'removing'}
-				onclick={(event) => isLeftOver(event) || removal.remove()}
-				onkeydown={dropHeldKey}
+				onclick={() => removal.remove()}
 			>
 				{m.plugin_remove_confirm()}
 			</button>

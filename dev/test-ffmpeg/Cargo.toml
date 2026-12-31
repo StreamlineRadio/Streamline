@@ -1,0 +1,15 @@
+[package]
+name = "streamline-test-ffmpeg"
+description = "The FFmpeg that encodes AAC for tests: a fake one that crashes on demand, and the real one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

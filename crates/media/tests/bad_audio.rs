@@ -1,4 +1,5 @@
 mod common;
+mod ogg;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,10 +24,9 @@ const BAD_FIXTURES: [(&str, LoadError); 12] = [
     ("truncated.m4a", LoadError::Unsupported),
     ("zero-channels.wav", LoadError::Corrupt),
     ("zero-sample-rate.flac", LoadError::Corrupt),
+    ("high-sample-rate.wav", LoadError::Corrupt),
     ("adpcm.wav", LoadError::UnsupportedCodec),
     ("alac.m4a", LoadError::UnsupportedCodec),
-    // The Opus decoder takes mono and stereo.
-    ("opus-5.1.opus", LoadError::UnsupportedCodec),
 ];
 
 fn bad_fixture(name: &str) -> PathBuf {
@@ -110,6 +110,20 @@ fn the_analysis_pass_gives_the_same_reasons() {
 }
 
 #[test]
+fn a_song_of_768_khz_plays_and_is_analyzed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("song.wav");
+    let mut bytes = fs::read(fixture("wav.wav")).unwrap();
+    bytes[24..28].copy_from_slice(&768_000_u32.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let (deck, mut output) = new_deck();
+    assert_plays_to_the_end(&deck, &mut output, &path);
+    let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false);
+    assert!(analysis.is_ok(), "{analysis:?}");
+}
+
+#[test]
 fn a_song_plays_on_unbroken_while_bad_files_fail_to_load() {
     let song = fixture("flac.flac");
     let (reference_deck, mut reference_output) = new_deck();
@@ -165,6 +179,145 @@ fn an_aac_the_decoder_has_no_syntax_for_fails_as_an_unsupported_codec() {
         analysis,
         Err(AnalysisError::Failed(LoadError::UnsupportedCodec))
     );
+}
+
+#[test]
+fn an_opus_file_with_a_header_it_cannot_play_by_fails_with_its_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("song.opus");
+    let (deck, mut output) = new_deck();
+    let read_gate = Arc::new(ReadGate::new());
+    // Bytes of the header from byte 9: the channel count, and from byte 18: the mapping family, the
+    // stream count, the coupled stream count and the mapping table (RFC 7845, section 5.1). The
+    // file has 6 channels in 4 streams, of which 2 are coupled.
+    type Change = fn(&mut Vec<u8>);
+    let headers: [(&str, Change, LoadError); 14] = [
+        ("no channels", |header| header[9] = 0, LoadError::Corrupt),
+        ("no streams", |header| header[19] = 0, LoadError::Corrupt),
+        (
+            "more coupled streams than streams",
+            |header| header[20] = 5,
+            LoadError::Corrupt,
+        ),
+        (
+            "more decoded channels than a table can name",
+            |header| header[19..21].copy_from_slice(&[200, 100]),
+            LoadError::Corrupt,
+        ),
+        (
+            "a front channel past the last stream",
+            |header| header[21] = 6,
+            LoadError::Corrupt,
+        ),
+        (
+            "another channel past the last stream",
+            |header| header[26] = 254,
+            LoadError::Corrupt,
+        ),
+        (
+            "a front channel in a stream that no packet has",
+            |header| header[19..22].copy_from_slice(&[250, 2, 200]),
+            LoadError::Corrupt,
+        ),
+        (
+            "a table that is cut short",
+            |header| header.truncate(26),
+            LoadError::Corrupt,
+        ),
+        (
+            "255 channels in a table of 6",
+            |header| {
+                header[9] = 255;
+                header[18] = 255;
+            },
+            LoadError::Corrupt,
+        ),
+        (
+            "255 channels in the order of Vorbis",
+            |header| {
+                header[9] = 255;
+                header.resize(21 + 255, 0);
+            },
+            LoadError::Corrupt,
+        ),
+        (
+            "6 channels without a table",
+            |header| header[18] = 0,
+            LoadError::Corrupt,
+        ),
+        (
+            "ambisonics",
+            |header| header[18] = 2,
+            LoadError::UnsupportedCodec,
+        ),
+        (
+            "ambisonics with a matrix",
+            |header| header[18] = 3,
+            LoadError::UnsupportedCodec,
+        ),
+        (
+            "a mapping family that doesn't exist",
+            |header| header[18] = 100,
+            LoadError::UnsupportedCodec,
+        ),
+    ];
+    for (what, change, reason) in headers {
+        let mut pages = ogg::read_pages(&fs::read(fixture("opus-5.1.opus")).unwrap());
+        change(&mut pages[0].packets[0]);
+        fs::write(&path, ogg::write_pages(&pages)).unwrap();
+
+        let load_id = deck.load(&path);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                load_id,
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+            "{what}"
+        );
+        assert_eq!(
+            analyze(&path, &read_gate, || false),
+            Err(AnalysisError::Failed(reason)),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn an_mp4_with_an_opus_header_it_cannot_play_by_fails_with_its_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("song.m4a");
+    let (deck, mut output) = new_deck();
+    let original = fs::read(fixture("surround/5.1.m4a")).unwrap();
+    // The box holds the header without the 8 bytes of its name.
+    let header = original
+        .windows(4)
+        .position(|window| window == b"dOps")
+        .unwrap()
+        + 4
+        - 8;
+    for (byte, value, reason) in [
+        (9, 255, LoadError::Corrupt),
+        (18, 2, LoadError::UnsupportedCodec),
+        (20, 5, LoadError::Corrupt),
+        (21, 6, LoadError::Corrupt),
+    ] {
+        let mut bytes = original.clone();
+        bytes[header + byte] = value;
+        fs::write(&path, bytes).unwrap();
+
+        let load_id = deck.load(&path);
+        assert_eq!(
+            next_event(&deck, &mut output),
+            DeckEvent::LoadFailed {
+                load_id,
+                path: path.clone(),
+                reason,
+            },
+            "byte {byte} is {value}"
+        );
+    }
 }
 
 #[test]
@@ -253,7 +406,7 @@ fn a_damaged_packet_is_skipped_and_the_song_plays_on() {
 fn a_damaged_ogg_page_is_skipped_and_the_song_plays_on() {
     let directory = tempfile::tempdir().unwrap();
     let (deck, mut output) = new_deck();
-    for name in ["opus.opus", "opus-mono.opus"] {
+    for name in ["opus.opus", "opus-mono.opus", "opus-5.1.opus"] {
         let middle = fs::metadata(fixture(name)).unwrap().len() as usize / 2;
         let path = damaged_copy(directory.path(), name, middle, 64);
 

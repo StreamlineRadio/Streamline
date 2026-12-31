@@ -18,7 +18,7 @@ const RENDER_TIME: Duration = Duration::from_millis(27);
 struct Slow;
 
 impl Node for Slow {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         thread::sleep(RENDER_TIME);
         *output = [[0.5; BLOCK_FRAMES]; CHANNELS];
     }

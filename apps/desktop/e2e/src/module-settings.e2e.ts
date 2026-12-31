@@ -35,7 +35,7 @@ const PAGE_THAT_HANGS = 'export const mount = () => new Promise(() => {});';
 /** The app waits 10 seconds for such a page. */
 const SLOW_TIMEOUT_MS = 20_000;
 
-/** The list of plugins, which is back after the settings of one without a window. */
+/** The list of plugins, which stays under the settings of one without a window. */
 const LIST = '[role="dialog"]:has([data-control])';
 const DIALOG = '[role="dialog"]:not(:has([data-control]))';
 const PAGE = `${DIALOG} iframe`;
@@ -470,12 +470,21 @@ describe('the settings of modules, in the real app', () => {
 	});
 
 	it('of one without a window give the focus back to the list, and that to the menu', async () => {
-		await openLogger();
+		await openList();
+		await dialogsArePlaced(app.ui);
+		const under = await placeOf(LIST);
+		await app.ui.click(`[data-control="settings ${LOGGER}"] button`);
+		await waitUntil('the dialog', () => isThere(DIALOG));
+		await dialogsArePlaced(app.ui);
 		await pageIsThere();
+		assert.ok(await isThere(`${LIST}[inert]`));
+		assert.deepEqual(await placeOf(LIST), under);
 
 		await app.ui.press(KEYS.escape);
 
 		await dialogIsGone();
+		assert.ok(await isThere(`${LIST}:not([inert])`));
+		assert.deepEqual(await placeOf(LIST), under);
 		await closeList(LOGGER);
 		await waitUntil('the title of the menu', async () => (await inFocus()) === 'Settings');
 		await app.ui.press(KEYS.enter);

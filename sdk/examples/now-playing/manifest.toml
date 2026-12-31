@@ -1,0 +1,13 @@
+id = "com.example.now-playing"
+name = { en = "Now playing", nl = "Nu te horen" }
+version = "1.0.0"
+author = "Example"
+hostApi = "^1.1.0"
+kind = "window"
+
+[ui]
+defaultSize = { width = 360, height = 160 }
+
+[[requires]]
+interface = "streamline:now-playing-source@1"
+access = "read"

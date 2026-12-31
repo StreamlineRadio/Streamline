@@ -1,6 +1,8 @@
-//! Xrun counters: blocks the render thread was late for, device callbacks that ran dry, and the
-//! backend errors the device reports. Counts only go up and are never reset: whoever reads them
-//! takes the difference between two reads.
+//! What the real-time threads count: blocks the render thread was late for, scheduled events that
+//! didn't run on their frame, device callbacks that ran dry, the backend errors the device reports,
+//! devices that got no real-time priority, and what breaks the real-time rules. The events that the
+//! scheduler refused are here too. Counts only go up and are never reset: whoever reads them takes
+//! the difference between two reads.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,8 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Default)]
 struct Counts {
     late_blocks: AtomicU64,
+    late_events: AtomicU64,
+    refused_events: AtomicU64,
     device_underruns: AtomicU64,
     device_backend_errors: AtomicU64,
+    device_realtime_refusals: AtomicU64,
+    realtime_violations: AtomicU64,
+    full_collector_queues: AtomicU64,
 }
 
 /// A handle on the counters. Clones share the counts. The record methods are safe to call from a
@@ -23,6 +30,18 @@ impl XrunCounters {
     /// From the render thread, once for each block that came due before it got to it.
     pub fn record_late_block(&self) {
         self.counts.late_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From the render thread, once for each scheduled event that didn't run on its own frame.
+    pub(crate) fn record_late_events(&self, late_events: u64) {
+        self.counts
+            .late_events
+            .fetch_add(late_events, Ordering::Relaxed);
+    }
+
+    /// From the control side, once for each event that the scheduler had no room for.
+    pub(crate) fn record_refused_event(&self) {
+        self.counts.refused_events.fetch_add(1, Ordering::Relaxed);
     }
 
     /// From a device callback, once for each callback that had to play silence because the output
@@ -39,8 +58,38 @@ impl XrunCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Once for each device whose callbacks run at normal priority because the OS refused them
+    /// real-time priority.
+    pub(crate) fn record_device_realtime_refusal(&self) {
+        self.counts
+            .device_realtime_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From real-time code, in debug builds: how often it allocated or freed memory.
+    pub(crate) fn record_realtime_violations(&self, violations: u64) {
+        self.counts
+            .realtime_violations
+            .fetch_add(violations, Ordering::Relaxed);
+    }
+
+    /// From a real-time thread, every time it finds the drop collector's queue full.
+    pub(crate) fn record_full_collector_queue(&self) {
+        self.counts
+            .full_collector_queues
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn late_blocks(&self) -> u64 {
         self.counts.late_blocks.load(Ordering::Relaxed)
+    }
+
+    pub fn late_events(&self) -> u64 {
+        self.counts.late_events.load(Ordering::Relaxed)
+    }
+
+    pub fn refused_events(&self) -> u64 {
+        self.counts.refused_events.load(Ordering::Relaxed)
     }
 
     pub fn device_underruns(&self) -> u64 {
@@ -49,6 +98,18 @@ impl XrunCounters {
 
     pub fn device_backend_errors(&self) -> u64 {
         self.counts.device_backend_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn device_realtime_refusals(&self) -> u64 {
+        self.counts.device_realtime_refusals.load(Ordering::Relaxed)
+    }
+
+    pub fn realtime_violations(&self) -> u64 {
+        self.counts.realtime_violations.load(Ordering::Relaxed)
+    }
+
+    pub fn full_collector_queues(&self) -> u64 {
+        self.counts.full_collector_queues.load(Ordering::Relaxed)
     }
 }
 
@@ -64,6 +125,9 @@ mod tests {
         assert_eq!(xruns.late_blocks(), 0);
         assert_eq!(xruns.device_underruns(), 0);
         assert_eq!(xruns.device_backend_errors(), 0);
+        assert_eq!(xruns.device_realtime_refusals(), 0);
+        assert_eq!(xruns.realtime_violations(), 0);
+        assert_eq!(xruns.full_collector_queues(), 0);
     }
 
     #[test]

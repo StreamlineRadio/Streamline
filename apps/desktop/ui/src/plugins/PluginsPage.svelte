@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick, untrack } from 'svelte';
 	import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
 	import { windowTitle } from '../modules/window-title';
@@ -32,6 +33,8 @@
 	} = $props();
 
 	const pageId = $props.id();
+	let scroller = $state<HTMLElement>();
+	let content = $state<HTMLElement>();
 	const rows = $derived(
 		Object.entries(modules)
 			.map(([moduleId, listed]) => {
@@ -51,10 +54,27 @@
 	);
 
 	$effect(() => list.settle(modules));
-	$effect(() => {
+	$effect.pre(() => {
 		void packages;
-		void list.lookForFiles();
+		void untrack(keepPlace);
 	});
+
+	/**
+	 * Reads the files of the folder, and leaves the list where the user has it. WebKitGTK moves a list
+	 * when a row moves in it, or when it is shorter for a moment, as it is after a removal until the
+	 * file of the plugin is read.
+	 */
+	async function keepPlace() {
+		const place = scroller?.scrollTop ?? 0;
+		if (content) content.style.minHeight = `${content.offsetHeight}px`;
+		const filesAreRead = list.lookForFiles();
+		await tick();
+		if (scroller) scroller.scrollTop = place;
+		await filesAreRead;
+		await tick();
+		if (content) content.style.minHeight = '';
+		if (scroller) scroller.scrollTop = place;
+	}
 
 	const warn = (what: string) => (err: unknown) => console.warn(what, err);
 	const pickPlugin = () => commands.pluginInstallPick().catch(warn('cannot let the user pick'));
@@ -62,24 +82,19 @@
 	const installFile = (file: string) =>
 		commands.pluginFolderInstall(file).catch(warn('cannot install a file of the folder'));
 
-	/** Back to where the user was, before the dialog made room for another one. */
-	function goBack(page: HTMLElement) {
-		page.scrollTop = list.place.scrollTop;
-		const places = [...page.querySelectorAll<HTMLElement>('[data-control]')];
-		const place = places.find(({ dataset }) => dataset.control === list.place.control);
-		const control = place?.matches('button') ? place : place?.querySelector('button, input');
-		if (control instanceof HTMLElement) control.focus();
-		else list.place.control = undefined;
-	}
-
-	function rememberControl({ target }: Event) {
-		const place = target instanceof Element && target.closest<HTMLElement>('[data-control]');
-		list.place.control = place ? place.dataset.control : undefined;
+	/**
+	 * WebKit on macOS leaves the focus where it was on a click, and a dialog that comes from a control
+	 * gives the focus back to what had it.
+	 */
+	function focusClicked({ target }: Event) {
+		if (target instanceof Element) {
+			target.closest<HTMLElement>('button, input')?.focus({ preventScroll: true });
+		}
 	}
 </script>
 
 <!-- The user comes back from the file manager, maybe with a new file in the folder. -->
-<svelte:window onfocus={() => list.lookForFiles()} />
+<svelte:window onfocus={keepPlace} />
 
 {#snippet button(label: string, control: string, onclick: () => void, name?: string)}
 	<button
@@ -111,57 +126,57 @@
 {/snippet}
 
 <div
-	class="flex h-full flex-col gap-5 overflow-y-auto pr-3 *:shrink-0"
+	bind:this={scroller}
+	class="h-full overflow-y-auto pr-3"
 	role="presentation"
-	onscroll={({ currentTarget }) => (list.place.scrollTop = currentTarget.scrollTop)}
-	onfocusin={rememberControl}
-	onclickcapture={rememberControl}
-	{@attach goBack}
+	onclickcapture={focusClicked}
 >
-	<section aria-labelledby="{pageId}-built-in" class="flex flex-col gap-2">
-		<h2 id="{pageId}-built-in" class="text-xs font-semibold text-primary-300">
-			{m.plugins_built_in()}
-		</h2>
-		{@render moduleRows(builtIns)}
-	</section>
-	<section aria-labelledby="{pageId}-installed" class="flex flex-col gap-2">
-		<div class="flex flex-wrap items-center gap-2">
-			<h2 id="{pageId}-installed" class="mr-auto text-xs font-semibold text-primary-300">
-				{m.plugins_installed()}
+	<div bind:this={content} class="flex flex-col gap-5">
+		<section aria-labelledby="{pageId}-built-in" class="flex flex-col gap-2">
+			<h2 id="{pageId}-built-in" class="text-xs font-semibold text-primary-300">
+				{m.plugins_built_in()}
 			</h2>
-			{@render button(m.plugins_open_folder(), 'folder', openFolder)}
-			{@render button(m.plugin_install_menu(), 'install', pickPlugin)}
-		</div>
-		<PluginTrust />
-		{#if plugins.length > 0}
-			{@render moduleRows(plugins)}
-		{:else}
-			<p class="text-sm text-primary-300">{m.plugins_none()}</p>
-		{/if}
-	</section>
-	<!-- Last, because it is only here once the folder is read. -->
-	{#if list.files.length > 0}
-		<section aria-labelledby="{pageId}-files" class="flex flex-col gap-2">
-			<h2 id="{pageId}-files" class="text-xs font-semibold text-primary-300">
-				{m.plugins_in_folder()}
-			</h2>
-			<ul class="flex flex-col gap-2">
-				{#each list.files as file (file)}
-					<li
-						class="flex items-center gap-3 rounded border border-primary-700 bg-primary-900 px-3 py-2 text-sm text-primary-100"
-					>
-						<span class="min-w-0 flex-1 truncate select-text" title={file} translate="no">
-							<bdi>{file}</bdi>
-						</span>
-						{@render button(
-							m.plugin_folder_install(),
-							`file ${file}`,
-							() => installFile(file),
-							m.plugins_install_file({ file })
-						)}
-					</li>
-				{/each}
-			</ul>
+			{@render moduleRows(builtIns)}
 		</section>
-	{/if}
+		<section aria-labelledby="{pageId}-installed" class="flex flex-col gap-2">
+			<div class="flex flex-wrap items-center gap-2">
+				<h2 id="{pageId}-installed" class="mr-auto text-xs font-semibold text-primary-300">
+					{m.plugins_installed()}
+				</h2>
+				{@render button(m.plugins_open_folder(), 'folder', openFolder)}
+				{@render button(m.plugin_install_menu(), 'install', pickPlugin)}
+			</div>
+			<PluginTrust />
+			{#if plugins.length > 0}
+				{@render moduleRows(plugins)}
+			{:else}
+				<p class="text-sm text-primary-300">{m.plugins_none()}</p>
+			{/if}
+		</section>
+		<!-- Last, because it is only here once the folder is read. -->
+		{#if list.files.length > 0}
+			<section aria-labelledby="{pageId}-files" class="flex flex-col gap-2">
+				<h2 id="{pageId}-files" class="text-xs font-semibold text-primary-300">
+					{m.plugins_in_folder()}
+				</h2>
+				<ul class="flex flex-col gap-2">
+					{#each list.files as file (file)}
+						<li
+							class="flex items-center gap-3 rounded border border-primary-700 bg-primary-900 px-3 py-2 text-sm text-primary-100"
+						>
+							<span class="min-w-0 flex-1 truncate select-text" title={file} translate="no">
+								<bdi>{file}</bdi>
+							</span>
+							{@render button(
+								m.plugin_folder_install(),
+								`file ${file}`,
+								() => installFile(file),
+								m.plugins_install_file({ file })
+							)}
+						</li>
+					{/each}
+				</ul>
+			</section>
+		{/if}
+	</div>
 </div>

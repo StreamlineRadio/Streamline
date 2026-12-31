@@ -11,8 +11,8 @@ use crate::parameter::{Parameter, ParameterHandle};
 use crate::{Block, SILENCE};
 
 /// The control side of the master. Setting either value never locks. It outlives the graphs:
-/// a graph built later takes its own `Master` from it and starts at the level and mute set here,
-/// and its limiter goes on where the one of the graph before stopped.
+/// a graph built later takes its own `Master` from it, whose ramps and limiter go on where those
+/// of the graph before stopped.
 pub struct MasterHandle {
     level: ParameterHandle,
     mute: ParameterHandle,
@@ -59,10 +59,10 @@ pub struct Master {
 }
 
 impl Node for Master {
-    fn process(&mut self, input: &Block, output: &mut Block) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
         let levels = self.level.next_block();
         let mutes = self.mute.next_block();
-        for (output_channel, input_channel) in output.iter_mut().zip(input) {
+        for (output_channel, input_channel) in output.iter_mut().zip(&inputs[0]) {
             for (((output_sample, input_sample), level), mute) in output_channel
                 .iter_mut()
                 .zip(input_channel)
@@ -79,12 +79,12 @@ impl Node for Master {
 struct MasterLimiter(SharedLimiter);
 
 impl Node for MasterLimiter {
-    fn process(&mut self, input: &Block, output: &mut Block) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
         let Some(mut limiter) = self.0.take() else {
             *output = SILENCE;
             return;
         };
-        limiter.process(input, output);
+        limiter.process(inputs, output);
         self.0.store(Some(limiter));
     }
 }
@@ -109,14 +109,17 @@ pub fn add_master_bus(builder: &mut GraphBuilder, master: &MasterHandle) -> Mast
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
     use crate::BLOCK_FRAMES;
+    use crate::collector::uncollected;
     use crate::graph::{Graph, swap_channel};
     use crate::test_nodes::{CEILING_WITH_ROUNDING, Constant, Gain, Sine, filled, peak};
 
     fn processed(master: &mut Master, input: &Block) -> Block {
         let mut output = SILENCE;
-        master.process(input, &mut output);
+        master.process(slice::from_ref(input), &mut output);
         output
     }
 
@@ -158,7 +161,7 @@ mod tests {
         let handle = MasterHandle::default();
         let mut current = Box::new(sine_graph(&handle, gain, 0));
         let mut next = replaced_at.map(|block| sine_graph(&handle, gain, block));
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         let mut samples = Vec::new();
         for block in 0..TEST_BLOCKS {
             if replaced_at == Some(block) {
@@ -258,15 +261,24 @@ mod tests {
     }
 
     #[test]
-    fn a_master_built_later_starts_at_the_level_and_mute_set_before() {
+    fn the_first_master_starts_at_the_level_set_before() {
         let handle = MasterHandle::default();
         handle.set_level(0.5);
 
         assert_eq!(processed(&mut handle.node(), &filled(1.0)), filled(0.5));
+    }
 
+    #[test]
+    fn a_master_built_later_ramps_from_what_the_one_before_it_played() {
+        let handle = MasterHandle::default();
+        processed(&mut handle.node(), &filled(1.0));
         handle.set_muted(true);
 
-        assert_eq!(processed(&mut handle.node(), &filled(1.0)), SILENCE);
+        let mut master = handle.node();
+        let first = processed(&mut master, &filled(1.0));
+
+        assert!(first[0][0] < 1.0 && first[0][0] > 0.99, "{}", first[0][0]);
+        assert_eq!(render_blocks(&mut master, &filled(1.0), 2), SILENCE);
     }
 
     #[test]

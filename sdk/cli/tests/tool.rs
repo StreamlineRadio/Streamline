@@ -10,6 +10,7 @@ use tempfile::TempDir;
 const TOOL: &str = env!("CARGO_BIN_EXE_streamline-plugin");
 const CARGO_LOCK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
 const TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/template");
+const PAGE_TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/template-page");
 
 /// What the program says, when it succeeds and when it doesn't.
 fn run(folder: &Path, arguments: &[&str]) -> Result<String, String> {
@@ -162,21 +163,114 @@ fn a_new_plugin_finds_the_toolkits() {
     }
 }
 
-#[test]
-fn a_new_plugin_has_every_file_of_the_template() {
-    let folder = tempfile::tempdir().unwrap();
-    run(folder.path(), &["new", "com.alice.jingles"]).unwrap();
-
-    // What a build leaves behind.
+/// The files of a template, without what a build leaves behind.
+fn template_files(template: &str) -> Vec<String> {
     let is_made = |file: &String| {
         ["node_modules/", "dist/"]
             .iter()
             .any(|it| file.contains(it))
     };
-    let mut template = files_in(Path::new(TEMPLATE));
-    template.retain(|file| !is_made(file));
+    let mut files = files_in(Path::new(template));
+    files.retain(|file| !is_made(file));
+    files
+}
 
-    assert_eq!(files_in(&folder.path().join("jingles")), template);
+#[test]
+fn a_new_plugin_has_every_file_of_the_template() {
+    let folder = tempfile::tempdir().unwrap();
+    run(folder.path(), &["new", "com.alice.jingles"]).unwrap();
+
+    assert_eq!(
+        files_in(&folder.path().join("jingles")),
+        template_files(TEMPLATE)
+    );
+}
+
+/// The window is in the e2e tests of the app, so here a script takes its place.
+#[test]
+fn a_new_plugin_that_is_only_a_page_has_no_logic_and_no_interface() {
+    let folder = tempfile::tempdir().unwrap();
+
+    let said = run(
+        folder.path(),
+        &["new", "com.alice.jingle-box", "--page-only"],
+    )
+    .unwrap();
+
+    assert!(said.contains("cd jingle-box"), "{said}");
+    let project = folder.path().join("jingle-box");
+    let files = files_in(&project);
+    assert_eq!(files, template_files(PAGE_TEMPLATE));
+    let is_logic = |file: &String| file.ends_with(".rs") || file.ends_with(".wit");
+    assert!(!files.iter().any(is_logic), "{files:?}");
+    assert!(!files.contains(&"Cargo.toml".to_owned()));
+    let text = |file: &str| fs::read_to_string(project.join(file)).unwrap();
+    for (file, expected) in [
+        ("manifest.toml", "id = \"com.alice.jingle-box\""),
+        ("manifest.toml", "name = \"Jingle box\""),
+        ("manifest.toml", "author = \"Alice\""),
+        ("ui/package.json", "\"jingle-box-ui\""),
+        ("README.md", "# Jingle box"),
+    ] {
+        assert!(text(file).contains(expected), "{file}:\n{}", text(file));
+    }
+    assert!(!text("manifest.toml").contains("implements"));
+    for file in &files {
+        for word in [
+            "example",
+            "my-plugin",
+            "my_plugin",
+            "My plugin",
+            "workspace:",
+        ] {
+            assert!(!text(file).contains(word), "{word} in {file}");
+        }
+    }
+
+    fs::remove_dir_all(project.join("ui")).unwrap();
+    fs::create_dir(project.join("ui")).unwrap();
+    fs::write(
+        project.join("ui/index.js"),
+        "export const mount = () => {};",
+    )
+    .unwrap();
+    run(&project, &["pack"]).unwrap();
+    let said = run(
+        &project,
+        &["validate", "dist/com.alice.jingle-box-0.1.0.slplugin"],
+    )
+    .unwrap();
+    assert!(said.contains("is fine: com.alice.jingle-box"), "{said}");
+}
+
+/// Without logic there is no name in WIT or Rust.
+#[test]
+fn a_page_can_have_an_id_that_logic_cant() {
+    let folder = tempfile::tempdir().unwrap();
+    for module_id in ["stream.jingles", "com.alice.2fast"] {
+        run(folder.path(), &["new", "--page-only", module_id]).unwrap();
+
+        let name = module_id.rsplit('.').next().unwrap();
+        let said = run(&folder.path().join(name), &["validate"]).unwrap();
+        assert!(said.contains(module_id), "{said}");
+    }
+}
+
+/// So a change to how a window is built is made in both.
+#[test]
+fn both_templates_build_a_window_in_the_same_way() {
+    for file in [
+        ".gitignore",
+        "ui/package.json",
+        "ui/tsconfig.json",
+        "ui/vite.config.ts",
+        "ui/src/index.ts",
+        "ui/src/style.css",
+    ] {
+        let of = |template: &str| fs::read_to_string(Path::new(template).join(file)).unwrap();
+
+        assert_eq!(of(PAGE_TEMPLATE), of(TEMPLATE), "{file}");
+    }
 }
 
 /// Words in the id can mean something in WIT, Rust or the template itself.
@@ -388,9 +482,15 @@ fn a_command_that_isnt_there_shows_those_that_are() {
         run(folder.path(), &["publish", "it"]),
         &["`publish it`", "streamline-plugin new <id>"],
     );
+    assert_refused(
+        run(folder.path(), &["new", "com.alice.jingles", "--page"]),
+        &["`new com.alice.jingles --page`"],
+    );
+    assert_eq!(files_in(folder.path()), [""; 0]);
     for arguments in [&[][..], &["--help"], &["new", "--help"]] {
         let said = run(folder.path(), arguments).unwrap();
         assert!(said.contains("streamline-plugin new <id>"), "{said}");
+        assert!(said.contains("--page-only"), "{said}");
     }
 }
 

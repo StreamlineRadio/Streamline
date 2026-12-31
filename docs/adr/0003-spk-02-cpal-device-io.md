@@ -222,11 +222,11 @@ Poll `devices()` every 1 to 2 s on a background thread, with a fresh `Host` per 
 
 Open the input at the device's own channel count (`default_input_config().channels()`) and pick mono channel N or a stereo pair inside the engine. Never ask the host for fewer channels: raw ALSA rejects it, the servers remix it, and through PulseAudio channel 3 of an `AUX` device never arrived at all.
 
-Default the mic buffer to 256. 64 worked on a raw USB mic (1.8 ms) but gave 8 xruns in 5 s at normal priority, so 64 and 128 wait for RT priority (AUD-18).
+Default the mic buffer to 256. 64 worked on a raw USB mic (1.8 ms) but gave 8 xruns in 5 s at normal priority, so 64 and 128 wait for RT priority (#558).
 
 ## Consequences
 
-Built so far, in `crates/audio` (AUD-24 #186, AUD-01 #191, AUD-07 #192, AUD-09 #193, #542):
+Built so far, in `crates/audio` (AUD-24 #186, AUD-01 #191, AUD-07 #192, AUD-09 #193, OUT-01 #340, #542, #558):
 
 - Linux builds cpal with the `pipewire` and `pulseaudio` features and keeps cpal's order. `crates/audio` also depends on the `pipewire` crate that cpal uses, to read the default sink. The binary links `libpipewire-0.3.so.0` (0.3.53 or later) at load. The packaging check on the release binary passed: `ldd` finds it, a PulseAudio-only session plays through PulseAudio, and without the library the binary doesn't start.
 - The `audio.host` setting (in `crates/core` and the app) picks Auto, PipeWire, PulseAudio or ALSA. A chosen host that isn't there falls to the next one in cpal's order, a toast names both, and the setting keeps the chosen host. A new host reopens the output on that host's default device while the engine runs. A host picked while no engine runs is stored, and a toast says it applies the next time the audio starts.
@@ -234,21 +234,20 @@ Built so far, in `crates/audio` (AUD-24 #186, AUD-01 #191, AUD-07 #192, AUD-09 #
 - With no stored device id the output opens a concrete device, and `list_output_devices` marks that one as the default. On PipeWire it is the node that `default.audio.sink` in the `default` metadata names, read at open with a 2 s timeout. On ALSA it is the first `plughw:` card, never the `default` PCM. On PulseAudio it is the sink cpal gets for `@DEFAULT_SINK@`. Without a default sink or card the output doesn't open (`NoDefault`).
 - A device opens with `Fixed(256)`, or the nearest size in its range when 256 is outside it, then the host default, with a warning. Formats are tried in the order f32, i32, i16. A device with one channel is refused, and so is one without 48 kHz (it waits for the v2 resampler, AUD-09b).
 - The device callback copies from an rtrb ring of 8192 frames (four of PipeWire's largest quantum) inside `assert_no_alloc`. The stream is built with a 2 s timeout.
-- The error callback marks the clock lost on `DeviceNotAvailable` and `StreamInvalidated`, counts `Xrun` as a device underrun, counts `BackendError` in its own `device_backend_errors` counter (#603) and ignores everything else. Errors from a stream that isn't live (not started yet, or being dropped) are ignored.
+- The error callback marks the clock lost on `DeviceNotAvailable` and `StreamInvalidated`, counts `Xrun` as a device underrun, counts `BackendError` in its own `device_backend_errors` counter (#603) and ignores everything else. Errors from a stream that isn't live (not started yet, or being dropped) are ignored. Only `RealtimeDenied` counts for those too, once per stream, in `device_realtime_refusals` and in `realtimeFallbacks` of health: cpal reports it before the stream is live.
+- The device callbacks ask for real-time priority (#558). cpal does it with its `realtime` feature, and through rtkit on Linux (`realtime-dbus`). On ALSA it asks for `hw:` and skips every `plug` PCM, so `crates/audio` asks for `plughw:` cards itself, in the first callback. On PipeWire cpal asks on a thread of its own, on WASAPI before the first callback, and CoreAudio starts the thread with it. PulseAudio callbacks stay at normal priority: they run on the thread of the `pulseaudio` crate that talks to the server, which allocates, locks and logs.
+- Every request to rtkit sets `RLIMIT_RTTIME` for the whole process to one buffer of the thread that asks. A device with 64 frames makes that 1.3 ms, and a render thread that needs longer for a block gets SIGXCPU. The app catches that signal, because it ends a process that doesn't.
 - The clock watchdog is as decided: 3 s of grace before the first callback, then `max(100 ms, 3 × the last callback's length)`. AUD-09 added one thing. A device that went quiet past the watchdog is stalled, not lost: the engine follows it again at its next callback. A device that reported an error stays lost until a new device attaches.
 - The playhead smooths `playback - callback` as decided (median of the last 0.5 s, first 100 ms skipped, 0 means unknown). It is the frames read, minus the frames queued in the device ring, minus the limiter lookahead, minus that latency. The host buffer is not subtracted on its own, because the reported latency already contains it. A host that reports 0 makes the playhead read up to one host buffer (256 frames, 5.3 ms) high.
+- A lost output is looked for after 1 s, then with growing waits up to 10 s (#340). A device the user picked opens again once its host lists it. With nothing picked, the host's default device opens. The clock moves to the device at its first callback, also on air. The switch itself costs the stream nothing, on the way to the timer and on the way back. A block that the engine renders too late on the timer is 5 ms of silence in the stream, which mostly happens without real-time priority. `clock-fault.e2e.ts` (#576) checks this on the decoded stream. With real-time priority it allows no late block. Without it, it allows the ones the app counted, at most 15 in a row (80 ms) and 1 s in all.
 - A full device ring drops the newest block and counts it in `sink_dropped_blocks`, because an rtrb producer can't drop the oldest.
-
-Decided but not built:
-
-- Real-time priority for the device callbacks (#558): cpal's `realtime` feature, with `realtime-dbus` on Linux.
 
 Not built, with an issue:
 
-- Polling `devices()`, noticing a lost `DeviceId`, input devices and several open devices: AUD-01b (#200). Today a device that disappears leaves the clock on the timer, nothing switches to another device, and opening a device again recovers.
-- Going back to the clock device when it returns, only while off air: AUD-24b (#201).
+- Polling `devices()` all the time, input devices and several open devices: AUD-01b (#200). Today the app only looks for a device by itself while the output is lost.
+- Going back to the clock device only while off air: AUD-24b (#201). Today it goes back on air too.
 - Mic channel select is Inc 3.
-- The deb and rpm depending on libpipewire, and the AppImage bundling it: PKG-06 (#380) and PKG-09 (#372).
+- The deb and rpm depending on libpipewire and libdbus (`libdbus-1-3`, on Fedora `dbus-libs`), and the AppImage bundling them: PKG-06 (#380) and PKG-09 (#372).
 
 ## Open questions
 

@@ -6,6 +6,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { putSystemMouseAside, whileShiftIsHeld } from './system-keys.ts';
@@ -63,7 +64,7 @@ describe('songs that the user drags between windows, in the real app', () => {
 		waitUntil(
 			`the module in ${windowId}`,
 			() => run<Shown | null>('return window.shownIn[arguments[0]] ?? null;', windowId),
-			SHELL_TIMEOUT_MS
+			COMPILE_TIMEOUT_MS
 		);
 	const tellModule = (windowId: string, message: object) =>
 		run(

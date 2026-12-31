@@ -107,6 +107,14 @@ impl Library {
 }
 
 impl FolderMove {
+    /// The folder that has the items since the move: the moved one, or the one it merged into.
+    pub fn kept_id(&self) -> &str {
+        match &self.outcome {
+            MoveOutcome::Moved { .. } => &self.folder.id,
+            MoveOutcome::Merged { merged, .. } => &merged.target_id,
+        }
+    }
+
     /// The lists that the move changed, and that its undo changes.
     pub fn lists(&self) -> Vec<String> {
         match &self.outcome {

@@ -36,6 +36,12 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Forgets the key. One that is not there stays not there.
+pub fn remove(conn: &Connection, key: &str) -> Result<(), Error> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 /// The rows whose key starts with `prefix`, as key and value, by key. The key keeps its prefix.
 pub fn list_with_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(String, String)>, Error> {
     let mut statement = conn.prepare(

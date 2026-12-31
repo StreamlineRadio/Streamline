@@ -48,6 +48,15 @@
 	},
 	"bundle": {
 		"active": false,
+		"fileAssociations": [
+			{
+				"ext": ["slplugin"],
+				"name": "Streamline plugin",
+				"description": "Streamline plugin",
+				"mimeType": "application/x-streamline-plugin",
+				"role": "Viewer"
+			}
+		],
 		"icon": [
 			"icons/32x32.png",
 			"icons/128x128.png",

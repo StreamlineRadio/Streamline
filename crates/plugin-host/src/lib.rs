@@ -24,6 +24,7 @@ mod discovery;
 #[cfg(test)]
 mod greedy_logic;
 mod host_api;
+mod install;
 mod lifecycle;
 mod log_budget;
 mod logic;
@@ -41,6 +42,7 @@ mod package_reader;
 mod payload;
 mod ports;
 mod runtime;
+mod settings_form;
 mod storage;
 mod switches;
 #[cfg(test)]
@@ -61,21 +63,26 @@ pub use compile_process::test_hooks;
 pub use compile_process::{CompileLimits, CompileProgram, compile_if_asked};
 pub use description::{BrokenInterface, Description, check_update};
 pub use discovery::{
-    Candidate, Discovery, Installed, Offer, PackageFile, Refusal, Relation, discover,
+    Candidate, Discovery, EXTENSION as PACKAGE_EXTENSION, Installed, Offer, PackageFile, Refusal,
+    Relation, discover, is_package_file,
 };
+pub use install::{InstallError, Installer, PluginUpdate, VersionChange};
 pub use lifecycle::{
     InstalledPackage, LifecycleParts, MODULE_INTERFACE, MODULES_INSTANCE, MODULES_INTERFACE,
-    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, StopReason,
-    SwitchError,
+    ModuleLifecycle, ModuleState, ModuleStatus, ModuleSwitch, ModuleWindow, RemoveError,
+    StopReason, SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_messages::{MODULE_MESSAGES_INTERFACE, ModuleMessage, ModuleMessages};
 pub use module_state::MAX_STATE_BYTES;
 pub use modules::{Module, Modules, Sender};
+pub use names::Name;
+pub use one_line::one_line;
 pub use package::{Package, PackageError};
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use ports::{ModulePort, ModulePortKind};
 pub use runtime::{CallError, Crash, Instance, Limits, ModuleRuntime, QUEUE_CAPACITY};
+pub use settings_form::{FormChoice, FormSetting, FormSettingKind, SettingsForm};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
 pub use ui_files::UiFiles;

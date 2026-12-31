@@ -8,7 +8,7 @@ const askBeforeRemoving: WindowSetting = {
 };
 const showTips: WindowSetting = { key: 'showTips', label: 'Show tips', value: false };
 const snapWindows: WindowSetting = {
-	shared: true,
+	shared: 'app',
 	key: 'ui.snapWindows',
 	label: 'Snap windows',
 	value: false
@@ -133,6 +133,16 @@ describe('shownSettings', () => {
 		const [shown] = shownSettings([snapWindows], saved({ defaults: '{"ui.snapWindows":true}' }));
 
 		expect(shown.value).toBe(false);
+	});
+
+	it('shows a setting that the windows of a module share as its default, and never as own', () => {
+		const sorted: WindowSetting = { ...showTips, shared: 'module' };
+
+		const [standard] = shownSettings([sorted], saved({ window: '{"showTips":true}' }));
+		const [chosen] = shownSettings([sorted], saved({ defaults: '{"showTips":true}' }));
+
+		expect(standard).toEqual({ ...sorted, value: false, own: false });
+		expect(chosen).toEqual({ ...sorted, value: true, own: false });
 	});
 
 	it('keeps the order of the module, shared and window settings together', () => {

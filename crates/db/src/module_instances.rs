@@ -99,6 +99,15 @@ pub fn replace(
     Ok(())
 }
 
+/// Takes the settings off every window of the module, in all layouts.
+pub fn forget_settings(conn: &Connection, module_id: &str) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE module_instances SET settings_json = '{}' WHERE module_id = ?1",
+        [module_id],
+    )?;
+    Ok(())
+}
+
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ModuleInstance> {
     // SQLite stores any integer, and a value outside the i32 range must not fail the read.
     let z_index: i64 = row.get("z_index")?;
@@ -148,6 +157,30 @@ mod tests {
             z_index: 3,
             minimized: true,
             settings_json: r#"{"gain":1}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_settings_of_a_module_are_forgotten_in_every_layout_and_its_windows_stay() {
+        let (_dir, conn) = test_db();
+        for layout in ["main", "other"] {
+            save_layout(&conn, layout);
+            let instances = [
+                instance(&format!("{layout}-1"), "com.alice.jingles"),
+                instance(&format!("{layout}-2"), "streamline.deck"),
+            ];
+            replace(&conn, layout, &instances).unwrap();
+        }
+
+        forget_settings(&conn, "com.alice.jingles").unwrap();
+
+        for layout in ["main", "other"] {
+            let deck = instance(&format!("{layout}-2"), "streamline.deck");
+            let forgotten = ModuleInstance {
+                settings_json: "{}".to_owned(),
+                ..instance(&format!("{layout}-1"), "com.alice.jingles")
+            };
+            assert_eq!(list(&conn, layout).unwrap(), [forgotten, deck]);
         }
     }
 

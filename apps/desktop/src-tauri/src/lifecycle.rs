@@ -2,6 +2,8 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use crate::plugin_installs::PluginInstalls;
 #[cfg(target_os = "linux")]
 use crate::{module_ui, page_start};
 use crate::{native_quit, navigation, ui_messages, window_place};
@@ -10,6 +12,8 @@ use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
 use streamline_core::quit::{Question, QuitConfirmation, QuitRequest, SHOWN_WITHIN};
 use streamline_core::window_place::WindowPlace;
+#[cfg(target_os = "macos")]
+use streamline_plugin_host::{PluginSource, is_package_file};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     App, AppHandle, Manager, RunEvent, Runtime, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -65,11 +69,15 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
         Arc::clone(&app.state::<Arc<crate::file_drop::DroppedFiles>>()),
         crate::app_origins(app.config().build.dev_url.as_ref()),
     )?;
-    #[cfg(target_os = "linux")]
-    crate::select_popup::watch(
-        &app.get_webview_window(MAIN_WINDOW)
-            .ok_or("the main window is gone")?,
-    )?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let window = app
+            .get_webview_window(MAIN_WINDOW)
+            .ok_or("the main window is gone")?;
+        #[cfg(target_os = "linux")]
+        crate::select_popup::watch(&window)?;
+        crate::last_press::watch(&window)?;
+    }
     Ok(())
 }
 
@@ -100,6 +108,7 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
         module_ui::keep_modules_in_frames(&window)?;
         module_ui::turn_off_link_hints(&window)?;
         module_ui::take_no_messages(&window)?;
+        crate::lost_release::watch(&window)?;
     }
     #[cfg(not(target_os = "windows"))]
     crate::file_drop::take_file_drags(&window)?;
@@ -292,6 +301,15 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         RunEvent::Exit => {
             window_place::read(app);
             app.state::<Lifecycle>().shutdown();
+        }
+        // Linux and Windows start the app with the file as an argument.
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            let installs = app.state::<Arc<PluginInstalls>>();
+            let files = urls.iter().filter_map(|url| url.to_file_path().ok());
+            for file in files.filter(|file| is_package_file(file)) {
+                installs.open(file, PluginSource::File);
+            }
         }
         _ => {}
     }

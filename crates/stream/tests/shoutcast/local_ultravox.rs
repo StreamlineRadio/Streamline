@@ -21,7 +21,7 @@ use crate::local_shoutcast::{
 use crate::support::{
     SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title, word_of_this_run,
 };
-use crate::ultravox_server::{MP3, TITLE, frames_in};
+use crate::ultravox_server::{Frame, MP3, TITLE, frames_in};
 
 /// The stream that `dev/shoutcast.conf` limits to 64 kbps for Ultravox.
 const LIMITED_STREAM: u32 = 65;
@@ -295,13 +295,19 @@ async fn players_get_the_titles_in_the_stream() {
     let note = "\u{1F3B5}".as_bytes();
     assert!(!audio.windows(note.len()).any(|bytes| bytes == note));
 
-    let frames = frames_in(&ultravox.body());
-    let at = frames
-        .iter()
-        .position(|frame| {
+    let skipped_title_in = |frames: &[Frame]| {
+        frames.iter().position(|frame| {
             frame.message == TITLE && String::from_utf8_lossy(&frame.payload).contains(&skipped)
         })
-        .expect("the player did not get the skipped title");
+    };
+    // The server sends to each player on its own, so this one can be behind the other.
+    eventually("the skipped title and what comes after it", || {
+        let frames = frames_in(&ultravox.body());
+        skipped_title_in(&frames).is_some_and(|at| at + 1 < frames.len())
+    })
+    .await;
+    let frames = frames_in(&ultravox.body());
+    let at = skipped_title_in(&frames).unwrap();
     for around in [&frames[at - 1], &frames[at + 1]] {
         assert_eq!(around.message, MP3);
     }

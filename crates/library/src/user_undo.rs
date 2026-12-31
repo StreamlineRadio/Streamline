@@ -3,6 +3,9 @@
 //! it says, or it is gone. So it goes when a module moves or takes something that it is for, and a
 //! module that works on anything else leaves it alone.
 //!
+//! A module can put a song back that the undo would bring back. The undo leaves that one out, so the
+//! folder doesn't get it twice, and goes when there is nothing left to do.
+//!
 //! The undo of a sort goes with any change to what was sorted, whoever makes it. That is in
 //! [`Changes::record`].
 
@@ -22,6 +25,8 @@ pub(crate) struct UserUndo {
 
 /// What a module moves or takes.
 pub(crate) enum Touched<'a> {
+    /// Nothing: songs only come into a list. Note them in [`streamline_db::merged_adds`] first.
+    Nothing,
     /// The folder gets another place.
     MovedFolder(&'a str),
     /// The folder goes, with all that is in it. Ask before it does.
@@ -43,7 +48,7 @@ impl UserUndo {
     /// What the change of a module does to it.
     pub fn after(&self, conn: &Connection, touched: &Touched<'_>) -> Result<UndoChange, Error> {
         if let Some(songs) = &self.songs
-            && songs.is_about(conn, touched)?
+            && (songs.is_about(conn, touched)? || songs.is_done(conn)?)
         {
             return Ok(UndoChange::ClearSongs);
         }
@@ -180,6 +185,11 @@ mod tests {
                 .unwrap();
         }
 
+        fn add_for_module(&self, folder_id: &str, songs: &[String], spot: Spot) -> Vec<i64> {
+            let added = self.test.library.add_songs(folder_id, songs, spot);
+            added.unwrap().into_iter().flatten().collect()
+        }
+
         fn remove_for_module(&self, folder_id: &str, entry_ids: &[i64]) {
             self.test
                 .library
@@ -232,26 +242,26 @@ mod tests {
     #[test]
     fn the_undo_of_songs_stays_when_a_module_works_on_others() {
         let by_module: [ByModule<'_>; 13] = [
-            ("adds songs, also the same ones", &|lists, _| {
-                for folder_id in [&lists.pop, &lists.rock, &lists.other] {
-                    let first = lists.test.entry_ids_of(folder_id)[0];
-                    for spot in [Spot::Before(first), Spot::Bottom] {
-                        lists
-                            .test
-                            .library
-                            .add_songs(folder_id, &lists.songs, spot)
-                            .unwrap();
+            (
+                "adds songs, also the same ones to other lists",
+                &|lists, _| {
+                    let others = [0, 2, 4, 5].map(|song| lists.songs[song].clone());
+                    for (folder_id, songs) in [
+                        (&lists.pop, &others[..]),
+                        (&lists.rock, &lists.songs),
+                        (&lists.other, &lists.songs),
+                    ] {
+                        let first = lists.test.entry_ids_of(folder_id)[0];
+                        lists.add_for_module(folder_id, songs, Spot::Before(first));
+                        lists.add_for_module(folder_id, songs, Spot::Bottom);
                     }
-                }
-            }),
+                },
+            ),
             ("removes the same songs, which it added", &|lists, _| {
+                // Without d, as the undo of a removal goes when both are back.
                 for folder_id in [&lists.pop, &lists.rock] {
-                    let added = lists
-                        .test
-                        .library
-                        .add_songs(folder_id, &lists.songs, Spot::Bottom);
-                    let added: Vec<i64> = added.unwrap().into_iter().flatten().collect();
-                    lists.move_for_module(folder_id, &added[..4], folder_id, Spot::Bottom);
+                    let added = lists.add_for_module(folder_id, &lists.songs[..3], Spot::Bottom);
+                    lists.move_for_module(folder_id, &added[1..2], folder_id, Spot::Bottom);
                     lists.remove_for_module(folder_id, &added);
                 }
             }),
@@ -409,6 +419,129 @@ mod tests {
         let expected = ["e", "a", "b", "f", "c", "d"].map(|name| format!("/m/{name}.mp3"));
         for change in ["order", "move", "remove"] {
             assert_eq!(after(change), expected, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_a_module_put_back_is_left_out_of_the_undo() {
+        type PutBack<'a> = (&'a str, &'a dyn Fn(&Lists) -> i64);
+        let ways: [PutBack<'_>; 3] = [
+            ("adds it", &|lists| {
+                let at = Spot::Before(lists.pop_ids[0]);
+                lists.add_for_module(&lists.pop, &lists.songs[1..2], at)[0]
+            }),
+            ("copies it from all media", &|lists| {
+                let b = lists.entry_of(ALL_MEDIA, "b");
+                lists.move_for_module(ALL_MEDIA, &[b], &lists.pop, Spot::Line(0));
+                lists.entry_of(&lists.pop, "b")
+            }),
+            ("moves another one of it there", &|lists| {
+                let other = lists.add_for_module(&lists.other, &lists.songs[1..2], Spot::Bottom);
+                lists.move_for_module(&lists.other, &other, &lists.pop, Spot::Line(0));
+                lists.entry_of(&lists.pop, "b")
+            }),
+        ];
+        for change in ["remove", "move"] {
+            for (what, put_back) in ways {
+                let lists = Lists::after(change);
+                let what = format!("{change}, a module {what}");
+                let b = put_back(&lists);
+                assert_eq!(lists.undoable(), json!(change), "{what}");
+
+                assert_eq!(lists.test.library.undo_songs().unwrap().missing, 0);
+
+                let [a, _, c, d, e] = lists.pop_ids[..] else {
+                    panic!("Pop has five songs");
+                };
+                let [_, pop, rock, _] = lists.everything();
+                assert_eq!(pop, [b, a, c, d, e], "{what}");
+                assert_eq!(rock, lists.rock_ids, "{what}");
+                lists.assert_nothing_to_undo(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn the_undo_of_a_removal_goes_when_a_module_put_all_songs_back() {
+        let lists = Lists::after("remove");
+        lists.add_for_module(&lists.pop, &lists.songs[3..4], Spot::Bottom);
+        assert_eq!(lists.undoable(), json!("remove"));
+        let b = lists.entry_of(ALL_MEDIA, "b");
+        lists.move_for_module(ALL_MEDIA, &[b], &lists.pop, Spot::Bottom);
+        lists.assert_nothing_to_undo("the songs are back");
+
+        // They are still in the folder that the user moved them to.
+        let lists = Lists::after("move");
+        lists.add_for_module(&lists.pop, &lists.songs[1..4], Spot::Bottom);
+        let before = lists.everything();
+        assert_eq!(lists.undoable(), json!("move"));
+        lists.test.library.undo_songs().unwrap();
+        let after = lists.everything();
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2], lists.rock_ids);
+    }
+
+    /// Each song that a module puts back stands for one that the user removed.
+    #[test]
+    fn a_song_that_a_folder_had_twice_comes_back_as_often_as_it_is_gone() {
+        let b_times = |lists: &Lists| {
+            let paths = lists.test.paths_of(&lists.pop);
+            paths.iter().filter(|path| *path == "/m/b.mp3").count()
+        };
+        for by_module in [false, true] {
+            let lists = Lists::new();
+            let b = &lists.songs[1..2];
+            let library = &lists.test.library;
+            // What modules put back in Pop counts from here on, until the user removes something else.
+            library
+                .remove_entries(&lists.pop, &lists.pop_ids[4..])
+                .unwrap();
+            let second = if by_module {
+                lists.add_for_module(&lists.pop, b, Spot::Bottom)
+            } else {
+                library.add_entries(&lists.pop, 0, b).unwrap()
+            };
+
+            library.remove_entries(&lists.pop, &second).unwrap();
+            lists.add_for_module(&lists.pop, &lists.songs[..1], Spot::Bottom);
+            library.undo_songs().unwrap();
+            assert_eq!(b_times(&lists), 2);
+
+            // The one that stays was there before the user removed the other.
+            let first = lists.pop_ids[1];
+            library.remove_entries(&lists.pop, &[first]).unwrap();
+            assert_eq!(lists.undoable(), json!("remove"));
+            library.undo_songs().unwrap();
+            assert_eq!(b_times(&lists), 2);
+
+            library
+                .remove_entries(&lists.pop, &[first, second[0]])
+                .unwrap();
+            lists.add_for_module(&lists.pop, b, Spot::Bottom);
+            assert_eq!(lists.undoable(), json!("remove"));
+            assert_eq!(library.undo_songs().unwrap().missing, 0);
+            assert_eq!(b_times(&lists), 2);
+        }
+    }
+
+    #[test]
+    fn a_song_that_a_module_put_back_does_not_count_as_missing() {
+        for change in ["remove", "move"] {
+            let lists = Lists::after(change);
+            lists.add_for_module(&lists.pop, &lists.songs[1..2], Spot::Line(1));
+            // Its file changed on disk, which gives it another id.
+            let mut b = lists.test.song("/m/b.mp3").unwrap();
+            let old_id = std::mem::replace(&mut b.id, "other id".to_owned());
+            lists
+                .test
+                .write(move |conn| songs::set_file(conn, &old_id, &b).map(drop));
+            let d = &lists.songs[3..4];
+            lists.test.library.remove_from_library(d).unwrap();
+
+            assert_eq!(lists.test.library.undo_songs().unwrap().missing, 1);
+
+            let expected = ["a", "b", "c", "e"].map(|name| format!("/m/{name}.mp3"));
+            assert_eq!(lists.test.paths_of(&lists.pop), expected);
         }
     }
 

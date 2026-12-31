@@ -252,6 +252,31 @@ describe('a plugin that reads and changes the folders of the library', () => {
 		await waitUntil('no Undo', async () => !(await hasUndo()));
 	});
 
+	it('leaves out the songs that it put back when the user undoes their removal', async () => {
+		const putBack = (song: number) =>
+			plugin('addEntries', { request: { folderId: news, songs: [songIds[song]] } });
+		const remove = async () =>
+			inApp('library_remove', { folderId: news, entryIds: await entryIds(news) });
+
+		await remove();
+		await waitForSongs();
+		await waitUntil('Undo', hasUndo);
+		await putBack(0);
+		await waitForSongs('one');
+		assert.equal(await hasUndo(), true);
+		await click('Undo');
+		await waitForSongs('three', 'one');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+
+		await remove();
+		await waitForSongs();
+		await waitUntil('Undo', hasUndo);
+		await putBack(0);
+		await putBack(2);
+		await waitForSongs('one', 'three');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+	});
+
 	it('deletes a folder, and the songs stay in the library', async () => {
 		await plugin('deleteFolder', { folderId: show });
 		await waitForTree('Traffic');

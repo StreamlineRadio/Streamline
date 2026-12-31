@@ -7,14 +7,14 @@ use std::collections::HashMap;
 use serde_json::json;
 use streamline_db::folder_entries::{self, MovedEntry};
 use streamline_db::folders::{self, ALL_MEDIA, Folder};
-use streamline_db::{Connection, Error};
+use streamline_db::{Connection, Error, merged_adds};
 
 use crate::entries::{changed_if, existing_list, transfer_to};
 use crate::folders::{
     clash_error, create, folder_to_move, folder_to_rename, new_folder, trimmed_name,
 };
 use crate::user_undo::{Touched, UserUndo};
-use crate::{Changed, Library, Spot, Transfer, UndoChange, folder_json};
+use crate::{Changed, Library, Spot, Transfer, folder_json};
 
 /// A module makes no folder in a library that has this many. Every window gets the whole tree with
 /// every change of it.
@@ -112,7 +112,7 @@ impl Library {
         spot: Spot,
     ) -> Result<Vec<Option<i64>>, Error> {
         let (folder_id, song_ids) = (folder_id.to_owned(), song_ids.to_vec());
-        self.change(move |conn| {
+        self.change_for_module(move |conn, undo| {
             existing_list(conn, &folder_id)?;
             if folder_id == ALL_MEDIA {
                 return Err(Error::AlreadyInLibrary);
@@ -125,13 +125,18 @@ impl Library {
                 .collect();
             let position = spot.position(conn, &folder_id)?;
             let entry_ids = folder_entries::insert(conn, &folder_id, position, &songs)?;
+            merged_adds::note_entries(conn, &folder_id, &entry_ids, true)?;
+            let undo = undo.after(conn, &Touched::Nothing)?;
             let lists = changed_if(!entry_ids.is_empty(), [folder_id]);
             let mut entry_ids = entry_ids.into_iter();
             let added = in_library
                 .into_iter()
                 .map(|is_in_library| is_in_library.then(|| entry_ids.next()).flatten())
                 .collect();
-            Ok(Changed::lists(added, lists))
+            Ok(Changed {
+                undo,
+                ..Changed::lists(added, lists)
+            })
         })
     }
 
@@ -148,15 +153,19 @@ impl Library {
         self.change_for_module(move |conn, undo| {
             let entries = folder_entries::entries_of(conn, &from, &entry_ids)?;
             let (moved, lists) = transfer_to(conn, &from, &entries, &to, spot, Transfer::Move)?;
+            if from != to {
+                let new_ids: Vec<i64> = moved.iter().map(|entry| entry.after).collect();
+                merged_adds::note_entries(conn, &to, &new_ids, true)?;
+            }
+            let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
             // Not when they are in that place already, and not out of All media, where they stay.
-            let undo = if lists.contains(&from) {
-                let entry_ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
-                undo.after(conn, &Touched::Entries(&entry_ids))?
+            let touched = if lists.contains(&from) {
+                Touched::Entries(&entry_ids)
             } else {
-                UndoChange::Keep
+                Touched::Nothing
             };
             Ok(Changed {
-                undo,
+                undo: undo.after(conn, &touched)?,
                 ..Changed::lists(moved, lists)
             })
         })

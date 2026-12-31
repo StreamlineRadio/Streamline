@@ -1918,6 +1918,42 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_that_puts_back_what_the_user_removed_leaves_nothing_to_undo() {
+        type PutBack = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let ways: [PutBack; 2] = [
+            |shop, pop, path| {
+                let request = json!({"folderId": pop, "songs": [shop.song_at(path)]});
+                ("addEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let request =
+                    json!({"fromFolderId": ALL_MEDIA, "entries": entries, "toFolderId": pop});
+                ("moveEntries", json!({"request": request}))
+            },
+        ];
+        for put_back in ways {
+            let shop = Shop::new();
+            let paths = ["one", "two"].map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in &paths {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = paths.each_ref().map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library.remove_entries(&pop, &entries).unwrap();
+
+            for (path, expected) in [(&paths[1], json!("remove")), (&paths[0], Value::Null)] {
+                let (name, payload) = put_back(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(shop.state()["undoSongs"], expected, "{name} {path}");
+            }
+            assert!(shop.library.undo_songs().is_err());
+            assert_eq!(shop.paths_in(&pop), [paths[1].clone(), paths[0].clone()]);
+        }
+    }
+
+    #[test]
     fn a_plugin_without_control_changes_nothing() {
         let shop = Shop::new();
         let song_ids = shop.seed(["Kept".to_owned()]);

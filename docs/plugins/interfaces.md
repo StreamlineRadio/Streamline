@@ -183,7 +183,9 @@ There is no undo for what a plugin does. The Library has an Undo button for the 
 - You move the folder that the user moved last.
 - You change the list or the level of folders that the user sorted last.
 
-Putting something where it is already doesn't count. The button also stays when you add a song that the user just removed. Undo then puts theirs back too, so the folder has the song twice.
+Putting something where it is already doesn't count.
+
+You can also put a song back in the folder that the user just moved it out of or removed it from, with `addEntries` or `moveEntries`. Undo then leaves your entry alone and doesn't put theirs next to it, and still takes back the rest. When you put back all the songs that they removed, there is nothing left to undo and the button goes away.
 
 If you delete the folder that the user moved last, or the one it was in, the button stays and the Library tells the user that the folder can't go back.
 

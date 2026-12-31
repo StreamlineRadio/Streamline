@@ -346,27 +346,37 @@ const SONG_NOW: &str = "SELECT song_id FROM folder_entries
      WHERE (id = ?1 OR song_id = ?2) AND +folder_id = 'all-media'
      ORDER BY id = ?1 DESC LIMIT 1";
 
+fn song_now(conn: &Connection, entry: &LeavingEntry) -> Result<Option<String>, Error> {
+    let song_id = conn
+        .prepare_cached(SONG_NOW)?
+        .query_row(params![entry.library_entry_id, entry.song_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(song_id)
+}
+
 /// Makes entries that left the folder again, each with the id it had and at its place in `before`,
 /// as [`restore_places`] does. When the song got another entry in the folder since, from an add or a
-/// merge, this one replaces it. Returns how many don't come back, as their song is not in the library
-/// any more.
+/// merge, this one replaces it. An entry from a module stays, and this one doesn't come back next to
+/// it. Returns how many can't come back, as their song is not in the library any more.
 pub fn put_back(
     conn: &Connection,
     folder_id: &str,
     entries: &[LeavingEntry],
     before: &[i64],
 ) -> Result<usize, Error> {
-    let mut song_now = conn.prepare(SONG_NOW)?;
     let mut since = merged_adds::made_or_came_in(conn, folder_id)?;
+    let mut by_modules = merged_adds::made_by_modules(conn, folder_id)?;
     let mut coming_back = Vec::with_capacity(entries.len());
     let mut replaced = Vec::new();
+    let mut missing = 0;
     for entry in entries {
-        let song_id: Option<String> = song_now
-            .query_row(params![entry.library_entry_id, entry.song_id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if let Some(song_id) = song_id {
+        let Some(song_id) = song_now(conn, entry)? else {
+            missing += 1;
+            continue;
+        };
+        if by_modules.get_mut(&song_id).and_then(Vec::pop).is_none() {
             replaced.extend(since.get_mut(&song_id).and_then(Vec::pop));
             coming_back.push((entry.id, song_id));
         }
@@ -381,7 +391,29 @@ pub fn put_back(
     }
     let back = coming_back.iter().map(|(entry_id, _)| *entry_id).collect();
     restore_places(conn, folder_id, &back, before)?;
-    Ok(entries.len() - coming_back.len())
+    Ok(missing)
+}
+
+/// Whether modules made an entry in the folder for each of these since they left it, so that
+/// [`put_back`] has nothing to do.
+pub fn are_put_back_by_modules(
+    conn: &Connection,
+    folder_id: &str,
+    entries: &[LeavingEntry],
+) -> Result<bool, Error> {
+    // A module adds 1000 at a time, and looking up all the songs of a large folder takes long.
+    if merged_adds::count_by_modules(conn)? < entries.len() {
+        return Ok(false);
+    }
+    let mut by_modules = merged_adds::made_by_modules(conn, folder_id)?;
+    for entry in entries {
+        let made = song_now(conn, entry)?
+            .and_then(|song_id| by_modules.get_mut(&song_id).and_then(Vec::pop));
+        if made.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Puts entries back at their places in `before`, the order the folder had. Each goes below the

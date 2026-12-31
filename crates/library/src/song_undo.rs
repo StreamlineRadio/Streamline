@@ -78,7 +78,7 @@ impl SongUndo {
     /// they go back to.
     pub fn is_about(&self, conn: &Connection, touched: &Touched<'_>) -> Result<bool, Error> {
         match touched {
-            Touched::MovedFolder(_) => Ok(false),
+            Touched::Nothing | Touched::MovedFolder(_) => Ok(false),
             Touched::DeletedFolder(deleted) => {
                 let now_in = match self {
                     Self::Move(_) | Self::Add => merged_adds::came_in(conn)?,
@@ -105,6 +105,17 @@ impl SongUndo {
                 Ok(self.has_any(conn, &entry_ids)?
                     || self.left().is_some_and(|left| left.needs_any(&entries)))
             }
+        }
+    }
+
+    /// Whether modules put back all that it brings back. Songs that moved still have to leave the list
+    /// that they went to.
+    pub fn is_done(&self, conn: &Connection) -> Result<bool, Error> {
+        match self {
+            Self::Remove(left) => {
+                folder_entries::are_put_back_by_modules(conn, &left.folder_id, &left.entries)
+            }
+            Self::Order(_) | Self::Move(_) | Self::Add => Ok(false),
         }
     }
 
@@ -211,7 +222,8 @@ impl LeftSongs {
 impl Library {
     /// Undoes the last change to what is in a list. Songs that were moved in it or removed from it go
     /// back to their places, around what came and went since. Songs that were moved to another list
-    /// go back too, and songs that were added to one leave it again.
+    /// go back too, and songs that were added to one leave it again. A song that a module put back stays
+    /// where that put it.
     ///
     /// This is refused with [`Error::NothingToUndo`] without such a change, or when none of the added
     /// songs are there any more, and with [`Error::FolderNotFound`] when the list the songs were in is

@@ -35,6 +35,8 @@
 	const barId = $props.id();
 	/** How close to the edge of the window a menu may come. */
 	const MARGIN = 8;
+	/** What a submenu that lies over its menu leaves free of it, for the pointer to go on to the other entries. */
+	const FREE_MENU_WIDTH = 72;
 	/** The padding above the entries of a menu, so that a submenu's first entry lines up with its parent. */
 	const MENU_PADDING = 4;
 
@@ -258,15 +260,30 @@
 		if (overflow > 0) menuElement.style.translate = `${-overflow}px`;
 	}
 
-	/** A submenu opens beside its entry, on the other side where the window has no room, and stays inside the window. */
+	/**
+	 * A submenu opens beside its entry, on the other side where the window has no room, and over its
+	 * menu where neither side has. It stays inside the window.
+	 */
 	function placeSubmenu(entryId: string) {
 		return (submenuElement: HTMLElement) => {
 			const origin = submenuElement.parentElement?.getBoundingClientRect();
 			const anchor = submenuParentOf(entryId)?.getBoundingClientRect();
 			if (!origin || !anchor) return;
-			const { width, height } = submenuElement.getBoundingClientRect();
+			const rightEnd = viewport.width - MARGIN;
+			submenuElement.style.maxWidth = '';
+			const { width } = submenuElement.getBoundingClientRect();
 			let left = anchor.right;
-			if (left + width > viewport.width - MARGIN) left = Math.max(MARGIN, anchor.left - width);
+			if (left + width > rightEnd) left = anchor.left - width;
+			if (left < MARGIN) {
+				const roomOnRight = rightEnd - (anchor.left + FREE_MENU_WIDTH);
+				const roomOnLeft = anchor.right - FREE_MENU_WIDTH - MARGIN;
+				submenuElement.style.maxWidth = `${Math.max(roomOnRight, roomOnLeft)}px`;
+				left =
+					roomOnRight > roomOnLeft
+						? rightEnd - submenuElement.getBoundingClientRect().width
+						: MARGIN;
+			}
+			const { height } = submenuElement.getBoundingClientRect();
 			const top = Math.max(
 				MARGIN,
 				Math.min(anchor.top - MENU_PADDING, viewport.height - MARGIN - height)

@@ -165,8 +165,9 @@
 	{/if}
 </div>
 {#if resizable}
-	<!-- As wide as RESIZE_MARGIN. The frame would take the pointer here. -->
+	<!-- As wide as RESIZE_MARGIN. The frame would take the pointer here. On the right and at the
+	bottom no wider than where a resize starts, as the page can have a scrollbar right beside it. -->
 	<div class="absolute inset-y-0 left-0 w-2" data-resize-edge></div>
-	<div class="absolute inset-y-0 right-0 w-2" data-resize-edge></div>
-	<div class="absolute inset-x-0 bottom-0 h-2" data-resize-edge></div>
+	<div class="absolute inset-y-0 right-0 w-1.5" data-resize-edge></div>
+	<div class="absolute inset-x-0 bottom-0 h-1.5" data-resize-edge></div>
 {/if}

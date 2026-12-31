@@ -827,6 +827,52 @@ describe('the menu bar of the real app', () => {
 				assert.equal(fit.firstIsOnTop, true);
 			});
 		}
+
+		it('leaves the mouse a way to each entry under the one that is open', async () => {
+			/** The place on an entry that is nearest to the middle and not covered by the submenu. */
+			const freePlaceOn = (selector: string) =>
+				run<{ x: number; y: number } | null>(
+					`const entry = document.querySelector(arguments[0]);
+					const { left, right, top, height } = entry.getBoundingClientRect();
+					const y = Math.round(top + height / 2);
+					for (let fromMiddle = 0; fromMiddle < (right - left) / 2; fromMiddle++) {
+						for (const x of [(left + right) / 2 - fromMiddle, (left + right) / 2 + fromMiddle]) {
+							if (entry.contains(document.elementFromPoint(x, y))) return { x, y };
+						}
+					}
+					return null;`,
+					selector
+				);
+			await app.ui.click(TITLE.settings);
+			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			const entriesBelow = await run<{ selector: string; name: string }[]>(
+				`const entries = [...document.querySelectorAll('[data-submenu-parent]:not(:disabled)')];
+				return entries.slice(entries.indexOf(document.querySelector(arguments[0])) + 1).map((entry) => ({
+					selector: '[data-testid="' + entry.dataset.testid + '"]',
+					name: entry.textContent.trim()
+				}));`,
+				GRAPHICS_ITEM
+			);
+			assert.ok(entriesBelow.length > 0);
+
+			for (const { selector, name } of entriesBelow) {
+				const graphics = await freePlaceOn(GRAPHICS_ITEM);
+				assert.ok(graphics, 'Graphics is covered');
+				await app.ui.movePointer(graphics);
+				await waitUntil('the submenu of Graphics', () => menuIsOpen('Graphics'));
+
+				const place = await freePlaceOn(selector);
+				assert.ok(place, `${name} is covered`);
+				await app.ui.movePointer({ x: place.x, y: graphics.y });
+				await app.ui.movePointer(place);
+
+				await waitUntil(`the submenu of ${name}`, () => menuIsOpen(name));
+			}
+
+			await app.ui.press(KEYS.escape);
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the menus to close', noMenuIsOpen);
+		});
 	});
 
 	describe('the logo in the background', () => {

@@ -172,6 +172,28 @@ export class Session {
 		});
 	}
 
+	/** Turns the mouse wheel at `at`, in viewport pixels. Down is positive. */
+	async wheel(at: { x: number; y: number }, deltaY: number): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'wheel',
+					id: 'wheel',
+					actions: [
+						{
+							type: 'scroll',
+							x: Math.round(at.x),
+							y: Math.round(at.y),
+							deltaX: 0,
+							deltaY,
+							duration: 0
+						}
+					]
+				}
+			]
+		});
+	}
+
 	/**
 	 * Moves the mouse pointer to `to`, in viewport pixels, and keeps it there while `action` runs. The
 	 * mouse of the display can also move into the page, see `drag`, and until `action` is done the

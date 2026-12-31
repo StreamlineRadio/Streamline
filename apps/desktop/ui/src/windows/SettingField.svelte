@@ -114,7 +114,7 @@
 	{#if setting.kind === 'choice'}
 		<select
 			id={controlId}
-			class="form-input"
+			class="form-input truncate pr-7"
 			value={setting.value}
 			onchange={(event) => choose(event.currentTarget)}
 			{@attach focusOnShow}

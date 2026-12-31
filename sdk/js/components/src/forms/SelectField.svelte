@@ -16,7 +16,7 @@
 	<select
 		bind:value
 		aria-invalid={error ? true : undefined}
-		class="form-input aria-invalid:border-danger-400"
+		class="form-input truncate pr-7 aria-invalid:border-danger-400"
 	>
 		{@render children()}
 	</select>

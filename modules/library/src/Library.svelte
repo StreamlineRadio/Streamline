@@ -1040,7 +1040,7 @@
 		<div class={['w-32 min-w-0 shrink', openFolderId === ALL_MEDIA && 'invisible']}>
 			<select
 				aria-label={m.library_search_in()}
-				class="form-input truncate"
+				class="form-input truncate pr-7"
 				bind:value={searchScope}
 				disabled={openFolderId === ALL_MEDIA}
 			>

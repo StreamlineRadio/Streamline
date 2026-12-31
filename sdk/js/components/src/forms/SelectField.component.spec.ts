@@ -26,6 +26,15 @@ describe('SelectField', () => {
 		expect(container.querySelector('select')).toBeTruthy();
 	});
 
+	it('ends a long text before the arrow', () => {
+		const { getByRole } = render(SelectField, {
+			label: 'Format',
+			value: 'mp3',
+			children: optionsSnippet
+		});
+		expect(getByRole('combobox')).toHaveClass('truncate', 'pr-7');
+	});
+
 	it('marks the select invalid and shows the error', () => {
 		const { getByText, container } = render(SelectField, {
 			label: 'Channels',

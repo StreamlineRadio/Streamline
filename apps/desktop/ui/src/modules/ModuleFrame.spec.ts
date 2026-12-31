@@ -313,6 +313,15 @@ describe('ModuleFrame', () => {
 		expect(container.querySelectorAll('[data-resize-edge]')).toHaveLength(3);
 	});
 
+	it('takes only the pixels that resize the window from a scrollbar of the page', async () => {
+		const { container } = await renderFrame({ resizable: true });
+		const [, right, bottom] = container.querySelectorAll('[data-resize-edge]');
+
+		// 7 px do, and the first one is the border.
+		expect(right).toHaveClass('right-0', 'w-1.5');
+		expect(bottom).toHaveClass('bottom-0', 'h-1.5');
+	});
+
 	it('keeps the whole of a window that the system resizes', async () => {
 		const { container } = await renderFrame();
 

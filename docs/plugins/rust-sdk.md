@@ -385,6 +385,7 @@ let length = stream.read(&mut part)?;
 - The app adds `User-Agent`, `Accept` and `Host` when you don't. It always decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
 - A user name and password in the address, as in `https://alice:secret@example.org/`, go to the server as `Authorization`.
 - The app doesn't unpack anything. Only when you ask for it with `Accept-Encoding` can an answer be compressed, and then you unpack it.
+- Very old Shoutcast servers start their answer with `ICY 200 OK` where HTTP has `HTTP/1.0 200 OK`. You get the status, the headers and the body as from any other server.
 - The app keeps no cookies, and every request has a connection of its own.
 - An address can be 64 KiB. A request has 100 headers at most, and they can be 64 KiB together. The same goes for the headers of an answer.
 - The body of a request can be 15 MiB. The requests of your plugin that are open, in all its windows, can have bodies of 32 MiB together, and those of all plugins 64 MiB. After that a request with a body fails with `QuotaExceeded`, and the log has a line about it the first time. A body counts until you read all of the answer or drop it.

@@ -23,7 +23,7 @@ const ROUNDS: u32 = 10;
 struct Silent;
 
 impl Node for Silent {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         *output = SILENCE;
     }
 }

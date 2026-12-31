@@ -1,7 +1,6 @@
 import { commands } from '../lib/bindings';
 
-/** A plugin that the user may remove. It outlives the window that asks, which makes room for a
-question of the app. */
+/** A plugin that the user may remove, and how far that is. */
 export class PluginRemoval {
 	step = $state<'asking' | 'removing' | 'failed'>('asking');
 	keepsData = $state(true);

@@ -332,8 +332,8 @@ mod tests {
     use super::*;
     use crate::test_package::{file, package, stored_file};
     use crate::{
-        Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, ModuleWindow, Modules,
-        test_hooks,
+        Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, MODULES_INTERFACE, ModuleUis,
+        ModuleWindow, Modules, test_hooks,
     };
 
     const LOGGER: &str = "com.alice.logger";
@@ -459,6 +459,19 @@ mod tests {
             let mut entries = entries.iter();
             let entry = entries.find(|it| it.instance == id && it.interface == MODULE_INTERFACE);
             entry.expect("it is in the store").state.clone()
+        }
+
+        /// Who the list of the modules says made this plugin.
+        fn listed_author(&self, id: &str) -> Value {
+            let everything = self
+                .tasks
+                .block_on(self.store.subscribe(QUEUE_CAPACITY).messages());
+            let [StoreMessage::Snapshot { entries, .. }, ..] = &everything[..] else {
+                panic!("{everything:?} does not start with a snapshot");
+            };
+            let mut entries = entries.iter();
+            let entry = entries.find(|it| it.interface == MODULES_INTERFACE);
+            entry.expect("it is in the store").state["modules"][id]["author"].clone()
         }
 
         /// Fails every write to the table that would change a row like this.
@@ -697,6 +710,30 @@ mod tests {
             let update = rig.installer.check(&other).unwrap().unwrap();
             assert_eq!(update.installed_author.as_deref(), installed, "{author:?}");
         }
+    }
+
+    #[test]
+    fn the_list_says_who_made_the_version_that_is_installed() {
+        let rig = Rig::new();
+        rig.install(made_by("Alice", "1.0.0")).unwrap();
+        rig.can_run(LOGGER).unwrap();
+        assert_eq!(rig.listed_author(LOGGER), "Alice");
+
+        rig.install(made_by("Bob", "2.0.0")).unwrap();
+        assert_eq!(rig.listed_author(LOGGER), "Bob");
+
+        let refused = rig.install(package(&[
+            file(
+                "manifest.toml",
+                manifest(LOGGER, "3.0.0").replace("Alice", "Carol"),
+            ),
+            stored_file("logic.wasm", "not a component"),
+        ]));
+        assert!(
+            matches!(refused, Err(InstallError::DoesNotRun { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rig.listed_author(LOGGER), "Bob");
     }
 
     #[test]

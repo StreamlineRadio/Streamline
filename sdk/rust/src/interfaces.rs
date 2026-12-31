@@ -109,6 +109,8 @@ pub mod deck {
         pub reason: String,
         /// The name of the file.
         pub file: String,
+        /// `true` when a plugin asked for the load, and `false` when the user did.
+        pub by_module: bool,
     }
 }
 

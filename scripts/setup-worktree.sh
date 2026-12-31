@@ -28,6 +28,8 @@ if [ "$(uname -s)" = "Linux" ]; then
 			{ echo "Missing ALSA headers: libasound2-dev (Debian/Ubuntu) or alsa-lib-devel (Fedora)" >&2; missing=1; }
 		pkg-config --exists libpipewire-0.3 libspa-0.2 ||
 			{ echo "Missing PipeWire headers: libpipewire-0.3-dev and libspa-0.2-dev (Debian/Ubuntu) or pipewire-devel (Fedora)" >&2; missing=1; }
+		pkg-config --exists dbus-1 ||
+			{ echo "Missing D-Bus headers: libdbus-1-dev (Debian/Ubuntu) or dbus-devel (Fedora)" >&2; missing=1; }
 	fi
 fi
 

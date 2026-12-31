@@ -10,14 +10,15 @@ use streamline_audio::clock::TimerClock;
 use streamline_audio::engine::Engine;
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{GraphBuilder, Node};
-use streamline_audio::meters::{METERS_INTERFACE, meter_publisher};
-use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS};
+use streamline_audio::meters::{METERS_INTERFACE, meter_instance, meter_publisher};
+use streamline_audio::utility::{Bus, GainHandle, add_meter};
+use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 use streamline_core::store::{LiveValue, QUEUE_CAPACITY, Store, StoreEntry, StoreMessage};
 
 struct Level(f32);
 
 impl Node for Level {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         *output = [[self.0; BLOCK_FRAMES]; CHANNELS];
     }
 }
@@ -25,8 +26,8 @@ impl Node for Level {
 struct Gain(f32);
 
 impl Node for Gain {
-    fn process(&mut self, input: &Block, output: &mut Block) {
-        for (output_channel, input_channel) in output.iter_mut().zip(input) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        for (output_channel, input_channel) in output.iter_mut().zip(&inputs[0]) {
             for (output_sample, input_sample) in output_channel.iter_mut().zip(input_channel) {
                 *output_sample = input_sample * self.0;
             }
@@ -167,4 +168,62 @@ fn a_node_that_leaves_the_graph_loses_its_meter_and_the_others_keep_theirs() {
 
     drop(engine);
     drop(fan_out);
+}
+
+/// A full-scale sine on the left, and a square wave at half scale on the right.
+struct SineAndSquare {
+    frame: u32,
+}
+
+impl Node for SineAndSquare {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+        for index in 0..BLOCK_FRAMES {
+            let cycles = f64::from(self.frame) * 997.0 / f64::from(SAMPLE_RATE);
+            output[0][index] = (std::f64::consts::TAU * cycles).sin() as f32;
+            output[1][index] = if self.frame % 96 < 48 { 0.5 } else { -0.5 };
+            self.frame += 1;
+        }
+    }
+}
+
+#[test]
+fn a_meter_node_shows_the_peak_and_true_rms_of_what_passes_it_on_each_channel() {
+    let store = Arc::new(Store::new(1));
+    let mut publish = meter_publisher(Arc::clone(&store));
+    let gain = GainHandle::default();
+    gain.set_gain_db(-20.0);
+    let mut builder = GraphBuilder::new();
+    let source = builder.add(SineAndSquare { frame: 0 });
+    let gain_node = builder.add(gain.node());
+    let meter = add_meter(&mut builder, 5);
+    let output_node = builder.add(Bus);
+    builder.connect(source, gain_node);
+    builder.connect(gain_node, meter);
+    builder.connect(meter, output_node);
+    let mut graph = builder.compile(output_node).unwrap();
+
+    // The 300 ms of the meter's window are 56 blocks.
+    for _ in 0..60 {
+        graph.render();
+        publish(graph.levels());
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let entries = entries_in_store(&runtime, &store);
+    let shown = entries
+        .iter()
+        .find(|entry| entry.instance == meter_instance(5) && entry.interface == METERS_INTERFACE)
+        .expect("the meter is not in the store");
+    let sine_rms = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+    for (field, expected) in [("peak", [0.1, 0.05]), ("rms", [sine_rms, 0.05])] {
+        for (channel, expected) in expected.into_iter().enumerate() {
+            let level = shown.state[field][channel].as_f64().unwrap();
+            assert!(
+                (level - expected).abs() < 1e-4,
+                "{field} of channel {channel} is {level}, not {expected}"
+            );
+        }
+    }
 }

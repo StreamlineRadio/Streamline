@@ -89,7 +89,7 @@ pub use settings_form::{FormChoice, FormSetting, FormSettingKind, SettingsForm};
 pub use storage::{ModuleStorage, StorageError};
 pub use streamline_db::plugins::PluginSource;
 pub use ui_files::UiFiles;
-pub use ui_protocol::ModuleUis;
+pub use ui_protocol::{Flooding, ModuleUis};
 pub use unpack_cache::UnpackCache;
 /// What goes in and out of a call, and what host functions are put in.
 pub use wasmtime::component::{Linker, Val};

@@ -1,6 +1,6 @@
 //! Offline render: renders a graph to a buffer or a file with no clock, no device and no render
-//! thread, as fast as the CPU allows. It calls the same `Graph::render` the render thread does, so
-//! every node runs the code it runs live.
+//! thread, as fast as the CPU allows. It calls the same `Timeline::render` the render thread does,
+//! so every node runs the code it runs live.
 //!
 //! The output is the same bits on every run, as long as nothing outside the graph feeds it. A
 //! graph with a player node is only repeatable while the deck's read-ahead keeps up with the
@@ -18,6 +18,8 @@ use std::time::Duration;
 use assert_no_alloc::assert_no_alloc;
 
 use crate::graph::Graph;
+use crate::scheduler::{Timeline, timeline};
+use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 
 /// Changes to make while a graph renders, each at a time counted from the start of the render.
@@ -108,6 +110,18 @@ pub fn render(
     duration: Duration,
     script: Script<'_>,
 ) -> Result<Rendered, ChangeAfterEnd> {
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    render_on_timeline(graph, &mut timeline, duration, script)
+}
+
+/// Like `render`, with the events that the scheduler of `timeline` has for the graph. The timeline
+/// goes on where it is, and a later render goes on where this one leaves it.
+pub fn render_on_timeline(
+    graph: &mut Graph,
+    timeline: &mut Timeline,
+    duration: Duration,
+    script: Script<'_>,
+) -> Result<Rendered, ChangeAfterEnd> {
     let frames = frame_at(duration);
     let blocks = frames.div_ceil(BLOCK_FRAMES);
     let mut changes = Vec::with_capacity(script.changes.len());
@@ -128,7 +142,7 @@ pub fn render(
         while let Some((_, change)) = changes.next_if(|(at_block, _)| *at_block <= block) {
             change();
         }
-        assert_no_alloc(|| graph.render());
+        assert_no_alloc(|| timeline.render(graph));
         for (channel, samples) in rendered.channels.iter_mut().zip(graph.output()) {
             channel.extend_from_slice(samples);
         }
@@ -164,9 +178,10 @@ mod tests {
     struct Opposite;
 
     impl Node for Opposite {
-        fn process(&mut self, input: &Block, output: &mut Block) {
-            output[0] = input[0];
-            output[1] = input[0].map(|sample| -sample);
+        fn process(&mut self, inputs: &[Block], output: &mut Block) {
+            let left = inputs[0][0];
+            output[0] = left;
+            output[1] = left.map(|sample| -sample);
         }
     }
 

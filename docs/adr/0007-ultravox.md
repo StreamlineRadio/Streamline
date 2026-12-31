@@ -2,7 +2,7 @@
 
 - Status: accepted. Only measured with one version of the server, the DNAS 2.6.0.753 (see Not measured)
 - Date: 2026-12-29
-- Issues: #130 (SPK-04) and #252 (STR-04)
+- Issues: #130 (SPK-04), #252 (STR-04) and #1034 (STR-09)
 - Code: `crates/stream/src/ultravox.rs`, and its tests in `crates/stream/tests/shoutcast`
 - Feeds: #344 (the Encoders dialog) and #345 (song titles)
 
@@ -31,10 +31,10 @@ Why Ultravox for a DNAS 2:
 | The stream isn't in the settings of the server | The same                                                 | `NAK:2.1:Stream ID Error`, so we stop            |
 | When we know that we're live                   | After waiting for 1 second                               | At once, the server says so                      |
 | Titles                                         | A separate web request, with the password in its address | Between the audio, over the same connection      |
-| A title that the server refuses                | Listeners keep the title of the last song                | Listeners see no title                           |
+| A title that the server skips                  | Listeners keep the title of the last song                | Listeners see no title                           |
 | Ports to open                                  | 2                                                        | 1                                                |
 
-It doesn't bring back the titles that the DNAS refuses, and it isn't safer on the network.
+The DNAS skips the same titles over both, and Ultravox isn't safer on the network.
 
 ## The protocol
 
@@ -111,7 +111,24 @@ A title is XML in message `0x3902` (D1). The payload starts with 3 numbers of 2 
 - A title that is too long ends up in the audio of ordinary listeners. With 4000 bytes all was well, and with 4100 bytes I found the text of the title in the MP3 (M). We cut the title and the artist to 256 characters each, which is at most 2 KB.
 - A listener that connects later gets the title that is there (M).
 
-The DNAS refuses the same titles as in the Shoutcast 1 protocol (M). It looks at the whole line, so "Track 1" is refused and "Band - Track 1" is fine. Also refused are "Unknown", "Artist - ..." and every line that starts with a mark like `(`, `'`, `!`, `+` or `.`, so also "'Til Tuesday - Voices Carry". Then ordinary players show no title. A player that uses Ultravox gets the XML anyway. A no-break space in front gets the title through (M), as #345 already knows.
+#### Titles that the server skips
+
+The DNAS skips the same titles as in the Shoutcast 1 protocol, and says nothing to the source. It looks at the whole line, so "Track 1" is skipped and "Band - Track 1" is fine. Ordinary players then show no title. A player that uses Ultravox gets the XML anyway.
+
+There is no list of them. I sent about 13,000 titles over both protocols and compared the log of the server with our rule, and searched for more words with a dictionary over the Shoutcast 1 protocol (all M). So there can be placeholders that I didn't find. Capitals don't matter.
+
+| Skipped                                 | Examples                                                                                                      |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Exactly this title                      | "Unknown", "Test", "Demo", "Preview", "Auto DJ", "Line Input", "-"                                            |
+| Starts with this and has more behind it | "Artist - ", "New Artist ", "No Artist ", "Track ", "Stream ", "Line-In ", "- "                               |
+| Starts with this                        | "Track0", "Track1" (so also "Track12"), and all ASCII marks but `# & - < = > @ \ ] \|`                        |
+| Has this anywhere in it                 | "Radio Online", "Invalid Resource", "%] " as in "[50%] Song", `<html`, `<body`, `<div`, `<script`, `!doctype` |
+
+Fine are "Unknown Artist", "Artist -", "Track2", "Tracks", numbers, one letter, and every title that starts with a character outside ASCII. The server takes a normal space in front away before it looks.
+
+With a no-break space (U+00A0) in front the DNAS takes them, and shows and sends that space too (M). So we put one in front of the titles in the first three rows, and in no others. For the last row that isn't enough. In the first three of those it takes the place of the space in the middle. A title with HTML in it stays as it is and is skipped: that is a web page that ended up in the title, and no listener needs to see it.
+
+Why this space: a zero width space (U+200B) and others get through as well (M). But Latin-1 has the no-break space and not the others, more fonts have it, and many programs that trim a title take it away. VLC and GStreamer read it as what it is, and Chrome draws a space for it (M). A player that reads UTF-8 as Latin-1 shows "Â" in front, as it already does for every "é".
 
 ### Refusals
 

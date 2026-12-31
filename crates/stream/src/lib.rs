@@ -9,6 +9,7 @@ mod metadata;
 mod path_template;
 mod reconnect;
 mod shoutcast;
+mod skipped_titles;
 #[cfg(test)]
 mod test_tls;
 mod ultravox;

@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::connection::{Connection, POLL_INTERVAL, in_time, open_socket, write_and_flush};
 use crate::metadata::MIN_INTERVAL;
+use crate::skipped_titles::{is_skipped, with_skipped_parts_split, with_space_in_front};
 use crate::xtea::encrypt_to_hex;
 use crate::{ShoutcastConfig, ShoutcastFormat, StreamError};
 
@@ -87,8 +88,8 @@ impl UltravoxClient {
     /// takes the place of one that waits. A title without text is not sent, and the server keeps
     /// showing the one it has. Titles and artists are cut to 256 characters.
     ///
-    /// The DNAS 2.6 doesn't say what it does with a title. It refuses the same ones as in
-    /// [`crate::send_titles_to_shoutcast`]. Then listeners see no title.
+    /// The DNAS 2.6 doesn't say what it does with a title. It skips the same ones as in
+    /// [`crate::send_titles_to_shoutcast`], so those have an invisible space in front here too.
     pub async fn send_from(
         &mut self,
         reader: &mut ByteReader,
@@ -285,12 +286,25 @@ fn new_title(titles: &mut watch::Receiver<StreamTags>) -> Option<String> {
     if !tags.has_changed() {
         return None;
     }
-    let elements: String = [("TIT2", &tags.title), ("TPE1", &tags.artist)]
+    let [mut title, mut artist] =
+        [&tags.title, &tags.artist].map(|tag| shoutcast_text(tag.as_deref().unwrap_or_default()));
+    let line = StreamTags {
+        title: Some(title.clone()),
+        artist: Some(artist.clone()),
+    }
+    .line();
+    if is_skipped(&line) {
+        let first = if artist.is_empty() {
+            &mut title
+        } else {
+            &mut artist
+        };
+        *first = with_space_in_front(first);
+    }
+    let elements: String = [("TIT2", title), ("TPE1", artist)]
         .into_iter()
-        .filter_map(|(name, text)| {
-            let text = xml_text(text.as_deref().unwrap_or_default());
-            (!text.is_empty()).then(|| format!("<{name}>{text}</{name}>"))
-        })
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(name, text)| format!("<{name}>{}</{name}>", xml_text(&text)))
         .collect();
     (!elements.is_empty()).then(|| {
         format!(r#"<?xml version="1.0" encoding="UTF-8"?><metadata>{elements}</metadata>"#)
@@ -299,9 +313,12 @@ fn new_title(titles: &mut watch::Receiver<StreamTags>) -> Option<String> {
 
 /// The DNAS drops the title for a character that XML doesn't have. [`tag_text`] takes out the
 /// control characters, and these two are the others.
+fn shoutcast_text(text: &str) -> String {
+    with_skipped_parts_split(&tag_text(&text.replace(['\u{FFFE}', '\u{FFFF}'], "")))
+}
+
 fn xml_text(text: &str) -> String {
-    tag_text(&text.replace(['\u{FFFE}', '\u{FFFF}'], ""))
-        .replace('&', "&amp;")
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }

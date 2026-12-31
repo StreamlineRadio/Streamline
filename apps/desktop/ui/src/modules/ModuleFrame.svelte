@@ -7,13 +7,18 @@
 	import { getMeterCanvas } from '../meters/meter-canvas';
 	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import type { PageOfDialog } from '../windows/page-in-dialog';
+	import type { PageSettings } from '../windows/window-settings';
 	import { ModuleConnection } from './module-connection';
 	import { openInTurn, PageQuestion, watchModulePage } from './module-pages';
+	import type { PageDialogs } from './page-dialogs.svelte';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
 	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its
-	 * edges, in the page of the app.
+	 * edges, in the page of the app. With `settings` it is the page of the module in its settings
+	 * dialog, and with `dialog` the one in a dialog that it opened. Otherwise it is the one in its
+	 * window, which needs `showToast` and `dialogs`.
 	 */
 	let {
 		windowId,
@@ -21,7 +26,10 @@
 		run,
 		instanceId,
 		store,
-		showToast,
+		showToast = () => () => {},
+		dialogs,
+		settings,
+		dialog,
 		resizable = false
 	}: {
 		windowId: string;
@@ -30,17 +38,26 @@
 		/** Only there with a run. */
 		instanceId: string | null;
 		store: HostStore;
-		showToast: ShowToast;
+		showToast?: ShowToast;
+		dialogs?: PageDialogs;
+		settings?: PageSettings;
+		dialog?: PageOfDialog;
 		resizable?: boolean;
 	} = $props();
 
+	const SLOW_AFTER_MS = 10_000;
+
 	const meterCanvas = getMeterCanvas();
-	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
+	const inDialog = $derived(settings ?? dialog);
+	const page = $derived(settings ? 'settings' : dialog ? 'dialog' : '');
+	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/${page}`);
+	const titleOfPage = $derived(settings ? m.window_settings() : dialog?.title);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
 	let mayOpen = $state(false);
 	let endTurn = () => {};
+	let isSlow = $state(false);
 	let pageOpened = false;
 	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
@@ -54,17 +71,12 @@
 		question.answered();
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
-		connection = untrack(
-			() =>
-				new ModuleConnection({
-					windowId,
-					instanceId: ownId,
-					store,
-					showToast,
-					meterCanvas,
-					frame: () => frame
-				})
-		);
+		connection = untrack(() => {
+			const host = { windowId, instanceId: ownId, store, frame: () => frame };
+			if (settings) return new ModuleConnection({ ...host, settings });
+			if (dialog) return new ModuleConnection({ ...host, dialog });
+			return new ModuleConnection({ ...host, showToast, meterCanvas, dialogs: dialogs! });
+		});
 		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
 			mayOpen = false;
@@ -85,9 +97,29 @@
 		);
 	});
 
+	$effect(() => {
+		if (settings) connection?.showSettings(settings.values);
+	});
+
+	// A page that hangs never says that it fails, and what it shows would stay out of reach.
+	$effect(() => {
+		if (progress !== 'loading') return;
+		const timer = setTimeout(() => (isSlow = true), SLOW_AFTER_MS);
+		return () => {
+			clearTimeout(timer);
+			isSlow = false;
+		};
+	});
+
+	$effect(() => inDialog?.setMissing(progress === 'failed' || isSlow));
+
+	$effect(() => {
+		if (progress === 'loaded') dialog?.focusPage();
+	});
+
 	// The meters show once their page does.
 	$effect(() => {
-		if (progress === 'loaded') meterCanvas.layOut();
+		if (progress === 'loaded' && !inDialog) meterCanvas.layOut();
 	});
 
 	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
@@ -107,6 +139,9 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
+			void dialogs?.hearPress(frame);
+		} else if (data.event === 'pressed' || data.event === 'letGo') {
+			connection?.hear(data.event);
 		} else if (data.event === 'loaded' || data.event === 'failed') {
 			progress = data.event;
 		}
@@ -135,16 +170,20 @@
 				progress !== 'loaded' && 'invisible',
 				pointerIsDown && 'pointer-events-none'
 			]}
-			title={moduleId}
+			title={titleOfPage ? m.window_title({ name: moduleId, title: titleOfPage }) : moduleId}
 			sandbox="allow-scripts allow-forms"
 			src={pageUrl}
 			onload={onLoad}
 		></iframe>
 	{/key}
 {/if}
+<!-- In the dialog with the settings, it takes the room that it needs: the form may come below it. -->
 <div
 	role="status"
-	class="pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-primary-300"
+	class={[
+		'pointer-events-none flex items-center justify-center p-4 text-center text-sm text-primary-300',
+		settings ? 'relative h-full' : 'absolute inset-0'
+	]}
 >
 	{#if progress === 'loading'}
 		<!-- Not at once: most modules are there before anyone can read it. -->

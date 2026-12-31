@@ -9,7 +9,7 @@ import { RESIZE_MARGIN, type Rect } from './geometry';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { interactDialog, WindowGestures } from './interact-window';
 import WindowManager from './WindowManager.svelte';
-import type { WindowSaves, WindowSetting } from './window-settings';
+import type { PageSettings, WindowSaves, WindowSetting } from './window-settings';
 
 const {
 	layoutActive,
@@ -1942,7 +1942,7 @@ describe('WindowManager', () => {
 
 		describe('the settings of a singleton', () => {
 			const singletonSettings: WindowSetting[] = [
-				{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value: true }
+				{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value: true }
 			];
 
 			it('saves a change once for the module, through the app settings, and not in the window', async () => {
@@ -1979,7 +1979,7 @@ describe('WindowManager', () => {
 
 				await rerender({
 					windowSettings: () => [
-						{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value: false }
+						{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value: false }
 					]
 				});
 
@@ -2030,7 +2030,7 @@ describe('WindowManager', () => {
 			it('shows the last choice while the app still tells the value of an earlier save', async () => {
 				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const settingsOf = (value: boolean): WindowSetting[] => [
-					{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value }
+					{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value }
 				];
 				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
 				await openSettingsOf('Window a');
@@ -2089,7 +2089,7 @@ describe('WindowManager', () => {
 			it('forgets what was chosen when the dialog is opened again, so a change made elsewhere shows', async () => {
 				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				const settingsOf = (value: boolean): WindowSetting[] => [
-					{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value }
+					{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value }
 				];
 				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
 				await openSettingsOf('Window a');
@@ -2208,7 +2208,7 @@ describe('WindowManager', () => {
 					render(WindowManager, {
 						content,
 						windowSettings: () => [
-							{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value: true }
+							{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value: true }
 						]
 					});
 
@@ -2445,9 +2445,62 @@ describe('WindowManager', () => {
 				});
 			});
 
+			describe('a module whose windows share one state', () => {
+				const shared: WindowSetting[] = [{ ...showTips, shared: 'module' }];
+
+				it('saves a setting once for the module, shows it in every window, and has no buttons', async () => {
+					bothWindows('{"showTips":false}');
+					render(WindowManager, { windowSettings: () => shared });
+					await openSettingsOf('Window a');
+
+					await fireEvent.click(tipsSwitch());
+
+					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
+						'streamline.library',
+						'{"showTips":true}'
+					);
+					expect(settingsCalls()).toHaveLength(0);
+					expect(screen.queryByRole('button', { name: /default|all windows/ })).toBeNull();
+					await closeDialog();
+					await openSettingsOf('Window b');
+					expect(tipsSwitch()).toBeChecked();
+				});
+			});
+
+			describe('a module that draws a part of the dialog', () => {
+				const settingsPage = createRawSnippet<[ModuleInstance, PageSettings]>(
+					(moduleWindow, settings) => ({
+						render: () =>
+							`<p>The page of ${moduleWindow().id}: ${JSON.stringify(settings().values)}</p>`
+					})
+				);
+
+				it('gets the page of the window that the settings are of', async () => {
+					bothWindows('{"showTips":true}');
+					render(WindowManager, {
+						windowSettings: () => [showTips],
+						settingsPageHeight: () => 160,
+						settingsPage
+					});
+
+					const dialog = await openSettingsOf('Window a');
+
+					expect(dialog).toHaveTextContent('The page of a: {"showTips":true}');
+				});
+
+				it('has a gear for a page alone', async () => {
+					bothWindows();
+					render(WindowManager, { settingsPageHeight: () => 160, settingsPage });
+
+					const dialog = await openSettingsOf('Window b');
+
+					expect(dialog).toHaveTextContent('The page of b: {}');
+				});
+			});
+
 			describe('a module with shared and window settings', () => {
 				const mixed: WindowSetting[] = [
-					{ shared: true, key: 'ui.snapWindows', label: 'Snap windows', value: true },
+					{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value: true },
 					showTips
 				];
 

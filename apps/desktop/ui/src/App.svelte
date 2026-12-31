@@ -11,14 +11,17 @@
 		type ModuleInstance,
 		type ModuleMessages as MessagesOfModule,
 		type ModuleState,
-		type ModuleSwitch_Serialize,
+		type ModuleSwitch_Serialize as ModuleSwitch,
 		type OpenDialog,
-		type OpenToast
+		type OpenInstall_Serialize as OpenInstall,
+		type OpenToast,
+		type SettingsForm_Serialize as SettingsForm
 	} from './lib/bindings';
 	import { AUDIO_CLOCK_INTERFACE, type ClockDevice } from './lib/audio-clock';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
+	import { inLanguageOfApp } from './lib/in-language';
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
@@ -28,19 +31,16 @@
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
-	import TestSettingsWindow, {
-		TEST_SETTINGS_MODULE_ID,
-		testSettings
-	} from './modules/TestSettingsWindow.svelte';
+	import { pluginSettings } from './modules/plugin-settings';
 	import { windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
+	import InstallPlugin from './plugins/InstallPlugin.svelte';
+	import { PluginRemoval } from './plugins/plugin-removal.svelte';
+	import RemovePlugin from './plugins/RemovePlugin.svelte';
 	import type { ClosingNote } from './windows/CloseWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
-	import type { WindowSetting } from './windows/window-settings';
-
-	// Tauri sets it for `tauri dev` and `tauri build --debug`. A release build has none of the test
-	// module: the condition is then false while it builds.
-	const isDebugBuild = import.meta.env.TAURI_ENV_DEBUG === 'true';
+	import WindowSettings from './windows/WindowSettings.svelte';
+	import { shownSettings, type PageSettings, type WindowSetting } from './windows/window-settings';
 
 	let windowManager = $state<WindowManager>();
 	const store = new HostStore();
@@ -65,6 +65,9 @@
 	const openToasts = $derived(
 		(store.state('host', 'streamline:toasts@1')?.open ?? []) as OpenToast[]
 	);
+	const openInstall = $derived(
+		(store.state('host', 'streamline:plugin-install@1')?.open ?? null) as OpenInstall | null
+	);
 	const moduleMessages = $derived(
 		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
 	);
@@ -85,13 +88,60 @@
 	);
 
 	const moduleSwitches = $derived(
-		store.state('host', 'streamline:modules@1')?.modules as
-			Record<string, ModuleSwitch_Serialize> | undefined
+		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
 	);
 	const modules = $derived(addableModules(moduleSwitches ?? {}));
 
+	/** Of every plugin that is loaded and has something to set, by module id. */
+	const settingsForms = $derived(
+		(store.state('host', 'streamline:modules@1')?.settings ?? {}) as Record<string, SettingsForm>
+	);
+	const settingsOfPlugins = $derived(
+		new Map(Object.entries(settingsForms).map(([id, form]) => [id, pluginSettings(form)]))
+	);
+	/** The plugins without a window, which have no gear for their settings. */
+	const backgroundModules = $derived(
+		Object.entries(settingsForms)
+			.filter(([, { isHeadless }]) => isHeadless)
+			.map(([moduleId, { name }]) => ({ moduleId, name: inLanguageOfApp(name) }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
+	/** The one of those whose settings are open. */
+	let openModuleId = $state<string>();
+	const openModule = $derived(backgroundModules.find(({ moduleId }) => moduleId === openModuleId));
+
+	const plugins = $derived(
+		Object.entries(moduleSwitches ?? {})
+			.filter(([, { builtIn }]) => !builtIn)
+			.map(([moduleId, { name }]) => ({ moduleId, name: name ? inLanguageOfApp(name) : moduleId }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
+	/** The one that the user is asked about, also while it is no longer one of `plugins`. */
+	let removal = $state.raw<PluginRemoval>();
+	function askToRemove(moduleId: string) {
+		const plugin = plugins.find((plugin) => plugin.moduleId === moduleId);
+		removal =
+			plugin &&
+			new PluginRemoval(moduleId, plugin.name, (keepsData) => {
+				windowManager?.pluginRemoved(moduleId, keepsData);
+				removal = undefined;
+			});
+	}
+	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
+
+	function useOf(moduleId: string) {
+		if (windowManager?.hasWindowOf(moduleId)) return 'inWindows';
+		// Only a plugin without a window has its state under its own id.
+		return store.state(moduleId, 'streamline:module@1')?.available ? 'inBackground' : 'none';
+	}
+
+	// One that is turned off takes its settings along, and doesn't open them when it comes back.
+	$effect(() => {
+		if (!openModule) openModuleId = undefined;
+	});
+
 	/** No window shows before the host said what is off, or some would come and go at the start. */
-	function isShown({ moduleId }: ModuleInstance) {
+	function isShown({ moduleId }: { moduleId: string }) {
 		if (!moduleSwitches) return false;
 		const moduleSwitch = moduleSwitches[moduleId];
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
@@ -143,17 +193,16 @@
 	 * The compact view has a default for the Library and may have a value of its own in each window.
 	 */
 	function windowSettings({ moduleId }: ModuleInstance): WindowSetting[] | undefined {
-		if (isDebugBuild && moduleId === TEST_SETTINGS_MODULE_ID) return testSettings();
-		if (moduleId !== LIBRARY_MODULE_ID) return undefined;
+		if (moduleId !== LIBRARY_MODULE_ID) return settingsOfPlugins.get(moduleId);
 		return [
 			{
-				shared: true,
+				shared: 'app',
 				key: 'library.askBeforeRemovingFromFolder',
 				label: m.library_ask_before_removing_from_folder(),
 				value: askBeforeRemovingFromFolder
 			},
 			{
-				shared: true,
+				shared: 'app',
 				key: 'library.checkAllMediaAtStart',
 				label: m.library_check_all_media_at_start(),
 				value: checkAllMediaAtStart
@@ -184,9 +233,13 @@
 		{askBeforeClosing}
 		{dmabufRenderer}
 		{version}
+		{backgroundModules}
+		{plugins}
 		{modules}
 		layouts={windowManager?.layouts() ?? []}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
+		onopensettings={(moduleId) => (openModuleId = moduleId)}
+		onremoveplugin={askToRemove}
 		onaddmodule={(module) => windowManager?.addWindow(module)}
 		onswitchlayout={(layoutId) => windowManager?.switchLayout(layoutId)}
 	/>
@@ -208,6 +261,7 @@
 			{snapWindows}
 			{askBeforeClosing}
 			{windowSettings}
+			settingsPageHeight={({ moduleId }) => settingsForms[moduleId]?.pageHeight ?? undefined}
 		>
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
@@ -218,22 +272,70 @@
 					<LocalOutputWindow windowId={moduleWindow.id} {store} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
-				{:else if isDebugBuild && moduleWindow.moduleId === TEST_SETTINGS_MODULE_ID}
-					<TestSettingsWindow {saves} />
 				{:else}
 					<ModuleWindow
 						windowId={moduleWindow.id}
 						moduleId={moduleWindow.moduleId}
 						{store}
 						{showToast}
+						onremove={() => askToRemove(moduleWindow.moduleId)}
 						resizable
 					/>
 				{/if}
+			{/snippet}
+			{#snippet settingsPage(moduleWindow, settings)}
+				{@render pageInSettings(moduleWindow.id, moduleWindow.moduleId, settings)}
 			{/snippet}
 		</WindowManager>
 	</main>
 	<HostStatusBar {store} {version} />
 </div>
+{#snippet pageInSettings(windowId: string, moduleId: string, settings: PageSettings)}
+	<ModuleWindow {windowId} {moduleId} {store} {settings} />
+{/snippet}
+{#if openModule && windowManager}
+	{@const { moduleId, name } = openModule}
+	{@const pageHeight = settingsForms[moduleId].pageHeight}
+	{#snippet pageContent(settings: PageSettings)}
+		{@render pageInSettings(moduleId, moduleId, settings)}
+	{/snippet}
+	{#key moduleId}
+		<WindowSettings
+			windowTitle={name}
+			settings={shownSettings(settingsOfPlugins.get(moduleId) ?? [], {
+				window: '{}',
+				defaults: windowManager.defaultsOf(moduleId),
+				shared: '{}'
+			})}
+			page={pageHeight ? { height: pageHeight, content: pageContent } : undefined}
+			onchange={async (key, value) => windowManager?.saveDefaults(moduleId, { [key]: value })}
+			onclose={() => (openModuleId = undefined)}
+		/>
+	{/key}
+{/if}
 <ModuleMessages messagesByModule={moduleMessages} />
+<!-- One question at a time, and one of the app goes first. Next to each other they would share the
+focus and the keys. -->
+{#if openDialogs.length === 0}
+	{#if removal}
+		<RemovePlugin
+			{removal}
+			use={useOf(removal.moduleId)}
+			{onAir}
+			onclose={() => (removal = undefined)}
+		/>
+	{:else if openInstall}
+		{#key openInstall.id}
+			<InstallPlugin
+				install={openInstall}
+				{onAir}
+				isOff={!!openInstall.plugin &&
+					moduleSwitches?.[openInstall.plugin.moduleId]?.enabled === false}
+				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
+				onopenwindow={async (moduleId, size) => windowManager?.openWindow(moduleId, size)}
+			/>
+		{/key}
+	{/if}
+{/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

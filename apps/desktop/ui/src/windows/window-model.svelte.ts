@@ -85,14 +85,41 @@ export class WindowModel {
 	 * because each one takes a spot that the next can't have.
 	 */
 	add(moduleId: string, size: Size) {
-		return this.#inTurn(async () => {
+		return this.#inTurn(() => {
 			const taken = this.shown.map((candidate) => this.rectOf(candidate));
-			const place = { ...freeSpot(size, taken, this.viewport), ...size };
-			const added = await commands.layoutAddInstance(moduleId, place);
-			this.windows.push(added);
-			this.#putOnTop(this.#find(added.id)!);
-			return added.id;
+			return this.#add(moduleId, { ...freeSpot(size, taken, this.viewport), ...size });
 		});
+	}
+
+	/**
+	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
+	 * id. In turn, so it finds a window of the module that is still being added.
+	 */
+	open(moduleId: string, size: Size) {
+		return this.#inTurn(async () => {
+			const existing = this.#stackingOrder()
+				.reverse()
+				.find((candidate) => candidate.moduleId === moduleId);
+			if (existing) {
+				this.bringToFront(existing.id);
+				return existing.id;
+			}
+			const width = Math.min(size.width, this.viewport.width);
+			const height = Math.min(size.height, this.viewport.height);
+			return this.#add(moduleId, {
+				x: Math.round((this.viewport.width - width) / 2),
+				y: Math.round((this.viewport.height - height) / 2),
+				width,
+				height
+			});
+		});
+	}
+
+	async #add(moduleId: string, place: Rect) {
+		const added = await commands.layoutAddInstance(moduleId, place);
+		this.windows.push(added);
+		this.#putOnTop(this.#find(added.id)!);
+		return added.id;
 	}
 
 	remove(instanceId: string) {
@@ -272,7 +299,7 @@ export class WindowModel {
 			const value = savedValue(source.settingsJson, setting);
 			if (value !== undefined) made[setting.key] = value;
 		}
-		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
+		if (Object.keys(made).length > 0) await this.saveDefaults(source.moduleId, made);
 		const resets = (resetKeys: string[]) =>
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
 		const after = parseSettings(source.settingsJson);
@@ -324,7 +351,11 @@ export class WindowModel {
 		this.#renumber([...others, moduleWindow]);
 	}
 
-	async #saveDefaults(moduleId: string, changes: Record<string, unknown>) {
+	/**
+	 * Merges the changes into the defaults of a module, which are also the only value of a setting
+	 * that its windows share, or of a module without one.
+	 */
+	async saveDefaults(moduleId: string, changes: Record<string, unknown>) {
 		let saves = this.#defaultsSaves.get(moduleId);
 		if (!saves) {
 			saves = new SettingsSaves(this.defaultsOf(moduleId));
@@ -365,6 +396,14 @@ export class WindowModel {
 			if (saves.idle && this.#settingsSaves.get(moduleWindow.id) === saves) {
 				this.#settingsSaves.delete(moduleWindow.id);
 			}
+		}
+	}
+
+	/** The host has forgotten what the user chose for the module and its windows. */
+	forgetSettings(moduleId: string) {
+		delete this.windowDefaults[moduleId];
+		for (const moduleWindow of this.windows) {
+			if (moduleWindow.moduleId === moduleId) moduleWindow.settingsJson = '{}';
 		}
 	}
 

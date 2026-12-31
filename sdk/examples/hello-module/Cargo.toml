@@ -1,6 +1,6 @@
 [package]
 name = "hello-module"
-description = "The logic of a small plugin, to start your own from."
+description = "The logic of a small plugin without a window."
 version = "1.0.0"
 edition = "2024"
 publish = false

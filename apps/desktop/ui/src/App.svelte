@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { DECK_INTERFACE } from '@streamline/module-deck';
 	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
 	import { onDestroy, onMount } from 'svelte';
@@ -8,7 +9,8 @@
 		type AudioHost,
 		type ModuleInstance,
 		type ModuleMessages as MessagesOfModule,
-		type ModuleSwitch,
+		type ModuleState,
+		type ModuleSwitch_Serialize,
 		type OpenDialog,
 		type OpenToast,
 		type SettingsForm_Serialize as SettingsForm
@@ -20,6 +22,7 @@
 	import { HostStore } from './lib/store.svelte';
 	import { ENCODERS_MODULE_ID, encodersHost } from './modules/encoders-host';
 	import ToastHost from './lib/ToastHost.svelte';
+	import { addableModules } from './modules/addable-modules';
 	import DeckWindow, { DECK_MODULE_ID } from './modules/DeckWindow.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
@@ -27,7 +30,9 @@
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { pluginSettings } from './modules/plugin-settings';
+	import { windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
+	import type { ClosingNote } from './windows/CloseWindow.svelte';
 	import WindowManager from './windows/WindowManager.svelte';
 	import WindowSettings from './windows/WindowSettings.svelte';
 	import { shownSettings, type PageSettings, type WindowSetting } from './windows/window-settings';
@@ -54,6 +59,9 @@
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
+	const askBeforeClosing = $derived(
+		store.state('host', 'streamline:settings@1')?.['ui.askBeforeClosingWindow'] !== false
+	);
 	const dmabufRenderer = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.dmabufRenderer'] === true
 	);
@@ -65,8 +73,10 @@
 	);
 
 	const moduleSwitches = $derived(
-		store.state('host', 'streamline:modules@1')?.modules as Record<string, ModuleSwitch> | undefined
+		store.state('host', 'streamline:modules@1')?.modules as
+			Record<string, ModuleSwitch_Serialize> | undefined
 	);
+	const modules = $derived(addableModules(moduleSwitches ?? {}));
 
 	/** Of every plugin that is loaded and has something to set, by module id. */
 	const settingsForms = $derived(
@@ -98,6 +108,32 @@
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
 	}
 
+	/** A plugin that isn't installed any more still says its name in its window. */
+	function titleOf(moduleWindow: ModuleInstance) {
+		const { id, moduleId } = moduleWindow;
+		const missing = store.state(id, 'streamline:module@1') as ModuleState | undefined;
+		return windowTitle(moduleWindow, moduleSwitches?.[moduleId]?.name ?? missing?.name);
+	}
+
+	function closingNote({ id, moduleId }: ModuleInstance, isLast: boolean): ClosingNote | undefined {
+		switch (moduleId) {
+			case DECK_MODULE_ID:
+				return {
+					text: m.window_close_deck_playing(),
+					applies: store.state(id, DECK_INTERFACE)?.isPlaying === true,
+					stops: true
+				};
+			case LOCAL_OUTPUT_MODULE_ID:
+				return { text: m.window_close_last_output(), applies: isLast, stops: true };
+			case ENCODERS_MODULE_ID:
+				return {
+					text: m.window_close_on_air(),
+					applies: isLast && store.state('host', 'streamline:on-air@1')?.active === true,
+					stops: false
+				};
+		}
+	}
+
 	/**
 	 * The first two settings of the Library are shared by all its windows, and the app keeps them.
 	 * The compact view has a default for the Library and may have a value of its own in each window.
@@ -121,9 +157,7 @@
 		];
 	}
 
-	onMount(() => {
-		store.connect().catch((err) => console.warn('cannot reach the host store', err));
-	});
+	onMount(() => store.stayConnected());
 
 	let version = $state('');
 	// Without Tauri (plain vite) there is no IPC: the status bar then shows no version.
@@ -139,11 +173,14 @@
 	<HostMenuBar
 		{audioHost}
 		{snapWindows}
+		{askBeforeClosing}
 		{dmabufRenderer}
 		{version}
 		{backgroundModules}
+		{modules}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 		onopensettings={(moduleId) => (openModuleId = moduleId)}
+		onaddmodule={(module) => windowManager?.addWindow(module)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img
@@ -156,8 +193,12 @@
 		/>
 		<WindowManager
 			bind:this={windowManager}
+			{titleOf}
+			{closingNote}
 			{isShown}
+			{modules}
 			{snapWindows}
+			{askBeforeClosing}
 			{windowSettings}
 			settingsPageHeight={({ moduleId }) => settingsForms[moduleId]?.pageHeight ?? undefined}
 		>

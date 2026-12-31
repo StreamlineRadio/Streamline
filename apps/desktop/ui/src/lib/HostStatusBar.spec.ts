@@ -39,6 +39,7 @@ const healthFrame = (changes: Record<string, unknown> = {}) => ({
 	cpuPercent: 0,
 	renderLoadPercent: 0,
 	lateBlocks: 0,
+	lateEvents: 0,
 	deviceUnderruns: 0,
 	encoderDropoutsPcm: 0,
 	encoderDropoutsNet: 0,

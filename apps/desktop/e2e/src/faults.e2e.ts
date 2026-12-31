@@ -91,7 +91,7 @@ describe('the app under fault injection', () => {
 		await waitForPublishes(probe);
 		assert.equal(
 			await within(app.ui.text('[role="menubar"]'), MENU_BAR_TIMEOUT_MS, 'the window'),
-			'Settings View Help'
+			'Settings View Modules Help'
 		);
 
 		assert.equal(answered, false, 'the DB writer was not stalled');

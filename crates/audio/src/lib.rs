@@ -1,35 +1,48 @@
 //! Audio engine: clock, devices, routing graph and native nodes.
 //!
-//! Real-time code runs inside `assert_no_alloc`. That only checks anything when the binary
-//! installs `assert_no_alloc::AllocDisabler` as its global allocator in debug builds.
+//! Real-time code starts in `realtime`, which runs it inside `assert_no_alloc`. That only checks
+//! anything when the binary installs `assert_no_alloc::AllocDisabler` as its global allocator in
+//! debug builds. What a real-time thread is done with goes to the drop collector, in `collector`.
 
+pub mod agc;
 pub mod backend;
 pub mod block_ring;
 pub mod clock;
+mod collector;
+pub mod crossfader;
+pub mod delay;
 pub mod device;
+pub mod ducker;
 pub mod engine;
+pub mod eq;
 pub mod fan_out;
 pub mod graph;
 pub mod levels;
 pub mod limiter;
+pub mod live_key;
 pub mod master;
 pub mod meters;
 pub mod offline;
 mod output_latency;
 pub mod parameter;
+pub mod pipe;
 #[cfg(target_os = "linux")]
 mod pipewire_default;
 pub mod player;
 pub mod playhead;
-mod priority;
+mod realtime;
 #[cfg(all(test, debug_assertions))]
 mod rt_safety_tests;
+pub mod scheduler;
 pub mod sink;
 pub mod tap;
 #[cfg(test)]
 mod test_decks;
+#[cfg(all(test, debug_assertions))]
+mod test_device;
 #[cfg(test)]
 mod test_nodes;
+pub mod utility;
 pub mod xruns;
 
 #[cfg(all(test, debug_assertions))]

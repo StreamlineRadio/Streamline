@@ -5,7 +5,7 @@
 #
 #   generate.sh [OUT_DIR]
 #
-# Needs ffmpeg with the adpcm_ms, alac and libopus encoders. Set FFMPEG to pick a binary.
+# Needs ffmpeg with the adpcm_ms and alac encoders. Set FFMPEG to pick a binary.
 
 set -euo pipefail
 
@@ -39,18 +39,17 @@ head -c 40 "$good_dir/vorbis.ogg" >"$out_dir/truncated.ogg"
 head -c 40 "$good_dir/opus.opus" >"$out_dir/truncated.opus"
 head -c 4096 "$good_dir/aac-moov-end.m4a" >"$out_dir/truncated.m4a"
 
-# Headers that say something impossible: no channels, a sample rate of 0.
+# Headers that say something impossible: no channels, a sample rate of 0, or one of 768,001 Hz, just
+# above the highest that songs have.
 head -c 100 "$good_dir/wav.wav" >"$out_dir/zero-channels.wav"
 patch "$out_dir/zero-channels.wav" 22 0000
 head -c 100 "$good_dir/flac.flac" >"$out_dir/zero-sample-rate.flac"
 patch "$out_dir/zero-sample-rate.flac" 18 000002
+head -c 100 "$good_dir/wav.wav" >"$out_dir/high-sample-rate.wav"
+patch "$out_dir/high-sample-rate.wav" 24 01b80b00
 
 # Codecs the decoder does not have, in containers it reads.
 ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 1 \
 	-c:a adpcm_ms -fflags +bitexact -flags:a +bitexact "$out_dir/adpcm.wav"
 ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -ac 1 \
 	-c:a alac -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/alac.m4a"
-
-# Opus with 6 channels (5.1), which the Opus decoder doesn't take.
-ffmpeg_quiet -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.1" -ac 6 \
-	-c:a libopus -b:a 192k -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$out_dir/opus-5.1.opus"

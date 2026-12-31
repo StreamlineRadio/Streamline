@@ -76,7 +76,8 @@ fn a_plugin_goes_on_with_what_it_knows_when_a_later_app_shows_more() {
     assert_eq!(deck.level.peak, (0.5, 0.25));
     assert!(deck.is_playing);
 
-    let payload = json!({"loadId": 3, "reason": "haunted", "file": "a.mp3", "tries": 2});
+    let payload =
+        json!({"loadId": 3, "reason": "haunted", "file": "a.mp3", "byModule": true, "tries": 2});
     let event = event(deck::INTERFACE, "loadFailed", payload);
     let Some(deck::Event::LoadFailed(failed)) = deck::Event::read(&event) else {
         panic!("it is no loadFailed");
@@ -86,6 +87,7 @@ fn a_plugin_goes_on_with_what_it_knows_when_a_later_app_shows_more() {
         _ => "can't be played",
     };
     assert_eq!((failed.load_id, problem), (3, "can't be played"));
+    assert!(failed.by_module);
 
     let import =
         json!({"id": 1, "state": "paused", "done": 2, "alreadyThere": 0, "unreadable": []});

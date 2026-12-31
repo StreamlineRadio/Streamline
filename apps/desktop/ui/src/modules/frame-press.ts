@@ -1,4 +1,5 @@
-import { commands, type DragInput, type HeldKeys } from '../lib/bindings';
+import { elementUnderToasts } from '@streamline/components/internal';
+import { commands, type DragInput, type HeldKeys, type Pointer } from '../lib/bindings';
 import { webView2 } from '../lib/webview2-file-drag';
 import { isPageMessage } from '../module-page/page-message';
 
@@ -18,37 +19,60 @@ for (const type of ['pointerout', 'pointerover'] as const) {
 	);
 }
 
+window.addEventListener(
+	'pointerdown',
+	({ timeStamp }) => (restsOn = { target: null, since: timeStamp }),
+	{ capture: true }
+);
+
+/** When the page of each module said last that the user presses in it, on the clock of the events. */
+const saidPressedAt = new WeakMap<MessageEventSource, number>();
+window.addEventListener('message', ({ data, source, timeStamp }) => {
+	if (source && isPageMessage(data) && data.event === 'pressed') {
+		saidPressedAt.set(source, timeStamp);
+	}
+});
+
 /** What can say that the user did something elsewhere. */
 export const POINTER_NEWS = ['pointerdown', 'pointerup', 'message'] as const;
 
+interface PointerNews {
+	what: 'pressed' | 'letGo';
+	/** The page of a module that says so, which can say it when it isn't so. Null is the app itself. */
+	page: MessageEventSource | null;
+}
+
 /**
  * What the user did somewhere else than in `frame`, when this event says so. A press in the frame
- * can't go together with that. The app hears it itself, or the page of another module says it.
+ * can't go together with that.
  *
  * An open context menu has the mouse in WebView2, and so has a page that scrolls along with the
  * pointer after a click with the middle button. Then the app doesn't hear that the pointer leaves
  * the frame. The press that ends the scrolling isn't told either, only that the user lets go.
  */
-export function doneElsewhere(event: Event, frame: EventTarget | null): 'pressed' | 'letGo' | null {
-	if (event.type === 'pointerdown') return 'pressed';
+export function newsFromElsewhere(event: Event, frame: HTMLIFrameElement): PointerNews | null {
+	if (event.type === 'pointerdown') return { what: 'pressed', page: null };
 	if (!webView2()) return null;
-	if (event.type === 'pointerup') return 'letGo';
+	if (event.type === 'pointerup') return { what: 'letGo', page: null };
 	if (!(event instanceof MessageEvent) || !isPageMessage(event.data)) return null;
-	if (frame instanceof HTMLIFrameElement && event.source === frame.contentWindow) return null;
-	const said = event.data.event;
-	return said === 'pressed' || said === 'letGo' ? said : null;
+	const { source, data } = event;
+	if (source === frame.contentWindow) return null;
+	return data.event === 'pressed' || data.event === 'letGo'
+		? { what: data.event, page: source }
+		: null;
 }
-for (const type of POINTER_NEWS) {
-	window.addEventListener(
-		type,
-		(event) => {
-			// Not when the user let go: after a drag to this frame the page where it began says so too.
-			if (doneElsewhere(event, restsOn.target) !== 'pressed') return;
-			restsOn = { target: null, since: event.timeStamp };
-		},
-		{ capture: true }
-	);
+
+const elementUnder = ({ x, y }: Pointer) =>
+	document.elementFromPoint(x / devicePixelRatio, y / devicePixelRatio);
+
+/** The page in a frame that the pointer is over, as the system says it. */
+function pageUnder(pointer: Pointer): MessageEventSource | null {
+	const element = pointer.isCovered ? null : elementUnder(pointer);
+	return element instanceof HTMLIFrameElement ? element.contentWindow : null;
 }
+
+/** Nobody lets go in one page, goes to another one and presses there in less time than this. */
+const NEXT_PRESS_MS = 100;
 
 /**
  * What the browser and the system say about a press in the frame of a module. The page in the frame
@@ -72,9 +96,13 @@ export class FramePresses {
 	async isIn(frame: HTMLIFrameElement): Promise<boolean> {
 		if (!webView2()) return frame.matches(':active');
 		const answer = await this.#askSystem();
-		if (!answer?.pressedAt || restsOn.target !== frame) return false;
+		if (!answer?.pointer?.isPressed || restsOn.target !== frame) return false;
 		// The pointer only came here after the question, so the answer is about a press elsewhere.
 		if (restsOn.since > answer.askedAt) return false;
+		// A menu has the mouse, so the app didn't hear that the pointer went to the page that says this.
+		const page = pageUnder(answer.pointer);
+		if (page && page !== frame.contentWindow && saidPressedAt.get(page)! > restsOn.since)
+			return false;
 		this.#downAt = performance.now();
 		return true;
 	}
@@ -95,14 +123,53 @@ export class FramePresses {
 			return frame.matches(':hover') ? 'inside' : 'outside';
 		}
 		const answer = await this.#askSystem();
-		if (!answer?.pressedAt) return null;
-		const { askedAt, pressedAt } = answer;
+		if (!answer?.pointer?.isPressed) return null;
+		const { askedAt, pointer } = answer;
 		// The user can let go before the answer is here, so only the question is surely before that.
 		this.#downAt = Math.max(this.#downAt, askedAt);
 		// An open list of the page can hang over another window, and then the pointer is in the list.
-		if (pressedAt.isCovered) return 'inside';
-		const [x, y] = [pressedAt.x / devicePixelRatio, pressedAt.y / devicePixelRatio];
-		return document.elementFromPoint(x, y) === frame ? 'inside' : 'outside';
+		if (pointer.isCovered) return 'inside';
+		return elementUnder(pointer) === frame ? 'inside' : 'outside';
+	}
+
+	/** The page of a module that the pointer is over now. Only in WebView2. */
+	async pageUnderPointer(): Promise<MessageEventSource | null> {
+		if (!webView2()) return null;
+		const pointer = (await this.#askSystem())?.pointer;
+		return pointer ? pageUnder(pointer) : null;
+	}
+
+	/** Whether the button was down so shortly ago that the user can't have pressed elsewhere since. */
+	get isStillDown(): boolean {
+		return performance.now() - this.#downAt < NEXT_PRESS_MS;
+	}
+
+	/**
+	 * The page in this frame says that the user presses or lets go in it. When the system says so too,
+	 * the app knows what the pointer rests on, also when it didn't hear that the pointer came here.
+	 */
+	async hear(what: PointerNews['what'], frame: HTMLIFrameElement) {
+		if (!webView2()) return;
+		// The answer that is there already can be from before this.
+		if (this.#asked) await new Promise(requestAnimationFrame);
+		const answer = await this.#askSystem();
+		if (!answer?.pointer || pageUnder(answer.pointer) !== frame.contentWindow) return;
+		if (answer.pointer.isPressed !== (what === 'pressed')) return;
+		if (restsOn.target === frame || restsOn.since > answer.askedAt) return;
+		restsOn = { target: what === 'letGo' ? frame : null, since: answer.askedAt };
+	}
+
+	/**
+	 * Whether the last press was no press of the main button in this frame. For WebKit, where the frame
+	 * also looks pressed with the middle button. It keeps looking so while a list or a menu of its page
+	 * is open and after that, because those have the mouse when the user lets go. Then the next move of
+	 * the pointer looks like the end of a drag.
+	 */
+	async wasElsewhere(frame: HTMLIFrameElement): Promise<boolean> {
+		const lastPress = (await this.#askSystem())?.lastPress;
+		if (!lastPress) return false;
+		if (lastPress.kind === 'elsewhere') return true;
+		return elementUnderToasts(lastPress.x, lastPress.y) !== frame;
 	}
 
 	/**
@@ -114,7 +181,7 @@ export class FramePresses {
 		if (!webView2()) return false;
 		this.#asked = undefined;
 		const answer = await this.#askSystem();
-		return !answer || answer.pressedAt !== null;
+		return !answer?.pointer || answer.pointer.isPressed;
 	}
 
 	/** What is held now, or null when the system can't tell. */

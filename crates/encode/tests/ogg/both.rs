@@ -372,7 +372,8 @@ fn run_encoder(codec: Box<dyn Codec>, parts: &[&[f32]]) -> (ByteReader, Dropouts
                 .seconds_encoded
                 < frames as f64 / 48_000.0
             {}
-            encoder.start_stream(title(&index.to_string()));
+            let stream_starter = reader.stream_starter();
+            stream_starter.start_stream(title(&index.to_string()));
         }
         writer.push(part);
     }
@@ -529,9 +530,9 @@ fn a_sink_that_starts_over_in_the_middle_of_a_stream_gets_a_new_one() {
         };
 
         let first = sink(&mut reader, 5);
-        reader.start_over(usize::MAX);
+        reader.start_over(Duration::MAX);
         let second = sink(&mut reader, 5);
-        reader.start_over(usize::MAX);
+        reader.start_over(Duration::MAX);
         let third = sink(&mut reader, usize::MAX);
 
         let titles: Vec<&str> = [&first, &second, &third]
@@ -557,7 +558,7 @@ fn a_sink_that_starts_over_at_the_start_of_a_stream_gets_the_bytes_as_they_are()
     for kind in KINDS {
         let (mut reader, _) = run_encoder(kind.codec(128, format, title("0")), &[&pcm]);
 
-        reader.start_over(usize::MAX);
+        reader.start_over(Duration::MAX);
 
         // It checks that no page is missing, and there are no other headers.
         assert_eq!(logical_streams(&read_all(&mut reader)).len(), 1);

@@ -20,8 +20,12 @@ const TEXTS = [
 ];
 const ARROW_DOWN = '\uE015';
 const LANGUAGES = ['en', 'nl'];
-/** The smallest that the user can make a window, and one with room for every text. */
+/**
+ * The smallest that the user can make a window, one as low in which the buttons just don't fit beside
+ * each other at their usual size, and one with room for every text.
+ */
 const SMALL = { id: 'small', x: 16, y: 16, width: 200, height: 150 };
+const LOW = { id: 'low', x: 16, y: 280, width: 312, height: 150 };
 const ROOMY = { id: 'roomy', x: 250, y: 16, width: 420, height: 240 };
 
 const moduleWindow = (place: typeof SMALL, index: number) => ({
@@ -36,13 +40,16 @@ const moduleWindow = (place: typeof SMALL, index: number) => ({
 const scopeOf = (windowId: string) => `[data-window-id="${windowId}"]`;
 
 interface Shown {
-	/** From the edges of what is under the title bar to the text and to the button. */
+	/** From the edges of what is under the title bar to the text and to the buttons. */
 	above: number;
 	below: number;
 	between: number;
-	isButtonInside: boolean;
-	/** Nothing is over the middle of the button. */
-	isButtonOnTop: boolean;
+	areButtonsInside: boolean;
+	/** Nothing is over the middle of a button. */
+	areButtonsOnTop: boolean;
+	areButtonsOnOneRow: boolean;
+	/** No label is longer than its button. */
+	doLabelsFit: boolean;
 	visibleLines: number;
 	hasMoreText: boolean;
 	scrollBarWidth: number;
@@ -56,34 +63,43 @@ describe('the window of a module that was stopped', () => {
 
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
 
-	/** Puts the text and the label of the button in the window, and measures them. */
-	const show = (windowId: string, text: string, label: string) =>
+	/** Puts the text and the labels of the two buttons in the window, and measures them. */
+	const show = (windowId: string, language: string, key: string) =>
 		run<Shown>(
 			`const root = document.querySelector(arguments[0]);
 			const status = root.querySelector('[role="status"]');
-			const button = [...root.querySelectorAll('button')].at(-1);
+			const place = root.querySelector('.absolute.inset-0');
+			const buttons = [...place.querySelectorAll('button')];
 			status.textContent = arguments[1];
-			button.textContent = arguments[2];
+			arguments[2].forEach((label, index) => (buttons[index].textContent = label));
 			let scroller = status;
 			while (scroller !== root && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) {
 				scroller = scroller.parentElement;
 			}
 			scroller.scrollTop = 0;
-			const content = root.querySelector('.absolute.inset-0').getBoundingClientRect();
-			const buttonAt = button.getBoundingClientRect();
+			const content = place.getBoundingClientRect();
+			const places = buttons.map((button) => button.getBoundingClientRect());
 			const textAt = status.getBoundingClientRect();
-			const middle = document.elementFromPoint(
-				buttonAt.x + buttonAt.width / 2,
-				buttonAt.y + buttonAt.height / 2
-			);
 			const shown = {
 				above: textAt.top - content.top,
-				below: content.bottom - buttonAt.bottom,
-				between: buttonAt.top - textAt.bottom,
-				isButtonInside:
-					buttonAt.top >= content.top && buttonAt.bottom <= content.bottom &&
-					buttonAt.left >= content.left && buttonAt.right <= content.right,
-				isButtonOnTop: middle === button,
+				below: content.bottom - Math.max(...places.map(({ bottom }) => bottom)),
+				between: Math.min(...places.map(({ top }) => top)) - textAt.bottom,
+				areButtonsInside: places.every(
+					({ top, bottom, left, right }) =>
+						top >= content.top && bottom <= content.bottom &&
+						left >= content.left && right <= content.right
+				),
+				areButtonsOnTop: places.every(
+					({ x, y, width, height }, index) =>
+						document.elementFromPoint(x + width / 2, y + height / 2) === buttons[index]
+				),
+				areButtonsOnOneRow: places.every(
+					({ top, height }) => top === places[0].top && height === places[0].height
+				),
+				doLabelsFit: buttons.every(
+					({ scrollWidth, clientWidth, scrollHeight, clientHeight }) =>
+						scrollWidth <= clientWidth && scrollHeight <= clientHeight
+				),
 				visibleLines: scroller.clientHeight / parseFloat(getComputedStyle(status).lineHeight),
 				hasMoreText: scroller.scrollHeight > scroller.clientHeight,
 				scrollBarWidth: scroller.offsetWidth - scroller.clientWidth
@@ -96,8 +112,8 @@ describe('the window of a module that was stopped', () => {
 			scroller.scrollTop = 0;
 			return shown;`,
 			scopeOf(windowId),
-			text,
-			label
+			messages[language][key],
+			[messages[language].module_load_again, messages[language].plugin_remove_ask]
 		);
 
 	const isStopped = (windowId: string) =>
@@ -136,12 +152,12 @@ describe('the window of a module that was stopped', () => {
 						isActive: true,
 						createdAt: 0,
 						updatedAt: 0,
-						instances: [SMALL, ROOMY].map(moduleWindow)
+						instances: [SMALL, LOW, ROOMY].map(moduleWindow)
 					}
 				}
 			});
 			await app.ui.reload();
-			for (const { id } of [SMALL, ROOMY]) {
+			for (const { id } of [SMALL, LOW, ROOMY]) {
 				await waitUntil(`the module in ${id}`, () =>
 					run<boolean>(
 						`return document.querySelector(arguments[0] + ' iframe:not(.invisible)') !== null;`,
@@ -157,33 +173,35 @@ describe('the window of a module that was stopped', () => {
 
 	after(() => app?.stop());
 
-	it('keeps the button in sight, and shows when there is more text', async () => {
-		let longTexts = 0;
-		for (const language of LANGUAGES) {
-			for (const key of TEXTS) {
-				const { [key]: text, module_load_again: label } = messages[language];
-				const shown = await show(SMALL.id, text, label);
-				const what = `${language} ${key}: ${JSON.stringify(shown)}`;
+	it('keeps the buttons in sight below a line of text, and shows when there is more', async () => {
+		for (const { id } of [SMALL, LOW]) {
+			let longTexts = 0;
+			for (const language of LANGUAGES) {
+				for (const key of TEXTS) {
+					const shown = await show(id, language, key);
+					const what = `${id} ${language} ${key}: ${JSON.stringify(shown)}`;
 
-				assert.ok(shown.isButtonInside && shown.isButtonOnTop, what);
-				assert.ok(shown.visibleLines >= 1, what);
-				assert.equal(shown.scrollBarWidth > 0, shown.hasMoreText, what);
-				assert.ok(shown.reachesTheEnd, what);
-				if (shown.hasMoreText) longTexts += 1;
+					assert.ok(shown.areButtonsInside && shown.areButtonsOnTop, what);
+					assert.ok(shown.areButtonsOnOneRow && shown.doLabelsFit, what);
+					assert.ok(shown.visibleLines >= 1, what);
+					assert.equal(shown.scrollBarWidth > 0, shown.hasMoreText, what);
+					assert.ok(shown.reachesTheEnd, what);
+					if (shown.hasMoreText) longTexts += 1;
+				}
 			}
+			assert.ok(longTexts > 0, `a text that does not fit in ${id}`);
 		}
-		assert.ok(longTexts > 0, 'a text that does not fit');
 	});
 
-	it('has the text and the button in the middle when there is room', async () => {
+	it('has the text and the buttons in the middle when there is room', async () => {
 		for (const language of LANGUAGES) {
 			for (const key of TEXTS) {
-				const { [key]: text, module_load_again: label } = messages[language];
-				const shown = await show(ROOMY.id, text, label);
+				const shown = await show(ROOMY.id, language, key);
 				const what = `${language} ${key}: ${JSON.stringify(shown)}`;
 
 				assert.ok(Math.abs(shown.above - shown.below) <= 1, what);
 				assert.equal(Math.round(shown.between), 12, what);
+				assert.ok(shown.areButtonsOnOneRow && shown.doLabelsFit, what);
 				assert.equal(shown.hasMoreText, false, what);
 				assert.equal(shown.scrollBarWidth, 0, what);
 			}
@@ -191,7 +209,7 @@ describe('the window of a module that was stopped', () => {
 	});
 
 	it('scrolls the text with the keyboard', async () => {
-		await show(SMALL.id, messages.en.module_suspected, 'Load again');
+		await show(SMALL.id, 'en', 'module_suspected');
 		const status = `${scopeOf(SMALL.id)} [role="status"]`;
 		await run('document.querySelector(arguments[0]).focus(); return null;', status);
 
@@ -203,12 +221,14 @@ describe('the window of a module that was stopped', () => {
 	});
 
 	it('loads the module again with a click in the smallest window', async () => {
-		await show(SMALL.id, messages.en.module_suspected, 'Load again');
+		await show(SMALL.id, 'en', 'module_suspected');
 		const button = await run<{ x: number; y: number }>(
 			`const { x, y, width, height } = [...document.querySelectorAll(arguments[0] + ' button')]
-				.at(-1).getBoundingClientRect();
+				.find((candidate) => candidate.textContent.trim() === arguments[1])
+				.getBoundingClientRect();
 			return { x: x + width / 2, y: y + height / 2 };`,
-			scopeOf(SMALL.id)
+			scopeOf(SMALL.id),
+			messages.en.module_load_again
 		);
 
 		await app.ui.clickAt(button);

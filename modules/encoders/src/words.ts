@@ -45,6 +45,12 @@ export function failureText(failure: EncoderFailure, afterOutage = false): strin
 			return m.encoders_failure_no_password();
 		case 'codec':
 			return m.encoders_failure_codec();
+		case 'aacMissing':
+			return m.encoders_failure_aac_missing();
+		case 'aacBlocked':
+			return m.encoders_failure_aac_blocked();
+		case 'aacFailed':
+			return m.encoders_failure_aac_failed();
 		case 'fileMissing':
 			return m.encoders_failure_file_missing();
 		case 'fileNotWritable':

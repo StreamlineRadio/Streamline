@@ -23,6 +23,7 @@ streamline-audio = { path = "../audio" }
 streamline-core = { path = "../core" }
 streamline-db = { path = "../db" }
 streamline-encode = { path = "../encode" }
+streamline-plugin-api = { path = "../plugin-api" }
 streamline-stream = { path = "../stream" }
 tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -31,6 +32,7 @@ tracing = "0.1"
 [dev-dependencies]
 streamline-media = { path = "../media" }
 streamline-stream = { path = "../stream", features = ["test-disk"] }
+streamline-test-ffmpeg = { path = "../../dev/test-ffmpeg" }
 streamline-test-servers = { path = "../../dev/test-servers" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

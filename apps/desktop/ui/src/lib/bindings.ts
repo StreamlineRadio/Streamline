@@ -350,6 +350,19 @@ export const commands = {
 	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
 	 */
 	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
+	/** Lets the user pick a plugin, and opens the window for it. */
+	pluginInstallPick: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_pick", undefined, options),
+	/** The user agrees to install the plugin that the window shows. */
+	pluginInstallConfirm: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_confirm", { installId }, options),
+	/** The user closes the window, which also says no when it asks something. */
+	pluginInstallClose: (installId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_install_close", { installId }, options),
+	/** The names of the plugins that stop when this one is removed, by language. */
+	pluginNeededBy: (moduleId: string, options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }[]>("plugin_needed_by", { moduleId }, options),
+	/**
+	 * Removes a plugin. Its windows stay as placeholders. What the user set and what it stored goes too,
+	 * unless `keeps_data` says to keep that for when it is installed again.
+	 */
+	pluginRemove: (moduleId: string, keepsData: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_remove", { moduleId, keepsData }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -585,24 +598,22 @@ export type DragInput = DragInput_Serialize | DragInput_Deserialize;
 
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Deserialize = {
-	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
-	 *  in it. Always null on Linux and macOS, where the webview shows it.
-	 */
-	pressedAt?: PointerPlace | null,
+	/**  In the window that asks. Always null on Linux and macOS, where the webview shows a press. */
+	pointer?: Pointer | null,
 	/**  Null where the system can't tell, as under Wayland. */
 	keys?: HeldKeys | null,
+	/**  Of the main window, on Linux and macOS. Null when it saw none yet. */
+	lastPress?: LastPress | null,
 };
 
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Serialize = {
-	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
-	 *  in it. Always null on Linux and macOS, where the webview shows it.
-	 */
-	pressedAt: PointerPlace | null,
+	/**  In the window that asks. Always null on Linux and macOS, where the webview shows a press. */
+	pointer: Pointer | null,
 	/**  Null where the system can't tell, as under Wayland. */
 	keys: HeldKeys | null,
+	/**  Of the main window, on Linux and macOS. Null when it saw none yet. */
+	lastPress: LastPress | null,
 };
 
 export type EncoderError = 
@@ -630,6 +641,12 @@ export type EncoderFailure =
 "noPassword" | 
 /**  The encoder failed. */
 "codec" | 
+/**  The program that encodes AAC isn't there. */
+"aacMissing" | 
+/**  The system doesn't let the program that encodes AAC start. A virus scanner can do that. */
+"aacBlocked" | 
+/**  The program that encodes AAC stopped or hung. The encoder starts it again until it works. */
+"aacFailed" | 
 /**  The folder of the recording isn't there, or its file was deleted. */
 "fileMissing" | 
 /**  There is no permission to write the recording there. */
@@ -649,7 +666,10 @@ export type EncoderRunState =
 "connecting" | 
 /**  The stream is on the server, or the recording is written to its file. */
 "live" | 
-/**  The connection was refused or dropped, and a new one is waiting or being made. */
+/**
+ *  The connection was refused or dropped, and a new one is waiting or being made. Or the
+ *  encoder gives nothing after a crash of its program, which it starts again.
+ */
 "reconnecting" | 
 /**  Stopped by an error that a retry can't fix. */
 "failed" | 
@@ -660,7 +680,9 @@ export type EncoderRunState =
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
 
@@ -668,13 +690,15 @@ export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Deserialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError?: EncoderFailure | null,
 	/**
@@ -688,7 +712,7 @@ export type EncoderStatusView_Deserialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners?: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -699,13 +723,15 @@ export type EncoderStatusView_Deserialize = {
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
- *  For a recording the file is what the connection is for a stream.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Serialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError: EncoderFailure | null,
 	/**
@@ -719,7 +745,7 @@ export type EncoderStatusView_Serialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
 	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
@@ -749,6 +775,40 @@ export type FileFilter = {
 	/**  Without the dot: `mp3`, not `.mp3`. */
 	extensions: string[],
 };
+
+export type FormChoice = {
+	value: string,
+	label: { [key in string]: string },
+};
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting = FormSetting_Serialize | FormSetting_Deserialize;
+
+export type FormSettingKind = FormSettingKind_Serialize | FormSettingKind_Deserialize;
+
+export type FormSettingKind_Deserialize = { kind: "switch"; default: boolean } | { kind: "number"; default: number; minimum: number; maximum: number; step: number; unit?: { [key in string]: string } | null } | { kind: "choice"; default: string; choices: FormChoice[] } | { kind: "text"; default: string; maxLength: number };
+
+export type FormSettingKind_Serialize = { kind: "switch"; default: boolean } | { kind: "number"; default: number; minimum: number; maximum: number; step: number; unit: { [key in string]: string } | null } | { kind: "choice"; default: string; choices: FormChoice[] } | { kind: "text"; default: string; maxLength: number };
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting_Deserialize = {
+	key: string,
+	label: { [key in string]: string },
+	/**  All windows of the plugin have the same value. */
+	shared: boolean,
+	/**  Whether the app draws a control for it. Otherwise it is for the page of the plugin. */
+	inForm: boolean,
+} & FormSettingKind_Deserialize;
+
+/**  A setting with a text by language for whatever the user reads. */
+export type FormSetting_Serialize = {
+	key: string,
+	label: { [key in string]: string },
+	/**  All windows of the plugin have the same value. */
+	shared: boolean,
+	/**  Whether the app draws a control for it. Otherwise it is for the page of the plugin. */
+	inForm: boolean,
+} & FormSettingKind_Serialize;
 
 /**  One published frame. The counts are totals since the app started. */
 export type HealthFrame = {
@@ -806,6 +866,59 @@ export type HeldKeys = {
 /**  The pages the Help menu links to. The webview names one, and the URL stays here. */
 export type HelpLink = "documentation" | "reportIssue" | "releases";
 
+export type InstallRefusal = "unreadable" | 
+/**  It is something else, or damaged. */
+"notAPlugin" | "tooLarge" | 
+/**
+ *  There is a file in it that no package may have, such as a link or one with a path that leaves
+ *  the package.
+ */
+"forbiddenFile" | 
+/**  It needs another version of the host API. */
+"otherStreamline" | 
+/**  Its maker has to repair it. */
+"mistake" | 
+/**  It has an id that is for what comes with the app. */
+"reservedId" | "alreadyInstalled" | 
+/**  It is an update that takes something away from an interface that other plugins can use. */
+"breaksInterface" | 
+/**  It is an update, and it can't run here. */
+"doesNotRun" | "notSaved";
+
+export type InstallStep = InstallStep_Serialize | InstallStep_Deserialize;
+
+export type InstallStep_Deserialize = 
+/**  The file is being read. */
+{ kind: "checking" } | 
+/**  It waits for the user. */
+{ kind: "asking" } | { kind: "installing" } | { kind: "installed"; 
+/**  Whether it runs is not known yet. */
+isStarting: boolean; 
+/**  Why it can't run. */
+stopReason?: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
+/**  What exactly is wrong, in English, for the maker of the plugin. */
+detail?: string | null; 
+/**  For `doesNotRun`. */
+stopReason?: StopReason | null; 
+/**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
+installedVersion?: string | null };
+
+export type InstallStep_Serialize = 
+/**  The file is being read. */
+{ kind: "checking" } | 
+/**  It waits for the user. */
+{ kind: "asking" } | { kind: "installing" } | { kind: "installed"; 
+/**  Whether it runs is not known yet. */
+isStarting: boolean; 
+/**  Why it can't run. */
+stopReason: StopReason | null } | { kind: "refused"; reason: InstallRefusal; 
+/**  What exactly is wrong, in English, for the maker of the plugin. */
+detail: string | null; 
+/**  For `doesNotRun`. */
+stopReason: StopReason | null; 
+/**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
+installedVersion: string | null };
+
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
 
@@ -839,6 +952,12 @@ export type InvalidField = {
 
 /**  Any JSON value. */
 export type Json = unknown;
+
+export type LastPress = 
+/**  With the main button, in the page or in a frame there. In CSS pixels from its top left. */
+{ kind: "inPage"; x: number; y: number } | 
+/**  It was another button, or a list or menu had the mouse since. */
+{ kind: "elsewhere" };
 
 /**
  *  A layout and its module windows. Timestamps are in milliseconds since the Unix epoch, which
@@ -1174,7 +1293,10 @@ export type ModuleState_Deserialize = {
 	 *  the same one.
 	 */
 	instanceId?: string | null,
-	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	/**
+	 *  Only of a plugin that runs, and of a module that is not installed when it was ever read here:
+	 *  its name by language.
+	 */
 	name?: { [key in string]: string } | null,
 };
 
@@ -1200,7 +1322,10 @@ export type ModuleState_Serialize = {
 	 *  the same one.
 	 */
 	instanceId: string | null,
-	/**  Only of a module that is not installed: its name by language, when it was ever read here. */
+	/**
+	 *  Only of a plugin that runs, and of a module that is not installed when it was ever read here:
+	 *  its name by language.
+	 */
 	name: { [key in string]: string } | null,
 };
 
@@ -1259,6 +1384,33 @@ export type OpenDialog = {
 	cancelChoice: string,
 	/**  The message is in red. */
 	isWarning: boolean,
+};
+
+/**  What the window shows. */
+export type OpenInstall = OpenInstall_Serialize | OpenInstall_Deserialize;
+
+/**  What the window shows. */
+export type OpenInstall_Deserialize = {
+	id: number,
+	/**  The name of the file. */
+	file: string,
+	/**  `null` until the file is read, and when it isn't a package. */
+	plugin?: PluginDetails_Deserialize | null,
+	/**  What changes for the plugin when it is installed already. */
+	update?: PluginUpdate | null,
+	step: InstallStep_Deserialize,
+};
+
+/**  What the window shows. */
+export type OpenInstall_Serialize = {
+	id: number,
+	/**  The name of the file. */
+	file: string,
+	/**  `null` until the file is read, and when it isn't a package. */
+	plugin: PluginDetails_Serialize | null,
+	/**  What changes for the plugin when it is installed already. */
+	update: PluginUpdate | null,
+	step: InstallStep_Serialize,
 };
 
 /**  A toast as the webview gets it, in the `open` list of the toasts interface. */
@@ -1340,18 +1492,63 @@ export type PathProblem =
 /**  A located file that is not of a kind the decoders play. */
 "notAudio";
 
-/**  A place in a window, in physical pixels from the top left of what the webview fills. */
-export type PointerPlace = {
+/**  What a plugin says about itself. */
+export type PluginDetails = PluginDetails_Serialize | PluginDetails_Deserialize;
+
+/**  What a plugin says about itself. */
+export type PluginDetails_Deserialize = {
+	moduleId: string,
+	/**  By language, and always in English. */
+	name: { [key in string]: string },
+	version: string,
+	author: string,
+	homepage?: string | null,
+	/**  Of a new window. `null` for a plugin without one. */
+	windowSize?: WindowSize | null,
+};
+
+/**  What a plugin says about itself. */
+export type PluginDetails_Serialize = {
+	moduleId: string,
+	/**  By language, and always in English. */
+	name: { [key in string]: string },
+	version: string,
+	author: string,
+	homepage: string | null,
+	/**  Of a new window. `null` for a plugin without one. */
+	windowSize: WindowSize | null,
+};
+
+/**  What changes for a plugin that is installed, when another package takes its place. */
+export type PluginUpdate = {
+	installedVersion: string,
+	change: VersionChange,
+	/**  The names of the plugins that run now and may not work any more after it, by language. */
+	affected: { [key in string]: string }[],
+};
+
+/**  Where the pointer is in a window, in physical pixels from the top left of what the webview fills. */
+export type Pointer = {
 	x: number,
 	y: number,
-	/**  Another window is over it, such as an open list of a `<select>` in this one. */
+	/**  Another window is over that place, such as an open list of a `<select>` in this one. */
 	isCovered: boolean,
+	/**
+	 *  The main mouse button is down for a press in this window. A finger or a pen is no mouse
+	 *  button.
+	 */
+	isPressed: boolean,
 };
 
 export type RefusedPath = {
 	path: string,
 	reason: PathProblem,
 };
+
+/**  Why a plugin wasn't removed. Nothing changed then. */
+export type RemoveError = 
+/**  Also for a built-in module. */
+{ kind: "notInstalled" } | { kind: "db"; message: string };
 
 export type SavedEncoder = SavedEncoder_Serialize | SavedEncoder_Deserialize;
 
@@ -1443,6 +1640,28 @@ export type SettingsError =
 /**  The value has the wrong type or is out of range. */
 { kind: "invalid"; message: string } | { kind: "readOnly"; message: string } | { kind: "db"; message: string };
 
+export type SettingsForm = SettingsForm_Serialize | SettingsForm_Deserialize;
+
+export type SettingsForm_Deserialize = {
+	/**  The name of the plugin, by language. */
+	name: { [key in string]: string },
+	/**  It has no window with a gear, so the app has another place to open its settings from. */
+	isHeadless: boolean,
+	settings: FormSetting_Deserialize[],
+	/**  Of the page that the plugin draws below its settings, in CSS pixels. It is null without one. */
+	pageHeight?: number | null,
+};
+
+export type SettingsForm_Serialize = {
+	/**  The name of the plugin, by language. */
+	name: { [key in string]: string },
+	/**  It has no window with a gear, so the app has another place to open its settings from. */
+	isHeadless: boolean,
+	settings: FormSetting_Serialize[],
+	/**  Of the page that the plugin draws below its settings, in CSS pixels. It is null without one. */
+	pageHeight: number | null,
+};
+
 export type StopReason = "crashed" | 
 /**  It took too long or computed too much, its start never ended, or its page did not answer. */
 "hung" | 
@@ -1483,10 +1702,10 @@ export type StoreUpdate = {
 	live: LiveValue[],
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Deserialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1511,7 +1730,7 @@ export type StreamConfig_Deserialize = {
 	url?: string | null,
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Serialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1551,6 +1770,10 @@ export type StreamServer = {
 export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
 
 export type ToastKind = "success" | "info" | "warning" | "error";
+
+export type VersionChange = "newer" | "older" | 
+/**  Another package with the same version, as its maker has while working on it. */
+"same";
 
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */

@@ -3,7 +3,7 @@ package test:librarian@1.0.0;
 /// Reads and changes the library. The tests tell it what to do.
 interface commands {
 	use streamline:host/types@1.0.0.{call-error};
-	use streamline:library/types@1.0.0.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome};
+	use streamline:library/types@1.0.0.{song, page, list-query, song-ref, add-request, add-outcome, delete-outcome, move-folder-request, add-entries-request, move-entries-request};
 
 	/// These do the command of that name on the library.
 	read-list: func(query: list-query) -> result<page, call-error>;
@@ -12,6 +12,13 @@ interface commands {
 	stop-adding: func(import-id: u64) -> result<_, call-error>;
 	remove-songs: func(songs: list<string>) -> result<_, call-error>;
 	delete-files: func(songs: list<string>, permanently: bool) -> result<delete-outcome, call-error>;
+	create-folder: func(name: string, parent-id: option<string>) -> result<string, call-error>;
+	rename-folder: func(folder-id: string, name: string) -> result<_, call-error>;
+	move-folder: func(request: move-folder-request) -> result<_, call-error>;
+	delete-folder: func(folder-id: string) -> result<_, call-error>;
+	add-entries: func(request: add-entries-request) -> result<list<option<u64>>, call-error>;
+	move-entries: func(request: move-entries-request) -> result<list<option<u64>>, call-error>;
+	remove-entries: func(folder-id: string, entries: list<u64>) -> result<_, call-error>;
 
 	/// The titles of the whole list, read page after page.
 	titles: func(folder-id: string) -> result<list<string>, call-error>;
@@ -22,11 +29,18 @@ interface commands {
 	shown: func() -> result<string, call-error>;
 	/// The events since the last time, such as `listsChanged {"folderIds":["all-media"],"revision":1}`.
 	events: func() -> result<list<string>, call-error>;
+
+	/// Follows the library too, and reads the titles of this list again each time that it changes.
+	watch: func(folder-id: string) -> result<_, call-error>;
+	/// The titles as it read them the last time, or the error that it got.
+	watched: func() -> result<list<string>, call-error>;
+
+	/// Follows the library with `Followed` of the SDK, and does nothing else with it.
+	follow-with-the-sdk: func() -> result<_, call-error>;
+	/// How many folders that has, or nothing before it has the library.
+	folder-count: func() -> result<option<u32>, call-error>;
 }
 
 world librarian {
-	import streamline:host/state@1.0.0;
-	import streamline:library/client@1.0.0;
-	export streamline:host/subscriber@1.0.0;
 	export commands;
 }

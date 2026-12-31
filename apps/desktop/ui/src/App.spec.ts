@@ -1,9 +1,15 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
-import type { ModuleInstance, ModuleSwitch } from './lib/bindings';
+import type {
+	ModuleInstance,
+	ModuleSwitch,
+	SettingsForm_Serialize as SettingsForm
+} from './lib/bindings';
+import { overwriteGetLocale } from './paraglide/runtime.js';
+import { WindowModel } from './windows/window-model.svelte';
 
 const {
 	appVersion,
@@ -24,8 +30,13 @@ const {
 	libraryPage,
 	libraryCheck,
 	layoutUpdateInstance,
+	pluginInstallClose,
+	pluginNeededBy,
+	pluginRemove,
 	windowDefaults,
+	windowDefaultsMerge,
 	deckSeek,
+	deckLoadFile,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -46,8 +57,13 @@ const {
 	libraryPage: vi.fn(),
 	libraryCheck: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
+	pluginInstallClose: vi.fn(async () => null),
+	pluginNeededBy: vi.fn(async () => []),
+	pluginRemove: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
+	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
+	deckLoadFile: vi.fn(async () => null),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -71,8 +87,13 @@ vi.mock('./lib/bindings', () => ({
 		libraryPage,
 		libraryCheck,
 		layoutUpdateInstance,
+		pluginInstallClose,
+		pluginNeededBy,
+		pluginRemove,
 		windowDefaults,
+		windowDefaultsMerge,
 		deckSeek,
+		deckLoadFile,
 		moduleOpening: () => Promise.resolve(null)
 	}
 }));
@@ -131,6 +152,7 @@ describe('App', () => {
 		toastClose.mockResolvedValue(undefined);
 		storeAck.mockResolvedValue(undefined);
 		settingsSet.mockReset().mockResolvedValue(null);
+		windowDefaultsMerge.mockClear();
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
 			const onmessage = (messages: unknown[]) =>
@@ -804,57 +826,214 @@ describe('App', () => {
 		});
 	});
 
-	describe('the window that tries the settings dialog', () => {
-		beforeEach(() => {
+	describe('the settings of plugins', () => {
+		const NOTES = 'com.alice.notes';
+		const LOGGER = 'com.alice.logger';
+		const number = {
+			key: 'number',
+			label: { en: 'A number', nl: 'Een getal' },
+			inForm: true,
+			kind: 'number' as const,
+			default: 10,
+			minimum: 0,
+			maximum: 60,
+			step: 0.5,
+			unit: { en: 'seconds', nl: 'seconden' }
+		};
+		const form = (overrides: Partial<SettingsForm> = {}, shared = false): SettingsForm => ({
+			name: { en: 'Notes', nl: 'Notities' },
+			isHeadless: false,
+			settings: [{ ...number, shared }],
+			pageHeight: null,
+			...overrides
+		});
+		const notes = (id: string, title: string) => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId: NOTES,
+			title
+		});
+		const show = (settings: Record<string, SettingsForm>) => ({
+			instance: 'host',
+			interface: 'streamline:modules@1',
+			state: { modules: {}, settings }
+		});
+
+		async function openWith(settings: Record<string, SettingsForm>) {
 			layoutActive.mockResolvedValue({
 				...deckLayout,
-				instances: [
-					{ ...deckLayout.instances[0], moduleId: 'com.example.settings', title: 'A' },
-					{
-						...deckLayout.instances[0],
-						id: 'settings-b',
-						moduleId: 'com.example.settings',
-						title: 'B',
-						x: 400
-					}
-				]
+				instances: [notes('notes-a', 'A'), notes('notes-b', 'B')]
+			});
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([
+				{ kind: 'snapshot', epoch: 1, seq: 0, entries: [show(settings)] }
+			]);
+			await screen.findByRole('region', { name: `${NOTES}: A` });
+		}
+
+		const openSettings = async (title: string) => {
+			const region = screen.getByRole('region', { name: `${NOTES}: ${title}` });
+			await fireEvent.click(within(region).getByRole('button', { name: 'Settings' }));
+			return screen.findByRole('dialog', { name: 'Settings' });
+		};
+		const field = () => screen.getByRole<HTMLInputElement>('textbox', { name: 'A number' });
+		async function enter(value: string) {
+			await fireEvent.input(field(), { target: { value } });
+			await fireEvent.change(field());
+		}
+		const applyButtons = () => screen.queryAllByRole('button', { name: /default|all windows/ });
+		const settingsMenu = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			const entry = screen.getByRole('menuitem', { name: 'Modules without a window' });
+			await fireEvent.click(entry);
+		};
+
+		afterEach(() => overwriteGetLocale(() => 'en'));
+
+		it('show in the dialog of a window, in the language of the app, and are saved in that window', async () => {
+			overwriteGetLocale(() => 'nl');
+			await openWith({ [NOTES]: form() });
+			const region = screen.getByRole('region', { name: `${NOTES}: A` });
+			await fireEvent.click(within(region).getByRole('button', { name: 'Instellingen' }));
+
+			const dialog = await screen.findByRole('dialog', { name: 'Instellingen' });
+
+			expect(dialog).toHaveTextContent('seconden');
+			const input = within(dialog).getByRole('textbox', { name: 'Een getal' });
+			await fireEvent.input(input, { target: { value: '25' } });
+			await fireEvent.change(input);
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('notes-a', {
+				settingsJson: '{"number":25}'
 			});
 		});
 
-		afterEach(() => vi.unstubAllEnvs());
+		it('of a singleton are the same in each window, without the buttons for a window of its own', async () => {
+			await openWith({ [NOTES]: form({}, true) });
+			await openSettings('A');
+			expect(applyButtons()).toEqual([]);
 
-		const windowOf = (title: string) =>
-			screen.findByRole('region', { name: `com.example.settings: ${title}` });
+			await enter('25');
 
-		it('has a setting of every kind in a debug build, and shows what each window has', async () => {
-			vi.stubEnv('TAURI_ENV_DEBUG', 'true');
-			render(App);
-			const first = await windowOf('A');
-			const second = await windowOf('B');
-			expect(first).toHaveTextContent('A number: 10');
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(NOTES, '{"number":25}');
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			await openSettings('B');
+			expect(field()).toHaveValue('25');
+		});
 
-			await fireEvent.click(within(first).getByRole('button', { name: 'Settings' }));
+		it('of one without a window open from the Settings menu, in front of the whole app', async () => {
+			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
+			await openWith({ [NOTES]: form(), [LOGGER]: logger });
+			await settingsMenu();
+			expect(screen.queryByRole('menuitem', { name: 'Notes' })).not.toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
+
 			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			expect(dialog).toHaveTextContent('Logger');
+			expect(dialog.closest('[data-modal]')).not.toBeNull();
+			expect(applyButtons()).toEqual([]);
+			await enter('25');
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, '{"number":25}');
+			await vi.waitFor(() => expect(field()).toHaveValue('25'));
 
-			expect(within(dialog).getByRole('switch', { name: 'A switch' })).toBeInTheDocument();
-			expect(within(dialog).getByRole('combobox', { name: 'A choice' })).toHaveValue('first');
-			expect(within(dialog).getByRole('textbox', { name: 'A text' })).toBeInTheDocument();
-			const number = within(dialog).getByRole('textbox', { name: 'A number' });
-			await fireEvent.input(number, { target: { value: '25' } });
-			await fireEvent.change(number);
-
-			await vi.waitFor(() => expect(first).toHaveTextContent('A number: 25'));
-			expect(second).toHaveTextContent('A number: 10');
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		});
 
-		it('is a module that is not installed, without settings, in a release build', async () => {
-			vi.stubEnv('TAURI_ENV_DEBUG', 'false');
-			render(App);
-			const first = await windowOf('A');
+		it('go when it is turned off, and stay closed when it is back', async () => {
+			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
+			await openWith({ [LOGGER]: logger });
+			await settingsMenu();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
+			await screen.findByRole('dialog', { name: 'Settings' });
+			const change = async (seq: number, settings: Record<string, SettingsForm>) => {
+				const about = { epoch: 1, instance: 'host', interface: 'streamline:modules@1' };
+				subscriptions[0][0].onmessage([{ kind: 'patch', seq, ...about, changes: { settings } }]);
+				await tick();
+			};
 
-			expect(first).not.toHaveTextContent('A number');
-			expect(within(first).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+			await change(1, {});
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await change(2, { [LOGGER]: logger });
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		});
+
+		it('have the page of the plugin in the dialog, for the window that it was opened from', async () => {
+			await openWith({ [NOTES]: form({ pageHeight: 120 }) });
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 1,
+					instance: 'notes-b',
+					interface: 'streamline:module@1',
+					changes: { moduleId: NOTES, status: 'running', run: 1, instanceId: 'notes-b' }
+				}
+			]);
+
+			const dialog = await openSettings('B');
+
+			const page = await within(dialog).findByTitle<HTMLIFrameElement>(`${NOTES}: Settings`);
+			expect(page.src).toBe(`streamline-module://localhost/${NOTES}/settings`);
+			expect(within(dialog).getByRole('group')).toHaveStyle({ height: '120px' });
+		});
+
+		it.each([
+			['a window', false],
+			['one without a window', true]
+		])(
+			'are saved as the page of %s has them, also when the dialog closes before that',
+			async (_which, isHeadless) => {
+				const answers: (() => void)[] = [];
+				const slowly = () => new Promise<null>((resolve) => answers.push(() => resolve(null)));
+				const moduleId = isHeadless ? LOGGER : NOTES;
+				const instanceId = isHeadless ? LOGGER : 'notes-a';
+				await openWith({ [moduleId]: form({ pageHeight: 120, isHeadless }, isHeadless) });
+				subscriptions[0][0].onmessage([
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 1,
+						instance: instanceId,
+						interface: 'streamline:module@1',
+						changes: { moduleId, status: 'running', run: 1, instanceId }
+					}
+				]);
+				if (isHeadless) {
+					await settingsMenu();
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Notes' }));
+				} else await openSettings('A');
+				const page = await screen.findByTitle<HTMLIFrameElement>(`${moduleId}: Settings`);
+				// The places of the windows are saved by now.
+				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
+				for (let time = 0; time < 3; time++) command.mockImplementationOnce(slowly);
+				const { port1, port2 } = new MessageChannel();
+				const data = { moduleId, event: 'opened' };
+				const source = page.contentWindow;
+				window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+				for (const value of [11, 12, 13]) {
+					port1.postMessage(
+						JSON.stringify({ id: value, kind: 'saveSetting', key: 'number', value })
+					);
+				}
+				// The page sends it after what it saves, so by then all of that is here.
+				port1.postMessage(JSON.stringify({ id: 1, kind: 'escape' }));
+				await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+				expect(answers).toHaveLength(1);
+				for (let answered = 0; answered < 3; answered++) {
+					await vi.waitFor(() => expect(answers.length).toBeGreaterThan(answered));
+					answers[answered]();
+				}
+
+				const last = '{"number":13}';
+				if (isHeadless) expect(windowDefaultsMerge).toHaveBeenLastCalledWith(LOGGER, last);
+				else
+					expect(layoutUpdateInstance).toHaveBeenLastCalledWith('notes-a', { settingsJson: last });
+				port1.close();
+			}
+		);
 	});
 
 	describe('the logo in the background', () => {
@@ -1637,6 +1816,358 @@ describe('App', () => {
 
 			expect(screen.getByRole('heading', { name: 'Streamline' })).toBeInTheDocument();
 			await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+		});
+	});
+
+	describe('the window that installs a plugin', () => {
+		const install = (step: object) => ({
+			instance: 'host',
+			interface: 'streamline:plugin-install@1',
+			state: {
+				open: {
+					id: 5,
+					file: 'jingles.slplugin',
+					plugin: {
+						moduleId: 'com.alice.jingles',
+						name: { en: 'Jingles' },
+						version: '1.0.0',
+						author: 'Alice',
+						homepage: null,
+						windowSize: { width: 400, height: 300 }
+					},
+					update: null,
+					step
+				}
+			}
+		});
+		const quitQuestion = {
+			instance: 'host',
+			interface: 'streamline:dialogs@1',
+			state: {
+				open: [
+					{
+						id: 3,
+						titleKey: 'quit_on_air_title',
+						messageKey: 'quit_on_air_message',
+						buttons: [
+							{ choice: 'quit', labelKey: 'quit_on_air_quit' },
+							{ choice: 'cancel', labelKey: 'quit_on_air_cancel' }
+						],
+						cancelChoice: 'cancel',
+						isWarning: false
+					}
+				]
+			}
+		};
+		const theStoreHas = async (...entries: object[]) => {
+			const [{ onmessage }] = subscriptions[0];
+			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries }]);
+			await tick();
+		};
+		const installWindow = () => screen.queryByRole('dialog', { name: 'Install a plugin' });
+		const question = () => screen.queryByRole('dialog', { name: 'On air' });
+
+		beforeEach(() => {
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+			pluginInstallClose.mockClear();
+			dialogAnswer.mockClear();
+		});
+
+		it('makes way for the window of that plugin', async () => {
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: object) => ({
+				...deckLayout.instances[0],
+				id: 'new',
+				moduleId,
+				title: '',
+				...place
+			}));
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(installWindow()).toBeInTheDocument();
+			await theStoreHas(install({ kind: 'installed', isStarting: false, stopReason: null }));
+
+			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
+
+			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
+			await vi.waitFor(() => expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5));
+		});
+
+		it.each([
+			[{ enabled: false, hidden: false }, 'The plugin is still turned off.'],
+			[{ enabled: true, hidden: true }, 'which is still hidden.'],
+			[{ enabled: true, hidden: false }, 'The button below opens it.']
+		])('says after an update what the switches of the plugin are: %o', async (switches, text) => {
+			const jingles = { builtIn: false, name: { en: 'Jingles' }, ...switches };
+			const installed = install({ kind: 'installed', isStarting: false, stopReason: null });
+			const update = { installedVersion: '0.9.0', change: 'newer', affected: [] };
+			const open = { ...installed.state.open, update };
+			render(App);
+
+			await theStoreHas(
+				{
+					instance: 'host',
+					interface: 'streamline:modules@1',
+					state: { modules: { 'com.alice.jingles': jingles }, settings: {} }
+				},
+				{ ...installed, state: { open } }
+			);
+
+			const dialog = screen.getByRole('dialog', { name: 'Update a plugin' });
+			expect(dialog).toHaveTextContent(text);
+		});
+
+		it('waits for a question of the app, which keeps the focus and the keys', async () => {
+			render(App);
+			await theStoreHas(quitQuestion);
+			const cancel = within(question()!).getByRole('button', { name: 'Cancel' });
+			expect(cancel).toHaveFocus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(cancel).toHaveFocus();
+			await fireEvent.keyDown(cancel, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		it.each([
+			['that window', install({ kind: 'asking' })],
+			['a question of the app', quitQuestion]
+		])(
+			'takes a dropped song to where the user dropped it, before %s covers it',
+			async (_, over) => {
+				layoutActive.mockResolvedValue(deckLayout);
+				const { container } = render(App);
+				await theStoreHas();
+				await vi.waitFor(() =>
+					expect(container.querySelector('[data-deck-window]')).not.toBeNull()
+				);
+				document.elementsFromPoint = () => [
+					document.querySelector('[data-modal]') ??
+						container.querySelector('[data-deck-window] div')!
+				];
+				const [{ onmessage }] = subscriptions[0];
+
+				onmessage([
+					{
+						kind: 'event',
+						epoch: 1,
+						seq: 1,
+						instance: 'host',
+						interface: 'streamline:file-drop@1',
+						event: 'dropped',
+						payload: { paths: ['/music/a.mp3'], x: 40, y: 30, shift: false }
+					},
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 2,
+						instance: over.instance,
+						interface: over.interface,
+						changes: over.state
+					}
+				]);
+
+				await screen.findByRole('dialog');
+				expect(deckLoadFile).toHaveBeenCalledExactlyOnceWith('deck-a', '/music/a.mp3', false);
+				deckLoadFile.mockClear();
+			}
+		);
+
+		it('goes away for a question of the app, and is back after it with the focus on Cancel', async () => {
+			render(App);
+			await theStoreHas(install({ kind: 'asking' }));
+			within(installWindow()!).getByRole('button', { name: 'Install' }).focus();
+
+			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
+
+			expect(installWindow()).not.toBeInTheDocument();
+			expect(within(question()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
+			expect(pluginInstallClose).not.toHaveBeenCalled();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(question()).not.toBeInTheDocument();
+			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		});
+
+		describe('and the question about removing one', () => {
+			const jingles = { builtIn: false, enabled: true, hidden: false, name: { en: 'Jingles' } };
+			const deck = { builtIn: true, enabled: true, hidden: false, name: null };
+			const installed = (modules: object) => ({
+				instance: 'host',
+				interface: 'streamline:modules@1',
+				state: { modules, settings: {} }
+			});
+			const crashed = {
+				instance: 'jingles-1',
+				interface: 'streamline:module@1',
+				state: { moduleId: 'com.alice.jingles', status: 'stopped', stopReason: 'crashed' }
+			};
+			const entries = [
+				installed({ 'com.alice.jingles': jingles, 'streamline.deck': deck }),
+				crashed
+			];
+			const removeWindow = () => screen.queryByRole('dialog', { name: 'Remove a plugin' });
+			let forgetSettings: MockInstance<WindowModel['forgetSettings']>;
+
+			beforeEach(() => {
+				pluginRemove.mockClear();
+				forgetSettings = vi.spyOn(WindowModel.prototype, 'forgetSettings');
+				const settingsJson = '{"volume":3}';
+				const window = { ...deckLayout.instances[0], id: 'jingles-1', settingsJson };
+				layoutActive.mockResolvedValue({
+					...deckLayout,
+					instances: [{ ...window, moduleId: 'com.alice.jingles' }]
+				});
+			});
+
+			it('removes the plugin of a window that does not run', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				expect(removeWindow()).toHaveTextContent('It is in use.');
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', true);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+			});
+
+			it('says that a plugin without a window works once it does, also when it starts late', async () => {
+				layoutActive.mockResolvedValue({ ...deckLayout, instances: [] });
+				const running = {
+					instance: 'com.alice.jingles',
+					interface: 'streamline:module@1',
+					state: { moduleId: 'com.alice.jingles', status: 'running', available: true }
+				};
+				render(App);
+				await theStoreHas(entries[0]);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Jingles' }));
+				expect(removeWindow()).not.toHaveTextContent('works in the background');
+
+				const [{ onmessage }] = subscriptions[0];
+				const { state: changes, ...entry } = running;
+				onmessage([{ kind: 'patch', epoch: 1, seq: 1, ...entry, changes }]);
+				await tick();
+
+				expect(removeWindow()).toHaveTextContent('It works in the background now');
+			});
+
+			it('stays until the plugin is gone for good, and says so when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(installed({}));
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries);
+				fail();
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+			});
+
+			it('empties the settings of its windows here too, when the user does not keep them', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				pluginRemove.mockImplementationOnce(async () => {
+					await theStoreHas(installed({}));
+					return null;
+				});
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				expect(pluginRemove).toHaveBeenCalledExactlyOnceWith('com.alice.jingles', false);
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
+				expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles');
+			});
+
+			it('is as the user left it after a question of the app', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+
+				await theStoreHas(...entries, quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries);
+
+				expect(within(removeWindow()!).getByRole('checkbox')).not.toBeChecked();
+			});
+
+			it('goes on behind a question of the app, and says it when that fails', async () => {
+				let fail = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((_, reject) => (fail = () => reject('full'))));
+				vi.spyOn(console, 'warn').mockImplementation(() => {});
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				await theStoreHas(...entries);
+				expect(removeWindow()).toHaveTextContent('Removing…');
+				await theStoreHas(...entries, quitQuestion);
+				fail();
+				await theStoreHas(...entries);
+
+				await vi.waitFor(() => expect(removeWindow()).toHaveTextContent('so nothing has changed'));
+				expect(pluginRemove).toHaveBeenCalledOnce();
+			});
+
+			it('is over when the plugin went away behind a question of the app', async () => {
+				let finish = () => {};
+				pluginRemove.mockReturnValueOnce(new Promise((done) => (finish = () => done(null))));
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin…' }));
+				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
+
+				await theStoreHas(...entries, quitQuestion);
+				finish();
+				await vi.waitFor(() =>
+					expect(forgetSettings).toHaveBeenCalledExactlyOnceWith('com.alice.jingles')
+				);
+				await theStoreHas(installed({}));
+
+				expect(removeWindow()).not.toBeInTheDocument();
+			});
+
+			it('lists only plugins in the menu, and is alone until it is answered', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+				await fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove plugin' }));
+				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
+				expect(within(submenu).getAllByRole('menuitem')).toHaveLength(1);
+				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Jingles' }));
+
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+				expect(removeWindow()).toBeInTheDocument();
+				expect(installWindow()).not.toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }), quitQuestion);
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(question()).toBeInTheDocument();
+				await theStoreHas(...entries, install({ kind: 'asking' }));
+
+				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Cancel' }));
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			});
 		});
 	});
 });

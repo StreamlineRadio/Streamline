@@ -382,7 +382,7 @@ const CHANGES: [(&str, Change); 11] = [
     ("add a song, or its file again", |conn, rng| {
         let song = random_song(rng);
         songs::upsert(conn, &song).unwrap();
-        if !folder_entries::all_in_library(conn, &[&song.id]).unwrap() {
+        if folder_entries::are_in_library(conn, &[&song.id]).unwrap() == [false] {
             folder_entries::insert(conn, ALL_MEDIA, 0, &[&song.id]).unwrap();
         }
         let folder_id = *[POP, ROCK].choose(rng).unwrap();

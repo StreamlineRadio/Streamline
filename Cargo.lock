@@ -5769,6 +5769,7 @@ dependencies = [
 name = "streamline-test-librarian"
 version = "0.0.1"
 dependencies = [
+ "streamline-sdk",
  "wit-bindgen 0.64.1",
 ]
 

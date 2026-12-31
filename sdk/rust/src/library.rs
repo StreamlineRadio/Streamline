@@ -9,11 +9,12 @@
 //! reasons a command can fail.
 
 pub use crate::bindings::streamline::library::client::{
-    add_files, delete_files, find_songs, read_list, remove_songs, stop_adding,
+    add_entries, add_files, create_folder, delete_files, delete_folder, find_songs, move_entries,
+    move_folder, read_list, remove_entries, remove_songs, rename_folder, stop_adding,
 };
 pub use crate::bindings::streamline::library::types::{
-    AddOutcome, AddRequest, DeleteOutcome, Entry, FailedDelete, ListQuery, Page, RefusedPath, Song,
-    SongRef,
+    AddEntriesRequest, AddOutcome, AddRequest, DeleteOutcome, Entry, FailedDelete, ListQuery,
+    MoveEntriesRequest, MoveFolderRequest, Page, RefusedPath, Song, SongRef,
 };
 pub use crate::interfaces::library::*;
 

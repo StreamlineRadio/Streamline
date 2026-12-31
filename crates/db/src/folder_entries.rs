@@ -95,19 +95,17 @@ pub fn insert(
     Ok(ids)
 }
 
-/// Whether every one of the songs has an entry in `all-media`.
-pub fn all_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<bool, Error> {
+/// Whether each of the songs has an entry in `all-media`.
+pub fn are_in_library(conn: &Connection, song_ids: &[impl AsRef<str>]) -> Result<Vec<bool>, Error> {
     let mut in_library = conn.prepare(
         "SELECT EXISTS (
              SELECT 1 FROM folder_entries WHERE song_id = ?1 AND folder_id = 'all-media'
          )",
     )?;
-    for song_id in song_ids {
-        if !in_library.query_row([song_id.as_ref()], |row| row.get::<_, bool>(0))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    song_ids
+        .iter()
+        .map(|song_id| Ok(in_library.query_row([song_id.as_ref()], |row| row.get(0))?))
+        .collect()
 }
 
 /// Moves the entries with these ids to `position` of the same folder, and returns the ids of
@@ -190,6 +188,32 @@ pub fn move_to(
 const ENTRIES_IN_ORDER: &str = "SELECT id, song_id, position FROM folder_entries
      WHERE id IN (SELECT value FROM json_each(?2)) AND +folder_id = ?1
      ORDER BY position";
+
+/// The entries of the folder with these ids, in the order of the folder. An id that is not an entry
+/// of this folder is skipped.
+pub fn entries_of(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+) -> Result<Vec<Entry>, Error> {
+    let entries = conn
+        .prepare(ENTRIES_IN_ORDER)?
+        .query_map(params![folder_id, ids_json(entry_ids)], from_row)?
+        .collect::<Result<_, _>>()?;
+    Ok(entries)
+}
+
+/// The entries of these songs in every folder, also in `all-media`.
+pub fn entries_of_songs(conn: &Connection, song_ids: &[String]) -> Result<Vec<Entry>, Error> {
+    let mut entries_of = conn.prepare("SELECT * FROM folder_entries WHERE song_id = ?1")?;
+    let mut entries = Vec::new();
+    for song_id in song_ids {
+        for entry in entries_of.query_map([song_id], from_row)? {
+            entries.push(entry?);
+        }
+    }
+    Ok(entries)
+}
 
 /// The songs of the folder's entries with these ids, in the order of the folder. An id that is
 /// not an entry of this folder is skipped.
@@ -322,27 +346,37 @@ const SONG_NOW: &str = "SELECT song_id FROM folder_entries
      WHERE (id = ?1 OR song_id = ?2) AND +folder_id = 'all-media'
      ORDER BY id = ?1 DESC LIMIT 1";
 
+fn song_now(conn: &Connection, entry: &LeavingEntry) -> Result<Option<String>, Error> {
+    let song_id = conn
+        .prepare_cached(SONG_NOW)?
+        .query_row(params![entry.library_entry_id, entry.song_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(song_id)
+}
+
 /// Makes entries that left the folder again, each with the id it had and at its place in `before`,
 /// as [`restore_places`] does. When the song got another entry in the folder since, from an add or a
-/// merge, this one replaces it. Returns how many don't come back, as their song is not in the library
-/// any more.
+/// merge, this one replaces it. An entry from a module stays, and this one doesn't come back next to
+/// it. Returns how many can't come back, as their song is not in the library any more.
 pub fn put_back(
     conn: &Connection,
     folder_id: &str,
     entries: &[LeavingEntry],
     before: &[i64],
 ) -> Result<usize, Error> {
-    let mut song_now = conn.prepare(SONG_NOW)?;
     let mut since = merged_adds::made_or_came_in(conn, folder_id)?;
+    let mut by_modules = merged_adds::made_by_modules(conn, folder_id)?;
     let mut coming_back = Vec::with_capacity(entries.len());
     let mut replaced = Vec::new();
+    let mut missing = 0;
     for entry in entries {
-        let song_id: Option<String> = song_now
-            .query_row(params![entry.library_entry_id, entry.song_id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if let Some(song_id) = song_id {
+        let Some(song_id) = song_now(conn, entry)? else {
+            missing += 1;
+            continue;
+        };
+        if by_modules.get_mut(&song_id).and_then(Vec::pop).is_none() {
             replaced.extend(since.get_mut(&song_id).and_then(Vec::pop));
             coming_back.push((entry.id, song_id));
         }
@@ -357,7 +391,29 @@ pub fn put_back(
     }
     let back = coming_back.iter().map(|(entry_id, _)| *entry_id).collect();
     restore_places(conn, folder_id, &back, before)?;
-    Ok(entries.len() - coming_back.len())
+    Ok(missing)
+}
+
+/// Whether modules made an entry in the folder for each of these since they left it, so that
+/// [`put_back`] has nothing to do.
+pub fn are_put_back_by_modules(
+    conn: &Connection,
+    folder_id: &str,
+    entries: &[LeavingEntry],
+) -> Result<bool, Error> {
+    // A module adds 1000 at a time, and looking up all the songs of a large folder takes long.
+    if merged_adds::count_by_modules(conn)? < entries.len() {
+        return Ok(false);
+    }
+    let mut by_modules = merged_adds::made_by_modules(conn, folder_id)?;
+    for entry in entries {
+        let made = song_now(conn, entry)?
+            .and_then(|song_id| by_modules.get_mut(&song_id).and_then(Vec::pop));
+        if made.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Puts entries back at their places in `before`, the order the folder had. Each goes below the
@@ -871,10 +927,10 @@ mod tests {
         insert(&conn, ALL_MEDIA, 0, &["a"]).unwrap();
         insert(&conn, "pop", 0, &["b"]).unwrap();
 
-        assert!(all_in_library(&conn, &["a"]).unwrap());
-        assert!(!all_in_library(&conn, &["a", "b"]).unwrap());
-        assert!(!all_in_library(&conn, &["nope"]).unwrap());
-        assert!(all_in_library(&conn, &[] as &[&str]).unwrap());
+        assert_eq!(
+            are_in_library(&conn, &["a", "b", "nope", "a"]).unwrap(),
+            [true, false, false, true]
+        );
     }
 
     fn pop_and_rock(conn: &Connection) -> (Vec<i64>, Vec<i64>) {

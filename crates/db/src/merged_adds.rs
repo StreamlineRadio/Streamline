@@ -1,6 +1,6 @@
 //! What adds did with a folder that others merged into since that merge, for its undo. Also with a
 //! folder that songs were moved or added to: those are entries that came into it as well. And which
-//! entries they made in a folder that songs left, as those songs may come back to it.
+//! entries they and modules made in a folder that songs left, as those songs may come back to it.
 //!
 //! The tables are temporary ones of the writer's connection. They change in the transactions of the
 //! merge or move, the batches of the adds and the undo, and they are gone after a restart, as the
@@ -34,8 +34,9 @@ pub(crate) const TABLES: &str = "
         folder_id TEXT NOT NULL
     );
     CREATE TEMP TABLE made_entries (
-        -- An entry that an add made in that folder.
-        id INTEGER PRIMARY KEY
+        -- An entry that an add or a module made in that folder.
+        id INTEGER PRIMARY KEY,
+        by_module INTEGER NOT NULL
     );";
 
 /// Forgets the merge or the change of songs that was watched, for the next one.
@@ -102,6 +103,17 @@ pub fn came_in(conn: &Connection) -> Result<Option<(String, Vec<i64>)>, Error> {
     Ok(found)
 }
 
+/// Whether one of these entries came into a list, also when it is gone by now.
+pub fn any_came_in(conn: &Connection, entry_ids: &[i64]) -> Result<bool, Error> {
+    let mut came_in = conn.prepare("SELECT 1 FROM merged_entries WHERE id = ?1")?;
+    for entry_id in entry_ids {
+        if came_in.exists([entry_id])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Goes on with the entries that a merge gave other ids.
 pub fn follow_merge(conn: &Connection, moved: &[MovedEntry]) -> Result<(), Error> {
     let mut follow = conn.prepare("UPDATE merged_entries SET id = ?2 WHERE id = ?1")?;
@@ -156,17 +168,23 @@ pub fn note_song(
     Ok(())
 }
 
-/// Notes the entries that an add made in the list, when that is the folder that songs left.
-pub fn note_entries(conn: &Connection, folder_id: &str, entry_ids: &[i64]) -> Result<(), Error> {
+/// Notes the entries that an add or a module made in the list, when that is the folder that songs left.
+pub fn note_entries(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &[i64],
+    by_module: bool,
+) -> Result<(), Error> {
     let is_left_folder: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM left_folder WHERE folder_id = ?1)",
         [folder_id],
         |row| row.get(0),
     )?;
     if is_left_folder {
-        let mut insert = conn.prepare("INSERT INTO made_entries (id) VALUES (?1)")?;
+        let mut insert =
+            conn.prepare("INSERT INTO made_entries (id, by_module) VALUES (?1, ?2)")?;
         for entry_id in entry_ids {
-            insert.execute([entry_id])?;
+            insert.execute(params![entry_id, by_module])?;
         }
     }
     Ok(())
@@ -178,13 +196,47 @@ pub(crate) fn made_or_came_in(
     conn: &Connection,
     folder_id: &str,
 ) -> Result<HashMap<String, Vec<i64>>, Error> {
-    let mut made = conn.prepare(
-        "SELECT entry.id, entry.song_id FROM folder_entries AS entry
-         WHERE entry.folder_id = ?1 AND entry.id IN (
-             SELECT id FROM made_entries UNION ALL SELECT id FROM merged_entries
-         )",
+    by_song(
+        conn,
+        folder_id,
+        "SELECT id FROM made_entries WHERE NOT by_module UNION ALL SELECT id FROM merged_entries",
+    )
+}
+
+/// The entries that modules made in the folder since songs left it, by song.
+pub(crate) fn made_by_modules(
+    conn: &Connection,
+    folder_id: &str,
+) -> Result<HashMap<String, Vec<i64>>, Error> {
+    by_song(
+        conn,
+        folder_id,
+        "SELECT id FROM made_entries WHERE by_module",
+    )
+}
+
+/// How many entries modules made in the folder since songs left it, also the ones that are gone.
+pub(crate) fn count_by_modules(conn: &Connection) -> Result<usize, Error> {
+    let made: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM made_entries WHERE by_module",
+        [],
+        |row| row.get(0),
     )?;
-    let mut rows = made.query([folder_id])?;
+    Ok(made as usize)
+}
+
+/// The entries of the folder that `entry_ids` selects, by song. The unary plus makes SQLite look those
+/// up, instead of reading the whole folder.
+fn by_song(
+    conn: &Connection,
+    folder_id: &str,
+    entry_ids: &str,
+) -> Result<HashMap<String, Vec<i64>>, Error> {
+    let mut there = conn.prepare(&format!(
+        "SELECT entry.id, entry.song_id FROM folder_entries AS entry
+         WHERE +entry.folder_id = ?1 AND entry.id IN ({entry_ids})"
+    ))?;
+    let mut rows = there.query([folder_id])?;
     let mut entries: HashMap<String, Vec<i64>> = HashMap::new();
     while let Some(row) = rows.next()? {
         entries

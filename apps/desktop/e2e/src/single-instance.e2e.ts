@@ -28,7 +28,7 @@ const launchRequestsOf = (app: RunningApp) => app.inspect.call<LaunchRequest[]>(
 /** The folder a second launch runs in, with a file in it. */
 const makeLaunchFolder = async (): Promise<string> => {
 	const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'streamline-e2e-launch-')));
-	await writeFile(path.join(folder, 'set.slplugin'), 'not a real package');
+	await writeFile(path.join(folder, 'song.mp3'), 'not a real song');
 	return folder;
 };
 
@@ -52,7 +52,7 @@ describe('a second launch of the app on the same data folder', () => {
 	it('exits at once and hands its file and link to the running app, and drops the rest', async () => {
 		const launch = await launchAgain(
 			app.dataDir,
-			['set.slplugin', LINK, '--password=hackme', 'missing.slplugin'],
+			['song.mp3', LINK, '--password=hackme', 'missing.mp3'],
 			launchFolder
 		);
 
@@ -61,9 +61,7 @@ describe('a second launch of the app on the same data folder', () => {
 			const found = await launchRequestsOf(app);
 			return found.length > 0 && found;
 		});
-		assert.deepEqual(requests, [
-			{ files: [path.join(launchFolder, 'set.slplugin')], links: [LINK] }
-		]);
+		assert.deepEqual(requests, [{ files: [path.join(launchFolder, 'song.mp3')], links: [LINK] }]);
 	});
 
 	it('leaves the running app answering', async () => {
@@ -87,12 +85,12 @@ describe('a second launch of the app on the same data folder', () => {
 	it('is counted in the log, and nothing it was given is', async () => {
 		const logged = await waitUntil('the hand-over in the log', async () => {
 			const text = await logOf(app);
-			return text.includes('a second launch handed over its arguments') && text;
+			return text.includes('took the arguments of a launch') && text;
 		});
 
 		assert.ok(!logged.includes('hackme'), 'a dropped argument is in the log');
 		assert.ok(!logged.includes('add-repo'), 'a link is in the log');
-		assert.ok(!logged.includes('set.slplugin'), 'a file is in the log');
+		assert.ok(!logged.includes('song.mp3'), 'a file is in the log');
 	});
 });
 

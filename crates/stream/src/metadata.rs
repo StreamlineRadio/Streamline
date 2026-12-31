@@ -18,6 +18,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::connection::{host_header, in_time, open_socket, single_line, write_and_flush};
 use crate::icecast::{TlsHandshakes, find, head_with_authorization, open, parse_status};
 use crate::reconnect::{BACKOFF_MAX, ExponentialBackoff};
+use crate::skipped_titles::{is_skipped, with_skipped_parts_split, with_space_in_front};
 use crate::{IcecastConfig, ShoutcastConfig, StreamError};
 
 /// The least time between the starts of two requests.
@@ -95,15 +96,15 @@ pub(crate) async fn send_titles_with(
 ///
 /// The DNAS 2.6 only has one refusal: [`StreamError::Auth`]. To everything else it says "OK", also
 /// when it ignores the title and keeps showing the last one. It does that when no source is on the
-/// stream, and for the titles that it takes for a placeholder or a mistake: "Unknown", "Track 1",
-/// "Artist - ..." and all that start with a mark like `(`, `'`, `!`, `+` or `.`.
+/// stream, and for the titles that it takes for a placeholder or a mistake, like "Track 1" and all
+/// that start with a mark like `(`. Those get an invisible space in front, and then it shows them.
 pub async fn send_titles_to_shoutcast(
     shoutcast_config: &ShoutcastConfig,
     titles: &mut watch::Receiver<StreamTags>,
 ) -> Result<(), StreamError> {
     let stream = &shoutcast_config.label(shoutcast_config.source_port);
     keep_updated(stream, titles, |tags| async move {
-        update_shoutcast(shoutcast_config, &tags.line()).await
+        update_shoutcast(shoutcast_config, &shoutcast_line(&tags)).await
     })
     .await
 }
@@ -231,6 +232,16 @@ async fn update(
         }
     })
     .await
+}
+
+/// The line of the title, with an invisible space when the server would skip it.
+fn shoutcast_line(tags: &StreamTags) -> String {
+    let line = with_skipped_parts_split(&tags.line());
+    if is_skipped(&line) {
+        with_space_in_front(&line)
+    } else {
+        line
+    }
 }
 
 async fn update_shoutcast(
@@ -560,7 +571,7 @@ mod tests {
         let mut ogg = Vec::new();
 
         let changes = async {
-            for text in ["One", "One", " One\n", " ", "Two"] {
+            for text in ["One", "One", " One\n", " ", "(Two)"] {
                 titles.send(title(text)).unwrap();
                 wait(3.0).await;
                 writer.push(&[0.0; 2 * 4_800]);
@@ -576,7 +587,7 @@ mod tests {
         ogg.extend(iter::from_fn(|| reader.pop()));
         let ogg = String::from_utf8_lossy(&ogg.concat()).into_owned();
         assert_eq!(ogg.matches("OpusHead").count(), 2);
-        assert!(ogg.find("TITLE=One") < ogg.find("TITLE=Two"));
+        assert!(ogg.find("TITLE=One") < ogg.find("TITLE=(Two)"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -42,6 +42,9 @@ const MAX_STEPS: f64 = 1e12;
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
 const WINDOW_HEIGHT: RangeInclusive<u32> = 150..=10_000;
 
+/// From a line of text to about what a dialog on a small screen has room for. It scrolls below that.
+const SETTINGS_PAGE_HEIGHT: RangeInclusive<u32> = 40..=600;
+
 /// The manifest of a module. Everything in it has been checked, except for the publisher of a
 /// [reserved id](ModuleId::is_reserved) and whether there is an interface with each name.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -77,6 +80,8 @@ pub struct Manifest {
     /// The settings that the app shows for it, in this order.
     #[serde(default)]
     pub settings: Vec<Setting>,
+    /// The part of the settings dialog that the module draws itself, below the settings.
+    pub settings_page: Option<SettingsPage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -99,6 +104,14 @@ pub struct WindowUi {
     /// Whether a window can leave the main window and become one of the desktop.
     #[serde(default = "yes")]
     pub popout: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsPage {
+    /// In CSS pixels. The dialog has this room for it from the start, so nothing moves when the page
+    /// is there, or when what is in it changes.
+    pub height: u32,
 }
 
 /// In CSS pixels, with the frame and the title bar that the app draws around the module.
@@ -149,6 +162,8 @@ pub struct Setting {
     pub label: Text,
     /// What its values can be, and the one until the user chooses another.
     pub kind: SettingKind,
+    /// Whether the app has a control for it. Without one it is for the settings page of the module.
+    pub in_form: bool,
     /// See [`Manifest::shares`].
     shared: Option<bool>,
 }
@@ -229,6 +244,8 @@ struct SettingInManifest {
     #[serde(rename = "type")]
     setting_type: SettingType,
     default: DefaultInManifest,
+    #[serde(default = "yes")]
+    form: bool,
     shared: Option<bool>,
     minimum: Option<f64>,
     maximum: Option<f64>,
@@ -282,6 +299,7 @@ impl TryFrom<SettingInManifest> for Setting {
             key: setting.key,
             label: setting.label,
             kind,
+            in_form: setting.form,
             shared: setting.shared,
         })
     }
@@ -548,6 +566,7 @@ impl Manifest {
             ));
         }
         check_unique("settings", self.settings.iter().map(|setting| &setting.key))?;
+        self.check_settings_page()?;
         match (self.kind, &self.ui) {
             (Kind::Window, Some(ui)) => ui.check(),
             (Kind::Window, None) => {
@@ -557,6 +576,25 @@ impl Manifest {
                 Err("`ui` is for the window of a module, and a headless module has none".to_owned())
             }
             (Kind::Headless, None) => self.check_headless(),
+        }
+    }
+
+    fn check_settings_page(&self) -> Result<(), String> {
+        let hidden = self.settings.iter().find(|setting| !setting.in_form);
+        match (&self.settings_page, hidden) {
+            (Some(SettingsPage { height }), _) if !SETTINGS_PAGE_HEIGHT.contains(height) => {
+                Err(format!(
+                    "`settingsPage.height` is {height}, and it has to be from {} to {}",
+                    SETTINGS_PAGE_HEIGHT.start(),
+                    SETTINGS_PAGE_HEIGHT.end()
+                ))
+            }
+            (None, Some(setting)) => Err(format!(
+                "the setting {} has `form = false`, so only a `settingsPage` can show it, and there \
+                 is none",
+                setting.key
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -1941,6 +1979,41 @@ type = "sidechain"
             &format!("{HEADLESS}{}shared = false\n", setting("askFirst")),
             &["askFirst", "`shared = false`", "headless"],
         );
+    }
+
+    #[test]
+    fn a_module_can_draw_a_part_of_its_settings_dialog() {
+        let page = "[settingsPage]\nheight = 160\n";
+        for module in [WINDOW, HEADLESS] {
+            let manifest = Manifest::parse(&format!("{module}\n{page}")).unwrap();
+
+            assert_eq!(manifest.settings_page, Some(SettingsPage { height: 160 }));
+            assert_eq!(Manifest::parse(module).unwrap().settings_page, None);
+        }
+        for height in [39, 601] {
+            assert_refused(
+                &format!("{WINDOW}\n[settingsPage]\nheight = {height}\n"),
+                &["`settingsPage.height`", &height.to_string(), "40 to 600"],
+            );
+        }
+        assert_refused(&format!("{WINDOW}\n[settingsPage]\n"), &["height"]);
+        assert_refused(
+            &format!("{WINDOW}\n{page}width = 100\n"),
+            &["unknown field `width`"],
+        );
+    }
+
+    #[test]
+    fn a_setting_is_in_the_form_unless_the_module_shows_it_itself() {
+        let page = "\n[settingsPage]\nheight = 160\n";
+        let own = format!("{WINDOW}{}form = false\n", setting("color"));
+
+        let manifest = Manifest::parse(&format!("{own}{page}")).unwrap();
+
+        assert!(!manifest.settings[0].in_form);
+        let plain = format!("{WINDOW}{}", setting("color"));
+        assert!(Manifest::parse(&plain).unwrap().settings[0].in_form);
+        assert_refused(&own, &["color", "`form = false`", "`settingsPage`"]);
     }
 
     #[test]

@@ -55,6 +55,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 cpal = { version = "0.18.2", features = ["custom"] }
 streamline-db = { path = "../db" }
 streamline-encode = { path = "../encode" }
+streamline-media = { path = "../media", features = ["test-hooks"] }
 # Reads the AGC fixtures.
 symphonia = { version = "0.6.1", default-features = false, features = ["flac"] }
 tempfile = "3"

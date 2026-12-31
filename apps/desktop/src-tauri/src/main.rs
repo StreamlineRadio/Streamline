@@ -16,6 +16,8 @@ mod layouts;
 mod library;
 mod library_interface;
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod lost_release;
 mod module_commands;
 mod module_switches;
 mod module_ui;

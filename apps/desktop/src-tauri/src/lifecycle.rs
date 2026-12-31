@@ -104,6 +104,7 @@ pub(crate) fn open<R: Runtime, M: Manager<R>>(
         module_ui::keep_modules_in_frames(&window)?;
         module_ui::turn_off_link_hints(&window)?;
         module_ui::take_no_messages(&window)?;
+        crate::lost_release::watch(&window)?;
     }
     #[cfg(not(target_os = "windows"))]
     crate::file_drop::take_file_drags(&window)?;

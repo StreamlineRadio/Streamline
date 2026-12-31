@@ -15,11 +15,12 @@ Small test files, one per format the deck has to load. `generate.sh` makes them 
 | `opus.opus`         | Ogg Opus 128 kbps, 48 kHz                                                  |
 | `opus-mono.opus`    | the same in mono, at 64 kbps                                               |
 | `opus.m4a`          | the same in an MP4, with the pre-skip in a `dOps` box and an edit list     |
+| `opus-5.1.opus`     | the same in the front pair of a 5.1 file, with tones in the other channels |
 | `wav.wav`           | WAV 16-bit PCM                                                             |
 
-Everything is 44.1 kHz stereo except Opus, which is always 48 kHz (and mono in `opus-mono.opus`).
+Everything is 44.1 kHz stereo except Opus, which is always 48 kHz (mono in `opus-mono.opus`, 5.1 in `opus-5.1.opus`).
 
-`bad/` holds files that can't play, for the deck's failure handling.
+`bad/` holds files that can't play, for the deck's failure handling. `agc/` holds signals with a known level, for the automatic volume control. `surround/` holds Opus files with 3 to 8 channels.
 
 The committed files are 3 s long. To rebuild them, run `./generate.sh` from this directory. It needs ffmpeg with libmp3lame, libvorbis and libopus; set `FFMPEG` to use a specific binary.
 

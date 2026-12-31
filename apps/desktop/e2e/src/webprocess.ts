@@ -61,6 +61,10 @@ const webProcessesOf = async (dataDir: string): Promise<ProcessEntry[]> => {
 	);
 };
 
+/** Linux only. The web processes of the app that runs on `dataDir`, one for every window. */
+export const webProcessIds = async (dataDir: string): Promise<number[]> =>
+	(await webProcessesOf(dataDir)).map((entry) => entry.id);
+
 /** Linux only. Kills the web processes of the app that runs on `dataDir`, and of no other app. */
 export const killWebProcesses = async (dataDir: string): Promise<number> => {
 	const webProcesses = await webProcessesOf(dataDir);

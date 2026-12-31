@@ -81,7 +81,8 @@ impl Default for Limiter {
 }
 
 impl Node for Limiter {
-    fn process(&mut self, input: &Block, output: &mut Block) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        let input = &inputs[0];
         for frame in 0..BLOCK_FRAMES {
             let peak = input.iter().fold(0.0, |peak, channel| {
                 let sample = channel[frame].abs();
@@ -145,7 +146,7 @@ mod tests {
                 block_channel.copy_from_slice(&channel[frames.clone()]);
             }
             let mut block_output = block_input;
-            limiter.process(&block_input, &mut block_output);
+            limiter.process(&[block_input], &mut block_output);
             for (channel, block_channel) in output.iter_mut().zip(&block_output) {
                 channel.extend(block_channel);
             }

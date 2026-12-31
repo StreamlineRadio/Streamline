@@ -5,10 +5,11 @@
 	import { fade } from 'svelte/transition';
 	import type { HostStore } from '../lib/store.svelte';
 	import { getMeterCanvas } from '../meters/meter-canvas';
-	import { isPageMessage } from '../module-page/page-message';
+	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
 	import type { PageSettings } from '../windows/window-settings';
 	import { ModuleConnection } from './module-connection';
+	import { openInTurn, PageQuestion, watchModulePage } from './module-pages';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
@@ -44,15 +45,19 @@
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
+	let mayOpen = $state(false);
+	let endTurn = () => {};
 	let pageOpened = false;
 	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
+	const question = new PageQuestion(() => frame?.contentWindow?.postMessage(ARE_YOU_THERE, '*'));
 
 	// Before the page is updated, so what is known of the frame of one run never counts for the next.
 	$effect.pre(() => {
 		progress = 'loading';
 		hasOwnPage = true;
 		pageOpened = false;
+		question.answered();
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
 		connection = untrack(() => {
@@ -61,7 +66,24 @@
 				settings ? { ...host, settings } : { ...host, showToast, meterCanvas }
 			);
 		});
-		return () => connection?.close();
+		endTurn = openInTurn(windowId, () => (mayOpen = true));
+		return () => {
+			mayOpen = false;
+			endTurn();
+			connection?.close();
+		};
+	});
+
+	$effect(() => {
+		if (progress !== 'loading') endTurn();
+	});
+
+	$effect(() => {
+		if (!frame) return;
+		// Before its script runs, nobody in the frame can answer.
+		return watchModulePage(windowId, () =>
+			pageOpened && question.isUnanswered() ? 'hung' : 'alive'
+		);
 	});
 
 	$effect(() => {
@@ -77,6 +99,7 @@
 
 	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
 		if (!frame || source !== frame.contentWindow || !isPageMessage(data)) return;
+		question.answered();
 		if (data.moduleId !== moduleId) {
 			// The module took its frame to the page of another one, which would pass for it here.
 			hasOwnPage = false;
@@ -91,7 +114,7 @@
 			if (document.activeElement === frame) {
 				frame.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 			}
-		} else {
+		} else if (data.event === 'loaded' || data.event === 'failed') {
 			progress = data.event;
 		}
 	}
@@ -109,7 +132,7 @@
 	onpointercancelcapture={() => (pointerIsDown = false)}
 />
 
-{#if run !== null && hasOwnPage}
+{#if run !== null && mayOpen && hasOwnPage}
 	{#key run}
 		<!-- While the pointer is down in the app, the user drags a window, which may go over this one. -->
 		<iframe

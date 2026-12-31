@@ -8,6 +8,7 @@ import {
 	loadErrorToast,
 	locateErrorToasts,
 	skippedToasts,
+	undoSongsErrorToast,
 	unreadableToast
 } from './words';
 
@@ -149,6 +150,35 @@ describe('why Undo leaves a moved folder where it is', () => {
 		expect(
 			folderErrorToast({ kind: 'folderCannotGoBack', name: 'Live', problem: 'new' }, 'No.')
 		).toEqual({ kind: 'error', text: 'No.' });
+	});
+});
+
+describe('why Undo leaves songs where they are', () => {
+	const detectLocale = getLocale;
+
+	afterEach(() => overwriteGetLocale(detectLocale));
+
+	it.each([
+		[
+			'en',
+			'folderGone',
+			'warning',
+			"The songs can't go back, because the folder they were in isn't there any more."
+		],
+		['en', 'nothingToUndo', 'warning', 'There is nothing to undo any more.'],
+		['en', 'busy', 'warning', 'Try again in a moment.'],
+		['en', 'db', 'error', "Couldn't undo the last change to the songs."],
+		[
+			'nl',
+			'folderGone',
+			'warning',
+			'De nummers kunnen niet terug, want de map waar ze in zaten is er niet meer.'
+		],
+		['nl', 'db', 'error', 'Kan de laatste wijziging aan de nummers niet ongedaan maken.']
+	])('says in %s why the songs stay when the host says %s', (locale, kind, toastKind, text) => {
+		overwriteGetLocale(() => locale as 'en' | 'nl');
+
+		expect(undoSongsErrorToast({ kind })).toEqual({ kind: toastKind, text });
 	});
 });
 

@@ -248,6 +248,21 @@ describe('ModuleConnection', () => {
 			]);
 		});
 
+		it('refuses a save without an answer 5 seconds after the page of the app subscribed again', async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+			save.mockImplementationOnce(() => new Promise<void>(() => {}));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
+
+			dialogPage.storeConnectsAgain();
+			await vi.advanceTimersByTimeAsync(5000);
+			await settled();
+			vi.useRealTimers();
+
+			const error = { kind: 'failed', reason: expect.any(String) };
+			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error }]);
+			expect(dialogPage.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
+		});
+
 		it('says why a setting is not saved', async () => {
 			const wrong = { kind: 'wrongPayload', problem: 'too much' };
 			save.mockRejectedValueOnce(wrong).mockRejectedValueOnce(new Error('the disk is full'));
@@ -411,6 +426,97 @@ describe('ModuleConnection', () => {
 
 			expect(sent()).toEqual(['window-1: deck-a load']);
 		});
+
+		describe('when the page of the app subscribed again, as answers can have got lost', () => {
+			const lost = (id: number) => [
+				{ kind: 'refused', id, error: { kind: 'failed', reason: expect.any(String) } }
+			];
+			const waits = async (ms: number) => {
+				await vi.advanceTimersByTimeAsync(ms);
+				await settled();
+			};
+
+			beforeEach(() => {
+				vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+			});
+
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+
+			it('still give the answer of one that was only slow, and the next one waits for it', async () => {
+				await page.sends(rpc(1, 'deck-a', 'load'), rpc(2, 'deck-a', 'play'));
+
+				page.storeConnectsAgain();
+				await waits(4000);
+				expect(page.about(1)).toEqual([]);
+				expect(sent()).toEqual(['window-1: deck-a load']);
+				inHost[0].answer('done');
+				await settled();
+				expect(sent().slice(1)).toEqual(['window-1: deck-a play']);
+				await waits(5000);
+
+				expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: 'done' }]);
+				expect(page.about(2)).toEqual([]);
+			});
+
+			it('leave no timer behind when none of them waits', () => {
+				page.storeConnectsAgain();
+
+				expect(vi.getTimerCount()).toBe(0);
+			});
+
+			it('that have no answer after 5 seconds are refused, and never sent twice, and the next ones go out', async () => {
+				await page.sends(
+					rpc(1, 'deck-a', 'load'),
+					rpc(2, 'deck-a', 'play'),
+					rpc(3, 'deck-b', 'stop')
+				);
+
+				page.storeConnectsAgain();
+				await waits(5000);
+
+				expect(page.about(1)).toEqual(lost(1));
+				expect(page.about(2)).toEqual([]);
+				expect(page.about(3)).toEqual(lost(3));
+				expect(sent()).toEqual([
+					'window-1: deck-a load',
+					'window-1: deck-b stop',
+					'window-1: deck-a play'
+				]);
+				inHost[2].answer(null);
+				await settled();
+				expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
+			});
+
+			it('ignore an answer that comes after that', async () => {
+				await page.sends(
+					rpc(1, 'deck-a', 'load'),
+					rpc(2, 'deck-a', 'play'),
+					rpc(3, 'deck-a', 'seek')
+				);
+				page.storeConnectsAgain();
+				await waits(5000);
+
+				inHost[0].answer('late');
+				await settled();
+
+				expect(page.about(1)).toEqual(lost(1));
+				expect(sent()).toEqual(['window-1: deck-a load', 'window-1: deck-a play']);
+			});
+
+			it('have room for 16 again after that', async () => {
+				const many = Array.from({ length: 16 }, (_, i) => rpc(i + 1, `deck-${i}`, 'play'));
+				await page.sends(...many);
+
+				page.storeConnectsAgain();
+				await waits(5000);
+				await page.sends(rpc(17, 'deck-0', 'stop'));
+
+				expect(page.about(17)).toEqual([]);
+				expect(sent().slice(16)).toEqual(['window-1: deck-0 stop']);
+			});
+		});
 	});
 
 	describe('state', () => {
@@ -483,7 +589,53 @@ describe('ModuleConnection', () => {
 			await settled();
 
 			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(3);
-			expect(numberOf(2)).toBe(numberOf(0));
+			const update = hostSends(2, snapshot(9));
+			await settled();
+			expect(page.about(1)).toEqual([{ kind: 'updated', id: 1, update }]);
+		});
+
+		it('starts over then as well when an answer of the host got lost', async () => {
+			let refuseLate: (err: unknown) => void = () => {};
+			commands.moduleSubscribe.mockReturnValueOnce(
+				new Promise((_resolve, reject) => (refuseLate = reject))
+			);
+			await page.sends(subscribe(1));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(2);
+			// The host takes a call under an old number for another subscription, if it comes last.
+			expect(numberOf(1)).not.toBe(numberOf(0));
+
+			refuseLate({ kind: 'unavailable' });
+			hostSends(0, snapshot(3));
+			const update = hostSends(1, snapshot(9));
+			await page.sends({ id: 1, kind: 'acknowledge' });
+			expect(page.about(1)).toEqual([{ kind: 'updated', id: 1, update }]);
+			expect(commands.moduleAck).toHaveBeenCalledExactlyOnceWith(numberOf(1));
+
+			await page.sends({ id: 1, kind: 'unsubscribe' });
+			expect(commands.moduleUnsubscribe).toHaveBeenLastCalledWith(numberOf(1));
+		});
+
+		it('leaves none behind when the host only started it after the page of the app subscribed again', async () => {
+			let hostStartsIt: () => void = () => {};
+			commands.moduleSubscribe.mockReturnValueOnce(
+				new Promise<void>((resolve) => (hostStartsIt = resolve))
+			);
+			await page.sends(subscribe(1));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleUnsubscribe).not.toHaveBeenCalled();
+			hostStartsIt();
+			await settled();
+			expect(commands.moduleUnsubscribe).toHaveBeenCalledExactlyOnceWith(numberOf(0));
+
+			page.storeConnectsAgain();
+			await settled();
+			expect(commands.moduleUnsubscribe).toHaveBeenLastCalledWith(numberOf(1));
+			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(3);
 		});
 
 		it('ends when the page says so, and when the module is gone', async () => {
@@ -529,6 +681,24 @@ describe('ModuleConnection', () => {
 			await page.sends(subscribe(2));
 			expect(page.about(2)).toEqual([]);
 			expect(commands.moduleSubscribe).toHaveBeenCalledTimes(17);
+		});
+
+		it('has room for 16 again when the page of the app subscribed again', async () => {
+			const answers: (() => void)[] = [];
+			commands.moduleUnsubscribe.mockImplementation(
+				() => new Promise<void>((resolve) => answers.push(resolve))
+			);
+			const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+			await page.sends(...ids.map(subscribe));
+			await page.sends(...ids.map((id): PageRequest => ({ id, kind: 'unsubscribe' })));
+
+			page.storeConnectsAgain();
+			await page.sends(...ids.map((id) => subscribe(id + 20)));
+			expect(page.about(36)).toEqual([]);
+
+			answers.forEach((answer) => answer());
+			await page.sends(subscribe(40));
+			expect(page.about(40)).toEqual([{ kind: 'refused', id: 40, error: { kind: 'busy' } }]);
 		});
 	});
 
@@ -748,6 +918,20 @@ describe('ModuleConnection', () => {
 			]);
 			const [, { value }] = page.received as { value: ArrayBuffer }[];
 			expect([...new Uint8Array(value)]).toEqual([1, 2, 3]);
+		});
+
+		it('come again when the page of the app subscribed again, as one can have got lost', async () => {
+			const fetched = vi.fn(() => new Promise<Response>(() => {}));
+			vi.stubGlobal('fetch', fetched);
+			await page.sends(coverArt(1, 'a'), coverArt(2, 'b'));
+			fetched.mockResolvedValue(new Response(null, { status: 404 }));
+
+			page.storeConnectsAgain();
+			await settled();
+
+			const lost = { kind: 'failed', reason: expect.any(String) };
+			expect(page.about(1)).toEqual([{ kind: 'refused', id: 1, error: lost }]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
 		});
 
 		it('are 200 at most that wait', async () => {

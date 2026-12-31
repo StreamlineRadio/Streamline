@@ -261,14 +261,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value, json};
     use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::now_playing;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
+    use streamline_core::lifecycle::Lifecycle;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
@@ -426,7 +428,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn wait_until_loaded(&self, instance: &str, title: &str) -> Map<String, Value> {
+        pub(crate) fn wait_until_loaded(&self, instance: &str, title: &str) -> Map<String, Value> {
             self.wait_for(instance, title, |state| {
                 state["isReady"] == true && state["currentSong"]["title"] == title
             })
@@ -440,7 +442,7 @@ pub(crate) mod tests {
             self.decks.deck(instance)?.ask(play_now)?.load_file(path)
         }
 
-        fn load_from_library(&self, song_id: &str) -> Result<(), DeckError> {
+        pub(crate) fn load_from_library(&self, song_id: &str) -> Result<(), DeckError> {
             self.decks.ask_for_library()?.load_song(song_id)
         }
 
@@ -467,6 +469,12 @@ pub(crate) mod tests {
             self.wait_for(instance, "play", |state| {
                 state["isPlaying"] == true && state["position"].as_f64() > Some(0.05)
             });
+        }
+
+        /// A counter of the engine, by its name in `AudioEngine::stats`.
+        #[cfg(debug_assertions)]
+        pub(crate) fn engine_count(&self, name: &str) -> u64 {
+            self.engine.stats()[name].as_u64().unwrap()
         }
 
         /// The events the store sent within `window`, each with the instance it came from.
@@ -611,6 +619,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn listeners_see_the_song_of_the_deck_that_started_last() {
+        let rig = Rig::new();
+        let titles = now_playing::follow(
+            &Lifecycle::new(),
+            &rig.store,
+            rig.layouts.clone(),
+            rig.runtime.handle(),
+        );
+        let shows = |song: &str| {
+            let deadline = Instant::now() + WAIT;
+            while titles.borrow().line() != song {
+                let shown = titles.borrow().line();
+                assert!(Instant::now() < deadline, "{shown:?} instead of {song:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        let song = rig.long_library_song("From The Library");
+        let a = rig.decks.deck("deck-a").unwrap();
+        a.ask(true).unwrap().load_song(&song).unwrap();
+        shows("The Artist - From The Library");
+
+        rig.play_long_song("deck-b", "no tags");
+        shows("no tags");
+
+        a.pause();
+        rig.decks.deck("deck-b").unwrap().stop_song();
+        shows("");
+
+        // Longer than the song, so its title is there for as long as this takes to see it.
+        a.fade_out(Duration::from_secs(60));
+        shows("The Artist - From The Library");
+        a.eject();
+        shows("");
+    }
+
+    #[test]
     fn the_same_file_plays_on_two_decks() {
         let rig = Rig::new();
         rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
@@ -635,6 +680,7 @@ pub(crate) mod tests {
         let (instance, payload) = rig.wait_for_event("loadFailed");
         assert_eq!(instance, "deck-a");
         assert_eq!(payload["file"], "empty.mp3");
+        assert_eq!(payload["byModule"], false);
         let later = rig.events_within(Duration::from_millis(100));
         assert!(later.is_empty(), "{later:?}");
     }
@@ -1045,12 +1091,13 @@ pub(crate) mod tests {
 
         const MAX_HANGING_READS: usize = 64;
 
-        /// Decks A and B. Opens of `hung.wav` wait until `release` is dropped. Once `limit_passed`
-        /// is set, every load hits its limit at once.
+        /// Decks A and B. Opens of `hung.wav` wait until `release` is dropped. While `limit_passed` is
+        /// set, every load hits its limit at once.
         struct HangingRig {
             rig: Rig,
             hung: PathBuf,
             limit_passed: Arc<AtomicBool>,
+            hanging_reads: Arc<AtomicUsize>,
             release: mpsc::Sender<()>,
         }
 
@@ -1059,6 +1106,7 @@ pub(crate) mod tests {
                 let (release, hold) = mpsc::channel::<()>();
                 let hold = Arc::new(Mutex::new(hold));
                 let limit_passed = Arc::new(AtomicBool::new(false));
+                let hanging_reads = Arc::new(AtomicUsize::new(0));
                 let readings = Arc::new(AtomicU32::new(0));
                 let start = Instant::now();
                 let clock: Clock = Arc::new({
@@ -1072,10 +1120,13 @@ pub(crate) mod tests {
                     }
                 });
                 let read_gate = Arc::new(ReadGate::new());
+                let counted = Arc::clone(&hanging_reads);
                 let rig = Rig::with_new_deck(move || {
                     let hold = Arc::clone(&hold);
+                    let counted = Arc::clone(&counted);
                     Deck::with_open_hook(Arc::clone(&read_gate), Arc::clone(&clock), move |path| {
                         if path.ends_with("hung.wav") {
+                            counted.fetch_add(1, Ordering::Relaxed);
                             let _ = hold.lock().unwrap().recv();
                         }
                     })
@@ -1087,30 +1138,64 @@ pub(crate) mod tests {
                     rig,
                     hung,
                     limit_passed,
+                    hanging_reads,
                     release,
                 }
             }
 
             /// Hangs as many reads on deck A as it may have, so it refuses the load after them.
             fn fill_deck_a(&self) {
-                self.limit_passed.store(true, Ordering::Relaxed);
                 for _ in 0..MAX_HANGING_READS {
-                    self.rig.drop_file("deck-a", &self.hung, false).unwrap();
-                    self.expect_failure_on_deck_a("unreadable");
+                    self.hang_a_read(|| {
+                        self.rig.drop_file("deck-a", &self.hung, false).unwrap();
+                    });
                 }
                 self.rig
                     .drop_file("deck-a", &fixture("wav.wav"), false)
                     .unwrap();
                 self.expect_failure_on_deck_a("busy");
+            }
+
+            /// Hangs as many reads on deck A as it may have before it refuses the loads of modules.
+            fn fill_deck_a_for_modules(&self) {
+                let hung = self.rig.add_song(&self.hung, "hung");
+                for _ in 0..MAX_HANGING_READS / 2 {
+                    self.hang_a_read(|| self.load_for_module(&hung));
+                }
+            }
+
+            fn load_for_module(&self, song_id: &str) {
+                let deck = self.rig.decks.deck("deck-a").unwrap();
+                let request = deck.ask_for_module(false).unwrap().unwrap();
+                request.load_song(song_id).unwrap();
+            }
+
+            /// Has deck A give up on a load of `hung.wav`, once that hangs: a load that gives up any
+            /// sooner leaves no read.
+            fn hang_a_read(&self, load: impl Fn()) {
+                self.wait_for_a_hanging_read(load);
+                self.limit_passed.store(true, Ordering::Relaxed);
+                self.expect_failure_on_deck_a("unreadable");
                 self.limit_passed.store(false, Ordering::Relaxed);
             }
 
-            fn expect_failure_on_deck_a(&self, reason: &str) {
+            fn wait_for_a_hanging_read(&self, load: impl Fn()) {
+                let before = self.hanging_reads.load(Ordering::Relaxed);
+                load();
+                let deadline = Instant::now() + WAIT;
+                while self.hanging_reads.load(Ordering::Relaxed) == before {
+                    assert!(Instant::now() < deadline, "no read hangs");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            fn expect_failure_on_deck_a(&self, reason: &str) -> Value {
                 let (instance, payload) = self.rig.wait_for_event("loadFailed");
                 assert_eq!(
                     (instance.as_str(), &payload["reason"]),
                     ("deck-a", &json!(reason))
                 );
+                payload
             }
         }
 
@@ -1128,6 +1213,48 @@ pub(crate) mod tests {
             assert_eq!(open[0]["messageKey"], "deck_too_many_hanging", "{open}");
             assert_eq!(open[0]["params"], json!({"deck": "A"}));
             hanging.rig.wait_until_loaded("deck-b", "wav");
+        }
+
+        #[test]
+        fn a_deck_with_too_many_hanging_loads_of_modules_still_loads_for_the_user() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            let fine = rig.add_song(&fixture("wav.wav"), "wav");
+            hanging.fill_deck_a_for_modules();
+
+            hanging.load_for_module(&fine);
+            let refused = hanging.expect_failure_on_deck_a("busy");
+            // The user isn't told that the deck can't load, because it can.
+            assert_eq!(refused["byModule"], true);
+            assert_eq!(rig.open_toasts(), json!([]));
+            rig.drop_file("deck-a", &fixture("wav.wav"), false).unwrap();
+            rig.wait_until_loaded("deck-a", "wav");
+            rig.load_from_library(&fine).unwrap();
+            rig.wait_until_loaded("deck-b", "wav");
+        }
+
+        #[test]
+        fn a_load_of_a_module_that_is_refused_leaves_the_loads_of_the_user_on_their_way() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            let fine = rig.add_song(&fixture("wav.wav"), "wav");
+            hanging.fill_deck_a_for_modules();
+
+            // One that the deck reads, and then one that the app still looks up.
+            hanging.wait_for_a_hanging_read(|| {
+                rig.drop_file("deck-a", &hanging.hung, false).unwrap();
+            });
+            hanging.load_for_module(&fine);
+            hanging.expect_failure_on_deck_a("busy");
+            assert_eq!(rig.state("deck-a")["loadingFile"], "hung.wav");
+            let looked_up = rig.decks.deck("deck-a").unwrap().ask(false).unwrap();
+            hanging.load_for_module(&fine);
+            hanging.expect_failure_on_deck_a("busy");
+            drop(hanging.release);
+            rig.wait_until_loaded("deck-a", "hung");
+
+            looked_up.load_file(&fixture("flac.flac")).unwrap();
+            rig.wait_until_loaded("deck-a", "flac");
         }
 
         #[test]

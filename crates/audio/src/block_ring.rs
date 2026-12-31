@@ -29,7 +29,27 @@ impl Ring {
         })
     }
 
-    fn slot(&self, index: u64) -> &[AtomicU32] {
+    pub(crate) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// The index of the oldest slot: how many were taken, skipped or dropped.
+    pub(crate) fn read_index(&self) -> u64 {
+        self.read.load(Ordering::Acquire)
+    }
+
+    /// The index of the next slot: how many were pushed.
+    pub(crate) fn write_index(&self) -> u64 {
+        self.write.load(Ordering::Acquire)
+    }
+
+    /// Lets go of the slots before `index`. Only the thread that pops may skip.
+    pub(crate) fn skip_to(&self, index: u64) {
+        self.read.fetch_max(index, Ordering::AcqRel);
+    }
+
+    /// The words of a slot. They stay after it was taken, until `capacity` more slots are pushed.
+    pub(crate) fn slot(&self, index: u64) -> &[AtomicU32] {
         let start = (index % self.capacity) as usize * self.words_per_slot;
         &self.words[start..start + self.words_per_slot]
     }

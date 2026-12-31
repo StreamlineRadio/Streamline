@@ -24,7 +24,7 @@ use streamline_core::logging;
 struct LogsOnRequest(Arc<AtomicBool>);
 
 impl Node for LogsOnRequest {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         if self.0.load(Ordering::Relaxed) {
             tracing::error!("from inside the render loop");
         }

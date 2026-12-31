@@ -5,7 +5,7 @@ use std::sync::Arc;
 use streamline_broadcast::encoders::{EncoderError, Encoders, EnteredPassword};
 use tauri::{AppHandle, Manager, Runtime, State};
 
-use crate::encoder_configs::EncoderConfigs;
+use crate::encoder_configs::{EncoderConfigs, RunConfig};
 
 /// Starts the stream of the encoder that is saved under this id, in place of a running one. A
 /// stream that the server refuses for good (a wrong password, a forbidden source, no such mount)
@@ -17,6 +17,9 @@ use crate::encoder_configs::EncoderConfigs;
 /// its server. When there is none, the encoder stops and the answer is `noPassword`: ask the user,
 /// and start with what they enter.
 ///
+/// An encoder that records to files needs no password. Whether it can write its file shows in its
+/// status.
+///
 /// Returns whether the encoder started. It did not when it was stopped while the keychain waited
 /// on its unlock prompt.
 #[tauri::command]
@@ -27,8 +30,14 @@ pub async fn encoder_start(
     entered: Option<EnteredPassword>,
 ) -> Result<bool, EncoderError> {
     let configs = Arc::clone(&configs);
-    let config = blocking(move || configs.get(&encoder_id)).await?;
-    encoders.start_and_wait(config, entered).await
+    match blocking(move || configs.get(&encoder_id)).await? {
+        RunConfig::Stream(config) => encoders.start_and_wait(config, entered).await,
+        RunConfig::Recording(config) => {
+            let encoders = Arc::clone(&encoders);
+            blocking(move || encoders.start_recording(config)).await?;
+            Ok(true)
+        }
+    }
 }
 
 /// Stops the stream and the encoder. An id that isn't running is left alone.
@@ -48,11 +57,13 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_broadcast::encoders::recording::{RecordingConfig, RecordingFormat};
     use streamline_broadcast::test_host::{
         CaseIgnoringKeychain, HACKME_HEADER, Host, SOURCE_TIMEOUT, config, fake_icecast, host,
         host_with, host_with_keychain, null_engine, open_toasts, server, status,
@@ -350,6 +361,77 @@ mod tests {
         );
         assert_eq!(started, Ok(json!(true)));
         assert!(host.next_head().contains(HACKME_HEADER));
+    }
+
+    /// The dialogs can't save a recording yet, so it goes straight into the table.
+    fn save_recording(host: &Host, config: &RecordingConfig) {
+        let row = config.row("Recording".to_owned());
+        let saved = host
+            .db_writer
+            .write(move |conn| streamline_db::encoder_configs::save(conn, &row));
+        saved.unwrap().blocking_recv().unwrap().unwrap();
+    }
+
+    fn recording(folder: &Path) -> RecordingConfig {
+        RecordingConfig {
+            encoder_id: "recording".to_owned(),
+            format: RecordingFormat::Flac,
+            bitrate_kbps: 128,
+            sample_rate: 48_000,
+            channels: 2,
+            path_template: folder.join("show.{format}").to_str().unwrap().to_owned(),
+            rotate_every_minutes: Some(60),
+            rotate_every_megabytes: None,
+        }
+    }
+
+    #[test]
+    fn a_saved_recording_is_started_and_stopped_like_a_stream() {
+        let host = host();
+        let folder = tempfile::tempdir().unwrap();
+        save_recording(&host, &recording(folder.path()));
+        let args = json!({ "encoderId": "recording" });
+
+        assert_eq!(
+            invoke(&host, "encoder_start", args.clone()),
+            Ok(json!(true))
+        );
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        while status(&host.store, "recording")["state"] != "live" {
+            assert!(Instant::now() < deadline, "it never recorded");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(invoke(&host, "encoder_stop", args.clone()), Ok(Value::Null));
+
+        assert_eq!(status(&host.store, "recording")["state"], "stopped");
+        let recorded = std::fs::read(folder.path().join("show.flac")).unwrap();
+        assert!(recorded.starts_with(b"fLaC"));
+        assert_eq!(invoke(&host, "encoder_list", json!({})), Ok(json!([])));
+
+        assert_eq!(
+            invoke(&host, "encoder_delete", args.clone()),
+            Ok(Value::Null)
+        );
+        assert_eq!(status(&host.store, "recording"), Value::Null);
+        assert_eq!(
+            invoke(&host, "encoder_start", args).unwrap_err()["kind"],
+            "failed"
+        );
+    }
+
+    #[test]
+    fn a_recording_keeps_no_password() {
+        let host = host();
+        let folder = tempfile::tempdir().unwrap();
+        save_recording(&host, &recording(folder.path()));
+
+        let refused = invoke(
+            &host,
+            "secret_store",
+            json!({ "encoderId": "recording", "server": server(host.port), "password": "hackme" }),
+        );
+
+        assert_eq!(refused.unwrap_err()["kind"], "invalid");
     }
 
     #[test]

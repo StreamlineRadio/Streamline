@@ -64,19 +64,27 @@ export const describeWithIcecast = async (
 	});
 };
 
-/**
- * Whether `mount` has a source that streams. The stats also list a mount for a while after the
- * server refused its source, such as when it is full, but then without a start.
- */
-export const mountIsLive = async (icecast: Icecast, mount: string): Promise<boolean> => {
+/** What the server says of a mount, as XML. */
+const mountStats = async (icecast: Icecast, mount: string): Promise<string> => {
 	const response = await fetch(`http://${icecast.host}:${icecast.port}/admin/stats.xml`, {
 		headers: { authorization: `Basic ${Buffer.from(ADMIN_CREDENTIALS).toString('base64')}` },
 		signal: AbortSignal.timeout(5_000)
 	});
 	if (!response.ok) throw new Error(`Icecast answered ${response.status} to its admin stats`);
 	const [, fromMount = ''] = (await response.text()).split(`<source mount="${mount}">`);
-	return fromMount.split('</source>')[0].includes('<stream_start>');
+	return fromMount.split('</source>')[0];
 };
+
+/**
+ * Whether `mount` has a source that streams. The stats also list a mount for a while after the
+ * server refused its source, such as when it is full, but then without a start.
+ */
+export const mountIsLive = async (icecast: Icecast, mount: string): Promise<boolean> =>
+	(await mountStats(icecast, mount)).includes('<stream_start>');
+
+/** The title that the server shows for a mount, or undefined when it has none. */
+export const shownTitle = async (icecast: Icecast, mount: string): Promise<string | undefined> =>
+	/<title>(.*?)<\/title>/.exec(await mountStats(icecast, mount))?.[1];
 
 /** Makes the server drop the source of `mount`, as when the connection is lost. */
 export const killSource = async (icecast: Icecast, mount: string): Promise<void> => {
@@ -90,9 +98,10 @@ export const killSource = async (icecast: Icecast, mount: string): Promise<void>
 	if (!response.ok) throw new Error(`Icecast answered ${response.status} to killing ${mount}`);
 };
 
-/** Listens to a mount and counts what comes in. Icecast ends the listening when the source goes. */
+/** Listens to a mount and keeps what comes in. Icecast ends the listening when the source goes. */
 export class Listener {
 	readonly #abort = new AbortController();
+	readonly #chunks: Uint8Array[] = [];
 	#bytes = 0;
 	#hasEnded = false;
 	#lastChunkAtMs = performance.now();
@@ -112,6 +121,11 @@ export class Listener {
 
 	get bytes(): number {
 		return this.#bytes;
+	}
+
+	/** All it has heard since it joined. */
+	get heard(): Uint8Array {
+		return Buffer.concat(this.#chunks);
 	}
 
 	/** Whether Icecast has hung up on this listener. */
@@ -137,6 +151,7 @@ export class Listener {
 				this.#longestGapMs = Math.max(this.#longestGapMs, now - this.#lastChunkAtMs);
 				this.#lastChunkAtMs = now;
 				this.#bytes += chunk.byteLength;
+				this.#chunks.push(chunk);
 			}
 		} catch {
 			// Icecast may reset the connection instead of closing it, which ends the listening too.

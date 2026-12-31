@@ -160,13 +160,18 @@
 				aria-haspopup={item.items ? 'menu' : undefined}
 				aria-expanded={item.items ? opened?.index === index : undefined}
 				class={[
-					'flex w-full items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-primary-700 focus:bg-primary-700 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent',
+					'flex w-full items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-primary-700 focus:bg-primary-700 focus:outline-none disabled:cursor-no-drop disabled:opacity-40 disabled:hover:bg-transparent',
 					item.destructive && 'text-danger-300'
 				]}
 				onclick={(event) => choose(item, event.currentTarget, index)}
 				onpointerenter={(event) => hover(item, event.currentTarget, index)}
 			>
-				<span class="truncate">{item.label}</span>
+				<span class="flex min-w-0 items-center gap-2">
+					{#if item.icon}
+						<FontAwesomeIcon icon={item.icon} class="shrink-0 text-xs" />
+					{/if}
+					<span class="truncate">{item.label}</span>
+				</span>
 				{#if item.items}
 					<span class="shrink-0 text-xs text-primary-300">
 						<FontAwesomeIcon icon={faChevronRight} />

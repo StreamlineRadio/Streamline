@@ -155,7 +155,12 @@ describe('the menu bar of the real app', () => {
 		assert.ok(barPlace[3] < 40, `the bar is ${barPlace[3]} px high`);
 		assert.equal(mainTop, barPlace[3]);
 		assert.equal(await run<boolean>(`return document.querySelector('header') === null;`), true);
-		assert.deepEqual((await app.ui.text(BAR)).split(/\s+/), ['Settings', 'View', 'Help']);
+		assert.deepEqual((await app.ui.text(BAR)).split(/\s+/), [
+			'Settings',
+			'View',
+			'Modules',
+			'Help'
+		]);
 	});
 
 	it('keeps a heading for screen readers, and shows no text of its own for it', async () => {
@@ -182,7 +187,7 @@ describe('the menu bar of the real app', () => {
 		);
 
 		await app.ui.typeInFocused(KEYS.right);
-		await waitUntil('the Help menu', () => menuIsOpen('Help'));
+		await waitUntil('the Modules menu', () => menuIsOpen('Modules'));
 		assert.equal(
 			await run<boolean>(`return document.querySelectorAll(arguments[0]).length === 1;`, MENU),
 			true

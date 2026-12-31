@@ -1,6 +1,7 @@
 //! The player node: plays a deck's decoded audio into the graph, and tells the playhead how far
 //! it has read.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,8 +11,9 @@ use streamline_media::DeckOutput;
 
 use crate::clock::ClockState;
 use crate::graph::Node;
-use crate::parameter::{Parameter, ParameterHandle, parameter};
+use crate::parameter::{Parameter, ParameterHandle};
 use crate::playhead::Playhead;
+use crate::scheduler::{Action, DueEvent, TargetId, events_for, frames_in};
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 /// The most gain a deck takes: +3 dB. A deck volume above 1.0 boosts the song, and nothing limits
@@ -20,7 +22,11 @@ pub const MAX_VOLUME: f64 = 1.412_537_544_622_754_4;
 
 /// A player that stops or closes ramps to silence over 5 ms. That fits in one block, so a graph
 /// change can't cut it.
-const RAMP_DOWN_FRAMES: usize = 240;
+pub(crate) const RAMP_DOWN_FRAMES: usize = 240;
+
+/// The lowest bit of `PlayerState::play`, and one pause or stop in the bits above it.
+const PLAYS: u64 = 1;
+const PAUSE: u64 = 2;
 
 /// What the control side, the nodes and the playhead share. Nothing here locks.
 pub(crate) struct PlayerState {
@@ -28,8 +34,15 @@ pub(crate) struct PlayerState {
     /// block and puts it back, which hands it from one graph's node to the next on a swap: the
     /// render thread never runs two graphs at once.
     deck: AtomicCell<Option<Box<DeckOutput>>>,
-    /// Asked for by the control side, and cleared by the node when the song has no more to play.
-    play: AtomicBool,
+    target: TargetId,
+    /// `PLAYS` is asked for by the control side or by a planned start, and cleared by the node when
+    /// the song has no more to play. The bits above it count the pauses and the stops, so the node
+    /// can tell that one came in while it started a song.
+    play: AtomicU64,
+    /// What `play` was, with `PLAYS`, when a planned start found its song still on its way. It waits
+    /// for the song, until a pause or a stop has changed `play`. 0 when none waits. Only the node
+    /// uses it.
+    planned_start: AtomicU64,
     /// Whether the last block played. Stored after `consumed_frames`, so a reader that sees it
     /// sees at least that many frames.
     pub(crate) playing: AtomicBool,
@@ -50,7 +63,7 @@ pub(crate) struct PlayerState {
     /// goes. Stored before `playing` too.
     pub(crate) going_back: AtomicBool,
     underruns: AtomicU64,
-    /// The frames of a fade-out the control side asked for. The node takes it.
+    /// The frames of a fade-out the control side asked for. The node takes it once it plays.
     fade_request: AtomicU32,
     /// The fade-out that runs: its length and the frames left of it, 0 when none runs. Only the
     /// node writes them, and they are here so a fade goes on in the next graph.
@@ -70,11 +83,34 @@ pub(crate) struct PlayerState {
     closed: AtomicBool,
 }
 
+impl PlayerState {
+    /// Takes back what asked to play. `Release`, so a block that finds it finds the stop too.
+    fn clear_play(&self) {
+        self.play
+            .update(Ordering::Release, Ordering::Relaxed, |play| {
+                (play & !PLAYS) + PAUSE
+            });
+    }
+
+    /// From the node, which read `seen` before. A pause or a stop that came in since goes first.
+    /// Returns what `play` is without one.
+    fn set_plays(&self, seen: u64, plays: bool) -> u64 {
+        let wanted = if plays { seen | PLAYS } else { seen & !PLAYS };
+        // `Release`: an end is counted before `PLAYS` is cleared, so whoever finds it cleared finds
+        // the end.
+        let _ = self
+            .play
+            .compare_exchange(seen, wanted, Ordering::Release, Ordering::Relaxed);
+        wanted
+    }
+}
+
 /// The control side of a player. It outlives the graphs: every node it makes plays the same deck,
 /// so a graph swap keeps the song, its position and any load in flight.
 pub struct PlayerHandle {
     state: Arc<PlayerState>,
     volume: ParameterHandle,
+    fade_return: ParameterHandle,
 }
 
 impl PlayerHandle {
@@ -82,7 +118,9 @@ impl PlayerHandle {
         Self {
             state: Arc::new(PlayerState {
                 deck: AtomicCell::new(Some(Box::new(deck))),
-                play: AtomicBool::new(false),
+                target: TargetId::unique(),
+                play: AtomicU64::new(0),
+                planned_start: AtomicU64::new(0),
                 playing: AtomicBool::new(false),
                 consumed_frames: AtomicU64::new(0),
                 run_start_frames: AtomicU64::new(0),
@@ -103,6 +141,7 @@ impl PlayerHandle {
                 closed: AtomicBool::new(false),
             }),
             volume: ParameterHandle::new(1.0),
+            fade_return: ParameterHandle::new(1.0),
         }
     }
 
@@ -111,17 +150,23 @@ impl PlayerHandle {
         Player {
             state: Arc::clone(&self.state),
             volume: self.volume.attach(),
-            fade_return: parameter(1.0).1,
+            fade_return: self.fade_return.attach(),
             scratch: [0.0; CHANNELS * BLOCK_FRAMES],
         }
     }
 
+    pub(crate) fn target(&self) -> TargetId {
+        self.state.target
+    }
+
+    /// Plays the song from where it is. In the middle of a song it comes in over 5 ms, so it doesn't
+    /// click. The first sound of a song stays as sharp as it is in the file.
     pub fn play(&self) {
-        self.state.play.store(true, Ordering::Relaxed);
+        self.state.play.fetch_or(PLAYS, Ordering::Relaxed);
     }
 
     pub fn pause(&self) {
-        self.state.play.store(false, Ordering::Relaxed);
+        self.state.clear_play();
         self.cancel_fade();
     }
 
@@ -131,7 +176,7 @@ impl PlayerHandle {
     pub fn stop(&self) {
         // First, so a block that finds `play` cleared finds the stop too, and ramps.
         self.state.stops.fetch_add(1, Ordering::Relaxed);
-        self.state.play.store(false, Ordering::Release);
+        self.state.clear_play();
         self.state.fade_request.store(0, Ordering::Relaxed);
     }
 
@@ -145,7 +190,8 @@ impl PlayerHandle {
     /// Whether the player is set to play: false after `pause`, `stop` or `close`, and once the song
     /// has ended.
     pub fn is_playing(&self) -> bool {
-        self.state.play.load(Ordering::Relaxed) && !self.state.closing.load(Ordering::Relaxed)
+        self.state.play.load(Ordering::Acquire) & PLAYS != 0
+            && !self.state.closing.load(Ordering::Relaxed)
     }
 
     /// Ramps what plays to silence over 5 ms in the next block, also during a fade-out. The player
@@ -168,16 +214,23 @@ impl PlayerHandle {
     }
 
     /// Fades the song out over `length`, then pauses. The gain falls with the square of the
-    /// time left, so most of the drop comes early. Does nothing while paused or fading, and a
-    /// pause drops a fade that runs or is asked for, even when the play that follows comes in
-    /// the same block: the song then plays on like after `cancel_fade`. After a stop and a play it
-    /// starts once the song is back at its start and plays.
+    /// time left, so most of the drop comes early. Does nothing while fading, and a paused
+    /// player fades once it plays. A pause drops a fade that runs or is asked for, even when the
+    /// play that follows comes in the same block: the song then plays on like after `cancel_fade`.
+    /// After a stop and a play it starts once the song is back at its start and plays.
     pub fn fade_out(&self, length: Duration) {
-        let frames = (length.as_secs_f64() * f64::from(SAMPLE_RATE)).round();
-        self.state.fade_request.store(
-            frames.clamp(1.0, f64::from(u32::MAX)) as u32,
-            Ordering::Relaxed,
-        );
+        self.state
+            .fade_request
+            .store(frames_in(length).max(1), Ordering::Relaxed);
+    }
+
+    /// Starts a paused player with a `fade_out`: the first block that plays already fades, and comes
+    /// in as softly as after `play`. A song that ended or faded out plays again, so don't call it
+    /// for one.
+    pub fn play_fading_out(&self, length: Duration) {
+        self.fade_out(length);
+        // `Release`, so a block that finds the play finds the fade too.
+        self.state.play.fetch_or(PLAYS, Ordering::Release);
     }
 
     /// How many fade-outs have ended in a pause. Only goes up.
@@ -219,110 +272,107 @@ pub struct Player {
 }
 
 impl Node for Player {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, inputs: &[Block], output: &mut Block) {
+        self.process_events(0, &[], inputs, output);
+    }
+
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        events: &[DueEvent],
+        _inputs: &[Block],
+        output: &mut Block,
+    ) {
+        *output = SILENCE;
         if self.state.closed.load(Ordering::Relaxed) {
-            *output = SILENCE;
             return;
         }
-        let gains = self.volume.next_block();
+        let volumes = self.volume.next_block();
         let Some(mut deck) = self.state.deck.take() else {
-            *output = SILENCE;
             return;
         };
 
-        let before = self.state.consumed_frames.load(Ordering::Relaxed);
         let was_playing = self.state.playing.load(Ordering::Relaxed);
         let closing = self.state.closing.load(Ordering::Relaxed);
-        let asked_to_play = self.state.play.load(Ordering::Acquire);
+        let asked = self.state.play.load(Ordering::Acquire);
+        let asked_to_play = asked & PLAYS != 0;
         let stops = self.state.stops.load(Ordering::Relaxed);
         let stopped = self.state.stops_seen.swap(stops, Ordering::Relaxed) != stops;
         // Both only ramp down what the last block played. A play that comes with a close starts
         // nothing, and one that comes with a stop starts in the next block.
         let ramps_down = closing || stopped;
         let waits = ramps_down || deck.is_rewinding();
-        let mut playing = if ramps_down {
+        let playing = if ramps_down {
             was_playing
         } else {
             asked_to_play && !waits
         };
-        // One that comes with a play that waits is for what plays after it.
-        let fade_request = if asked_to_play && waits {
-            0
-        } else {
+        // Only a block that plays the song takes it: the play of `play_fading_out` may be on its
+        // way, and one that comes with a play that waits is for what plays after it.
+        let fade_request = if playing && !ramps_down {
             self.state.fade_request.swap(0, Ordering::Relaxed)
+        } else {
+            0
         };
         let switches = deck.switches();
-        let frames = if playing {
-            let frames = deck.read(&mut self.scratch);
-            if deck.is_starved() {
-                self.state.underruns.fetch_add(1, Ordering::Relaxed);
-            }
-            frames
-        } else {
-            deck.sync();
-            0
+        let fade = self.next_fade(fade_request, playing, ramps_down);
+        let fade_returns = self.fade_return.next_block();
+
+        let mut run = Run {
+            state: &self.state,
+            deck: &mut deck,
+            scratch: &mut self.scratch,
+            output,
+            volumes,
+            fade_returns,
+            ramps_down,
+            asked,
+            playing,
+            starts: !was_playing,
+            has_played: false,
+            song_over: false,
+            fade,
+            held_gain: 1.0,
         };
-        let (fade, fade_ended) = self.fade_gains(fade_request, playing, ramps_down);
-        let [left, right] = output;
-        let samples = self.scratch.as_chunks::<2>().0;
-        for (index, (gain, fade_gain)) in gains.iter().zip(fade).enumerate() {
-            let [left_sample, right_sample] = if index < frames {
-                samples[index]
-            } else {
-                [0.0; 2]
-            };
-            let ramp_gain = if ramps_down {
-                ramp_down_gain(index)
-            } else {
-                1.0
-            };
-            left[index] = left_sample * gain * fade_gain * ramp_gain;
-            right[index] = right_sample * gain * fade_gain * ramp_gain;
+        run.look_at_a_planned_start();
+        let mut frame = 0;
+        for event in events_for(events, self.state.target) {
+            run.render(frame..event.offset);
+            event.set_has_run(run.take_event(event.action));
+            frame = event.offset;
         }
+        run.render(frame..BLOCK_FRAMES);
         if ramps_down {
-            playing = false;
+            run.deck.sync();
         }
-        if playing || deck.switches() != switches {
+        let Run {
+            playing,
+            has_played,
+            song_over,
+            fade,
+            held_gain,
+            ..
+        } = run;
+
+        let playing = playing && !ramps_down;
+        if playing && held_gain < 1.0 {
+            self.fade_return
+                .ramp_from(held_gain * fade_returns[BLOCK_FRAMES - 1]);
+        }
+        let fade = if ramps_down { Fade::NONE } else { fade };
+        self.state.fade_length.store(fade.length, Ordering::Relaxed);
+        self.state.fade_left.store(fade.left, Ordering::Relaxed);
+        if has_played || deck.switches() != switches {
             self.state.going_back.store(false, Ordering::Relaxed);
         } else if stopped {
             self.state.going_back.store(true, Ordering::Relaxed);
-        }
-
-        let position = deck.position();
-        if playing {
-            // A position that isn't where the frames read lead to is a seek or a load switch.
-            if position != before + frames as u64 {
-                self.state
-                    .run_start_frames
-                    .store(position, Ordering::Relaxed);
-            } else if !was_playing {
-                self.state.run_start_frames.store(before, Ordering::Relaxed);
-            }
-        }
-        let mut song_over = false;
-        if playing && deck.is_finished() {
-            self.state.play.store(false, Ordering::Relaxed);
-            // Playing an empty deck, or a song that already ended, stops without an end. Playing a
-            // song that a seek or a load put at its end ends it, like playing to its end does.
-            let switches = deck.switches();
-            if self.state.switches_at_end.swap(switches, Ordering::Relaxed) != switches {
-                self.state.ended.fetch_add(1, Ordering::Relaxed);
-                song_over = true;
-            }
-            playing = false;
-        }
-        if playing && fade_ended {
-            self.state.play.store(false, Ordering::Relaxed);
-            self.state.faded.fetch_add(1, Ordering::Relaxed);
-            song_over = true;
-            playing = false;
         }
         if song_over || playing {
             self.state.song_over.store(song_over, Ordering::Relaxed);
         }
         self.state
             .consumed_frames
-            .store(position, Ordering::Relaxed);
+            .store(deck.position(), Ordering::Relaxed);
         self.state.playing.store(playing, Ordering::Release);
         self.state.deck.store(Some(deck));
         if closing {
@@ -332,71 +382,284 @@ impl Node for Player {
 }
 
 impl Player {
-    /// The fade-out's gain for each frame of the block, and whether the fade ended in it. A fade
-    /// asked for while the player is paused or already fading is dropped, and so is one that
-    /// runs when a pause came in since the last block. In a block that ramps down it goes on to
-    /// the end of the block, because the gain mustn't go up on the way to silence.
-    fn fade_gains(
-        &mut self,
-        request: u32,
-        playing: bool,
-        ramps_down: bool,
-    ) -> ([f32; BLOCK_FRAMES], bool) {
+    /// The fade-out that the next block starts with. A fade asked for while the player is already
+    /// fading is dropped, and so is one that runs when a pause came in since the last block. In a
+    /// block that ramps down it goes on to the end of the block, because the gain mustn't go up on
+    /// the way to silence.
+    fn next_fade(&mut self, request: u32, playing: bool, ramps_down: bool) -> Fade {
         let pauses = self.state.pauses.load(Ordering::Relaxed);
         let paused =
             self.state.pauses_seen.swap(pauses, Ordering::Relaxed) != pauses && !ramps_down;
-        let mut length = self.state.fade_length.load(Ordering::Relaxed);
-        let mut left = self.state.fade_left.load(Ordering::Relaxed);
+        let mut fade = Fade {
+            length: self.state.fade_length.load(Ordering::Relaxed),
+            left: self.state.fade_left.load(Ordering::Relaxed),
+        };
         if !playing || paused {
-            if playing && length > 0 {
-                self.fade_return.ramp_from(fade_gain(left, length));
+            if playing && fade.runs() {
+                self.fade_return.ramp_from(fade.gain());
             }
-            length = 0;
+            fade = Fade::NONE;
         }
-        if playing && length == 0 && request > 0 {
-            length = request;
-            left = request;
+        if playing && !fade.runs() && request > 0 {
+            fade = Fade::over(request);
         }
-        let mut gains = self.fade_return.next_block();
-        let mut ended = false;
-        if length > 0 {
-            for gain in &mut gains {
-                left = left.saturating_sub(1);
-                *gain *= fade_gain(left, length);
-            }
-            if left == 0 {
-                ended = true;
-                length = 0;
-            }
-        }
-        if ramps_down {
-            length = 0;
-        }
-        self.state.fade_length.store(length, Ordering::Relaxed);
-        self.state.fade_left.store(left, Ordering::Relaxed);
-        (gains, ended)
+        fade
     }
 }
 
-/// The gain of a fade-out of `length` frames with `left` of them to go.
-fn fade_gain(left: u32, length: u32) -> f32 {
-    let share_left = left as f32 / length as f32;
-    share_left * share_left
+/// A block of a player while it renders, in runs of frames from one planned event to the next.
+struct Run<'a> {
+    state: &'a PlayerState,
+    deck: &'a mut DeckOutput,
+    scratch: &'a mut [f32; CHANNELS * BLOCK_FRAMES],
+    /// Silent where nothing has been played.
+    output: &'a mut Block,
+    volumes: [f32; BLOCK_FRAMES],
+    fade_returns: [f32; BLOCK_FRAMES],
+    ramps_down: bool,
+    /// What `state.play` was when the block started, and what the node has made of it since.
+    asked: u64,
+    playing: bool,
+    /// The next frame that plays is the first one after a rest.
+    starts: bool,
+    has_played: bool,
+    song_over: bool,
+    fade: Fade,
+    /// The gain that a planned start stopped a fade-out at. The way back starts in the next block.
+    held_gain: f32,
+}
+
+impl Run<'_> {
+    /// Plays `frames` of the block, or nothing when the player rests.
+    fn render(&mut self, frames: Range<usize>) {
+        if frames.is_empty() {
+            return;
+        }
+        if !self.playing {
+            self.deck.sync();
+            self.starts = true;
+            return;
+        }
+        let before = self.deck.position();
+        // The middle of a song would click, and its first sound stays as it is in the file. That
+        // also ends a fade-in left over from a switch right before the rest.
+        if self.starts {
+            self.deck.set_fade_in(before > 0);
+        }
+        let samples = &mut self.scratch[..CHANNELS * frames.len()];
+        let read = if self.ramps_down {
+            self.deck.read_out(samples)
+        } else {
+            self.deck.read(samples)
+        };
+        if self.deck.is_starved() {
+            self.state.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        self.mix(frames, read);
+        if self.ramps_down {
+            return;
+        }
+
+        self.has_played = true;
+        // A position that isn't where the frames read lead to is a seek or a load switch.
+        let position = self.deck.position();
+        let run_start = if position != before + read as u64 {
+            Some(position)
+        } else {
+            self.starts.then_some(before)
+        };
+        if let Some(run_start) = run_start {
+            self.state
+                .run_start_frames
+                .store(run_start, Ordering::Relaxed);
+        }
+        if self.deck.is_finished() {
+            // Playing an empty deck, or a song that already ended, stops without an end. Playing a
+            // song that a seek or a load put at its end ends it, like playing to its end does.
+            let switches = self.deck.switches();
+            if self.state.switches_at_end.swap(switches, Ordering::Relaxed) != switches {
+                self.state.ended.fetch_add(1, Ordering::Relaxed);
+                self.song_over = true;
+            }
+            self.rest();
+        } else if self.fade.runs() && self.fade.left == 0 {
+            self.end_fade();
+        }
+        self.starts = !self.playing;
+    }
+
+    /// Puts the `read` first frames of the scratch buffer into `frames` of the block. The gains move
+    /// on over all of them.
+    fn mix(&mut self, frames: Range<usize>, read: usize) {
+        let [left, right] = &mut *self.output;
+        let samples = self.scratch.as_chunks::<CHANNELS>().0;
+        for (index, frame) in frames.enumerate() {
+            let fade_gain = self.fade_returns[frame] * self.held_gain * self.fade.next_gain();
+            if index >= read {
+                continue;
+            }
+            let ramp_gain = if self.ramps_down {
+                ramp_down_gain(frame)
+            } else {
+                1.0
+            };
+            let [left_sample, right_sample] = samples[index];
+            left[frame] = left_sample * self.volumes[frame] * fade_gain * ramp_gain;
+            right[frame] = right_sample * self.volumes[frame] * fade_gain * ramp_gain;
+        }
+    }
+
+    /// Runs a planned event in the next frame. False when it can't run now.
+    fn take_event(&mut self, action: Action) -> bool {
+        match action {
+            Action::Play => self.start(),
+            Action::Stop { fade_frames } => {
+                self.stop(fade_frames);
+                true
+            }
+            Action::Ramp { .. } => unreachable!("the scheduler gives a player no ramps"),
+        }
+    }
+
+    /// Does a planned start whose song was still on its way, or drops it when the user has paused
+    /// or stopped the player since.
+    fn look_at_a_planned_start(&mut self) {
+        let planned_start = self.state.planned_start.load(Ordering::Relaxed);
+        if planned_start == 0 || self.ramps_down {
+            return;
+        }
+        if planned_start == self.asked | PLAYS {
+            self.start();
+        } else {
+            self.state.planned_start.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Plays the song from the next frame on, unless it plays already. False when it has to wait for
+    /// its song, or has none.
+    fn start(&mut self) -> bool {
+        self.state.planned_start.store(0, Ordering::Relaxed);
+        if self.playing && !self.ramps_down && !self.fade.runs() {
+            return true;
+        }
+        // A song that fades out goes on when it seeks, but not when the next one waits for its end.
+        let waits =
+            self.ramps_down || self.deck.is_loading() || !self.playing && self.deck.is_on_its_way();
+        if waits {
+            self.state
+                .planned_start
+                .store(self.asked | PLAYS, Ordering::Relaxed);
+            return false;
+        }
+        if self.playing {
+            self.held_gain *= self.fade.gain();
+            self.fade = Fade::NONE;
+            return true;
+        }
+        let has_ended = self.deck.is_finished()
+            && self.deck.switches() == self.state.switches_at_end.load(Ordering::Relaxed);
+        if !self.deck.has_song() || has_ended {
+            return false;
+        }
+        self.asked = self.state.set_plays(self.asked, true);
+        self.playing = true;
+        self.song_over = false;
+        true
+    }
+
+    /// Ends the song with a fade-out that starts in the next frame, or right before that frame. A
+    /// fade-out that is over sooner goes on.
+    fn stop(&mut self, fade_frames: u32) {
+        self.state.planned_start.store(0, Ordering::Relaxed);
+        if !self.playing || self.ramps_down {
+            return;
+        }
+        if fade_frames == 0 {
+            self.end_fade();
+        } else if !self.fade.runs() {
+            self.fade = Fade::over(fade_frames);
+        } else if fade_frames < self.fade.left {
+            self.fade = self.fade.shortened_to(fade_frames);
+        }
+    }
+
+    fn end_fade(&mut self) {
+        self.state.faded.fetch_add(1, Ordering::Relaxed);
+        self.song_over = true;
+        self.rest();
+    }
+
+    fn rest(&mut self) {
+        self.asked = self.state.set_plays(self.asked, false);
+        self.playing = false;
+        self.fade = Fade::NONE;
+    }
+}
+
+/// A fade-out: its length and the frames left of it.
+#[derive(Clone, Copy)]
+struct Fade {
+    length: u32,
+    left: u32,
+}
+
+impl Fade {
+    const NONE: Self = Self { length: 0, left: 0 };
+
+    fn over(frames: u32) -> Self {
+        Self {
+            length: frames,
+            left: frames,
+        }
+    }
+
+    fn runs(self) -> bool {
+        self.length > 0
+    }
+
+    /// The last part of a longer fade, which goes on from the same gain and ends in `frames`, less
+    /// than there are left.
+    fn shortened_to(self, frames: u32) -> Self {
+        let length = u64::from(self.length) * u64::from(frames);
+        Self {
+            length: length.div_ceil(u64::from(self.left)) as u32,
+            left: frames,
+        }
+    }
+
+    /// The gain falls with the square of the time left.
+    fn gain(self) -> f32 {
+        let share_left = self.left as f32 / self.length as f32;
+        share_left * share_left
+    }
+
+    /// The gain of the next frame, 1.0 when none runs.
+    fn next_gain(&mut self) -> f32 {
+        if !self.runs() {
+            return 1.0;
+        }
+        self.left = self.left.saturating_sub(1);
+        self.gain()
+    }
 }
 
 /// The gain of the frame `index` frames into the block in which a player stops or closes.
-fn ramp_down_gain(index: usize) -> f32 {
+pub(crate) fn ramp_down_gain(index: usize) -> f32 {
     (RAMP_DOWN_FRAMES - 1).saturating_sub(index) as f32 / RAMP_DOWN_FRAMES as f32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::uncollected;
     use crate::graph::{Graph, GraphBuilder, swap_channel};
+    use crate::scheduler::timeline;
     use crate::test_decks::{
         new_deck, ramp_block, ramp_sample, ramp_song, render_until_event, render_until_loaded,
+        soft_start_gain, write_song,
     };
-    use std::path::Path;
+    use crate::xruns::XrunCounters;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use streamline_media::{Deck, DeckEvent, SeekMode};
 
@@ -451,7 +714,86 @@ mod tests {
 
         player.play();
         graph.render();
-        assert_eq!(*graph.output(), ramp_block(512));
+        assert_eq!(*graph.output(), soft_block(512));
+        graph.render();
+        assert_eq!(*graph.output(), ramp_block(768));
+    }
+
+    /// Half scale, with a peak in every 256th frame.
+    fn tone_song(directory: &Path) -> PathBuf {
+        let path = directory.join("tone.wav");
+        write_song(&path, 0..6_000, |frame| {
+            let phase = f64::from(frame) / 256.0 * std::f64::consts::TAU;
+            let sample = (16_384.0 * phase.cos()).round() as i16;
+            [sample, -sample]
+        });
+        path
+    }
+
+    /// The left channel of the next `blocks` blocks.
+    fn left_of(graph: &mut Graph, blocks: usize) -> Vec<f32> {
+        let mut samples = Vec::new();
+        for _ in 0..blocks {
+            graph.render();
+            let [left, right] = graph.output();
+            assert!(left.iter().zip(right).all(|(left, right)| *left == -right));
+            samples.extend_from_slice(left);
+        }
+        samples
+    }
+
+    /// The block at `first_frame` of a ramp song that goes on there after a rest.
+    fn soft_block(first_frame: usize) -> Block {
+        let mut block = ramp_block(first_frame as u64);
+        for channel in &mut block {
+            for (index, sample) in channel.iter_mut().enumerate() {
+                *sample *= soft_start_gain(index);
+            }
+        }
+        block
+    }
+
+    fn assert_close(actual: &[f32], expected: impl Fn(usize) -> f32) {
+        for (index, sample) in actual.iter().enumerate() {
+            let expected = expected(index);
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "frame {index}: {sample} is not {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tone_that_was_paused_at_its_peak_comes_in_over_5_ms_without_a_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = tone_song(directory.path());
+        let (_deck, unpaused, mut graph) = loaded(&song);
+        unpaused.play();
+        let tone = left_of(&mut graph, 5);
+        let largest_step = |samples: &[f32]| {
+            let steps = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+            steps.fold(0.0, f32::max)
+        };
+
+        let (_deck, player, mut graph) = loaded(&song);
+        player.play();
+        assert_eq!(left_of(&mut graph, 2), tone[..2 * BLOCK_FRAMES]);
+        player.pause();
+        let mut samples = left_of(&mut graph, 1);
+        player.play();
+        samples.extend(left_of(&mut graph, 3));
+
+        let after_play = &samples[BLOCK_FRAMES..];
+        assert_eq!(tone[2 * BLOCK_FRAMES], 0.5);
+        // From the silence of the pause into the song.
+        let step = largest_step(&samples[BLOCK_FRAMES - 1..]);
+        assert!(step < 1.1 * largest_step(&tone), "a step of {step}");
+        assert_close(after_play, |index| {
+            tone[2 * BLOCK_FRAMES + index] * soft_start_gain(index)
+        });
+        assert_eq!(after_play[240..], tone[2 * BLOCK_FRAMES + 240..]);
+        assert_eq!(player.position(), unpaused.position());
+        assert_eq!(player.underruns(), 0);
     }
 
     #[test]
@@ -554,7 +896,7 @@ mod tests {
         let event = deck.events().recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
@@ -585,10 +927,9 @@ mod tests {
         player.play();
         render(&mut graph, 3);
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
-        sender.collect();
 
         graph.render();
         assert_eq!(*graph.output(), ramp_block(3 * BLOCK_FRAMES as u64));
@@ -672,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_fade_the_song_plays_on_at_full_volume() {
+    fn after_a_fade_the_song_plays_on_softly_at_full_volume() {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
         player.play();
@@ -683,7 +1024,7 @@ mod tests {
         player.play();
         graph.render();
 
-        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
+        assert_eq!(*graph.output(), soft_block(BLOCK_FRAMES));
     }
 
     #[test]
@@ -697,7 +1038,7 @@ mod tests {
         ));
         graph.render();
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         receiver.swap_in(&mut graph);
         graph.render();
@@ -719,7 +1060,7 @@ mod tests {
         player.play();
         graph.render();
 
-        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
+        assert_eq!(*graph.output(), soft_block(BLOCK_FRAMES));
         assert_eq!(player.faded(), 0);
     }
 
@@ -756,6 +1097,29 @@ mod tests {
     }
 
     #[test]
+    fn the_way_back_from_a_cancelled_fade_goes_on_where_it_was_in_a_new_graph() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, old_graph) = loaded(&ramp_song(directory.path(), 6_000));
+        let mut graph = Box::new(old_graph);
+        player.play();
+        player.fade_out(Duration::from_secs_f64(
+            4.0 * BLOCK_FRAMES as f64 / f64::from(crate::SAMPLE_RATE),
+        ));
+        render(&mut graph, 2);
+        player.cancel_fade();
+        graph.render();
+
+        let (mut sender, mut receiver) = swap_channel(uncollected());
+        sender.send(player_graph(&player));
+        receiver.swap_in(&mut graph);
+        graph.render();
+
+        let gain = 0.25 + 0.75 * (BLOCK_FRAMES + 1) as f32 / 480.0;
+        let expected = ramp_sample(3 * BLOCK_FRAMES as u64) * gain;
+        assert!((graph.output()[0][0] - expected).abs() < 1e-5);
+    }
+
+    #[test]
     fn a_pause_and_a_play_inside_one_block_drop_the_fade_that_runs() {
         assert_the_gain_ramps_back(|player| {
             player.pause();
@@ -778,18 +1142,86 @@ mod tests {
         assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
     }
 
+    /// Renders a fade of 4 blocks and checks that it starts at `frame` of the song, times `gain`.
+    fn assert_fades_from(graph: &mut Graph, frame: u64, gain: impl Fn(usize) -> f32) {
+        for block in 0..4 {
+            graph.render();
+            for (index, sample) in graph.output()[0].iter().enumerate() {
+                let faded = block * BLOCK_FRAMES + index;
+                let expected = ramp_sample(frame + faded as u64)
+                    * gain(faded)
+                    * expected_fade_gain(faded, 4 * BLOCK_FRAMES);
+                assert!((sample - expected).abs() < 1e-6, "frame {faded}: {sample}");
+            }
+        }
+    }
+
+    fn four_blocks() -> Duration {
+        Duration::from_secs_f64(4.0 * BLOCK_FRAMES as f64 / f64::from(crate::SAMPLE_RATE))
+    }
+
     #[test]
-    fn a_fade_out_while_paused_does_nothing() {
+    fn a_fade_out_starts_a_paused_player_softly_where_it_is_and_pauses_it_again() {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        render(&mut graph, 2);
+        player.pause();
+        player.set_volume(0.5);
+        render(&mut graph, 3);
+        assert_eq!(*graph.output(), SILENCE);
 
-        player.fade_out(Duration::from_millis(1));
+        player.play_fading_out(four_blocks());
+
+        assert!(player.is_playing());
+        assert_fades_from(&mut graph, 2 * BLOCK_FRAMES as u64, |index| {
+            0.5 * soft_start_gain(index)
+        });
+        assert!(!player.is_playing());
+        assert_eq!((player.faded(), player.ended()), (1, 0));
         graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+    }
+
+    #[test]
+    fn a_fade_out_right_after_a_pause_goes_on_from_there_without_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
         player.play();
         render(&mut graph, 2);
 
-        assert_eq!(*graph.output(), ramp_block(BLOCK_FRAMES as u64));
-        assert!(player.is_playing());
+        player.pause();
+        player.play_fading_out(four_blocks());
+
+        assert_fades_from(&mut graph, 2 * BLOCK_FRAMES as u64, |_| 1.0);
+        assert_eq!(player.faded(), 1);
+    }
+
+    #[test]
+    fn a_fade_out_after_a_seek_of_a_paused_player_fades_from_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 2 * 48_000));
+        deck.seek(Duration::from_secs(1), SeekMode::Exact);
+        let event = render_until_event(&deck, &mut graph);
+        assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+
+        player.play_fading_out(four_blocks());
+
+        assert_fades_from(&mut graph, 48_000, soft_start_gain);
+    }
+
+    /// The node can run between the two stores of `play_fading_out`.
+    #[test]
+    fn a_block_between_the_fade_and_the_play_keeps_the_fade_for_the_play() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+
+        player.fade_out(four_blocks());
+        graph.render();
+        assert_eq!(*graph.output(), SILENCE);
+        player.play();
+
+        assert_fades_from(&mut graph, 0, |_| 1.0);
     }
 
     #[test]
@@ -935,7 +1367,7 @@ mod tests {
         player.play();
         graph.render();
 
-        let (mut sender, mut receiver) = swap_channel();
+        let (mut sender, mut receiver) = swap_channel(uncollected());
         sender.send(player_graph(&player));
         player.close();
         receiver.swap_in(&mut graph);
@@ -1003,7 +1435,7 @@ mod tests {
             assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
         }
         graph.render();
-        assert_eq!(*graph.output(), ramp_block(2 * BLOCK_FRAMES as u64));
+        assert_eq!(*graph.output(), soft_block(2 * BLOCK_FRAMES));
         assert_eq!(player.faded(), 0);
     }
 
@@ -1082,6 +1514,23 @@ mod tests {
     }
 
     #[test]
+    fn a_play_after_a_stop_of_a_paused_song_that_fades_out_is_at_full_volume() {
+        let directory = tempfile::tempdir().unwrap();
+        let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play_fading_out(Duration::from_secs(1));
+        graph.render();
+
+        player.stop();
+        deck.rewind_song(1);
+        graph.render();
+        player.play();
+
+        render_until_sound(&mut graph);
+        assert_plays_from_the_start(&graph, |_| 1.0);
+        assert_eq!(player.faded(), 0);
+    }
+
+    #[test]
     fn stopping_a_paused_player_is_silent_and_it_plays_again() {
         let directory = tempfile::tempdir().unwrap();
         let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
@@ -1131,12 +1580,49 @@ mod tests {
     }
 
     #[test]
+    fn a_planned_stop_and_start_in_one_block_are_a_new_run_of_a_song_that_is_not_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 4_000));
+        let (mut scheduler, mut timeline) = timeline(&XrunCounters::default());
+        player.play();
+        scheduler.stop_at(&player, 300, Duration::ZERO).unwrap();
+        scheduler.play_at(&player, 400).unwrap();
+
+        timeline.render(&mut graph);
+        timeline.render(&mut graph);
+
+        assert!(player.is_playing());
+        assert!(!player.state.song_over.load(Ordering::Relaxed));
+        assert_eq!(player.state.run_start_frames.load(Ordering::Relaxed), 300);
+        assert_eq!(player.state.consumed_frames.load(Ordering::Relaxed), 412);
+    }
+
+    /// The node sets whether to play in a block in which it starts a planned song, and the button can
+    /// come in between.
+    #[test]
+    fn a_pause_that_comes_in_while_the_node_starts_a_song_goes_first() {
+        let (_deck, output) = new_deck();
+        let player = PlayerHandle::new(output);
+        for button in [PlayerHandle::pause, PlayerHandle::stop] {
+            let seen = player.state.play.load(Ordering::Relaxed);
+            button(&player);
+            player.state.set_plays(seen, true);
+            assert!(!player.is_playing());
+
+            let seen = player.state.play.load(Ordering::Relaxed);
+            player.play();
+            player.state.set_plays(seen, true);
+            assert!(player.is_playing());
+        }
+    }
+
+    #[test]
     fn the_deck_slot_is_lock_free() {
         assert!(AtomicCell::<Option<Box<DeckOutput>>>::is_lock_free());
     }
 
     #[test]
-    fn a_seek_while_paused_still_lands() {
+    fn a_seek_while_paused_lands_and_the_song_comes_in_softly_from_there() {
         let directory = tempfile::tempdir().unwrap();
         let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 2 * 48_000));
 
@@ -1146,7 +1632,90 @@ mod tests {
         assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
         player.play();
         graph.render();
-        assert_eq!(*graph.output(), ramp_block(48_000));
+        assert_eq!(*graph.output(), soft_block(48_000));
+        assert_eq!(
+            player.position(),
+            Duration::from_secs_f64(48_256.0 / 48_000.0)
+        );
+    }
+
+    #[test]
+    fn a_song_that_was_moved_back_to_its_very_start_while_paused_starts_as_it_is_in_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        for fades_out in [false, true] {
+            let (deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+            player.play();
+            render(&mut graph, 2);
+            player.pause();
+            deck.seek(Duration::ZERO, SeekMode::Exact);
+            let event = render_until_event(&deck, &mut graph);
+            assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+
+            if fades_out {
+                player.play_fading_out(four_blocks());
+                assert_fades_from(&mut graph, 0, |_| 1.0);
+            } else {
+                player.play();
+                graph.render();
+                assert_eq!(*graph.output(), ramp_block(0));
+            }
+        }
+    }
+
+    /// Half scale in every frame, so each step in what plays is one of the gain.
+    fn level_song(directory: &Path) -> PathBuf {
+        let path = directory.join("level.wav");
+        write_song(&path, 0..2 * SAMPLE_RATE, |_| [16_384, -16_384]);
+        path
+    }
+
+    #[test]
+    fn a_play_right_after_a_seek_of_a_paused_song_makes_no_step_whenever_the_audio_is_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_song(directory.path());
+        for blocks_before_play in 0..4 {
+            let (deck, player, mut graph) = loaded(&song);
+            player.play();
+            render(&mut graph, 2);
+            player.pause();
+            let mut samples = left_of(&mut graph, 1);
+
+            deck.seek(Duration::from_secs(1), SeekMode::Exact);
+            samples.extend(left_of(&mut graph, blocks_before_play));
+            player.play();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // Well into the audio at the new position.
+            while player.position() < Duration::from_millis(1_020) {
+                samples.extend(left_of(&mut graph, 1));
+                assert!(Instant::now() < deadline, "the seek was never taken");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            assert_eq!(*samples.last().unwrap(), 0.5);
+            for (index, pair) in samples.windows(2).enumerate() {
+                let step = (pair[1] - pair[0]).abs();
+                assert!(step < 0.5 * 1.1 / 240.0, "a step of {step} at {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_soft_start_leaves_a_fader_that_moves_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&level_song(directory.path()));
+        player.play();
+        graph.render();
+        player.pause();
+        graph.render();
+
+        player.play();
+        player.set_volume(0.5);
+        let samples = left_of(&mut graph, 3);
+
+        assert_close(&samples, |index| {
+            let volume = (1.0 - 0.5 * (index + 1) as f32 / 480.0).max(0.5);
+            0.5 * volume * soft_start_gain(index)
+        });
     }
 
     #[test]

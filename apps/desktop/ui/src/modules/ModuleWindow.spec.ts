@@ -10,13 +10,16 @@ import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { PageSettings } from '../windows/window-settings';
 import ModuleWindow from './ModuleWindow.svelte';
 
-const { moduleLoadAgain, storeAck, storeSubscribe } = vi.hoisted(() => ({
+const { moduleLoadAgain, moduleOpening, storeAck, storeSubscribe } = vi.hoisted(() => ({
 	moduleLoadAgain: vi.fn(),
+	moduleOpening: vi.fn(),
 	storeAck: vi.fn(),
 	storeSubscribe: vi.fn()
 }));
 
-vi.mock('../lib/bindings', () => ({ commands: { moduleLoadAgain, storeAck, storeSubscribe } }));
+vi.mock('../lib/bindings', () => ({
+	commands: { moduleLoadAgain, moduleOpening, storeAck, storeSubscribe }
+}));
 
 const MODULE_ID = 'com.alice.jingles';
 
@@ -44,7 +47,8 @@ async function renderWindow(first: Partial<ModuleState> = {}, settings?: PageSet
 			messages: [{ kind: 'snapshot', epoch: 1, seq: 0, entries: [{ ...entry, state: full }] }],
 			live: []
 		} as unknown as StoreUpdate);
-		await tick();
+		// The frame opens once the host knows of it.
+		for (let i = 0; i < 10; i++) await tick();
 	};
 	await becomes(first);
 	const { container } = render(ModuleWindow, {
@@ -58,6 +62,7 @@ async function renderWindow(first: Partial<ModuleState> = {}, settings?: PageSet
 		},
 		context: new Map([[METER_CANVAS, new MeterCanvas()]])
 	});
+	for (let i = 0; i < 10; i++) await tick();
 	return { container, becomes };
 }
 
@@ -70,6 +75,7 @@ describe('ModuleWindow', () => {
 		mockIPC(() => undefined);
 		mockConvertFileSrc('linux');
 		moduleLoadAgain.mockReset().mockResolvedValue(null);
+		moduleOpening.mockReset().mockResolvedValue(null);
 		storeAck.mockReset().mockResolvedValue(null);
 		storeSubscribe.mockReset().mockResolvedValue(null);
 	});
@@ -205,6 +211,11 @@ describe('ModuleWindow', () => {
 
 	it.each<[StopReason, string]>([
 		['hung', 'This module stopped responding, so it was stopped.'],
+		['flooded', 'This module asked for more than Streamline can handle, so it was stopped.'],
+		[
+			'suspected',
+			"One of your modules made Streamline hang or used too much memory. It isn't clear which one, so this one was stopped too."
+		],
 		[
 			'changed',
 			"The file of this module isn't the one that was installed, so the module wasn't started."

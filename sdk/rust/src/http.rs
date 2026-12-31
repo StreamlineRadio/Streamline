@@ -92,11 +92,13 @@ impl Request {
             return Err(io::Error::new(ErrorKind::InvalidInput, reason));
         }
         let host::Response {
+            url,
             status,
             headers,
             body,
         } = host::send(&self.sent).map_err(error)?;
         Ok(Response {
+            url,
             status,
             headers,
             body,
@@ -107,12 +109,22 @@ impl Request {
 /// The answer of a server. Read it like a file, with [`Read`], or all at once with
 /// [`text`](Response::text). Dropping it closes the connection.
 pub struct Response {
+    url: String,
     status: u16,
     headers: Vec<host::Header>,
     body: host::Body,
 }
 
 impl Response {
+    /// Where the answer came from: the last address when it was redirected, and otherwise the one that
+    /// you asked for. It is written out in full, such as `https://example.org/` for
+    /// `https://example.org`, and has no user name and password.
+    ///
+    /// The addresses in a playlist or a page can be relative to this one.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// Such as 200, or 404 for what isn't there.
     pub fn status(&self) -> u16 {
         self.status

@@ -366,6 +366,8 @@ if answer.status() != 201 {
 
 An answer with a status such as 404 is no error. `answer.header("content-type")` gives a header, and `answer.headers()` all of them.
 
+`answer.url()` is the address that the answer came from. After a redirect that is the last one, and otherwise the one that you asked for, written out in full. The addresses in a playlist or a page can be relative to it. It never has a user name or password in it, but a key after the `?` is still there.
+
 You read an answer like a file, so it can also be a stream that never ends. `text()` reads all of it into memory, and a letter that isn't UTF-8 becomes `�`. Read something large in parts:
 
 ```rust
@@ -376,7 +378,10 @@ let length = stream.read(&mut part)?;
 
 - The answer has to start within 30 seconds. Looking up the server, connecting, sending the body and all redirects are in that time. After that every `read` waits 30 seconds at most. `timeout` changes both.
 - Your instance waits for the server, and its other commands, messages and timers wait too. Other plugins go on.
-- The app follows 10 redirects at most, also from HTTPS to HTTP. `Authorization`, `Cookie`, `Proxy-Authorization` and `Host` don't go along to another server or port, or from HTTPS to HTTP. All other headers do, so also a key in a header with a name of its own. After a 303, and after a 301 or 302 of a `POST`, the next request is a `GET` without the body.
+- The app follows 10 redirects at most, also from HTTPS to HTTP. After a 303, and after a 301 or 302 of a `POST`, the next request is a `GET` without the body. After the other ones it is the same request again, with its body.
+- `Authorization`, `Cookie`, `Proxy-Authorization` and `Host` don't go along to another server or port. All other headers do, so also a key in a header with a name of its own.
+- From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range`, `User-Agent` and the conditions go along. Those are `If-Match`, `If-Modified-Since`, `If-None-Match`, `If-Range` and `If-Unmodified-Since`. A user name and password in the address of the redirect aren't sent. A request that would send its body again fails with `PermissionDenied`. When you do want that, send it to the `http://` address yourself.
+- What stayed behind isn't sent after a later redirect either, also not over HTTPS.
 - The app adds `User-Agent`, `Accept` and `Host` when you don't. It always decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
 - A user name and password in the address, as in `https://alice:secret@example.org/`, go to the server as `Authorization`.
 - The app doesn't unpack anything. Only when you ask for it with `Accept-Encoding` can an answer be compressed, and then you unpack it.
@@ -387,15 +392,15 @@ let length = stream.read(&mut part)?;
 
 What goes wrong is a `std::io::Error`. Its text says what it was and with which server, and has nothing else of the address, so you can show it or put it in the log:
 
-| `kind()`           | What it means                                                                                              |
-| ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `InvalidInput`     | The request isn't right, such as an address without `https://`, or it is over a limit.                     |
-| `HostUnreachable`  | There is no server with that name, it refuses the connection, or there is no network.                      |
-| `PermissionDenied` | The certificate of the server isn't right, or it doesn't do HTTPS.                                         |
-| `TimedOut`         | It took too long. After a `read` you can read on.                                                          |
-| `UnexpectedEof`    | The connection broke before the end of the answer.                                                         |
-| `InvalidData`      | The answer isn't HTTP, has too many headers, or has too many redirects or one to something else than HTTP. |
-| `QuotaExceeded`    | Too many files and connections are open, or the open requests have too much in their bodies.               |
+| `kind()`           | What it means                                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `InvalidInput`     | The request isn't right, such as an address without `https://`, or it is over a limit.                           |
+| `HostUnreachable`  | There is no server with that name, it refuses the connection, or there is no network.                            |
+| `PermissionDenied` | The certificate of the server isn't right, it doesn't do HTTPS, or it redirects a request with its body to HTTP. |
+| `TimedOut`         | It took too long. After a `read` you can read on.                                                                |
+| `UnexpectedEof`    | The connection broke before the end of the answer.                                                               |
+| `InvalidData`      | The answer isn't HTTP, has too many headers, or has too many redirects or one to something else than HTTP.       |
+| `QuotaExceeded`    | Too many files and connections are open, or the open requests have too much in their bodies.                     |
 
 A certificate that you made yourself only works when the system of the user trusts it.
 

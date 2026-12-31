@@ -344,11 +344,14 @@ fn request(asked: &str) -> http::Request {
     request
 }
 
-/// The whole answer to such a request, as `{"status": 200, "headers": [["name", "value"]], "text": ""}`.
+/// The whole answer to such a request, as
+/// `{"url": "", "status": 200, "headers": [["name", "value"]], "text": ""}`.
 fn ask(asked: &str) -> io::Result<String> {
     let answer = request(asked).send()?;
-    let (status, headers) = (answer.status(), json!(answer.headers().collect::<Vec<_>>()));
-    Ok(json!({ "status": status, "headers": headers, "text": answer.text()? }).to_string())
+    let headers: Vec<_> = answer.headers().collect();
+    let mut told = json!({ "url": answer.url(), "status": answer.status(), "headers": headers });
+    told["text"] = answer.text()?.into();
+    Ok(told.to_string())
 }
 
 /// Such as `a 2, b 1`.

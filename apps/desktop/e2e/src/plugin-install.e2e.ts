@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -250,5 +250,56 @@ describe('installing a plugin', () => {
 		assert.ok(!done.includes('Open its window'));
 		await press('Close');
 		await dialogIsGone();
+	});
+
+	it('says which folder of the plugin before is in the way, and why, and moves nothing', async (test) => {
+		const ownFolder = path.join(dataDir, 'plugin-data', JINGLES);
+		await mkdir(ownFolder, { recursive: true });
+		await writeFile(path.join(ownFolder, 'stored.txt'), 'stored');
+		await chmod(ownFolder, 0o500);
+		test.after(async () => {
+			await app.ui.resizeWindow(1280, 800);
+			await chmod(ownFolder, 0o700).catch(() => {});
+		});
+		await app.inspect.call('rpc', {
+			command: 'plugin_remove',
+			args: { moduleId: JINGLES, keepsData: false }
+		});
+
+		for (const [width, height] of [
+			[1280, 800],
+			[320, 240]
+		]) {
+			await app.ui.resizeWindow(width, height);
+			await drop('jingles.slplugin');
+			await dialogSays('Installing a plugin is at your own risk.');
+			const [dialog, ...others] = await places();
+			await confirm();
+
+			const refused = await dialogSays('its old folder is still there:');
+
+			assert.ok(refused.includes(ownFolder));
+			assert.ok(refused.includes("Streamline isn't allowed to delete this folder"));
+			assert.ok(!refused.includes('disk'));
+			const [dialogAfter, ...othersAfter] = await places();
+			assert.deepEqual(dialogAfter, dialog);
+			// In a window this low the dialog scrolls, and its text is as high as it is.
+			if (height === 800) assert.deepEqual(othersAfter, others);
+			const isCutOff = await run<boolean>(
+				`return [...document.querySelectorAll('[role="dialog"], [role="dialog"] *')].some(
+					(element) => element.scrollWidth > element.clientWidth && getComputedStyle(element).display !== 'inline'
+				);`
+			);
+			assert.equal(isCutOff, false);
+			await press('Close');
+			await dialogIsGone();
+		}
+
+		await chmod(ownFolder, 0o700);
+		await drop('jingles.slplugin');
+		await dialogSays('Installing a plugin is at your own risk.');
+		await confirm();
+		await dialogSays('The plugin is installed.', COMPILE_TIMEOUT_MS);
+		assert.ok(!(await readdir(path.dirname(ownFolder))).includes(JINGLES));
 	});
 });

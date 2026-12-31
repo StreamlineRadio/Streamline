@@ -6,7 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { appImageToCheck, CleanUser } from './appimage.ts';
 import { packModule } from './module-package.ts';
-import { toneWav } from './tone-wav.ts';
+import { TONE_HZ, toneWav } from './tone-wav.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
@@ -14,7 +14,6 @@ const DRIVER_PORT = 4455;
 const SINK = 'check';
 const RATE = 48_000;
 const RECORDED_SECONDS = 3;
-const TONE_HZ = 440;
 const ALL_MEDIA = 'all-media';
 const COMPILE_TIMEOUT_MS = 60_000;
 const RECORDING_TIMEOUT_MS = 30_000;

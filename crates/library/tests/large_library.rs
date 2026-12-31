@@ -90,19 +90,26 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     }
 
     let search_limit = Duration::from_millis(300);
+    let indexed_search_limit = Duration::from_millis(20);
     let some = timed(
         "search, count and first page, some matches",
-        search_limit,
+        indexed_search_limit,
         || library.page(&query("4242", 0)).unwrap(),
     );
     println!("  ({} matches)", some.total);
     assert!(some.total > 0 && some.total < SIZE);
     let none = timed(
         "search, count and first page, no match",
-        search_limit,
+        indexed_search_limit,
         || library.page(&query("nothing", 0)).unwrap(),
     );
     assert_eq!(none.total, 0);
+    let too_short_for_the_index = timed(
+        "search, count and first page, two characters without a match",
+        search_limit,
+        || library.page(&query("zq", 0)).unwrap(),
+    );
+    assert_eq!(too_short_for_the_index.total, 0);
     let every = timed(
         "search, count and first page, every item",
         search_limit,
@@ -120,6 +127,45 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     }
     timed("undo the sort", sort_limit, || {
         library.undo_sort(ALL_MEDIA).unwrap()
+    });
+
+    let folder = |name: &str| library.create_folder(None, name).unwrap();
+    let (pop, rock) = (folder("Pop"), folder("Rock"));
+    let order = |folder_id: &str| library.entry_ids(folder_id, "", 0, u32::MAX).unwrap();
+    // Moving items writes the place of about every item, as a sort does, so it has the same limit.
+    let change_and_undo = |what: &str, change: &dyn Fn()| {
+        let before = [ALL_MEDIA, &pop, &rock].map(order);
+        timed(what, sort_limit, change);
+        assert_ne!([ALL_MEDIA, &pop, &rock].map(order), before);
+        let undone = timed("  and undo it", sort_limit, || {
+            library.undo_songs().unwrap()
+        });
+        assert_eq!(undone.missing, 0);
+        assert_eq!([ALL_MEDIA, &pop, &rock].map(order), before);
+    };
+    // Every 20th, so no two are next to each other.
+    let some: Vec<i64> = order(ALL_MEDIA).into_iter().step_by(20).collect();
+    assert_eq!(some.len(), 5_000);
+    let send = |from: &str, entry_ids: &[i64], to: &str, line| {
+        library.move_entries(from, entry_ids, to, line).unwrap();
+    };
+    change_and_undo("move 5,000 items within the library", &|| {
+        send(ALL_MEDIA, &some, ALL_MEDIA, i64::from(SIZE / 2));
+    });
+    change_and_undo("add 5,000 items to a folder", &|| {
+        send(ALL_MEDIA, &some, &pop, 0);
+    });
+    send(ALL_MEDIA, &order(ALL_MEDIA)[..10_000], &pop, 0);
+    send(ALL_MEDIA, &order(ALL_MEDIA)[..10_000], &rock, 0);
+    let half: Vec<i64> = order(&pop).into_iter().step_by(2).collect();
+    change_and_undo("move 5,000 items of a folder of 10,000", &|| {
+        send(&pop, &half, &pop, 0);
+    });
+    change_and_undo("move 5,000 items to another folder", &|| {
+        send(&pop, &half, &rock, 5_000);
+    });
+    change_and_undo("remove 5,000 items from a folder", &|| {
+        library.remove_entries(&pop, &half).unwrap();
     });
 
     let last = library.page(&query("", SIZE - 1)).unwrap().items[0].entry_id;
@@ -168,6 +214,7 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
         || {
             library
                 .import(ImportRequest {
+                    by_module: false,
                     target_folder_id: ALL_MEDIA.to_owned(),
                     before_entry_id: Some(top),
                     keep_subfolders: false,
@@ -231,6 +278,11 @@ fn the_largest_changes_of_a_module_stay_within_their_time_limits() {
     });
     let songs: Vec<String> = (0..SIZE).map(|number| format!("s{number}")).collect();
     let entries = library.add_entries(&full, 0, &songs).unwrap();
+    // Each change of a module is checked against the undo of the user.
+    let copy = library.create_folder(None, "Copy").unwrap();
+    library
+        .transfer_entries(&full, &entries, &copy, Spot::Bottom, Transfer::Add)
+        .unwrap();
 
     let batch = &songs[..1_000];
     let added = timed("add 1,000 at the top of 100,000", limit, || {
@@ -241,20 +293,22 @@ fn the_largest_changes_of_a_module_stay_within_their_time_limits() {
     assert_eq!(added.len(), 1_000);
     timed("move 1,000 to the bottom of 100,000", limit, || {
         library
-            .transfer_entries(&full, &added, &full, Spot::Bottom, Transfer::Move)
+            .move_entries_for_module(&full, &added, &full, Spot::Bottom)
             .unwrap()
     });
     let moved = timed("move 1,000 to another folder", limit, || {
         library
-            .transfer_entries(&full, &added, &other, Spot::Bottom, Transfer::Move)
+            .move_entries_for_module(&full, &added, &other, Spot::Bottom)
             .unwrap()
     });
     assert_eq!(moved.len(), 1_000);
     timed("remove 1,000 of 100,000", limit, || {
-        library.remove_entries(&full, &entries[..1_000]).unwrap()
+        library
+            .remove_entries_for_module(&full, &entries[..1_000])
+            .unwrap()
     });
     timed("delete a folder with 99,000", limit, || {
-        library.delete_folder(&full).unwrap()
+        library.delete_folder_for_module(&full).unwrap()
     });
 }
 

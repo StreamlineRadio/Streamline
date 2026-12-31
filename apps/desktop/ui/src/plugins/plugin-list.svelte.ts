@@ -3,15 +3,13 @@ import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bi
 
 type Switch = 'enabled' | 'hidden';
 
-/** The list of plugins while it is open. It outlives its dialog, which makes room for any other. */
+/** What the list of plugins knows while it is open. */
 export class PluginList {
 	/** The names of the files in the plugin folder that are not installed. */
 	files = $state.raw<string[]>([]);
 	/** The modules whose last change was not saved, each with how it did then. */
 	private readonly failed = new SvelteMap<string, string>();
 	private modules: Record<string, ListedModule> = {};
-	/** Where the user was, for when the dialog is back. */
-	readonly place: { scrollTop: number; control?: string } = { scrollTop: 0 };
 	private readonly changes = new SvelteMap<
 		string,
 		{ moduleId: string; which: Switch; value: boolean; isDone: boolean }

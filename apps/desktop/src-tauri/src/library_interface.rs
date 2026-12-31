@@ -22,7 +22,7 @@ use streamline_db::songs::{self, Song};
 use streamline_db::{Connection, folders};
 use streamline_library::{
     ImportError, ImportRequest, Item, LIBRARY_INSTANCE, Library, PAGE_SIZE, PickedPath,
-    SearchQuery, Spot, Transfer, read_page,
+    SearchQuery, Spot, read_page,
 };
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{AppAnswer, AppCommand, CommandError, Modules, Sender};
@@ -315,7 +315,9 @@ impl Desk {
             LibraryCommand::RemoveSongs { songs } => {
                 at_most(MAX_CHANGED, &songs)?;
                 queues.change(sender, move || {
-                    library.remove_from_library(&songs).map_err(refusal)?;
+                    library
+                        .remove_from_library_for_module(&songs)
+                        .map_err(refusal)?;
                     Ok(Value::Null)
                 })
             }
@@ -357,7 +359,9 @@ impl Desk {
             LibraryCommand::DeleteFolder { folder_id } => {
                 let module_id = sender.module_id().to_owned();
                 queues.change(sender, move || {
-                    library.delete_folder(&folder_id).map_err(refusal)?;
+                    library
+                        .delete_folder_for_module(&folder_id)
+                        .map_err(refusal)?;
                     tracing::info!(module = %module_id, folder_id, "a module deleted a folder");
                     Ok(Value::Null)
                 })
@@ -381,7 +385,7 @@ impl Desk {
                 queues.change(sender, move || {
                     let entry_ids: Vec<i64> = entries.into_iter().filter_map(row_id).collect();
                     library
-                        .remove_entries(&folder_id, &entry_ids)
+                        .remove_entries_for_module(&folder_id, &entry_ids)
                         .map_err(refusal)?;
                     Ok(Value::Null)
                 })
@@ -527,12 +531,11 @@ fn move_entries(library: &Library, request: &MoveEntriesRequest) -> Result<Value
     let entry_ids: Vec<Option<i64>> = request.entries.iter().copied().map(row_id).collect();
     let known: Vec<i64> = entry_ids.iter().copied().flatten().collect();
     let moved = library
-        .transfer_entries(
+        .move_entries_for_module(
             &request.from_folder_id,
             &known,
             &request.to_folder_id,
             spot_before(request.before_id),
-            Transfer::Move,
         )
         .map_err(refusal)?;
     let now: HashMap<i64, i64> = moved
@@ -602,6 +605,7 @@ fn import(
 ) -> Result<Option<i64>, CommandError> {
     while !paths.is_empty() {
         let added = library.import(ImportRequest {
+            by_module: true,
             target_folder_id: folder_id.to_owned(),
             before_entry_id: None,
             keep_subfolders: false,
@@ -653,7 +657,7 @@ fn delete(
     permanently: bool,
 ) -> Result<DeleteOutcome, CommandError> {
     let songs = library.items(song_ids).map_err(refusal)?;
-    let report = delete_files(library, decks, &songs, permanently).map_err(refusal)?;
+    let report = delete_files(library, decks, &songs, permanently, true).map_err(refusal)?;
     let unknown = song_ids
         .iter()
         .filter(|song_id| !songs.iter().any(|song| song.id == **song_id))
@@ -716,7 +720,8 @@ mod tests {
     use crate::decks::tests::{Rig, read_with_the_sdk};
 
     const LIBRARIAN: &str = "test:librarian@1";
-    const WAIT: Duration = Duration::from_secs(20);
+    /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
+    const WAIT: Duration = Duration::from_secs(60);
     /// The instances of two plugins of different makers.
     const PLUGIN: &str = "librarian-1";
     const OTHER_PLUGIN: &str = "other-1";
@@ -954,13 +959,15 @@ mod tests {
         }
 
         /// Puts songs in All media with these titles, whose files aren't there. Returns their ids.
+        /// Their paths have no part of the temporary folder: a search looks in the path too, and in
+        /// about 1 of 300,000 runs the random name of that folder has a word like `blue` in it.
         fn seed(&self, titles: impl IntoIterator<Item = String>) -> Vec<String> {
             let songs: Vec<Song> = titles
                 .into_iter()
                 .enumerate()
                 .map(|(number, title)| {
-                    let path = self.music.join(format!("seeded-{number}.mp3"));
-                    song(&spelling(&path), &title)
+                    let path = format!("/not-there/seeded-{number}.mp3");
+                    song(&spelling(Path::new(&path)), &title)
                 })
                 .collect();
             let song_ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
@@ -1030,6 +1037,11 @@ mod tests {
             entries.map(|entry| entry["id"].as_u64().unwrap()).collect()
         }
 
+        fn entry_of(&self, folder_id: &str, path: &str) -> u64 {
+            let place = self.paths_in(folder_id).iter().position(|it| it == path);
+            self.entry_ids(folder_id)[place.unwrap()]
+        }
+
         /// The titles in a list as a Library window shows them.
         fn titles_in(&self, folder_id: &str) -> Vec<String> {
             self.songs_in(folder_id).iter().map(title_of).collect()
@@ -1086,6 +1098,8 @@ mod tests {
             missing: false,
             peaks_key: None,
             analyzed_at: None,
+            analysis_failed_key: None,
+            artwork_key: None,
         }
     }
 
@@ -1179,6 +1193,7 @@ mod tests {
         shop.library.add_entries(&pop, 0, &song_ids[1..]).unwrap();
         let found = |folder_id: &str, text: &str| {
             let page = shop.logic("readList", query(folder_id, text, 0)).unwrap();
+            println!("{text:?} in {folder_id} gives {page}");
             let titles: Vec<String> = titles(&page).into_iter().map(str::to_owned).collect();
             assert_eq!(page["total"], titles.len());
             titles
@@ -1279,7 +1294,7 @@ mod tests {
         let mut shown = shop.wait_until_shown("the folders", |library| {
             library["folders"][0]["children"][0].is_object()
         });
-        for name in ["undoSortFolderId", "undoFolders"] {
+        for name in ["undoSortFolderId", "undoFolders", "undoSongs"] {
             shown.remove(name).expect("it is for the app itself");
         }
         let shown: library::State = read_with_the_sdk(Value::Object(shown));
@@ -1837,6 +1852,107 @@ mod tests {
         assert_eq!(undo(), Value::Null);
     }
 
+    /// Each command that moves or takes songs, first with another song and then with one that the undo
+    /// is for.
+    #[test]
+    fn a_plugin_leaves_the_undo_of_songs_until_it_moves_or_takes_one_of_them() {
+        type Command = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let commands: [Command; 6] = [
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                let request = json!({"fromFolderId": pop, "toFolderId": pop, "entries": entries});
+                ("moveEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(pop, path)];
+                (
+                    "removeEntries",
+                    json!({"folderId": pop, "entries": entries}),
+                )
+            },
+            |shop, _, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let gone = json!({"folderId": ALL_MEDIA, "entries": entries});
+                ("removeEntries", gone)
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("removeSongs", json!({"songs": songs}))
+            },
+            |shop, _, path| {
+                let songs = [shop.song_at(path)];
+                ("deleteFiles", json!({"songs": songs, "permanently": true}))
+            },
+            |shop, pop, path| {
+                let is_other = path.ends_with("other.ogg");
+                let folder_id = if is_other {
+                    shop.make(None, "Other")
+                } else {
+                    pop.to_owned()
+                };
+                ("deleteFolder", json!({"folderId": folder_id}))
+            },
+        ];
+        for command in commands {
+            let shop = Shop::new();
+            let [other, moved, last] = ["other", "moved", "last"]
+                .map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in [&other, &moved, &last] {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = [&other, &moved, &last].map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library
+                .move_entries(&pop, &entries[1..2], &pop, 0)
+                .unwrap();
+            let undo = || shop.state()["undoSongs"].clone();
+
+            for (path, expected) in [(&other, json!("order")), (&moved, Value::Null)] {
+                assert_eq!(undo(), json!("order"));
+                let (name, payload) = command(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(undo(), expected, "{name} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_puts_back_what_the_user_removed_leaves_nothing_to_undo() {
+        type PutBack = fn(&Shop, &str, &str) -> (&'static str, Value);
+        let ways: [PutBack; 2] = [
+            |shop, pop, path| {
+                let request = json!({"folderId": pop, "songs": [shop.song_at(path)]});
+                ("addEntries", json!({"request": request}))
+            },
+            |shop, pop, path| {
+                let entries = [shop.entry_of(ALL_MEDIA, path)];
+                let request =
+                    json!({"fromFolderId": ALL_MEDIA, "entries": entries, "toFolderId": pop});
+                ("moveEntries", json!({"request": request}))
+            },
+        ];
+        for put_back in ways {
+            let shop = Shop::new();
+            let paths = ["one", "two"].map(|name| shop.copy("vorbis.ogg", &format!("{name}.ogg")));
+            for path in &paths {
+                shop.add(&[path]);
+            }
+            let pop = shop.make(None, "Pop");
+            let songs = paths.each_ref().map(|path| shop.song_at(path).unwrap());
+            let entries = shop.library.add_entries(&pop, 0, &songs).unwrap();
+            shop.library.remove_entries(&pop, &entries).unwrap();
+
+            for (path, expected) in [(&paths[1], json!("remove")), (&paths[0], Value::Null)] {
+                let (name, payload) = put_back(&shop, &pop, path);
+                shop.logic(name, payload).unwrap();
+                assert_eq!(shop.state()["undoSongs"], expected, "{name} {path}");
+            }
+            assert!(shop.library.undo_songs().is_err());
+            assert_eq!(shop.paths_in(&pop), [paths[1].clone(), paths[0].clone()]);
+        }
+    }
+
     #[test]
     fn a_plugin_without_control_changes_nothing() {
         let shop = Shop::new();
@@ -2041,6 +2157,77 @@ mod tests {
             assert_eq!(shop.paths_in(ALL_MEDIA), left);
             // Nor does it come back at the next start.
             assert!(pending_imports::list(&shop.connect()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_add_of_a_plugin_makes_way_for_the_user_and_goes_on_also_when_the_plugin_stops() {
+        for stops in [false, true] {
+            let shop = Shop::new();
+            shop.logic("follow", Value::Null).unwrap();
+            let of_the_plugin: Vec<String> = (0..2_000)
+                .map(|number| {
+                    let path = shop.music.join(format!("plugin/{number:04}.mp3"));
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, b"audio").unwrap();
+                    spelling(&path)
+                })
+                .collect();
+            let of_the_user =
+                ["user-1", "user-2"].map(|name| shop.copy("flac.flac", &format!("{name}.flac")));
+            let folder = spelling(&shop.music.join("plugin"));
+            let request = json!({"paths": [folder], "folderId": ALL_MEDIA});
+            let added = shop.logic("addFiles", json!({"request": request})).unwrap();
+            shop.wait_for_imports(|imports| {
+                imports[0]["total"] == 2_000 && imports[0]["done"].as_u64() > Some(0)
+            });
+            let busy = shop.read_gate.deck_busy();
+
+            let import_ids = of_the_user.each_ref().map(|path| {
+                let request = ImportRequest {
+                    by_module: false,
+                    target_folder_id: ALL_MEDIA.to_owned(),
+                    before_entry_id: None,
+                    keep_subfolders: false,
+                    as_folders: false,
+                    folder_line: None,
+                    paths: vec![PickedPath {
+                        path: path.clone(),
+                        choice: None,
+                    }],
+                };
+                shop.library.import(request).unwrap()
+            });
+
+            let shown = shop.wait_until_shown("adds of the user", |library| {
+                library["imports"].as_array().unwrap().len() == 3
+            });
+            let imports = shown["imports"].as_array().unwrap();
+            assert_eq!(imports[0]["id"], import_ids[0]);
+            assert_eq!(imports[1]["id"], import_ids[1]);
+            assert_eq!(imports[2]["id"], added["importId"]);
+            assert!(imports[2]["done"].as_u64() < Some(2_000), "{imports:?}");
+            if stops {
+                shop.modules.stop(PLUGIN);
+            }
+            drop(busy);
+            shop.wait_until_added();
+
+            let connection = shop.connect();
+            let mut paths: Vec<String> = folder_entries::list(&connection, ALL_MEDIA, 0, 3_000)
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    songs::get(&connection, &entry.song_id)
+                        .unwrap()
+                        .unwrap()
+                        .path
+                })
+                .collect();
+            let user_at = |path: &String| paths.iter().position(|it| it == path).unwrap();
+            assert!(user_at(&of_the_user[0]) < user_at(&of_the_user[1]));
+            paths.retain(|path| !of_the_user.contains(path));
+            assert_eq!(paths, of_the_plugin);
         }
     }
 

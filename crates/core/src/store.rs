@@ -189,6 +189,27 @@ impl Store {
         interface: &str,
         changes: Map<String, Value>,
     ) -> Result<(), PublishError> {
+        self.put(instance, interface, changes, false)
+    }
+
+    /// Publishes a new entry in place of the one that is there. Subscribers get both at once, so
+    /// the entry never seems gone.
+    pub fn replace(
+        &self,
+        instance: &str,
+        interface: &str,
+        state: Map<String, Value>,
+    ) -> Result<(), PublishError> {
+        self.put(instance, interface, state, true)
+    }
+
+    fn put(
+        &self,
+        instance: &str,
+        interface: &str,
+        changes: Map<String, Value>,
+        replaces: bool,
+    ) -> Result<(), PublishError> {
         let mut inner = self.lock();
         let schema = inner
             .schemas
@@ -218,20 +239,23 @@ impl Store {
         }
 
         let key = (instance.to_owned(), interface.to_owned());
+        let removed = replaces
+            .then(|| inner.take_out(self.epoch, instance, interface))
+            .flatten();
         let created = !inner.entries.contains_key(&key);
         let entry = inner.entries.entry(key).or_default();
         entry.extend(live.iter().cloned());
         entry.extend(sequenced.clone());
         // Before the live values: a subscriber drops those of an entry it doesn't know yet.
-        if created || !sequenced.is_empty() {
-            inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Patch {
-                epoch: self.epoch,
-                seq,
-                instance: instance.to_owned(),
-                interface: interface.to_owned(),
-                changes: sequenced,
-            });
-        }
+        let patch = (created || !sequenced.is_empty()).then(|| StoreMessage::Patch {
+            epoch: self.epoch,
+            seq: 0,
+            instance: instance.to_owned(),
+            interface: interface.to_owned(),
+            changes: sequenced,
+        });
+        let messages: Vec<_> = removed.into_iter().chain(patch).collect();
+        inner.fan_out(self.epoch, instance, interface, &messages);
         if !live.is_empty() {
             for queue in inner.subscribers_of(instance, interface) {
                 let mut pending = queue.lock();
@@ -265,39 +289,23 @@ impl Store {
                 event: event.to_owned(),
             });
         }
-        inner.fan_out(self.epoch, instance, interface, |seq| StoreMessage::Event {
+        let event = StoreMessage::Event {
             epoch: self.epoch,
-            seq,
+            seq: 0,
             instance: instance.to_owned(),
             interface: interface.to_owned(),
             event: event.to_owned(),
             payload,
-        });
+        };
+        inner.fan_out(self.epoch, instance, interface, &[event]);
         Ok(())
     }
 
     pub fn remove(&self, instance: &str, interface: &str) {
         let mut inner = self.lock();
-        let key = (instance.to_owned(), interface.to_owned());
-        if inner.entries.remove(&key).is_none() {
-            return;
+        if let Some(removed) = inner.take_out(self.epoch, instance, interface) {
+            inner.fan_out(self.epoch, instance, interface, &[removed]);
         }
-        for queue in inner.subscribers_of(instance, interface) {
-            queue
-                .lock()
-                .live
-                .retain(|(live_instance, live_interface, _), _| {
-                    live_instance != instance || live_interface != interface
-                });
-        }
-        inner.fan_out(self.epoch, instance, interface, |seq| {
-            StoreMessage::Removed {
-                epoch: self.epoch,
-                seq,
-                instance: key.0,
-                interface: key.1,
-            }
-        });
     }
 
     /// The instance and the interface of every entry that `sees` says yes to.
@@ -374,27 +382,46 @@ impl StoreInner {
             .collect()
     }
 
-    fn fan_out(
-        &mut self,
-        epoch: u32,
-        instance: &str,
-        interface: &str,
-        message: impl FnOnce(u32) -> StoreMessage,
-    ) {
-        self.seq = self.seq.wrapping_add(1);
-        let message = message(self.seq);
-        let message_bytes = message.bytes();
+    /// Takes the entry out, with its live values that wait, and gives the message about it for
+    /// `fan_out`. `None` when there is no such entry.
+    fn take_out(&mut self, epoch: u32, instance: &str, interface: &str) -> Option<StoreMessage> {
+        let key = (instance.to_owned(), interface.to_owned());
+        self.entries.remove(&key)?;
+        for queue in self.subscribers_of(instance, interface) {
+            queue
+                .lock()
+                .live
+                .retain(|(live_instance, live_interface, _), _| {
+                    live_instance != instance || live_interface != interface
+                });
+        }
+        Some(StoreMessage::Removed {
+            epoch,
+            seq: 0,
+            instance: key.0,
+            interface: key.1,
+        })
+    }
+
+    /// Every subscriber gets these messages at once, with the numbers of its own stream.
+    fn fan_out(&mut self, epoch: u32, instance: &str, interface: &str, messages: &[StoreMessage]) {
+        if messages.is_empty() {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(messages.len() as u32);
         for queue in self.subscribers_of(instance, interface) {
             let mut pending = queue.lock();
-            pending.seq = pending.seq.wrapping_add(1);
-            let seq = pending.seq;
-            pending.message_bytes += message_bytes;
-            let is_full =
-                pending.messages.len() >= queue.capacity || pending.message_bytes > QUEUE_BYTES;
-            if is_full && !pending.messages.is_empty() {
-                pending.start_over(self.snapshot(epoch, seq, &queue.sees));
-            } else {
-                pending.messages.push_back(message.clone().numbered(seq));
+            for message in messages {
+                pending.seq = pending.seq.wrapping_add(1);
+                let seq = pending.seq;
+                pending.message_bytes += message.bytes();
+                let is_full =
+                    pending.messages.len() >= queue.capacity || pending.message_bytes > QUEUE_BYTES;
+                if is_full && !pending.messages.is_empty() {
+                    pending.start_over(self.snapshot(epoch, seq, &queue.sees));
+                } else {
+                    pending.messages.push_back(message.clone().numbered(seq));
+                }
             }
             drop(pending);
             queue.messages_ready.notify_one();
@@ -1108,6 +1135,49 @@ mod tests {
                 changes: Map::new(),
             }]
         );
+    }
+
+    #[test]
+    fn an_entry_that_is_replaced_never_seems_gone_and_keeps_nothing() {
+        let store = Arc::new(deck_store());
+        store
+            .publish(
+                "deck-a",
+                DECK,
+                changes(json!({"volume": 1, "position": 5.0})),
+            )
+            .unwrap();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut mirror = StoreMirror::default();
+        for message in drain(&subscription) {
+            mirror.apply(&message).unwrap();
+        }
+
+        let writer = Arc::clone(&store);
+        let replacing = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                writer
+                    .replace("deck-a", DECK, changes(json!({"isPlaying": true})))
+                    .unwrap();
+            }
+        });
+        while !replacing.is_finished() {
+            for message in subscription.queue.lock().take_messages() {
+                mirror.apply(&message).unwrap();
+            }
+            let state = mirror.state("deck-a", DECK);
+            assert!(state.is_some(), "it seems gone");
+        }
+        replacing.join().unwrap();
+
+        store
+            .replace("deck-a", DECK, changes(json!({"isPlaying": false})))
+            .unwrap();
+        for message in drain(&subscription) {
+            mirror.apply(&message).unwrap();
+        }
+        let state = changes(json!({"isPlaying": false}));
+        assert_eq!(mirror.state("deck-a", DECK), Some(&state));
     }
 
     #[test]

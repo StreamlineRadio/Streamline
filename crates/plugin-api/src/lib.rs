@@ -18,12 +18,12 @@ use semver::Version;
 
 pub use interface::{Access, InterfaceId, InvalidInterfaceId};
 pub use manifest::{
-    Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Requirement, Setting, SettingKind,
-    SettingsPage, Size, WindowUi,
+    Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Port, PortKind, Requirement,
+    Setting, SettingKind, SettingsPage, Size, WindowUi,
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use schema::{Field, FieldType, InterfaceSchema};
-pub use text::{Text, is_language};
+pub use text::{Text, is_language, without_hidden_characters};
 
 /// The version of the host API. A manifest says with `hostApi` which versions its module works
 /// with. Within a major version the host API only grows, and its WIT package keeps the version that

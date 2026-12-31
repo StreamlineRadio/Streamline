@@ -18,6 +18,7 @@ const SONG_SECONDS = 60;
 const DECK = 'streamline.deck';
 const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
+const LOCAL_OUTPUT = 'streamline.local-output';
 const JINGLES = 'com.example.jingles';
 const DECK_INTERFACE = 'streamline:deck@1';
 const PLAYLIST_INTERFACE = 'com.example:playlist@1';
@@ -114,14 +115,26 @@ describe('the modules in the app', () => {
 	};
 
 	/** Asks to turn the module off, and presses `label` in the question that must come. */
-	const turnOffAndPress = async (moduleId: string, message: string, label: string) => {
+	const turnOffAndPress = async (
+		moduleId: string,
+		message: string,
+		label: string,
+		redButtons: string[] = []
+	) => {
 		const answered = setEnabled(moduleId, false);
 		await waitUntil('the question', () => windowShowsDialog(app.ui));
-		const question = await run<{ message: string; isRed: boolean }>(
+		const question = await run<{ message: string; isRed: boolean; redButtons: string[] }>(
 			`const message = document.querySelector('[role="dialog"] p');
-			return { message: message.textContent.trim(), isRed: message.classList.contains('text-danger-300') };`
+			const buttons = [...document.querySelectorAll('[role="dialog"] button')];
+			return {
+				message: message.textContent.trim(),
+				isRed: message.classList.contains('text-danger-300'),
+				redButtons: buttons
+					.filter((button) => button.classList.contains('bg-danger-500'))
+					.map((button) => button.textContent.trim())
+			};`
 		);
-		assert.deepEqual(question, { message, isRed: true });
+		assert.deepEqual(question, { message, isRed: true, redButtons });
 		await run(
 			`[...document.querySelectorAll('[role="dialog"] button')]
 				.find((button) => button.textContent.trim() === arguments[0])
@@ -271,6 +284,30 @@ describe('the modules in the app', () => {
 		await windowsAre('the Encoders', 'deck-1', 'encoders-1', 'library-1', 'jingles-1');
 	});
 
+	it('asks in red before it turns off the Local Output while this computer would go silent', async () => {
+		const message =
+			'If you turn the Local Output off, this computer goes silent. The stream goes on.';
+		const before = await places();
+		// The null backend has no device to open.
+		await app.inspect.call('open_fake_device', { id: 'speakers' });
+		assert.equal(await setEnabled(LOCAL_OUTPUT, false), true, 'it has no window, so it is silent');
+		await setEnabled(LOCAL_OUTPUT, true);
+		const { id } = await rpc<{ id: string }>('layout_add_instance', {
+			moduleId: LOCAL_OUTPUT,
+			place: { x: 16, y: 16, width: 420, height: 240 }
+		});
+
+		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
+
+		assert.equal(await press('Cancel'), false);
+		assert.deepEqual(await places(), before);
+
+		assert.equal(await press('Turn off'), true);
+		assert.deepEqual(await places(), before);
+		await setEnabled(LOCAL_OUTPUT, true);
+		await rpc('layout_remove_instance', { instanceId: id });
+	});
+
 	it('lets a module that may control the Deck do so, until the Deck is turned off', async () => {
 		const send = (windowId: string, method: string, payload: object = {}) =>
 			rpc('module_rpc', {
@@ -370,12 +407,21 @@ describe('the modules in the app', () => {
 		assert.equal(await first, false);
 		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
 
+		// A question that comes while the window is there goes on top of it.
+		const installWindowWaits = () =>
+			run<boolean>(`return document.querySelector('[role="dialog"]').inert;`);
 		const second = setEnabled(DECK, false);
-		await dialogsBecome([QUESTION], `${QUESTION}: Cancel`);
+		await dialogsBecome([INSTALL, QUESTION], `${QUESTION}: Cancel`);
+		assert.equal(await installWindowWaits(), true);
 		await app.ui.press(KEYS.escape);
 		assert.equal(await second, false);
 		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
-		await app.ui.press(KEYS.escape);
+		assert.equal(await installWindowWaits(), false);
+		// Its button, which has the focus again, closes it.
+		const { x, y, width, height } = await run<Place>(
+			'return document.activeElement.getBoundingClientRect().toJSON();'
+		);
+		await app.ui.clickAt({ x: x + width / 2, y: y + height / 2 });
 
 		await waitUntil('no dialog', async () => (await dialogs()).titles.length === 0);
 		assert.equal(await deckIsPlaying(), true);

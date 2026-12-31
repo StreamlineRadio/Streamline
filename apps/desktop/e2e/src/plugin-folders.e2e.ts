@@ -106,6 +106,8 @@ describe('a plugin that reads and changes the folders of the library', () => {
 		await app.ui.clickAt(middle);
 	};
 	const hasUndo = async () => (await texts(`${LIBRARY} button`)).includes('Undo');
+	const entryIds = (folderId: string) =>
+		inApp<number[]>('library_entry_ids', { folderId, text: '', offset: 0, count: 10 });
 
 	before(
 		async () => {
@@ -206,12 +208,7 @@ describe('a plugin that reads and changes the folders of the library', () => {
 		await inApp('library_rename_folder', { folderId: news, name: 'Traffic', onClash: 'refuse' });
 		await inApp('library_add_to', {
 			fromFolderId: intro,
-			entryIds: await inApp('library_entry_ids', {
-				folderId: intro,
-				text: '',
-				offset: 0,
-				count: 1
-			}),
+			entryIds: await entryIds(intro),
 			toFolderId: news,
 			line: null
 		});
@@ -228,10 +225,62 @@ describe('a plugin that reads and changes the folders of the library', () => {
 		await waitForPlugin('Traffic: three, two', 'Show: ', '  Opening: two', '  Jingles: ');
 	});
 
+	it('leaves the Undo of songs until it takes one of them away', async () => {
+		await click('Traffic');
+		await waitForSongs('three', 'two');
+		const [three, two] = await entryIds(news);
+		const toTop = { fromFolderId: news, entryIds: [two], toFolderId: news, line: 0 };
+		await inApp('library_move', toTop);
+		await waitForSongs('two', 'three');
+		await waitUntil('Undo', hasUndo);
+
+		await plugin('addEntries', { request: { folderId: news, songs: songIds.slice(0, 1) } });
+		await plugin('moveEntries', {
+			request: { fromFolderId: news, entries: [three], toFolderId: news }
+		});
+		await waitForSongs('two', 'one', 'three');
+		assert.equal(await hasUndo(), true);
+		await click('Undo');
+		await waitForSongs('one', 'three', 'two');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+
+		await inApp('library_move', toTop);
+		await waitForSongs('two', 'one', 'three');
+		await waitUntil('Undo', hasUndo);
+		await plugin('removeEntries', { folderId: news, entries: [two] });
+		await waitForSongs('one', 'three');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+	});
+
+	it('leaves out the songs that it put back when the user undoes their removal', async () => {
+		const putBack = (song: number) =>
+			plugin('addEntries', { request: { folderId: news, songs: [songIds[song]] } });
+		const remove = async () =>
+			inApp('library_remove', { folderId: news, entryIds: await entryIds(news) });
+
+		await remove();
+		await waitForSongs();
+		await waitUntil('Undo', hasUndo);
+		await putBack(0);
+		await waitForSongs('one');
+		assert.equal(await hasUndo(), true);
+		await click('Undo');
+		await waitForSongs('three', 'one');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+
+		await remove();
+		await waitForSongs();
+		await waitUntil('Undo', hasUndo);
+		await putBack(0);
+		await putBack(2);
+		await waitForSongs('one', 'three');
+		await waitUntil('no Undo', async () => !(await hasUndo()));
+	});
+
 	it('deletes a folder, and the songs stay in the library', async () => {
 		await plugin('deleteFolder', { folderId: show });
 		await waitForTree('Traffic');
-		await waitForPlugin('Traffic: three, two');
+		await waitForPlugin('Traffic: one, three');
 		await click('All media');
 		await waitUntil('all songs', async () => (await texts(SONGS)).length === songIds.length);
 		const query = { folderId: intro, offset: 0 };

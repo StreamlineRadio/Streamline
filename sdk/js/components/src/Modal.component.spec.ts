@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach, onTestFinished } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte';
-import { createRawSnippet, type ComponentProps } from 'svelte';
+import { createRawSnippet, mount, unmount, type ComponentProps } from 'svelte';
 
 vi.mock('@fortawesome/svelte-fontawesome', () => ({
 	FontAwesomeIcon: vi.fn()
@@ -72,6 +72,18 @@ describe('Modal', () => {
 			children: childrenSnippet
 		});
 		expect(getByText('SETTINGS')).toBeTruthy();
+	});
+
+	it('cuts a long eyebrow off on one line, and tells all of it in a tooltip', () => {
+		const eyebrow = 'W'.repeat(100);
+		const { getByText } = render(Modal, {
+			title: 'T',
+			eyebrow,
+			onClose: vi.fn(),
+			children: childrenSnippet
+		});
+		expect(getByText(eyebrow).classList).toContain('truncate');
+		expect(getByText(eyebrow).title).toBe(eyebrow);
 	});
 
 	it('renders actions snippet when provided', () => {
@@ -275,6 +287,150 @@ describe('the focus of a Modal', () => {
 
 		expect(await fireEvent.mouseDown(backdrop)).toBe(false);
 		expect(await fireEvent.mouseDown(save)).toBe(true);
+	});
+});
+
+describe('Modals that cover the page, on each other', () => {
+	const dialogOf = (control: HTMLElement) => control.closest('[role="dialog"]');
+	const over = () =>
+		render(Modal, { title: 'Quit', onClose: vi.fn(), children: body('<button>Quit</button>') });
+	/** As the mouse does it: the second press of a double-click has a 2. */
+	const click = async (control: HTMLElement, detail: number) => {
+		const isKept = await fireEvent.mouseDown(control, { detail });
+		await fireEvent.click(control, { detail });
+		return isKept;
+	};
+
+	it('leave only the top one to be used', () => {
+		const below = renderDialog();
+		const middle = over();
+		const top = over();
+		const quit = (rendered: ReturnType<typeof over>) =>
+			within(rendered.container).getByRole('button', { name: 'Quit' });
+
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		expect(dialogOf(quit(middle))).toHaveAttribute('inert');
+		expect(dialogOf(quit(top))).not.toHaveAttribute('inert');
+		top.unmount();
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		expect(dialogOf(quit(middle))).not.toHaveAttribute('inert');
+		middle.unmount();
+		expect(dialogOf(below.save)).not.toHaveAttribute('inert');
+	});
+
+	it('give the one below the focus back after it can be used again', () => {
+		const below = renderDialog();
+		below.save.focus();
+		const focus = vi.spyOn(below.save, 'focus').mockImplementation(() => {
+			expect(dialogOf(below.save)).not.toHaveAttribute('inert');
+		});
+		const top = over();
+
+		top.unmount();
+
+		// Without scrolling: what is below stays as it was.
+		expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+	});
+
+	it('keep the second click of a double-click on the top one from the one that comes free', async () => {
+		const below = renderDialog();
+		const save = vi.fn();
+		below.save.addEventListener('click', save);
+		await click(below.save, 1);
+		save.mockClear();
+		const top = over();
+		await click(within(top.container).getByRole('button', { name: 'Quit' }), 1);
+		top.unmount();
+
+		expect(await click(below.save, 2)).toBe(false);
+		expect(save).not.toHaveBeenCalled();
+
+		await click(below.save, 1);
+		expect(await click(below.save, 2)).toBe(true);
+		expect(save).toHaveBeenCalledTimes(2);
+	});
+
+	it('keep the rest of a double-click from before them out', async () => {
+		const dialog = renderDialog();
+		const save = vi.fn();
+		dialog.save.addEventListener('click', save);
+
+		await click(dialog.save, 2);
+
+		expect(save).not.toHaveBeenCalled();
+	});
+
+	it('keep a held Enter from pressing anything in them', async () => {
+		const { save } = renderDialog();
+
+		expect(await fireEvent.keyDown(save, { key: 'Enter' })).toBe(true);
+		expect(await fireEvent.keyDown(save, { key: 'Enter', repeat: true })).toBe(false);
+		expect(await fireEvent.keyDown(save, { key: 'a', repeat: true })).toBe(true);
+	});
+
+	it('leave a held Enter alone where it writes new lines', async () => {
+		const { getByRole, getByTestId } = render(Modal, {
+			title: 'Note',
+			onClose: vi.fn(),
+			children: body(
+				'<textarea></textarea><div contenteditable="" data-testid="editor"></div>' +
+					'<div contenteditable="false" data-testid="fixed"></div>'
+			)
+		});
+		const isKept = (field: HTMLElement) => fireEvent.keyDown(field, { key: 'Enter', repeat: true });
+
+		expect(await isKept(getByRole('textbox'))).toBe(true);
+		expect(await isKept(getByTestId('editor'))).toBe(true);
+		expect(await isKept(getByTestId('fixed'))).toBe(false);
+	});
+
+	/** As `<Modal><Modal /></Modal>` puts them: the second one is inside the first. */
+	const writtenInside = (dialog: HTMLElement) => ({
+		target: dialog,
+		props: { title: 'Sure?', onClose: vi.fn(), children: body('<button>Yes</button>') }
+	});
+
+	it('leave one that is written inside another to be used, with its double-clicks', async () => {
+		const below = renderDialog();
+		const around = over();
+		const aroundQuit = within(around.container).getByRole('button', { name: 'Quit' });
+		const inner = render(Modal, writtenInside(dialogOf(aroundQuit) as HTMLElement));
+		const yes = within(inner.container).getByRole('button', { name: 'Yes' });
+		const press = vi.fn();
+		yes.addEventListener('click', press);
+
+		expect(yes.closest('[inert]')).toBeNull();
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		await click(yes, 1);
+		expect(await click(yes, 2)).toBe(true);
+		expect(press).toHaveBeenCalledTimes(2);
+
+		inner.unmount();
+		expect(dialogOf(aroundQuit)).not.toHaveAttribute('inert');
+		// The second click of a double-click that closed the inner one.
+		expect(await click(aroundQuit, 2)).toBe(false);
+	});
+
+	it('leave one that opens together with the dialog around it to be used', async () => {
+		const withOneInside = createRawSnippet(() => ({
+			render: () => '<div></div>',
+			setup: (element) => {
+				const { target, props } = writtenInside(element as HTMLElement);
+				const inner = mount(Modal, { target, props });
+				return () => void unmount(inner);
+			}
+		}));
+
+		const { getByRole } = render(Modal, {
+			title: 'Settings',
+			onClose: vi.fn(),
+			children: withOneInside
+		});
+
+		const yes = getByRole('button', { name: 'Yes' });
+		expect(yes.closest('[inert]')).toBeNull();
+		await click(yes, 1);
+		expect(await click(yes, 2)).toBe(true);
 	});
 });
 

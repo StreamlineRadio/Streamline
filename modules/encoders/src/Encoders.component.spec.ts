@@ -471,7 +471,10 @@ describe('the layout of the Encoders window', () => {
 		'tls',
 		'protocol',
 		'noPassword',
-		'codec'
+		'codec',
+		'aacMissing',
+		'aacBlocked',
+		'aacFailed'
 	];
 
 	function find(container: HTMLElement, selector: string): HTMLElement {

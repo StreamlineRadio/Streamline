@@ -237,7 +237,8 @@ export class Session {
 
 	/**
 	 * Presses the left mouse button at `from`, moves to `to` and lets go, in viewport pixels. With
-	 * `hold` the button stays down until `release`.
+	 * `hold` the button stays down until `release`. `via` has the places that it goes to first, because
+	 * the moves of a next call have no button down.
 	 *
 	 * `beforeLettingGo` runs at `to`, with the button still down. The keys go up a while after the
 	 * button, as nobody lets go of both at once.
@@ -246,10 +247,12 @@ export class Session {
 		from: { x: number; y: number },
 		to: { x: number; y: number },
 		{
+			via = [],
 			hold = false,
 			modifiers = [],
 			beforeLettingGo
 		}: {
+			via?: { x: number; y: number }[];
 			hold?: boolean;
 			modifiers?: (keyof typeof MODIFIER_KEYS)[];
 			beforeLettingGo?: () => Promise<unknown>;
@@ -279,7 +282,12 @@ export class Session {
 						{ type: 'pointerMove', duration: 0, x: Math.round(from.x), y: Math.round(from.y) },
 						{ type: 'pointerDown', button: 0 },
 						{ type: 'pause', duration: 100 },
-						{ type: 'pointerMove', duration: 300, x: Math.round(to.x), y: Math.round(to.y) }
+						...[...via, to].map(({ x, y }) => ({
+							type: 'pointerMove',
+							duration: 300,
+							x: Math.round(x),
+							y: Math.round(y)
+						}))
 					)
 				]
 			});

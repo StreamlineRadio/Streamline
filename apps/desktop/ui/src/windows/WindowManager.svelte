@@ -341,6 +341,7 @@
 						isKnown={isTitleKnown(moduleWindow)}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
+						windowRect={rect}
 						onrename={(name) => model.rename(moduleWindow.id, name)}
 					/>
 					{#if hiddenProblems > 0}

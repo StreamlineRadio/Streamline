@@ -965,12 +965,53 @@ describe('WindowManager', () => {
 			await fireEvent.pointerEnter(title);
 			await fireEvent.pointerDown(title);
 			expect(tooltip()).toBeNull();
+			await fireEvent.pointerUp(title);
 
 			await fireEvent.pointerEnter(title);
 			await fireEvent.dblClick(title);
 			expect(tooltip()).toBeNull();
 			await fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
 			expect(tooltip()).toBeNull();
+		});
+
+		it('does not show while a button is held, as in a drag that comes back over the title', async () => {
+			const { title } = await open();
+			await fireEvent.pointerEnter(title);
+			expect(tooltip()).toBeInTheDocument();
+
+			for (const letGo of [fireEvent.pointerUp, fireEvent.pointerCancel]) {
+				await fireEvent.pointerDown(document.body);
+				expect(tooltip()).toBeNull();
+				// WebKit says so when the window comes under the pointer again.
+				await fireEvent.pointerEnter(title, { buttons: 0 });
+				expect(tooltip()).toBeNull();
+
+				await letGo(document.body);
+				expect(tooltip()).toBeNull();
+				await fireEvent.pointerEnter(title);
+				expect(tooltip()).toBeInTheDocument();
+			}
+		});
+
+		it('goes when the window moves or gets another size, whatever does that', async () => {
+			const { moduleWindow, title } = await open();
+			const gestures = await gesturesOf(moduleWindow.getAttribute('aria-label')!);
+			for (const change of [
+				() => gestures.onMove(10, 0, true),
+				() =>
+					gestures.onResize(
+						{ x: 0, y: 0, width: 20, height: 0 },
+						{ left: false, right: true, bottom: false },
+						true
+					)
+			]) {
+				await fireEvent.pointerEnter(title);
+				await tick();
+				expect(tooltip()).toBeInTheDocument();
+				change();
+				await tick();
+				expect(tooltip()).toBeNull();
+			}
 		});
 
 		it('is right below the title, and above it when there is no room below', async () => {

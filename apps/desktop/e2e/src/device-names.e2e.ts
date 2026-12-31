@@ -302,8 +302,8 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 				});`
 		);
 
-	const pointAtTitle = async (windowId: string) => {
-		const at = await waitUntil(`the title of ${windowId} to be in view`, () =>
+	const inTitle = (windowId: string) =>
+		waitUntil(`the title of ${windowId} to be in view`, () =>
 			app.ui.executeScript<{ x: number; y: number } | null>(
 				`const title = document.querySelector('[data-window-id="' + arguments[0] + '"] [data-drag-handle]');
 				const { x, y, height } = title.getBoundingClientRect();
@@ -312,8 +312,8 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 				windowId
 			)
 		);
-		await app.ui.movePointer(at);
-	};
+
+	const pointAtTitle = async (windowId: string) => app.ui.movePointer(await inTitle(windowId));
 
 	const pointAtNothing = async () => {
 		await app.ui.movePointer({ x: 5, y: 5 });
@@ -346,6 +346,34 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 			assert.deepEqual(await places(), withTooltip);
 		}
 		await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
+	});
+
+	it('show no more than the title while a drag of the window comes back over it, and after it', async () => {
+		await pointAtNothing();
+		const from = await inTitle('narrow');
+		const topOfWindows = await app.ui.executeScript<number>(
+			`window.buttonsOnTitle = [];
+			const moduleWindow = document.querySelector('[data-window-id="narrow"]');
+			moduleWindow
+				.querySelector('[data-drag-handle]')
+				.addEventListener('pointerenter', ({ buttons }) => window.buttonsOnTitle.push(buttons));
+			return moduleWindow.parentElement.getBoundingClientRect().top;`
+		);
+		await app.ui.drag(from, from, {
+			// The window stops at the menu bar, and the pointer goes on to there and comes back.
+			via: [5, topOfWindows + 16].map((y) => ({ x: from.x, y })),
+			beforeLettingGo: async () => {
+				await waitUntil('the pointer to come back over the title', () =>
+					app.ui.executeScript<boolean>('return window.buttonsOnTitle.includes(1);')
+				);
+				await setTimeout(TOOLTIP_WAIT_MS * 2);
+				assert.equal(await tooltip(), null);
+			}
+		});
+
+		await setTimeout(TOOLTIP_WAIT_MS * 2);
+		assert.equal(await tooltip(), null);
+		await pointAtNothing();
 	});
 
 	it('show in full for the keyboard too, until Escape', async () => {

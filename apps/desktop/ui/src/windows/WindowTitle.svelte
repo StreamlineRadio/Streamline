@@ -1,18 +1,20 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { m } from '../paraglide/messages.js';
+	import type { Rect } from './geometry';
 	import WholeTitle from './WholeTitle.svelte';
 
 	/**
 	 * The title in the title bar of a window, which also takes hold of it. A double click or Enter
 	 * turns it into a field for the name. A title that is cut shows in full while the pointer or the focus
-	 * of the keyboard is on it.
+	 * of the keyboard is on it, until the user presses a button of the mouse or the window moves.
 	 */
 	let {
 		title,
 		isKnown,
 		name,
 		moduleName,
+		windowRect,
 		onrename
 	}: {
 		/** What the title bar shows: the name of the module, and that of the window when it has one. */
@@ -23,24 +25,43 @@
 		name: string;
 		/** What a window without a name is called. */
 		moduleName: string;
+		windowRect: Rect;
 		onrename: (name: string) => void;
 	} = $props();
 
 	let isRenaming = $state(false);
 	let titleButton = $state<HTMLButtonElement>();
 	let titleText = $state<HTMLElement>();
-	/** Where the title is, while all of it shows beside it. */
-	let wholeTitleAt = $state<DOMRect>();
+	/** Text, because the window gets a new rectangle with the same numbers when it comes to the front. */
+	const place = $derived(
+		[windowRect.x, windowRect.y, windowRect.width, windowRect.height].join(' ')
+	);
+	/** Where the title was, and its window, when all of it came to show beside it. */
+	let shownAt = $state.raw<{ title: DOMRect; place: string }>();
+	const wholeTitleAt = $derived(shownAt?.place === place ? shownAt.title : undefined);
 	const wholeTitleId = $props.id();
+	/**
+	 * Not from `event.buttons`: when a window that is dragged comes under the pointer again, WebKit makes
+	 * up a move of the mouse with no button down.
+	 */
+	let isButtonDown = false;
 
 	function showWholeTitle() {
+		if (isButtonDown) return;
 		// Not `scrollWidth`, which is rounded: the end can be cut for less than a pixel.
 		const { width } = titleText!.getBoundingClientRect();
 		const isCut = width > titleText!.parentElement!.getBoundingClientRect().width;
-		wholeTitleAt = isCut ? titleButton!.getBoundingClientRect() : undefined;
+		shownAt = isCut ? { title: titleButton!.getBoundingClientRect(), place } : undefined;
 	}
 
-	const hideWholeTitle = () => (wholeTitleAt = undefined);
+	const hideWholeTitle = () => (shownAt = undefined);
+
+	function press() {
+		isButtonDown = true;
+		hideWholeTitle();
+	}
+
+	const letGo = () => (isButtonDown = false);
 
 	function rename() {
 		hideWholeTitle();
@@ -73,6 +94,12 @@
 	}
 </script>
 
+<svelte:window
+	onpointerdowncapture={press}
+	onpointerupcapture={letGo}
+	onpointercancelcapture={letGo}
+/>
+
 {#if isRenaming}
 	<input
 		type="text"
@@ -100,7 +127,6 @@
 		data-drag-handle
 		onpointerenter={showWholeTitle}
 		onpointerleave={hideWholeTitle}
-		onpointerdown={hideWholeTitle}
 		onfocus={(event) => {
 			if (event.currentTarget.matches(':focus-visible')) showWholeTitle();
 		}}

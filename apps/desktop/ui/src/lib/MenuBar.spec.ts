@@ -1074,8 +1074,13 @@ describe('MenuBar', () => {
 					if (this.hasAttribute('data-submenu-parent'))
 						return box(anchor.left, anchor.top, anchor.right - anchor.left, 28);
 					if (this.getAttribute('data-level') === 'sub') {
-						const most = parseFloat((this as HTMLElement).style.maxWidth) || Infinity;
-						return box(0, 0, Math.min(size.width, most), size.height);
+						const { maxWidth, maxHeight } = (this as HTMLElement).style;
+						return box(
+							0,
+							0,
+							Math.min(size.width, parseFloat(maxWidth) || Infinity),
+							Math.min(size.height, parseFloat(maxHeight) || Infinity)
+						);
 					}
 					if (this.hasAttribute('data-menu')) return box(10, 10, 60, 28);
 					return box(0, 0, 0, 0);
@@ -1141,7 +1146,39 @@ describe('MenuBar', () => {
 				expect(menu.style.left).toBe('-2px');
 			});
 
-			it('gets its own width back when the window grows', async () => {
+			it.each([
+				{ place: 'below its entry', entryTop: 50, height: 80, top: 78, shown: 80 },
+				{
+					place: 'above it, when it fits only there',
+					entryTop: 160,
+					height: 100,
+					top: 60,
+					shown: 100
+				},
+				{
+					place: 'below it, as far as there is room',
+					entryTop: 90,
+					height: 200,
+					top: 118,
+					shown: 114
+				},
+				{ place: 'above it, with more room there', entryTop: 140, height: 200, top: 8, shown: 132 }
+			])(
+				'never lies over its own entry without room beside it: $place',
+				async ({ entryTop, height, top, shown }) => {
+					vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(320);
+					vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(240);
+					rects({ left: 9, right: 231, top: entryTop }, { width: 290, height });
+
+					const menu = await openAt();
+
+					expect(menu.style.top).toBe(`${top - 10}px`);
+					expect(menu.getBoundingClientRect().height).toBe(shown);
+					expect(menu.style.left).toBe('71px');
+				}
+			);
+
+			it('goes back beside its entry, at its own size, when the window grows', async () => {
 				const innerWidth = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(320);
 				vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800);
 				rects({ left: 9, right: 231, top: 50 }, { width: 290, height: 80 });
@@ -1151,7 +1188,9 @@ describe('MenuBar', () => {
 				await fireEvent(window, new Event('resize'));
 
 				expect(menu.style.maxWidth).toBe('');
+				expect(menu.style.maxHeight).toBe('');
 				expect(menu.style.left).toBe('221px');
+				expect(menu.style.top).toBe('36px');
 			});
 
 			it('moves up until it is inside the window when it reaches past the bottom edge', async () => {

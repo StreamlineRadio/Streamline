@@ -30,10 +30,10 @@
  * window opened. When that part takes long, as with a device that is slow to open, the rest shows.
  */
 [data-title-pending] {
-	animation: 1s wait-for-title;
+	animation: 1s stay-hidden;
 }
 
-@keyframes wait-for-title {
+@keyframes stay-hidden {
 	from,
 	to {
 		visibility: hidden;

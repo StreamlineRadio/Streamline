@@ -1,5 +1,5 @@
 import type { ShowToast } from '@streamline/components';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { toStore } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
@@ -869,6 +869,132 @@ describe('WindowManager', () => {
 		});
 	});
 
+	describe('the whole title', () => {
+		const titleOf = (moduleWindow: HTMLElement) =>
+			moduleWindow.querySelector<HTMLElement>('button[data-drag-handle]')!;
+		const LONG = 'Headphones of the studio on the first floor';
+		const HINT = 'Double-click or press Enter to rename';
+		const tooltip = () => screen.queryByRole('tooltip');
+
+		/** There is no layout here: a title takes 10 pixels for each character. */
+		async function open(place: Partial<ModuleInstance> = {}) {
+			const measure = ({ left, top, width, height }: Record<string, number>) =>
+				({ left, top, width, height, right: left + width, bottom: top + height }) as DOMRect;
+			vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+				this: Element
+			) {
+				if (this.matches('[data-title-text]'))
+					return measure({
+						left: 112,
+						top: 50,
+						width: this.textContent.trim().length * 10,
+						height: 16
+					});
+				if (this.matches('[role=tooltip]'))
+					return measure({ left: 0, top: 0, width: 320, height: 48 });
+				return measure({ left: 100, top: place.y ?? 50, width: 200, height: 32 });
+			});
+			activeLayout(instance('a', { title: LONG, ...place }));
+			render(WindowManager);
+			const moduleWindow = await screen.findByRole('region', { name: /^Deck/ });
+			return { moduleWindow, title: titleOf(moduleWindow) };
+		}
+
+		it('shows while the pointer is on one that is cut, with what the title says else', async () => {
+			const { moduleWindow, title } = await open();
+			const titleBar = title.parentElement!;
+			const before = titleBar.className;
+			expect(title).toHaveAttribute('title', HINT);
+
+			await fireEvent.pointerEnter(title);
+
+			expect(tooltip()).toHaveTextContent(`Deck: ${LONG} ${HINT}`);
+			expect(title).toHaveAccessibleDescription(tooltip()!.textContent.trim());
+			expect(title, 'no second one').not.toHaveAttribute('title');
+			expect(titleBar.className).toBe(before);
+			expect(moduleWindow).toHaveAccessibleName(`Deck: ${LONG}`);
+			await fireEvent.pointerLeave(title);
+			expect(tooltip()).toBeNull();
+			expect(title).toHaveAttribute('title', HINT);
+		});
+
+		it('shows for no title that fits', async () => {
+			const { title } = await open({ title: 'A' });
+
+			await fireEvent.pointerEnter(title);
+
+			expect(tooltip()).toBeNull();
+			expect(title).toHaveAttribute('title', HINT);
+		});
+
+		it('shows for a window that is folded too', async () => {
+			const { title } = await open({ minimized: true });
+
+			await fireEvent.pointerEnter(title);
+
+			expect(tooltip()).toHaveTextContent(LONG);
+		});
+
+		it('shows for the focus of the keyboard, until Escape or until that goes on', async () => {
+			const { title } = await open();
+			const isFromKeyboard = vi.spyOn(title, 'matches').mockReturnValue(false);
+			title.focus();
+			await tick();
+			expect(tooltip(), 'a click gives the focus too').toBeNull();
+			title.blur();
+
+			isFromKeyboard.mockReturnValue(true);
+			title.focus();
+			await tick();
+			expect(tooltip()).toHaveTextContent(LONG);
+			await fireEvent.keyDown(title, { key: 'Escape' });
+			expect(tooltip()).toBeNull();
+
+			title.blur();
+			title.focus();
+			await tick();
+			expect(tooltip()).toBeInTheDocument();
+			title.blur();
+			await tick();
+			expect(tooltip()).toBeNull();
+		});
+
+		it('goes when the user takes hold of the window or renames it, and does not come back', async () => {
+			const { title } = await open();
+
+			await fireEvent.pointerEnter(title);
+			await fireEvent.pointerDown(title);
+			expect(tooltip()).toBeNull();
+
+			await fireEvent.pointerEnter(title);
+			await fireEvent.dblClick(title);
+			expect(tooltip()).toBeNull();
+			await fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
+			expect(tooltip()).toBeNull();
+		});
+
+		it('is right below the title, and above it when there is no room below', async () => {
+			vi.stubGlobal('innerHeight', 240);
+			const { title } = await open();
+			await fireEvent.pointerEnter(title);
+			expect(tooltip()).toHaveStyle({ left: '100px', top: '82px' });
+			cleanup();
+
+			const { title: atTheBottom } = await open({ y: 200 });
+			await fireEvent.pointerEnter(atTheBottom);
+			expect(tooltip()).toHaveStyle({ left: '100px', top: '152px' });
+		});
+
+		it('stays within a small window of the app', async () => {
+			vi.stubGlobal('innerWidth', 340);
+			const { title } = await open();
+
+			await fireEvent.pointerEnter(title);
+
+			expect(tooltip()).toHaveStyle({ left: '16px' });
+		});
+	});
+
 	describe('minimizing a window', () => {
 		const inFocusOf = new Map<string, () => boolean>();
 		const showIn = new Map<string, ShowToast>();
@@ -1311,7 +1437,8 @@ describe('WindowManager', () => {
 			const title = screen.getByText('Deck: Window a').closest<HTMLElement>('[data-drag-handle]')!;
 			expect(title.compareDocumentPosition(icon)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 			expect(icon.compareDocumentPosition(gear)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-			expect(title).toHaveClass('min-w-0', 'flex-1', 'truncate');
+			expect(title).toHaveClass('min-w-0', 'flex-1');
+			expect(title.firstElementChild).toHaveClass('truncate');
 			expect(icon.closest('.shrink-0')).not.toContainElement(gear);
 		});
 

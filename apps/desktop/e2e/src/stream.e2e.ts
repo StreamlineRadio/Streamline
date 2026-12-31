@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { after, before, it } from 'node:test';
 import { readStats } from './health.ts';
-import { describeWithIcecast } from './icecast.ts';
+import { describeWithIcecast, shownTitle } from './icecast.ts';
+import { taggedSilentWav } from './silent-wav.ts';
 import { moved, placements, slotText, type Placement } from './status-bar.ts';
 import {
 	assertSteadyStream,
@@ -19,6 +22,7 @@ import {
 import { waitUntil } from './wait.ts';
 
 const STALL_MS = 10_000;
+const SONG_SECONDS = 120;
 const SLOW_SINK_KBPS = 16;
 const REFUSED_TIMEOUT_MS = 20_000;
 /** What the stream crate says of a password the server refuses. */
@@ -64,6 +68,33 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 		const { listener, probe } = streamingRun;
 
 		assertSteadyStream(await watchStream(listener, probe, 5_000));
+	});
+
+	it('shows the listeners the title of each song that plays, and keeps it out of the logs', async () => {
+		const { app } = streamingRun;
+		const layout = await app.inspect.call<{ instances: { id: string; moduleId: string }[] }>(
+			'rpc',
+			{ command: 'layout_active', args: {} }
+		);
+		const deck = layout.instances.find((instance) => instance.moduleId === 'streamline.deck');
+		assert.ok(deck, 'the layout has no deck');
+
+		for (const title of ['First Song', 'Next Song']) {
+			const song = path.join(app.dataDir, `${title}.wav`);
+			await writeFile(song, taggedSilentWav(SONG_SECONDS, title, 'Test Artist'));
+			// The deck only loads a file that was dropped on the app.
+			await app.inspect.call('drop_files', { paths: [song] });
+			await app.inspect.call('rpc', {
+				command: 'deck_load_file',
+				args: { deckId: deck.id, path: song, playNow: true }
+			});
+			await waitUntil(
+				`Icecast to show ${title}`,
+				async () => (await shownTitle(icecast, mount)) === `Test Artist - ${title}`
+			);
+		}
+
+		assert.ok(!(await readLogs(app.dataDir)).includes('Test Artist'));
 	});
 
 	it('stays connected with no lost audio while the main thread is stalled for 10 s', async () => {

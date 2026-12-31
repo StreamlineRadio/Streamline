@@ -38,8 +38,9 @@ fn frame_length(header: [u8; 4]) -> Option<usize> {
 pub(crate) fn whole_frames(bytes: &[u8]) -> Result<usize, CodecError> {
     let mut end = 0;
     while let Some(&header) = bytes[end..].first_chunk::<4>() {
-        let length = frame_length(header)
-            .ok_or_else(|| CodecError("LAME wrote bytes that are not an MP3 frame".to_owned()))?;
+        let length = frame_length(header).ok_or_else(|| {
+            CodecError::Failed("LAME wrote bytes that are not an MP3 frame".to_owned())
+        })?;
         if end + length > bytes.len() {
             break;
         }

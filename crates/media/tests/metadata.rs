@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
+use lofty::ogg::tag::VorbisComments;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
 use streamline_media::read_metadata;
 
@@ -57,6 +58,37 @@ fn tags_fill_title_artist_and_album() {
         assert_eq!(metadata.title, "Test Title", "{name}");
         assert_eq!(metadata.artist.as_deref(), Some("Test Artist"), "{name}");
         assert_eq!(metadata.album.as_deref(), Some("Test Album"), "{name}");
+    }
+}
+
+#[test]
+fn a_song_with_chapters_in_its_comments_keeps_its_tags() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["vorbis.ogg", "opus.opus", "flac.flac"] {
+        let mut comments = VorbisComments::default();
+        for chapter in 1..=30 {
+            let key = format!("CHAPTER{chapter:03}");
+            comments.push(key.clone(), "00:00:01.000".to_owned());
+            comments.push(key + "NAME", format!("CHAPTER {chapter}"));
+        }
+        comments.set_title("THE CHAPTER TITLE".to_owned());
+        comments.set_artist("CTOC".to_owned());
+        comments.set_album("CHAPTERS 1 TO 30".to_owned());
+        let song = directory.path().join(name);
+        std::fs::copy(fixture(name), &song).unwrap();
+        comments
+            .save_to_path(&song, WriteOptions::default())
+            .unwrap();
+
+        let metadata = read_metadata(&song);
+
+        assert_eq!(metadata.title, "THE CHAPTER TITLE", "{name}");
+        assert_eq!(metadata.artist.as_deref(), Some("CTOC"), "{name}");
+        assert_eq!(
+            metadata.album.as_deref(),
+            Some("CHAPTERS 1 TO 30"),
+            "{name}"
+        );
     }
 }
 

@@ -41,6 +41,12 @@ pub fn realtime_fallbacks() -> u64 {
     REALTIME_FALLBACKS.load(Ordering::Relaxed)
 }
 
+/// Counts a thread that was refused real-time priority, without a log line. For a thread that the
+/// audio host starts: it hears the answer where it may not log.
+pub fn count_refused_realtime() {
+    REALTIME_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Logs the OS's answer for the calling thread. Call it once per thread, from the thread
 /// itself and never from a real-time loop: it logs.
 pub fn report(thread_name: &str, priority: Priority, outcome: Result<(), impl Display>) {

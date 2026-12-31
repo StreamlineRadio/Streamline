@@ -586,8 +586,21 @@ impl AudioEngine {
         self.output_volume.silence(!enabled);
     }
 
-    /// Lets the Local Output follow the clock and the volume, and frees the graphs that were
-    /// replaced, with the audio of the players that left. Skips the look while a device opens,
+    /// Whether an output device is open, so this computer plays what the app plays. While a device
+    /// opens that can't be told without waiting for it, and this says yes.
+    pub fn may_have_open_output(&self) -> bool {
+        self.try_lock().is_none_or(|parts| {
+            parts
+                .as_ref()
+                .is_some_and(|parts| parts.local_output.is_open())
+        })
+    }
+
+    pub fn is_output_enabled(&self) -> bool {
+        !self.output_volume.is_silenced()
+    }
+
+    /// Lets the Local Output follow the clock and the volume. Skips the look while a device opens,
     /// since that holds the lock for up to seconds.
     fn check_output(&self, now: Instant) -> OutputLook {
         let Some(mut parts) = self.try_lock() else {
@@ -596,7 +609,6 @@ impl AudioEngine {
         let Some(parts) = parts.as_mut() else {
             return OutputLook::Stopped;
         };
-        parts.engine.collect();
         parts.leave_gone_device(&self.clock, now);
         parts.local_output.check(&self.clock, now);
         parts.local_output.show_volume(self.output_volume.get());
@@ -737,25 +749,50 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
-    /// The engine's counters, for dev-inspect's `stats`.
+    /// The engine's clock and counters, for dev-inspect's `stats`.
     #[cfg(debug_assertions)]
     pub fn stats(&self) -> serde_json::Value {
+        use streamline_audio::clock::ClockSource;
+
         let stats = self.stats.snapshot();
         let output_device = self
             .lock()
             .as_ref()
             .and_then(|parts| parts.sink.device_id().map(str::to_owned));
         serde_json::json!({
+            "clock": match self.clock.source() {
+                ClockSource::Device => "device",
+                ClockSource::Timer => "timer",
+            },
             "blocks": stats.blocks,
             "lateBlocks": stats.late_blocks,
+            "lateEvents": stats.late_events,
+            "refusedEvents": stats.refused_events,
             "deviceUnderruns": stats.device_underruns,
             "deviceBackendErrors": stats.device_backend_errors,
+            "deviceRealtimeRefusals": stats.device_realtime_refusals,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
             "fanOutDroppedLevels": stats.fan_out_dropped_levels,
             "renderNanos": stats.render_nanos,
             "realtimePriority": stats.realtime_priority,
+            "realtimeViolations": stats.realtime_violations,
+            "fullCollectorQueues": stats.full_collector_queues,
             "outputDevice": output_device,
+            "outputEnabled": self.is_output_enabled(),
         })
+    }
+
+    /// Shows `device_id` as the open output on the null backend, which has no devices, for
+    /// dev-inspect's `open_fake_device` and the tests. Nothing plays on it.
+    #[cfg(debug_assertions)]
+    pub fn open_fake_device(&self, device_id: &str) -> Result<(), String> {
+        if self.backend != Backend::Null {
+            return Err("only the null backend takes a fake device".to_owned());
+        }
+        let mut parts = self.lock();
+        let parts = parts.as_mut().ok_or(STOPPED)?;
+        parts.local_output.opened(device_id, device_id);
+        Ok(())
     }
 
     /// Makes the output device fail like an unplugged one, for dev-inspect's `drop_device`. An id
@@ -1107,6 +1144,23 @@ mod tests {
         audio_engine.check_output(Instant::now());
 
         assert_eq!(output_state(&host.store)["volume"], 0.25);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_output_may_be_open_while_it_shows_a_device_and_while_one_opens() {
+        let host = host();
+        let audio_engine = engine_with_a_gone_device(&host, Instant::now());
+        assert!(!audio_engine.may_have_open_output(), "its device is gone");
+
+        let opening = audio_engine.lock();
+        assert!(audio_engine.may_have_open_output(), "a device opens");
+        drop(opening);
+        audio_engine.open_fake_device("speakers").unwrap();
+
+        assert!(audio_engine.may_have_open_output());
+        audio_engine.stop();
+        assert!(!audio_engine.may_have_open_output());
     }
 
     /// A pick holds the parts for as long as the device takes to open.
@@ -2374,7 +2428,7 @@ mod tests {
     struct DropFlag(Arc<AtomicBool>);
 
     impl Node for DropFlag {
-        fn process(&mut self, _input: &Block, output: &mut Block) {
+        fn process(&mut self, _inputs: &[Block], output: &mut Block) {
             *output = SILENCE;
         }
     }
@@ -2386,33 +2440,29 @@ mod tests {
     }
 
     #[test]
-    fn a_look_at_the_output_frees_the_graph_that_was_replaced() {
+    fn a_graph_that_was_replaced_is_freed_also_while_a_device_opens() {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let freed = Arc::new(AtomicBool::new(false));
         let mut builder = GraphBuilder::new();
         let node = builder.add(DropFlag(Arc::clone(&freed)));
         let old_graph = builder.compile(node).unwrap();
-        let wait_for_the_graph = || {
-            let sent_at = rendered_blocks(&audio_engine);
-            wait_until("the next graph", || {
-                rendered_blocks(&audio_engine) > sent_at + 2
-            });
-        };
         audio_engine
             .lock()
             .as_mut()
             .unwrap()
             .engine
             .send_graph(old_graph);
-        wait_for_the_graph();
+        let sent_at = rendered_blocks(&audio_engine);
+        wait_until("the graph to play", || {
+            rendered_blocks(&audio_engine) > sent_at + 2
+        });
+        assert!(!freed.load(Ordering::Relaxed));
 
         audio_engine.set_players(Vec::new());
-        wait_for_the_graph();
-        assert!(!freed.load(Ordering::Relaxed));
-        audio_engine.check_output(Instant::now());
+        let _opening = audio_engine.hold_output();
 
-        assert!(freed.load(Ordering::Relaxed));
+        wait_until("the old graph to go", || freed.load(Ordering::Relaxed));
     }
 
     fn silent_player() -> Arc<PlayerHandle> {

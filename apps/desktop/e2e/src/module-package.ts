@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
-import { targetDir } from './app.ts';
+import { repoRoot, targetDir } from './app.ts';
 
 const LOCAL_FILE = 0x04034b50;
 const DIRECTORY_ENTRY = 0x02014b50;
@@ -134,22 +134,25 @@ ${settings}`,
 };
 
 /**
- * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. It
- * can get another id, and leave out one of its files.
+ * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `ui/dist/`.
+ * It can get another id, and leave out one of its files.
  */
 export const packExample = (
 	name: string,
 	{ moduleId, without }: { moduleId?: string; without?: string } = {}
 ): Buffer => {
-	const example = path.resolve(import.meta.dirname, '../../../../sdk/examples', name);
-	const built = path.join(example, 'dist');
+	const example = path.join(repoRoot, 'sdk/examples', name);
+	const built = path.join(example, 'ui/dist');
 	const names = readdirSync(built, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
 		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
 	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
 	const files: Record<string, string | Buffer> = {
 		...Object.fromEntries(
-			names.map((file) => [file.replaceAll(path.sep, '/'), readFileSync(path.join(built, file))])
+			names.map((file) => [
+				`ui/${file.replaceAll(path.sep, '/')}`,
+				readFileSync(path.join(built, file))
+			])
 		),
 		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
 		'logic.wasm': EMPTY_COMPONENT

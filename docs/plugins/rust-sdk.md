@@ -2,22 +2,22 @@
 
 `streamline-sdk` is the crate to write the logic of a plugin with. It has the calls of the host in Rust types, and the commands and the state of the [interfaces of the app](./interfaces.md).
 
-`sdk/examples/hello-module` is a whole plugin without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch. Copy that folder to start your own.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this crate. `sdk/examples/hello-module` is an example without a window. It counts the songs that the decks play, answers a command, pauses the decks, has two settings, and speaks English and Dutch.
 
 ## Building
 
-Add the WASM target once:
+[`streamline-plugin pack`](./getting-started.md#building-and-packing) builds the logic and makes the package. It uses Cargo with the target `wasm32-wasip2`, which you add once:
 
 ```bash
 rustup target add wasm32-wasip2
 ```
 
-The crate isn't on crates.io yet, so take it from the repository. Outside of the repository this goes in the `Cargo.toml` of the copy, in place of the `path`:
+The crate isn't on crates.io yet, so a new plugin has the path of your clone of Streamline in its `Cargo.toml`:
 
 ```toml
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-streamline-sdk = { git = "https://github.com/StreamlineRadio/Streamline" }
+streamline-sdk = { path = "/home/alice/Streamline/sdk/rust" }
 
 [profile.release]
 opt-level = "s"
@@ -27,12 +27,6 @@ strip = true
 ```
 
 The profile only makes the file smaller: the hello-module is 210 KB with it.
-
-```bash
-cargo build --release --target wasm32-wasip2
-```
-
-That gives `target/wasm32-wasip2/release/hello_module.wasm`. In the package it is `logic.wasm`, next to `manifest.toml` and the folders `interfaces/` and `ui/`. A plugin without a window only has a `ui/` when it has [texts](#languages).
 
 ## The module
 

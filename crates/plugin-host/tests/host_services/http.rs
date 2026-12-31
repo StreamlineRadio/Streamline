@@ -3,11 +3,10 @@
 
 mod server;
 
-use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver};
 
 use self::server::{Certificate, Client, Server, header, page};
-use super::files_and_connections::{Answer, TIME_TO_QUIT, assert_fails, ok};
+use super::files_and_connections::{Answer, TIME_TO_QUIT, assert_fails, ok, refuses};
 use super::*;
 
 const INSTANCES: [&str; 2] = ["window-1", "window-2"];
@@ -95,6 +94,7 @@ fn a_request_has_its_own_method_headers_and_body() {
     assert_eq!(
         answer.unwrap(),
         json!({
+            "url": format!("{}/songs/a|b%5E[1]?by=Beyonc%C3%A9&q={{%22a%22:`1`}}#top", server.url()),
             "status": 404,
             "headers": [["x-song", "a"], ["x-song", "b"], ["content-length", "4"]],
             "text": "gone",
@@ -272,9 +272,7 @@ fn a_server_without_encryption_is_an_error_for_https() {
 #[test]
 fn a_server_that_cant_be_reached_is_an_error_that_says_which() {
     let rig = any_module();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let refuses = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let (_socket, refuses) = refuses();
 
     for (address, says) in [
         (&*refuses, format!("can't connect to {refuses}: ")),
@@ -595,91 +593,280 @@ fn a_redirect_to_something_else_than_http_is_an_error() {
     assert_eq!(answer["status"], 304);
 }
 
-/// What the last server got of a request that the first one, with this status, sent on.
-fn sent_on(rig: &Rig, status: u16, method: &str, to_another: bool, encrypted: bool) -> String {
+fn serve(scheme: &str, serve: impl Fn(&str, &mut Client) + Send + Sync + 'static) -> Server {
+    match scheme {
+        "https" => Server::https(Certificate::Good, serve),
+        _ => Server::http(serve),
+    }
+}
+
+#[test]
+fn an_answer_says_at_which_address_it_is() {
+    let rig = any_module();
+    let last = Server::http(|_, client| client.send(&page("the list")));
+    let location = format!("{}/lists/top.m3u?key=1", last.url());
+    let with_password = location.replace("://", "://bob:secret@");
+    let first = Server::https(Certificate::Good, move |request, client| {
+        client.send(&match request.split(' ').nth(1).unwrap() {
+            "/now/start" => redirect(302, "../lists/"),
+            "/lists/" => redirect(307, &with_password),
+            _ => page("here"),
+        });
+    });
+    let url_of = |url: &str| ask(&rig, &json!({ "url": url })).unwrap()["url"].clone();
+
+    assert_eq!(url_of(&first.url()), format!("{}/", first.url()));
+    let page = format!("{}/a?b=c", first.url());
+    assert_eq!(url_of(&page), page);
+    assert_eq!(url_of(&page.replace("://", "://alice:secret@")), page);
+    assert_eq!(url_of(&page.replace("://", "://alice@")), page);
+
+    assert_eq!(url_of(&format!("{}/now/start", first.url())), location);
+}
+
+/// What a server got of a request that another one, with this status, sent on to it. Both have a scheme,
+/// and without a second one the first gets it again.
+fn sent_on(rig: &Rig, request: &Value, status: u16, schemes: (&str, Option<&str>)) -> Answer {
+    let (first, second) = schemes;
     let (seen, requests) = mpsc::channel();
-    let end = Server::http(move |request, client| {
+    let seen_again = seen.clone();
+    let end = serve(second.unwrap_or("http"), move |request, client| {
         seen.send(request.to_owned()).unwrap();
         client.send(&page("here"));
     });
-    let location = format!("{}/end", end.url());
-    let (seen, second) = mpsc::channel();
-    let serve = move |request: &str, client: &mut Client| {
+    let location = match second {
+        Some(_) => format!("{}/end", end.url()),
+        None => "/end".to_owned(),
+    };
+    let start = serve(first, move |request, client| {
         if request.contains(" /end ") {
-            seen.send(request.to_owned()).unwrap();
+            seen_again.send(request.to_owned()).unwrap();
             client.send(&page("here"));
         } else {
-            let location = if to_another { &location } else { "/end" };
-            client.send(&redirect(status, location));
+            client.send(&redirect(status, &location));
         }
-    };
-    let start = if encrypted {
-        Server::https(Certificate::Good, serve)
-    } else {
-        Server::http(serve)
-    };
-    let answer = ask(
-        rig,
-        &json!({
-            "method": method,
-            "url": start.url(),
-            "headers": [
-                ["Authorization", "Bearer secret"],
-                ["Cookie", "session=secret"],
-                ["Proxy-Authorization", "Basic secret"],
-                ["Host", "secret.example"],
-                ["X-Song", "a"],
-                ["Content-Type", "text/plain"],
-            ],
-            "body": "hello",
-        }),
-    );
-    assert_eq!(answer.unwrap()["text"], "here");
-    let requests = if to_another { requests } else { second };
-    requests.recv_timeout(SOON).unwrap()
+    });
+    let mut request = request.clone();
+    request["url"] = start.url().into();
+    let answer = rig.act("ask a server", &request.to_string());
+    match answer {
+        Ok(_) => Ok(requests.recv_timeout(SOON).unwrap()),
+        Err(_) => {
+            assert!(requests.try_recv().is_err(), "it got the request");
+            answer
+        }
+    }
 }
+
+/// A request with these headers, and with a body when it has one.
+fn with_headers(method: &str, body: &str) -> Value {
+    json!({
+        "method": method,
+        "headers": [
+            ["Authorization", "Bearer secret"],
+            ["Cookie", "session=secret"],
+            ["Proxy-Authorization", "Basic secret"],
+            ["Host", "secret.example"],
+            ["X-Api-Key", "abc"],
+            ["Referer", "https://radio.example/show"],
+            ["If-None-Match", "\"abc\""],
+            ["Content-Type", "text/plain"],
+            ["Accept", "audio/*"],
+            ["Accept-Encoding", "identity"],
+            ["Accept-Language", "nl"],
+            ["Icy-MetaData", "1"],
+            ["Range", "bytes=0-99"],
+            ["User-Agent", "Jingles/2"],
+        ],
+        "body": body,
+    })
+}
+
+/// The names of all headers in a request.
+fn names(request: &str) -> Vec<&str> {
+    let head = request.split("\r\n\r\n").next().unwrap();
+    let mut names: Vec<_> = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+const WITHOUT_ENCRYPTION: [&str; 9] = [
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "connection",
+    "host",
+    "icy-metadata",
+    "if-none-match",
+    "range",
+    "user-agent",
+];
 
 #[test]
 fn a_redirect_to_another_server_doesnt_get_what_was_for_the_first() {
     let rig = any_module();
+    let request = with_headers("GET", "");
 
-    let same = sent_on(&rig, 307, "GET", false, true);
+    let same = sent_on(&rig, &request, 307, ("https", None)).unwrap();
     assert_eq!(header(&same, "authorization"), ["Bearer secret"]);
     assert_eq!(header(&same, "cookie"), ["session=secret"]);
-    assert_eq!(header(&same, "x-song"), ["a"]);
+    assert_eq!(header(&same, "x-api-key"), ["abc"]);
 
-    // Another port is another server, and here the encryption is gone too.
-    for encrypted in [false, true] {
-        let other = sent_on(&rig, 307, "GET", true, encrypted);
+    // Another port is another server.
+    for scheme in ["http", "https"] {
+        let other = sent_on(&rig, &request, 307, (scheme, Some(scheme))).unwrap();
         assert!(!other.contains("secret"), "{other}");
-        assert_eq!(header(&other, "x-song"), ["a"]);
-        assert!(
-            header(&other, "host")[0].starts_with("127.0.0.1:"),
-            "{other}"
-        );
+        let host = header(&other, "host");
+        assert!(host[0].starts_with("127.0.0.1:"), "{other}");
+        let mut all = WITHOUT_ENCRYPTION.to_vec();
+        all.extend(["content-type", "referer", "x-api-key"]);
+        all.sort_unstable();
+        assert_eq!(names(&other), all);
+    }
+}
+
+#[test]
+fn a_redirect_from_https_to_http_has_a_few_headers_and_no_body() {
+    let rig = any_module();
+    let to_http = ("https", Some("http"));
+
+    for (status, method, next) in [
+        (307, "GET", "GET"),
+        (302, "HEAD", "HEAD"),
+        (301, "POST", "GET"),
+        (303, "PUT", "GET"),
+    ] {
+        let body = if next == "GET" && method != "GET" {
+            "hello"
+        } else {
+            ""
+        };
+        let got = sent_on(&rig, &with_headers(method, body), status, to_http).unwrap();
+        assert!(got.starts_with(&format!("{next} /end ")), "{got}");
+        assert!(got.ends_with("\r\n\r\n"), "{got}");
+        assert_eq!(names(&got), WITHOUT_ENCRYPTION);
+        assert_eq!(header(&got, "range"), ["bytes=0-99"]);
+        assert_eq!(header(&got, "icy-metadata"), ["1"]);
+        assert_eq!(header(&got, "user-agent"), ["Jingles/2"]);
+    }
+    let without_a_body = sent_on(&rig, &with_headers("POST", ""), 307, to_http).unwrap();
+    assert_eq!(header(&without_a_body, "content-length"), ["0"]);
+
+    for (status, method) in [(307, "POST"), (308, "PUT"), (302, "PUT")] {
+        let answer = sent_on(&rig, &with_headers(method, "hello"), status, to_http);
+        let reason = reason(answer, "PermissionDenied");
+        let says = "without encryption, and the body of a request doesn't go along to that";
+        assert!(reason.contains(says), "{reason}");
+        assert!(!reason.contains("/end"), "{reason}");
+    }
+}
+
+/// Without its condition a request does something else: a download goes on in another version of the
+/// file, or the server deletes a version that the module never saw.
+#[test]
+fn a_redirect_from_https_to_http_keeps_the_conditions() {
+    const TIME: &str = "Thu, 31 Dec 2026 09:00:00 GMT";
+    let rig = any_module();
+    let the_rest = ["Range", "bytes=100-"];
+
+    for (method, headers) in [
+        ("GET", vec![the_rest, ["If-Match", "\"abc\""]]),
+        ("GET", vec![the_rest, ["If-Unmodified-Since", TIME]]),
+        ("GET", vec![the_rest, ["If-Range", "\"abc\""]]),
+        ("DELETE", vec![["If-Match", "\"abc\""]]),
+        ("GET", vec![["If-None-Match", "\"abc\""]]),
+        ("GET", vec![["If-Modified-Since", TIME]]),
+    ] {
+        let request = json!({ "method": method, "headers": headers });
+        let got = sent_on(&rig, &request, 307, ("https", Some("http"))).unwrap();
+        assert!(got.starts_with(&format!("{method} /end ")), "{got}");
+        for [name, value] in headers {
+            assert_eq!(header(&got, name), [value], "{got}");
+        }
+    }
+}
+
+#[test]
+fn what_a_redirect_left_out_stays_out() {
+    let rig = any_module();
+    let (seen, requests) = mpsc::channel();
+    let saw = move |name: &'static str| {
+        let seen = seen.clone();
+        move |request: &str| seen.send((name, request.to_owned())).unwrap()
+    };
+    let last_saw = saw("last");
+    let last = Server::https(Certificate::Good, move |request, client| {
+        last_saw(request);
+        client.send(&page("here"));
+    });
+    let (location, plain_saw) = (last.url(), saw("plain"));
+    let plain = Server::http(move |request, client| {
+        plain_saw(request);
+        client.send(&redirect(302, &location));
+    });
+    let location = plain.url().replace("://", "://bob:hunter2@");
+    let first = Server::https(Certificate::Good, move |_, client| {
+        client.send(&redirect(302, &location));
+    });
+
+    let mut request = with_headers("GET", "");
+    request["url"] = first.url().into();
+    let answer = ask(&rig, &request).unwrap();
+
+    assert_eq!(answer["url"], format!("{}/", last.url()));
+    for name in ["plain", "last"] {
+        let (from, got) = requests.recv_timeout(SOON).unwrap();
+        assert_eq!(from, name);
+        assert_eq!(names(&got), WITHOUT_ENCRYPTION, "{name}");
+    }
+}
+
+/// The password in the address of a redirect is from the server that redirects.
+#[test]
+fn a_redirect_can_have_a_password_for_the_next_server() {
+    let rig = any_module();
+    for scheme in ["http", "https"] {
+        let (seen, requests) = mpsc::channel();
+        let end = serve(scheme, move |request, client| {
+            seen.send(request.to_owned()).unwrap();
+            client.send(&page("here"));
+        });
+        let location = end.url().replace("://", "://bob:hunter2@");
+        let start = serve(scheme, move |_, client| {
+            client.send(&redirect(302, &location));
+        });
+
+        rig.act("get a page", &start.url()).unwrap();
+
+        // `bob:hunter2` in base64.
+        let got = requests.recv_timeout(SOON).unwrap();
+        assert_eq!(header(&got, "authorization"), ["Basic Ym9iOmh1bnRlcjI="]);
     }
 }
 
 #[test]
 fn a_redirect_keeps_the_method_and_the_body_or_asks_for_a_page() {
     let rig = any_module();
-    for (status, method, next) in [
-        (307, "POST", "POST"),
-        (308, "PUT", "PUT"),
-        (301, "POST", "GET"),
-        (302, "POST", "GET"),
-        (302, "PUT", "PUT"),
-        (303, "PUT", "GET"),
-    ] {
-        let request = sent_on(&rig, status, method, true, false);
-        assert!(request.starts_with(&format!("{next} /end ")), "{request}");
-        let keeps_the_body = next != "GET";
-        assert_eq!(
-            request.ends_with("\r\n\r\nhello"),
-            keeps_the_body,
-            "{request}"
-        );
-        assert_eq!(!header(&request, "content-type").is_empty(), keeps_the_body);
+    for scheme in ["http", "https"] {
+        for (status, method, next) in [
+            (307, "POST", "POST"),
+            (308, "PUT", "PUT"),
+            (301, "POST", "GET"),
+            (302, "POST", "GET"),
+            (302, "PUT", "PUT"),
+            (303, "PUT", "GET"),
+        ] {
+            let request = with_headers(method, "hello");
+            let got = sent_on(&rig, &request, status, (scheme, Some(scheme))).unwrap();
+            assert!(got.starts_with(&format!("{next} /end ")), "{got}");
+            let keeps_the_body = next != "GET";
+            assert_eq!(got.ends_with("\r\n\r\nhello"), keeps_the_body, "{got}");
+            assert_eq!(!header(&got, "content-type").is_empty(), keeps_the_body);
+        }
     }
 }
 
@@ -692,11 +879,7 @@ fn a_password_in_an_address_goes_to_the_server_and_nowhere_else() {
         client.send(&page("here"));
     });
     let with_password = |url: &str| url.replace("://", "://alice:s%C3%A9cret@") + "/?key=sécret";
-    let (_, refuses) = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        (listener, format!("https://{address}"))
-    };
+    let (_socket, refuses) = refuses();
 
     rig.act("get a page", &with_password(&server.url()))
         .unwrap();
@@ -718,7 +901,7 @@ fn a_password_in_an_address_goes_to_the_server_and_nowhere_else() {
     assert_eq!(header(&request, "authorization"), ["Bearer abc"]);
 
     for url in [
-        refuses,
+        format!("https://{refuses}"),
         "http://no-such-host.invalid".to_owned(),
         "ftp://a".to_owned(),
     ] {

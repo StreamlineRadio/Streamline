@@ -7,9 +7,14 @@
 //! ones get a number: "USB Audio" and "USB Audio (2)". The number belongs to the device for as long as it
 //! is there or picked: in a window of any layout, or as the clock. It stays the same after a start, when
 //! the device is plugged in again, and when another one goes or gets another name. A device that is gone
-//! and picked nowhere is forgotten, and the next one can have its number. The outputs, the inputs and the
-//! devices of each audio host are numbered apart: a list never mixes them, and one sound card can be in
-//! all of them under the same name.
+//! and picked nowhere is forgotten, and the next one can have its number.
+//!
+//! A device that gets another name keeps its number too, so two of one model that an update renames are
+//! never swapped. The number doesn't show while no other device has had the new name. The device only
+//! gets another number when one that had the new name before has that number already.
+//!
+//! The outputs, the inputs and the devices of each audio host are numbered apart: a list never mixes
+//! them, and one sound card can be in all of them under the same name.
 //!
 //! One row in the `settings` table holds the devices that are known. They are no part of a layout.
 
@@ -56,17 +61,30 @@ struct Stored {
     inputs: Vec<StoredDevice>,
 }
 
-/// The id, the name that the system has for it, and the number.
-type StoredDevice = (String, String, u32);
+/// The id, the name that the system has for it, the number, and whether that shows.
+type StoredDevice = (String, String, u32, bool);
 
+#[derive(Clone)]
 struct Device {
     id: String,
     /// What the system calls it.
     name: String,
-    /// 1 shows as no number, and 0 is one that has yet to get its number.
+    /// The first one shows as no number.
     number: u32,
+    stage: Stage,
     /// The audio host has it now.
     is_listed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// It has yet to get its number.
+    New,
+    /// It has another name from now on, and yet to hear whether it can keep its number.
+    Renamed,
+    /// No other device has had its name since it was renamed, so its number doesn't show.
+    Alone,
+    Numbered,
 }
 
 impl DeviceNames {
@@ -143,7 +161,7 @@ impl DeviceNames {
         let known = &mut *self.lock();
         let devices = known.devices(direction);
         change(devices);
-        number_new(devices);
+        number(devices);
         let Some(db_writer) = &self.db_writer else {
             return;
         };
@@ -190,10 +208,13 @@ impl Device {
     }
 
     fn shown(&self) -> String {
-        self.shown_with(self.number)
+        match self.stage {
+            Stage::Alone => self.name.clone(),
+            _ => self.with_number(self.number),
+        }
     }
 
-    fn shown_with(&self, number: u32) -> String {
+    fn with_number(&self, number: u32) -> String {
         match number {
             1 => self.name.clone(),
             _ => format!("{} ({number})", self.name),
@@ -201,7 +222,13 @@ impl Device {
     }
 
     fn stored(&self) -> StoredDevice {
-        (self.id.clone(), self.name.clone(), self.number)
+        let shows_number = self.stage != Stage::Alone;
+        (
+            self.id.clone(),
+            self.name.clone(),
+            self.number,
+            shows_number,
+        )
     }
 }
 
@@ -213,31 +240,36 @@ fn is_picked(picked: Option<&Picked>, direction: Direction, device_id: &str) -> 
 /// one when that is free by now, which it can't get while the app shows it.
 fn known_at_start(stored: &[StoredDevice], is_picked: impl Fn(&str) -> bool) -> Vec<Device> {
     let mut devices = Vec::new();
-    for (device_id, name, number) in stored {
+    for (device_id, name, number, shows_number) in stored {
         if let Some(device) = put(&mut devices, device_id, name) {
             device.number = *number;
+            device.stage = match (number, shows_number) {
+                (0, _) => Stage::New,
+                (_, true) => Stage::Numbered,
+                (_, false) => Stage::Alone,
+            };
         }
     }
     for index in 1..devices.len() {
         let (before, rest) = devices.split_at_mut(index);
-        if has_text(before, &rest[0], &rest[0].shown()) {
-            rest[0].number = 0;
+        if is_taken(before, &rest[0], rest[0].number) {
+            rest[0].stage = Stage::New;
         }
     }
-    number_new(&mut devices);
+    number(&mut devices);
     let mut order: Vec<usize> = (0..devices.len()).collect();
     order.sort_by_key(|index| devices[*index].number);
     for index in order {
         if !is_picked(&devices[index].id) {
-            devices[index].number = 0;
-            number_new(&mut devices);
+            devices[index].stage = Stage::New;
+            number(&mut devices);
         }
     }
     devices
 }
 
-/// Has the device with this id, called `name` from now on. `number_new` goes after it, for a new device
-/// and for one with another name. `None` for a new one without a name.
+/// Has the device with this id, called `name` from now on. `number` goes after it, for a new device and
+/// for one with another name. `None` for a new one without a name.
 fn put<'a>(devices: &'a mut Vec<Device>, device_id: &str, name: &str) -> Option<&'a mut Device> {
     let is_blank = name.trim().is_empty();
     let Some(index) = devices.iter().position(|device| device.id == device_id) else {
@@ -247,7 +279,8 @@ fn put<'a>(devices: &'a mut Vec<Device>, device_id: &str, name: &str) -> Option<
         devices.push(Device {
             id: device_id.to_owned(),
             name: name.to_owned(),
-            number: 0,
+            number: 1,
+            stage: Stage::New,
             is_listed: false,
         });
         return devices.last_mut();
@@ -257,29 +290,61 @@ fn put<'a>(devices: &'a mut Vec<Device>, device_id: &str, name: &str) -> Option<
     let says_nothing = is_blank || device_id.ends_with(&format!(":{name}"));
     if !says_nothing && device.name != name {
         name.clone_into(&mut device.name);
-        device.number = 0;
+        device.stage = Stage::Renamed;
     }
     Some(device)
 }
 
-/// Gives each device that has no number yet the lowest one with a text that no other device has. The
-/// numbers of the others stay.
-fn number_new(devices: &mut [Device]) {
+/// Gives each new device the lowest number with a text that no other one has. A renamed device keeps its
+/// own unless that is taken, and shows it from when another device has its name.
+fn number(devices: &mut [Device]) {
+    // First, because a new device can't have the number that one of these keeps.
     for index in 0..devices.len() {
-        if devices[index].number == 0 {
-            let device = &devices[index];
-            let number =
-                (1..).find(|number| !has_text(devices, device, &device.shown_with(*number)));
+        let device = &devices[index];
+        if device.stage == Stage::Renamed {
+            let is_taken = is_taken(devices, device, device.number);
+            devices[index].stage = if is_taken { Stage::New } else { Stage::Alone };
+        }
+    }
+    for index in 0..devices.len() {
+        let device = &devices[index];
+        if device.stage == Stage::New {
+            let number = (1..).find(|number| !is_taken(devices, device, *number));
             devices[index].number = number.expect("there are more numbers than devices");
+            devices[index].stage = Stage::Numbered;
+        }
+    }
+    for index in 0..devices.len() {
+        let device = &devices[index];
+        let is_its_name = |other: &Device| {
+            other.name == device.name || other.with_number(other.number) == device.name
+        };
+        if device.stage == Stage::Alone && numbered_with(devices, device).any(is_its_name) {
+            devices[index].stage = Stage::Numbered;
         }
     }
 }
 
-/// Whether one of these that is numbered together with `device` shows this text already. A device can
-/// really be called "USB Audio (2)".
-fn has_text(devices: &[Device], device: &Device, text: &str) -> bool {
-    let mut others = devices.iter().filter(|other| other.id != device.id);
-    others.any(|other| other.number != 0 && other.host() == device.host() && other.shown() == text)
+/// Whether another device has the text that `device` would have with this number. A device can really be
+/// called "USB Audio (2)".
+fn is_taken(devices: &[Device], device: &Device, number: u32) -> bool {
+    let text = device.with_number(number);
+    let mut known = numbered_with(devices, device)
+        .filter(|other| !matches!(other.stage, Stage::New | Stage::Renamed));
+    known.any(|other| {
+        // One with the same name shows its number as soon as `device` has its own.
+        let is_shown = other.name != device.name && other.shown() == text;
+        is_shown || other.with_number(other.number) == text
+    })
+}
+
+/// The other devices that are never in a list without `device`.
+fn numbered_with<'a>(
+    devices: &'a [Device],
+    device: &'a Device,
+) -> impl Iterator<Item = &'a Device> {
+    let others = devices.iter();
+    others.filter(move |other| other.id != device.id && other.host() == device.host())
 }
 
 #[cfg(test)]
@@ -661,9 +726,73 @@ mod tests {
             names.of([a.0, b.0, c.0]),
             ["Studio", "USB Audio (2)", "USB Audio (3)"]
         );
+        names.has(&[c, a, (b.0, "Studio")], &[]);
+        assert_eq!(
+            names.of([a.0, b.0, c.0]),
+            ["USB Audio", "Studio", "USB Audio (3)"]
+        );
         names.has(&[c, a, b], &[]);
         assert_eq!(names.of([a.0, b.0, c.0]), all, "its number was still free");
         assert_eq!(fixture.start(&[]).of([a.0, b.0, c.0]), all);
+    }
+
+    /// An update can give all devices of one model another name.
+    #[test]
+    fn devices_that_get_the_same_other_name_are_never_swapped() {
+        let [a, b, _] = USB;
+        let [new_a, new_b] = [a.0, b.0].map(|id| (id, "New"));
+        let picked = [a.0, b.0];
+
+        let fixture = Fixture::new();
+        let names = fixture.start(&picked);
+        names.has(&[a, b], &picked);
+        names.has(&[new_b], &picked);
+        assert_eq!(names.of(picked), ["USB Audio", "New"]);
+        let names = fixture.start(&picked);
+        assert_eq!(names.of(picked), ["USB Audio", "New"]);
+        for listed in [&[new_a, new_b][..], &[new_b], &[]] {
+            names.has(listed, &picked);
+            assert_eq!(names.of(picked), ["New", "New (2)"]);
+        }
+        assert_eq!(fixture.start(&picked).of(picked), ["New", "New (2)"]);
+
+        let names = DeviceNames::default();
+        names.has(&[a, b], &[]);
+        names.has(&[b], &[]);
+        names.has(&[b, a], &[]);
+        assert_eq!(names.of(picked), ["USB Audio", "USB Audio (2)"]);
+        names.has(&[new_b, new_a], &[]);
+        assert_eq!(names.of(picked), ["New", "New (2)"], "b was known first");
+    }
+
+    #[test]
+    fn a_number_that_a_device_with_the_other_name_has_is_not_free() {
+        let names = DeviceNames::default();
+        let [a, b, _] = USB;
+        let studios = [("pipewire:c", "Studio"), ("pipewire:d", "Studio")];
+        names.has(&[a, b, studios[0], studios[1]], &[]);
+
+        names.has(&[a, (b.0, "Studio"), studios[0], studios[1]], &[]);
+
+        assert_eq!(
+            names.of([a.0, b.0, studios[0].0, studios[1].0]),
+            ["USB Audio", "Studio (3)", "Studio", "Studio (2)"]
+        );
+    }
+
+    #[test]
+    fn a_renamed_device_shows_its_number_from_when_another_one_has_its_name() {
+        let names = DeviceNames::default();
+        let [a, b, c] = USB;
+        let new = |(device_id, _)| (device_id, "New");
+        names.has(&[a, b], &[a.0]);
+        names.has(&[new(b)], &[a.0]);
+        assert_eq!(names.of([b.0]), ["New"]);
+
+        names.has(&[new(c), new(b)], &[a.0]);
+        assert_eq!(names.of([b.0, c.0]), ["New (2)", "New"]);
+        names.has(&[new(b)], &[a.0]);
+        assert_eq!(names.of([b.0, c.0]), ["New (2)", "?"], "one had it");
     }
 
     #[test]
@@ -706,10 +835,10 @@ mod tests {
         assert_eq!(names.of([HEADPHONES]), ["Headphones"]);
     }
 
-    /// Every list that shows two devices tells them apart, whatever they are called. What the app calls
-    /// one stays the same for as long as it is there or picked, unless the system calls it something else.
+    /// Every list that shows two devices tells them apart, whatever they are called. The number of one
+    /// stays the same for as long as it is there or picked, also when the system calls it something else.
     #[test]
-    fn in_any_order_no_two_devices_have_the_same_text_and_none_changes() {
+    fn in_any_order_no_two_devices_have_the_same_text_and_no_number_changes() {
         let fixture = Fixture::new();
         let system_names = ["USB", "USB (2)", "USB (3)", "USB (2) (2)", "Desk"];
         let ids: Vec<String> = (0..8).map(|index| format!("host:{index}")).collect();
@@ -721,12 +850,16 @@ mod tests {
             (seed >> 16) as usize % below
         };
         let mut names = fixture.start(&picked);
-        let mut before: Vec<Option<String>> = vec![None; ids.len()];
-        let mut last_listed = called;
-        let mut were_there = 0;
+        let others = |devices: &[Device], device: &Device| {
+            let others = devices.iter().filter(|other| other.id != device.id);
+            others.cloned().collect::<Vec<_>>()
+        };
+        let mut before: Vec<Device> = Vec::new();
+        let [mut were_there, mut were_renamed] = [0, 0];
         for round in 0..600 {
             let mask = random(256);
-            if random(4) == 0 {
+            // An update can give several devices another name at once.
+            for _ in 0..random(8).saturating_sub(4) {
                 called[random(ids.len())] = random(system_names.len());
             }
             let mut listed: Vec<_> = (0..ids.len())
@@ -742,28 +875,41 @@ mod tests {
             }
             names.has(&listed, &picked);
 
-            let now: Vec<_> = ids.iter().map(|id| names.get(Output, id)).collect();
-            let shown: HashSet<_> = now.iter().flatten().collect();
-            assert_eq!(shown.len(), now.iter().flatten().count(), "{now:?}");
-            for (index, (before, now)) in before.iter().zip(&now).enumerate() {
-                let is_picked = picked.contains(&&*ids[index]);
-                let is_there = mask & (1 << index) != 0;
-                assert!(is_there || is_picked || now.is_none());
-                let is_renamed = is_there && last_listed[index] != called[index];
-                if is_there {
-                    last_listed[index] = called[index];
-                }
-                if before.is_none() || now.is_none() || is_renamed {
+            let now = names.lock().outputs.clone();
+            let texts: Vec<_> = now.iter().map(Device::shown).collect();
+            let different: HashSet<_> = texts.iter().collect();
+            assert_eq!(different.len(), texts.len(), "{texts:?}");
+            for device in &now {
+                let is_picked = picked.contains(&&*device.id);
+                assert!(is_picked || listed.iter().any(|(id, _)| *id == device.id));
+                let was = before.iter().find(|was| was.id == device.id);
+                let Some(was) = was.filter(|_| is_picked || !is_a_start) else {
+                    continue;
+                };
+                let others_now = others(&now, device);
+                if device.name == was.name {
+                    were_there += 1;
+                    assert_eq!(device.number, was.number, "{texts:?}");
+                    assert!(device.shown() == was.shown() || was.stage == Stage::Alone);
                     continue;
                 }
-                if is_picked || !is_a_start {
-                    assert_eq!(before, now);
-                    were_there += 1;
-                }
+                were_renamed += 1;
+                let has = |other: &Device, text: &str| {
+                    other.name == text || other.with_number(other.number) == text
+                };
+                let kept = device.with_number(was.number);
+                let is_taken = [others(&before, device), others_now.clone()]
+                    .concat()
+                    .iter()
+                    .any(|other| has(other, &kept));
+                assert!(device.number == was.number || is_taken, "{texts:?}");
+                let is_alone = !others_now.iter().any(|other| has(other, &device.name));
+                assert!(!is_alone || device.shown() == device.name, "{texts:?}");
             }
             before = now;
         }
         assert!(were_there > 1000, "{were_there}");
+        assert!(were_renamed > 100, "{were_renamed}");
     }
 
     #[test]
@@ -801,8 +947,8 @@ mod tests {
     fn an_empty_or_blank_name_is_never_kept_and_a_stored_one_counts_as_none() {
         let fixture = Fixture::new();
         fixture.store_row(
-            r#"{"outputs":[["pipewire:headphones","",1],["pipewire:desk"," \t",1],
-                ["pipewire:speakers","Speakers",1]],"inputs":[]}"#,
+            r#"{"outputs":[["pipewire:headphones","",1,true],["pipewire:desk"," \t",1,true],
+                ["pipewire:speakers","Speakers",1,true]],"inputs":[]}"#,
         );
         let names = fixture.start(&[]);
         assert_eq!(names.of([HEADPHONES, "pipewire:desk"]), ["?", "?"]);
@@ -823,8 +969,8 @@ mod tests {
     fn stored_devices_that_have_the_same_text_or_id_are_told_apart() {
         let fixture = Fixture::new();
         fixture.store_row(
-            r#"{"outputs":[["pipewire:usb-a","USB Audio",2],["pipewire:usb-b","USB Audio",2],
-                ["pipewire:usb-c","USB Audio",0],["pipewire:usb-c","Desk",1]],"inputs":[]}"#,
+            r#"{"outputs":[["pipewire:usb-a","USB Audio",2,true],["pipewire:usb-b","USB Audio",2,true],
+                ["pipewire:usb-c","USB Audio",0,true],["pipewire:usb-c","Desk",1,true]],"inputs":[]}"#,
         );
 
         let names = fixture.start(&USB.map(|(id, _)| id));

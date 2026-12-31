@@ -16,7 +16,7 @@
 //! without the Microphone module, and then a window of it opens no device.
 //!
 //! When another layout takes over, all that ran in the windows of the old one stops. While the app is on
-//! air, the user is asked first.
+//! air or records, the user is asked first.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
@@ -129,8 +129,9 @@ impl ModuleSwitches {
     }
 
     /// Has this layout take over as the open one, unless it is that already. What plays fades out, and
-    /// the streams go on: an encoder whose input isn't in the new layout gets the master. On air this
-    /// asks first. False when the user kept the layout that is open, or when nothing showed the question.
+    /// the streams and recordings go on: an encoder whose input isn't in the new layout gets the master.
+    /// While there are any this asks first. False when the user kept the layout that is open, or when
+    /// nothing showed the question.
     pub async fn switch_layout<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
@@ -175,13 +176,18 @@ impl ModuleSwitches {
         let Some(open) = self.layouts.active() else {
             return true;
         };
-        if is_open_then == (open.id == layout_id) || !self.on_air.is_on_air() {
+        if is_open_then == (open.id == layout_id) {
             return true;
         }
-        let message_key = if self.deck_plays() {
-            "layout_switch_playing_message"
-        } else {
-            "layout_switch_message"
+        let (on_air, recording) = (self.on_air.is_on_air(), self.encoders.is_recording());
+        let message_key = match (on_air, recording, self.deck_plays()) {
+            (false, false, _) => return true,
+            (true, false, false) => "layout_switch_message",
+            (true, false, true) => "layout_switch_playing_message",
+            (false, true, false) => "layout_switch_recording_message",
+            (false, true, true) => "layout_switch_recording_playing_message",
+            (true, true, false) => "layout_switch_both_message",
+            (true, true, true) => "layout_switch_both_playing_message",
         };
         let question = Dialog::new("layout_switch_title", message_key, CANCEL)
             .button(SWITCH, "layout_switch_confirm")
@@ -380,6 +386,7 @@ pub(crate) mod tests {
     use streamline_audio::backend::Backend;
     use streamline_audio::device_watch::DeviceWatch;
     use streamline_broadcast::encoders::StreamConfig;
+    use streamline_broadcast::encoders::recording::{RecordingConfig, RecordingFormat};
     use streamline_broadcast::local_output;
     #[cfg(debug_assertions)]
     use streamline_broadcast::microphones;
@@ -625,6 +632,10 @@ pub(crate) mod tests {
             HeldSwitch { switching, leaving }
         }
 
+        fn recording_state(&self) -> Value {
+            test_host::status(&self.host.store, "recording")["state"].clone()
+        }
+
         fn open_layout(&self) -> String {
             self.decks.layouts.active().unwrap().id
         }
@@ -716,6 +727,21 @@ pub(crate) mod tests {
             self.leaving.pause();
             let switched = tauri::async_runtime::block_on(self.switching).unwrap();
             assert_eq!(switched, Ok(true));
+        }
+    }
+
+    fn recording(folder: &Path) -> RecordingConfig {
+        RecordingConfig {
+            encoder_id: "recording".to_owned(),
+            name: "Recording".to_owned(),
+            input: Endpoint::master(),
+            format: RecordingFormat::Flac,
+            bitrate_kbps: 128,
+            sample_rate: 48_000,
+            channels: 2,
+            path_template: folder.join("show.{format}").to_str().unwrap().to_owned(),
+            rotate_every_minutes: None,
+            rotate_every_megabytes: None,
         }
     }
 
@@ -813,6 +839,56 @@ pub(crate) mod tests {
 
         let (_, question) = fixture.answer(|| fixture.switch_to("main"), SWITCH);
         assert_eq!(question["messageKey"], "layout_switch_message", "all rests");
+    }
+
+    #[test]
+    fn a_recording_asks_too_and_the_question_says_what_goes_on() {
+        let fixture = Fixture::new().with_another_layout();
+        let (encoders, on_air) = (&fixture.host.encoders, &fixture.host.on_air);
+        let folder = tempfile::tempdir().unwrap();
+        let asks = || {
+            let (reply, question) = fixture.answer(|| fixture.switch_to("other"), CANCEL);
+            assert_eq!(reply, false);
+            assert_eq!(fixture.open_layout(), "main");
+            question["messageKey"].as_str().unwrap().to_owned()
+        };
+        encoders.start_recording(recording(folder.path())).unwrap();
+        fixture.wait_until("the file", || fixture.recording_state() == "live");
+
+        assert_eq!(asks(), "layout_switch_recording_message");
+        on_air.set("main", true);
+        assert_eq!(asks(), "layout_switch_both_message");
+        fixture.decks.play_long_song("deck-a", "on");
+        assert_eq!(asks(), "layout_switch_both_playing_message");
+        on_air.set("main", false);
+        assert_eq!(asks(), "layout_switch_recording_playing_message");
+        assert!(fixture.decks.decks.is_playing());
+
+        let (reply, _) = fixture.answer(|| fixture.switch_to("other"), SWITCH);
+
+        assert_eq!(reply, true);
+        assert_eq!(fixture.open_layout(), "other");
+        assert_eq!(fixture.recording_state(), "live");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_recording_that_stopped_or_failed_asks_nothing() {
+        let fixture = Fixture::new().with_another_layout();
+        let encoders = &fixture.host.encoders;
+        let folder = tempfile::tempdir().unwrap();
+
+        encoders.start_recording(recording(folder.path())).unwrap();
+        encoders.stop("recording");
+        assert_eq!(fixture.switch_to("other"), true);
+
+        // The folder of the recording can't be made, as there is a file with that name.
+        let taken = folder.path().join("taken");
+        std::fs::write(&taken, "").unwrap();
+        let recording = recording(&taken);
+        encoders.start_recording(recording).unwrap();
+        fixture.wait_until("the error", || fixture.recording_state() == "failed");
+        assert_eq!(fixture.switch_to("main"), true);
     }
 
     #[test]
@@ -1159,6 +1235,10 @@ pub(crate) mod tests {
             "layout_switch_title",
             "layout_switch_message",
             "layout_switch_playing_message",
+            "layout_switch_recording_message",
+            "layout_switch_recording_playing_message",
+            "layout_switch_both_message",
+            "layout_switch_both_playing_message",
             "layout_switch_confirm",
             "layout_switch_cancel",
         ];

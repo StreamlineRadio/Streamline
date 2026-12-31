@@ -112,8 +112,8 @@ export const commands = {
 	layoutSave: (layout: LayoutToSave_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("layout_save", { layout }, options),
 	/**
 	 * Has another layout take over as the active one. What plays fades out first, which takes a second, and
-	 * what the new layout has runs by the time that this answers. While the app is on air the user is asked
-	 * first: `false` when he kept the layout that is open.
+	 * what the new layout has runs by the time that this answers. While the app is on air or records the
+	 * user is asked first: `false` when he kept the layout that is open.
 	 */
 	layoutSwitch: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("layout_switch", { layoutId }, options),
 	/**

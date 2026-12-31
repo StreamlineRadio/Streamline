@@ -390,6 +390,11 @@ describe('InstallPlugin', () => {
 	it.each<[StopReason, string]>([
 		['crashed', 'It crashed when it started.'],
 		['hung', 'It took too long to start.'],
+		['flooded', 'It asked for more than Streamline can handle when it started.'],
+		[
+			'suspected',
+			"One of your plugins made Streamline hang or used too much memory. It isn't clear which one, so this version was stopped too."
+		],
 		['failed', "It can't be loaded."],
 		['untested', 'It was never tested with this version of Streamline.'],
 		['interfaceMissing', "It needs another plugin that isn't installed or doesn't run."],

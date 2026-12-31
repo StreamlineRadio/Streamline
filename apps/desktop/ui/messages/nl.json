@@ -157,6 +157,8 @@
 	"plugin_update_refused_not_saved": "Streamline kon de plugin niet opslaan, dus je houdt versie {installed}. Misschien is de schijf vol.",
 	"plugin_update_crashed": "De plugin crashte bij het starten.",
 	"plugin_update_hung": "Het starten duurde te lang.",
+	"plugin_update_flooded": "De plugin vroeg bij het starten meer dan Streamline aankan.",
+	"plugin_update_suspected": "Een van je plugins liet Streamline vastlopen of gebruikte te veel geheugen. Het is niet duidelijk welke, dus deze versie is ook gestopt.",
 	"plugin_update_failed": "De plugin kan niet worden geladen.",
 	"plugin_update_untested": "De plugin is nooit getest met deze versie van Streamline.",
 	"plugin_update_needs_module": "Er is een andere plugin voor nodig die niet geïnstalleerd is of niet draait.",

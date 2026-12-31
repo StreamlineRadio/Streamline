@@ -157,6 +157,8 @@
 	"plugin_update_refused_not_saved": "Streamline couldn't save the plugin, so you keep version {installed}. The disk may be full.",
 	"plugin_update_crashed": "It crashed when it started.",
 	"plugin_update_hung": "It took too long to start.",
+	"plugin_update_flooded": "It asked for more than Streamline can handle when it started.",
+	"plugin_update_suspected": "One of your plugins made Streamline hang or used too much memory. It isn't clear which one, so this version was stopped too.",
 	"plugin_update_failed": "It can't be loaded.",
 	"plugin_update_untested": "It was never tested with this version of Streamline.",
 	"plugin_update_needs_module": "It needs another plugin that isn't installed or doesn't run.",

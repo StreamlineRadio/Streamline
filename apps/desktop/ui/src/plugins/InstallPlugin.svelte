@@ -68,6 +68,8 @@
 	const updateStopMessages: Record<StopReason, () => string> = {
 		crashed: m.plugin_update_crashed,
 		hung: m.plugin_update_hung,
+		flooded: m.plugin_update_flooded,
+		suspected: m.plugin_update_suspected,
 		changed: m.plugin_update_failed,
 		failed: m.plugin_update_failed,
 		untested: m.plugin_update_untested,

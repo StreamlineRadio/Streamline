@@ -278,6 +278,85 @@ describe('the focus of a Modal', () => {
 	});
 });
 
+describe('Modals that cover the page, on each other', () => {
+	const dialogOf = (control: HTMLElement) => control.closest('[role="dialog"]');
+	const over = () =>
+		render(Modal, { title: 'Quit', onClose: vi.fn(), children: body('<button>Quit</button>') });
+	/** As the mouse does it: the second press of a double-click has a 2. */
+	const click = async (control: HTMLElement, detail: number) => {
+		const isKept = await fireEvent.mouseDown(control, { detail });
+		await fireEvent.click(control, { detail });
+		return isKept;
+	};
+
+	it('leave only the top one to be used', () => {
+		const below = renderDialog();
+		const middle = over();
+		const top = over();
+		const quit = (rendered: ReturnType<typeof over>) =>
+			within(rendered.container).getByRole('button', { name: 'Quit' });
+
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		expect(dialogOf(quit(middle))).toHaveAttribute('inert');
+		expect(dialogOf(quit(top))).not.toHaveAttribute('inert');
+		top.unmount();
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		expect(dialogOf(quit(middle))).not.toHaveAttribute('inert');
+		middle.unmount();
+		expect(dialogOf(below.save)).not.toHaveAttribute('inert');
+	});
+
+	it('give the one below the focus back after it can be used again', () => {
+		const below = renderDialog();
+		below.save.focus();
+		const focus = vi.spyOn(below.save, 'focus').mockImplementation(() => {
+			expect(dialogOf(below.save)).not.toHaveAttribute('inert');
+		});
+		const top = over();
+
+		top.unmount();
+
+		// Without scrolling: what is below stays as it was.
+		expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+	});
+
+	it('keep the second click of a double-click on the top one from the one that comes free', async () => {
+		const below = renderDialog();
+		const save = vi.fn();
+		below.save.addEventListener('click', save);
+		await click(below.save, 1);
+		save.mockClear();
+		const top = over();
+		await click(within(top.container).getByRole('button', { name: 'Quit' }), 1);
+		top.unmount();
+
+		expect(await click(below.save, 2)).toBe(false);
+		expect(save).not.toHaveBeenCalled();
+
+		await click(below.save, 1);
+		expect(await click(below.save, 2)).toBe(true);
+		expect(save).toHaveBeenCalledTimes(2);
+	});
+
+	it('keep the rest of a double-click from before them out', async () => {
+		const dialog = renderDialog();
+		const save = vi.fn();
+		dialog.save.addEventListener('click', save);
+
+		await click(dialog.save, 2);
+
+		expect(save).not.toHaveBeenCalled();
+	});
+
+	it('keep a held Enter from pressing anything in them', async () => {
+		const { save } = renderDialog();
+
+		expect(await fireEvent.keyDown(save, { key: 'Enter' })).toBe(true);
+		expect(await fireEvent.keyDown(save, { key: 'Enter', repeat: true })).toBe(false);
+		expect(await fireEvent.keyDown(save, { key: 'a', repeat: true })).toBe(true);
+	});
+});
+
 describe('a Modal of a module window', () => {
 	let moduleWindow: HTMLElement;
 	let opener: HTMLButtonElement;

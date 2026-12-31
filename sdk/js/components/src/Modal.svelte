@@ -12,9 +12,23 @@
 	/** The last one opened last. */
 	const openDialogs: OpenDialog[] = [];
 
+	/** The one that closed last, for another that takes its place in the same update. */
+	let closedDialog: OpenDialog | undefined;
+
+	/** The dialog that covers the page in which the mouse was last pressed. */
+	let pressedIn: HTMLElement | undefined;
+
 	/** The top dialog of a window, or without one the top dialog of those that cover the page. */
 	const topDialog = (windowDialogs?: WindowDialogs) =>
 		openDialogs.filter((dialog) => dialog.windowDialogs === windowDialogs).at(-1)?.element;
+
+	/** Those that cover the page lie on each other, and only the top one can be used. */
+	function blockAllButTop() {
+		const top = topDialog();
+		for (const { element, windowDialogs } of openDialogs) {
+			if (!windowDialogs) element.toggleAttribute('inert', element !== top);
+		}
+	}
 
 	const tabbableIn = (dialog: HTMLElement) =>
 		Array.from(
@@ -79,12 +93,18 @@
 	function open(dialog: HTMLElement) {
 		openDialog = dialog;
 		const own: OpenDialog = { element: dialog, windowDialogs, opener };
+		// What was in that one is gone, so this one gives the focus back to where that one would have.
+		if (closedDialog?.element.contains(own.opener)) own.opener = closedDialog.opener;
 		openDialogs.push(own);
+		blockAllButTop();
 		// What the layer reads must not open the dialog again when it changes.
 		const takeOut = untrack(() => windowDialogs?.open(dialog));
 		if (windowDialogs) void tick().then(() => (hasContent = true));
 		return () => {
 			openDialogs.splice(openDialogs.indexOf(own), 1);
+			closedDialog = own;
+			// Before the focus goes back, which what is inert can't take.
+			blockAllButTop();
 			// One over this one that closes after it, as when both go at once, has nothing here to go back to.
 			for (const over of openDialogs) if (dialog.contains(over.opener)) over.opener = own.opener;
 			const active = document.activeElement;
@@ -94,7 +114,10 @@
 			takeOut?.();
 			// The user works elsewhere by now.
 			if (!hadFocus) return;
-			if (own.opener instanceof HTMLElement && own.opener.isConnected) own.opener.focus();
+			// Without scrolling, so what was below stays as it was.
+			if (own.opener instanceof HTMLElement && own.opener.isConnected) {
+				own.opener.focus({ preventScroll: true });
+			}
 			if (document.activeElement === document.body) topDialog(windowDialogs)?.focus();
 		};
 	}
@@ -109,6 +132,24 @@
 		if (content.contains(document.activeElement)) return;
 		const controls = tabbableIn(content);
 		(controls.find((control) => !header?.contains(control)) ?? controls[0])?.focus();
+	}
+
+	/**
+	 * The second click of a double-click was for the dialog that was here before, unless the first one
+	 * was in this one too.
+	 */
+	function dropLeftOver(event: MouseEvent) {
+		if (event.detail <= 1) {
+			if (event.type === 'mousedown') pressedIn = openDialog;
+		} else if (pressedIn !== openDialog) {
+			event.preventDefault();
+			event.stopPropagation();
+		}
+	}
+
+	/** A held key was for the dialog that was here before, or would answer this one twice. */
+	function dropHeldKey(event: KeyboardEvent) {
+		if (event.repeat && event.key === 'Enter') event.preventDefault();
 	}
 
 	/** Only the top dialog answers, so stacked dialogs don't all close or share the focus. */
@@ -142,6 +183,9 @@
 		role="presentation"
 		class="[container-type:size] fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
 		data-modal
+		onmousedowncapture={dropLeftOver}
+		onclickcapture={dropLeftOver}
+		onkeydowncapture={dropHeldKey}
 		onmousedown={(event) => {
 			if (event.target === event.currentTarget) event.preventDefault();
 		}}

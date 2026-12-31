@@ -1,5 +1,6 @@
+import { Modal } from '@streamline/components';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
-import { tick, type ComponentProps } from 'svelte';
+import { createRawSnippet, tick, type ComponentProps } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ListedModule_Serialize as ListedModule, StopReason } from '../lib/bindings';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
@@ -47,6 +48,7 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	enabled: true,
 	hidden: false,
 	name: { en: 'Jingles', nl: 'Jingles en meer' },
+	author: 'Alice Radio',
 	version: '2.1.0',
 	sha256: 'ab',
 	hasWindows: true,
@@ -54,7 +56,7 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	stop: null,
 	...overrides
 });
-const deck = listed({ builtIn: true, name: null, version: null, sha256: null });
+const deck = listed({ builtIn: true, name: null, author: null, version: null, sha256: null });
 const stopped = (reason: StopReason, overrides: Partial<ListedModule['stop']> = {}) =>
 	listed({
 		status: 'stopped',
@@ -119,6 +121,27 @@ describe('PluginsDialog', () => {
 		expect(installed[0]).toHaveTextContent('Version 2.1.0');
 	});
 
+	it('has the maker of each plugin beside its version, and none for what comes with the app', async () => {
+		const { rerender } = renderList({ [DECK]: deck, [JINGLES]: listed() });
+		const maker = () => within(rowOf(JINGLES)).getByText('by \u2068Alice Radio\u2069');
+
+		expect(maker().parentElement).toHaveTextContent('com.alice.jingles Version 2.1.0 by');
+		// It is a name from outside, and is cut when it is long.
+		expect(maker()).toHaveAttribute('translate', 'no');
+		expect(maker()).toHaveAttribute('title', 'Alice Radio');
+		expect(rowOf(DECK)).not.toHaveTextContent(/\bby\b/);
+		await rerender({ modules: { [JINGLES]: listed({ author: 'Bob' }) } });
+		expect(rowOf(JINGLES)).toHaveTextContent('by \u2068Bob\u2069');
+	});
+
+	it('says who made a plugin in the language of the app', () => {
+		overwriteGetLocale(() => 'nl');
+
+		renderList({ [JINGLES]: listed() });
+
+		expect(rowOf(JINGLES)).toHaveTextContent('van \u2068Alice Radio\u2069');
+	});
+
 	it('says it when no plugin is installed', () => {
 		renderList({ [DECK]: deck });
 
@@ -126,10 +149,11 @@ describe('PluginsDialog', () => {
 	});
 
 	it('has the id for the name of a plugin that could not be read, and no version', () => {
-		renderList({ [JINGLES]: { ...stopped('failed'), name: null, version: null } });
+		renderList({ [JINGLES]: { ...stopped('failed'), name: null, author: null, version: null } });
 
 		expect(within(rowOf(JINGLES)).getByRole('heading')).toHaveTextContent(JINGLES);
 		expect(rowOf(JINGLES)).not.toHaveTextContent('Version');
+		expect(rowOf(JINGLES)).not.toHaveTextContent(/\bby\b/);
 	});
 
 	it('has the names in the language of the app', () => {
@@ -421,25 +445,43 @@ describe('PluginsDialog', () => {
 	});
 
 	describe('the focus and the keys', () => {
-		it('start on Close, and go back to where the user was after another dialog', async () => {
-			const { props, unmount } = renderList({ [DECK]: deck, [JINGLES]: listed() });
+		/** Another dialog, which comes over the list. */
+		const cover = () =>
+			render(Modal, {
+				title: 'Over',
+				onClose: vi.fn(),
+				children: createRawSnippet(() => ({ render: () => '<button>Yes</button>' }))
+			});
+
+		it('start on Close', () => {
+			renderList({ [DECK]: deck, [JINGLES]: listed() });
+
 			expect(closeButton()).toHaveFocus();
-			button(REMOVE_JINGLES).focus();
-			unmount();
-
-			render(PluginsDialog, props);
-
-			expect(button(REMOVE_JINGLES)).toHaveFocus();
 		});
 
-		it('start on Close when what the user was at is gone', () => {
-			const { props, unmount } = renderList({ [DECK]: deck, [JINGLES]: listed() });
-			button(REMOVE_JINGLES).focus();
-			unmount();
+		it.each([
+			['the button that removes', () => button(REMOVE_JINGLES)],
+			['a switch', () => toggle('On: Jingles')]
+		])('are back on %s after a dialog that came from it', async (_, control) => {
+			renderList({ [DECK]: deck, [JINGLES]: listed() });
+			await fireEvent.click(control());
 
-			render(PluginsDialog, { ...props, modules: { [DECK]: deck } });
+			const over = cover();
+			expect(control().closest('[role="dialog"]')).toHaveAttribute('inert');
+			over.unmount();
 
-			expect(closeButton()).toHaveFocus();
+			expect(control()).toHaveFocus();
+		});
+
+		it('are on Close when what the dialog came from is gone by the time it closes', async () => {
+			const { rerender } = renderList({ [DECK]: deck, [JINGLES]: listed() });
+			await fireEvent.click(button(REMOVE_JINGLES));
+			const over = cover();
+
+			await rerender({ modules: { [DECK]: deck } });
+			over.unmount();
+
+			await vi.waitFor(() => expect(closeButton()).toHaveFocus());
 		});
 
 		it('are not for the second click of a double-click that began before it', async () => {

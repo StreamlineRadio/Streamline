@@ -24,7 +24,8 @@ maxLength = 20
 default = "Hello"
 `;
 /** One of the app, and not that of a window. */
-const DIALOG = '[data-modal] [role="dialog"]';
+/** The top one: dialogs lie on each other, and those below are inert. */
+const DIALOG = '[data-modal] [role="dialog"]:not([inert])';
 const MENU_ITEM = '[role="menuitem"]';
 const WINDOW = '[data-window-id="jingles-1"]';
 const PLACEHOLDER = "This module isn't installed.";

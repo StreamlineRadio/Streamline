@@ -14,12 +14,16 @@ import { KEYS } from './webdriver.ts';
 
 const DECK = 'streamline.deck';
 const JINGLES = 'com.example.jingles';
+const DROPPED = 'com.example.dropped';
 const WORKER = 'com.example.worker';
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LC_ALL: 'C.UTF-8', LANGUAGE: 'en' };
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const DIALOG = '[data-modal] [role="dialog"]';
+/** Dialogs lie on each other, and only the top one can be used. */
+const TOP = `${DIALOG}:not([inert])`;
 const LIST = `${DIALOG}:has([data-control])`;
+const LIST_BELOW = `${LIST}[inert]`;
 /** The messages of the app, without one that slides out: that is still in the page for a moment. */
 const MESSAGE = '[data-toast-id]:not([inert])';
 const CRASHED = 'This module crashed and has stopped.';
@@ -105,8 +109,8 @@ describe('the list of plugins', () => {
 			loadAgain(moduleId)
 		);
 
-	/** Presses the button with this text in the dialog, or in what has another selector. */
-	const pressButton = (label: string, selector = DIALOG) =>
+	/** Presses the button with this text in the top dialog, or in what has another selector. */
+	const pressButton = (label: string, selector = TOP) =>
 		waitUntil(`${label} in ${selector}`, () =>
 			run<boolean>(
 				`const found = [...document.querySelectorAll(arguments[1] + ' button')].findLast(
@@ -123,8 +127,9 @@ describe('the list of plugins', () => {
 		await app.ui.click('[data-testid="menu-settings-plugins"]');
 		await listIsBack();
 	};
+	/** There, with nothing over it. */
 	const listIsBack = async () => {
-		await waitUntil('the list', () => isThere(LIST));
+		await waitUntil('the list', () => isThere(`${LIST}:not([inert])`));
 		await dialogsArePlaced(app.ui);
 	};
 	const closeList = async () => {
@@ -136,14 +141,23 @@ describe('the list of plugins', () => {
 			`the window ${windowId} to ${isExpected ? 'show' : 'go'}`,
 			async () => (await isThere(`[data-window-id="${windowId}"]`)) === isExpected
 		);
+	/** The dialog that came over the list, which stays where it was. */
+	const comesOverTheList = async (text: string) => {
+		await says(TOP, text);
+		await dialogsArePlaced(app.ui);
+		assert.ok(await isThere(LIST_BELOW));
+	};
 	/** The button to install does nothing until the user can have seen the question. */
-	const installFromFolder = async (file: string, done?: string) => {
+	const installFromFolder = async (file: string, done: string, moduleId: string) => {
+		const under = await placesOf(LIST);
 		await app.ui.click(`${LIST} button[data-control="file ${file}"]`);
-		await says(DIALOG, 'Installing a plugin is at your own risk.');
-		assert.equal(await isThere(LIST), false);
+		await comesOverTheList('Installing a plugin is at your own risk.');
 		await sleep(700);
 		await pressButton('Install');
-		if (done) await says(DIALOG, done, COMPILE_TIMEOUT_MS);
+		await says(TOP, done, COMPILE_TIMEOUT_MS);
+		// The list goes on under it, and has the plugin by now.
+		await waitUntil('the row under the window', () => isThere(row(moduleId)));
+		assert.deepEqual(await placesOf(LIST), under);
 		await pressButton('Close');
 		await listIsBack();
 	};
@@ -159,6 +173,10 @@ describe('the list of plugins', () => {
 				packModule(JINGLES, { 'index.js': page }, { name: 'Jingles', version: '1.4.0' })
 			);
 			await writeFile(path.join(dropIn, 'worker.slplugin'), packIdleModule(WORKER, 'Worker'));
+			await writeFile(
+				path.join(dataDir, 'dropped.slplugin'),
+				packModule(DROPPED, { 'index.js': page }, { name: 'Dropped' })
+			);
 			await writeFile(path.join(dataDir, 'song.wav'), silentWav(120));
 			app = await startApp({ environment: ENVIRONMENT, dataDir });
 			const moduleWindow = (id: string, moduleId: string, x: number) => ({
@@ -203,14 +221,19 @@ describe('the list of plugins', () => {
 		assert.match(await textOf(row(DECK)), /Running\./);
 		assert.equal(await isThere(`${control('remove', DECK)} button`), false);
 
-		await installFromFolder('jingles.slplugin', 'The plugin is installed.');
+		await installFromFolder('jingles.slplugin', 'The plugin is installed.', JINGLES);
 		await says(LIST, 'Jingles');
-		assert.match(await textOf(row(JINGLES)), /Version 1\.4\.0/);
+		// What comes with the app has no maker to name.
+		assert.match(await textOf(row(JINGLES)), /Version 1\.4\.0\s+by \W*E2E/);
+		assert.doesNotMatch(await textOf(row(DECK)), /\bby\b/);
 		assert.ok(await isThere(`${LIST} button[data-control="file worker.slplugin"]`));
 		// This one goes on after its window is closed.
-		await installFromFolder('worker.slplugin');
+		await installFromFolder(
+			'worker.slplugin',
+			'It has no window and works in the background.',
+			WORKER
+		);
 
-		await waitUntil('the worker', () => isThere(row(WORKER)), COMPILE_TIMEOUT_MS);
 		await says(row(WORKER), WORKS_IN_BACKGROUND, COMPILE_TIMEOUT_MS);
 		await waitUntil('the files to go', async () => {
 			return !(await textOf(LIST)).includes('not installed');
@@ -246,7 +269,7 @@ describe('the list of plugins', () => {
 		assert.deepEqual(await placesOf('[data-window-id="jingles-1"]'), windowBefore);
 	});
 
-	it('makes way for the question about a deck that plays, and is back as it was', async () => {
+	it('stays under the question about a deck that plays, which has the keys and the mouse', async () => {
 		const question = 'A deck is playing. If you turn the Deck off, it stops at once.';
 		const song = path.join(dataDir, 'song.wav');
 		await app.inspect.call('drop_files', { paths: [song] });
@@ -259,17 +282,35 @@ describe('the list of plugins', () => {
 			timeoutMs: 10_000
 		});
 
+		await scrollTo(row(DECK));
+		const under = await listPlaces();
+
 		await toggle('enabled', DECK);
-		await says(DIALOG, question);
-		assert.equal(await isThere(LIST), false);
+		await comesOverTheList(question);
+		assert.deepEqual(await listPlaces(), under);
+		// Nothing of the list is where the mouse gets to it, and Tab stays in the question.
+		assert.equal(
+			await run(
+				`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+				return document.elementFromPoint(x + width / 2, y + height / 2).closest(arguments[1]) !== null;`,
+				`${control('hidden', DECK)} label`,
+				LIST
+			),
+			false
+		);
+		for (let presses = 0; presses < 3; presses++) {
+			await app.ui.press(KEYS.tab);
+			assert.ok(await run('return document.activeElement.closest(arguments[0]) !== null;', TOP));
+		}
 		await app.ui.press(KEYS.escape);
 		await listIsBack();
 		assert.equal(await inFocus(), `enabled ${DECK}`);
+		assert.deepEqual(await listPlaces(), under);
 		await waitUntil('the switch to be on again', () => isOn('enabled', DECK));
 		await windowIsThere('deck', true);
 
 		await toggle('enabled', DECK);
-		await says(DIALOG, question);
+		await says(TOP, question);
 		await pressButton('Turn off');
 		await listIsBack();
 		await says(row(DECK), 'Turned off.');
@@ -419,16 +460,55 @@ describe('the list of plugins', () => {
 		}
 	});
 
-	it('removes a plugin after the question, and is back without it', async () => {
+	it('stays under the question about removing a plugin, which one Escape closes alone', async () => {
 		await openList();
+		await scrollTo(control('remove', JINGLES));
+		const under = await listPlaces();
 
 		await press(`${control('remove', JINGLES)} button`);
-		await says(DIALOG, 'Do you want to remove this plugin?');
-		assert.equal(await isThere(LIST), false);
-		await pressButton('Cancel');
+		await comesOverTheList('Do you want to remove this plugin?');
+		assert.deepEqual(await listPlaces(), under);
+		await app.ui.press(KEYS.escape);
+
 		await listIsBack();
 		assert.equal(await inFocus(), `remove ${JINGLES}`);
+		assert.deepEqual(await listPlaces(), under);
+	});
+
+	it('gets nothing of the second click of a double-click on the question over it', async () => {
 		await press(`${control('remove', JINGLES)} button`);
+		await comesOverTheList('Do you want to remove this plugin?');
+		await run(
+			`window.presses = [];
+			window.reached = 0;
+			addEventListener('mousedown', ({ detail }) => window.presses.push(detail), true);
+			document.querySelector(arguments[0]).addEventListener('click', () => window.reached++, true);
+			return null;`,
+			LIST
+		);
+		const [{ x, y, width, height }] = await placesOf(`${TOP} [data-scrolls-along] button`);
+		const cancel = { x: x + width / 2, y: y + height / 2 };
+
+		await app.ui.doubleClick(cancel);
+
+		await listIsBack();
+		assert.deepEqual(await run('return window.presses;'), [1, 2]);
+		// The second one came down on the list, which did nothing with it.
+		assert.ok(
+			await run(
+				'return document.elementFromPoint(arguments[0], arguments[1]).closest(arguments[2]) !== null;',
+				cancel.x,
+				cancel.y,
+				LIST
+			)
+		);
+		assert.equal(await run('return window.reached;'), 0);
+		assert.equal(await inFocus(), `remove ${JINGLES}`);
+	});
+
+	it('removes a plugin after the question, and is without it then', async () => {
+		await press(`${control('remove', JINGLES)} button`);
+		await comesOverTheList('Do you want to remove this plugin?');
 		await pressButton('Remove');
 
 		await listIsBack();
@@ -438,5 +518,22 @@ describe('the list of plugins', () => {
 		// Its file is still in the folder, so it can be installed again from here.
 		await says(LIST, 'jingles.slplugin');
 		await closeList();
+	});
+
+	it('has the window for a dropped file over it, and goes along for the window of the plugin', async () => {
+		await openList();
+		await app.inspect.call('drop_files', {
+			paths: [path.join(dataDir, 'dropped.slplugin')],
+			at: { x: 200, y: 200 }
+		});
+		await comesOverTheList('Installing a plugin is at your own risk.');
+		await sleep(700);
+		await pressButton('Install');
+		await says(TOP, 'It works in a window of its own.', COMPILE_TIMEOUT_MS);
+
+		await pressButton('Open its window');
+
+		await waitUntil('the dialogs to go', async () => !(await isThere(DIALOG)));
+		await waitUntil('its window', () => isThere(`section[aria-label="${DROPPED}"]`));
 	});
 });

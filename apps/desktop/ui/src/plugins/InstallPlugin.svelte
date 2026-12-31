@@ -11,7 +11,7 @@
 	import { inLanguageOfApp } from '../lib/in-language';
 	import { isolated } from '../modules/shown-text';
 	import { m } from '../paraglide/messages.js';
-	import { dropHeldKey, focusInPlace, isLeftOver } from './question-buttons';
+	import { focusInPlace, isLeftOver } from './question-buttons';
 	import { listOfNames } from './plugin-names';
 	import PluginFacts from './PluginFacts.svelte';
 
@@ -281,7 +281,6 @@
 				type="button"
 				class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
 				onclick={(event) => isLeftOver(event) || close()}
-				onkeydown={dropHeldKey}
 				{@attach focusInPlace}
 			>
 				{@render label(
@@ -301,7 +300,6 @@
 				aria-disabled={!isAsking && !canOpenWindow}
 				onmousedown={keepFocus}
 				onclick={(event) => isLeftOver(event) || act()}
-				onkeydown={dropHeldKey}
 			>
 				{@render label(
 					[

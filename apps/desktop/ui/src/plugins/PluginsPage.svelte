@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { commands, type ListedModule_Serialize as ListedModule } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
 	import { windowTitle } from '../modules/window-title';
@@ -52,7 +53,7 @@
 	$effect(() => list.settle(modules));
 	$effect(() => {
 		void packages;
-		void list.lookForFiles();
+		void untrack(() => list.lookForFiles());
 	});
 
 	const warn = (what: string) => (err: unknown) => console.warn(what, err);
@@ -61,19 +62,14 @@
 	const installFile = (file: string) =>
 		commands.pluginFolderInstall(file).catch(warn('cannot install a file of the folder'));
 
-	/** Back to where the user was, before the dialog made room for another one. */
-	function goBack(page: HTMLElement) {
-		page.scrollTop = list.place.scrollTop;
-		const places = [...page.querySelectorAll<HTMLElement>('[data-control]')];
-		const place = places.find(({ dataset }) => dataset.control === list.place.control);
-		const control = place?.matches('button') ? place : place?.querySelector('button, input');
-		if (control instanceof HTMLElement) control.focus();
-		else list.place.control = undefined;
-	}
-
-	function rememberControl({ target }: Event) {
-		const place = target instanceof Element && target.closest<HTMLElement>('[data-control]');
-		list.place.control = place ? place.dataset.control : undefined;
+	/**
+	 * WebKit on macOS leaves the focus where it was on a click, and a dialog that comes from a control
+	 * gives the focus back to what had it.
+	 */
+	function focusClicked({ target }: Event) {
+		if (target instanceof Element) {
+			target.closest<HTMLElement>('button, input')?.focus({ preventScroll: true });
+		}
 	}
 </script>
 
@@ -112,10 +108,7 @@
 <div
 	class="flex h-full flex-col gap-5 overflow-y-auto pr-3 *:shrink-0"
 	role="presentation"
-	onscroll={({ currentTarget }) => (list.place.scrollTop = currentTarget.scrollTop)}
-	onfocusin={rememberControl}
-	onclickcapture={rememberControl}
-	{@attach goBack}
+	onclickcapture={focusClicked}
 >
 	<section aria-labelledby="{pageId}-built-in" class="flex flex-col gap-2">
 		<h2 id="{pageId}-built-in" class="text-xs font-semibold text-primary-300">

@@ -68,7 +68,7 @@ access = "control"
 
 With `kind = "window"` your plugin has windows in the layout. It needs `[ui]`, and its package needs a page, `ui/index.js`.
 
-With `kind = "headless"` it has no window and runs in the background. It can't have `[ui]` or `singleton = true`. The user finds its settings in the Settings menu, under "Modules without a window".
+With `kind = "headless"` it has no window and runs in the background. It can't have `[ui]` or `singleton = true`. The user finds its settings behind the gear in the list of plugins, under "Plugins…" in the Settings menu.
 
 With `singleton = true` all windows of your plugin share one state and one set of settings, which belong to the app and not to a layout. The user can still open several windows. It is `false` when you leave it out.
 

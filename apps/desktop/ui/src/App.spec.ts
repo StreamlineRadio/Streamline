@@ -404,7 +404,7 @@ describe('App', () => {
 			render(App);
 			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 			subscriptions[0][0].onmessage([
-				{ kind: 'snapshot', epoch: 1, seq, entries: [switches(installed), ...entries] }
+				{ kind: 'snapshot', epoch: 1, seq, entries: [listing(installed), ...entries] }
 			]);
 			await tick();
 		}
@@ -870,7 +870,14 @@ describe('App', () => {
 				modules: Object.fromEntries(
 					Object.entries(settings).map(([moduleId, { name, isHeadless }]) => [
 						moduleId,
-						{ builtIn: false, enabled: true, hidden: false, name, hasWindows: !isHeadless }
+						{
+							builtIn: false,
+							enabled: true,
+							hidden: false,
+							// A window of a plugin without a name here is titled by its id.
+							name: isHeadless ? name : null,
+							hasWindows: !isHeadless
+						}
 					])
 				),
 				settings

@@ -52,6 +52,7 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	hasWindows: true,
 	status: 'running',
 	stop: null,
+	windowSize: null,
 	...overrides
 });
 const deck = listed({ builtIn: true, name: null, version: null, sha256: null });

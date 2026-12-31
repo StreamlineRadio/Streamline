@@ -10,6 +10,11 @@ const module = (overrides: Partial<ListedModule_Serialize> = {}): ListedModule_S
 	hidden: false,
 	name: null,
 	windowSize: size,
+	version: null,
+	sha256: null,
+	hasWindows: true,
+	status: 'running',
+	stop: null,
 	...overrides
 });
 const names = (modules: Record<string, ListedModule_Serialize>) =>

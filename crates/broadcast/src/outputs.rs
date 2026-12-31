@@ -901,19 +901,18 @@ impl Outputs {
         self.settle(desk);
     }
 
-    /// Whether a device is silent for a moment that would not be without a pick of this buffer.
+    /// Whether a device is silent for a moment that would not be without a pick of this buffer. One that
+    /// has yet to open for the last pick opens once, for this one instead.
     pub fn would_reopen(&self, buffer_frames: u32) -> bool {
         let desk = self.lock();
         let mut streams = desk.streams.iter();
-        streams.any(|stream| match desk.reopening_of(stream) {
-            None => would_reopen(stream, buffer_frames),
-            // It opens once for the last pick, or not at all when it has this buffer.
-            Some(Reopening { asks_for: None, .. }) => false,
-            // It opens once more after this.
-            Some(Reopening {
-                asks_for: Some(frames),
-                ..
-            }) => !stream.gets_the_same_buffer(*frames, buffer_frames),
+        streams.any(|stream| {
+            let reopening = desk.reopening_of(stream);
+            let opens_for = |frames| match reopening.and_then(|reopening| reopening.asks_for) {
+                Some(asked) => !stream.gets_the_same_buffer(asked, frames),
+                None => would_reopen(stream, frames),
+            };
+            opens_for(buffer_frames) && !opens_for(desk.buffer_frames)
         })
     }
 
@@ -3117,6 +3116,12 @@ mod tests {
             assert!(studio.outputs.would_reopen(1024));
             assert!(!studio.outputs.would_reopen(512), "it is on its way");
             at_once(|| studio.outputs.set_buffer_frames(256));
+            for frames in [64, 256, 512, 1024] {
+                assert!(
+                    !studio.outputs.would_reopen(frames),
+                    "it opens once more already, or not at all: {frames}"
+                );
+            }
             studio.devices.hang(AudioHost::PipeWire, false);
             studio.rest();
 
@@ -3124,6 +3129,29 @@ mod tests {
             assert!(!studio.outputs.would_reopen(256));
             assert_eq!(studio.status("a"), "open");
             assert!(studio.is_on_air());
+        }
+
+        #[test]
+        fn a_device_that_opens_again_after_the_change_of_layout_opens_once_for_the_last_pick() {
+            let studio = studio(&["speakers"]);
+            studio.follow(&[("a", Some("speakers"))]);
+            studio.devices.hang(AudioHost::PipeWire, true);
+            let next = studio.layout("next", &[("b", None)]);
+            at_once(|| studio.outputs.follow(next, true));
+            assert!(studio.outputs.would_reopen(512));
+            at_once(|| studio.outputs.set_buffer_frames(512));
+
+            for frames in [64, 256, 512] {
+                assert!(
+                    !studio.outputs.would_reopen(frames),
+                    "it opens again already, or not at all: {frames}"
+                );
+            }
+            studio.devices.hang(AudioHost::PipeWire, false);
+            studio.rest();
+
+            assert_eq!(studio.buffers(["speakers"]), [512]);
+            assert_eq!(studio.status("b"), "open");
         }
 
         #[test]

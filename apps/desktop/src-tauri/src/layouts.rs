@@ -98,8 +98,8 @@ pub async fn layout_save<R: Runtime>(
 }
 
 /// Has another layout take over as the active one. What plays fades out first, which takes a second, and
-/// what the new layout has runs by the time that this answers. While the app is on air the user is asked
-/// first: `false` when he kept the layout that is open.
+/// what the new layout has runs by the time that this answers. While the app is on air or records the
+/// user is asked first: `false` when he kept the layout that is open.
 #[tauri::command]
 pub async fn layout_switch<R: Runtime>(
     app: AppHandle<R>,

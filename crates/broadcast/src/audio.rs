@@ -642,6 +642,7 @@ fn start_fan_out(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
+    use std::slice;
     use std::sync::atomic::AtomicBool;
 
     use serde_json::{Value, json};
@@ -1387,8 +1388,10 @@ pub(crate) mod tests {
         recording.wait_for_blocks(5);
 
         let started = Instant::now();
-        audio_engine.fade_out(&[playing, paused], FADE);
+        audio_engine.fade_out(&[playing.clone(), paused], FADE);
         assert!(started.elapsed() >= FADE - Duration::from_millis(20));
+        // On a busy machine the engine can fall so far behind that the fade isn't waited for.
+        wait_until("the end of the fade", || playing.player.is_closed());
         play(&audio_engine, &[]);
 
         recording.take();
@@ -1426,12 +1429,11 @@ pub(crate) mod tests {
             audio_engine.stop();
         });
 
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < FADE);
     }
 
     #[test]
     fn a_fade_out_gives_up_on_an_engine_that_stalls_and_holds_up_no_encoder_meanwhile() {
-        const FADE: Duration = Duration::from_millis(500);
         let host = host();
         let stall = Arc::new(Stall::default());
         let audio_engine = stallable_engine(&host, &stall);
@@ -1443,13 +1445,18 @@ pub(crate) mod tests {
         stall.asked.store(true, Ordering::Relaxed);
         wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
 
+        audio_engine.fade_out(slice::from_ref(&playing), Duration::from_millis(1));
+        assert!(!playing.player.is_closed(), "the engine stalls no more");
+
         thread::scope(|scope| {
-            let started = Instant::now();
-            let fading = scope.spawn(|| audio_engine.fade_out(&[playing], FADE));
-            audio_engine.set_tap_input(0, Endpoint::master());
+            let fading = scope.spawn(|| audio_engine.fade_out(&[playing], Duration::from_secs(60)));
+            // Many times, as the fade may have yet to start at the first ones.
+            for _ in 0..100 {
+                audio_engine.set_tap_input(0, Endpoint::master());
+                thread::sleep(Duration::from_millis(1));
+            }
             assert!(!fading.is_finished(), "they waited for it");
-            fading.join().unwrap();
-            assert!(started.elapsed() < 2 * FADE);
+            audio_engine.stop();
         });
     }
 

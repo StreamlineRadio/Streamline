@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord, type DevInspect } from './dev-inspect.ts';
@@ -125,6 +126,29 @@ class Page {
 		await this.waitForDeck(deckId, true);
 	}
 
+	/** The app has no dialog for a recording yet, so its row comes from here. */
+	async record(): Promise<void> {
+		const { dataDir, inspect } = this.app;
+		const database = new DatabaseSync(path.join(dataDir, 'streamline.db'), { timeout: 5_000 });
+		try {
+			database
+				.prepare(
+					`INSERT INTO encoder_configs (id, name, type, format, path_template)
+					VALUES ('recording', 'Recording', 'file', 'flac', ?)`
+				)
+				.run(path.join(dataDir, 'show.{format}'));
+		} finally {
+			database.close();
+		}
+		await rpc(inspect, 'encoder_start', { encoderId: 'recording', entered: null });
+		await this.waitForRecording();
+	}
+
+	async waitForRecording(): Promise<void> {
+		const state = { instance: 'recording', interface: 'streamline:encoder@1', field: 'state' };
+		await this.app.inspect.call('wait_for', { ...state, equals: 'live', timeoutMs: 10_000 });
+	}
+
 	async waitForDeck(deckId: string, isPlaying: boolean): Promise<void> {
 		const field = { instance: deckId, interface: 'streamline:deck@1', field: 'isPlaying' };
 		await this.app.inspect.call('wait_for', { ...field, equals: isPlaying, timeoutMs: 10_000 });
@@ -216,6 +240,16 @@ class Page {
 	async releaseStates(): Promise<void> {
 		await this.run(`window.heldStates.release(); return null;`);
 		await waitUntil('the next state', () => this.run(`return window.heldStates.taken > 0;`));
+	}
+
+	/** The bar and the meter of a deck move for a moment when a tone starts. */
+	async waitUntilSteady(): Promise<void> {
+		let last = '';
+		await waitUntil('the deck to be steady', async () => {
+			const previous = last;
+			last = JSON.stringify(await this.places());
+			return last === previous;
+		});
 	}
 
 	/** Of the menu bar, the status bar, and every window and everything in it. */
@@ -350,7 +384,10 @@ await describeWithIcecast('another layout on air', (icecast) => {
 		const [lateBeforeTone, from] = [await lateBlocks(), await hear(2)];
 		const to = await hear(2);
 		const lateInTone = (await lateBlocks()) - lateBeforeTone;
-		assertOnlyLateBlocks(measureTone(await decodePart(listener.heard, from, to)), lateInTone);
+		const heardTone = measureTone(await decodePart(listener.heard, from, to));
+		test.diagnostic(JSON.stringify({ ...heardTone, lateInTone }));
+		// Some of these were late just before what is measured here: the count is of a longer time.
+		assertOnlyLateBlocks(heardTone, lateInTone, 0);
 
 		const { health } = await readStats(probe);
 		assert.equal(health.encoderDropoutsPcm, 0);
@@ -394,38 +431,104 @@ describe('the layouts in a small window, in Dutch', () => {
 		await page?.app.stop();
 	});
 
+	const isInside = (selector: string) =>
+		page.run<boolean>(
+			`return [...document.querySelectorAll(arguments[0])].every((element) => {
+				const { left, top, right, bottom } = element.getBoundingClientRect();
+				return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+			});`,
+			selector
+		);
+
+	/** Without scrolling. */
+	const showsWholeText = () =>
+		page.run<boolean>(
+			`const text = document.querySelector(arguments[0] + ' p');
+			const visible = text.closest('[data-dialog-body]').getBoundingClientRect();
+			const { top, bottom } = text.getBoundingClientRect();
+			return top >= visible.top && bottom <= visible.bottom;`,
+			QUESTION
+		);
+
+	const fits = async (size: typeof SMALL_WINDOW, text: RegExp) => {
+		const { ui } = page.app;
+		await ui.resizeWindow(size.width, size.height);
+		await waitUntil('the new size', () =>
+			page.run<boolean>(`return innerWidth === arguments[0];`, size.width)
+		);
+		await dialogsArePlaced(ui);
+		const placesBefore = await page.places();
+
+		await page.openLayouts();
+		assert.equal(await isInside('[role="menu"]'), true, 'the menus');
+		await ui.click(layoutItem('evening'));
+		const question = await page.waitForQuestion();
+		await dialogsArePlaced(ui);
+		assert.match(question, text);
+		assert.equal(await isInside(`${QUESTION}, ${QUESTION} button`), true, 'the question');
+		assert.equal(await showsWholeText(), true, 'its text');
+		await waitUntil('the focus', async () => (await page.focusedText()) === 'Annuleren');
+		await page.answer('Annuleren');
+		await waitUntil('the question to close', async () => !(await page.isThere(QUESTION)));
+
+		assert.deepEqual(await page.places(), placesBefore);
+	};
+
 	for (const size of [SMALL_WINDOW, NORMAL_WINDOW]) {
 		it(`fit in ${size.width}x${size.height}, and so does the question`, async () => {
-			const { ui } = page.app;
-			await ui.resizeWindow(size.width, size.height);
-			await waitUntil('the new size', () =>
-				page.run<boolean>(`return innerWidth === arguments[0];`, size.width)
-			);
-			await dialogsArePlaced(ui);
-			const placesBefore = await page.places();
-			const isInside = (selector: string) =>
-				page.run<boolean>(
-					`return [...document.querySelectorAll(arguments[0])].every((element) => {
-						const { left, top, right, bottom } = element.getBoundingClientRect();
-						return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
-					});`,
-					selector
-				);
-
-			await page.openLayouts();
-			assert.equal(await isInside('[role="menu"]'), true, 'the menus');
-			await ui.click(layoutItem('evening'));
-			const question = await page.waitForQuestion();
-			await dialogsArePlaced(ui);
-			assert.match(question, /Er wordt uitgezonden\. De decks van de andere indeling/);
-			assert.equal(await isInside(`${QUESTION}, ${QUESTION} button`), true, 'the question');
-			await waitUntil('the focus', async () => (await page.focusedText()) === 'Annuleren');
-			await page.answer('Annuleren');
-			await waitUntil('the question to close', async () => !(await page.isThere(QUESTION)));
-
-			assert.deepEqual(await page.places(), placesBefore);
+			await fits(size, /Er wordt uitgezonden\. De decks van de andere indeling/);
 		});
 	}
+
+	it('fit with the longest question too, on air and recording with a song', async () => {
+		await page.playTone('deck-a');
+		await page.waitUntilSteady();
+		await page.record();
+		for (const size of [SMALL_WINDOW, NORMAL_WINDOW]) {
+			await fits(
+				size,
+				/Er wordt uitgezonden en opgenomen, en er speelt een nummer\. Dat fadet uit/
+			);
+		}
+	});
+});
+
+describe('another layout while only a recording runs', () => {
+	let page: Page;
+
+	before(async () => {
+		page = await startWithLayouts();
+		await page.record();
+	});
+
+	after(async () => {
+		await page?.app.stop();
+	});
+
+	it('asks first, and the recording goes on in its file', async () => {
+		await page.pick('evening');
+		const question = await page.waitForQuestion();
+		assert.match(question, /You are recording\. The decks of the other layout start empty/);
+		assert.match(question, /The recording goes on\./);
+		await waitUntil('the focus', async () => (await page.focusedText()) === 'Cancel');
+		await page.answer('Switch');
+
+		await waitUntil('the windows of evening', () => page.shows('deck-b'));
+		await page.waitForRecording();
+		const files = await readdir(page.app.dataDir);
+		assert.deepEqual(
+			files.filter((file) => file.startsWith('show')),
+			['show.flac']
+		);
+	});
+
+	it('asks nothing once the recording stopped', async () => {
+		await rpc(page.app.inspect, 'encoder_stop', { encoderId: 'recording' });
+
+		await page.pick('main');
+
+		await waitUntil('the windows of main', () => page.shows('deck-a'));
+	});
 });
 
 describe('another layout off air', () => {

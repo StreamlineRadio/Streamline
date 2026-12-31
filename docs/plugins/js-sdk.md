@@ -4,62 +4,27 @@
 
 You can also do without it. [The web UI of a module](./ui.md) says what Streamline expects, and a plain `index.js` without a build step is enough for that. That page also has the whole `hostApi`.
 
-`sdk/examples/hello-window` is a window to start from. It shows the decks with their level, plays and pauses them, and has a dialog to go to a position.
+[`streamline-plugin new`](./getting-started.md) makes a plugin with a window that uses this package. `sdk/examples/hello-window` is an example with more of the components. It shows the decks with their level, plays and pauses them, has a dialog to go to a position, and asks before it takes a song out.
 
 ## Getting it
 
-The package isn't on npm yet, so take it from the repository. You need [pnpm](https://pnpm.io) and the Node version in `.nvmrc`.
-
-```bash
-git clone https://github.com/StreamlineRadio/Streamline
-cd Streamline
-pnpm install
-pnpm compile
-cp -r sdk/examples/hello-window sdk/examples/my-window
-```
-
-Give the copy its own `name` in `package.json` and its own `id` in `manifest.toml`, and run `pnpm install` again. `pnpm compile` makes the texts of the components, so repeat it when you update the repository.
-
-The copy can also be outside of the repository. Put the way to your clone in its `package.json` then:
+The package isn't on npm yet, so it comes from a clone of Streamline. [Making a plugin](./getting-started.md#getting-it) says how to get that ready. A new plugin has the path of your clone in `ui/package.json`:
 
 ```json
-"@streamline/components": "link:../Streamline/sdk/js/components"
+"@streamline/components": "link:/home/alice/Streamline/sdk/js/components"
 ```
 
 ## Building
 
-```bash
-pnpm build
-```
+[`streamline-plugin pack`](./getting-started.md#building-and-packing) builds the window and makes the package.
 
-That gives `dist/ui/`, with `index.js` and the files of `public/`, such as the [texts](./ui.md#languages) in `public/messages/`.
+For the window alone, run `pnpm build` in `ui/`. That gives `ui/dist/`, with `index.js` and the files of `ui/public/`, such as the [texts](./ui.md#languages) in `ui/public/messages/`. `pnpm check` checks the types.
 
 The hello-window is 270 KB. Nearly all of that is Svelte, the icon library and the styles, so a larger window doesn't grow much from there.
 
-## Packing
-
-Streamline takes a plugin as one file, a `.slplugin`. That is a zip with this in it, without a folder around it:
-
-| In the package  | What it is                                                                   |
-| --------------- | ---------------------------------------------------------------------------- |
-| `manifest.toml` | [The manifest](./manifest.md), with the id, the name and the settings        |
-| `logic.wasm`    | The logic. Every package needs one, also when your plugin does all in its UI |
-| `ui/`           | The web UI, as `pnpm build` puts it in `dist/ui/`                            |
-
-For a window that does everything in its UI, this makes an empty `logic.wasm` and packs it all:
-
-```bash
-cp manifest.toml dist/
-cd dist
-printf '\0asm\x0d\0\1\0' > logic.wasm
-zip -FS -r ../my-window.slplugin manifest.toml logic.wasm ui
-```
-
-You can't install a package yet, see [what there isn't yet](#what-there-isnt-yet).
-
 ## The module
 
-This is the whole `src/index.ts`:
+This is the whole `ui/src/index.ts`:
 
 ```ts
 import type { Mount } from '@streamline/components';
@@ -73,18 +38,48 @@ export const mount: Mount = (element, hostApi) => {
 };
 ```
 
-And `src/style.css`:
+And `ui/src/style.css`:
 
 ```css
-@import 'tailwindcss';
+@import 'tailwindcss' source('.');
 @import '@streamline/components/styles.css';
 ```
 
-Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `vite.config.ts` does it for a `<style>` in a component.
+Streamline loads `index.js` and no CSS file, so the styles go in the script. `?inline` does that for `style.css`, and `emitCss: false` in `ui/vite.config.ts` does it for a `<style>` in a component. `attachDebugInfo: 'none'` in there keeps the paths of your files out of the script.
 
-The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css` has the icons and the form fields, and tells Tailwind which classes the components use. You can use Tailwind in your own components too, with the [colors of Streamline](./ui.md#colors): `bg-primary-900` or `text-danger-300`. They change along with the theme.
+The components are made with [Tailwind 4](https://tailwindcss.com). `styles.css` has the icons and the form fields, and tells Tailwind which classes the components use. `source('.')` lets it look for your own classes in `ui/src/` only. You can use Tailwind in your own components too, with the [colors of Streamline](./ui.md#colors): `bg-primary-900` or `text-danger-300`. They change along with the theme.
 
 If you only want the colors, import `@streamline/components/theme.css` with `theme(reference)` in place of `styles.css`.
+
+## A part of the settings dialog
+
+[Your own part of the settings dialog](./ui.md#your-own-part-of-the-settings-dialog) is a second file, `settings.js`. Its `mount` has the type `MountSettings`:
+
+```ts
+import type { MountSettings } from '@streamline/components';
+import { mount as mountApp } from 'svelte';
+import SettingsPage from './SettingsPage.svelte';
+import styles from './style.css?inline';
+
+export const mount: MountSettings = (element, hostApi) => {
+	document.head.append(Object.assign(document.createElement('style'), { textContent: styles }));
+	mountApp(SettingsPage, { target: element, props: { hostApi } });
+};
+```
+
+Build both files in `ui/vite.config.ts`:
+
+```ts
+lib: { entry: { index: 'src/index.ts', settings: 'src/settings.ts' }, formats: ['es'] }
+```
+
+What they share goes in a third file, which they load themselves. `hostApi` is a `SettingsHostApi` there. `followState` works with it, and `LevelMeter` doesn't.
+
+## A page in a dialog
+
+[A dialog with a page of your own](./ui.md#a-dialog-with-a-page-of-your-own) takes a `dialog.js` in the same way. Its `mount` has the type `MountDialog`, and its `hostApi` is a `DialogHostApi`. In `ui/vite.config.ts`, add `dialog: 'src/dialog.ts'` to the `entry`.
+
+For a question you need no page. The hello-window has one: it asks before it takes a song out of a deck.
 
 ## Following others
 
@@ -128,6 +123,27 @@ A command that isn't there, an argument with another name or a field that a deck
 A name such as `streamline:dekc@1`, which the app doesn't have, is an error too. For an interface of a Streamline that is newer than your package, put the name in a variable of the type `string`. It then works without types.
 
 You can import each type by its name, such as `DeckState`, `DeckSong` or `LibraryPage`. `AppInterfaces` has them all.
+
+A function of your own that takes the name of an interface is generic. Give its parameter the type `KnownName<Name>`, and pass `<Name>` on. With a parameter of the type `Name` it doesn't compile.
+
+```ts
+import {
+	followState,
+	type HostApi,
+	type InterfaceName,
+	type KnownName
+} from '@streamline/components';
+
+function followCount<Name extends InterfaceName>(
+	hostApi: HostApi,
+	interfaceName: KnownName<Name>,
+	show: (count: number) => void
+) {
+	return followState<Name>(hostApi, interfaceName, (states) => show(states.size));
+}
+
+followCount(hostApi, 'streamline:deck@1', (count) => (deckCount = count));
+```
 
 An interface of another plugin works the same, without types: the fields and the answers are `unknown`. Write down what its maker says about the state, and make that the type of what your function takes. Nothing checks it:
 
@@ -192,6 +208,85 @@ The icons are those of [Font Awesome](https://fontawesome.com/search?o=r&m=free&
 
 You give the texts yourself. The few that a component has of its own, such as the tooltip on the X of a dialog, are in English and Dutch. They follow the `lang` of your page, which Streamline sets to the language of your [texts](./ui.md#languages). Without files in `ui/messages/` nothing sets it, and they are in the language of Streamline. For a window that is only in English, set it yourself with `document.documentElement.lang = 'en'`.
 
+## Testing your window
+
+`fakeHostApi` from `@streamline/components/testing` gives your window a `hostApi` without Streamline. You set the state, you send the events and you see the commands. It has the types of the real one, so a wrong name or field is an error in `pnpm check`.
+
+As in Streamline, what you set or send reaches your window after the call, as a copy. So wait with `await tick()` before you look, also right after `render`.
+
+Add the test packages in `ui/`:
+
+```bash
+pnpm add -D vitest jsdom @testing-library/svelte
+```
+
+Then make `ui/vitest.config.ts`:
+
+```ts
+import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { svelteTesting } from '@testing-library/svelte/vite';
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+	plugins: [svelte(), svelteTesting()],
+	test: { environment: 'jsdom' }
+});
+```
+
+This is a test of the window that [`streamline-plugin new com.alice.jingles`](./getting-started.md#a-new-plugin) makes, as `ui/src/App.spec.ts`:
+
+```ts
+import { fakeHostApi } from '@streamline/components/testing';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { expect, it } from 'vitest';
+import messages from '../public/messages/en.json';
+import App from './App.svelte';
+
+const COUNTER = 'com.alice:jingles-counter@1';
+
+it('shows the count of the logic and asks for one more', async () => {
+	const fake = fakeHostApi({ messages: { en: messages } });
+	render(App, { hostApi: fake.hostApi });
+
+	fake.setState('window-1', COUNTER, { count: 2 });
+	await tick();
+	screen.getByText('Counted to 2');
+
+	await fireEvent.click(screen.getByRole('button', { name: 'Count one more' }));
+	expect(fake.commands).toMatchObject([{ instance: 'window-1', command: 'add' }]);
+});
+```
+
+`pnpm exec vitest run` runs it. `window-1` is the id of your window, unless you give another one.
+
+| On the fake                                       | What it does                                                        |
+| ------------------------------------------------- | ------------------------------------------------------------------- |
+| `hostApi`                                         | What your window gets                                               |
+| `setState(instance, interface, fields)`           | Sets these fields. Your window gets them as it does from Streamline |
+| `removeState(instance, interface)`                | The instance is gone                                                |
+| `sendEvent(instance, interface, event, payload)`  | Sends an event                                                      |
+| `commands`                                        | The commands that your window sent, the first one first             |
+| `answer(interface, command, (payload) => answer)` | What a command gives. Throw in there to refuse it                   |
+| `toasts`                                          | The [messages](./ui.md#messages) that are open                      |
+
+A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages`, `theme` and `liveFields`:
+
+```ts
+const fake = fakeHostApi({
+	language: 'nl',
+	messages: { en, nl },
+	theme: { '--color-primary-900': '#111827' },
+	liveFields: { 'com.alice:playlist@1': ['position'] }
+});
+```
+
+[Live fields](./ui.md#state), such as the `position` of a deck, reach your window in messages of their own. The fake knows those of the app. Name those of an interface of a plugin in `liveFields`.
+
+A question of `hostApi.ask` is cancelled. To say yes, use `vi.spyOn(fake.hostApi, 'ask').mockResolvedValue(true)`. A dialog closes at once, and there are no songs to drag, no meters and no covers. The fake is for a window, not for a [part of the settings dialog](#a-part-of-the-settings-dialog) or a [page in a dialog](#a-page-in-a-dialog).
+
+`sdk/examples/hello-window` and `sdk/examples/now-playing` have such a test.
+
 ## Without Svelte
 
 The components need Svelte 5. The types and `followState` don't:
@@ -223,7 +318,5 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 ## What there isn't yet
 
-- a command that makes a package (#362)
-- installing a package (#266). For now only a debug build of Streamline runs one, with `load_module` of the bridge in `crates/dev-inspect`. `apps/desktop/e2e/src/sdk-example.e2e.ts` does that with the hello-window, and opens windows for it
 - a level for each encoder (#343). They send the master unless the user picks another input, and the master has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can

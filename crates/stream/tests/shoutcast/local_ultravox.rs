@@ -15,7 +15,9 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::local_shoutcast::{listen, request, source_config, stat, wait_for_stat};
+use crate::local_shoutcast::{
+    SKIPPED_TITLES, listen, request, source_config, stat, the_server_shows, wait_for_stat,
+};
 use crate::support::{
     SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title, word_of_this_run,
 };
@@ -224,8 +226,29 @@ async fn the_port_for_shoutcast_1_sources_does_not_take_ultravox() {
     );
 }
 
-/// The server refuses some titles, as it does for Shoutcast 1. Ordinary players then show nothing,
-/// and players that know Ultravox get the title anyway, between the audio.
+#[tokio::test]
+async fn listeners_see_the_titles_that_the_server_skips() {
+    let Some(shoutcast) = streamline_test_servers::shoutcast() else {
+        return;
+    };
+    the_server_shows(&SKIPPED_TITLES, &shoutcast, 140, Stream::start_ultravox).await;
+}
+
+/// Over Ultravox the server puts the " - " behind the artist, and drops U+FEFF.
+#[tokio::test]
+async fn listeners_see_the_titles_that_the_server_skips_after_a_change_of_its_own() {
+    let Some(shoutcast) = streamline_test_servers::shoutcast() else {
+        return;
+    };
+    let examples = [
+        ("Band [50%]", "Song", "Band [50%]\u{A0} - Song"),
+        ("", "\u{FEFF}Track 1", "\u{A0}Track 1"),
+    ];
+    the_server_shows(&examples, &shoutcast, 150, Stream::start_ultravox).await;
+}
+
+/// The server skips the second title without the invisible space. Ordinary players and those that
+/// know Ultravox get all three between the audio.
 #[tokio::test]
 async fn players_get_the_titles_in_the_stream() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
@@ -234,10 +257,10 @@ async fn players_get_the_titles_in_the_stream() {
     let long = "\u{1F3B5}".repeat(1_000);
     let word = word_of_this_run();
     let first = format!("Band - Song {word}");
-    let refused = format!("Voices Carry {word}");
+    let skipped = format!("Voices Carry {word}");
     let songs = [
         tags("Band", &format!("Song {word}")),
-        tags("'Til Tuesday", &refused),
+        tags("'Til Tuesday", &skipped),
         tags(&long, &long),
     ];
     let (titles, receiver) = watch::channel(songs[0].clone());
@@ -260,7 +283,14 @@ async fn players_get_the_titles_in_the_stream() {
     eventually("the last title", || shown().len() >= songs.len()).await;
 
     let cut = "\u{1F3B5}".repeat(256);
-    assert_eq!(shown(), [first.as_str(), "", &format!("{cut} - {cut}")]);
+    assert_eq!(
+        shown(),
+        [
+            first,
+            format!("\u{A0}'Til Tuesday - {skipped}"),
+            format!("{cut} - {cut}")
+        ]
+    );
     let (audio, _) = ordinary.audio_and_titles();
     let note = "\u{1F3B5}".as_bytes();
     assert!(!audio.windows(note.len()).any(|bytes| bytes == note));
@@ -269,9 +299,9 @@ async fn players_get_the_titles_in_the_stream() {
     let at = frames
         .iter()
         .position(|frame| {
-            frame.message == TITLE && String::from_utf8_lossy(&frame.payload).contains(&refused)
+            frame.message == TITLE && String::from_utf8_lossy(&frame.payload).contains(&skipped)
         })
-        .expect("the player did not get the refused title");
+        .expect("the player did not get the skipped title");
     for around in [&frames[at - 1], &frames[at + 1]] {
         assert_eq!(around.message, MP3);
     }

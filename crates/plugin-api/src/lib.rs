@@ -23,7 +23,7 @@ pub use host_node::{BusName, HostNode, InvalidBusName, InvalidHostNode, MAX_NAME
 pub use interface::{Access, InterfaceId, InvalidInterfaceId};
 pub use manifest::{
     Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Port, PortKind, Requirement,
-    Setting, SettingKind, Size, WindowUi,
+    Setting, SettingKind, SettingsPage, Size, WindowUi,
 };
 pub use module_id::{InvalidModuleId, ModuleId, is_windows_device};
 pub use schema::{Field, FieldType, InterfaceSchema};

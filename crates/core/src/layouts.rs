@@ -797,6 +797,25 @@ impl Layouts {
         }));
     }
 
+    /// Takes the settings off every window of the module in every layout in memory, as the database
+    /// has already done for all layouts.
+    pub fn forget_settings(&self, module_id: &str) {
+        let instance_ids: Vec<String> = {
+            let state = lock(&self.inner.state);
+            let layouts = state.layouts.values();
+            let instances = layouts.flat_map(|in_memory| &in_memory.layout.instances);
+            let of_module = instances.filter(|instance| instance.module_id == module_id);
+            of_module.map(|instance| instance.id.clone()).collect()
+        };
+        for instance_id in instance_ids {
+            let patch = InstancePatch {
+                settings_json: Some("{}".to_owned()),
+                ..InstancePatch::default()
+            };
+            self.update_instance(&instance_id, patch);
+        }
+    }
+
     /// The layout as pretty-printed JSON, including its module windows.
     pub fn export(&self, id: &str) -> Result<String, LayoutError> {
         let layout = self
@@ -1237,6 +1256,48 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_forgotten_module_has_no_settings_left_in_a_layout_that_is_switched_to() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::ZERO);
+        let mut first = layout("first", true);
+        first.instances.push(ModuleInstance {
+            settings_json: r#"{"text":"Mine"}"#.to_owned(),
+            ..instance("jingles-1", "com.alice.jingles", "")
+        });
+        layouts.save(first).unwrap();
+        layouts.save(layout("second", true)).unwrap();
+
+        layouts.forget_settings("com.alice.jingles");
+        layouts.switch_to("first").unwrap();
+
+        let active = layouts.active().unwrap();
+        let jingles = active.instances.iter().find(|it| it.id == "jingles-1");
+        assert_eq!(jingles.unwrap().settings_json, "{}");
+        let stored = fixture.stored_instance("first", "jingles-1").unwrap();
+        assert_eq!(stored.settings_json, "{}");
+    }
+
+    #[test]
+    fn the_settings_of_a_module_that_is_forgotten_do_not_come_back_with_the_next_change() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::ZERO);
+        let mut two = layout("main", true);
+        two.instances[0].settings_json = r#"{"deck":1}"#.to_owned();
+        two.instances.push(ModuleInstance {
+            settings_json: r#"{"text":"Mine"}"#.to_owned(),
+            ..instance("jingles-1", "com.alice.jingles", "")
+        });
+        layouts.save(two).unwrap();
+
+        layouts.forget_settings("com.alice.jingles");
+        layouts.flush();
+
+        let settings = |id| fixture.stored_instance("main", id).unwrap().settings_json;
+        assert_eq!(settings("jingles-1"), "{}");
+        assert_eq!(settings("main-deck"), r#"{"deck":1}"#);
     }
 
     #[test]

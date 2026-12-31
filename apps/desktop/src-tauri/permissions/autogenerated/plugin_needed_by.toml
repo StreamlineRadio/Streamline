@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plugin-needed-by"
+description = "Enables the plugin_needed_by command without any pre-configured scope."
+commands.allow = ["plugin_needed_by"]
+
+[[permission]]
+identifier = "deny-plugin-needed-by"
+description = "Denies the plugin_needed_by command without any pre-configured scope."
+commands.deny = ["plugin_needed_by"]

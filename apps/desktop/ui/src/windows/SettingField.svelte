@@ -145,7 +145,8 @@
 				{@attach saveWhenGone}
 			/>
 			{#if unit}
-				<span id={unitId} class="min-w-0 wrap-anywhere text-primary-400">{unit}</span>
+				<!-- The field gives way first, so a word only breaks when it is as wide as this. -->
+				<span id={unitId} class="max-w-3/5 wrap-break-word text-primary-400">{unit}</span>
 			{/if}
 		</div>
 		<!-- The same words, not shown, hold the room for each error at any width. -->

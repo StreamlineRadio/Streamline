@@ -11,6 +11,7 @@ use std::thread;
 use serde::Serialize;
 use serde_json::{Map, json};
 use specta::Type;
+use streamline_core::layouts::WindowSize;
 use streamline_core::priority::lower_to_lowest;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
@@ -59,12 +60,6 @@ pub struct PluginDetails {
     pub homepage: Option<String>,
     /// Of a new window. `null` for a plugin without one.
     pub window_size: Option<WindowSize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Type)]
-pub struct WindowSize {
-    pub width: u32,
-    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]

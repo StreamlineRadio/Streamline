@@ -21,13 +21,15 @@ use streamline_core::store::{Store, StoreMessage};
 use streamline_core::toasts::{self, Toasts};
 use streamline_db::Writer;
 use streamline_db::secrets::StoredSecret;
+use streamline_encode::{AacProgram, StreamTags};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::audio::{self, RunningEngine};
 use crate::encoders::{
-    EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, password_ref,
+    EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, StreamFormat,
+    password_ref,
 };
 
 /// The user `source` with the password `hackme`.
@@ -104,6 +106,8 @@ pub struct Host {
     pub secrets: Arc<Secrets>,
     pub store: Arc<Store>,
     pub on_air: Arc<OnAir>,
+    /// What the streams tell their listeners. There is none at first.
+    pub titles: watch::Sender<StreamTags>,
     pub runtime: Runtime,
     pub db_writer: Arc<Writer>,
     pub db_path: PathBuf,
@@ -124,6 +128,15 @@ pub fn host_with(with_engine: bool) -> Host {
 }
 
 pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Host {
+    new_host(with_engine, keychain, AacProgram::bundled())
+}
+
+/// With this program to encode AAC.
+pub fn host_with_aac(aac_program: AacProgram) -> Host {
+    new_host(true, Box::new(LockedKeychain), aac_program)
+}
+
+fn new_host(with_engine: bool, keychain: Box<dyn Keychain>, aac_program: AacProgram) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("streamline.db");
     let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
@@ -143,7 +156,8 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         .build()
         .unwrap();
     let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
-    let encoders = Arc::new(Encoders::new(
+    let (titles, titles_receiver) = watch::channel(StreamTags::default());
+    let encoders = Encoders::new(
         audio_engine.as_deref().cloned(),
         Arc::clone(&secrets),
         Arc::new(Health::new(Arc::clone(&store))),
@@ -151,7 +165,11 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         Arc::clone(&on_air),
         Arc::clone(&store),
         runtime.handle().clone(),
-    ));
+    );
+    let encoders = encoders
+        .with_titles(titles_receiver)
+        .with_aac_program(aac_program);
+    let encoders = Arc::new(encoders);
     let (port, sources) = fake_icecast_for(usize::MAX, "HTTP/1.1 100 Continue");
     Host {
         audio_engine,
@@ -159,6 +177,7 @@ pub fn host_with_keychain(with_engine: bool, keychain: Box<dyn Keychain>) -> Hos
         secrets,
         store,
         on_air,
+        titles,
         runtime,
         db_writer,
         db_path,
@@ -269,9 +288,14 @@ impl Host {
         self.next_head()
     }
 
+    /// The next source on `port`.
+    pub fn next_source(&self) -> Source {
+        self.sources.recv_timeout(SOURCE_TIMEOUT).unwrap()
+    }
+
     /// The request head of the next source on `port`.
     pub fn next_head(&self) -> String {
-        let source = self.sources.recv_timeout(SOURCE_TIMEOUT).unwrap();
+        let source = self.next_source();
         let head = source.head.clone();
         self.connected.borrow_mut().push(source);
         head
@@ -305,6 +329,7 @@ pub fn entered(port: u16, password: &str, remember: bool) -> EnteredPassword {
 pub fn config(port: u16, mount: &str) -> StreamConfig {
     StreamConfig {
         encoder_id: "main".to_owned(),
+        format: StreamFormat::Mp3,
         bitrate_kbps: 128,
         sample_rate: 44_100,
         channels: 2,
@@ -321,7 +346,8 @@ pub fn config(port: u16, mount: &str) -> StreamConfig {
     }
 }
 
-/// A source connection to a fake Icecast server: its request head, then the audio.
+/// A connection to a fake Icecast server. A source has its request head, then the audio. A title
+/// only has the head.
 pub struct Source {
     pub head: String,
     reader: BufReader<TcpStream>,
@@ -381,6 +407,12 @@ fn take_source(connection: TcpStream, status_line: &str) -> Option<Source> {
             return None;
         }
     }
+    let is_title = head.starts_with("GET");
+    let status_line = if is_title {
+        "HTTP/1.1 200 OK"
+    } else {
+        status_line
+    };
     write!(reader.get_mut(), "{status_line}\r\n\r\n").ok()?;
     Some(Source { head, reader })
 }

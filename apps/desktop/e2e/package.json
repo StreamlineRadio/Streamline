@@ -6,9 +6,9 @@
 	"type": "module",
 	"scripts": {
 		"build-app": "pnpm --workspace-root tauri build --debug --no-bundle -- --package streamline --package streamline-plugin-cli && pnpm build-examples && pnpm build-modules",
-		"build-examples": "pnpm --filter hello-window build",
 		"build-modules": "cargo build --locked --release --target wasm32-wasip2 --package streamline-test-background",
-		"e2e": "pnpm build-app && node --test --test-timeout=60000 \"src/*.e2e.ts\"",
+		"build-examples": "pnpm --filter hello-window build",
+		"e2e": "pnpm build-app && node --import ./src/own-display.ts --test --test-timeout=60000 \"src/*.e2e.ts\"",
 		"check": "tsc --noEmit",
 		"lint": "prettier --check . && eslint .",
 		"lint:fix": "prettier --write . && eslint --fix ."
@@ -24,6 +24,7 @@
 		"@streamline/components": "workspace:*",
 		"@types/node": "^26.6.11",
 		"eslint": "^10.16.0",
+		"mpg123-decoder": "^1.0.3",
 		"typescript": "^6.0.3"
 	}
 }

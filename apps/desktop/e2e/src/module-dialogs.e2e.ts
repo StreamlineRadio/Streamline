@@ -77,14 +77,33 @@ describe('the dialogs that a module opens, in the real app', () => {
 		);
 		await app.ui.clickAt({ x: x + width / 2, y: y + height / 2 });
 	};
-	/** Does something in the page of a frame, and goes back to that of the app, also when it fails. */
+	/**
+	 * Does something in the page of a frame, and goes back to that of the app, also when it fails.
+	 * `switchToFrame` gives the frame the keyboard without a press, which no user can do. So the app
+	 * gets it back when it had it.
+	 */
 	const inFrame = async <T>(selector: string, action: () => Promise<T>) => {
+		const hadKeyboard = await run<boolean>(
+			`return document.activeElement === document.querySelector(arguments[0]);`,
+			selector
+		);
 		await app.ui.switchToFrame(selector);
 		try {
 			return await action();
 		} finally {
 			await app.ui.switchToFrame(null);
+			if (!hadKeyboard) await run(`window.focus(); return null;`);
 		}
+	};
+	/**
+	 * A real press of the mouse in the page of a frame, from the page of the app. For a click in the
+	 * frame itself, `switchToFrame` has to come first, and then the press doesn't take the focus from
+	 * the rest of the app any more, as that of a user does.
+	 */
+	const pressInFrame = async (frame: string, selector: string) => {
+		const { x, y, width, height } = await inFrame(frame, () => placeOf(selector));
+		const page = await placeOf(frame);
+		await app.ui.clickAt({ x: page.x + x + width / 2, y: page.y + y + height / 2 });
 	};
 
 	const showWindows = async () => {
@@ -112,7 +131,7 @@ describe('the dialogs that a module opens, in the real app', () => {
 		);
 	};
 
-	const pressInWindow = (name: string) => inFrame(PAGE_A, () => app.ui.click(`.${name}`));
+	const pressInWindow = (name: string) => pressInFrame(PAGE_A, `.${name}`);
 	const answer = () => inFrame(PAGE_A, () => app.ui.text('output'));
 	const waitForAnswer = (expected: string) =>
 		waitUntil(`the answer ${expected}`, async () => (await answer()) === expected);
@@ -298,10 +317,8 @@ describe('the dialogs that a module opens, in the real app', () => {
 	it('ask before they close on something that is not saved', async () => {
 		await pressInWindow('rename');
 		await pageIsThere();
-		await inFrame(PAGE, async () => {
-			await app.ui.click('input');
-			await app.ui.typeOver('Outro');
-		});
+		await pressInFrame(PAGE, 'input');
+		await inFrame(PAGE, () => app.ui.typeOver('Outro'));
 
 		await app.ui.press(KEYS.escape);
 		await waitUntil('the question', async () => (await inFocus()) === 'Keep editing');
@@ -361,6 +378,17 @@ describe('the dialogs that a module opens, in the real app', () => {
 		assert.equal(await isThere(DIALOG), false);
 	});
 
+	it('open again once the user is back from another window', async () => {
+		await press('[data-window-id="deck"] [data-drag-handle]');
+		assert.equal(await isThere('[data-window-id="deck"][data-in-focus]'), true);
+
+		await pressInWindow('delete');
+
+		await questionIsThere();
+		await pressButton('Delete');
+		await waitForAnswer('true');
+	});
+
 	it('go when the module crashes', async () => {
 		await pressInWindow('rename');
 		await pageIsThere();
@@ -381,8 +409,7 @@ describe('the dialogs that a module opens, in the real app', () => {
 	});
 
 	describe('of a module that wants the user to see nothing else', () => {
-		const start = (name: string) =>
-			inFrame('[data-window-id="hostile"] iframe', () => app.ui.click(`.${name}`));
+		const start = (name: string) => pressInFrame('[data-window-id="hostile"] iframe', `.${name}`);
 		const DECK = '[data-window-id="deck"] [data-drag-handle]';
 		/** Longer than a window waits with the next dialog, which it asks for all the time. */
 		const noneOpensAnyMore = async () => {
@@ -441,12 +468,12 @@ describe('the dialogs that a module opens, in the real app', () => {
 			const isInFront = (is: boolean) =>
 				run(`document.hasFocus = () => arguments[0]; return null;`, is);
 			await isInFront(false);
-			await inFrame('iframe', async () => {
-				await app.ui.click('.delete');
-				await waitUntil('a refusal', async () => (await app.ui.text('output')) === 'denied');
-			});
+			await pressInFrame('iframe', '.delete');
+			await inFrame('iframe', () =>
+				waitUntil('a refusal', async () => (await app.ui.text('output')) === 'denied')
+			);
 			await isInFront(true);
-			await inFrame('iframe', () => app.ui.click('.delete'));
+			await pressInFrame('iframe', '.delete');
 			await questionIsThere();
 			assert.equal(await titleOf(), 'Song list: Delete');
 			await pressButton('Delete');
@@ -454,7 +481,7 @@ describe('the dialogs that a module opens, in the real app', () => {
 			await inFrame('iframe', () =>
 				waitUntil('the answer', async () => (await app.ui.text('output')) === 'true')
 			);
-			await inFrame('iframe', () => app.ui.click('.rename'));
+			await pressInFrame('iframe', '.rename');
 			await pageIsThere();
 			await app.ui.press(KEYS.escape);
 			await dialogIsGone();

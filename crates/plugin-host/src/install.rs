@@ -848,6 +848,9 @@ mod tests {
         for is_recorded in [false, true] {
             let rig = Rig::new();
             rig.install(logger()).unwrap();
+            // A crash also ends the thread that reads the package. Here it would go on, and could unpack
+            // this version again after the clean-up.
+            rig.can_run(LOGGER).unwrap();
             let plugins = rig.folder.path().join("plugins");
             let old = rig.rows()[0].clone();
             let package = read(&newer);

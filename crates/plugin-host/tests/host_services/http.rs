@@ -6,7 +6,7 @@ mod server;
 use std::sync::mpsc::{self, Receiver};
 
 use self::server::{Certificate, Client, Server, header, page};
-use super::files_and_connections::{Answer, TIME_TO_QUIT, assert_fails, ok, refuses};
+use super::files_and_connections::{Answer, REFUSES, TIME_TO_QUIT, assert_fails, ok};
 use super::*;
 
 const INSTANCES: [&str; 2] = ["window-1", "window-2"];
@@ -272,10 +272,9 @@ fn a_server_without_encryption_is_an_error_for_https() {
 #[test]
 fn a_server_that_cant_be_reached_is_an_error_that_says_which() {
     let rig = any_module();
-    let (_socket, refuses) = refuses();
 
     for (address, says) in [
-        (&*refuses, format!("can't connect to {refuses}: ")),
+        (REFUSES, format!("can't connect to {REFUSES}: ")),
         // Nobody can connect to this one, as when there is no network.
         (
             "255.255.255.255:80",
@@ -357,7 +356,8 @@ fn a_request_that_cant_be_sent_is_an_error() {
 
 #[test]
 fn a_server_that_takes_too_long_is_an_error() {
-    let rig = any_module();
+    // The commands of an instance wait for each other, and a shared one also has those of other tests.
+    let rig = Rig::headless("com.alice.waits-for-servers");
     let in_time = |url: &str| {
         let request = json!({ "url": url, "timeout": 300 }).to_string();
         let started = Instant::now();
@@ -879,7 +879,6 @@ fn a_password_in_an_address_goes_to_the_server_and_nowhere_else() {
         client.send(&page("here"));
     });
     let with_password = |url: &str| url.replace("://", "://alice:s%C3%A9cret@") + "/?key=sécret";
-    let (_socket, refuses) = refuses();
 
     rig.act("get a page", &with_password(&server.url()))
         .unwrap();
@@ -901,7 +900,7 @@ fn a_password_in_an_address_goes_to_the_server_and_nowhere_else() {
     assert_eq!(header(&request, "authorization"), ["Bearer abc"]);
 
     for url in [
-        format!("https://{refuses}"),
+        format!("https://{REFUSES}"),
         "http://no-such-host.invalid".to_owned(),
         "ftp://a".to_owned(),
     ] {

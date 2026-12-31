@@ -4,6 +4,7 @@
 //! | Path | What it gives |
 //! |---|---|
 //! | `/<module id>/` | the page that a frame opens, which the host writes. Its script loads the module |
+//! | `/<module id>/settings` | the same page, for the part of the settings dialog that the module draws |
 //! | `/<module id>/page.js` | that script |
 //! | `/page.js` | the same script, for the page of an error |
 //! | `/<module id>/<SHA-256 of the package>/<path in ui/>` | a file of the module |
@@ -48,8 +49,12 @@ const PAGES: u64 = 1_000;
 
 const PAGES_PER_SECOND: u64 = 20;
 
-/// The file in `ui/` that every UI starts with.
+/// The file in `ui/` that the UI in a window starts with.
 const ENTRY: &str = "index.js";
+
+/// The page in the settings dialog, and the file in `ui/` that it starts with.
+const SETTINGS: &str = "settings";
+const SETTINGS_ENTRY: &str = "settings.js";
 
 const HTML: &str = "text/html; charset=utf-8";
 
@@ -206,8 +211,8 @@ pub fn respond(
                 error(StatusCode::INTERNAL_SERVER_ERROR)
             }
         }),
-        Ok(Asked::Page(module_id, ui)) => {
-            let page = page(&module_id, ui.files());
+        Ok(Asked::Page(module_id, ui, entry)) => {
+            let page = page(&module_id, ui.files(), entry);
             answer(response(HTML, &page_policy(&module_id), page.into_bytes()));
         }
         Ok(Asked::File(module_id, ui, name)) => ui.read(name.clone(), move |file| {
@@ -224,9 +229,17 @@ pub fn respond(
     }
 }
 
+/// Whether a URL with this path asks for a page of a module, and not for a file.
+pub fn is_page(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(module_id, page)| !module_id.is_empty() && matches!(page, "" | SETTINGS))
+}
+
 enum Asked {
     PageScript,
-    Page(ModuleId, Arc<UiReader>),
+    /// With the file that it starts with.
+    Page(ModuleId, Arc<UiReader>, &'static str),
     File(ModuleId, Arc<UiReader>, String),
 }
 
@@ -251,7 +264,10 @@ fn find(uis: &ModuleUis, uri: &Uri) -> Result<Asked, StatusCode> {
     let module_id: ModuleId = module_id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let ui = uis.reader(&module_id).ok_or(StatusCode::NOT_FOUND)?;
     if rest.is_empty() {
-        return Ok(Asked::Page(module_id, ui));
+        return Ok(Asked::Page(module_id, ui, ENTRY));
+    }
+    if rest == SETTINGS {
+        return Ok(Asked::Page(module_id, ui, SETTINGS_ENTRY));
     }
     if rest == PAGE_SCRIPT {
         return Ok(Asked::PageScript);
@@ -266,7 +282,7 @@ fn find(uis: &ModuleUis, uri: &Uri) -> Result<Asked, StatusCode> {
 
 /// The script of the page mounts the module in `#module`. Before that it gets the variables of the
 /// theme from the window around it.
-fn page(module_id: &ModuleId, files: &UiFiles) -> String {
+fn page(module_id: &ModuleId, files: &UiFiles, entry: &str) -> String {
     let package_sha256 = files.package_sha256();
     let languages = files.message_languages().join(" ");
     format!(
@@ -282,7 +298,7 @@ body {{ margin: 0; color: var(--color-primary-100); font: 14px system-ui, sans-s
 </head>
 <body>
 <div id="module"></div>
-<script src="{PAGE_SCRIPT}" data-module="{module_id}" data-entry="{package_sha256}/{ENTRY}" data-languages="{languages}"></script>
+<script src="{PAGE_SCRIPT}" data-module="{module_id}" data-entry="{package_sha256}/{entry}" data-languages="{languages}"></script>
 </body>
 </html>
 "#
@@ -479,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn the_page_in_the_settings_dialog_has_the_same_limits_and_a_script_of_its_own() {
+        let test = Test::new(&window_module());
+
+        let page = test.get("streamline-module://localhost/com.alice.jingles/");
+        let settings = test.get("streamline-module://localhost/com.alice.jingles/settings");
+
+        assert_eq!(settings.status(), StatusCode::OK);
+        assert_eq!(policy(&settings), policy(&page));
+        let html = |page: Response<Vec<u8>>| String::from_utf8(page.into_body()).unwrap();
+        assert_eq!(
+            html(settings),
+            html(page).replace("/index.js\"", "/settings.js\"")
+        );
+    }
+
+    #[test]
     fn the_page_names_the_languages_that_the_module_has_messages_in() {
         let mut entries = window_module();
         entries.extend(
@@ -618,6 +650,8 @@ mod tests {
             "",
             "com.alice.jingles",
             "com.alice.other/",
+            "com.alice.jingles/settings/",
+            "com.alice.other/settings",
             "com.alice.other/page.js",
             "page.js/",
             "COM.ALICE.JINGLES/",

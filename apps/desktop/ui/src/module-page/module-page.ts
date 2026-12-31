@@ -1,4 +1,4 @@
-import type { Mount } from '@streamline/components';
+import type { HostApi, Mount, MountSettings, SettingsHostApi } from '@streamline/components';
 import { captureAppKeys } from '../lib/key-capture';
 import { refuseOtherDrags } from '../lib/other-drags';
 import { connectHostApi } from './host-api';
@@ -14,7 +14,7 @@ export interface ModulePage {
 	languages?: string;
 	/** The window around the frame that the page is in. */
 	host: Window;
-	importModule: (url: string) => Promise<{ mount?: Mount }>;
+	importModule: (url: string) => Promise<{ mount?: Mount | MountSettings }>;
 }
 
 /**
@@ -52,7 +52,8 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 	window.addEventListener('pointerup', () => tell('letGo'), { capture: true });
 	const { port1: port, port2: portOfHost } = new MessageChannel();
 	const entryUrl = new URL(entry, document.baseURI).href;
-	const hostApi = connectHostApi(port, (language) =>
+	// It is one of the two: that of a window or of the settings dialog, as the script expects.
+	const hostApi = connectHostApi<HostApi & SettingsHostApi>(port, (language) =>
 		loadTexts(language, languages.split(' ').filter(Boolean), entryUrl)
 	);
 	tell('opened', [portOfHost]);

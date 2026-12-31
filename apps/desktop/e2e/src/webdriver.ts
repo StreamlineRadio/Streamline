@@ -370,6 +370,17 @@ export class Session {
 		});
 	}
 
+	/**
+	 * Types over what the field in focus holds, key by key. It doesn't select the old text first:
+	 * the apps on an X display share one selection, so that is gone once another test selects something.
+	 */
+	async typeOver(text: string): Promise<void> {
+		const { length } = await this.executeScript<string>('return document.activeElement.value;');
+		await this.press(KEYS.end);
+		for (let left = length; left > 0; left -= 1) await this.press(KEYS.backspace);
+		for (const key of text) await this.press(key);
+	}
+
 	/** Presses and releases the left mouse button twice at `at`, in viewport pixels. */
 	doubleClick(at: { x: number; y: number }): Promise<void> {
 		return this.clickTimes(at, 2);

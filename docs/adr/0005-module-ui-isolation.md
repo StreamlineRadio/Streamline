@@ -3,7 +3,7 @@
 - Status: accepted. On Windows and macOS only drags are measured, of songs, and of files and links (#833). The other findings there are from source and docs (see Not measured)
 - Date: 2026-12-24
 - Issue: #298 (UIH-01)
-- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
+- Feeds: #299 (`mount()`), #300 (hostApi), #301 (theme), #336 (messages), #302 (dragging songs) and #864 (meters), which are built, #639 (the frame belongs to the app, and the settings page), #261 (lifecycle), #318 (pop-out windows). #811 (PLG-27) added what happens when a module floods or hangs the app
 
 ## Context
 
@@ -72,6 +72,7 @@ The sandbox is `allow-scripts allow-forms`, never with `allow-same-origin`. It i
 | Path                                    | What it gives                                                     |
 | --------------------------------------- | ----------------------------------------------------------------- |
 | `/<module id>/`                         | The page, which the host writes                                   |
+| `/<module id>/settings`                 | The same page, which starts at `settings.js`                      |
 | `/<module id>/page.js`                  | The script of the host in that page (`ui/src/module-page/`)       |
 | `/page.js`                              | The same script, for the page of an error                         |
 | `/<module id>/<package SHA-256>/<path>` | A file from `ui/` in the package. The module starts at `index.js` |
@@ -228,6 +229,33 @@ The names of the variables are in `sdk/js/components/src/theme.css`, which the a
 The messages of a module are files in `ui/messages/`, one per language. The page that the host writes names the languages that the package has, so nothing asks for a file that isn't there and the manifest needs no list. The script of the host loads the file for the language of the app and the English one, and `mount` waits for them. It runs in the page of the module, and that is fine: what goes wrong there only changes the texts of that module. A file that can't be used never keeps the module from loading.
 
 The language doesn't change while a page is open, because `mount` has put the texts in the page by then. A language picker has to open the pages of the modules again.
+
+### The settings dialog is of the app, with a page of the module in it
+
+The app draws the settings from the manifest itself (#639). It also has the frame of a window, the title bar, the gear and the dialog around the settings. A module can only fill a frame, so there is nothing for its CSS or its script to change. A dialog that it draws covers its own frame.
+
+A module that needs more than the form gets a second page in that dialog (`[settingsPage]`). It is the same frame in the same sandbox, from the same component (`ModuleFrame.svelte`), and the same goes for a pop-out later on. It gets less than the page in a window:
+
+- It can save a setting of its own manifest, with a value that the manifest allows. The app checks both, and saves it as the form does. The page never says which window it is about.
+- It has no messages, covers, songs or meters. The app refuses those there with `unsupported`, also when the page asks for them without `hostApi`.
+- The height comes from the manifest. The page has no way to ask for another one, so it can't move the dialog or push its buttons away.
+- It can say that something isn't saved. The app then asks before it closes the dialog, and that question is of the app. "Close anyway" always works, so a module can't keep the user in there.
+- It can close the dialog, because Escape in a frame has to come from the page. The dialog closes itself then, and no key goes to the rest of the app. A module that lies about it closes its own settings and nothing else.
+
+The app doesn't hear Tab in a frame either. An empty stop after the page gives the focus to the next button of the dialog. Without that it goes to what is behind the dialog.
+
+In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So that stop doesn't go by it.
+
+A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab, has the pointer on the page or used touch last. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+
+The app can't always tell a user from a page that takes the focus. #881 settles the keyboard for all windows of modules, and with it these limits:
+
+- A page can still take the focus while the pointer rests on it, when the user used touch last, and right at a Tab.
+- A screen reader can move the focus into the page without Tab and without the pointer. That looks like a page that takes it, so the dialog takes the focus back. Tab does work.
+- The same goes for a user who goes from the mouse to touch with the first tap in the page. After a tap anywhere else in the app it works.
+- The page in the window of a module has no such check.
+
+A page that didn't load, that the dialog closed or whose module crashed leaves its room as it is. The settings with `form = false` then show in that room, below the message on what is wrong, so the user can still reach them and nothing moves.
 
 ### The windows of the app stay on the app
 

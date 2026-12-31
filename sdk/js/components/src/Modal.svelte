@@ -110,7 +110,11 @@
 
 	function handleWindowKeydown(event: KeyboardEvent) {
 		if (!openDialog || !hasKeys(openDialog)) return;
-		if (event.key === 'Escape') onClose();
+		if (event.key === 'Escape') {
+			// In a page of a plugin, Streamline then knows that the key was for this dialog.
+			event.preventDefault();
+			onClose();
+		}
 		// WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too.
 		if (event.key === 'Tab' || event.code === 'Tab') keepTabInside(event, openDialog);
 	}
@@ -125,7 +129,7 @@
 	<!-- A press beside the dialog would take the focus out of it. -->
 	<div
 		role="presentation"
-		class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+		class="[container-type:size] fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
 		data-modal
 		onmousedown={(event) => {
 			if (event.target === event.currentTarget) event.preventDefault();
@@ -144,7 +148,10 @@
 		tabindex="-1"
 		style:width
 		class={[
-			'flex flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			'group/dialog flex scroll-pt-13 flex-col overflow-hidden rounded-lg border border-primary-700 bg-primary-950 shadow-2xl focus:outline-none',
+			// With `data-scrolls-along` in the actions, a dialog with little height scrolls as a whole. That is
+			// for actions of Streamline itself that would leave hardly any room for the rest.
+			'[@container_(max-height:20rem)]:has-data-scrolls-along:overflow-y-auto',
 			windowDialogs ? 'max-h-[100cqh] max-w-[100cqw]' : 'max-h-full max-w-[92vw]'
 		]}
 		{@attach open}
@@ -153,7 +160,7 @@
 			<div class="contents" {@attach takeFocus}>
 				<div
 					bind:this={header}
-					class="flex items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
+					class="sticky top-0 z-10 flex shrink-0 items-center gap-3 border-b border-primary-800 bg-primary-900 px-3 py-2.5"
 					data-drag-handle={windowDialogs ? '' : undefined}
 				>
 					{#if icon}
@@ -179,13 +186,21 @@
 					<IconButton icon={faXmark} title={m.modal_close()} onclick={onClose} size="xs" />
 				</div>
 
-				<div class="flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm" data-dialog-body>
+				<div
+					class={[
+						'flex max-h-[70vh] flex-col gap-4 overflow-y-auto p-4 text-sm',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:max-h-none',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:shrink-0',
+						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:overflow-visible'
+					]}
+					data-dialog-body
+				>
 					{@render children()}
 				</div>
 
 				{#if actions}
 					<div
-						class="flex items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
+						class="flex shrink-0 items-center justify-end gap-2 border-t border-primary-800 bg-primary-900 px-4 py-3"
 					>
 						{@render actions()}
 					</div>

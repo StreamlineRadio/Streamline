@@ -3,7 +3,7 @@ use std::sync::Arc;
 use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
-use streamline_plugin_host::{ModuleMessages, ModuleState, ModuleSwitch};
+use streamline_plugin_host::{ModuleMessages, ModuleState, ModuleSwitch, SettingsForm};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
@@ -139,6 +139,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<ModuleMessages>()
         .typ::<ModuleState>()
         .typ::<ModuleSwitch>()
+        .typ::<SettingsForm>()
 }
 
 /// The origin the real webview reports. On Windows the webview serves the app over http.

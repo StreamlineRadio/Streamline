@@ -25,6 +25,7 @@ use crate::ui_files::{Content, UiFiles};
 const MANIFEST: &str = "manifest.toml";
 const LOGIC: &str = "logic.wasm";
 const UI: &str = "ui/";
+const SETTINGS_PAGE: &str = "ui/settings.js";
 /// Has the descriptions of the interfaces that the plugin brings, in files with this extension.
 const INTERFACES: &str = "interfaces/";
 const DESCRIPTION_EXTENSION: &str = ".wit";
@@ -133,6 +134,9 @@ impl Package {
             .any(|entry| entry.name.starts_with(UI) && !entry.is_folder());
         if manifest.kind == Kind::Window && !has_ui {
             return Err(PackageError::Missing(UI));
+        }
+        if manifest.settings_page.is_some() {
+            file(SETTINGS_PAGE)?;
         }
         let descriptions = read_descriptions(&bytes, &entries, &manifest)?;
         let sha256 = Sha256::digest(&bytes)
@@ -991,6 +995,21 @@ mod tests {
         let err = refusal(&entries);
 
         assert!(matches!(err, PackageError::Missing("logic.wasm")), "{err}");
+    }
+
+    #[test]
+    fn a_settings_page_needs_its_script() {
+        let manifest = format!("{HEADLESS_MANIFEST}[settingsPage]\nheight = 160\n");
+        let mut entries = headless_module();
+        entries[0] = file("manifest.toml", manifest);
+        let err = refusal(&entries);
+
+        assert!(
+            matches!(err, PackageError::Missing("ui/settings.js")),
+            "{err}"
+        );
+        entries.push(file("ui/settings.js", "the page"));
+        assert_accepted(&entries);
     }
 
     #[test]

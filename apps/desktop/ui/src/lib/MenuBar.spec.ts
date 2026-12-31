@@ -531,6 +531,49 @@ describe('MenuBar', () => {
 			await open('File');
 		});
 
+		/** Opens with the focus in it, and leaves the focus nowhere when it goes, as the bar is inert. */
+		const dialogWithFocus = () => {
+			const element = dialog();
+			element.tabIndex = -1;
+			element.focus();
+			return element;
+		};
+
+		it('that a menu opened gives the focus back to the title of that menu', async () => {
+			let element: HTMLElement | undefined;
+			const withDialog = menus();
+			withDialog[0].entries[0].onchoose = () => (element = dialogWithFocus());
+			render(MenuBar, { menus: withDialog });
+			await open('File');
+			await fireEvent.click(item('Open'));
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(true));
+
+			element?.remove();
+
+			await waitFor(() => expect(title('File')).toHaveFocus());
+			expect(screen.getByRole('menubar').inert).toBe(false);
+		});
+
+		it('leaves the focus alone when it did not come from a menu, or when the user moved it', async () => {
+			render(MenuBar, { menus: menus() });
+			const fromElsewhere = dialogWithFocus();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(true));
+			fromElsewhere.remove();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(false));
+			expect(document.body).toHaveFocus();
+
+			title('File').focus();
+			const fromTheMenu = dialogWithFocus();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(true));
+			const field = document.createElement('input');
+			document.body.append(field);
+			field.focus();
+			fromTheMenu.remove();
+			await waitFor(() => expect(screen.getByRole('menubar').inert).toBe(false));
+			expect(field).toHaveFocus();
+			field.remove();
+		});
+
 		it('is inert from the start when a dialog is already open', () => {
 			const element = dialog();
 

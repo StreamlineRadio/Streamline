@@ -1,15 +1,16 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import WindowSettings from './WindowSettings.svelte';
-import type { SettingValue, ShownSetting } from './window-settings';
+import type { PageSettings, SettingValue, ShownSetting } from './window-settings';
 
 const settings = [
 	{ key: 'askBeforeRemoving', label: 'Ask before removing', value: true, own: false },
 	{ key: 'showTips', label: 'Show tips', value: false, own: false }
 ] satisfies ShownSetting[];
 const sharedSetting: ShownSetting = {
-	shared: true,
+	shared: 'app',
 	key: 'ui.snapWindows',
 	label: 'Snap windows',
 	value: true,
@@ -318,6 +319,383 @@ describe('WindowSettings', () => {
 			await fireEvent.click(switchOf('Snap windows'));
 
 			expect(onchange).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
+		});
+	});
+
+	describe('the page of the module', () => {
+		const color: ShownSetting = {
+			key: 'color',
+			label: 'Color',
+			kind: 'choice',
+			value: 'red',
+			choices: [
+				{ value: 'red', label: 'Red' },
+				{ value: 'blue', label: 'Blue' }
+			],
+			onPage: true,
+			own: false
+		};
+		let onPage: PageSettings;
+		const content = createRawSnippet<[PageSettings]>((pageSettings) => ({
+			render: () => {
+				onPage = pageSettings();
+				return '<iframe title="page"></iframe>';
+			}
+		}));
+		const page = { height: 160, content };
+		const frame = () => screen.getByTitle('page');
+		const question = () => screen.queryByRole('dialog', { name: 'Not everything is saved' });
+		const button = (name: string) => screen.getByRole('button', { name });
+		const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+		it('has the height that the module asked for, below the settings and above the message', () => {
+			open({ page });
+
+			const place = frame().parentElement!.parentElement;
+			expect(place).toHaveStyle({ height: '160px' });
+			expect(place).toHaveClass('box-content', 'overflow-hidden');
+			const { compareDocumentPosition } = Node.prototype;
+			const isBefore = (first: Element, second: Element) =>
+				Boolean(compareDocumentPosition.call(first, second) & Node.DOCUMENT_POSITION_FOLLOWING);
+			expect(isBefore(rowOf('Show tips'), frame())).toBe(true);
+			expect(isBefore(frame(), saveFailure())).toBe(true);
+		});
+
+		it('has every setting with its value now, and the dialog leaves out what the page shows', async () => {
+			const { rerender } = open({ page, settings: [...settings, color] });
+
+			expect(screen.queryByText('Color')).not.toBeInTheDocument();
+			expect(onPage.values).toEqual({ askBeforeRemoving: true, showTips: false, color: 'red' });
+			await rerender({ settings: [...settings, { ...color, value: 'blue' }] });
+			expect(onPage.values).toMatchObject({ color: 'blue' });
+		});
+
+		it('keeps no place for a mark when only the page has settings of the window', () => {
+			const { container } = open({ page, settings: [sharedSetting, color] });
+
+			expect(rowOf('Snap windows').children).toHaveLength(1);
+			expect(container.querySelector('ul')).not.toBeEmptyDOMElement();
+			expect(button('Make this the default')).toBeInTheDocument();
+		});
+
+		it('saves a setting for the page, and refuses what the setting does not take', async () => {
+			open({ page, settings: [...settings, color] });
+
+			await onPage.save('color', 'blue');
+			expect(onchange).toHaveBeenCalledExactlyOnceWith('color', 'blue');
+
+			for (const [key, value] of [
+				['color', 'green'],
+				['color', 7],
+				['showTips', 'yes'],
+				['constructor', true]
+			] as const) {
+				await expect(onPage.save(key, value)).rejects.toMatchObject({ kind: 'wrongPayload' });
+			}
+			expect(onchange).toHaveBeenCalledOnce();
+		});
+
+		it('says in the dialog too that the setting of the page is not saved', async () => {
+			onchange.mockRejectedValue(new Error('no IPC'));
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			open({ page, settings: [...settings, color] });
+
+			await expect(onPage.save('color', 'blue')).rejects.toThrow('not saved');
+
+			await waitFor(() => expect(saveFailureText()).not.toBe(''));
+		});
+
+		it.each([
+			['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })],
+			['Escape in the page', () => onPage.close()],
+			['the close button', () => fireEvent.click(button('Close'))]
+		])(
+			'asks before it closes with %s while the page has something unsaved',
+			async (_how, close) => {
+				open({ page });
+				onPage.setUnsaved(true);
+
+				await close();
+
+				expect(onclose).not.toHaveBeenCalled();
+				expect(question()).toHaveTextContent('Library: A');
+				await waitFor(() => expect(button('Keep editing')).toHaveFocus());
+
+				await fireEvent.click(button('Keep editing'));
+				expect(question()).not.toBeInTheDocument();
+				expect(onclose).not.toHaveBeenCalled();
+
+				await fireEvent.keyDown(window, { key: 'Escape' });
+				await fireEvent.click(button('Close anyway'));
+				expect(onclose).toHaveBeenCalledOnce();
+			}
+		);
+
+		it('keeps the dialog open with a second Escape, which answers the question', async () => {
+			open({ page });
+			onPage.setUnsaved(true);
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			await fireEvent.keyDown(window, { key: 'Escape' });
+
+			expect(question()).not.toBeInTheDocument();
+			expect(onclose).not.toHaveBeenCalled();
+		});
+
+		it('closes at once when the page has saved everything', async () => {
+			open({ page });
+			onPage.setUnsaved(true);
+			onPage.setUnsaved(false);
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it.each(['Make this the default', 'Use for all windows'])(
+			'goes to the page instead of "%s" while that has something unsaved',
+			async (name) => {
+				open({ page });
+				onPage.setUnsaved(true);
+
+				await fireEvent.click(button(name));
+
+				expect(onmakedefault).not.toHaveBeenCalled();
+				expect(onuseforall).not.toHaveBeenCalled();
+				expect(frame()).toHaveFocus();
+			}
+		);
+
+		describe('and the keyboard', () => {
+			const shiftTab = { key: 'Tab', shiftKey: true };
+			const afterPage = () => frame().parentElement!.parentElement!.nextElementSibling!;
+
+			it('goes on to the button after the page', async () => {
+				open({ page });
+
+				await fireEvent.focus(afterPage());
+
+				expect(button('Make this the default')).toHaveFocus();
+			});
+
+			it('goes on to the start of the dialog when nothing comes after the page', async () => {
+				open({ page, settings: [sharedSetting] });
+
+				await fireEvent.focus(afterPage());
+
+				expect(button('Close')).toHaveFocus();
+			});
+
+			// Only the browser can go back to the last control in the page, and it goes from the focus.
+			it.each([
+				['with Shift+Tab', shiftTab],
+				['in WebKitGTK, which gives it no name', { ...shiftTab, key: 'Unidentified', code: 'Tab' }]
+			])('goes back from right after the page %s', async (_name, key) => {
+				open({ page });
+				button('Make this the default').focus();
+
+				expect(await fireEvent.keyDown(document.activeElement!, key)).toBe(true);
+
+				expect(afterPage()).toHaveFocus();
+			});
+
+			it('goes back from right after the page at the start of the dialog when the page is its end', async () => {
+				open({ page, settings: [sharedSetting] });
+				button('Close').focus();
+
+				expect(await fireEvent.keyDown(document.activeElement!, shiftTab)).toBe(true);
+
+				expect(afterPage()).toHaveFocus();
+			});
+
+			it('leaves the other steps back to the browser', async () => {
+				open({ page });
+				for (const control of [button('Use for all windows'), switchOf('Show tips')]) {
+					control.focus();
+
+					expect(await fireEvent.keyDown(control, shiftTab)).toBe(true);
+
+					expect(control).toHaveFocus();
+				}
+			});
+
+			it('starts at the page when that has all settings, and on none of the buttons', async () => {
+				open({ page, settings: [color] });
+				await settled();
+
+				expect(document.activeElement).toBe(frame().parentElement!.parentElement);
+			});
+		});
+
+		describe('that is not there', () => {
+			const field = () => screen.queryByRole('combobox', { name: 'Color' });
+
+			it('has its settings in the form, in its place, until it is', async () => {
+				open({ page, settings: [...settings, color] });
+				expect(field()).not.toBeInTheDocument();
+				const place = frame().parentElement!.parentElement!;
+				const theFrame = frame();
+
+				onPage.setMissing(true);
+
+				await waitFor(() => expect(field()).toBeInTheDocument());
+				expect(place).toContainElement(field());
+				expect(place).toHaveStyle({ height: '160px' });
+				expect(place).toHaveClass('overflow-y-auto');
+				await fireEvent.change(field()!, { target: { value: 'blue' } });
+				expect(onchange).toHaveBeenCalledExactlyOnceWith('color', 'blue');
+
+				onPage.setMissing(false);
+				await waitFor(() => expect(field()).not.toBeInTheDocument());
+				expect(frame()).toBe(theFrame);
+			});
+
+			it('marks the own value of a window there, and resets it', async () => {
+				open({ page, settings: [sharedSetting, { ...color, own: true }] });
+
+				onPage.setMissing(true);
+
+				await fireEvent.click(await screen.findByRole('button', { name: /Color/ }));
+				expect(onreset).toHaveBeenCalledExactlyOnceWith('color');
+			});
+
+			it('leaves the focus where it is', async () => {
+				open({ page, settings: [...settings, color] });
+				switchOf('Show tips').focus();
+
+				onPage.setMissing(true);
+
+				await waitFor(() => expect(field()).toBeInTheDocument());
+				expect(switchOf('Show tips')).toHaveFocus();
+			});
+
+			it('has nothing unsaved', async () => {
+				open({ page });
+				onPage.setUnsaved(true);
+				onPage.setMissing(true);
+
+				await fireEvent.click(button('Make this the default'));
+				expect(onmakedefault).toHaveBeenCalledOnce();
+				await fireEvent.keyDown(window, { key: 'Escape' });
+				expect(onclose).toHaveBeenCalledOnce();
+			});
+		});
+
+		describe('that takes the focus', () => {
+			const CLOSED = /kept taking the keyboard/;
+
+			it('gives it back to the control that had it', async () => {
+				open({ page });
+				button('Use for all windows').focus();
+
+				frame().focus();
+				await settled();
+
+				expect(button('Use for all windows')).toHaveFocus();
+				expect(screen.queryByText(CLOSED)).not.toBeInTheDocument();
+			});
+
+			it('gives it back to the question whether to close', async () => {
+				open({ page });
+				onPage.setUnsaved(true);
+				await fireEvent.click(button('Close'));
+				await waitFor(() => expect(button('Keep editing')).toHaveFocus());
+
+				frame().focus();
+				await settled();
+
+				expect(button('Keep editing')).toHaveFocus();
+			});
+
+			it('is closed when it goes on, with its settings in the form', async () => {
+				open({ page, settings: [...settings, color] });
+				button('Use for all windows').focus();
+				const theFrame = frame();
+
+				for (let time = 0; time < 6; time++) {
+					theFrame.focus();
+					await settled();
+				}
+
+				expect(screen.getByText(CLOSED)).toBeInTheDocument();
+				expect(screen.queryByTitle('page')).not.toBeInTheDocument();
+				expect(screen.getByRole('combobox', { name: 'Color' })).toBeInTheDocument();
+				expect(button('Use for all windows')).toHaveFocus();
+			});
+
+			it('keeps it when a button of the dialog sent the user there', async () => {
+				open({ page });
+				onPage.setUnsaved(true);
+				button('Use for all windows').focus();
+
+				await fireEvent.click(button('Use for all windows'));
+				await settled();
+
+				expect(frame()).toHaveFocus();
+			});
+
+			it('keeps it when the user went there with Tab', async () => {
+				open({ page });
+
+				await fireEvent.keyDown(switchOf('Show tips'), { key: 'Tab' });
+				frame().focus();
+				await settled();
+
+				expect(frame()).toHaveFocus();
+			});
+
+			it('keeps it when the pointer is on it, which presses there without a word to the app', async () => {
+				open({ page });
+				const place = frame().parentElement!.parentElement!;
+				await fireEvent.pointerEnter(place);
+
+				frame().focus();
+				await settled();
+				expect(frame()).toHaveFocus();
+
+				await fireEvent.pointerLeave(place);
+				button('Use for all windows').focus();
+				frame().focus();
+				await settled();
+				expect(button('Use for all windows')).toHaveFocus();
+			});
+
+			describe('for a user who works by touch, which the app hears nothing of in a page', () => {
+				afterEach(() => fireEvent.pointerDown(document.body, { pointerType: 'mouse' }));
+
+				it('keeps it', async () => {
+					open({ page });
+					await fireEvent.pointerDown(switchOf('Show tips'), { pointerType: 'touch' });
+
+					frame().focus();
+					await settled();
+
+					expect(frame()).toHaveFocus();
+				});
+
+				it('keeps it when only the dialog was opened by touch', async () => {
+					await fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+					open({ page });
+					switchOf('Show tips').focus();
+
+					frame().focus();
+					await settled();
+
+					expect(frame()).toHaveFocus();
+				});
+
+				it('gives it back once the user has taken the mouse again', async () => {
+					await fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+					open({ page });
+					await fireEvent.pointerDown(switchOf('Show tips'), { pointerType: 'mouse' });
+					switchOf('Show tips').focus();
+
+					frame().focus();
+					await settled();
+
+					expect(switchOf('Show tips')).toHaveFocus();
+				});
+			});
 		});
 	});
 

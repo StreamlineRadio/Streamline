@@ -1,4 +1,4 @@
-import type { HostApi, StateMessage } from '@streamline/components';
+import type { HostApi, SettingsHostApi, StateMessage } from '@streamline/components';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StoreUpdate } from '../lib/bindings';
 import { connectHostApi } from './host-api';
@@ -291,5 +291,102 @@ describe('hostApi in the page of a module', () => {
 
 		expect(cover).toMatchObject({ type: 'image/jpeg', size: 3 });
 		expect(none).toBeNull();
+	});
+});
+
+describe('hostApi in the settings dialog', () => {
+	let settingsApi: SettingsHostApi;
+
+	beforeEach(async () => {
+		const { port1, port2 } = new MessageChannel();
+		host = port1;
+		requests = [];
+		host.onmessage = ({ data }) => requests.push(JSON.parse(data));
+		const connected = connectHostApi<SettingsHostApi>(port2, loadTexts);
+		const settings = { fade: 3 };
+		tell({ kind: 'connected', instanceId: 'jingles-1', language: 'nl', theme: {}, settings });
+		settingsApi = await connected;
+	});
+
+	afterEach(() => {
+		host.close();
+		document.documentElement.removeAttribute('lang');
+		vi.restoreAllMocks();
+	});
+
+	it('has what every page has and the settings, and nothing of a window', () => {
+		expect(Object.keys(settingsApi).sort()).toEqual([
+			'instanceId',
+			'language',
+			'rpc',
+			'settings',
+			'state',
+			'text'
+		]);
+		expect(settingsApi.text('play')).toBe('the play');
+	});
+
+	it('tells the values at once and after every change, until the page stops listening', async () => {
+		const [first, second] = [vi.fn(), vi.fn()];
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		first.mockImplementationOnce(() => {
+			throw new Error('oops');
+		});
+
+		const stopFirst = settingsApi.settings.follow(first);
+		settingsApi.settings.follow(second);
+		expect(first).toHaveBeenLastCalledWith({ fade: 3 });
+		expect(second).toHaveBeenLastCalledWith({ fade: 3 });
+
+		tell({ kind: 'settingsChanged', values: { fade: 4 } });
+		await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith({ fade: 4 }));
+		expect(first).toHaveBeenLastCalledWith({ fade: 4 });
+
+		stopFirst();
+		tell({ kind: 'settingsChanged', values: { fade: 5 } });
+		await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith({ fade: 5 }));
+		expect(first).toHaveBeenCalledTimes(2);
+	});
+
+	it('saves a setting, and says why one is refused', async () => {
+		const saved = settingsApi.settings.save('fade', 5);
+		const refused = settingsApi.settings.save('fade', 500);
+		const [save, wrong] = await asked(2);
+		expect(save).toEqual({ id: save.id, kind: 'saveSetting', key: 'fade', value: 5 });
+
+		tell({ kind: 'answered', id: save.id, value: null });
+		tell({ kind: 'refused', id: wrong.id, error: { kind: 'wrongPayload', problem: 'too much' } });
+
+		await expect(saved).resolves.toBeUndefined();
+		await expect(refused).rejects.toMatchObject({ kind: 'wrongPayload', message: 'too much' });
+	});
+
+	it('passes Escape on, unless the module has a use for it', async () => {
+		document.body.innerHTML = '<input id="menu" /><input id="list" /><input id="plain" />';
+		const place = (id: string) => document.querySelector(`#${id}`)!;
+		place('menu').addEventListener('keydown', (event) => event.preventDefault());
+		place('list').addEventListener('keydown', (event) => event.stopPropagation());
+		const press = (id: string, key: string) =>
+			place(id).dispatchEvent(
+				new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+			);
+
+		press('menu', 'Escape');
+		press('list', 'Escape');
+		press('plain', 'Enter');
+		await settled();
+		expect(requests).toEqual([]);
+		press('plain', 'Escape');
+
+		const [request] = await asked(1);
+		expect(request).toEqual({ id: request.id, kind: 'escape' });
+		document.body.innerHTML = '';
+	});
+
+	it('says that something is not saved', async () => {
+		settingsApi.settings.setUnsaved(true);
+
+		const [request] = await asked(1);
+		expect(request).toMatchObject({ kind: 'setUnsaved', unsaved: true });
 	});
 });

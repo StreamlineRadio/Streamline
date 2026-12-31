@@ -1,27 +1,31 @@
 <script lang="ts">
 	import type { ShowToast } from '@streamline/components';
 	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
+	import { inLanguageOfApp } from '../lib/in-language';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
-	import { getLocale } from '../paraglide/runtime.js';
+	import type { PageSettings } from '../windows/window-settings';
 	import ModuleFrame from './ModuleFrame.svelte';
 
 	/**
 	 * The web UI of a module that is not part of the app, or why there is none. The window of a
 	 * module that is not installed stays as its placeholder, with its name and id, and so does that
-	 * of one that other modules keep from running.
+	 * of one that other modules keep from running. With `settings` it is the page of the module in its
+	 * settings dialog.
 	 */
 	let {
 		windowId,
 		moduleId,
 		store,
 		showToast,
+		settings,
 		resizable = false
 	}: {
 		windowId: string;
 		moduleId: string;
 		store: HostStore;
-		showToast: ShowToast;
+		showToast?: ShowToast;
+		settings?: PageSettings;
 		resizable?: boolean;
 	} = $props();
 
@@ -29,7 +33,7 @@
 	const moduleState = $derived(
 		store.state(windowId, 'streamline:module@1') as ModuleState | undefined
 	);
-	const name = $derived(moduleState?.name?.[getLocale()] ?? moduleState?.name?.en);
+	const name = $derived(moduleState?.name && inLanguageOfApp(moduleState.name));
 
 	const stoppedMessages: Record<
 		StopReason,
@@ -66,6 +70,14 @@
 			})
 	);
 
+	/** The settings dialog may show a form below the message, so there it takes the room it needs. */
+	const messagePlace = $derived(settings ? 'h-full' : 'absolute inset-0');
+
+	// Without a reason there is a frame, which tells it itself.
+	$effect(() => {
+		if (stopReason) settings?.setMissing(true);
+	});
+
 	function loadAgain() {
 		commands
 			.moduleLoadAgain(windowId)
@@ -81,7 +93,10 @@
 		role="group"
 		aria-labelledby={messageId}
 		tabindex="0"
-		class="absolute inset-0 flex overflow-auto p-4 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset"
+		class={[
+			'flex overflow-auto p-4 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset',
+			messagePlace
+		]}
 	>
 		<div
 			role="status"
@@ -97,13 +112,13 @@
 		</div>
 	</div>
 {:else if stopReason}
-	<div class="absolute inset-0 flex px-4 py-3">
+	<div class={['flex', messagePlace, settings ? 'overflow-auto p-4' : 'px-4 py-3']}>
 		<div class="m-auto flex max-h-full flex-col items-center gap-3 text-center text-sm">
 			<!-- In the tab order so that the arrows can scroll it when the window is small. -->
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<p
 				role="status"
-				tabindex="0"
+				tabindex={settings ? undefined : 0}
 				class="min-h-0 overflow-y-auto text-primary-300 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none focus-visible:ring-inset [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded [&::-webkit-scrollbar-thumb]:bg-primary-600"
 			>
 				{message}
@@ -123,6 +138,7 @@
 		{moduleId}
 		{store}
 		{showToast}
+		{settings}
 		{resizable}
 		run={moduleState?.run ?? null}
 		instanceId={moduleState?.instanceId ?? null}

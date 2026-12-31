@@ -63,11 +63,7 @@ fn is_own_page(address: &Url, dev_url: Option<&Url>) -> bool {
 fn is_page_of_a_module(address: &Url) -> bool {
     cfg!(not(target_os = "windows"))
         && address.scheme() == ui_protocol::SCHEME
-        && address
-            .path()
-            .strip_prefix('/')
-            .and_then(|path| path.strip_suffix('/'))
-            .is_some_and(|module_id| !module_id.is_empty() && !module_id.contains('/'))
+        && ui_protocol::is_page(address.path())
 }
 
 /// The frame of a module can ask for these as often as it likes, and would fill the log. The policy
@@ -181,14 +177,18 @@ mod tests {
     }
 
     #[test]
-    fn a_module_opens_its_page_only_where_the_guard_is_asked_for_frames() {
-        assert_eq!(
-            may_open("streamline-module://localhost/com.alice.jingles/"),
-            cfg!(not(windows))
-        );
-        assert!(!may_open(
-            "http://streamline-module.localhost/com.alice.jingles/"
-        ));
+    fn a_module_opens_its_pages_only_where_the_guard_is_asked_for_frames() {
+        for path in ["/com.alice.jingles/", "/com.alice.jingles/settings"] {
+            assert_eq!(
+                may_open(&format!("streamline-module://localhost{path}")),
+                cfg!(not(windows)),
+                "{path}"
+            );
+            assert!(
+                !may_open(&format!("http://streamline-module.localhost{path}")),
+                "{path}"
+            );
+        }
     }
 
     /// A picture of a module can look like the app.
@@ -201,6 +201,11 @@ mod tests {
             for path in [
                 "/com.alice.jingles/abc123/page.html",
                 "/com.alice.jingles/abc123/",
+                "/com.alice.jingles/abc123/settings",
+                "/com.alice.jingles/settings/",
+                "/com.alice.jingles/settings.js",
+                "//settings",
+                "/settings",
                 "/com.alice.jingles",
                 "/page.js",
                 "//",

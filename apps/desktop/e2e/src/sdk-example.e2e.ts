@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packExample } from './module-package.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -146,7 +147,7 @@ describe('the example of the SDK for UIs', () => {
 			await waitUntil(
 				'the frames',
 				() => run<boolean>(`return document.querySelectorAll('iframe').length === 3;`),
-				SHELL_TIMEOUT_MS
+				COMPILE_TIMEOUT_MS
 			);
 			deckPlace = await run(
 				`const { x, y, width, height } = document

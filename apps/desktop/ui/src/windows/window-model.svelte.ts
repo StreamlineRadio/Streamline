@@ -243,7 +243,7 @@ export class WindowModel {
 			const value = savedValue(source.settingsJson, setting);
 			if (value !== undefined) made[setting.key] = value;
 		}
-		if (Object.keys(made).length > 0) await this.#saveDefaults(source.moduleId, made);
+		if (Object.keys(made).length > 0) await this.saveDefaults(source.moduleId, made);
 		const resets = (resetKeys: string[]) =>
 			Object.fromEntries(resetKeys.map((key) => [key, undefined]));
 		const after = parseSettings(source.settingsJson);
@@ -295,7 +295,11 @@ export class WindowModel {
 		this.#renumber([...others, moduleWindow]);
 	}
 
-	async #saveDefaults(moduleId: string, changes: Record<string, unknown>) {
+	/**
+	 * Merges the changes into the defaults of a module, which are also the only value of a setting
+	 * that its windows share, or of a module without one.
+	 */
+	async saveDefaults(moduleId: string, changes: Record<string, unknown>) {
 		let saves = this.#defaultsSaves.get(moduleId);
 		if (!saves) {
 			saves = new SettingsSaves(this.defaultsOf(moduleId));

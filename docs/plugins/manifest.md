@@ -4,7 +4,9 @@ This page covers three parts of a plugin's `manifest.toml`: the settings the app
 
 ## Settings
 
-Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. A plugin's own settings don't show in that dialog yet (#639).
+Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. A change is saved at once.
+
+The user opens the dialog with the gear in the title bar of your window. For a module without a window it is in the Settings menu, under "Modules without a window".
 
 ```toml
 [[settings]]
@@ -48,6 +50,7 @@ Every setting has these fields:
 - `type`: `switch`, `number`, `choice` or `text`.
 - `default`: the value until the user picks another. It has to fit the setting.
 - `shared` (optional): whether all windows of the module have one value. It is true for a singleton and a headless module, and false for any other.
+- `form` (optional): `false` leaves the setting out of the form, because your own part of the dialog shows it. It is true without it.
 
 The other fields depend on the type. A field of another type is refused.
 
@@ -65,6 +68,27 @@ A module has 50 settings at most.
 When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default.
 
 The logic of your module reads the values with `list` of `streamline:host/settings`, and hears of a change when it exports `streamline:host/settings-listener`. The Rust SDK has [`settings::read`](./rust-sdk.md#settings) for it. The logic always gets values that fit the manifest.
+
+### Your own part of the dialog
+
+Is the form not enough, such as for a list of folders or a color that the user picks? Then you can draw a part of the dialog yourself, below the form:
+
+```toml
+[[settings]]
+key = "color"
+label = "Color"
+type = "text"
+maxLength = 20
+default = "#a4654a"
+form = false
+
+[settingsPage]
+height = 160
+```
+
+`height` is in pixels, from 40 to 600. The dialog keeps this room free from the start and never changes it, so nothing around your part moves. What doesn't fit scrolls in it.
+
+The package then has a `ui/settings.js` as well, also for a module without a window. [The web UI of a module](./ui.md#your-own-part-of-the-settings-dialog) says what goes in it. The values are still settings of the manifest: the app checks and keeps them, and your logic reads them as before. `form = false` needs a `[settingsPage]`. When your part can't show, because it didn't load or your module crashed, the form shows these settings in its place.
 
 ### No passwords
 
@@ -108,7 +132,7 @@ Streamline checks the ports, but doesn't connect them yet (#203).
 `hostApi` says which versions of the host API your module works with. The version of the app that loads it has to be among them.
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
-- `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages.
+- `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages. So does a `[settingsPage]`.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

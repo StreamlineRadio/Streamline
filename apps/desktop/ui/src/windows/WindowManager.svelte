@@ -26,6 +26,7 @@
 	import WindowDialogs from './WindowDialogs.svelte';
 	import {
 		shownSettings,
+		type PageSettings,
 		type SettingValue,
 		type WindowSaves,
 		type WindowSetting
@@ -37,6 +38,8 @@
 	let {
 		content,
 		windowSettings,
+		settingsPageHeight,
+		settingsPage,
 		titleOf = windowTitle,
 		closingNote,
 		isShown = () => true,
@@ -50,8 +53,11 @@
 		 * the fourth how its module saves its settings.
 		 */
 		content?: Snippet<[ModuleInstance, boolean, ShowToast, WindowSaves]>;
-		/** The settings of the module of a window. A window without any gets no gear. */
+		/** The settings of the module of a window. A window without any, and without a page, gets no gear. */
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
+		/** Of the page that the module has in its settings dialog, when it has one. */
+		settingsPageHeight?: (moduleWindow: ModuleInstance) => number | undefined;
+		settingsPage?: Snippet<[ModuleInstance, PageSettings]>;
 		titleOf?: (moduleWindow: ModuleInstance) => string;
 		/** What the question before closing a window adds. The second value: no other window has its module. */
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
@@ -86,7 +92,7 @@
 
 	function declaredSettings(moduleWindow: ModuleInstance) {
 		const declared = windowSettings?.(moduleWindow);
-		return declared?.length ? declared : undefined;
+		return declared?.length || settingsPageHeight?.(moduleWindow) ? (declared ?? []) : undefined;
 	}
 
 	/** What the window shows for each setting of its module: its own value, the default, or the standard value. */
@@ -103,16 +109,20 @@
 		settingsOpenIn.add(instanceId);
 	}
 
-	// A shared setting is kept by the app, the others by each window.
 	function saveSetting(
 		moduleWindow: ModuleInstance,
 		declared: WindowSetting[],
 		key: string,
 		value: SettingValue
 	) {
-		return declared.find((setting) => setting.key === key)?.shared
-			? model.saveSingletonSetting(key as SettingKey, value as boolean)
-			: model.saveSettings([moduleWindow.id], { [key]: value });
+		switch (declared.find((setting) => setting.key === key)?.shared) {
+			case 'app':
+				return model.saveSingletonSetting(key as SettingKey, value as boolean);
+			case 'module':
+				return model.saveDefaults(moduleWindow.moduleId, { [key]: value });
+			default:
+				return model.saveSettings([moduleWindow.id], { [key]: value });
+		}
 	}
 
 	function savesOf(moduleWindow: ModuleInstance): WindowSaves {
@@ -139,6 +149,15 @@
 
 	export function bringWindowsIntoView() {
 		model.bringIntoView();
+	}
+
+	/** What the user chose for all windows of a module, or for a module without one, as JSON. */
+	export function defaultsOf(moduleId: string) {
+		return model.defaultsOf(moduleId);
+	}
+
+	export function saveDefaults(moduleId: string, changes: Record<string, unknown>) {
+		return model.saveDefaults(moduleId, changes);
 	}
 
 	const windowsOver = ({ zIndex }: ModuleInstance) =>
@@ -391,9 +410,14 @@
 					/>
 				</div>
 				{#if declared && settingsOpenIn.has(moduleWindow.id)}
+					{@const pageHeight = settingsPageHeight?.(moduleWindow)}
+					{#snippet pageContent(settings: PageSettings)}
+						{@render settingsPage?.(moduleWindow, settings)}
+					{/snippet}
 					<WindowSettings
 						windowTitle={title}
 						settings={shownIn(moduleWindow, declared)}
+						page={pageHeight ? { height: pageHeight, content: pageContent } : undefined}
 						onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
 						onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
 						onmakedefault={() => model.makeDefault(moduleWindow.id, ofWindow(declared), false)}

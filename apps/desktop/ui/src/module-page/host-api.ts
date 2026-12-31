@@ -2,6 +2,8 @@ import type {
 	HostApi,
 	HostError,
 	HostErrorKind,
+	SettingsHostApi,
+	SettingValues,
 	SongDrag,
 	StateMessage,
 	StateSource
@@ -22,16 +24,19 @@ interface Asked {
 
 /**
  * The `hostApi` of a module, once the window around its page has answered on the port and the texts
- * are there. By then the page has the theme and the language as well.
+ * are there. By then the page has the theme and the language as well. That window knows whether the
+ * page is in the settings dialog, and then it is the one for that.
  */
-export function connectHostApi(
+export function connectHostApi<Api extends HostApi | SettingsHostApi = HostApi>(
 	port: MessagePort,
 	loadTexts: (language: string) => Promise<Texts>
-): Promise<HostApi> {
+): Promise<Api> {
 	let lastId = 0;
 	const asked = new Map<number, Asked>();
 	const listeners = new Map<number, (message: StateMessage) => void>();
 	const songTakers = new Set<(drag: SongDrag) => void>();
+	const settingsListeners = new Set<(values: SettingValues) => void>();
+	let settingValues: SettingValues = {};
 
 	function send(id: number, question: PageQuestion) {
 		const request = writeRequest({ id, ...question });
@@ -77,7 +82,17 @@ export function connectHostApi(
 		}
 	}
 
-	const hostApi = (own: Pick<HostApi, 'instanceId' | 'language' | 'text'>): HostApi => ({
+	function tellOfSettings(listener: (values: SettingValues) => void) {
+		try {
+			listener(settingValues);
+		} catch (err) {
+			console.error('a listener of hostApi.settings threw', err);
+		}
+	}
+
+	const inEveryPage = (
+		own: Pick<HostApi, 'instanceId' | 'language' | 'text'>
+	): Omit<SettingsHostApi, 'settings'> => ({
 		...own,
 		// Only the caller knows which command it is, and so which types it has.
 		rpc: ((target: string, interfaceName: string, command: string, payload: object = {}) =>
@@ -97,7 +112,22 @@ export function connectHostApi(
 					if (listeners.delete(id)) send(id, { kind: 'unsubscribe' });
 				};
 			}
-		},
+		}
+	});
+
+	const inSettings: Pick<SettingsHostApi, 'settings'> = {
+		settings: {
+			follow(listener) {
+				settingsListeners.add(listener);
+				tellOfSettings(listener);
+				return () => settingsListeners.delete(listener);
+			},
+			save: async (key, value) => void (await ask({ kind: 'saveSetting', key, value })),
+			setUnsaved: (unsaved) => send(++lastId, { kind: 'setUnsaved', unsaved })
+		}
+	};
+
+	const inWindow: Omit<HostApi, keyof SettingsHostApi> = {
 		showToast(toast) {
 			const id = ++lastId;
 			send(id, { kind: 'showToast', toast });
@@ -123,13 +153,29 @@ export function connectHostApi(
 			const jpeg = (await ask({ kind: 'coverArt', songId, size })) as ArrayBuffer | null;
 			return jpeg && new Blob([jpeg], { type: 'image/jpeg' });
 		}
-	});
+	};
 
-	async function connect({ instanceId, language, theme }: Connected): Promise<HostApi> {
+	/** The dialog around the page hears nothing of a key in it. */
+	function passEscapeOn() {
+		window.addEventListener('keydown', (event) => {
+			if (event.key !== 'Escape') return;
+			// After the module, which may close a menu or a dialog of its own with it.
+			setTimeout(() => {
+				if (!event.defaultPrevented) send(++lastId, { kind: 'escape' });
+			});
+		});
+	}
+
+	async function connect({ instanceId, language, theme, settings }: Connected): Promise<Api> {
 		applyTheme(theme);
+		if (settings) {
+			settingValues = settings;
+			passEscapeOn();
+		}
 		const texts = await loadTexts(language);
 		if (texts.language) document.documentElement.lang = texts.language;
-		return hostApi({ instanceId, language, text: texts.text });
+		const own = inEveryPage({ instanceId, language, text: texts.text });
+		return { ...own, ...(settings ? inSettings : inWindow) } as Api;
 	}
 
 	return new Promise((connected) => {
@@ -158,6 +204,10 @@ export function connectHostApi(
 					break;
 				case 'songsDragged':
 					tellOfSongs(data.drag);
+					break;
+				case 'settingsChanged':
+					settingValues = data.values;
+					settingsListeners.forEach(tellOfSettings);
 			}
 		};
 	});

@@ -12,6 +12,46 @@ export type { ModuleToast, ShowToast } from './module-toast.js';
  */
 export type Mount = (element: HTMLElement, hostApi: HostApi) => void | Promise<void>;
 
+/**
+ * What the `settings.js` of a module exports when its manifest has a `[settingsPage]`. Streamline
+ * calls it each time that the user opens the settings, with an empty element that fills the place of
+ * the page in the dialog. The dialog, its title and its buttons are of Streamline.
+ */
+export type MountSettings = (
+	element: HTMLElement,
+	hostApi: SettingsHostApi
+) => void | Promise<void>;
+
+/** What a module can do from its page in the settings dialog. */
+export interface SettingsHostApi extends Pick<
+	HostApi,
+	'instanceId' | 'language' | 'text' | 'rpc' | 'state'
+> {
+	readonly settings: {
+		/**
+		 * Follows the values of the settings in the manifest: at once, and after every change, also one
+		 * in the form. Returns the function that stops it.
+		 */
+		follow(listener: (values: SettingValues) => void): () => void;
+		/**
+		 * Saves the value of a setting in the manifest, as the form does: for this window, or for all of
+		 * them when the setting is shared. Rejects with a `HostError`, of the kind `wrongPayload` when the
+		 * manifest doesn't allow the value.
+		 */
+		save(key: string, value: SettingValue): Promise<void>;
+		/**
+		 * Says whether the page has something that isn't saved, such as a wrong entry. Until it says
+		 * otherwise, Streamline asks the user before it closes the dialog.
+		 */
+		setUnsaved(unsaved: boolean): void;
+	};
+}
+
+export type SettingValue = boolean | number | string;
+
+/** By the key in the manifest. */
+export type SettingValues = Readonly<Record<string, SettingValue>>;
+
 /** What a module can do from its web UI. It is the same in Streamline and in a window of its own. */
 export interface HostApi {
 	/**

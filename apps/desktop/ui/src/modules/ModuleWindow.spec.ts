@@ -7,6 +7,7 @@ import { HostStore } from '../lib/store.svelte';
 import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import type { PageMessage } from '../module-page/page-message';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { PageSettings } from '../windows/window-settings';
 import ModuleWindow from './ModuleWindow.svelte';
 
 const { moduleLoadAgain, moduleOpening, storeAck, storeSubscribe } = vi.hoisted(() => ({
@@ -22,7 +23,7 @@ vi.mock('../lib/bindings', () => ({
 
 const MODULE_ID = 'com.alice.jingles';
 
-async function renderWindow(first: Partial<ModuleState> = {}) {
+async function renderWindow(first: Partial<ModuleState> = {}, settings?: PageSettings) {
 	const store = new HostStore();
 	await store.connect();
 	const { onmessage } = storeSubscribe.mock.calls[0][0] as {
@@ -56,6 +57,7 @@ async function renderWindow(first: Partial<ModuleState> = {}) {
 			moduleId: MODULE_ID,
 			store,
 			showToast: () => () => {},
+			settings,
 			resizable: true
 		},
 		context: new Map([[METER_CANVAS, new MeterCanvas()]])
@@ -109,6 +111,50 @@ describe('ModuleWindow', () => {
 		expect(loadAgain()).not.toBeInTheDocument();
 		await becomes({ status: 'running', available: true });
 		expect(frame()).toBeInTheDocument();
+	});
+
+	it.each<StopReason>([
+		'crashed',
+		'hung',
+		'changed',
+		'failed',
+		'untested',
+		'notInstalled',
+		'interfaceMissing',
+		'interfaceClash',
+		'appTooOld'
+	])('has its own room for "%s" in the settings dialog, above the form', async (stopReason) => {
+		const settings = {
+			values: {},
+			save: async () => null,
+			setUnsaved: () => {},
+			setMissing: () => {},
+			close: () => {}
+		};
+		const names = { interface: 'com.alice:playlist@1', otherModule: 'com.bob.playlist' };
+
+		await renderWindow({ status: 'stopped', stopReason, ...names }, settings);
+
+		expect(screen.getByRole('status').closest('.absolute')).toBeNull();
+	});
+
+	it('tells the settings dialog when the module is stopped, and when it runs again', async () => {
+		const setMissing = vi.fn();
+		const settings = {
+			values: {},
+			save: async () => null,
+			setUnsaved: () => {},
+			setMissing,
+			close: () => {}
+		};
+		const { becomes } = await renderWindow({ status: 'running', available: true }, settings);
+		expect(setMissing).toHaveBeenLastCalledWith(false);
+
+		await becomes(crashed);
+		expect(setMissing).toHaveBeenLastCalledWith(true);
+
+		await becomes({ status: 'running', available: true });
+		expect(setMissing).toHaveBeenLastCalledWith(false);
 	});
 
 	/** What the page of the module in the frame says to the window around it. */

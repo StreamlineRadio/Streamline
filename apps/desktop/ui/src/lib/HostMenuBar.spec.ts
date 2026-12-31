@@ -22,8 +22,10 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	askBeforeClosing: true,
 	dmabufRenderer: false,
 	version: '1.2.3',
+	backgroundModules: [],
 	modules: [],
 	onbringwindowsintoview: vi.fn(),
+	onopensettings: vi.fn(),
 	onaddmodule: vi.fn(),
 	...overrides
 });
@@ -311,7 +313,7 @@ describe('HostMenuBar', () => {
 		});
 
 		it.each(Object.entries(OTHER_USER_AGENTS))(
-			'holds only Audio host on %s, where the web view has no DMABUF renderer to switch',
+			'has no Graphics on %s, where the web view has no DMABUF renderer to switch',
 			async (_system, userAgent) => {
 				runOn(userAgent);
 				render(HostMenuBar, props());
@@ -323,12 +325,40 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Audio host']);
+				).toEqual(['Modules without a window', 'Audio host']);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
 			}
 		);
+
+		describe('the modules without a window', () => {
+			const entry = () => screen.getByRole('menuitem', { name: 'Modules without a window' });
+
+			it('are greyed out while there are none with settings', async () => {
+				render(HostMenuBar, props());
+				await openMenu('Settings');
+
+				expect(entry()).toBeDisabled();
+			});
+
+			it('open their settings', async () => {
+				const onopensettings = vi.fn();
+				const backgroundModules = [
+					{ moduleId: 'com.alice.logger', name: 'Logger' },
+					{ moduleId: 'com.example.hello', name: 'Hello' }
+				];
+				render(HostMenuBar, props({ backgroundModules, onopensettings }));
+				await openMenu('Settings');
+
+				await fireEvent.click(entry());
+				const submenu = await screen.findByRole('menu', { name: 'Modules without a window' });
+				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Hello' }));
+
+				expect(onopensettings).toHaveBeenCalledExactlyOnceWith('com.example.hello');
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			});
+		});
 
 		describe('the Graphics submenu, on Linux', () => {
 			const graphicsItem = () => screen.getByRole('menuitem', { name: 'Graphics' });
@@ -353,7 +383,7 @@ describe('HostMenuBar', () => {
 					within(menu)
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Graphics', 'Audio host']);
+				).toEqual(['Modules without a window', 'Graphics', 'Audio host']);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
 				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();

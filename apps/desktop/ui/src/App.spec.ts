@@ -3,7 +3,12 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
-import type { ModuleInstance, ModuleSwitch } from './lib/bindings';
+import type {
+	ModuleInstance,
+	ModuleSwitch,
+	SettingsForm_Serialize as SettingsForm
+} from './lib/bindings';
+import { overwriteGetLocale } from './paraglide/runtime.js';
 
 const {
 	appVersion,
@@ -25,6 +30,7 @@ const {
 	libraryCheck,
 	layoutUpdateInstance,
 	windowDefaults,
+	windowDefaultsMerge,
 	deckSeek,
 	subscriptions
 } = vi.hoisted(() => ({
@@ -47,6 +53,7 @@ const {
 	libraryCheck: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	windowDefaults: vi.fn(async () => ({})),
+	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
@@ -72,6 +79,7 @@ vi.mock('./lib/bindings', () => ({
 		libraryCheck,
 		layoutUpdateInstance,
 		windowDefaults,
+		windowDefaultsMerge,
 		deckSeek,
 		moduleOpening: () => Promise.resolve(null)
 	}
@@ -131,6 +139,7 @@ describe('App', () => {
 		toastClose.mockResolvedValue(undefined);
 		storeAck.mockResolvedValue(undefined);
 		settingsSet.mockReset().mockResolvedValue(null);
+		windowDefaultsMerge.mockClear();
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
 			const onmessage = (messages: unknown[]) =>
@@ -804,57 +813,214 @@ describe('App', () => {
 		});
 	});
 
-	describe('the window that tries the settings dialog', () => {
-		beforeEach(() => {
+	describe('the settings of plugins', () => {
+		const NOTES = 'com.alice.notes';
+		const LOGGER = 'com.alice.logger';
+		const number = {
+			key: 'number',
+			label: { en: 'A number', nl: 'Een getal' },
+			inForm: true,
+			kind: 'number' as const,
+			default: 10,
+			minimum: 0,
+			maximum: 60,
+			step: 0.5,
+			unit: { en: 'seconds', nl: 'seconden' }
+		};
+		const form = (overrides: Partial<SettingsForm> = {}, shared = false): SettingsForm => ({
+			name: { en: 'Notes', nl: 'Notities' },
+			isHeadless: false,
+			settings: [{ ...number, shared }],
+			pageHeight: null,
+			...overrides
+		});
+		const notes = (id: string, title: string) => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId: NOTES,
+			title
+		});
+		const show = (settings: Record<string, SettingsForm>) => ({
+			instance: 'host',
+			interface: 'streamline:modules@1',
+			state: { modules: {}, settings }
+		});
+
+		async function openWith(settings: Record<string, SettingsForm>) {
 			layoutActive.mockResolvedValue({
 				...deckLayout,
-				instances: [
-					{ ...deckLayout.instances[0], moduleId: 'com.example.settings', title: 'A' },
-					{
-						...deckLayout.instances[0],
-						id: 'settings-b',
-						moduleId: 'com.example.settings',
-						title: 'B',
-						x: 400
-					}
-				]
+				instances: [notes('notes-a', 'A'), notes('notes-b', 'B')]
+			});
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			subscriptions[0][0].onmessage([
+				{ kind: 'snapshot', epoch: 1, seq: 0, entries: [show(settings)] }
+			]);
+			await screen.findByRole('region', { name: `${NOTES}: A` });
+		}
+
+		const openSettings = async (title: string) => {
+			const region = screen.getByRole('region', { name: `${NOTES}: ${title}` });
+			await fireEvent.click(within(region).getByRole('button', { name: 'Settings' }));
+			return screen.findByRole('dialog', { name: 'Settings' });
+		};
+		const field = () => screen.getByRole<HTMLInputElement>('textbox', { name: 'A number' });
+		async function enter(value: string) {
+			await fireEvent.input(field(), { target: { value } });
+			await fireEvent.change(field());
+		}
+		const applyButtons = () => screen.queryAllByRole('button', { name: /default|all windows/ });
+		const settingsMenu = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			const entry = screen.getByRole('menuitem', { name: 'Modules without a window' });
+			await fireEvent.click(entry);
+		};
+
+		afterEach(() => overwriteGetLocale(() => 'en'));
+
+		it('show in the dialog of a window, in the language of the app, and are saved in that window', async () => {
+			overwriteGetLocale(() => 'nl');
+			await openWith({ [NOTES]: form() });
+			const region = screen.getByRole('region', { name: `${NOTES}: A` });
+			await fireEvent.click(within(region).getByRole('button', { name: 'Instellingen' }));
+
+			const dialog = await screen.findByRole('dialog', { name: 'Instellingen' });
+
+			expect(dialog).toHaveTextContent('seconden');
+			const input = within(dialog).getByRole('textbox', { name: 'Een getal' });
+			await fireEvent.input(input, { target: { value: '25' } });
+			await fireEvent.change(input);
+			expect(layoutUpdateInstance).toHaveBeenCalledWith('notes-a', {
+				settingsJson: '{"number":25}'
 			});
 		});
 
-		afterEach(() => vi.unstubAllEnvs());
+		it('of a singleton are the same in each window, without the buttons for a window of its own', async () => {
+			await openWith({ [NOTES]: form({}, true) });
+			await openSettings('A');
+			expect(applyButtons()).toEqual([]);
 
-		const windowOf = (title: string) =>
-			screen.findByRole('region', { name: `com.example.settings: ${title}` });
+			await enter('25');
 
-		it('has a setting of every kind in a debug build, and shows what each window has', async () => {
-			vi.stubEnv('TAURI_ENV_DEBUG', 'true');
-			render(App);
-			const first = await windowOf('A');
-			const second = await windowOf('B');
-			expect(first).toHaveTextContent('A number: 10');
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(NOTES, '{"number":25}');
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			await openSettings('B');
+			expect(field()).toHaveValue('25');
+		});
 
-			await fireEvent.click(within(first).getByRole('button', { name: 'Settings' }));
+		it('of one without a window open from the Settings menu, in front of the whole app', async () => {
+			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
+			await openWith({ [NOTES]: form(), [LOGGER]: logger });
+			await settingsMenu();
+			expect(screen.queryByRole('menuitem', { name: 'Notes' })).not.toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
+
 			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			expect(dialog).toHaveTextContent('Logger');
+			expect(dialog.closest('[data-modal]')).not.toBeNull();
+			expect(applyButtons()).toEqual([]);
+			await enter('25');
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, '{"number":25}');
+			await vi.waitFor(() => expect(field()).toHaveValue('25'));
 
-			expect(within(dialog).getByRole('switch', { name: 'A switch' })).toBeInTheDocument();
-			expect(within(dialog).getByRole('combobox', { name: 'A choice' })).toHaveValue('first');
-			expect(within(dialog).getByRole('textbox', { name: 'A text' })).toBeInTheDocument();
-			const number = within(dialog).getByRole('textbox', { name: 'A number' });
-			await fireEvent.input(number, { target: { value: '25' } });
-			await fireEvent.change(number);
-
-			await vi.waitFor(() => expect(first).toHaveTextContent('A number: 25'));
-			expect(second).toHaveTextContent('A number: 10');
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		});
 
-		it('is a module that is not installed, without settings, in a release build', async () => {
-			vi.stubEnv('TAURI_ENV_DEBUG', 'false');
-			render(App);
-			const first = await windowOf('A');
+		it('go when it is turned off, and stay closed when it is back', async () => {
+			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
+			await openWith({ [LOGGER]: logger });
+			await settingsMenu();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Logger' }));
+			await screen.findByRole('dialog', { name: 'Settings' });
+			const change = async (seq: number, settings: Record<string, SettingsForm>) => {
+				const about = { epoch: 1, instance: 'host', interface: 'streamline:modules@1' };
+				subscriptions[0][0].onmessage([{ kind: 'patch', seq, ...about, changes: { settings } }]);
+				await tick();
+			};
 
-			expect(first).not.toHaveTextContent('A number');
-			expect(within(first).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+			await change(1, {});
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await change(2, { [LOGGER]: logger });
+
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		});
+
+		it('have the page of the plugin in the dialog, for the window that it was opened from', async () => {
+			await openWith({ [NOTES]: form({ pageHeight: 120 }) });
+			subscriptions[0][0].onmessage([
+				{
+					kind: 'patch',
+					epoch: 1,
+					seq: 1,
+					instance: 'notes-b',
+					interface: 'streamline:module@1',
+					changes: { moduleId: NOTES, status: 'running', run: 1, instanceId: 'notes-b' }
+				}
+			]);
+
+			const dialog = await openSettings('B');
+
+			const page = await within(dialog).findByTitle<HTMLIFrameElement>(`${NOTES}: Settings`);
+			expect(page.src).toBe(`streamline-module://localhost/${NOTES}/settings`);
+			expect(page.parentElement?.parentElement).toHaveStyle({ height: '120px' });
+		});
+
+		it.each([
+			['a window', false],
+			['one without a window', true]
+		])(
+			'are saved as the page of %s has them, also when the dialog closes before that',
+			async (_which, isHeadless) => {
+				const answers: (() => void)[] = [];
+				const slowly = () => new Promise<null>((resolve) => answers.push(() => resolve(null)));
+				const moduleId = isHeadless ? LOGGER : NOTES;
+				const instanceId = isHeadless ? LOGGER : 'notes-a';
+				await openWith({ [moduleId]: form({ pageHeight: 120, isHeadless }, isHeadless) });
+				subscriptions[0][0].onmessage([
+					{
+						kind: 'patch',
+						epoch: 1,
+						seq: 1,
+						instance: instanceId,
+						interface: 'streamline:module@1',
+						changes: { moduleId, status: 'running', run: 1, instanceId }
+					}
+				]);
+				if (isHeadless) {
+					await settingsMenu();
+					await fireEvent.click(screen.getByRole('menuitem', { name: 'Notes' }));
+				} else await openSettings('A');
+				const page = await screen.findByTitle<HTMLIFrameElement>(`${moduleId}: Settings`);
+				// The places of the windows are saved by now.
+				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
+				for (let time = 0; time < 3; time++) command.mockImplementationOnce(slowly);
+				const { port1, port2 } = new MessageChannel();
+				const data = { moduleId, event: 'opened' };
+				const source = page.contentWindow;
+				window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+				for (const value of [11, 12, 13]) {
+					port1.postMessage(
+						JSON.stringify({ id: value, kind: 'saveSetting', key: 'number', value })
+					);
+				}
+				// The page sends it after what it saves, so by then all of that is here.
+				port1.postMessage(JSON.stringify({ id: 1, kind: 'escape' }));
+				await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+				expect(answers).toHaveLength(1);
+				for (let answered = 0; answered < 3; answered++) {
+					await vi.waitFor(() => expect(answers.length).toBeGreaterThan(answered));
+					answers[answered]();
+				}
+
+				const last = '{"number":13}';
+				if (isHeadless) expect(windowDefaultsMerge).toHaveBeenLastCalledWith(LOGGER, last);
+				else
+					expect(layoutUpdateInstance).toHaveBeenLastCalledWith('notes-a', { settingsJson: last });
+				port1.close();
+			}
+		);
 	});
 
 	describe('the logo in the background', () => {

@@ -1,13 +1,32 @@
+<script lang="ts" module>
+	/** From the start of the app on, because the tap that opens the dialog counts too. */
+	let worksByTouch = false;
+	window.addEventListener(
+		'pointerdown',
+		({ pointerType }) => (worksByTouch = pointerType === 'touch'),
+		true
+	);
+</script>
+
 <script lang="ts">
 	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton, Modal } from '@streamline/components';
+	import { flushSync, type Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
+	import type { CommandError } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
 	import SettingField from './SettingField.svelte';
-	import type { SettingValue, ShownSetting } from './window-settings';
+	import {
+		takes,
+		type PageSettings,
+		type SettingValue,
+		type ShownSetting
+	} from './window-settings';
 
 	let {
 		windowTitle,
 		settings,
+		page,
 		onchange,
 		onreset,
 		onmakedefault,
@@ -16,20 +35,53 @@
 	}: {
 		windowTitle: string;
 		settings: ShownSetting[];
+		/** What the module draws itself, below its settings. It has this height whatever is in it. */
+		page?: { height: number; content: Snippet<[PageSettings]> };
 		onchange: (key: string, value: SettingValue) => Promise<unknown>;
-		onreset: (key: string) => Promise<unknown>;
-		onmakedefault: () => Promise<unknown>;
-		onuseforall: () => Promise<unknown>;
+		/** These three are for settings that a window can have a value of its own for. */
+		onreset?: (key: string) => Promise<unknown>;
+		onmakedefault?: () => Promise<unknown>;
+		onuseforall?: () => Promise<unknown>;
 		onclose: () => void;
 	} = $props();
 
 	let saveFailed = $state(false);
+	/** The page of the module says so. Closing the dialog would lose what the user did there. */
+	let pageHasUnsaved = $state(false);
+	let asksToClose = $state(false);
+	let pageArea = $state<HTMLElement>();
+	let afterPage = $state<HTMLElement>();
+	let pageIsMissing = $state(false);
+	let pageIsClosed = $state(false);
+	const isGone = $derived(pageIsMissing || pageIsClosed);
+	const hasUnsaved = $derived(pageHasUnsaved && !isGone);
+	const isOnPage = (setting: ShownSetting) => setting.shared !== 'app' && setting.onPage === true;
+	const shownInForm = $derived(settings.filter((setting) => !isOnPage(setting)));
+	const shownOnPage = $derived(settings.filter(isOnPage));
+	const inPlaceOfPage = $derived(isGone ? shownOnPage : []);
 	// Rows keep a place for the mark and the reset button whether or not they show, so one that
 	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
 	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
 
+	const pageSettings: PageSettings = {
+		get values() {
+			return Object.fromEntries(settings.map(({ key, value }) => [key, value]));
+		},
+		async save(key, value) {
+			const setting = settings.find((candidate) => candidate.key === key);
+			if (!setting || !takes(setting, value)) {
+				const problem = `the manifest has no setting "${key}" that takes this value`;
+				throw { kind: 'wrongPayload', problem } satisfies CommandError;
+			}
+			if (!(await save(onchange(key, value)))) throw new Error('the setting is not saved');
+		},
+		setUnsaved: (unsaved) => (pageHasUnsaved = unsaved),
+		setMissing: (missing) => (pageIsMissing = missing),
+		close
+	};
+
 	/** Whether the save worked. */
-	async function save(work: Promise<unknown>) {
+	async function save(work?: Promise<unknown>) {
 		try {
 			await work;
 			saveFailed = false;
@@ -54,34 +106,167 @@
 		if (event.currentTarget instanceof Element) {
 			event.currentTarget.closest('li')?.querySelector<HTMLElement>('input, select')?.focus();
 		}
-		return save(onreset(key));
+		return save(onreset?.(key));
 	}
 
 	// Both buttons take what the window has, which is not what a field with a wrong entry shows. So
-	// they wait, and that field gets the focus.
-	function unlessWrong(event: MouseEvent, action: () => Promise<unknown>) {
+	// they wait, and that field gets the focus. The page of the module can have such a field too.
+	function unlessWrong(event: MouseEvent, action?: () => Promise<unknown>) {
 		if (!(event.currentTarget instanceof Element)) return;
-		const wrong = event.currentTarget
-			.closest('[role="dialog"]')
-			?.querySelector<HTMLElement>('[aria-invalid="true"]');
-		if (wrong) wrong.focus();
-		else void save(action());
+		const wrong =
+			event.currentTarget
+				.closest('[role="dialog"]')
+				?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+			(hasUnsaved ? pageArea?.querySelector('iframe') : undefined);
+		if (wrong) focusOn(wrong);
+		else void save(action?.());
+	}
+
+	/** WebKitGTK names Shift+Tab `Unidentified`, so the key's place on the keyboard counts too. */
+	let tabHeard: KeyboardEvent | undefined;
+	let pointerIsOnPage = false;
+
+	/** The browser moves the focus right after the key. */
+	function hearTab(event: KeyboardEvent) {
+		if (event.key !== 'Tab' && event.code !== 'Tab') return;
+		tabHeard = event;
+		setTimeout(() => {
+			if (tabHeard === event) tabHeard = undefined;
+		});
+		if (event.shiftKey) goBackIntoPage();
+	}
+
+	let isMovingFocus = false;
+	function focusOn(control: HTMLElement) {
+		isMovingFocus = true;
+		control.focus();
+		isMovingFocus = false;
+	}
+
+	/** Where Tab goes from the page. With nothing after it, that is the start of the dialog. */
+	function nextAfterPage() {
+		const controls = Array.from(
+			afterPage
+				?.closest('[role="dialog"]')
+				?.querySelectorAll<HTMLElement>('button, input, select') ?? []
+		);
+		const isAfterPage = (control: HTMLElement) =>
+			afterPage!.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING;
+		return controls.find(isAfterPage) ?? controls[0];
+	}
+
+	/**
+	 * Tab comes out of the page here. The dialog hears nothing of a key in a frame, so without this
+	 * the focus would go on to what is behind the dialog.
+	 */
+	function passPage() {
+		if (!isMovingFocus) focusOn(nextAfterPage());
+	}
+
+	/**
+	 * A script can only focus the frame as a whole, where the keyboard does nothing. The browser does
+	 * go to the last control in it, when it comes from the place after the page.
+	 */
+	function goBackIntoPage() {
+		if (afterPage && document.activeElement === nextAfterPage()) focusOn(afterPage);
+	}
+
+	/** More than this in a second, and the page has it for longer than the user. */
+	const MOST_TIMES_TAKEN = 5;
+	let timesTaken: number[] = [];
+	let focusCheck: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * A page in a frame can call `focus()` whenever it wants, and the webview allows that once the
+	 * user has pressed in it. The keyboard would then be of the page while the user works in the
+	 * dialog, or answers whether to close it. Nothing on the frame prevents it, not even `inert`, so
+	 * the focus goes back to where it was, and a page that goes on is closed. The app doesn't hear a
+	 * press in a frame, but it does know where the pointer is. It knows nothing of a touch there.
+	 */
+	function keepFocus({ target }: FocusEvent) {
+		clearTimeout(focusCheck);
+		const isByUser = !asksToClose && (tabHeard || pointerIsOnPage || worksByTouch);
+		if (!(target instanceof HTMLElement) || isMovingFocus || isByUser) return;
+		focusCheck = setTimeout(() => {
+			const frame = pageArea?.querySelector('iframe');
+			if (!frame || document.activeElement !== frame || !target.isConnected) return;
+			const now = Date.now();
+			timesTaken = [...timesTaken.filter((time) => now - time < 1000), now];
+			if (timesTaken.length > MOST_TIMES_TAKEN) {
+				console.warn('the page of a module kept taking the focus from its settings dialog');
+				flushSync(() => (pageIsClosed = true));
+			}
+			target.focus();
+		});
+	}
+
+	function close() {
+		if (hasUnsaved) asksToClose = true;
+		else onclose();
 	}
 
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
 
+<svelte:window onkeydowncapture={hearTab} onfocusoutcapture={page && keepFocus} />
+
 <Modal
 	title={m.window_settings()}
 	eyebrow={windowTitle}
 	width="34rem"
-	onClose={onclose}
+	onClose={close}
 	actions={hasWindowSettings ? defaultButtons : undefined}
 >
-	<ul class="flex flex-col gap-3">
-		{#each settings as setting, index (setting.key)}
+	{@render form(shownInForm, focusOnShow)}
+	{#if page}
+		<div>
+			<!-- It takes the focus when it has all settings, or the dialog would open on one of the buttons,
+			where Enter changes the default. -->
+			<div
+				bind:this={pageArea}
+				role="group"
+				aria-label={windowTitle}
+				tabindex="-1"
+				class={[
+					'relative box-content rounded border border-primary-800 focus:outline-none',
+					inPlaceOfPage.length > 0 ? 'overflow-y-auto' : 'overflow-hidden'
+				]}
+				style:height="{page.height}px"
+				onpointerenter={() => (pointerIsOnPage = true)}
+				onpointerleave={() => (pointerIsOnPage = false)}
+				{@attach shownInForm.length === 0 ? focusOnShow : undefined}
+			>
+				<div class={['relative', inPlaceOfPage.length === 0 && 'h-full']}>
+					{#if pageIsClosed}
+						<p
+							role="status"
+							class="flex h-full items-center justify-center p-4 text-center text-sm text-primary-300"
+						>
+							{m.window_settings_page_closed()}
+						</p>
+					{:else}
+						{@render page.content(pageSettings)}
+					{/if}
+				</div>
+				{#if inPlaceOfPage.length > 0}
+					<div class="px-3 pb-3">{@render form(inPlaceOfPage)}</div>
+				{/if}
+			</div>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<span bind:this={afterPage} tabindex="0" onfocus={passPage}></span>
+		</div>
+	{/if}
+	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
+		{saveFailed ? m.window_settings_save_failed() : ''}
+	</p>
+</Modal>
+
+{#snippet form(shown: ShownSetting[], focusFirst?: Attachment<HTMLElement>)}
+	{@const hasRowsOfWindow = shown.some((setting) => !setting.shared)}
+	<ul class="flex flex-col gap-3 empty:hidden">
+		{#each shown as setting, index (setting.key)}
 			<li class="flex items-start gap-3">
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="mt-1.5 h-2 w-2 shrink-0">
 						{#if setting.own}
 							<span
@@ -97,17 +282,20 @@
 					<SettingField
 						{setting}
 						onchange={(value) => save(onchange(setting.key, value))}
-						focusOnShow={index === 0 ? focusOnShow : undefined}
+						focusOnShow={index === 0 ? focusFirst : undefined}
 					/>
 				{:else}
-					<label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100">
+					<!-- `relative` keeps the hidden input here, so the dialog scrolls to it when it gets the focus. -->
+					<label
+						class="relative flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100"
+					>
 						<input
 							type="checkbox"
 							role="switch"
 							class="peer sr-only"
 							checked={setting.value}
 							onchange={(event) => change(setting.key, event.currentTarget)}
-							{@attach index === 0 ? focusOnShow : undefined}
+							{@attach index === 0 ? focusFirst : undefined}
 						/>
 						<span
 							class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
@@ -116,7 +304,7 @@
 						<span class="min-w-0 wrap-anywhere">{setting.label}</span>
 					</label>
 				{/if}
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="-my-0.5 size-6 shrink-0">
 						{#if setting.own}
 							<IconButton
@@ -131,13 +319,40 @@
 			</li>
 		{/each}
 	</ul>
-	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
-		{saveFailed ? m.window_settings_save_failed() : ''}
-	</p>
-</Modal>
+{/snippet}
+
+{#if asksToClose}
+	<Modal
+		title={m.window_settings_unsaved_title()}
+		eyebrow={windowTitle}
+		width="24rem"
+		onClose={() => (asksToClose = false)}
+	>
+		<p class="text-primary-100">{m.window_settings_unsaved_message()}</p>
+		{#snippet actions()}
+			<div class="flex min-w-0 flex-wrap justify-end gap-2">
+				<button
+					type="button"
+					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+					onclick={() => (asksToClose = false)}
+				>
+					{m.window_settings_keep_editing()}
+				</button>
+				<button
+					type="button"
+					class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
+					onclick={onclose}
+				>
+					{m.window_settings_close_anyway()}
+				</button>
+			</div>
+		{/snippet}
+	</Modal>
+{/if}
 
 {#snippet defaultButtons()}
-	<div class="flex min-w-0 flex-wrap justify-end gap-2">
+	<!-- They are for once in a while, and at a small size they take two lines. -->
+	<div class="flex min-w-0 flex-wrap justify-end gap-2" data-scrolls-along>
 		<button
 			type="button"
 			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"

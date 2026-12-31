@@ -7,13 +7,15 @@
 	import { getMeterCanvas } from '../meters/meter-canvas';
 	import { ARE_YOU_THERE, isPageMessage } from '../module-page/page-message';
 	import { m } from '../paraglide/messages.js';
+	import type { PageSettings } from '../windows/window-settings';
 	import { ModuleConnection } from './module-connection';
 	import { openInTurn, PageQuestion, watchModulePage } from './module-pages';
 
 	/**
 	 * Each run of the module gets a frame of its own. Without a run there is no page to open, which
 	 * looks the same as a page that loads. `resizable` is for a window that the user resizes by its
-	 * edges, in the page of the app.
+	 * edges, in the page of the app. With `settings` it is the page of the module in its settings
+	 * dialog, and otherwise the one in its window, which needs `showToast`.
 	 */
 	let {
 		windowId,
@@ -21,7 +23,8 @@
 		run,
 		instanceId,
 		store,
-		showToast,
+		showToast = () => () => {},
+		settings,
 		resizable = false
 	}: {
 		windowId: string;
@@ -30,12 +33,15 @@
 		/** Only there with a run. */
 		instanceId: string | null;
 		store: HostStore;
-		showToast: ShowToast;
+		showToast?: ShowToast;
+		settings?: PageSettings;
 		resizable?: boolean;
 	} = $props();
 
 	const meterCanvas = getMeterCanvas();
-	const pageUrl = $derived(`${convertFileSrc(moduleId, 'streamline-module')}/`);
+	const pageUrl = $derived(
+		`${convertFileSrc(moduleId, 'streamline-module')}/${settings ? 'settings' : ''}`
+	);
 	let frame = $state<HTMLIFrameElement>();
 	let progress = $state<'loading' | 'loaded' | 'failed'>('loading');
 	let hasOwnPage = $state(true);
@@ -54,17 +60,12 @@
 		question.answered();
 		const ownId = instanceId;
 		if (run === null || ownId === null) return;
-		connection = untrack(
-			() =>
-				new ModuleConnection({
-					windowId,
-					instanceId: ownId,
-					store,
-					showToast,
-					meterCanvas,
-					frame: () => frame
-				})
-		);
+		connection = untrack(() => {
+			const host = { windowId, instanceId: ownId, store, frame: () => frame };
+			return new ModuleConnection(
+				settings ? { ...host, settings } : { ...host, showToast, meterCanvas }
+			);
+		});
 		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
 			mayOpen = false;
@@ -85,9 +86,15 @@
 		);
 	});
 
+	$effect(() => {
+		if (settings) connection?.showSettings(settings.values);
+	});
+
+	$effect(() => settings?.setMissing(progress === 'failed'));
+
 	// The meters show once their page does.
 	$effect(() => {
-		if (progress === 'loaded') meterCanvas.layOut();
+		if (progress === 'loaded' && !settings) meterCanvas.layOut();
 	});
 
 	function onMessage({ source, data, ports }: MessageEvent<unknown>) {
@@ -135,16 +142,20 @@
 				progress !== 'loaded' && 'invisible',
 				pointerIsDown && 'pointer-events-none'
 			]}
-			title={moduleId}
+			title={settings ? m.window_title({ name: moduleId, title: m.window_settings() }) : moduleId}
 			sandbox="allow-scripts allow-forms"
 			src={pageUrl}
 			onload={onLoad}
 		></iframe>
 	{/key}
 {/if}
+<!-- In the dialog with the settings, it takes the room that it needs: the form may come below it. -->
 <div
 	role="status"
-	class="pointer-events-none absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-primary-300"
+	class={[
+		'pointer-events-none flex items-center justify-center p-4 text-center text-sm text-primary-300',
+		settings ? 'relative h-full' : 'absolute inset-0'
+	]}
 >
 	{#if progress === 'loading'}
 		<!-- Not at once: most modules are there before anyone can read it. -->

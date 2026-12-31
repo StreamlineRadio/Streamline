@@ -29,8 +29,8 @@ pub struct Song {
     pub play_count: u32,
     /// The last check could not open the file.
     pub missing: bool,
-    /// The song id the cached peaks were made for, once the analysis pass has run. A file that
-    /// changed has a new id, so its old key no longer matches.
+    /// The song id the cached peaks were made for, once the analysis pass has run. `None` again
+    /// when the file changed: the cache drops the files of the old id.
     pub peaks_key: Option<String>,
     pub analyzed_at: Option<i64>,
     /// The song id of the file that the analysis pass could not decode. A file that changed has
@@ -79,7 +79,8 @@ pub fn song_id(path: &str, file_size: i64, file_mtime: i64) -> String {
 }
 
 /// Inserts a song, or updates the song at the same path. An update takes the new id, file
-/// and tag fields and `missing`, and keeps `added_at`, `last_played_at` and `play_count`.
+/// and tag fields and `missing`, and keeps `added_at`, `last_played_at` and `play_count`. With a
+/// new id the song forgets what the cache had of it.
 pub fn upsert(conn: &Connection, song: &Song) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO songs (
@@ -102,7 +103,9 @@ pub fn upsert(conn: &Connection, song: &Song) -> Result<(), Error> {
              channels = excluded.channels,
              bitrate_kbps = excluded.bitrate_kbps,
              codec = excluded.codec,
-             missing = excluded.missing",
+             missing = excluded.missing,
+             peaks_key = CASE WHEN id = excluded.id THEN peaks_key END,
+             artwork_key = CASE WHEN id = excluded.id THEN artwork_key END",
         named_params! {
             ":id": song.id,
             ":path": song.path,
@@ -252,6 +255,69 @@ pub fn library_after(
         .collect::<Result<_, _>>()?)
 }
 
+/// The next `limit` songs of the library after this path that need an analysis, in path order, as
+/// [`Song::needs_analysis`] says. Songs whose file is missing are left out.
+pub fn library_to_analyze(
+    conn: &Connection,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Song>, Error> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT songs.* FROM songs
+             WHERE path > ?1 AND NOT missing
+                 AND (analyzed_at IS NULL OR peaks_key IS NOT id)
+                 AND analysis_failed_key IS NOT id
+                 AND {IN_LIBRARY}
+             ORDER BY path LIMIT ?2"
+        ))?
+        .query_map(rusqlite::params![after.unwrap_or(""), limit], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// What the cache has of a song of the library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedParts {
+    pub peaks: bool,
+    pub cover_art: bool,
+}
+
+/// Calls `each` with the id of every song of the library, and what the cache has of it.
+pub fn for_each_cached(
+    conn: &Connection,
+    mut each: impl FnMut(String, CachedParts),
+) -> Result<(), Error> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT id, peaks_key IS id, artwork_key IS id FROM songs WHERE {IN_LIBRARY}"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let parts = CachedParts {
+            peaks: row.get(1)?,
+            cover_art: row.get(2)?,
+        };
+        each(row.get(0)?, parts);
+    }
+    Ok(())
+}
+
+pub fn is_in_library(conn: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM songs WHERE id = ?1 AND {IN_LIBRARY})"
+        ))?
+        .query_row([id], |row| row.get(0))?)
+}
+
+/// Forgets that the cache has the peaks and the cover of this song, so it needs an analysis again.
+pub fn forget_cached(conn: &Connection, id: &str) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE songs SET peaks_key = NULL, artwork_key = NULL WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// The songs of the library whose file is directly in this folder on disk, in path order.
 pub fn library_in_directory(conn: &Connection, directory: &str) -> Result<Vec<Song>, Error> {
     let mut found = library_with_prefix(conn, directory)?;
@@ -340,7 +406,7 @@ pub fn set_file(conn: &Connection, song_id: &str, file: &Song) -> Result<FileSet
 }
 
 /// Sets the file and tag fields of the song with id `id` to those of `file`, and its dates and
-/// play count to those of `history`.
+/// play count to those of `history`. With a new id the song forgets what the cache had of it.
 fn write_file(conn: &Connection, id: &str, file: &Song, history: &Song) -> Result<(), Error> {
     conn.execute(
         "UPDATE songs SET
@@ -348,7 +414,9 @@ fn write_file(conn: &Connection, id: &str, file: &Song, history: &Song) -> Resul
              title = :title, artist = :artist, album = :album, duration_sec = :duration_sec,
              sample_rate = :sample_rate, channels = :channels, bitrate_kbps = :bitrate_kbps,
              codec = :codec, added_at = :added_at, last_played_at = :last_played_at,
-             play_count = :play_count, missing = :missing
+             play_count = :play_count, missing = :missing,
+             peaks_key = CASE WHEN id = :new_id THEN peaks_key END,
+             artwork_key = CASE WHEN id = :new_id THEN artwork_key END
          WHERE id = :id",
         named_params! {
             ":id": id,
@@ -612,6 +680,90 @@ mod tests {
     }
 
     #[test]
+    fn the_songs_to_analyse_are_those_of_the_library_that_say_they_need_it() {
+        let (_dir, conn) = test_db();
+        let id = |name: &str| song_id(&format!("/m/{name}.mp3"), 1, 1);
+        library(
+            &conn,
+            &[
+                "/m/changed.mp3",
+                "/m/done.mp3",
+                "/m/failed.mp3",
+                "/m/forgotten.mp3",
+                "/m/missing.mp3",
+                "/m/new.mp3",
+                "/m/removed.mp3",
+            ],
+        );
+        upsert(&conn, &song("/m/never-added.mp3", 1, 1)).unwrap();
+        for name in ["changed", "done", "forgotten"] {
+            set_analysis(&conn, &id(name), &ANALYSIS, 5_000).unwrap();
+        }
+        set_file(&conn, &id("changed"), &song("/m/changed.mp3", 1, 2)).unwrap();
+        forget_cached(&conn, &id("forgotten")).unwrap();
+        set_analysis_failed(&conn, &id("failed")).unwrap();
+        set_missing(&conn, &id("missing"), true).unwrap();
+        folder_entries::remove_songs(&conn, &[id("removed")]).unwrap();
+
+        let first = library_to_analyze(&conn, None, 2).unwrap();
+        let second = library_to_analyze(&conn, Some("/m/forgotten.mp3"), 2).unwrap();
+
+        assert_eq!(paths(&first), ["/m/changed.mp3", "/m/forgotten.mp3"]);
+        assert_eq!(paths(&second), ["/m/new.mp3"]);
+        let needing: Vec<Song> = library_after(&conn, None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|song| song.needs_analysis() && !song.missing)
+            .collect();
+        assert_eq!(library_to_analyze(&conn, None, 100).unwrap(), needing);
+    }
+
+    #[test]
+    fn what_the_cache_has_is_known_until_it_is_forgotten() {
+        let (_dir, conn) = test_db();
+        library(
+            &conn,
+            &["/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/removed.mp3"],
+        );
+        let id = |name: &str| song_id(&format!("/m/{name}.mp3"), 1, 1);
+        let without_cover = SongAnalysis {
+            has_cover_art: false,
+            ..ANALYSIS
+        };
+        set_analysis(&conn, &id("a"), &ANALYSIS, 5_000).unwrap();
+        set_analysis(&conn, &id("b"), &without_cover, 5_000).unwrap();
+        folder_entries::remove_songs(&conn, &[id("removed")]).unwrap();
+        let cached = || {
+            let mut songs = Vec::new();
+            for_each_cached(&conn, |id, parts| {
+                songs.push((id, parts.peaks, parts.cover_art));
+            })
+            .unwrap();
+            songs.sort();
+            songs
+        };
+        let expected = |a: (bool, bool)| {
+            let mut songs = vec![
+                (id("a"), a.0, a.1),
+                (id("b"), true, false),
+                (id("c"), false, false),
+            ];
+            songs.sort();
+            songs
+        };
+        assert_eq!(cached(), expected((true, true)));
+
+        forget_cached(&conn, &id("a")).unwrap();
+
+        assert_eq!(cached(), expected((false, false)));
+        assert!(get(&conn, &id("a")).unwrap().unwrap().needs_analysis());
+        assert_eq!(get_analysis(&conn, &id("a")).unwrap(), None);
+        assert!(is_in_library(&conn, &id("a")).unwrap());
+        assert!(!is_in_library(&conn, &id("removed")).unwrap());
+        assert!(!is_in_library(&conn, "unknown").unwrap());
+    }
+
+    #[test]
     fn the_library_songs_directly_in_a_folder_on_disk_are_listed() {
         let (_dir, conn) = test_db();
         library(
@@ -860,6 +1012,48 @@ mod tests {
         let changed = song("/music/a.mp3", 1024, 2);
         upsert(&conn, &changed).unwrap();
         assert!(get(&conn, &changed.id).unwrap().unwrap().needs_analysis());
+    }
+
+    type Change = fn(&Connection, &Song, &Song) -> Result<(), Error>;
+    const CHANGES: [Change; 2] = [
+        |conn, _, file| upsert(conn, file),
+        |conn, song, file| set_file(conn, &song.id, file).map(drop),
+    ];
+
+    /// The cache can have lost the files of the old id by then.
+    #[test]
+    fn a_file_that_is_put_back_after_a_change_needs_analysis_again() {
+        for change in CHANGES {
+            let (_dir, conn) = test_db();
+            let original = song("/music/a.mp3", 1024, 1);
+            upsert(&conn, &original).unwrap();
+            set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+            let changed = song("/music/a.mp3", 1024, 2);
+
+            change(&conn, &original, &changed).unwrap();
+            set_analysis_failed(&conn, &changed.id).unwrap();
+            change(&conn, &changed, &original).unwrap();
+
+            let put_back = get(&conn, &original.id).unwrap().unwrap();
+            assert!(put_back.needs_analysis());
+            assert_eq!(put_back.artwork_key, None);
+        }
+    }
+
+    #[test]
+    fn a_file_with_the_same_id_keeps_its_analysis() {
+        for change in CHANGES {
+            let (_dir, conn) = test_db();
+            let original = song("/music/a.mp3", 1024, 1);
+            upsert(&conn, &original).unwrap();
+            set_analysis(&conn, &original.id, &ANALYSIS, 5_000).unwrap();
+
+            change(&conn, &original, &original).unwrap();
+
+            let kept = get(&conn, &original.id).unwrap().unwrap();
+            assert!(!kept.needs_analysis());
+            assert_eq!(kept.artwork_key, Some(original.id));
+        }
     }
 
     #[test]

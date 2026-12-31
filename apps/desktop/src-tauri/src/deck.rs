@@ -335,6 +335,8 @@ pub struct DeckShared {
     pub library: Mutex<Connection>,
     /// Holds the seek points of the analysed songs.
     pub cache_dir: PathBuf,
+    /// Hears the id of every library song that loads into a deck. It must not wait for anything.
+    pub on_library_song: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 pub struct DeckControl {
@@ -447,6 +449,7 @@ impl LoadRequest {
         let path = PathBuf::from(&song.path);
         let seek_points =
             streamline_media::read_seek_points(&self.control.shared.cache_dir, &song.id);
+        (self.control.shared.on_library_song)(&song.id);
         let title = song.title.unwrap_or_else(|| file_name(&path));
         let load = Load {
             song: Some(CurrentSong {
@@ -1234,6 +1237,8 @@ pub(crate) mod tests {
         deck: Arc<DeckControl>,
         engine: RunningEngine,
         subscription: Subscription,
+        /// What `on_library_song` heard.
+        library_songs: Arc<Mutex<Vec<String>>>,
     }
 
     impl Rig {
@@ -1254,6 +1259,7 @@ pub(crate) mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
+            let library_songs = Arc::<Mutex<Vec<String>>>::default();
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),
                 toasts: Arc::clone(&toasts),
@@ -1261,6 +1267,10 @@ pub(crate) mod tests {
                     streamline_db::open(&directory.path().join("streamline.db")).unwrap(),
                 ),
                 cache_dir: directory.path().join("cache"),
+                on_library_song: Box::new({
+                    let library_songs = Arc::clone(&library_songs);
+                    move |song_id| library_songs.lock().unwrap().push(song_id.to_owned())
+                }),
             });
             let deck = Arc::new(DeckControl::new(shared, INSTANCE, "A", media_deck));
             let engine = null_engine(&store, &toasts);
@@ -1275,6 +1285,7 @@ pub(crate) mod tests {
                 deck,
                 engine,
                 subscription,
+                library_songs,
             }
         }
 
@@ -1584,6 +1595,19 @@ pub(crate) mod tests {
         assert!((duration - 3.0).abs() < 0.01, "{duration}");
         assert_eq!(state["isPlaying"], false);
         assert_eq!(state["position"], 0.0);
+    }
+
+    #[test]
+    fn a_song_of_the_library_that_loads_is_passed_on_and_another_file_is_not() {
+        let rig = Rig::new();
+        let by_id = rig.add_song(&fixture("wav.wav"), "By id");
+        let dropped = rig.add_song(&fixture("opus.opus"), "Dropped");
+
+        rig.load_song(&by_id).unwrap();
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
+        rig.drop_file(&fixture("vorbis.ogg"), false).unwrap();
+
+        assert_eq!(*rig.library_songs.lock().unwrap(), [by_id, dropped]);
     }
 
     #[test]

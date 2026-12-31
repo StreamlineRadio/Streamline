@@ -99,6 +99,12 @@ pub fn lower_to_lowest(thread_name: &str) {
     );
 }
 
+/// Like [`lower_to_lowest`], for a thread that lives for one small job. There can be thousands, so
+/// they don't report the answer.
+pub fn lower_short_thread() {
+    let _ = set_current_thread_priority(ThreadPriority::Min);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

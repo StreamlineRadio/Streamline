@@ -82,7 +82,7 @@ use streamline_core::toasts::Toasts;
 use streamline_core::window_defaults::WindowDefaults;
 use streamline_core::window_place::PlaceKeeper;
 use streamline_db::Writer;
-use streamline_library::Library;
+use streamline_library::{AnalysisPass, Library};
 use streamline_media::{Deck, ReadGate};
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
@@ -259,6 +259,11 @@ fn main() {
         background_pool.clone(),
         Arc::clone(&read_gate),
     ));
+    let analysis_pass = Arc::new(AnalysisPass::new(
+        &library,
+        streamline_db::open(&paths.db()).expect("the database opens"),
+        paths.cache(),
+    ));
     let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
@@ -286,6 +291,10 @@ fn main() {
             toasts: Arc::clone(&toasts),
             library: Mutex::new(streamline_db::open(&paths.db()).expect("the database opens")),
             cache_dir: paths.cache(),
+            on_library_song: Box::new({
+                let analysis_pass = Arc::clone(&analysis_pass);
+                move |song_id| analysis_pass.analyze_next(song_id)
+            }),
         });
         start_decks(
             &lifecycle,
@@ -398,6 +407,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!in_background);
     let library_at_start = Arc::clone(&library);
+    let analysis_pass_at_start = Arc::clone(&analysis_pass);
     let settings_at_start = Arc::clone(&settings);
     let instance_at_start = Arc::clone(&instance);
     let take_launch = {
@@ -436,6 +446,7 @@ fn main() {
         .manage(window_defaults)
         .manage(main_window_place)
         .manage(library)
+        .manage(analysis_pass)
         .manage(modules)
         .manage(module_lifecycle)
         .manage(module_switches)
@@ -478,6 +489,7 @@ fn main() {
             tauri::async_runtime::spawn_blocking(move || {
                 library::resume_adding(&library_at_start);
                 library::check_at_start(&library_at_start, &settings_at_start);
+                analysis_pass_at_start.start();
             });
             #[cfg(debug_assertions)]
             {

@@ -364,6 +364,7 @@ pub(crate) mod tests {
                 toasts,
                 library: Mutex::new(streamline_db::open(&database).unwrap()),
                 cache_dir: directory.path().join("cache"),
+                on_library_song: Box::new(|_| {}),
             });
             let decks = Arc::new(Decks::new(
                 shared,

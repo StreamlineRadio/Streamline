@@ -155,6 +155,15 @@ impl State {
 }
 
 impl Imports {
+    pub(crate) fn is_running(&self) -> bool {
+        self.runner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running(&mut self, running: bool) {
+        self.runner = running;
+    }
+
     fn progress(&mut self, import_id: i64) -> Option<&mut Progress> {
         self.queue
             .iter_mut()

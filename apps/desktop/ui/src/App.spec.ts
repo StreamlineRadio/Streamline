@@ -29,7 +29,6 @@ const {
 	settingsSet,
 	libraryPage,
 	libraryCheck,
-	layoutSave,
 	layoutUpdateInstance,
 	pluginInstallClose,
 	pluginNeededBy,
@@ -57,7 +56,6 @@ const {
 	settingsSet: vi.fn(),
 	libraryPage: vi.fn(),
 	libraryCheck: vi.fn(async () => null),
-	layoutSave: vi.fn(async () => null),
 	layoutUpdateInstance: vi.fn(async () => null),
 	pluginInstallClose: vi.fn(async () => null),
 	pluginNeededBy: vi.fn(async () => []),
@@ -88,7 +86,6 @@ vi.mock('./lib/bindings', () => ({
 		settingsSet,
 		libraryPage,
 		libraryCheck,
-		layoutSave,
 		layoutUpdateInstance,
 		pluginInstallClose,
 		pluginNeededBy,
@@ -1877,6 +1874,13 @@ describe('App', () => {
 		});
 
 		it('makes way for the window of that plugin', async () => {
+			layoutAddInstance.mockImplementation(async (moduleId: string, place: object) => ({
+				...deckLayout.instances[0],
+				id: 'new',
+				moduleId,
+				title: '',
+				...place
+			}));
 			render(App);
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(installWindow()).toBeInTheDocument();
@@ -1885,7 +1889,7 @@ describe('App', () => {
 			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
 
 			expect(await screen.findByRole('region', { name: 'com.alice.jingles' })).toBeInTheDocument();
-			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+			await vi.waitFor(() => expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5));
 		});
 
 		it.each([

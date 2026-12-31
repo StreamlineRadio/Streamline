@@ -19,11 +19,15 @@ const WORKER = 'com.example.worker';
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LC_ALL: 'C.UTF-8', LANGUAGE: 'en' };
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
+/** Too long for what is beside the switches. */
+const MAKER = 'Alice Radio NL';
 const DIALOG = '[data-modal] [role="dialog"]';
 /** Dialogs lie on each other, and only the top one can be used. */
 const TOP = `${DIALOG}:not([inert])`;
 const LIST = `${DIALOG}:has([data-control])`;
 const LIST_BELOW = `${LIST}[inert]`;
+/** What scrolls in the list. */
+const SCROLLER = `${LIST} [role="presentation"]:has(> div > section)`;
 /** The messages of the app, without one that slides out: that is still in the page for a moment. */
 const MESSAGE = '[data-toast-id]:not([inert])';
 const CRASHED = 'This module crashed and has stopped.';
@@ -86,6 +90,30 @@ describe('the list of plugins', () => {
 			`document.querySelector(arguments[0]).scrollIntoView({ block: 'nearest' }); return null;`,
 			selector
 		);
+	/** All plugins have rows of one height, and the maker of a plugin is not cut off. */
+	const showsTheMakerWhole = async () => {
+		assert.ok(
+			await run<boolean>(
+				`const { clientWidth, scrollWidth } = document.querySelector(arguments[0]);
+				return scrollWidth <= clientWidth;`,
+				`${row(JINGLES)} [title="${MAKER}"]`
+			),
+			'the maker is cut off'
+		);
+		const [[jingles], [worker]] = [await placesOf(row(JINGLES)), await placesOf(row(WORKER))];
+		assert.equal(jingles.height, worker.height);
+	};
+	const scrollListTo = (top: number) =>
+		run(
+			'document.querySelector(arguments[0]).scrollTop = arguments[1]; return null;',
+			SCROLLER,
+			top
+		);
+	/** How far the list is scrolled, and where its first row is then. */
+	const whereTheListIs = async () => ({
+		scrolled: await run<number>('return document.querySelector(arguments[0]).scrollTop;', SCROLLER),
+		deck: await placesOf(row(DECK))
+	});
 	/** With the mouse, at the place where the user sees it. */
 	const press = async (selector: string) => {
 		await scrollTo(selector);
@@ -147,10 +175,19 @@ describe('the list of plugins', () => {
 		await dialogsArePlaced(app.ui);
 		assert.ok(await isThere(LIST_BELOW));
 	};
-	/** The button to install does nothing until the user can have seen the question. */
+	/**
+	 * From the files at the bottom of the list, which is there again afterwards. The button to
+	 * install does nothing until the user can have seen the question.
+	 */
 	const installFromFolder = async (file: string, done: string, moduleId: string) => {
+		const fileButton = `${LIST} button[data-control="file ${file}"]`;
+		await waitUntil(`${file} in the list`, () => isThere(fileButton));
+		// More than there is: the end of the list.
+		await scrollListTo(10_000);
+		const left = await whereTheListIs();
+		assert.ok(left.scrolled > 0);
 		const under = await placesOf(LIST);
-		await app.ui.click(`${LIST} button[data-control="file ${file}"]`);
+		await app.ui.click(fileButton);
 		await comesOverTheList('Installing a plugin is at your own risk.');
 		await sleep(700);
 		await pressButton('Install');
@@ -160,6 +197,8 @@ describe('the list of plugins', () => {
 		assert.deepEqual(await placesOf(LIST), under);
 		await pressButton('Close');
 		await listIsBack();
+		await waitUntil('its file to go', async () => !(await isThere(fileButton)));
+		assert.deepEqual(await whereTheListIs(), left);
 	};
 
 	before(
@@ -170,7 +209,11 @@ describe('the list of plugins', () => {
 			const page = `export const mount = (element) => (element.textContent = 'jingles');`;
 			await writeFile(
 				path.join(dropIn, 'jingles.slplugin'),
-				packModule(JINGLES, { 'index.js': page }, { name: 'Jingles', version: '1.4.0' })
+				packModule(
+					JINGLES,
+					{ 'index.js': page },
+					{ name: 'Jingles', version: '1.4.0', author: MAKER }
+				)
 			);
 			await writeFile(path.join(dropIn, 'worker.slplugin'), packIdleModule(WORKER, 'Worker'));
 			await writeFile(
@@ -221,20 +264,22 @@ describe('the list of plugins', () => {
 		assert.match(await textOf(row(DECK)), /Running\./);
 		assert.equal(await isThere(`${control('remove', DECK)} button`), false);
 
-		await installFromFolder('jingles.slplugin', 'The plugin is installed.', JINGLES);
-		await says(LIST, 'Jingles');
-		// What comes with the app has no maker to name.
-		assert.match(await textOf(row(JINGLES)), /Version 1\.4\.0\s+by \W*E2E/);
-		assert.doesNotMatch(await textOf(row(DECK)), /\bby\b/);
-		assert.ok(await isThere(`${LIST} button[data-control="file worker.slplugin"]`));
 		// This one goes on after its window is closed.
 		await installFromFolder(
 			'worker.slplugin',
 			'It has no window and works in the background.',
 			WORKER
 		);
-
 		await says(row(WORKER), WORKS_IN_BACKGROUND, COMPILE_TIMEOUT_MS);
+		assert.ok(await isThere(`${LIST} button[data-control="file jingles.slplugin"]`));
+		// Its row comes above the other one, which moves down for it.
+		await installFromFolder('jingles.slplugin', 'The plugin is installed.', JINGLES);
+		await says(LIST, 'Jingles');
+		// What comes with the app has no maker to name.
+		assert.match(await textOf(row(JINGLES)), /Version 1\.4\.0\s+by \W*Alice Radio NL/);
+		assert.doesNotMatch(await textOf(row(DECK)), /\bby\b/);
+		await showsTheMakerWhole();
+
 		await waitUntil('the files to go', async () => {
 			return !(await textOf(LIST)).includes('not installed');
 		});
@@ -419,6 +464,7 @@ describe('the list of plugins', () => {
 		await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);
 		try {
 			await openList();
+			await showsTheMakerWhole();
 			assert.deepEqual(
 				await run(
 					`return [...document.querySelectorAll(arguments[0] + ', ' + arguments[0] + ' *')]
@@ -507,6 +553,10 @@ describe('the list of plugins', () => {
 	});
 
 	it('removes a plugin after the question, and is without it then', async () => {
+		// Not at an end, where the length of the list decides.
+		await scrollListTo(60);
+		const left = await whereTheListIs();
+		assert.equal(left.scrolled, 60);
 		await press(`${control('remove', JINGLES)} button`);
 		await comesOverTheList('Do you want to remove this plugin?');
 		await pressButton('Remove');
@@ -517,6 +567,7 @@ describe('the list of plugins', () => {
 		assert.equal(await inFocus(), 'Close');
 		// Its file is still in the folder, so it can be installed again from here.
 		await says(LIST, 'jingles.slplugin');
+		assert.deepEqual(await whereTheListIs(), left);
 		await closeList();
 	});
 

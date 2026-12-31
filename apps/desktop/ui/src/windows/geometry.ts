@@ -13,6 +13,11 @@ export const MINIMUM_WINDOW_SIZE: Size = { width: 200, height: 150 };
 /** How far from its left, right and bottom edge a window starts a resize, in pixels. */
 export const RESIZE_MARGIN = 8;
 
+/** The same where a scrollbar is at its right edge, so that enough of the scrollbar is left to grab. */
+export const RESIZE_MARGIN_ON_SCROLLBAR = 4;
+
+export const WINDOW_BORDER = 1;
+
 /** From the top of a window, its border included, to the bottom of the title bar that takes hold of it. */
 export const TITLE_BAR_HEIGHT = 33;
 

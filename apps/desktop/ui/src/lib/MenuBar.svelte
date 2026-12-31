@@ -35,6 +35,8 @@
 	const barId = $props.id();
 	/** How close to the edge of the window a menu may come. */
 	const MARGIN = 8;
+	/** What a submenu that lies over its menu leaves free of it, for the pointer to go on to the other entries. */
+	const FREE_MENU_WIDTH = 72;
 	/** The padding above the entries of a menu, so that a submenu's first entry lines up with its parent. */
 	const MENU_PADDING = 4;
 
@@ -258,21 +260,51 @@
 		if (overflow > 0) menuElement.style.translate = `${-overflow}px`;
 	}
 
-	/** A submenu opens beside its entry, on the other side where the window has no room, and stays inside the window. */
+	/**
+	 * A submenu opens beside its entry, on the other side where the window has no room, and stays
+	 * inside the window. Where neither side has room it lies over its menu, but never over its own
+	 * entry: a click there would choose something in the submenu.
+	 */
 	function placeSubmenu(entryId: string) {
 		return (submenuElement: HTMLElement) => {
 			const origin = submenuElement.parentElement?.getBoundingClientRect();
 			const anchor = submenuParentOf(entryId)?.getBoundingClientRect();
 			if (!origin || !anchor) return;
+			const { style } = submenuElement;
+			style.maxWidth = '';
+			style.maxHeight = '';
+			const rightEnd = viewport.width - MARGIN;
 			const { width, height } = submenuElement.getBoundingClientRect();
 			let left = anchor.right;
-			if (left + width > viewport.width - MARGIN) left = Math.max(MARGIN, anchor.left - width);
-			const top = Math.max(
+			if (left + width > rightEnd) left = anchor.left - width;
+			let top = Math.max(
 				MARGIN,
 				Math.min(anchor.top - MENU_PADDING, viewport.height - MARGIN - height)
 			);
-			submenuElement.style.left = `${left - origin.left}px`;
-			submenuElement.style.top = `${top - origin.top}px`;
+			if (left < MARGIN) ({ left, top } = placeOverMenu(submenuElement, anchor));
+			style.left = `${left - origin.left}px`;
+			style.top = `${top - origin.top}px`;
+		};
+	}
+
+	/** Below the entry, or above it when it fits only there or has more room there. */
+	function placeOverMenu(submenuElement: HTMLElement, entry: DOMRect) {
+		const { style } = submenuElement;
+		const rightEnd = viewport.width - MARGIN;
+		const roomOnRight = rightEnd - (entry.left + FREE_MENU_WIDTH);
+		const roomOnLeft = entry.right - FREE_MENU_WIDTH - MARGIN;
+		style.maxWidth = `${Math.max(roomOnRight, roomOnLeft)}px`;
+
+		const roomBelow = viewport.height - MARGIN - entry.bottom;
+		const roomAbove = entry.top - MARGIN;
+		const opensBelow =
+			submenuElement.getBoundingClientRect().height <= roomBelow || roomBelow >= roomAbove;
+		style.maxHeight = `${opensBelow ? roomBelow : roomAbove}px`;
+
+		const { width, height } = submenuElement.getBoundingClientRect();
+		return {
+			left: roomOnRight > roomOnLeft ? rightEnd - width : MARGIN,
+			top: opensBelow ? entry.bottom : entry.top - height
 		};
 	}
 

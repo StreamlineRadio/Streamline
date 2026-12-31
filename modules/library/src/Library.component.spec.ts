@@ -3453,6 +3453,12 @@ describe('Library', () => {
 			expect(scope).toBeDisabled();
 		});
 
+		it('ends a long text in the list beside the search field before its arrow', () => {
+			renderLibrary({ folders: folderTree, startFolderId: 'pop' });
+
+			expect(screen.getByRole('combobox', { name: 'Search in' })).toHaveClass('truncate', 'pr-7');
+		});
+
 		it('moves the selected songs to a folder from the menu, or adds them to any folder', async () => {
 			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
 			await fireEvent.contextMenu(await row(/So What/));

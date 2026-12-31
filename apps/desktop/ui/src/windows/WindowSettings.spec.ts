@@ -872,6 +872,12 @@ describe('WindowSettings with numbers, choices and texts', () => {
 	});
 	afterEach(() => overwriteGetLocale(() => 'en'));
 
+	it('ends a long choice before the arrow of the list', () => {
+		open({ settings: fields });
+
+		expect(list('Order')).toHaveClass('truncate', 'pr-7');
+	});
+
 	it('shows a number with its unit, a choice as a list and a text as one line, each under its label', () => {
 		open({ settings: fields });
 

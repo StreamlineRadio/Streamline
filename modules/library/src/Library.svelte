@@ -1033,14 +1033,15 @@
 			type="search"
 			aria-label={m.library_search()}
 			placeholder={m.library_search_placeholder()}
-			class="form-input min-w-0 flex-1"
+			class="form-input min-w-10 flex-1"
 			bind:value={searchText}
 			oninput={search}
 		/>
-		<div class={['w-32 min-w-0 shrink', openFolderId === ALL_MEDIA && 'invisible']}>
+		<!-- As wide as the longest text in the list. In a narrow Library it gives way faster than the buttons. -->
+		<div class={['min-w-0 shrink-2', openFolderId === ALL_MEDIA && 'invisible']}>
 			<select
 				aria-label={m.library_search_in()}
-				class="form-input truncate"
+				class="form-input truncate pr-7"
 				bind:value={searchScope}
 				disabled={openFolderId === ALL_MEDIA}
 			>

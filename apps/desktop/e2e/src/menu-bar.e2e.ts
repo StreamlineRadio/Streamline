@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
@@ -827,7 +827,133 @@ describe('the menu bar of the real app', () => {
 				assert.equal(fit.firstIsOnTop, true);
 			});
 		}
+
+		it('leaves the mouse a way to each entry under the one that is open', async () => {
+			/** The place on an entry that is nearest to the middle and not covered by the submenu. */
+			const freePlaceOn = (selector: string) =>
+				run<{ x: number; y: number } | null>(
+					`const entry = document.querySelector(arguments[0]);
+					const { left, right, top, height } = entry.getBoundingClientRect();
+					const y = Math.round(top + height / 2);
+					for (let fromMiddle = 0; fromMiddle < (right - left) / 2; fromMiddle++) {
+						for (const x of [(left + right) / 2 - fromMiddle, (left + right) / 2 + fromMiddle]) {
+							if (entry.contains(document.elementFromPoint(x, y))) return { x, y };
+						}
+					}
+					return null;`,
+					selector
+				);
+			await app.ui.click(TITLE.settings);
+			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			const entriesBelow = await run<{ selector: string; name: string }[]>(
+				`const entries = [...document.querySelectorAll('[data-submenu-parent]:not(:disabled)')];
+				return entries.slice(entries.indexOf(document.querySelector(arguments[0])) + 1).map((entry) => ({
+					selector: '[data-testid="' + entry.dataset.testid + '"]',
+					name: entry.textContent.trim()
+				}));`,
+				GRAPHICS_ITEM
+			);
+			assert.ok(entriesBelow.length > 0);
+
+			for (const { selector, name } of entriesBelow) {
+				const graphics = await freePlaceOn(GRAPHICS_ITEM);
+				assert.ok(graphics, 'Graphics is covered');
+				await app.ui.movePointer(graphics);
+				await waitUntil('the submenu of Graphics', () => menuIsOpen('Graphics'));
+
+				const place = await freePlaceOn(selector);
+				assert.ok(place, `${name} is covered`);
+				await app.ui.movePointer({ x: place.x, y: graphics.y });
+				await app.ui.movePointer(place);
+
+				await waitUntil(`the submenu of ${name}`, () => menuIsOpen(name));
+			}
+
+			await app.ui.press(KEYS.escape);
+			await app.ui.press(KEYS.escape);
+			await waitUntil('the menus to close', noMenuIsOpen);
+		});
 	});
+
+	for (const { width, height } of [SMALL_WINDOW, { width: 400, height: 300 }]) {
+		describe(`a click on an entry with a submenu, at ${width}x${height}`, LINUX_ONLY, () => {
+			before(async () => {
+				await showWindows();
+				await app.ui.resizeWindow(width, height);
+				await waitUntil(
+					'the window to be small',
+					async () => (await run<number>(`return window.innerWidth;`)) <= width
+				);
+			});
+
+			after(async () => {
+				await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
+			});
+
+			const openMenu = async (title: string) => {
+				// A menu that opens under the mouse opens the submenu there.
+				await app.ui.movePointer({ x: width - 3, y: height - 3 }, 0);
+				await app.ui.click(title);
+				await waitUntil('the menu', async () => !(await noMenuIsOpen()));
+			};
+
+			const closeMenu = async () => {
+				await app.ui.press(KEYS.escape);
+				await app.ui.press(KEYS.escape);
+				await waitUntil('the menu to close', noMenuIsOpen);
+			};
+
+			afterEach(closeMenu);
+
+			const testIdsOf = (selector: string) =>
+				run<string[]>(
+					`return [...document.querySelectorAll(arguments[0])].map(({ dataset }) => dataset.testid);`,
+					selector
+				);
+
+			it('opens it, and picks nothing in it, wherever the mouse is on the entry', async () => {
+				const checked: string[] = [];
+				for (const menu of await testIdsOf('[data-title]')) {
+					const title = `[data-testid="${menu}"]`;
+					await openMenu(title);
+					const entries = await testIdsOf('[data-submenu-parent]:not(:disabled)');
+					await closeMenu();
+
+					for (const entry of entries) {
+						const selector = `[data-testid="${entry}"]`;
+						for (const part of [0.02, 0.5, 0.98]) {
+							await openMenu(title);
+							const [[x, y, entryWidth, entryHeight]] = await places(selector);
+							const at = { x: x + entryWidth * part, y: y + entryHeight / 2 };
+							await app.ui.movePointer(at);
+							await waitUntil(`the submenu of ${entry}`, submenuIsOpen);
+
+							const underTheMouse = await run<string>(
+								`const { x, y, selector } = arguments[0];
+								const element = document.elementFromPoint(x, y).closest('button, [role="menu"]');
+								return element.matches(selector) ? 'the entry' : element.textContent.trim();`,
+								{ x: Math.round(at.x), y: Math.round(at.y), selector }
+							);
+							assert.equal(underTheMouse, 'the entry', `at ${part} of ${entry}`);
+							await app.ui.clickAt(at);
+
+							await waitUntil('the focus to go into the submenu', () =>
+								run<boolean>(
+									`return !!document.querySelector('[data-level="sub"]')?.contains(document.activeElement);`
+								)
+							);
+							await closeMenu();
+						}
+						checked.push(entry);
+					}
+				}
+
+				for (const entry of ['menu-settings-audio-host', 'menu-modules-add-window']) {
+					assert.ok(checked.includes(entry), `${entry} was not there`);
+				}
+			});
+		});
+	}
 
 	describe('the logo in the background', () => {
 		const geometry = () =>

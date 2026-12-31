@@ -22,6 +22,7 @@
 	import { MINIMIZED_HEIGHT } from './geometry';
 	import { interactDialog, interactWindow } from './interact-window';
 	import ModuleToasts from './ModuleToasts.svelte';
+	import ResizeStrip from './ResizeStrip.svelte';
 	import { WindowModel } from './window-model.svelte';
 	import WindowDialogs from './WindowDialogs.svelte';
 	import {
@@ -408,6 +409,7 @@
 						onfold={(toastId) => windowToasts.fold(moduleWindow.id, toastId)}
 						onfit={(fits) => windowToasts.setFit(moduleWindow.id, fits)}
 					/>
+					<ResizeStrip />
 				</div>
 				{#if declared && settingsOpenIn.has(moduleWindow.id)}
 					{@const pageHeight = settingsPageHeight?.(moduleWindow)}

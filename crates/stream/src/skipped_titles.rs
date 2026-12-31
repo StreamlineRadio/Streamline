@@ -54,6 +54,13 @@ pub(crate) fn with_space_in_front(text: &str) -> String {
         .collect()
 }
 
+/// The same for an artist that the server puts a space and the title behind.
+pub(crate) fn with_space_behind(text: &str) -> String {
+    let mut text: String = text.chars().take(MAX_TAG_CHARS - 1).collect();
+    text.push_str(INVISIBLE_SPACE);
+    text
+}
+
 /// Against [`SKIPPED_ANYWHERE`] a space in front doesn't help. So the invisible space takes the place
 /// of the ordinary one in it.
 pub(crate) fn with_skipped_parts_split(text: &str) -> String {

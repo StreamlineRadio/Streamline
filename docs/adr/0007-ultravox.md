@@ -124,9 +124,9 @@ There is no list of them. I sent about 13,000 titles over both protocols and com
 | Starts with this                        | "Track0", "Track1" (so also "Track12"), and all ASCII marks but `# & - < = > @ \ ] \|`                        |
 | Has this anywhere in it                 | "Radio Online", "Invalid Resource", "%] " as in "[50%] Song", `<html`, `<body`, `<div`, `<script`, `!doctype` |
 
-Fine are "Unknown Artist", "Artist -", "Track2", "Tracks", numbers, one letter, and every title that starts with a character outside ASCII. The server takes a normal space in front away before it looks.
+Fine are "Unknown Artist", "Artist -", "Track2", "Tracks", numbers, one letter, and every title that starts with a character outside ASCII. The server takes a normal space in front away before it looks. Over Ultravox it takes U+FEFF out too, so we do that first. I tried 65,000 other characters in front of a title there, and it takes out none of them (M).
 
-With a no-break space (U+00A0) in front the DNAS takes them, and shows and sends that space too (M). So we put one in front of the titles in the first three rows, and in no others. For the last row that isn't enough. In the first three of those it takes the place of the space in the middle. A title with HTML in it stays as it is and is skipped: that is a web page that ended up in the title, and no listener needs to see it.
+With a no-break space (U+00A0) in front the DNAS takes them, and shows and sends that space too (M). So we put one in front of the titles in the first three rows, and in no others. For the last row that isn't enough. In the first three of those it takes the place of the space in the middle. Over Ultravox the server puts the " - " between the artist and the title itself, so an artist that ends in "%]" gets one behind it. A title with HTML in it stays as it is and is skipped: that is a web page that ended up in the title, and no listener needs to see it.
 
 Why this space: a zero width space (U+200B) and others get through as well (M). But Latin-1 has the no-break space and not the others, more fonts have it, and many programs that trim a title take it away. VLC and GStreamer read it as what it is, and Chrome draws a space for it (M). A player that reads UTF-8 as Latin-1 shows "Â" in front, as it already does for every "é".
 

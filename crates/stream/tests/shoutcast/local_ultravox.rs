@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::local_shoutcast::{
-    listen, request, source_config, stat, the_server_shows_the_titles_that_it_skips, wait_for_stat,
+    SKIPPED_TITLES, listen, request, source_config, stat, the_server_shows, wait_for_stat,
 };
 use crate::support::{
     SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title, word_of_this_run,
@@ -231,7 +231,20 @@ async fn listeners_see_the_titles_that_the_server_skips() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
-    the_server_shows_the_titles_that_it_skips(&shoutcast, 140, Stream::start_ultravox).await;
+    the_server_shows(&SKIPPED_TITLES, &shoutcast, 140, Stream::start_ultravox).await;
+}
+
+/// Over Ultravox the server puts the " - " behind the artist, and drops U+FEFF.
+#[tokio::test]
+async fn listeners_see_the_titles_that_the_server_skips_after_a_change_of_its_own() {
+    let Some(shoutcast) = streamline_test_servers::shoutcast() else {
+        return;
+    };
+    let examples = [
+        ("Band [50%]", "Song", "Band [50%]\u{A0} - Song"),
+        ("", "\u{FEFF}Track 1", "\u{A0}Track 1"),
+    ];
+    the_server_shows(&examples, &shoutcast, 150, Stream::start_ultravox).await;
 }
 
 /// The server skips the second title without the invisible space. Ordinary players and those that

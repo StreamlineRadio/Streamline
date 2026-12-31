@@ -257,8 +257,11 @@ async fn two_streams_on_one_server_have_titles_of_their_own() {
     );
 }
 
-/// Titles that the server skips, and how its stats show them.
-const SKIPPED_TITLES: [(&str, &str, &str); 10] = [
+/// The artist and the title of a song, and how the stats of the server show them.
+type Example = (&'static str, &'static str, &'static str);
+
+/// Titles that the server skips when they go out as they are.
+pub const SKIPPED_TITLES: [Example; 10] = [
     ("", "Unknown", "\u{A0}Unknown"),
     ("", "Track 1", "\u{A0}Track 1"),
     ("Artist", "Song", "\u{A0}Artist - Song"),
@@ -281,9 +284,10 @@ const SKIPPED_TITLES: [(&str, &str, &str); 10] = [
 
 type StartStream = fn(ShoutcastConfig, Mp3Codec, watch::Receiver<StreamTags>) -> Stream;
 
-/// Streams [`SKIPPED_TITLES`] side by side, because a stream sends only one title every 3 seconds.
-/// They use as many stream numbers, from `first_stream_id` on.
-pub async fn the_server_shows_the_titles_that_it_skips(
+/// Streams the examples side by side, because a stream sends only one title every 3 seconds. They
+/// use as many stream numbers, from `first_stream_id` on.
+pub async fn the_server_shows(
+    examples: &[Example],
     shoutcast: &Shoutcast,
     first_stream_id: u32,
     start: StartStream,
@@ -291,21 +295,21 @@ pub async fn the_server_shows_the_titles_that_it_skips(
     // The server still has the titles of the last run.
     let before = format!("Someone - {}", word_of_this_run());
     let mut streams = Vec::new();
-    for (stream_id, _) in (first_stream_id..).zip(SKIPPED_TITLES) {
+    for (stream_id, _) in (first_stream_id..).zip(examples) {
         let (titles, receiver) = watch::channel(title(&before));
         let shoutcast_config = source_config(shoutcast, Some(stream_id));
         streams.push((titles, start(shoutcast_config, mp3_codec(), receiver)));
     }
     for ((stream_id, (titles, _)), (artist, title, _)) in
-        (first_stream_id..).zip(&streams).zip(SKIPPED_TITLES)
+        (first_stream_id..).zip(&streams).zip(examples)
     {
         wait_for_stat(shoutcast, stream_id, "SONGTITLE", &before).await;
         titles.send_replace(StreamTags {
-            title: Some(title.to_owned()),
-            artist: Some(artist.to_owned()),
+            title: Some((*title).to_owned()),
+            artist: Some((*artist).to_owned()),
         });
     }
-    for (stream_id, (_, _, shown)) in (first_stream_id..).zip(SKIPPED_TITLES) {
+    for (stream_id, (_, _, shown)) in (first_stream_id..).zip(examples) {
         wait_for_stat(shoutcast, stream_id, "SONGTITLE", shown).await;
     }
 }
@@ -315,7 +319,7 @@ async fn listeners_see_the_titles_that_the_server_skips() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
-    the_server_shows_the_titles_that_it_skips(&shoutcast, 130, Stream::start).await;
+    the_server_shows(&SKIPPED_TITLES, &shoutcast, 130, Stream::start).await;
 }
 
 #[tokio::test]

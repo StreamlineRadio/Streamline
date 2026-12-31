@@ -15,7 +15,9 @@ use tokio::time::Instant;
 
 use crate::connection::{Connection, POLL_INTERVAL, in_time, open_socket, write_and_flush};
 use crate::metadata::MIN_INTERVAL;
-use crate::skipped_titles::{is_skipped, with_skipped_parts_split, with_space_in_front};
+use crate::skipped_titles::{
+    is_skipped, with_skipped_parts_split, with_space_behind, with_space_in_front,
+};
 use crate::xtea::encrypt_to_hex;
 use crate::{ShoutcastConfig, ShoutcastFormat, StreamError};
 
@@ -301,6 +303,10 @@ fn new_title(titles: &mut watch::Receiver<StreamTags>) -> Option<String> {
         };
         *first = with_space_in_front(first);
     }
+    // The server puts " - " between the two, and skips every title with "%] " in it.
+    if artist.ends_with("%]") && !title.is_empty() {
+        artist = with_space_behind(&artist);
+    }
     let elements: String = [("TIT2", title), ("TPE1", artist)]
         .into_iter()
         .filter(|(_, text)| !text.is_empty())
@@ -312,9 +318,11 @@ fn new_title(titles: &mut watch::Receiver<StreamTags>) -> Option<String> {
 }
 
 /// The DNAS drops the title for a character that XML doesn't have. [`tag_text`] takes out the
-/// control characters, and these two are the others.
+/// control characters, and U+FFFE and U+FFFF are the others. U+FEFF is the only character that the
+/// DNAS takes out itself, and then it can skip what is left.
 fn shoutcast_text(text: &str) -> String {
-    with_skipped_parts_split(&tag_text(&text.replace(['\u{FFFE}', '\u{FFFF}'], "")))
+    let text = text.replace(['\u{FEFF}', '\u{FFFE}', '\u{FFFF}'], "");
+    with_skipped_parts_split(&tag_text(&text))
 }
 
 fn xml_text(text: &str) -> String {

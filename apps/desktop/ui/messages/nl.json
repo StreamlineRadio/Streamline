@@ -105,7 +105,7 @@
 	"plugin_install_done": "De plugin is geïnstalleerd.",
 	"plugin_install_starting": "De plugin start…",
 	"plugin_install_has_window": "De plugin werkt in een eigen venster. Met de knop hieronder open je dat.",
-	"plugin_install_in_background": "De plugin heeft geen venster en werkt op de achtergrond. Als er iets in te stellen is, vind je dat in het menu Instellingen, onder Modules zonder venster.",
+	"plugin_install_in_background": "De plugin heeft geen venster en werkt op de achtergrond. Als er iets in te stellen is, vind je dat in het menu Instellingen, onder \"Modules zonder venster\".",
 	"plugin_install_needs_module": "De plugin draait nog niet, omdat er een andere module voor nodig is die niet geïnstalleerd is of niet draait. Zodra die draait, start de plugin vanzelf.",
 	"plugin_install_clash": "De plugin draait niet, omdat hij niet samengaat met een andere module die je hebt.",
 	"plugin_install_app_too_old": "De plugin draait niet, omdat er een nieuwere versie van Streamline voor nodig is.",

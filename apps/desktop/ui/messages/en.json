@@ -105,7 +105,7 @@
 	"plugin_install_done": "The plugin is installed.",
 	"plugin_install_starting": "It is starting…",
 	"plugin_install_has_window": "It works in a window of its own. The button below opens it.",
-	"plugin_install_in_background": "It has no window and works in the background. If there is something to set, you find it in the Settings menu, under Modules without a window.",
+	"plugin_install_in_background": "It has no window and works in the background. If there is something to set, you find it in the Settings menu, under \"Modules without a window\".",
 	"plugin_install_needs_module": "It doesn't run yet, because it needs another module that isn't installed or doesn't run. It starts by itself once that one does.",
 	"plugin_install_clash": "It doesn't run, because it can't work together with another module that you have.",
 	"plugin_install_app_too_old": "It doesn't run, because it needs a newer version of Streamline.",

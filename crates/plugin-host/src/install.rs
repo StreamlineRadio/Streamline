@@ -53,6 +53,8 @@ pub enum InstallError {
         installed: String,
         reason: StopReason,
     },
+    #[error("the folder {} of the plugin that was removed can't be deleted: {source}", folder.display())]
+    OldFolder { folder: PathBuf, source: io::Error },
     #[error("it can't be saved: {0}")]
     Save(io::Error),
     #[error("the database failed: {0}")]
@@ -72,7 +74,7 @@ impl From<DeleteError> for InstallError {
     fn from(err: DeleteError) -> Self {
         match err {
             DeleteError::Database(err) => InstallError::Database(err),
-            DeleteError::Folder { .. } => InstallError::Save(io::Error::other(err)),
+            DeleteError::Folder { folder, source } => InstallError::OldFolder { folder, source },
         }
     }
 }
@@ -1108,11 +1110,15 @@ mod tests {
 
         // The new one would find what the user wanted to be gone.
         let refused = rig.install(logger());
-        let Err(InstallError::Save(problem)) = &refused else {
+        let Err(InstallError::OldFolder {
+            folder: in_the_way,
+            source,
+        }) = &refused
+        else {
             panic!("{refused:?}");
         };
-        let problem = problem.to_string();
-        assert!(problem.contains(folder.to_str().unwrap()), "{problem}");
+        assert_eq!(in_the_way, &folder);
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!((rig.rows(), rig.copies()), (vec![], vec![]));
 
         set_rights(0o700).unwrap();

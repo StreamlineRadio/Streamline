@@ -3,6 +3,7 @@
 	import {
 		commands,
 		type InstallRefusal,
+		type OldFolderProblem,
 		type OpenInstall_Serialize as OpenInstall,
 		type StopReason,
 		type VersionChange,
@@ -49,8 +50,15 @@
 		alreadyInstalled: m.plugin_install_refused_already_installed,
 		breaksInterface: m.plugin_update_refused_breaks_interface,
 		doesNotRun: m.plugin_update_refused_does_not_run,
+		oldFolder: m.plugin_install_refused_old_folder,
 		notSaved: (versions) =>
 			update ? m.plugin_update_refused_not_saved(versions) : m.plugin_install_refused_not_saved()
+	};
+	/** Why the folder in the way is still there, and what the user can do. */
+	const oldFolderProblems: Record<OldFolderProblem, (system: { reason: string }) => string> = {
+		inUse: m.plugin_install_old_folder_in_use,
+		noRights: m.plugin_install_old_folder_no_rights,
+		other: m.plugin_install_old_folder_other
 	};
 	const stopMessages: Record<StopReason, () => string> = {
 		crashed: m.module_crashed,
@@ -260,6 +268,11 @@
 				</p>
 				{#if step.stopReason}
 					<p>{updateStopMessages[step.stopReason]()}</p>
+				{/if}
+				{#if step.oldFolder}
+					{@const { path, problem, reason } = step.oldFolder}
+					<p><bdi class="font-mono wrap-anywhere" translate="no">{path}</bdi></p>
+					<p class="wrap-anywhere">{oldFolderProblems[problem]({ reason: isolated(reason) })}</p>
 				{/if}
 				{#if step.detail}
 					<p class="text-xs text-primary-300">

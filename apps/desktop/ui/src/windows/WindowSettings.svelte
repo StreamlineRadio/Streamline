@@ -1,13 +1,24 @@
 <script lang="ts">
 	import { faRotateLeft } from '@fortawesome/free-solid-svg-icons';
-	import { IconButton, Modal } from '@streamline/components';
+	import { IconButton } from '@streamline/components';
+	import type { Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
+	import type { CommandError } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
+	import type { PageInDialog } from './page-in-dialog';
+	import PageDialog from './PageDialog.svelte';
 	import SettingField from './SettingField.svelte';
-	import type { SettingValue, ShownSetting } from './window-settings';
+	import {
+		takes,
+		type PageSettings,
+		type SettingValue,
+		type ShownSetting
+	} from './window-settings';
 
 	let {
 		windowTitle,
 		settings,
+		page,
 		onchange,
 		onreset,
 		onmakedefault,
@@ -16,20 +27,42 @@
 	}: {
 		windowTitle: string;
 		settings: ShownSetting[];
+		/** What the module draws itself, below its settings. It has this height whatever is in it. */
+		page?: { height: number; content: Snippet<[PageSettings]> };
 		onchange: (key: string, value: SettingValue) => Promise<unknown>;
-		onreset: (key: string) => Promise<unknown>;
-		onmakedefault: () => Promise<unknown>;
-		onuseforall: () => Promise<unknown>;
+		/** These three are for settings that a window can have a value of its own for. */
+		onreset?: (key: string) => Promise<unknown>;
+		onmakedefault?: () => Promise<unknown>;
+		onuseforall?: () => Promise<unknown>;
 		onclose: () => void;
 	} = $props();
 
 	let saveFailed = $state(false);
+	let dialog = $state<PageDialog>();
+	const isOnPage = (setting: ShownSetting) => setting.shared !== 'app' && setting.onPage === true;
+	const shownInForm = $derived(settings.filter((setting) => !isOnPage(setting)));
+	const shownOnPage = $derived(settings.filter(isOnPage));
 	// Rows keep a place for the mark and the reset button whether or not they show, so one that
 	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
 	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
 
+	const withSettings = (inDialog: PageInDialog): PageSettings => ({
+		...inDialog,
+		get values() {
+			return Object.fromEntries(settings.map(({ key, value }) => [key, value]));
+		},
+		async save(key, value) {
+			const setting = settings.find((candidate) => candidate.key === key);
+			if (!setting || !takes(setting, value)) {
+				const problem = `the manifest has no setting "${key}" that takes this value`;
+				throw { kind: 'wrongPayload', problem } satisfies CommandError;
+			}
+			if (!(await save(onchange(key, value)))) throw new Error('the setting is not saved');
+		}
+	});
+
 	/** Whether the save worked. */
-	async function save(work: Promise<unknown>) {
+	async function save(work?: Promise<unknown>) {
 		try {
 			await work;
 			saveFailed = false;
@@ -54,34 +87,61 @@
 		if (event.currentTarget instanceof Element) {
 			event.currentTarget.closest('li')?.querySelector<HTMLElement>('input, select')?.focus();
 		}
-		return save(onreset(key));
+		return save(onreset?.(key));
 	}
 
 	// Both buttons take what the window has, which is not what a field with a wrong entry shows. So
-	// they wait, and that field gets the focus.
-	function unlessWrong(event: MouseEvent, action: () => Promise<unknown>) {
+	// they wait, and that field gets the focus. The page of the module can have such a field too.
+	function unlessWrong(event: MouseEvent, action?: () => Promise<unknown>) {
 		if (!(event.currentTarget instanceof Element)) return;
 		const wrong = event.currentTarget
 			.closest('[role="dialog"]')
 			?.querySelector<HTMLElement>('[aria-invalid="true"]');
 		if (wrong) wrong.focus();
-		else void save(action());
+		else if (!dialog?.focusUnsaved()) void save(action?.());
 	}
 
 	const focusOnShow = (control: HTMLElement) => control.focus();
 </script>
 
-<Modal
+<PageDialog
+	bind:this={dialog}
 	title={m.window_settings()}
 	eyebrow={windowTitle}
+	{windowTitle}
 	width="34rem"
-	onClose={onclose}
+	page={page && { height: page.height, content: pageContent }}
+	above={shownInForm.length > 0 ? settingsInForm : undefined}
+	inPlaceOfPage={shownOnPage.length > 0 ? settingsOfPage : undefined}
 	actions={hasWindowSettings ? defaultButtons : undefined}
+	{onclose}
 >
-	<ul class="flex flex-col gap-3">
-		{#each settings as setting, index (setting.key)}
+	{#snippet below()}
+		<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
+			{saveFailed ? m.window_settings_save_failed() : ''}
+		</p>
+	{/snippet}
+</PageDialog>
+
+{#snippet settingsInForm()}
+	{@render form(shownInForm, focusOnShow)}
+{/snippet}
+
+{#snippet settingsOfPage()}
+	{@render form(shownOnPage)}
+{/snippet}
+
+{#snippet pageContent(inDialog: PageInDialog)}
+	{@const pageSettings = withSettings(inDialog)}
+	{@render page?.content(pageSettings)}
+{/snippet}
+
+{#snippet form(shown: ShownSetting[], focusFirst?: Attachment<HTMLElement>)}
+	{@const hasRowsOfWindow = shown.some((setting) => !setting.shared)}
+	<ul class="flex flex-col gap-3 empty:hidden">
+		{#each shown as setting, index (setting.key)}
 			<li class="flex items-start gap-3">
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="mt-1.5 h-2 w-2 shrink-0">
 						{#if setting.own}
 							<span
@@ -97,17 +157,20 @@
 					<SettingField
 						{setting}
 						onchange={(value) => save(onchange(setting.key, value))}
-						focusOnShow={index === 0 ? focusOnShow : undefined}
+						focusOnShow={index === 0 ? focusFirst : undefined}
 					/>
 				{:else}
-					<label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100">
+					<!-- `relative` keeps the hidden input here, so the dialog scrolls to it when it gets the focus. -->
+					<label
+						class="relative flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100"
+					>
 						<input
 							type="checkbox"
 							role="switch"
 							class="peer sr-only"
 							checked={setting.value}
 							onchange={(event) => change(setting.key, event.currentTarget)}
-							{@attach index === 0 ? focusOnShow : undefined}
+							{@attach index === 0 ? focusFirst : undefined}
 						/>
 						<span
 							class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
@@ -116,7 +179,7 @@
 						<span class="min-w-0 wrap-anywhere">{setting.label}</span>
 					</label>
 				{/if}
-				{#if hasWindowSettings}
+				{#if hasRowsOfWindow}
 					<span class="-my-0.5 size-6 shrink-0">
 						{#if setting.own}
 							<IconButton
@@ -131,13 +194,11 @@
 			</li>
 		{/each}
 	</ul>
-	<p class="min-h-8 text-xs text-danger-300 select-text" role="alert">
-		{saveFailed ? m.window_settings_save_failed() : ''}
-	</p>
-</Modal>
+{/snippet}
 
 {#snippet defaultButtons()}
-	<div class="flex min-w-0 flex-wrap justify-end gap-2">
+	<!-- They are for once in a while, and at a small size they take two lines. -->
+	<div class="flex min-w-0 flex-wrap justify-end gap-2" data-scrolls-along>
 		<button
 			type="button"
 			class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"

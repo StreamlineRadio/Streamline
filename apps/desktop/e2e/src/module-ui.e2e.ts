@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { readLogs } from './stream.ts';
 import { waitUntil } from './wait.ts';
@@ -180,10 +181,10 @@ describe('the web UI of a module, in the real app', () => {
 	const loadModule = async (
 		moduleId: string,
 		ui: Record<string, string>,
-		controls: string[] = []
+		options: Parameters<typeof packModule>[2]
 	) => {
 		const packageFile = path.join(app.dataDir, `${moduleId}.slplugin`);
-		const packed = packModule(moduleId, ui, { controls });
+		const packed = packModule(moduleId, ui, options);
 		await writeFile(packageFile, packed);
 		assert.deepEqual(await app.inspect.call('load_module', { path: packageFile }), { moduleId });
 		const sha256 = createHash('sha256').update(packed).digest('hex');
@@ -233,6 +234,12 @@ describe('the web UI of a module, in the real app', () => {
 	const openTheLayout = async () => {
 		await app.ui.reload();
 		await listenToModules();
+		await waitUntil(
+			'the logic of both modules to be compiled and to run',
+			() =>
+				run<boolean>(`return document.querySelectorAll('[data-window-id] iframe').length === 2;`),
+			COMPILE_TIMEOUT_MS
+		);
 		await shown();
 	};
 
@@ -263,9 +270,12 @@ describe('the web UI of a module, in the real app', () => {
 				'style.css': 'h1 { color: rgb(1, 2, 3) } #list { height: 3000px }',
 				'icon.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" />'
 			};
-			const friendlyFiles = await loadModule(FRIENDLY, friendly, ['streamline:deck@1']);
-			hostileFiles = await loadModule(HOSTILE, {
+			const friendlyFiles = await loadModule(FRIENDLY, friendly, {
+				controls: ['streamline:deck@1']
+			});
+			const hostile = {
 				'index.js': moduleScript('hostile'),
+				'settings.js': moduleScript('hostile'),
 				'other.js': moduleScript('other'),
 				'page.html': '<title>taken</title><script src="other.js"></script>',
 				'picture.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="2000" />',
@@ -273,6 +283,9 @@ describe('the web UI of a module, in the real app', () => {
 					server: `127.0.0.1:${port}`,
 					friendly: friendlyFiles
 				})
+			};
+			hostileFiles = await loadModule(HOSTILE, hostile, {
+				settings: '[settingsPage]\nheight = 100\n'
 			});
 			await settings('layout_save', {
 				layout: {
@@ -349,6 +362,28 @@ describe('the web UI of a module, in the real app', () => {
 		assert.equal((await shown()).overheard, 'nothing');
 		assert.equal((await app.ui.windows()).length, 1);
 	});
+
+	it(
+		'gives a hostile module nothing in its settings dialog',
+		{ timeout: TEST_TIMEOUT_MS },
+		async () => {
+			await app.ui.click(`[data-window-id="${WINDOWS.hostile.id}"] button[title="Settings"]`);
+
+			const outcomes = await waitUntil(
+				'the hostile module to have tried everything',
+				() => heardFrom<Record<string, string>>(`${HOSTILE}: Settings`, 'outcomes'),
+				HOSTILE_TIMEOUT_MS
+			);
+
+			// There are no covers there at all.
+			const expected = { ...NOTHING_OF_VALUE, 'a file of the app as a cover': 'TypeError' };
+			assert.deepEqual(outcomes, expected);
+			await assertThatNothingGotOut();
+			assert.equal((await app.ui.windows()).length, 1);
+			await app.ui.click('[role="dialog"] button[title="Close"]');
+			assert.equal(await run(`return document.querySelector('[role="dialog"]');`), null);
+		}
+	);
 
 	/** A place in the frame of a module, in the page of the app. */
 	const inFrame = async (windowId: string, { x, y }: { x: number; y: number }) => {
@@ -462,6 +497,7 @@ describe('the web UI of a module, in the real app', () => {
 		it('opens no page, file or error of a module, and no file of the app', async () => {
 			for (const url of [
 				`streamline-module://localhost/${HOSTILE}/`,
+				`streamline-module://localhost/${HOSTILE}/settings`,
 				`streamline-module://localhost/${MISSING}/`,
 				'streamline-module://localhost/nothing/',
 				`${hostileFiles}page.html`,

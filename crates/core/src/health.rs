@@ -57,6 +57,10 @@ pub struct HealthFrame {
     /// Blocks the render thread was late for. Each went out as silence.
     #[specta(type = Number)]
     pub late_blocks: u64,
+    /// Scheduled events, such as the start of a song or a crossfade, that didn't run on the audio
+    /// frame they were planned for.
+    #[specta(type = Number)]
+    pub late_events: u64,
     /// Device callbacks that played silence because the output ring had no block for them.
     #[specta(type = Number)]
     pub device_underruns: u64,
@@ -92,6 +96,7 @@ pub struct EngineReading {
     /// The audio time of the blocks passed, rendered or late.
     pub audio_nanos: u64,
     pub late_blocks: u64,
+    pub late_events: u64,
     pub device_underruns: u64,
 }
 
@@ -139,6 +144,7 @@ type EngineProbe = Box<dyn Fn() -> EngineReading + Send>;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Incidents {
     late_blocks: u64,
+    late_events: u64,
     device_underruns: u64,
     dropouts_pcm: u64,
     dropouts_net: u64,
@@ -212,6 +218,7 @@ impl HealthInner {
         let reading = probe();
         let render_load = render_load_percent(&reading, previous);
         self.incidents.late_blocks += reading.late_blocks.saturating_sub(previous.late_blocks);
+        self.incidents.late_events += reading.late_events.saturating_sub(previous.late_events);
         self.incidents.device_underruns += reading
             .device_underruns
             .saturating_sub(previous.device_underruns);
@@ -261,6 +268,7 @@ impl Health {
             "cpuPercent",
             "renderLoadPercent",
             "lateBlocks",
+            "lateEvents",
             "deviceUnderruns",
             "encoderDropoutsPcm",
             "encoderDropoutsNet",
@@ -363,6 +371,7 @@ impl Health {
     ) -> HealthFrame {
         let Incidents {
             late_blocks,
+            late_events,
             device_underruns,
             dropouts_pcm,
             dropouts_net,
@@ -372,6 +381,7 @@ impl Health {
             cpu_percent,
             render_load_percent,
             late_blocks,
+            late_events,
             device_underruns,
             encoder_dropouts_pcm: dropouts_pcm,
             encoder_dropouts_net: dropouts_net,
@@ -420,6 +430,7 @@ mod tests {
         render_nanos: AtomicU64,
         audio_nanos: AtomicU64,
         late_blocks: AtomicU64,
+        late_events: AtomicU64,
         device_underruns: AtomicU64,
     }
 
@@ -429,6 +440,7 @@ mod tests {
                 render_nanos: self.render_nanos.load(Ordering::Relaxed),
                 audio_nanos: self.audio_nanos.load(Ordering::Relaxed),
                 late_blocks: self.late_blocks.load(Ordering::Relaxed),
+                late_events: self.late_events.load(Ordering::Relaxed),
                 device_underruns: self.device_underruns.load(Ordering::Relaxed),
             }
         }
@@ -553,6 +565,19 @@ mod tests {
         assert_eq!(frame.late_blocks, 3);
         assert_eq!(frame.device_underruns, 1);
         assert!(frame.warning);
+    }
+
+    #[test]
+    fn a_late_event_is_counted_and_raises_the_warning() {
+        let (health, engine) = health_with_engine();
+        assert!(!health.sample(SECOND).warning);
+
+        engine.late_events.store(2, Ordering::Relaxed);
+        let frame = health.sample(SECOND);
+
+        assert_eq!((frame.late_events, frame.late_blocks), (2, 0));
+        assert!(frame.warning);
+        assert_eq!(health.sample(SECOND).late_events, 2);
     }
 
     #[test]

@@ -31,6 +31,8 @@ const SONG_THREAD: &str = "deck-song";
 /// do that (`song_file`). The deck leaves the others to end when their file answers, and starts no
 /// load while this many of them still hang.
 const MAX_ABANDONED_READS: usize = 64;
+/// While this many hang there is no room for a load of a module. The rest is for those of the user.
+const MAX_ABANDONED_READS_FOR_MODULES: usize = MAX_ABANDONED_READS / 2;
 /// A load that is not ready after this fails: its file hangs, such as on a share that went away.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// A seek holds the read gate for this long at most: its file hangs, such as one on a share that
@@ -129,8 +131,14 @@ struct Shared {
     ready: AtomicBool,
     /// A load runs, up to and including the switch to its song.
     loading: AtomicBool,
-    /// Nothing more is coming: the deck's thread has pushed the last audio of the song, or no
-    /// song is loaded.
+    /// The id of the newest load that the control side asked for, and of the newest one that is
+    /// over: its song is on the deck, it failed, or something else took its place.
+    loads_started: AtomicU64,
+    loads_over: AtomicU64,
+    /// Set from the end of a load to the start of an unload, also once the song has ended.
+    has_song: AtomicBool,
+    /// Nothing comes after what is in the ring: the deck's thread has pushed the last audio of the
+    /// song, or no song is loaded. While a seek runs it says so of the audio from before it.
     at_end: AtomicBool,
     /// Set by the deck's thread until the new audio is queued: from the start of a seek, and for a
     /// load from the moment it asks for the old audio to be dropped.
@@ -145,11 +153,22 @@ struct Shared {
     /// start is queued, or something else took the place of the rewind.
     rewinds_asked: AtomicU64,
     rewinds_done: AtomicU64,
+    /// The same for the unloads. One is over once `has_song` says so.
+    unloads_asked: AtomicU64,
+    unloads_done: AtomicU64,
 }
 
 impl Shared {
+    fn is_loading(&self) -> bool {
+        self.loads_started.load(Ordering::Acquire) != self.loads_over.load(Ordering::Acquire)
+    }
+
     fn is_rewinding(&self) -> bool {
         self.rewinds_asked.load(Ordering::Acquire) != self.rewinds_done.load(Ordering::Acquire)
+    }
+
+    fn is_unloading(&self) -> bool {
+        self.unloads_asked.load(Ordering::Acquire) != self.unloads_done.load(Ordering::Acquire)
     }
 }
 
@@ -158,10 +177,47 @@ impl Shared {
 /// its own that opens, reads and decodes it, because a read can hang.
 pub struct Deck {
     commands: Sender<Command>,
-    loads_started: AtomicU64,
     events: Receiver<DeckEvent>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Fills the read-ahead of a [`DeckOutput`] by hand, in place of a deck, so a test says which block
+/// finds how much of the song.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct DeckFeed {
+    ring: Producer<f32>,
+    shared: Arc<Shared>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl DeckFeed {
+    pub fn new() -> (DeckFeed, DeckOutput) {
+        let (producer, consumer) = RingBuffer::new(2 * RING_FRAMES);
+        let shared = Arc::new(Shared {
+            has_song: AtomicBool::new(true),
+            ..Shared::default()
+        });
+        let feed = DeckFeed {
+            ring: producer,
+            shared: Arc::clone(&shared),
+        };
+        let mut output = DeckOutput::new(consumer, shared);
+        // The switch to the song.
+        output.flushes_seen = 1;
+        feed.shared.flush_requested.store(1, Ordering::Release);
+        (feed, output)
+    }
+
+    /// Queues the next frames of the song, interleaved.
+    pub fn push(&mut self, samples: &[f32]) {
+        self.ring.push_entire_slice(samples).unwrap();
+    }
+
+    /// The song ends after what was pushed.
+    pub fn end(&self) {
+        self.shared.at_end.store(true, Ordering::Release);
+    }
 }
 
 /// The engine side of a deck. Real-time safe: it never locks, allocates or waits.
@@ -170,8 +226,13 @@ pub struct DeckOutput {
     shared: Arc<Shared>,
     flushes_seen: u64,
     position: u64,
-    /// Frames of new audio still to fade in after a switch while playing.
+    /// Frames still to fade in, after a switch while playing, a ramp down or a `set_fade_in`.
     fade_in_left: usize,
+    /// Whether anything has played since the last switch or rest.
+    sounds: bool,
+    /// Set by `look_ahead` while there is too little audio to play on: the frames left of the ramp to
+    /// silence, and 0 once it is silent.
+    ramp_down_left: Option<usize>,
 }
 
 impl Deck {
@@ -233,19 +294,11 @@ impl Deck {
             .spawn(move || deck_thread.run())?;
         let deck = Deck {
             commands: command_sender,
-            loads_started: AtomicU64::new(0),
             events,
             shared: Arc::clone(&shared),
             thread: Some(thread),
         };
-        let output = DeckOutput {
-            ring: consumer,
-            shared,
-            flushes_seen: 0,
-            position: 0,
-            fade_in_left: 0,
-        };
-        Ok((deck, output))
+        Ok((deck, DeckOutput::new(consumer, shared)))
     }
 
     /// Starts loading a file, and returns the id of the load, which its event carries. A load that
@@ -280,7 +333,7 @@ impl Deck {
         seek_points: Option<Arc<SeekPoints>>,
         with_metadata: bool,
     ) -> u64 {
-        let load_id = self.loads_started.fetch_add(1, Ordering::Relaxed) + 1;
+        let load_id = self.shared.loads_started.fetch_add(1, Ordering::AcqRel) + 1;
         self.send(Command::Load(Load {
             load_id,
             path,
@@ -339,6 +392,7 @@ impl Deck {
     /// Takes the song out of the deck, and drops the audio of it that the engine didn't play yet. A
     /// load that is on its way is cancelled, and has no event.
     pub fn unload(&self) {
+        self.shared.unloads_asked.fetch_add(1, Ordering::AcqRel);
         self.send(Command::Unload);
     }
 
@@ -352,6 +406,12 @@ impl Deck {
 
     pub fn events(&self) -> &Receiver<DeckEvent> {
         &self.events
+    }
+
+    /// Whether a module can load a song. While many files hang only the user can. Ask it before the
+    /// load, which would cancel one that is on its way. That one counts too, as its file can hang.
+    pub fn has_room_for_modules(&self) -> bool {
+        self.shared.load_threads.load(Ordering::Relaxed) < MAX_ABANDONED_READS_FOR_MODULES
     }
 
     /// The song can play from the asked position: false while a load or seek runs.
@@ -375,13 +435,55 @@ impl Drop for Deck {
 }
 
 impl DeckOutput {
+    fn new(ring: Consumer<f32>, shared: Arc<Shared>) -> Self {
+        Self {
+            ring,
+            shared,
+            flushes_seen: 0,
+            position: 0,
+            fade_in_left: 0,
+            sounds: false,
+            ramp_down_left: None,
+        }
+    }
+
     /// Drops the audio of a previous load or position. Call it every engine block while the deck
     /// is paused: a load or seek only becomes ready once the old audio is gone. `read` does it
-    /// while the deck plays, with a fade.
+    /// while the deck plays, with a fade. What plays after this doesn't fade in.
     pub fn sync(&mut self) {
+        // Nothing waits for audio any more. The last block before the pause can have come up short.
+        self.shared.starved.store(false, Ordering::Relaxed);
         if let Some(flush) = self.flush_requested() {
             self.flush(flush);
         }
+        self.fade_in_left = 0;
+        self.sounds = false;
+        self.ramp_down_left = None;
+    }
+
+    /// Call it before a `read` of `frames` frames, so a song whose read-ahead falls behind goes silent
+    /// over 5 ms. The read plays in full while a whole ramp is left after it, or when the song ends
+    /// before that. Otherwise it ramps down: the read after it may find nothing new, and then it is too
+    /// late for a ramp. The song is silent until there is enough, and comes back over 5 ms with the next
+    /// frame.
+    pub fn look_ahead(&mut self, frames: usize) {
+        // The ring goes first: all of the song is in it once `at_end` says so.
+        let has_enough = self.ring.slots() / 2 >= frames + FADE_FRAMES
+            || self.shared.at_end.load(Ordering::Acquire);
+        match self.ramp_down_left {
+            // The last frame of the ramp would be silent, so it stays for when the song goes on.
+            None if !has_enough => {
+                self.ramp_down_left = Some(if self.sounds { FADE_FRAMES - 1 } else { 0 });
+            }
+            Some(0) if has_enough => self.ramp_down_left = None,
+            _ => {}
+        }
+    }
+
+    /// Whether the next frames that it has fade in over 5 ms, like after a switch while playing. For
+    /// a song that goes on after a pause, which clicks otherwise.
+    pub fn set_fade_in(&mut self, fades_in: bool) {
+        self.fade_in_left = if fades_in { FADE_FRAMES } else { 0 };
     }
 
     /// Fills `out` with interleaved 48 kHz stereo. Returns the frames written; the caller fills
@@ -390,24 +492,38 @@ impl DeckOutput {
     /// most `FADE_FRAMES` frames, and the blocks after it can be empty until the new audio is
     /// ready.
     pub fn read(&mut self, out: &mut [f32]) -> usize {
-        let wanted = out.len() / 2;
+        let mut switches = self.shared.switching.load(Ordering::Acquire);
         let mut faded = 0;
         if let Some(flush) = self.flush_requested() {
-            faded = self.fade_out(&mut out[..2 * wanted]);
+            faded = self.fade_out(out);
             self.flush(flush);
             self.fade_in_left = FADE_FRAMES;
+            switches = true;
         }
-        let (read, _) = self.ring.pop_partial_slice(&mut out[2 * faded..2 * wanted]);
-        let frames = read.len() / 2;
-        self.fade_in(&mut out[2 * faded..2 * (faded + frames)]);
+        faded + self.take(&mut out[2 * faded..], switches)
+    }
+
+    /// Like `read`, for a song that stops in this block: it plays on without a switch to new audio.
+    /// Call `sync` after it, so that a start after that has all of the new audio, without a fade.
+    pub fn read_out(&mut self, out: &mut [f32]) -> usize {
+        let switches = self.shared.switching.load(Ordering::Acquire);
+        self.take(out, switches)
+    }
+
+    /// `switches` is whether the ring switched to new audio when the block began.
+    fn take(&mut self, out: &mut [f32], switches: bool) -> usize {
+        let wanted = out.len() / 2;
+        let frames = self.pop(out);
         self.position += frames as u64;
-        // While the ring switches to new audio, a short read isn't buffering. `at_end` is read
-        // first: the deck's thread sets `switching` before it clears `at_end`.
-        let starved = faded + frames < wanted
+        // While the ring switches to new audio, a short read isn't buffering. The switch can also
+        // end between taking the audio and here. `at_end` is read before `switching`: the deck's
+        // thread sets `switching` before it clears `at_end`.
+        let starved = frames < wanted
+            && !switches
             && !self.shared.at_end.load(Ordering::Acquire)
             && !self.shared.switching.load(Ordering::Acquire);
         self.shared.starved.store(starved, Ordering::Relaxed);
-        faded + frames
+        frames
     }
 
     /// The last `read` came up short because the deck had not read far enough ahead. A
@@ -422,15 +538,35 @@ impl DeckOutput {
         self.position
     }
 
-    /// Everything up to the end of the song has been read, or no song is loaded.
+    /// Everything up to the end of the song has been read and no seek runs, or no song is loaded.
     pub fn is_finished(&self) -> bool {
-        self.shared.at_end.load(Ordering::Acquire) && self.ring.is_empty()
+        self.shared.at_end.load(Ordering::Acquire)
+            && !self.shared.switching.load(Ordering::Acquire)
+            && self.ring.is_empty()
     }
 
     /// The audio it has is from before a [`Deck::rewind_song`], so it mustn't play. Call `sync`
     /// instead of `read` until this is over.
     pub fn is_rewinding(&self) -> bool {
         self.shared.is_rewinding()
+    }
+
+    /// The audio that plays next isn't there yet: a load, a seek or a rewind is on its way. A load is
+    /// from the moment that [`Deck::load`] is called, also while [`Deck::hold_loads`] holds it.
+    pub fn is_on_its_way(&self) -> bool {
+        self.is_loading() || self.shared.switching.load(Ordering::Acquire) || self.is_rewinding()
+    }
+
+    /// A load is on its way. It is over before its event is sent.
+    pub fn is_loading(&self) -> bool {
+        self.shared.is_loading()
+    }
+
+    /// A song has been loaded, and not taken out since. It stays after it has ended, and it is gone
+    /// from the moment that [`Deck::unload`] is called.
+    pub fn has_song(&self) -> bool {
+        // In this order: an unload that is over has cleared `has_song`.
+        !self.shared.is_unloading() && self.shared.has_song.load(Ordering::Acquire)
     }
 
     /// Goes up when the audio switches to a new load or position, or to none, and only then.
@@ -451,6 +587,8 @@ impl DeckOutput {
         self.flushes_seen = requested;
         self.position = self.shared.flush_position.load(Ordering::Relaxed);
         self.fade_in_left = 0;
+        self.sounds = false;
+        self.ramp_down_left = None;
         self.shared.flush_done.store(requested, Ordering::Release);
     }
 
@@ -458,9 +596,7 @@ impl DeckOutput {
     /// written.
     fn fade_out(&mut self, out: &mut [f32]) -> usize {
         let length = FADE_FRAMES.min(out.len() / 2);
-        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * length]);
-        let frames = read.len() / 2;
-        self.fade_in(&mut out[..2 * frames]);
+        let frames = self.pop(&mut out[..2 * length]);
         for (index, frame) in out[..2 * frames]
             .as_chunks_mut::<2>()
             .0
@@ -472,6 +608,35 @@ impl DeckOutput {
             frame[1] *= gain;
         }
         frames
+    }
+
+    /// Moves the next frames that sound into `out`, with the fade-in and the ramp down on them.
+    /// Returns the frames written.
+    fn pop(&mut self, out: &mut [f32]) -> usize {
+        let most = self
+            .ramp_down_left
+            .map_or(out.len() / 2, |left| left.min(out.len() / 2));
+        let (read, _) = self.ring.pop_partial_slice(&mut out[..2 * most]);
+        let frames = read.len() / 2;
+        self.fade_in(&mut out[..2 * frames]);
+        self.ramp_down(&mut out[..2 * frames]);
+        self.sounds |= frames > 0;
+        frames
+    }
+
+    fn ramp_down(&mut self, samples: &mut [f32]) {
+        let Some(left) = &mut self.ramp_down_left else {
+            return;
+        };
+        for frame in samples.as_chunks_mut::<2>().0 {
+            let gain = *left as f32 / FADE_FRAMES as f32;
+            frame[0] *= gain;
+            frame[1] *= gain;
+            *left -= 1;
+            if *left == 0 {
+                self.fade_in_left = FADE_FRAMES;
+            }
+        }
     }
 
     fn fade_in(&mut self, samples: &mut [f32]) {
@@ -684,10 +849,13 @@ struct DeckThread {
 struct Queued {
     load: Option<Load>,
     seek: Option<Seek>,
+    /// The id of the newest load so far, also when it is no longer queued.
+    newest_load: u64,
     /// Goes before the load.
     unload: bool,
     /// All of them so far.
     rewinds: u64,
+    unloads: u64,
     stop: bool,
 }
 
@@ -695,6 +863,7 @@ impl Queued {
     fn add(&mut self, command: Command) {
         match command {
             Command::Load(load) => {
+                self.newest_load = load.load_id;
                 self.load = Some(load);
                 // A seek for the newest load sent before this one was for the old song.
                 self.seek = self.seek.filter(|seek| seek.load_id.is_some());
@@ -712,6 +881,7 @@ impl Queued {
                 self.load = None;
                 self.seek = None;
                 self.unload = true;
+                self.unloads += 1;
             }
             Command::Stop => self.stop = true,
         }
@@ -742,6 +912,11 @@ impl DeckThread {
     }
 
     fn unload(&mut self) {
+        self.shared.has_song.store(false, Ordering::Release);
+        self.shared
+            .unloads_done
+            .store(self.queued.unloads, Ordering::Release);
+        self.end_loads();
         if let Some(playing) = self.playing.take() {
             playing.leave(&self.shared);
         }
@@ -776,6 +951,14 @@ impl DeckThread {
         }
     }
 
+    /// Every load is over but the one that is still queued.
+    fn end_loads(&self) {
+        let queued = self.queued.load.as_ref();
+        let newest_over = queued.map_or(self.queued.newest_load, |load| load.load_id - 1);
+        self.shared.loads_over.store(newest_over, Ordering::Release);
+        self.shared.loading.store(false, Ordering::Release);
+    }
+
     fn take_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             self.queued.add(command);
@@ -791,11 +974,11 @@ impl DeckThread {
         let (next, first, metadata) = match self.start(load, gives_up_at) {
             Some(Ok(started)) => started,
             None => {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 return;
             }
             Some(Err(reason)) => {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 // A seek for the newest load sent after this one was for the song that failed.
                 self.queued.seek = self.queued.seek.filter(|seek| seek.load_id.is_some());
                 let _ = self.events.send(DeckEvent::LoadFailed {
@@ -811,7 +994,7 @@ impl DeckThread {
             // The hold can last for seconds, and the wait reads nothing but the song that plays.
             drop(deck_busy);
             if !self.wait_while_held() {
-                self.shared.loading.store(false, Ordering::Release);
+                self.end_loads();
                 return;
             }
             self.read_gate.deck_busy()
@@ -824,7 +1007,8 @@ impl DeckThread {
             old.leave(&self.shared);
         }
         if self.switch_to(first, Duration::ZERO, Some(deck_busy)) {
-            self.shared.loading.store(false, Ordering::Release);
+            self.shared.has_song.store(true, Ordering::Release);
+            self.end_loads();
             let _ = self.events.send(DeckEvent::Loaded {
                 load_id,
                 path,
@@ -962,7 +1146,6 @@ impl DeckThread {
         let busy_until = (self.clock)() + SEEK_GATE_LIMIT;
         let deck_busy = Some(self.read_gate.deck_busy());
         self.shared.switching.store(true, Ordering::Release);
-        self.shared.at_end.store(false, Ordering::Release);
         self.shared.ready.store(false, Ordering::Release);
         playing.ask(
             Read::Seek(position, mode),
@@ -1190,6 +1373,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::broken_file::{BadSpot, BrokenFile};
     #[cfg(any(target_os = "linux", windows))]
     use crate::test_files::WriteLease;
     use crate::test_files::{SilentPipe, wait_until};
@@ -1250,47 +1434,6 @@ mod tests {
         })
     }
 
-    /// A file that breaks once `broken_after` bytes are read: its reads panic, like a decoder bug
-    /// would, or fail like a share that drops.
-    struct BrokenFile {
-        file: File,
-        broken_after: u64,
-        panics: bool,
-        read: u64,
-    }
-
-    impl Read for BrokenFile {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.read >= self.broken_after {
-                assert!(!self.panics, "a bug in the decoder");
-                return Err(io::ErrorKind::ConnectionReset.into());
-            }
-            let length = buffer
-                .len()
-                .min(4_096)
-                .min((self.broken_after - self.read) as usize);
-            let read = self.file.read(&mut buffer[..length])?;
-            self.read += read as u64;
-            Ok(read)
-        }
-    }
-
-    impl Seek for BrokenFile {
-        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-            self.file.seek(to)
-        }
-    }
-
-    impl MediaSource for BrokenFile {
-        fn is_seekable(&self) -> bool {
-            true
-        }
-
-        fn byte_len(&self) -> Option<u64> {
-            self.file.metadata().ok().map(|metadata| metadata.len())
-        }
-    }
-
     /// Opens files whose name starts with "panic" or "failing" through a `BrokenFile`.
     fn deck_with_broken_files(broken_after: u64) -> (Deck, DeckOutput) {
         deck_with_opener(move |path| {
@@ -1298,12 +1441,7 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy();
             let panics = name.starts_with("panic");
             if panics || name.starts_with("failing") {
-                Ok(Box::new(BrokenFile {
-                    file,
-                    broken_after,
-                    panics,
-                    read: 0,
-                }))
+                Ok(Box::new(BrokenFile::new(file, broken_after, panics)))
             } else {
                 Ok(Box::new(file))
             }
@@ -1496,6 +1634,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_flac_with_a_bad_spot_before_its_tag_loads_and_plays_up_to_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "flac.flac", "tagged.flac");
+        let mut tag = b"TAG".to_vec();
+        tag.resize(128, 0);
+        let length = std::fs::metadata(&song).unwrap().len();
+        let mut file = File::options().append(true).open(&song).unwrap();
+        file.write_all(&tag).unwrap();
+        drop(file);
+        let (deck, mut output) = deck_with_opener(move |path| {
+            let start = length - 10_000;
+            let file = File::open(path)?;
+            Ok(Box::new(BadSpot::new(
+                file,
+                start..start + 1_000,
+                usize::MAX,
+            )))
+        });
+
+        deck.load(&song);
+        let event = next_event(&deck, &mut output);
+
+        assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+        let deadline = Instant::now() + WAIT;
+        let mut block = vec![0.0; 2 * 4_096];
+        let mut frames_played = 0;
+        while !output.is_finished() {
+            frames_played += output.read(&mut block);
+            assert!(Instant::now() < deadline, "the song did not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The 3 s song has 144,000 frames, and the spot is about 0.3 s before its end.
+        assert!(
+            (100_000..140_000).contains(&frames_played),
+            "{frames_played}"
+        );
+    }
+
     /// A file that counts the bytes read from it.
     struct CountingFile {
         file: File,
@@ -1647,6 +1824,52 @@ mod tests {
         assert!(!deck.is_buffering());
     }
 
+    /// The read that is busy while the new audio comes in has none yet, and then finds the switch
+    /// done.
+    #[test]
+    fn a_seek_never_counts_as_buffering() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut block = [0.0; 2 * 16];
+
+        for seek in 0..200 {
+            let before = output.switches();
+            deck.seek(Duration::ZERO, SeekMode::Exact);
+            wait_until(|| !deck.is_ready(), "the seek did not start");
+            while output.switches() == before {
+                output.read(&mut block);
+                assert!(!output.is_starved(), "at the switch of seek {seek}");
+            }
+            while output.read(&mut block) == 0 {
+                assert!(!output.is_starved(), "after the switch of seek {seek}");
+            }
+            next_event(&deck, &mut output);
+        }
+    }
+
+    #[test]
+    fn a_deck_that_stops_while_it_buffers_no_longer_says_so_also_not_of_the_next_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let slow = fixture_copy(directory.path(), "wav.wav", "slow.wav");
+        let next = fixture_copy(directory.path(), "flac.flac", "next.flac");
+        let (deck, mut output) = deck_with_slow_files(Duration::from_millis(5));
+        deck.load(&slow);
+        next_event(&deck, &mut output);
+        output.read(&mut vec![0.0; 2 * 48_000]);
+        assert!(deck.is_buffering());
+
+        output.sync();
+        assert!(!deck.is_buffering());
+
+        deck.load(&next);
+        next_event(&deck, &mut output);
+        assert!(deck.is_ready());
+        assert!(!deck.is_buffering());
+    }
+
     #[test]
     fn background_reads_wait_while_a_deck_loads() {
         let directory = tempfile::tempdir().unwrap();
@@ -1788,6 +2011,153 @@ mod tests {
     }
 
     #[test]
+    fn the_last_block_of_a_song_leaves_the_audio_it_switches_to_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut start = [0.0; 4 * 256];
+        output.read(&mut start);
+
+        deck.rewind_song(1);
+        output.sync();
+        next_event(&deck, &mut output);
+        let mut block = [0.0; 2 * 256];
+        output.read(&mut block);
+        deck.rewind_song(1);
+        wait_until(
+            || output.flush_requested().is_some(),
+            "the audio of the rewind did not get ready",
+        );
+        let switches = output.switches();
+        assert_eq!(output.read_out(&mut block), 256);
+        assert_eq!(block, start[2 * 256..]);
+        assert_eq!(output.switches(), switches);
+
+        output.sync();
+        next_event(&deck, &mut output);
+        output.read(&mut block);
+        assert_eq!(block, start[..2 * 256]);
+    }
+
+    #[test]
+    fn a_song_that_rested_goes_on_without_the_fade_in_of_a_switch_before_that() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        deck.load(&song);
+        next_event(&deck, &mut output);
+        let mut start = [0.0; 2 * 256];
+        output.read(&mut start);
+
+        deck.seek(Duration::ZERO, SeekMode::Exact);
+        wait_until(
+            || output.flush_requested().is_some(),
+            "the audio of the seek did not get ready",
+        );
+        let mut block = [0.0; 2 * 256];
+        output.read(&mut block);
+        // This syncs, like a player that rests.
+        next_event(&deck, &mut output);
+
+        let position = output.position() as usize;
+        let read = output.read(&mut block[..2 * (256 - position)]);
+        assert_eq!(block[..2 * read], start[2 * position..]);
+    }
+
+    #[test]
+    fn a_fade_in_starts_at_the_first_frame_there_is_and_goes_on_in_the_next_read() {
+        let (mut feed, mut output) = DeckFeed::new();
+        output.position = 1_000;
+        let mut samples = [0.0; 2 * 300];
+        output.set_fade_in(true);
+        assert_eq!(output.read(&mut samples), 0);
+
+        feed.push(&[1.0; 2 * 300]);
+        let (first, rest) = samples.split_at_mut(2 * 100);
+        assert_eq!((output.read(first), output.read(rest)), (100, 200));
+
+        for (index, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let gain = (index + 1).min(FADE_FRAMES) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [gain; 2], "frame {index}");
+        }
+        assert_eq!(output.position(), 1_300);
+    }
+
+    #[test]
+    fn a_song_that_runs_out_while_it_seeks_ramps_down_and_none_of_it_plays_after_that() {
+        let (mut feed, mut output) = DeckFeed::new();
+        let shared = Arc::clone(&feed.shared);
+        let mut block = [0.0; 2 * 256];
+        let mut read = |block: &mut [f32]| {
+            output.look_ahead(256);
+            (output.read(block), output.position(), output.is_starved())
+        };
+        feed.push(&[0.5; 2 * 1_000]);
+        shared.switching.store(true, Ordering::Release);
+        for position in [256, 512] {
+            assert_eq!(read(&mut block), (256, position, false));
+            assert_eq!(block, [0.5; 2 * 256]);
+        }
+
+        assert_eq!(read(&mut block), (FADE_FRAMES - 1, 751, false));
+        for (index, frame) in block.as_chunks::<2>().0[..FADE_FRAMES - 1]
+            .iter()
+            .enumerate()
+        {
+            let gain = (FADE_FRAMES - 1 - index) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [0.5 * gain; 2], "frame {index}");
+        }
+        assert_eq!(read(&mut block), (0, 751, false));
+
+        // 249 frames of it are left.
+        shared.flush_position.store(5_000, Ordering::Relaxed);
+        shared.flush_requested.store(2, Ordering::Release);
+        assert_eq!(read(&mut block), (0, 5_000, false));
+        assert_eq!(read(&mut block), (0, 5_000, false));
+        feed.push(&[0.25; 2 * 1_000]);
+        shared.switching.store(false, Ordering::Release);
+        assert_eq!(read(&mut block), (256, 5_256, false));
+        for (index, frame) in block.as_chunks::<2>().0.iter().enumerate() {
+            let gain = (index + 1).min(FADE_FRAMES) as f32 / FADE_FRAMES as f32;
+            assert_eq!(*frame, [0.25 * gain; 2], "frame {index}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_reaches_its_end_while_it_seeks_plays_to_its_last_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let play_all = |seeks: bool| {
+            let stalled = Arc::new(AtomicBool::new(false));
+            let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+            if seeks {
+                stalled.store(true, Ordering::Relaxed);
+                deck.seek(Duration::from_secs(1), SeekMode::Exact);
+                wait_until(|| !deck.is_ready(), "the seek did not start");
+            }
+            let mut samples = Vec::new();
+            let mut block = [0.0; 2 * 256];
+            loop {
+                output.look_ahead(256);
+                let read = output.read(&mut block);
+                samples.extend_from_slice(&block[..2 * read]);
+                if read < 256 {
+                    break;
+                }
+            }
+            assert_ne!(output.is_finished(), seeks);
+            stalled.store(false, Ordering::Relaxed);
+            samples
+        };
+
+        let whole = play_all(false);
+        assert_eq!(whole.len(), 2 * 3 * 48_000);
+        assert!(play_all(true) == whole);
+    }
+
+    #[test]
     fn a_deck_that_rewinds_says_so_until_the_start_of_the_song_is_ready() {
         let directory = tempfile::tempdir().unwrap();
         let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
@@ -1796,9 +2166,11 @@ mod tests {
         let mut start = [0.0; 2 * 256];
         output.read(&mut start);
         assert!(!output.is_rewinding());
+        assert!(!output.is_on_its_way());
 
         stalled.store(true, Ordering::Relaxed);
         deck.rewind_song(1);
+        assert!(output.is_on_its_way());
         wait_until(|| !deck.is_ready(), "the rewind did not start");
         let rewinding = output.is_rewinding();
         stalled.store(false, Ordering::Relaxed);
@@ -1835,6 +2207,107 @@ mod tests {
             }
             assert!(!deck.is_rewinding());
         }
+    }
+
+    #[test]
+    fn a_load_is_on_its_way_from_the_call_until_right_before_its_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let missing = directory.path().join("missing.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        // Without a wait, to look at the deck right after it sends the event.
+        let event_of = |output: &mut DeckOutput| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Ok(event) = deck.events().try_recv() {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "the load was not answered");
+                output.sync();
+            }
+        };
+        assert!(!output.is_on_its_way());
+
+        for _ in 0..50 {
+            deck.load(&missing);
+            assert!(matches!(
+                event_of(&mut output),
+                DeckEvent::LoadFailed { .. }
+            ));
+            assert!(!output.is_on_its_way());
+            assert!(!output.has_song());
+
+            deck.load(&song);
+            // It can't be over before the engine syncs.
+            assert!(output.is_on_its_way());
+            assert!(matches!(event_of(&mut output), DeckEvent::Loaded { .. }));
+            assert!(!output.is_on_its_way());
+            assert!(output.has_song());
+
+            deck.unload();
+        }
+    }
+
+    #[test]
+    fn a_deck_has_no_song_from_the_call_of_an_unload_until_the_next_load_is_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+
+        for _ in 0..50 {
+            deck.load(&song);
+            let event = next_event(&deck, &mut output);
+            assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+            assert!(output.has_song());
+
+            deck.unload();
+            for _ in 0..20 {
+                assert!(!output.has_song());
+                output.sync();
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_that_something_took_the_place_of_is_over_and_a_newer_one_is_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let stalled = Arc::new(AtomicBool::new(false));
+        let (deck, mut output) = load_stallable(Arc::new(ReadGate::new()), &song, &stalled);
+        let load_that_hangs = || {
+            stalled.store(true, Ordering::Relaxed);
+            deck.load(&song);
+        };
+
+        load_that_hangs();
+        // The deck has begun with the load by then, and still has the old song.
+        wait_until(|| !deck.is_ready(), "the load did not start");
+        assert!(output.has_song());
+        deck.unload();
+        let deadline = Instant::now() + WAIT;
+        while output.is_on_its_way() {
+            assert!(Instant::now() < deadline, "the load is not over");
+            output.sync();
+        }
+        assert!(!output.has_song());
+
+        load_that_hangs();
+        deck.unload();
+        let load_id = deck.load(&song);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < deadline {
+            assert!(output.is_loading());
+            output.sync();
+        }
+        stalled.store(false, Ordering::Relaxed);
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { load_id: loaded, .. } if loaded == load_id),
+            "{event:?}"
+        );
+        assert!(!output.is_on_its_way());
+        assert!(output.has_song());
     }
 
     /// The audio of the seek must not play, so the rewind can't end with it.
@@ -2375,6 +2848,22 @@ mod tests {
 
         drop(hang);
         wait_until(|| load_threads() == 0, "the load threads did not end");
+    }
+
+    #[test]
+    fn modules_have_room_until_half_of_the_reads_that_can_hang_do() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = fixture_copy(directory.path(), "flac.flac", "hung.flac");
+        let (deck, _output, hang) = deck_with_hung_files(Duration::ZERO);
+
+        for running in 1..=MAX_ABANDONED_READS {
+            assert_eq!(deck.has_room_for_modules(), running <= 32, "{running}");
+            deck.load(&hung);
+            hang.wait_for_hung_reads(running);
+        }
+
+        drop(hang);
+        wait_until(|| deck.has_room_for_modules(), "there is no room again");
     }
 
     /// The failure of a load of `path` that hung for longer than the limit.

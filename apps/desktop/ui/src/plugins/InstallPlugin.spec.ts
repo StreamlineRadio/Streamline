@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	InstallRefusal,
@@ -312,7 +312,7 @@ describe('InstallPlugin', () => {
 
 	it.each([
 		['newer', 'Update a plugin', 'update it to version 1.2.0?', 'Update'],
-		['older', 'Go back to an older version', 'go back to version 1.2.0?', 'Go back'],
+		['older', 'Downgrade a plugin', 'downgrade it to version 1.2.0?', 'Downgrade'],
 		['same', 'Update a plugin', 'another file with the same version', 'Replace']
 	] as const)('asks first about a version that is %s', async (change, title, question, label) => {
 		renderWindow(updating(change));
@@ -331,7 +331,22 @@ describe('InstallPlugin', () => {
 
 		expect(status()).toHaveTextContent('You are on air. The stream and the decks go on');
 		expect(status()).toHaveTextContent('may stop working: \u2068Wall\u2069');
-		expect(status()).toHaveTextContent('What version 1.0.0 saved may not work');
+		expect(status()).toHaveTextContent('may break on settings that version 1.0.0 saved');
+	});
+
+	it('has a red button for an older version only, until that is installed', () => {
+		const buttonOf = (install: OpenInstall, label: string) => {
+			renderWindow(install);
+			return screen.getAllByRole('button', { name: label }).at(-1);
+		};
+		expect(buttonOf(updating('newer'), 'Update')).not.toHaveClass('bg-danger-500');
+		cleanup();
+		expect(buttonOf(updating('older'), 'Downgrade')).toHaveClass('bg-danger-500');
+		cleanup();
+		const step = { kind: 'installed', isStarting: false, stopReason: null } as const;
+		expect(buttonOf({ ...updating('older'), step }, 'Open its window')).not.toHaveClass(
+			'bg-danger-500'
+		);
 	});
 
 	it('says nothing about windows for a plugin without one', () => {
@@ -375,6 +390,11 @@ describe('InstallPlugin', () => {
 	it.each<[StopReason, string]>([
 		['crashed', 'It crashed when it started.'],
 		['hung', 'It took too long to start.'],
+		['flooded', 'It asked for more than Streamline can handle when it started.'],
+		[
+			'suspected',
+			"One of your plugins made Streamline hang or used too much memory. It isn't clear which one, so this version was stopped too."
+		],
 		['failed', "It can't be loaded."],
 		['untested', 'It was never tested with this version of Streamline.'],
 		['interfaceMissing', "It needs another plugin that isn't installed or doesn't run."],

@@ -158,9 +158,15 @@ impl ModuleSwitches {
         }
         let switches = Arc::clone(self);
         blocking(move || {
-            let saved = save(&switches.layouts);
-            switches.follow_layout(&app);
-            saved.map(|()| true)
+            let switch = || {
+                let saved = save(&switches.layouts);
+                switches.follow_layout(&app);
+                saved.map(|()| true)
+            };
+            match &switches.decks {
+                Some(decks) => decks.while_switching(switch),
+                None => switch(),
+            }
         })
         .await
     }
@@ -405,6 +411,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::audio_buffer::AudioBuffer;
     use crate::deck;
+    use crate::deck::DeckControl;
     #[cfg(debug_assertions)]
     use crate::deck::tests::fixture;
     use crate::decks::tests::{Rig, layout};
@@ -603,6 +610,21 @@ pub(crate) mod tests {
             self
         }
 
+        /// A switch to `other` that is under way: the song in `deck-a` fades out until the test ends it.
+        fn hold_a_switch(&self) -> HeldSwitch {
+            self.decks.play_long_song("deck-a", "on");
+            self.decks.hold_layout_fades();
+            let leaving = self.decks.decks.deck("deck-a").unwrap();
+            let switches = Arc::clone(&self.app.state::<Arc<ModuleSwitches>>());
+            let app = self.app.handle().clone();
+            let switching = tauri::async_runtime::spawn(async move {
+                switches.switch_layout(app, "other".to_owned()).await
+            });
+            self.wait_until("the fade", || self.decks_there().is_empty());
+            assert_eq!(self.open_layout(), "other");
+            HeldSwitch { switching, leaving }
+        }
+
         fn open_layout(&self) -> String {
             self.decks.layouts.active().unwrap().id
         }
@@ -681,6 +703,19 @@ pub(crate) mod tests {
 
         fn has_deck(&self) -> bool {
             self.decks.decks.deck("deck-a").is_ok()
+        }
+    }
+
+    struct HeldSwitch {
+        switching: tauri::async_runtime::JoinHandle<Result<bool, LayoutError>>,
+        leaving: Arc<DeckControl>,
+    }
+
+    impl HeldSwitch {
+        fn end(self) {
+            self.leaving.pause();
+            let switched = tauri::async_runtime::block_on(self.switching).unwrap();
+            assert_eq!(switched, Ok(true));
         }
     }
 
@@ -887,6 +922,105 @@ pub(crate) mod tests {
             (&status["dropoutsPcm"], &status["dropoutsNet"]),
             (&json!(0), &json!(0))
         );
+    }
+
+    /// The windows of the old layout stay on screen while its sound fades out.
+    #[test]
+    fn a_window_that_changes_during_a_switch_keeps_that_in_its_own_layout() {
+        let fixture = Fixture::new();
+        let windows = [("deck-a", "A"), ("deck-c", "B"), ("deck-d", "C")];
+        fixture.decks.save(&windows).unwrap();
+        let fixture = fixture.with_another_layout();
+        let layouts = &fixture.decks.layouts;
+        let decks_of = |layout_id: &str| {
+            let mut windows = layouts.load(layout_id).unwrap().unwrap().instances;
+            windows.retain(|window| window.module_id == DECK_MODULE_ID);
+            windows
+        };
+        let ids = |layout_id: &str| {
+            let decks = decks_of(layout_id).into_iter();
+            decks.map(|window| window.id).collect::<Vec<_>>()
+        };
+        // These answer once the decks have followed.
+        let start = |command: &'static str, args: Value| {
+            let window = fixture.window.clone();
+            thread::spawn(move || invoke(&window, command, args))
+        };
+        let switch = fixture.hold_a_switch();
+
+        let patch = json!({"x": 99.0, "settingsJson": r#"{"volume":0.5}"#});
+        let moved = json!({"instanceId": "deck-a", "patch": patch});
+        invoke(&fixture.window, "layout_update_instance", moved);
+        let renaming = start(
+            "layout_rename_instance",
+            json!({"instanceId": "deck-c", "title": "FX"}),
+        );
+        let removing = start("layout_remove_instance", json!({"instanceId": "deck-d"}));
+        let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
+        let adding = start(
+            "layout_add_instance",
+            json!({"moduleId": DECK_MODULE_ID, "place": place}),
+        );
+        fixture.wait_until("the changes", || {
+            let main = decks_of("main");
+            main.len() == 2 && main[1].title == "FX" && ids("other").len() == 2
+        });
+        assert!(fixture.decks_there().is_empty(), "it still fades out");
+        switch.end();
+
+        assert_eq!(renaming.join().unwrap(), "FX");
+        assert_eq!(removing.join().unwrap(), Value::Null);
+        let added = adding.join().unwrap();
+        let added = added["id"].as_str().unwrap();
+        assert_eq!(ids("other"), ["deck-b", added]);
+        assert!(fixture.decks.decks.deck(added).is_ok());
+        assert_eq!(fixture.switch_to("main"), true);
+        assert_eq!(ids("main"), ["deck-a", "deck-c"]);
+        let main = decks_of("main");
+        assert_eq!(main[0].x, 99.0);
+        assert_eq!(main[0].settings_json, r#"{"volume":0.5}"#);
+        assert_eq!(main[1].title, "FX");
+    }
+
+    #[test]
+    fn an_encoder_that_starts_during_a_switch_gets_its_input_after_it_and_says_nothing() {
+        let fixture = Fixture::new().with_another_layout();
+        let store = &fixture.host.store;
+        let switch = fixture.hold_a_switch();
+
+        let mut source = fixture.stream("deck-b");
+        source.read(1_000);
+        // The encoder does this too, at a moment of its own.
+        fixture.decks.engine.connect_taps();
+
+        assert!(fixture.decks_there().is_empty(), "it still fades out");
+        assert_eq!(test_host::status(store, "main")["hasFallenBack"], false);
+        switch.end();
+        fixture.wait_until("its own deck", || {
+            test_host::status(store, "main")["input"]["node"] == "deck-b"
+        });
+        assert_eq!(test_host::open_toasts(store), json!([]));
+    }
+
+    #[test]
+    fn an_encoder_that_starts_during_a_switch_says_once_after_it_that_its_input_is_not_there() {
+        for deck in ["deck-a", "gone"] {
+            let fixture = Fixture::new().with_another_layout();
+            let store = &fixture.host.store;
+            let switch = fixture.hold_a_switch();
+
+            let _source = fixture.stream(deck);
+            fixture.decks.engine.connect_taps();
+
+            assert_eq!(test_host::open_toasts(store), json!([]), "{deck}");
+            switch.end();
+            fixture.wait_until("the master", || {
+                test_host::status(store, "main")["hasFallenBack"] == true
+            });
+            let toasts = test_host::open_toasts(store);
+            assert_eq!(toasts.as_array().unwrap().len(), 1, "{deck}");
+            assert_eq!(toasts[0]["messageKey"], "encoder_input_missing");
+        }
     }
 
     /// As in an app that starts its encoders itself.

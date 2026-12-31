@@ -635,6 +635,9 @@ impl Layouts {
         if self.active().is_some_and(|active| active.id == id) {
             return Ok(());
         }
+        // What the writer still has to do can be a change to a window of it.
+        let written = self.inner.db_writer.write(|_| Ok(()))?;
+        committed_result(written.blocking_recv())?;
         let layout = self.load(id)?;
         let layout = layout.ok_or_else(|| LayoutError::NotFound(id.to_owned()))?;
         self.save(Layout {
@@ -643,23 +646,22 @@ impl Layouts {
         })
     }
 
-    /// Changes one module window of the active layout and schedules a save. Does nothing
-    /// without an active layout, or when it has no such window.
+    /// Changes one module window, as `change_layout_of` does.
     pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) {
-        self.change(&mut lock(&self.inner.state), |layout| {
+        self.change_layout_of(instance_id, |layout, instance_id, _| {
             patch.apply(layout.instance_mut(instance_id)?);
             Some(())
         });
     }
 
-    /// Keeps one value in the settings of a module window of the active layout, for the host, and
-    /// schedules a save. Does nothing when there is no such window.
+    /// Keeps one value in the settings of a module window, for the host, as `change_layout_of` does.
     pub fn keep_setting(&self, instance_id: &str, key: &str, value: Value) {
-        self.change(&mut lock(&self.inner.state), |layout| {
+        let key = key.to_owned();
+        self.change_layout_of(instance_id, |layout, instance_id, _| {
             let instance = layout.instance_mut(instance_id)?;
             let settings = serde_json::from_str(&instance.settings_json);
             let mut settings: Map<String, Value> = settings.unwrap_or_default();
-            settings.insert(key.to_owned(), value);
+            settings.insert(key, value);
             instance.settings_json = Value::Object(settings).to_string();
             Some(())
         });
@@ -687,30 +689,81 @@ impl Layouts {
         .expect("the layout has the new window")
     }
 
-    /// Gives a window of the active layout another title, as [`clean_title`] leaves it, and
-    /// schedules a save. An empty one takes the title off, and a Deck then gets a letter again.
-    /// Returns the title the window has now, or `None` when there is no such window.
+    /// Gives a window another title, as [`clean_title`] leaves it and as `change_layout_of` does. An
+    /// empty one takes the title off, and a Deck then gets a letter again. Returns the title the window
+    /// has now, or `None` when there is no such window. Waits for the writer when the window isn't in
+    /// the active layout.
     pub fn rename_instance(&self, instance_id: &str, title: &str) -> Option<String> {
-        self.change(&mut lock(&self.inner.state), |layout| {
-            layout.instance_mut(instance_id)?.title = clean_title(title);
+        let title = clean_title(title);
+        let renamed = self.change_layout_of(instance_id, |layout, instance_id, _| {
+            layout.instance_mut(instance_id)?.title = title;
             layout.letter_decks();
             Some(layout.instance_mut(instance_id)?.title.clone())
-        })
+        });
+        renamed.blocking_recv().ok()
     }
 
-    /// Takes a window out of the active layout, with its settings and its connections, and
-    /// schedules a save. Does nothing when there is no such window.
+    /// Takes a window out of its layout, with its settings and its connections, as `change_layout_of`
+    /// does.
     pub fn remove_instance(&self, instance_id: &str) {
-        let mut state = lock(&self.inner.state);
-        let around = state.around.clone();
-        self.change(&mut state, |layout| {
+        self.change_layout_of(instance_id, |layout, instance_id, around| {
             let count = layout.instances.len();
             layout
                 .instances
                 .retain(|instance| instance.id != instance_id);
-            layout.settle(&around);
+            layout.settle(around);
             (layout.instances.len() < count).then_some(())
         });
+    }
+
+    /// Changes the layout that has this window. For the active one that schedules a save. Another one
+    /// changes in the database at once: the windows of a layout stay on screen for a while after another
+    /// one took over, and what the user does in them counts. The receiver gets what `change` gives, and
+    /// nothing when no layout has the window or when the writer refuses the change.
+    fn change_layout_of<T: Send + 'static>(
+        &self,
+        instance_id: &str,
+        change: impl FnOnce(&mut Layout, &str, &Surroundings) -> Option<T> + Send + 'static,
+    ) -> oneshot::Receiver<T> {
+        let (answer, answered) = oneshot::channel();
+        let mut state = lock(&self.inner.state);
+        let around = state.around.clone();
+        let mut open = state.active.iter().flat_map(|layout| &layout.instances);
+        if open.any(|instance| instance.id == instance_id) {
+            let changed = self.change(&mut state, |layout| change(layout, instance_id, &around));
+            if let Some(changed) = changed {
+                let _ = answer.send(changed);
+            }
+            return answered;
+        }
+        let instance_id = instance_id.to_owned();
+        // Reads on the writer too, and is queued under the lock. So it goes on from the last thing that
+        // was saved of the layout, also when that is still in the queue.
+        let queued = self.inner.db_writer.write(move |conn| {
+            let Some(id) = streamline_db::module_instances::layout_of(conn, &instance_id)? else {
+                return Ok(());
+            };
+            let Some(mut layout) = read_in(conn, &id, &around)? else {
+                return Ok(());
+            };
+            if let Some(changed) = change(&mut layout, &instance_id, &around) {
+                layout.updated_at = now_millis();
+                write_in(conn, &layout)?;
+                let _ = answer.send(changed);
+            }
+            Ok(())
+        });
+        drop(state);
+        self.inner.runtime.spawn(async move {
+            let saved = match queued {
+                Ok(committed) => committed_result(committed.await),
+                Err(err) => Err(err.into()),
+            };
+            if let Err(err) = saved {
+                tracing::warn!(%err, "cannot save the change to a window of another layout");
+            }
+        });
+        answered
     }
 
     /// Schedules a save of the active layout, unless `change` gives `None`: nothing changed then.
@@ -831,15 +884,15 @@ impl Inner {
     /// Queues the write and returns at once. Callers hold the state lock while they queue, so
     /// writes reach the writer in the order the state changed.
     fn queue_write(&self, layout: &Layout) -> Result<Committed, streamline_db::Error> {
-        let row = layout.row();
-        let instances = layout.instances.clone();
-        let routing = layout.routing.rows();
-        self.db_writer.write(move |conn| {
-            streamline_db::layouts::save(conn, &row)?;
-            streamline_db::module_instances::replace(conn, &row.id, &instances)?;
-            streamline_db::routing::replace(conn, &row.id, &routing)
-        })
+        let layout = layout.clone();
+        self.db_writer.write(move |conn| write_in(conn, &layout))
     }
+}
+
+fn write_in(conn: &Connection, layout: &Layout) -> Result<(), streamline_db::Error> {
+    streamline_db::layouts::save(conn, &layout.row())?;
+    streamline_db::module_instances::replace(conn, &layout.id, &layout.instances)?;
+    streamline_db::routing::replace(conn, &layout.id, &layout.routing.rows())
 }
 
 fn committed_result(
@@ -854,20 +907,29 @@ fn has_same_edges(one: &Routing, other: &Routing) -> bool {
     one == other
 }
 
-/// A layout, its module windows and its routing, read in one transaction so they belong together. A
-/// Deck window stored without a title, as an older version left it, reads with a letter, and a
-/// layout stored without a routing with the connections that the app makes.
+/// A layout, its module windows and its routing, read in one transaction so they belong together.
 fn read(
     conn: &mut Connection,
     id: &str,
     around: &Surroundings,
 ) -> Result<Option<Layout>, LayoutError> {
     let transaction = conn.transaction().map_err(streamline_db::Error::from)?;
-    let Some(row) = streamline_db::layouts::get(&transaction, id)? else {
+    Ok(read_in(&transaction, id, around)?)
+}
+
+/// The part of `read` in a transaction. A Deck window stored without a title, as an older version left
+/// it, reads with a letter, and a layout stored without a routing with the connections that the app
+/// makes.
+fn read_in(
+    conn: &Connection,
+    id: &str,
+    around: &Surroundings,
+) -> Result<Option<Layout>, streamline_db::Error> {
+    let Some(row) = streamline_db::layouts::get(conn, id)? else {
         return Ok(None);
     };
-    let instances = streamline_db::module_instances::list(&transaction, id)?;
-    let routing = Routing::from_rows(streamline_db::routing::get(&transaction, id)?);
+    let instances = streamline_db::module_instances::list(conn, id)?;
+    let routing = Routing::from_rows(streamline_db::routing::get(conn, id)?);
     let mut layout = Layout::from_rows(row, instances, routing);
     layout.settle(around);
     if let Err(err) = layout.routing.check() {
@@ -1310,6 +1372,67 @@ mod tests {
         assert_eq!(open, [true, false]);
         drop(layouts);
         assert_eq!(fixture.open(SAVE_DEBOUNCE).active().unwrap().id, "other");
+    }
+
+    /// The windows of a layout are on screen for a while after another one took over.
+    #[test]
+    fn a_change_to_a_window_lands_in_its_own_layout_when_another_one_is_open() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts
+            .save(deck_layout("main", true, &["A", "B", "C", "FX"]))
+            .unwrap();
+        layouts.save(layout("other", true)).unwrap();
+        let other = layouts.active().unwrap();
+
+        layouts.update_instance("main-0", move_to(99.0));
+        layouts.keep_setting("main-0", "volume", 0.5.into());
+        layouts.remove_instance("main-1");
+        let renamed = layouts.rename_instance("main-2", " Jingles ");
+        let lettered = layouts.rename_instance("main-3", "");
+
+        assert_eq!(renamed.as_deref(), Some("Jingles"));
+        assert_eq!(
+            lettered.as_deref(),
+            Some("B"),
+            "the first letter that is free"
+        );
+        assert_eq!(layouts.rename_instance("gone", "X"), None);
+        assert_eq!(layouts.active().unwrap(), other);
+        drop(layouts);
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        assert_eq!(layouts.active().unwrap(), other);
+        layouts.switch_to("main").unwrap();
+        let main = layouts.active().unwrap();
+        assert_eq!(titles(&main.instances), ["A", "Jingles", "B"]);
+        assert_eq!(main.instances[0].x, 99.0);
+        assert_eq!(main.instances[0].settings_json, r#"{"volume":0.5}"#);
+        let decks = ["main-0", "main-2", "main-3"];
+        let connected =
+            decks.map(|deck| ["master", "monitor"].map(|bus| format!("{deck} → host:{bus}")));
+        assert_eq!(connections(&main), connected.concat());
+    }
+
+    #[test]
+    fn a_switch_back_has_the_changes_that_the_writer_has_yet_to_save() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        layouts.save(layout("other", true)).unwrap();
+        let release = fixture.stall_writer();
+
+        layouts.update_instance("main-deck", move_to(99.0));
+        let switching = {
+            let layouts = layouts.clone();
+            thread::spawn(move || layouts.switch_to("main"))
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!switching.is_finished());
+        release.send(()).unwrap();
+
+        switching.join().unwrap().unwrap();
+        let main = layouts.active().unwrap();
+        assert_eq!((main.id.as_str(), main.instances[0].x), ("main", 99.0));
     }
 
     #[test]

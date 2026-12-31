@@ -68,6 +68,8 @@ pub(crate) struct Wiring {
     routing: Routing,
     /// Whether that change still has to finish.
     is_changing: bool,
+    /// Whether an input that isn't here may be on its way.
+    inputs_may_come: bool,
 }
 
 /// An encoder, by the id of the tap that it reads.
@@ -324,7 +326,13 @@ impl Wiring {
             fades: None,
             routing: Routing::default(),
             is_changing: false,
+            inputs_may_come: false,
         }
+    }
+
+    /// While they may, no encoder is told that its input isn't here. The next change after that tells.
+    pub(crate) fn set_inputs_may_come(&mut self, inputs_may_come: bool) {
+        self.inputs_may_come = inputs_may_come;
     }
 
     pub(crate) fn has_player(&self, player: &EnginePlayer) -> bool {
@@ -353,7 +361,11 @@ impl Wiring {
         let to_air = to_air.filter(|node| leads_to_air(node, &edges));
         wanted.replaced.extend(to_air.cloned());
         for encoder in &self.encoders {
-            encoder.tell(wanted.keeps(&Encoder::node(encoder.tap_id)));
+            let hears_chosen = wanted.keeps(&Encoder::node(encoder.tap_id));
+            let falls_back = !hears_chosen && encoder.chosen.node != MASTER;
+            if !(falls_back && self.inputs_may_come) {
+                encoder.tell(hears_chosen);
+            }
         }
         self.routing.clone_from(routing);
         self.connect_outputs(routing);

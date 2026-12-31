@@ -123,6 +123,8 @@ export class WindowModel {
 				return {};
 			})
 		]);
+		// The window that is dragged goes away, and nothing else ends that then.
+		if (this.#pointer) this.endGesture(this.#pointer.instanceId);
 		this.windowDefaults = defaults;
 		this.layouts = layouts;
 		this.windows = layout?.instances ?? [];

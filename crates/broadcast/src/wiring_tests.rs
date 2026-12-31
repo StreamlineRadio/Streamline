@@ -1612,6 +1612,39 @@ fn an_encoder_hears_the_master_while_the_deck_or_microphone_that_it_hears_is_not
     assert_stays(&of_microphone.blocks(), LEVEL);
 }
 
+/// As during a switch to another layout.
+#[test]
+fn an_encoder_is_not_told_that_its_input_is_missing_while_that_may_come() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let on_air = routing(vec![], &[("a", "host:master")]);
+    studio.change(&[&deck], &on_air);
+    let missing = studio.encoder(1, "b");
+    let comes = studio.encoder(2, "c");
+    let goes_back = studio.encoder(3, "a");
+    studio.wiring.set_inputs_may_come(true);
+    studio.change(&[&deck], &on_air);
+    for encoder in [&missing, &comes] {
+        encoder.assert_hears("host:master");
+    }
+    goes_back.assert_hears("a");
+
+    studio.wiring.choose_input(3, Endpoint::master());
+    let coming = studio.playing_deck("c");
+    studio.change(&[&deck, &coming], &on_air);
+
+    missing.assert_hears("host:master");
+    comes.assert_hears("c");
+    goes_back.assert_hears("host:master");
+
+    studio.wiring.set_inputs_may_come(false);
+    studio.change(&[&deck, &coming], &on_air);
+
+    missing.assert_fell_back();
+    comes.assert_hears("c");
+    goes_back.assert_hears("host:master");
+}
+
 /// Another layout can have another node under the same id.
 #[test]
 fn an_encoder_gets_silence_and_not_the_master_while_its_node_becomes_another_kind() {

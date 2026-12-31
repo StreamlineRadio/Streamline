@@ -377,6 +377,23 @@ impl AudioEngine {
         }
     }
 
+    /// Runs `switch`, which has the players of another layout come. Until it is over, no encoder is told
+    /// that its input isn't there, as that may be on its way: one that starts meanwhile hears the master
+    /// at once. After it, each one is told what is so. One switch at a time.
+    pub fn while_inputs_come<T>(&self, switch: impl FnOnce() -> T) -> T {
+        self.set_inputs_may_come(true);
+        let switched = switch();
+        self.set_inputs_may_come(false);
+        self.connect_taps();
+        switched
+    }
+
+    fn set_inputs_may_come(&self, inputs_may_come: bool) {
+        if let Some(parts) = self.lock().as_mut() {
+            parts.wiring.set_inputs_may_come(inputs_may_come);
+        }
+    }
+
     /// What the encoder on this tap hears from now on: a port of a node that isn't the monitor. When
     /// that isn't there it hears the master until it is. It fades over, and blocks like `set_players`.
     pub fn set_tap_input(&self, tap_id: u64, input: Endpoint) {

@@ -122,19 +122,20 @@ export const commands = {
 	 */
 	layoutAddInstance: (moduleId: string, place: WindowPlace, options?: InvokeOptions) => __TAURI_INVOKE<ModuleInstance>("layout_add_instance", { moduleId, place }, options),
 	/**
-	 * Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
+	 * Takes a window out of its layout. What it ran stops: a deck that plays with a ramp, and
 	 * with the last Local Output window the sound on this computer.
 	 */
 	layoutRemoveInstance: (instanceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_remove_instance", { instanceId }, options),
 	/**
-	 * Gives a window of the active layout another title, which the messages about it and the order of
-	 * the decks for the Library follow at once. An empty one takes the title off, and a Deck then gets
+	 * Gives a window another title, which the messages about it and the order of the decks for the
+	 * Library follow at once. An empty one takes the title off, and a Deck then gets
 	 * a letter again. Returns the title the window has now, or `null` when there is no such window.
 	 */
 	layoutRenameInstance: (instanceId: string, title: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("layout_rename_instance", { instanceId, title }, options),
 	/**
-	 * Changes one module window of the active layout, such as its position, size or settings, which
-	 * the module in it hears of. The database follows once nothing has changed for half a second.
+	 * Changes one module window, such as its position, size or settings, which the module in it hears of.
+	 * The database follows once nothing has changed for half a second, and at once for a window of a layout
+	 * that isn't the active one: the page still shows those while a switch is under way.
 	 */
 	layoutUpdateInstance: (instanceId: string, patch: InstancePatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<void>("layout_update_instance", { instanceId, patch }, options),
 	/** The layout as JSON text, to write to a file. */

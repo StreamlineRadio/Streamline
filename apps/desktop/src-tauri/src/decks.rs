@@ -37,7 +37,6 @@ pub struct Decks {
     open: Mutex<Vec<OpenDeck>>,
 }
 
-#[derive(Default)]
 struct Following {
     /// True once the app quits.
     stopped: bool,
@@ -45,6 +44,8 @@ struct Following {
     turned_off: bool,
     /// The layout that the decks follow.
     layout_id: Option<String>,
+    /// `LAYOUT_FADE`, except in a test that ends the fade itself.
+    layout_fade: Duration,
     /// The ids of the Deck windows whose deck couldn't start. The store says so.
     not_started: Vec<String>,
 }
@@ -79,7 +80,13 @@ impl Decks {
             runtime,
             new_deck: Box::new(new_deck),
             messages: None,
-            following: Mutex::new(Following::default()),
+            following: Mutex::new(Following {
+                stopped: false,
+                turned_off: false,
+                layout_id: None,
+                layout_fade: LAYOUT_FADE,
+                not_started: Vec::new(),
+            }),
             open: Mutex::new(Vec::new()),
         }
     }
@@ -187,7 +194,7 @@ impl Decks {
         if left_layout != layout_id {
             let players: Vec<EnginePlayer> =
                 leaving.iter().map(|deck| deck.player.clone()).collect();
-            self.audio_engine.fade_out(&players, LAYOUT_FADE);
+            self.audio_engine.fade_out(&players, following.layout_fade);
         }
         let mut added = Vec::new();
         for window in missing {
@@ -219,6 +226,12 @@ impl Decks {
         for deck in leaving {
             deck.control.remove();
         }
+    }
+
+    /// Runs `switch`, in which another layout takes over and the decks follow it. An encoder that starts
+    /// meanwhile, with a deck of the new layout as its input, isn't told that the deck isn't there.
+    pub fn while_switching<T>(&self, switch: impl FnOnce() -> T) -> T {
+        self.audio_engine.while_inputs_come(switch)
     }
 
     /// While the Deck is off there are no decks: those there are stop as when their windows leave,
@@ -452,6 +465,11 @@ pub(crate) mod tests {
             let saved = self.layouts.save(layout("main", deck_windows));
             self.decks.follow();
             saved
+        }
+
+        /// From here on what plays when another layout takes over fades out until it is paused.
+        pub(crate) fn hold_layout_fades(&self) {
+            lock(&self.decks.following).layout_fade = Duration::from_secs(3_600);
         }
 
         pub(crate) fn state(&self, instance: &str) -> Map<String, Value> {

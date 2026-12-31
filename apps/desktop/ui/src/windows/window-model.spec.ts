@@ -288,6 +288,24 @@ describe('WindowModel', () => {
 			expect(ids(model)).toEqual(['b', 'c']);
 		});
 
+		it('keeps the place of a window that is still dragged when the other layout takes over', async () => {
+			const model = await modelWithTwoLayouts();
+			let answer: (switched: boolean) => void = () => {};
+			layoutSwitch.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+			const switching = model.switchLayout('other');
+			await Promise.resolve();
+			model.moveBy('a', 30, 10);
+			answer(true);
+			await switching;
+
+			const place = { x: 130, y: 60, width: 300, height: 200 };
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', place);
+			model.moveBy('a', 5, 5);
+			model.endGesture('a');
+			expect(layoutUpdateInstance).toHaveBeenCalledOnce();
+		});
+
 		it('goes to the last of two layouts that were picked quickly', async () => {
 			const model = await modelWithTwoLayouts();
 			layoutSwitch.mockResolvedValue(true);

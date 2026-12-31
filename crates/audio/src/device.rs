@@ -33,8 +33,8 @@ use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 const MOST_CLOCK_FRAMES: usize = 8192;
 /// The ring holds this many frames, unless the device takes or brings a lot at once itself.
 pub(crate) const RING_FRAMES: usize = 16_384;
-/// A new ring starts with this much silence, so the first callbacks find something to copy. The
-/// engine only renders replacements for what the device takes once it follows the device clock.
+/// A new ring starts with at least this much silence, so the first callbacks find something to copy.
+/// The engine only renders replacements for what the device takes once it follows the device clock.
 const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
 /// On ALSA this is the poll timeout, and `None` would wait forever on a device that stops
 /// answering. On PulseAudio it bounds creating the stream.
@@ -427,6 +427,15 @@ pub(crate) fn build_with_room<S>(
     build(needed_frames)
 }
 
+/// The silence that the ring of a new stream starts with. The engine replaces what the device took in
+/// whole blocks, so up to a block can be missing when the device takes its whole buffer.
+fn primed_frames(buffer_size: BufferSize) -> usize {
+    match buffer_size {
+        BufferSize::Fixed(frames) => PRIMED_FRAMES.max(frames as usize + BLOCK_FRAMES),
+        BufferSize::Default => PRIMED_FRAMES,
+    }
+}
+
 /// A ring of interleaved stereo f32, from the engine's output to the device callback.
 pub(crate) fn device_ring(
     ring_frames: usize,
@@ -644,7 +653,7 @@ fn open_stream(
     clock: &Arc<ClockState>,
     xruns: &XrunCounters,
 ) -> Result<(OpenStream, DeviceWriter), cpal::Error> {
-    let (writer, ring) = device_ring(ring_frames, PRIMED_FRAMES);
+    let (writer, ring) = device_ring(ring_frames, primed_frames(buffer_size));
     let live = Arc::new(AtomicBool::new(false));
     let stream_config = StreamConfig {
         channels: range.channels(),
@@ -946,6 +955,7 @@ mod tests {
     use cpal::ChannelCount;
 
     use super::*;
+    use crate::clock::{ClockSource, EngineClock, Step, now_nanos};
     #[cfg(debug_assertions)]
     use crate::test_device::{self, silent_device, silent_device_of, silent_device_on};
 
@@ -1617,6 +1627,33 @@ mod tests {
         }
 
         assert_eq!(callback.xruns.device_underruns(), 0);
+    }
+
+    /// Another program on the device can have it call back more often for a while (PipeWire).
+    #[test]
+    fn a_device_that_took_less_for_a_while_finds_its_whole_buffer_again() {
+        for buffer_frames in [64, 128, 256, 512, 1024, 2048] {
+            for small_callbacks in 0..8 {
+                let primed_frames = primed_frames(BufferSize::Fixed(buffer_frames));
+                let (mut writer, mut callback) = callback(CHANNELS, primed_frames);
+                let mut engine_clock = EngineClock::new(Arc::clone(&callback.clock));
+                let small = iter::repeat_n(64, small_callbacks);
+
+                for frames in small.chain([buffer_frames as usize; 4]) {
+                    callback.fill(&mut vec![0.0_f32; CHANNELS * frames]);
+                    while let Step::Due(1) = engine_clock.step(now_nanos()) {
+                        writer.push(&block_of(0.5, 0.5));
+                    }
+                }
+
+                assert_eq!(callback.clock.source(), ClockSource::Device);
+                assert_eq!(
+                    callback.xruns.device_underruns(),
+                    0,
+                    "{buffer_frames} after {small_callbacks} times 64"
+                );
+            }
+        }
     }
 
     #[test]

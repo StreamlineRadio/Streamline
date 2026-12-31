@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
@@ -119,7 +120,7 @@ for (const { language, locale, themed, broken } of RUNS) {
 			waitUntil(
 				`the module in ${windowId}`,
 				() => run<Shown | null>('return window.shownIn[arguments[0]] ?? null;', windowId),
-				SHELL_TIMEOUT_MS
+				COMPILE_TIMEOUT_MS
 			);
 
 		/** Gives variables of the theme other values, in the page that the test is in. */

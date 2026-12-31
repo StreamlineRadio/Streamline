@@ -86,12 +86,12 @@ fn send(shoutcast_config: ShoutcastConfig, text: &str) -> (watch::Sender<StreamT
 async fn a_title_goes_to_the_port_for_listeners_with_the_password_in_the_query() {
     let server = AdminServer::start(OK).await;
 
-    let (_titles, _sending) = send(admin_config(server.port), "Artist - Title");
+    let (_titles, _sending) = send(admin_config(server.port), "Band - Title");
 
     let request = server.first_request().await;
     assert_eq!(
         request[0],
-        "GET /admin.cgi?mode=updinfo&pass=s3cret-pass-1234&song=Artist%20-%20Title HTTP/1.0"
+        "GET /admin.cgi?mode=updinfo&pass=s3cret-pass-1234&song=Band%20-%20Title HTTP/1.0"
     );
     assert_eq!(request[1], format!("Host: 127.0.0.1:{}", server.port));
 }
@@ -144,6 +144,45 @@ async fn no_character_can_end_the_password_or_the_title() {
          &song=Tom%20%26%20Jerry%3A%20100%25%20%E2%98%83%3F%23%2BInjected%3A%20yes HTTP/1.0"
     );
     assert!(!request.iter().any(|line| line.starts_with("Injected")));
+}
+
+async fn song_in_the_request(text: &str) -> String {
+    let server = AdminServer::start(OK).await;
+    let (_titles, _sending) = send(admin_config(server.port), text);
+    let request = server.first_request().await.remove(0);
+    let (_, song) = request.split_once("&song=").unwrap();
+    song.trim_end_matches(" HTTP/1.0").to_owned()
+}
+
+#[tokio::test]
+async fn only_a_title_that_the_server_skips_gets_an_invisible_space_in_front() {
+    for (text, song) in [
+        ("Track 1", "%C2%A0Track%201"),
+        ("\u{A0} (Song)\n", "%C2%A0%28Song%29"),
+        ("Someone - Track 1", "Someone%20-%20Track%201"),
+        ("Someone (Live)", "Someone%20%28Live%29"),
+    ] {
+        assert_eq!(song_in_the_request(text).await, song, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_the_server_skips_anywhere_gets_the_invisible_space_in_the_middle() {
+    assert_eq!(
+        song_in_the_request("Someone - Radio Online").await,
+        "Someone%20-%20Radio%C2%A0Online"
+    );
+    assert_eq!(
+        song_in_the_request("Track 1 [50%] Live").await,
+        "%C2%A0Track%201%20%5B50%25%5D%C2%A0Live"
+    );
+}
+
+#[tokio::test]
+async fn the_invisible_space_counts_in_the_longest_title() {
+    let song = song_in_the_request(&"(".repeat(300)).await;
+
+    assert_eq!(song, format!("%C2%A0{}", "%28".repeat(255)));
 }
 
 #[tokio::test]

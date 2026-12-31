@@ -3268,6 +3268,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "my-plugin-logic"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "streamline-sdk",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5399,6 +5407,7 @@ name = "streamline"
 version = "0.0.1"
 dependencies = [
  "assert_no_alloc",
+ "block2 0.6.2",
  "gtk",
  "libc",
  "memory-stats",
@@ -5652,6 +5661,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "streamline-plugin-cli"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "streamline-core",
+ "streamline-plugin-api",
+ "streamline-plugin-host",
+ "tempfile",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "streamline-plugin-host"
 version = "0.0.1"
 dependencies = [
@@ -5667,6 +5689,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "specta",
+ "specta-typescript",
  "streamline-core",
  "streamline-db",
  "streamline-plugin-api",
@@ -5751,6 +5774,7 @@ dependencies = [
 name = "streamline-test-librarian"
 version = "0.0.1"
 dependencies = [
+ "streamline-sdk",
  "wit-bindgen 0.64.1",
 ]
 

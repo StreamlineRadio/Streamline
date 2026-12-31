@@ -230,13 +230,13 @@ mod tests {
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_core::store::{InterfaceSchema, StoreMessage};
     use streamline_plugin_api::Manifest;
-    use streamline_plugin_api::interfaces::NOW_PLAYING_SOURCE;
+    use streamline_plugin_api::interfaces::{MASTER, MASTER_INSTANCE, NOW_PLAYING_SOURCE};
     use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
-    use streamline_sdk::{deck, now_playing_source, state};
+    use streamline_sdk::{deck, master, now_playing_source, state};
     use streamline_test_module::REMOTE_WASM;
 
     use super::*;
-    use crate::decks::tests::Rig;
+    use crate::decks::tests::{Rig, read_with_the_sdk};
 
     const REMOTE: &str = "test:remote@1";
     const WAIT: Duration = Duration::from_secs(10);
@@ -306,6 +306,9 @@ mod tests {
                 access = "control"
                 [[requires]]
                 interface = "{NOW_PLAYING_SOURCE}"
+                access = "read"
+                [[requires]]
+                interface = "{MASTER}"
                 access = "read"
                 [ui]
                 defaultSize = {{ width = 300, height = 200 }}
@@ -439,21 +442,20 @@ mod tests {
         }
 
         /// The event as a plugin with the SDK has it, once it comes.
-        fn next_event(&self, name: &str) -> deck::Event {
+        fn next_event(&self, name: &str) -> state::Event {
             let events = self.events_until(name);
             let event = events.iter().find(|it| it.contains(name)).unwrap();
             let [instance, name, payload] = event.splitn(3, ' ').collect::<Vec<_>>()[..] else {
                 panic!("{event}");
             };
-            let event = state::Event {
+            state::Event {
                 source: state::Source {
                     instance: instance.to_owned(),
                     interface: DECK_INTERFACE.to_owned(),
                 },
                 name: name.to_owned(),
                 payload: payload.to_owned(),
-            };
-            deck::Event::read(&event).expect("the SDK knows it")
+            }
         }
     }
 
@@ -688,13 +690,13 @@ mod tests {
     }
 
     #[test]
-    fn the_sdk_reads_what_a_deck_shows_and_sends() {
+    fn the_sdk_has_the_types_of_what_a_deck_shows_and_sends() {
         let studio = Studio::new();
         let song = studio.rig.long_library_song("Long");
         let gone = studio
             .rig
             .add_song(std::path::Path::new("/music/gone.wav"), "Gone");
-        let follow = json!({"interfaces": [DECK_INTERFACE, NOW_PLAYING_SOURCE]});
+        let follow = json!({"interfaces": [DECK_INTERFACE, NOW_PLAYING_SOURCE, MASTER]});
         studio.logic("follow", follow).unwrap();
         let on_a = |command: &str, mut arguments: Value| {
             arguments["deck"] = json!("deck-a");
@@ -703,39 +705,44 @@ mod tests {
 
         on_a("load", json!({"song": song}));
         on_a("play", json!({}));
-        let deck = studio.wait_until_shown("deck-a", "play", |deck| {
+        let mut deck = studio.wait_until_shown("deck-a", "play", |deck| {
             deck["position"].as_f64() > Some(0.1) && deck["level"].is_object()
         });
-        let deck: deck::State = serde_json::from_value(Value::Object(deck)).unwrap();
+        deck.remove("meter").expect("it is for the app itself");
+        let deck: deck::State = read_with_the_sdk(Value::Object(deck));
         let playing = deck.current_song.unwrap();
         assert_eq!(playing.id, Some(song));
         assert_eq!(playing.title, "Long");
         assert!(deck.is_playing && deck.position > 0.1);
         assert_eq!(deck.load_id, Some(1));
         assert!(deck.last_started_at.is_some());
-        assert!(deck.level.is_some());
         let source = studio.shown("deck-a", NOW_PLAYING_SOURCE).unwrap();
-        let source: now_playing_source::State =
-            serde_json::from_value(Value::Object(source)).unwrap();
+        let source: now_playing_source::State = read_with_the_sdk(Value::Object(source));
         assert!(source.is_playing && source.send_metadata);
         assert_eq!(source.now_playing.unwrap().title, "Long");
+        let mix = studio.shown(MASTER_INSTANCE, MASTER).unwrap();
+        let _: master::State = read_with_the_sdk(Value::Object(mix));
 
         on_a("seek", json!({"seconds": 25}));
-        assert!(matches!(
-            studio.next_event("nearEnd"),
-            deck::Event::NearEnd { load_id: 1, remaining, .. } if remaining > 0.0
-        ));
+        let event = studio.next_event("nearEnd");
+        let near_end: deck::NearEnd = read_with_the_sdk(event.read().unwrap());
+        assert!(near_end.load_id == 1 && near_end.remaining > 0.0);
+        let near_end = deck::Event::NearEnd(near_end);
+        assert_eq!(deck::Event::read(&event), Some(near_end));
+
         on_a("fadeOut", json!({"durationMs": 20}));
-        assert!(matches!(
-            studio.next_event("ended"),
-            deck::Event::Ended { load_id: 1, .. }
-        ));
+        let event = studio.next_event("ended");
+        let ended: deck::Ended = read_with_the_sdk(event.read().unwrap());
+        assert_eq!(ended.load_id, 1);
+        assert_eq!(deck::Event::read(&event), Some(deck::Event::Ended(ended)));
+
         on_a("load", json!({"song": gone}));
-        assert!(matches!(
-            studio.next_event("loadFailed"),
-            deck::Event::LoadFailed { load_id: 2, reason, file, .. }
-                if reason == "missing" && file == "gone.wav"
-        ));
+        let event = studio.next_event("loadFailed");
+        let failed: deck::LoadFailed = read_with_the_sdk(event.read().unwrap());
+        assert_eq!(failed.load_id, 2);
+        assert_eq!((&*failed.reason, &*failed.file), ("missing", "gone.wav"));
+        let failed = deck::Event::LoadFailed(failed);
+        assert_eq!(deck::Event::read(&event), Some(failed));
     }
 
     #[test]

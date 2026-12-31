@@ -365,7 +365,7 @@ mod tests {
 
     /// The dialogs can't save a recording yet, so it goes straight into the table.
     fn save_recording(host: &Host, config: &RecordingConfig) {
-        let row = config.row("Recording".to_owned());
+        let row = config.row();
         let saved = host
             .db_writer
             .write(move |conn| streamline_db::encoder_configs::save(conn, &row));
@@ -375,6 +375,7 @@ mod tests {
     fn recording(folder: &Path) -> RecordingConfig {
         RecordingConfig {
             encoder_id: "recording".to_owned(),
+            name: "Recording".to_owned(),
             format: RecordingFormat::Flac,
             bitrate_kbps: 128,
             sample_rate: 48_000,

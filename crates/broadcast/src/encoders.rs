@@ -4,6 +4,7 @@
 //! only goes to the server it was saved or entered for. The status of each encoder is in the
 //! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
 
+mod problems;
 pub mod recording;
 
 use std::collections::HashMap;
@@ -40,6 +41,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use self::problems::Problems;
 use crate::audio::AudioEngine;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
@@ -62,6 +64,9 @@ pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub encoder_id: String,
+    /// What the messages for the user call it. The webview has the name next to its config.
+    #[serde(skip)]
+    pub name: String,
     /// The webview has no choice yet, so what it sends is MP3.
     #[serde(skip)]
     pub format: StreamFormat,
@@ -402,6 +407,8 @@ pub struct Encoders {
     aac_program: AacProgram,
     #[cfg(debug_assertions)]
     slow_sink: SlowSink,
+    problems: Problems,
+    clock: Clock,
     running: Mutex<Running>,
     /// The run of each running encoder id and its status, for the on-air and status reports.
     /// Never held across a wait, so a status report doesn't wait on a start or a stop.
@@ -414,6 +421,8 @@ struct CurrentRun {
     status: EncoderStatusView,
     /// Why the encoder gives nothing, while it tries to get over that.
     codec_failure: Option<EncoderFailure>,
+    /// What the user gets to know when it failed, in place of the general message.
+    why_stopped: Option<Toast>,
     /// `None` for a recording.
     server: Option<StreamServer>,
     /// For a restart on the same server, which goes on with it and doesn't wait on the keychain.
@@ -483,6 +492,8 @@ impl RunningEncoder {
 }
 
 type OnStatus = Box<dyn FnMut(EncoderStatus) + Send>;
+/// Tells how long an encoder has a problem. The tests move it on.
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 type StartedEncoder = (Encoder, PcmWriter, ByteReader);
 /// The server of a stream, and what the user entered for this start.
 type Login = (StreamServer, Option<EnteredPassword>);
@@ -502,6 +513,8 @@ impl Encoders {
             audio_engine,
             secrets,
             health,
+            problems: Problems::new(Arc::clone(&toasts)),
+            clock: Box::new(Instant::now),
             toasts,
             on_air,
             store,
@@ -526,6 +539,11 @@ impl Encoders {
             aac_program,
             ..self
         }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_clock(self, clock: Clock) -> Self {
+        Self { clock, ..self }
     }
 
     #[cfg(debug_assertions)]
@@ -604,8 +622,10 @@ impl Encoders {
         let encoder_id = config.encoder_id.clone();
         let server = config.server();
         let (has_password, receiver) = oneshot::channel();
+        let name = config.name.clone();
         self.launch(
             &encoder_id,
+            &name,
             Some((server, entered)),
             |on_status| Encoder::start(codec, on_status),
             |run, bytes, entered_password| {
@@ -617,12 +637,14 @@ impl Encoders {
         Ok(receiver)
     }
 
-    /// Runs an encoder under this id, in place of the one that runs. `login` is the server of a
-    /// stream, and what the user entered for this start. `start_sink` gets the number of the run,
-    /// for its reports, and the password that was entered for it.
+    /// Runs an encoder under this id, in place of the one that runs. The messages for the user call it
+    /// `name`. `login` is the server of a stream, and what the user entered for this start.
+    /// `start_sink` gets the number of the run, for its reports, and the password that was entered
+    /// for it.
     fn launch(
         self: &Arc<Self>,
         encoder_id: &str,
+        name: &str,
         login: Option<Login>,
         start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
         start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
@@ -652,6 +674,7 @@ impl Encoders {
             self.retire(encoder_id, replaced);
             run
         });
+        self.problems.start(encoder_id, name, (self.clock)());
         let started = self.start_run(
             &mut running,
             encoder_id,
@@ -660,12 +683,13 @@ impl Encoders {
             start_encoder,
             start_sink,
         );
-        // Not before the start: a restart that showed "stopped" for a moment would have a button
-        // that starts under a press that was meant to stop.
-        if started.is_err()
-            && let Some(run) = replaced_run
-        {
-            self.show_stopped(encoder_id, &run);
+        if started.is_err() {
+            self.problems.forget(encoder_id);
+            // Not before the start: a restart that showed "stopped" for a moment would have a button
+            // that starts under a press that was meant to stop.
+            if let Some(run) = replaced_run {
+                self.show_stopped(encoder_id, &run);
+            }
         }
         started
     }
@@ -739,6 +763,7 @@ impl Encoders {
             run,
             status,
             codec_failure: None,
+            why_stopped: None,
             server,
             entered_password,
         };
@@ -761,7 +786,13 @@ impl Encoders {
     /// Removes the tap of the run it stops, so a start of the same id that comes in between
     /// keeps its own tap. The file of a recording is complete then, unless its disk hangs.
     pub fn stop(&self, encoder_id: &str) {
-        let stopped = self.take(&mut self.lock(), encoder_id);
+        let stopped = {
+            let mut running = self.lock();
+            let stopped = self.take(&mut running, encoder_id);
+            // Also of one that stopped by itself.
+            self.problems.forget(encoder_id);
+            stopped
+        };
         if let Some(stopped) = stopped {
             let files = match &stopped.sink {
                 Sink::Files(files) => vec![Arc::clone(files)],
@@ -793,13 +824,15 @@ impl Encoders {
             let mut running = self.lock();
             refuse_starts(&mut running);
             let encoder_ids: Vec<_> = running.encoders.keys().cloned().collect();
-            encoder_ids
+            let stopped = encoder_ids
                 .into_iter()
                 .filter_map(|encoder_id| {
                     let encoder = self.take(&mut running, &encoder_id)?;
                     Some((encoder_id, encoder))
                 })
-                .collect()
+                .collect();
+            self.problems.forget_all();
+            stopped
         };
         // All of them end at the same time, so the slow ones don't add up.
         for (_, encoder) in &stopped {
@@ -888,6 +921,7 @@ impl Encoders {
             ..run.status.clone()
         };
         self.publish_status(encoder_id, &run.shown_status(), &stopped);
+        self.problems.forget(encoder_id);
     }
 
     fn report_on_air(&self, encoder_id: &str, run: u64, on_air: bool) {
@@ -900,15 +934,24 @@ impl Encoders {
         }
     }
 
-    fn report(&self, encoder_id: &str, run: u64, update: impl FnOnce(&mut CurrentRun)) {
+    /// Each running encoder gets here at least twice a second, with its counts. That is also when the
+    /// time that it has a problem is looked at. Returns whether `run` is the current one.
+    fn report(&self, encoder_id: &str, run: u64, update: impl FnOnce(&mut CurrentRun)) -> bool {
         let mut runs = lock(&self.runs);
-        if let Some(current) = runs.get_mut(encoder_id)
-            && current.run == run
-        {
-            let previous = current.shown_status();
-            update(current);
-            self.publish_status(encoder_id, &previous, &current.shown_status());
-        }
+        let Some(current) = runs
+            .get_mut(encoder_id)
+            .filter(|current| current.run == run)
+        else {
+            return false;
+        };
+        let previous = current.shown_status();
+        update(current);
+        let shown = current.shown_status();
+        self.publish_status(encoder_id, &previous, &shown);
+        let why_stopped = current.why_stopped.as_ref();
+        self.problems
+            .see(encoder_id, shown.state, why_stopped, (self.clock)());
+        true
     }
 
     /// Publishes the fields that differ from `previous`. A field that didn't change would make a
@@ -1248,6 +1291,7 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::{Store, StoreMessage, Subscription};
+    use streamline_core::toasts;
     use streamline_encode::Setbacks;
     use streamline_test_ffmpeg::Fake;
 
@@ -1358,7 +1402,7 @@ mod tests {
         (port, received)
     }
 
-    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    pub(super) fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -1366,15 +1410,19 @@ mod tests {
         }
     }
 
-    /// The next messages that are not the meters of the deck, which the engine publishes on its own.
+    /// The next messages that are not the meters of the deck, which the engine publishes on its own, or
+    /// the toasts.
     async fn encoder_messages(subscription: &Subscription) -> Vec<StoreMessage> {
         loop {
             let messages: Vec<StoreMessage> = subscription
                 .messages()
                 .await
                 .into_iter()
-                .filter(|message| {
-                    !matches!(message, StoreMessage::Patch { interface, .. } if interface == "streamline:meters@1")
+                .filter(|message| match message {
+                    StoreMessage::Patch { interface, .. } => {
+                        !["streamline:meters@1", toasts::INTERFACE].contains(&interface.as_str())
+                    }
+                    _ => true,
                 })
                 .collect();
             if !messages.is_empty() {
@@ -2456,6 +2504,7 @@ mod tests {
 
         let failed = host.encoders.launch(
             "main",
+            "Main",
             None,
             |_| Err(io::Error::other("no thread")),
             |_, _, _| unreachable!("there is no encoder"),

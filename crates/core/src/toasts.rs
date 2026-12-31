@@ -2,7 +2,7 @@
 //! state on the `streamline:toasts@1` store interface, so a webview that subscribes late, or
 //! reloads, still shows them. The webview closes a toast when its countdown ends or the user
 //! dismisses it or clicks its action. The countdown follows from the kind of the toast, so no
-//! caller sets it.
+//! caller sets it. A toast for a problem that lasts has none.
 //!
 //! A toast carries a Paraglide message key and its params, never display text: the webview
 //! resolves the key in the user's language, and so does the action label's key.
@@ -23,7 +23,8 @@ pub const INTERFACE: &str = "streamline:toasts@1";
 pub const INSTANCE: &str = "host";
 const FIELD: &str = "open";
 
-/// Toasts kept open at most. Raising one more drops the oldest.
+/// Toasts kept open at most. Raising one more drops the oldest, but one for a problem that lasts only
+/// when they all are.
 pub const MAX_OPEN: usize = 20;
 
 /// Information and success toasts count down from this.
@@ -124,6 +125,12 @@ pub struct OpenToast {
     pub action_key: Option<String>,
 }
 
+impl OpenToast {
+    fn is_lasting(&self) -> bool {
+        self.countdown_ms.is_none() && self.action_key.is_none()
+    }
+}
+
 pub struct Toasts {
     store: Arc<Store>,
     inner: Mutex<ToastsInner>,
@@ -151,7 +158,14 @@ impl Toasts {
     }
 
     pub fn raise(&self, toast: Toast) -> ToastId {
-        self.open(toast, None, None)
+        let countdown_ms = toast.kind.countdown_ms();
+        self.open(toast, Some(countdown_ms), None, None)
+    }
+
+    /// For a problem that lasts: the toast stays until the user closes it, or until the caller does
+    /// because the problem is over.
+    pub fn raise_lasting(&self, toast: Toast) -> ToastId {
+        self.open(toast, None, None, None)
     }
 
     /// Shows a button on the toast, labelled by the Paraglide message `action_key`.
@@ -161,7 +175,7 @@ impl Toasts {
         action_key: impl Into<String>,
     ) -> (ToastId, ToastAction) {
         let (outcome_sender, outcome) = oneshot::channel();
-        let toast_id = self.open(toast, Some(action_key.into()), Some(outcome_sender));
+        let toast_id = self.open(toast, None, Some(action_key.into()), Some(outcome_sender));
         (toast_id, outcome)
     }
 
@@ -186,6 +200,7 @@ impl Toasts {
     fn open(
         &self,
         toast: Toast,
+        countdown_ms: Option<u32>,
         action_key: Option<String>,
         outcome: Option<oneshot::Sender<ToastOutcome>>,
     ) -> ToastId {
@@ -197,14 +212,15 @@ impl Toasts {
             kind: toast.kind,
             message_key: toast.message_key,
             params: toast.params,
-            countdown_ms: action_key.is_none().then(|| toast.kind.countdown_ms()),
+            countdown_ms,
             action_key,
         });
         if let Some(outcome) = outcome {
             inner.actions.insert(toast_id, outcome);
         }
         while inner.open.len() > MAX_OPEN {
-            if let Some(dropped) = inner.open.pop_front()
+            let oldest = inner.open.iter().position(|open| !open.is_lasting());
+            if let Some(dropped) = inner.open.remove(oldest.unwrap_or_default())
                 && let Some(outcome) = inner.actions.remove(&dropped.id)
             {
                 let _ = outcome.send(ToastOutcome::Evicted);
@@ -336,6 +352,49 @@ mod tests {
             .map(|toast| toast.countdown_ms)
             .collect();
         assert_eq!(countdowns, [None, None, None, None]);
+    }
+
+    #[test]
+    fn a_toast_for_a_problem_that_lasts_has_no_countdown_and_no_action() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+
+        let toast_id = toasts.raise_lasting(Toast::error("encoder_stopped"));
+
+        let open = open_in(&subscription, &mut mirror);
+        assert_eq!(open[0].countdown_ms, None);
+        assert_eq!(open[0].action_key, None);
+        assert!(toasts.close(toast_id, false));
+        assert_eq!(open_in(&subscription, &mut mirror), []);
+    }
+
+    #[test]
+    fn newer_toasts_do_not_push_out_one_for_a_problem_that_lasts() {
+        let (store, toasts) = toasts();
+        let lasting_id = toasts.raise_lasting(Toast::error("encoder_stopped"));
+        let first_id = toasts.raise(Toast::info("first"));
+        for _ in 0..MAX_OPEN - 1 {
+            toasts.raise(Toast::info("filler"));
+        }
+
+        let (subscription, mut mirror) = mirrored(&store);
+        let open = open_in(&subscription, &mut mirror);
+        assert_eq!(open.len(), MAX_OPEN);
+        assert_eq!(open[0].id, lasting_id);
+        assert!(open.iter().all(|toast| toast.id != first_id));
+    }
+
+    #[test]
+    fn the_oldest_toast_goes_when_too_many_are_for_problems_that_last() {
+        let (store, toasts) = toasts();
+        let raised: Vec<_> = (0..=MAX_OPEN)
+            .map(|_| toasts.raise_lasting(Toast::error("encoder_stopped")))
+            .collect();
+
+        let (subscription, mut mirror) = mirrored(&store);
+        let open = open_in(&subscription, &mut mirror);
+        let open: Vec<_> = open.iter().map(|toast| toast.id).collect();
+        assert_eq!(open, raised[1..]);
     }
 
     #[test]

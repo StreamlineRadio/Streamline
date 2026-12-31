@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -111,6 +111,8 @@ pub struct Host {
     pub runtime: Runtime,
     pub db_writer: Arc<Writer>,
     pub db_path: PathBuf,
+    /// How far the clock of the encoders is ahead.
+    clock_ahead: Arc<Mutex<Duration>>,
     /// The port of a server that takes every source, for the starts of one test on the same server.
     pub port: u16,
     sources: mpsc::Receiver<Source>,
@@ -166,8 +168,11 @@ fn new_host(with_engine: bool, keychain: Box<dyn Keychain>, aac_program: AacProg
         Arc::clone(&store),
         runtime.handle().clone(),
     );
+    let clock_ahead = Arc::<Mutex<Duration>>::default();
+    let ahead = Arc::clone(&clock_ahead);
     let encoders = encoders
         .with_titles(titles_receiver)
+        .with_clock(Box::new(move || Instant::now() + *ahead.lock().unwrap()))
         .with_aac_program(aac_program);
     let encoders = Arc::new(encoders);
     let (port, sources) = fake_icecast_for(usize::MAX, "HTTP/1.1 100 Continue");
@@ -181,6 +186,7 @@ fn new_host(with_engine: bool, keychain: Box<dyn Keychain>, aac_program: AacProg
         runtime,
         db_writer,
         db_path,
+        clock_ahead,
         port,
         sources,
         connected: RefCell::default(),
@@ -220,6 +226,11 @@ impl Host {
             streamline_db::secrets::set(conn, &password_ref("main"), &in_keychain, 0)
         });
         recorded.unwrap().blocking_recv().unwrap().unwrap();
+    }
+
+    /// Has the encoders think that this much more time went by.
+    pub fn let_time_pass(&self, duration: Duration) {
+        *self.clock_ahead.lock().unwrap() += duration;
     }
 
     /// Whether a start of the encoder `main` on this port finds a password.
@@ -329,6 +340,7 @@ pub fn entered(port: u16, password: &str, remember: bool) -> EnteredPassword {
 pub fn config(port: u16, mount: &str) -> StreamConfig {
     StreamConfig {
         encoder_id: "main".to_owned(),
+        name: String::new(),
         format: StreamFormat::Mp3,
         bitrate_kbps: 128,
         sample_rate: 44_100,
@@ -395,7 +407,7 @@ fn fake_icecast_for(count: usize, status_line: &'static str) -> (u16, mpsc::Rece
 }
 
 /// None when the source hangs up before its request head is complete.
-fn take_source(connection: TcpStream, status_line: &str) -> Option<Source> {
+pub(crate) fn take_source(connection: TcpStream, status_line: &str) -> Option<Source> {
     // Set while the connection is open: macOS refuses it on one the peer has closed.
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))

@@ -772,6 +772,13 @@ mod tests {
         }
     }
 
+    /// The frames that a song still plays on its way down to a pause.
+    const PAUSE_FRAMES: usize = 239;
+
+    fn ramp_down_gain(index: usize) -> f32 {
+        239_usize.saturating_sub(index) as f32 / 240.0
+    }
+
     fn assert_samples(actual: &[f32], expected: impl Fn(usize) -> f32) {
         for (frame, sample) in actual.iter().enumerate() {
             assert_eq!(*sample, expected(frame), "frame {frame}");
@@ -832,8 +839,38 @@ mod tests {
         show.players[0].pause();
         show.play_at(0, 3 * BLOCK + 300);
         let [left, _] = show.render(3);
-        assert_samples(&left, silence_then_goes_on(300, 3 * BLOCK));
+        assert_close(&left[..PAUSE_FRAMES], |frame| {
+            ramp_sample(3 * BLOCK + frame as u64) * ramp_down_gain(frame)
+        });
+        assert_samples(
+            &left[PAUSE_FRAMES..],
+            silence_then_goes_on(300 - PAUSE_FRAMES, 3 * BLOCK + PAUSE_FRAMES as u64),
+        );
         assert_eq!(show.late_events(), 0);
+    }
+
+    #[test]
+    fn a_start_in_the_block_of_a_pause_waits_for_the_end_of_the_ramp() {
+        let directory = tempfile::tempdir().unwrap();
+        for first_frame in [0, 100, 250] {
+            let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+            show.players[0].play();
+            show.render(1);
+
+            show.players[0].pause();
+            show.play_at(0, BLOCK + first_frame);
+            let [left, _] = show.render(3);
+
+            assert_close(&left[..BLOCK_FRAMES], |frame| {
+                ramp_sample(BLOCK + frame as u64) * ramp_down_gain(frame)
+            });
+            assert_samples(
+                &left[BLOCK_FRAMES..],
+                silence_then_goes_on(0, BLOCK + PAUSE_FRAMES as u64),
+            );
+            assert!(show.players[0].is_playing());
+            assert_eq!(show.late_events(), 1);
+        }
     }
 
     #[test]
@@ -884,11 +921,14 @@ mod tests {
         show.render(1);
 
         show.players[0].pause();
-        assert_samples(&show.render(1)[0], |_| 0.0);
+        // It played 10 frames, and 56 after the start.
+        assert_close(&show.render(1)[0], |frame| {
+            ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
+        });
         show.players[0].play();
 
-        // It played 10 frames, and 56 after the start.
-        assert_samples(&show.render(2)[0], silence_then_goes_on(0, 66));
+        let resting = 66 + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, resting));
     }
 
     #[test]
@@ -1098,9 +1138,14 @@ mod tests {
         show.stop_at(0, 2 * BLOCK, 2_000);
         show.render(1);
         show.players[0].pause();
-        assert_samples(&show.render(1)[0], |_| 0.0);
+        let paused_at = 3 * BLOCK - 300;
+        assert_close(&show.render(1)[0], |frame| {
+            let fade_gain = fade_gain(BLOCK_FRAMES + frame, 2_000);
+            ramp_sample(paused_at + frame as u64) * fade_gain * ramp_down_gain(frame)
+        });
         show.players[0].play();
-        assert_samples(&show.render(2)[0], silence_then_goes_on(0, 3 * BLOCK - 300));
+        let resting = paused_at + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, resting));
         assert_eq!(show.players[0].faded(), 0);
     }
 
@@ -1380,8 +1425,7 @@ mod tests {
             }
             let [ramp_down, _] = show.render(1);
             assert_close(&ramp_down, |frame| {
-                ramp_sample(4 * BLOCK + frame as u64) * (239_usize.saturating_sub(frame)) as f32
-                    / 240.0
+                ramp_sample(4 * BLOCK + frame as u64) * ramp_down_gain(frame)
             });
             if !is_planned {
                 show.players[0].play();

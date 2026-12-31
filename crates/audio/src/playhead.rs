@@ -345,7 +345,8 @@ mod tests {
             rig.playhead.reading(),
             PlayheadReading {
                 playing: false,
-                frames: 18 * BLOCK_FRAMES as u64
+                // The 239 frames of the ramp too.
+                frames: 18 * BLOCK_FRAMES as u64 + 239
             }
         );
     }
@@ -513,7 +514,7 @@ mod tests {
         rig.render(2);
         publish(&[]);
         let resting = published_position(&subscription).unwrap();
-        assert!((resting - 4_608.0 / 48_000.0).abs() < 1e-9, "{resting}");
+        assert!((resting - 4_847.0 / 48_000.0).abs() < 1e-9, "{resting}");
 
         publish(&[]);
         publish(&[]);

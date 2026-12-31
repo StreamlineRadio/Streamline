@@ -14,4 +14,17 @@ describe('app.css', () => {
 	it('turns selection on in text fields', () => {
 		expect(appCss).toMatch(/input,\s*textarea,\s*\[contenteditable\]\s*\{[^}]*select-text/);
 	});
+
+	// The large forbidden sign is too loud: a control that is off has no-drop, in the app's own
+	// components as in the ones plugins get.
+	it('has no control left with the not-allowed cursor', () => {
+		const components = import.meta.glob<string>(
+			['./**/*.svelte', '../../../../{modules/*,sdk/js/components}/src/**/*.svelte'],
+			{ query: '?raw', import: 'default', eager: true }
+		);
+		const sources = Object.entries({ ...components, 'app.css': appCss });
+
+		expect(sources.length).toBeGreaterThan(20);
+		expect(sources.filter(([, source]) => source.includes('not-allowed'))).toEqual([]);
+	});
 });

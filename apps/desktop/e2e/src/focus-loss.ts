@@ -1,12 +1,12 @@
 import type { RunningApp } from './app.ts';
 
 /**
- * A window that loses the focus closes its open menu, and a field in it saves what is typed so far.
- * Apps of test files that run alongside take the focus whenever they open, so a page that holds a
- * menu open or types in a test would lose it by chance. This drops the blur events of the system,
- * for the window itself and for the element with the focus. That element stays the active one then,
- * and it doesn't when the focus goes elsewhere in the page. Those blur events still pass, and so do
- * the ones the test sends itself. A page that is loaded again needs it again.
+ * A window that loses the focus closes its open menu, and saves what is typed in a field so far.
+ * Apps of test files that run alongside take the focus whenever they open, so a test would lose its
+ * menu, or save half of a text, by chance. This drops the blur events that come from the system: of
+ * the window, and of the element that still has the focus in the page. A blur that the test causes,
+ * with a Tab or a click elsewhere, still passes: by then the element has lost the focus in the page.
+ * So do the ones the test sends itself. A page that is loaded again needs it again.
  */
 export const ignoreFocusLossOfTheSystem = (app: RunningApp) =>
 	app.ui.executeScript(

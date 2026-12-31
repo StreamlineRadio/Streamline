@@ -183,6 +183,7 @@
 						{#if eyebrow}
 							<span
 								class="truncate text-[0.55rem] font-bold tracking-[0.22em] text-primary-500 uppercase"
+								title={eyebrow}
 							>
 								{eyebrow}
 							</span>
@@ -207,6 +208,7 @@
 						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:shrink-0',
 						'[@container_(max-height:20rem)]:group-has-data-scrolls-along/dialog:overflow-visible'
 					]}
+					data-dialog-body
 				>
 					{@render children()}
 				</div>

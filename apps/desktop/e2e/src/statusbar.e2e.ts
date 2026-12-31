@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { startApp, type RunningApp } from './app.ts';
+import { startApp, twoFreePorts, type RunningApp } from './app.ts';
 import {
 	crowded,
 	moved,
@@ -14,6 +14,13 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 /** The width and height of the warning slot, `size-4`. */
 const WARNING_SLOT_PX = 16;
+/**
+ * The bar reads the encoders in the store at least twice for each start and stop. WebKitGTK 2.52
+ * stops calling the iterator of a set that is spread after some hundreds of times.
+ */
+const ENCODER_STARTS = 600;
+/** One script has to be done within the script timeout of the driver. */
+const STARTS_PER_SCRIPT = 100;
 
 describe('the status bar of the real app', () => {
 	let app: RunningApp;
@@ -107,6 +114,96 @@ describe('the status bar of the real app', () => {
 
 		assert.deepEqual(moved(before, after), []);
 	});
+});
+
+describe('the encoder count in the status bar of the real app', () => {
+	let app: RunningApp;
+
+	const invoke = (command: string, args: object) => app.inspect.call('rpc', { command, args });
+
+	before(
+		async () => {
+			app = await startApp({
+				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
+			});
+			await waitUntil(
+				'the menu bar',
+				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
+				SHELL_TIMEOUT_MS
+			);
+			// Nothing listens there, so a started encoder stays active while it keeps trying.
+			const [port] = await twoFreePorts();
+			const server = { host: '127.0.0.1', port, tls: false };
+			for (const encoderId of ['first', 'second']) {
+				await invoke('encoder_save', {
+					encoder: {
+						...server,
+						name: encoderId,
+						encoderId,
+						bitrateKbps: 128,
+						sampleRate: 48_000,
+						channels: 2,
+						mount: '/live',
+						publicListing: false
+					}
+				});
+				await invoke('secret_keep_in_memory', { encoderId, server, password: 'hackme' });
+			}
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		await app?.stop();
+	});
+
+	it(
+		'still counts an encoder after more than a thousand changes',
+		{ timeout: 120_000 },
+		async () => {
+			for (let done = 0; done < ENCODER_STARTS; done += STARTS_PER_SCRIPT) {
+				await app.ui.executeScript(
+					`const [starts, done] = arguments;
+				const invoke = window.__TAURI_INTERNALS__.invoke;
+				const slot = document.querySelector('[data-slot="encoders"]');
+				const shows = (text, start) => new Promise((resolve, reject) => {
+					const matches = () => slot.textContent.trim() === text;
+					if (matches()) return resolve();
+					const observer = new MutationObserver(() => {
+						if (!matches()) return;
+						observer.disconnect();
+						clearTimeout(timer);
+						resolve();
+					});
+					const timer = setTimeout(() => {
+						observer.disconnect();
+						reject(new Error('at start ' + start + ' the bar says "' + slot.textContent.trim() + '", not "' + text + '"'));
+					}, 5000);
+					observer.observe(slot, { subtree: true, childList: true, characterData: true });
+				});
+				return (async () => {
+					for (let start = done; start < done + starts; start++) {
+						await invoke('encoder_start', { encoderId: 'first', entered: null });
+						await shows('1 encoder active', start);
+						await invoke('encoder_stop', { encoderId: 'first' });
+						await shows('0 encoders active', start);
+					}
+					return null;
+				})();`,
+					STARTS_PER_SCRIPT,
+					done
+				);
+			}
+
+			// An encoder that was not in the store yet: the bar has to follow the set to see it.
+			await invoke('encoder_start', { encoderId: 'second', entered: null });
+
+			await waitUntil(
+				'the second encoder in the count',
+				async () => (await slotText(app, 'encoders')) === '1 encoder active'
+			);
+		}
+	);
 });
 
 const NARROW_WINDOW = { width: 800, height: 560 };

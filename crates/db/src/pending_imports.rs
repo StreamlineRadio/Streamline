@@ -1,8 +1,8 @@
 //! The `pending_imports` tables: files and folders that are still being added, so that adding
 //! can go on after a quit.
 //!
-//! One pending import is one add by the user: the paths they picked, and the folder and spot
-//! they land at. Imports wait in the order they were created.
+//! One pending import is one add by the user or a module: the paths they picked, and the folder and
+//! spot they land at. Imports wait in the order they were created, those of the user first.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -32,6 +32,8 @@ pub struct PendingImport {
     pub id: i64,
     /// The folder the items land in. Deleting it deletes the import.
     pub target_folder_id: String,
+    /// A module asked for it, and not the user.
+    pub by_module: bool,
     /// The checkbox "Keep the subfolders as folders".
     pub keep_subfolders: bool,
     /// The last file path that was added.
@@ -84,6 +86,15 @@ pub fn create(
     Ok(id)
 }
 
+/// Saves that a module asked for the import. [`create`] saves it as one of the user.
+pub fn mark_by_module(conn: &Connection, id: i64) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE pending_imports SET by_module = 1 WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// The import with this id, if any.
 pub fn get(conn: &Connection, id: i64) -> Result<Option<PendingImport>, Error> {
     let import = conn
@@ -96,10 +107,10 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<PendingImport>, Error> {
     import.map(|import| with_paths(conn, import)).transpose()
 }
 
-/// Every import, the oldest first.
+/// Every import in the order they wait: those of the user first, and then the oldest first.
 pub fn list(conn: &Connection) -> Result<Vec<PendingImport>, Error> {
     let imports: Vec<PendingImport> = conn
-        .prepare("SELECT * FROM pending_imports ORDER BY id")?
+        .prepare("SELECT * FROM pending_imports ORDER BY by_module, id")?
         .query_map([], from_row)?
         .collect::<Result<_, _>>()?;
     imports
@@ -314,6 +325,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<PendingImport> {
     Ok(PendingImport {
         id: row.get("id")?,
         target_folder_id: row.get("target_folder_id")?,
+        by_module: row.get("by_module")?,
         keep_subfolders: row.get("keep_subfolders")?,
         done_through: row.get("done_through")?,
         before_entry_id: row.get("before_entry_id")?,
@@ -409,6 +421,7 @@ mod tests {
             Some(PendingImport {
                 id,
                 target_folder_id: "pop".to_string(),
+                by_module: false,
                 keep_subfolders: true,
                 done_through: None,
                 before_entry_id: Some(entries[0]),
@@ -420,19 +433,30 @@ mod tests {
     }
 
     #[test]
-    fn imports_are_listed_oldest_first() {
+    fn imports_of_the_user_are_listed_before_those_of_modules_and_both_oldest_first() {
         let (_dir, conn) = test_db();
         assert_eq!(list(&conn).unwrap(), []);
 
-        let first = create(&conn, ALL_MEDIA, false, None, &[picked("/a", None)]).unwrap();
-        let second = create(&conn, ALL_MEDIA, false, None, &[picked("/b", None)]).unwrap();
+        let [first, second, third, fourth] =
+            [(); 4].map(|()| create(&conn, ALL_MEDIA, false, None, &[]).unwrap());
+        for id in [first, third] {
+            mark_by_module(&conn, id).unwrap();
+        }
 
-        let ids: Vec<i64> = list(&conn)
+        let listed: Vec<(i64, bool)> = list(&conn)
             .unwrap()
             .iter()
-            .map(|import| import.id)
+            .map(|import| (import.id, import.by_module))
             .collect();
-        assert_eq!(ids, [first, second]);
+        assert_eq!(
+            listed,
+            [
+                (second, false),
+                (fourth, false),
+                (first, true),
+                (third, true)
+            ]
+        );
     }
 
     #[test]

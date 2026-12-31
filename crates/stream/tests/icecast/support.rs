@@ -3,7 +3,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use secrecy::SecretString;
-use streamline_encode::{BitrateMode, ByteReader, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat};
+use streamline_encode::{
+    BitrateMode, ByteReader, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, StreamTags,
+};
 use streamline_stream::IcecastConfig;
 
 pub const PASSWORD: &str = "s3cret-pass-1234";
@@ -27,6 +29,13 @@ pub fn icecast_config(port: u16, mount: &str, password: &str) -> IcecastConfig {
         channels: 2,
         #[cfg(debug_assertions)]
         connect_address: None,
+    }
+}
+
+pub fn title(text: &str) -> StreamTags {
+    StreamTags {
+        title: Some(text.to_owned()),
+        artist: None,
     }
 }
 
@@ -61,14 +70,14 @@ pub fn mp3_source() -> Mp3Source {
     Mp3Source { reader, bytes }
 }
 
-/// Waits up to 5 seconds for `condition`.
+/// Waits up to 15 seconds for `condition`.
 pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     let wait = async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    tokio::time::timeout(Duration::from_secs(15), wait)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }

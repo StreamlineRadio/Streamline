@@ -24,7 +24,7 @@ export type DeckState = {
 	startFailed: boolean;
 };
 
-export type LoadFailed = { reason: string; file: string };
+export type LoadFailed = { reason: string; file: string; byModule: boolean };
 
 type Fields = Record<string, unknown>;
 
@@ -60,6 +60,7 @@ export function readLoadFailed(payload: unknown): LoadFailed {
 	const fields = isFields(payload) ? payload : {};
 	return {
 		reason: typeof fields.reason === 'string' ? fields.reason : 'unknown',
-		file: typeof fields.file === 'string' ? fields.file : ''
+		file: typeof fields.file === 'string' ? fields.file : '',
+		byModule: fields.byModule === true
 	};
 }

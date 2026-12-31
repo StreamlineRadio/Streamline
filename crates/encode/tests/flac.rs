@@ -560,7 +560,7 @@ fn a_sink_that_starts_over_gets_the_header_again_and_no_final_one() {
     reader.pop().unwrap();
     reader.pop().unwrap();
 
-    reader.start_over(usize::MAX);
+    reader.start_over(Duration::MAX);
     let second = read_all(&mut reader);
 
     let rest = &pcm[2 * 2 * BLOCK_FRAMES..];

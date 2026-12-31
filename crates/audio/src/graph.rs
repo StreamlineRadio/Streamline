@@ -24,13 +24,26 @@ pub trait Node: Send {
         1
     }
 
+    /// Whether the input is a sidechain: the node only listens to it, and nothing of it is in the
+    /// output.
+    fn is_sidechain(&self, _input: usize) -> bool {
+        false
+    }
+
     /// `inputs` has a block for each input: the sum of every edge into it, or silence when there
     /// are none.
     fn process(&mut self, inputs: &[Block], output: &mut Block);
 
-    /// Like `process`, for a node that the scheduler has events for. `events` has the ones of every
-    /// node that are due in this block, in the order they run in.
-    fn process_events(&mut self, _events: &[DueEvent], inputs: &[Block], output: &mut Block) {
+    /// Like `process`, for a node that needs the engine frame that the block starts at, or that the
+    /// scheduler has events for. `events` has the ones of every node that are due in this block, in
+    /// the order they run in.
+    fn process_events(
+        &mut self,
+        _first_frame: u64,
+        _events: &[DueEvent],
+        inputs: &[Block],
+        output: &mut Block,
+    ) {
         self.process(inputs, output);
     }
 }
@@ -43,6 +56,8 @@ pub enum GraphError {
     Cycle,
     /// An edge goes to an input past the last one of its node.
     UnknownInput,
+    /// A sidechain edge goes to an input for sound, or an edge with sound goes to a sidechain.
+    SidechainMismatch,
     RepeatedTapHandle,
     /// Two nodes have the same stable id, or a node has `MASTER_NODE`: the output node's level
     /// is already `MASTER_NODE`.
@@ -56,6 +71,7 @@ struct Edge {
     to: usize,
     /// Which input of `to`.
     input: usize,
+    is_sidechain: bool,
 }
 
 #[derive(Default)]
@@ -99,6 +115,19 @@ impl GraphBuilder {
             from: from.0,
             to: to.0,
             input,
+            is_sidechain: false,
+        });
+    }
+
+    /// Connects `from` to an input of `to` that only listens to it: see `Node::is_sidechain`. In
+    /// the render order and in the check for cycles it counts as every other edge, so `to` hears
+    /// the block that is rendered now.
+    pub fn connect_sidechain(&mut self, from: NodeId, to: NodeId, input: usize) {
+        self.edges.push(Edge {
+            from: from.0,
+            to: to.0,
+            input,
+            is_sidechain: true,
         });
     }
 
@@ -113,8 +142,12 @@ impl GraphBuilder {
         let node_count = self.nodes.len();
         let mut incoming_edges = vec![0usize; node_count];
         for edge in &self.edges {
-            if edge.input >= self.nodes[edge.to].input_count() {
+            let target = &self.nodes[edge.to];
+            if edge.input >= target.input_count() {
                 return Err(GraphError::UnknownInput);
+            }
+            if edge.is_sidechain != target.is_sidechain(edge.input) {
+                return Err(GraphError::SidechainMismatch);
             }
             incoming_edges[edge.to] += 1;
         }
@@ -241,12 +274,13 @@ struct TapPoint {
 }
 
 impl Graph {
-    /// Renders a block in which nothing is scheduled. `Timeline::render` renders one on a timeline.
+    /// Renders a block at engine frame 0, in which nothing is scheduled. `Timeline::render` renders one
+    /// on a timeline.
     pub fn render(&mut self) {
-        self.render_with(&[]);
+        self.render_with(0, &[]);
     }
 
-    pub(crate) fn render_with(&mut self, events: &[DueEvent]) {
+    pub(crate) fn render_with(&mut self, first_frame: u64, events: &[DueEvent]) {
         for index in 0..self.nodes.len() {
             let inputs = &mut self.inputs[..self.nodes[index].input_count()];
             inputs.fill(SILENCE);
@@ -262,7 +296,7 @@ impl Graph {
                     }
                 }
             }
-            self.nodes[index].process_events(events, inputs, &mut self.outputs[index]);
+            self.nodes[index].process_events(first_frame, events, inputs, &mut self.outputs[index]);
         }
         for (entry, &source) in self.levels.iter_mut().zip(&self.level_sources) {
             entry.level = BlockLevel::of(&self.outputs[source]);
@@ -537,6 +571,10 @@ mod tests {
             2
         }
 
+        fn is_sidechain(&self, input: usize) -> bool {
+            input == Self::DETECTED
+        }
+
         fn process(&mut self, inputs: &[Block], output: &mut Block) {
             let [dry, detected] = inputs else {
                 unreachable!("the graph gives one block per input");
@@ -558,7 +596,7 @@ mod tests {
         let half = builder.add(Constant(0.5));
         builder.connect(quarter, output_node);
         builder.connect(half, output_node);
-        builder.connect_to_input(quarter, output_node, TwoInputs::DETECTED);
+        builder.connect_sidechain(quarter, output_node, TwoInputs::DETECTED);
 
         let block = rendered(builder.compile(output_node).unwrap());
 
@@ -571,7 +609,7 @@ mod tests {
         let output_node = builder.add(TwoInputs);
         let before = builder.add(TwoInputs);
         let source = builder.add(Constant(0.5));
-        builder.connect_to_input(source, before, TwoInputs::DETECTED);
+        builder.connect_sidechain(source, before, TwoInputs::DETECTED);
         builder.connect(before, output_node);
 
         let block = rendered(builder.compile(output_node).unwrap());
@@ -593,14 +631,38 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_through_a_second_input_is_rejected() {
+    fn a_sidechain_edge_that_makes_a_cycle_is_rejected() {
         let mut builder = GraphBuilder::new();
         let first = builder.add(Gain(1.0));
         let second = builder.add(TwoInputs);
         builder.connect(second, first);
-        builder.connect_to_input(first, second, TwoInputs::DETECTED);
+        builder.connect_sidechain(first, second, TwoInputs::DETECTED);
 
         assert_eq!(builder.compile(second).err(), Some(GraphError::Cycle));
+    }
+
+    #[test]
+    fn a_sidechain_edge_only_goes_to_a_sidechain_and_an_edge_with_sound_never_does() {
+        let compiled = |connect: fn(&mut GraphBuilder, NodeId, NodeId)| {
+            let mut builder = GraphBuilder::new();
+            let output_node = builder.add(TwoInputs);
+            let source = builder.add(Constant(0.5));
+            connect(&mut builder, source, output_node);
+            builder.compile(output_node).err()
+        };
+
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_sidechain(from, to, 0)),
+            Some(GraphError::SidechainMismatch)
+        );
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_to_input(from, to, TwoInputs::DETECTED)),
+            Some(GraphError::SidechainMismatch)
+        );
+        assert_eq!(
+            compiled(|builder, from, to| builder.connect_sidechain(from, to, 2)),
+            Some(GraphError::UnknownInput)
+        );
     }
 
     #[test]

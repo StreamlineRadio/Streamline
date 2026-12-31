@@ -99,6 +99,15 @@ pub fn remove(conn: &Connection, module_id: &str, key: &str) -> Result<(), Error
     Ok(())
 }
 
+/// Forgets all that this module keeps.
+pub fn remove_all(conn: &Connection, module_id: &str) -> Result<(), Error> {
+    conn.execute(
+        "DELETE FROM module_storage WHERE module_id = ?1",
+        [module_id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +133,19 @@ mod tests {
 
         assert_eq!(get(&conn, MODULE, "volume").unwrap(), None);
         assert_eq!(keys(&conn, MODULE).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_module_can_be_forgotten_with_all_its_keys_and_no_other() {
+        let (_dir, conn) = test_db();
+        for (module_id, key) in [(MODULE, "volume"), (MODULE, "speed"), (OTHER, "volume")] {
+            set(&conn, module_id, key, b"1").unwrap();
+        }
+
+        remove_all(&conn, MODULE).unwrap();
+
+        assert_eq!(keys(&conn, MODULE).unwrap(), Vec::<String>::new());
+        assert_eq!(keys(&conn, OTHER).unwrap(), ["volume"]);
     }
 
     #[test]

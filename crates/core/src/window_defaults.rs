@@ -88,6 +88,11 @@ impl WindowDefaults {
     }
 }
 
+/// Forgets the defaults of a module. For the thread that writes.
+pub fn forget(conn: &Connection, module_id: &str) -> Result<(), streamline_db::Error> {
+    streamline_db::settings::remove(conn, &format!("{KEY_PREFIX}{module_id}"))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

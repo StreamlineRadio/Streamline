@@ -48,13 +48,13 @@ impl OpusCodec {
     /// An encoder for PCM in `format`, which has to be 48 kHz, mono or stereo. Takes 6 to 510 kbps.
     pub fn new(bitrate_kbps: u32, format: PcmFormat, tags: StreamTags) -> Result<Self, CodecError> {
         if format.sample_rate != SAMPLE_RATE {
-            return Err(CodecError(format!(
+            return Err(CodecError::Failed(format!(
                 "Opus is encoded at {SAMPLE_RATE} Hz, not at {} Hz",
                 format.sample_rate
             )));
         }
         if !OPUS_KBPS.contains(&bitrate_kbps) {
-            return Err(CodecError(format!(
+            return Err(CodecError::Failed(format!(
                 "{bitrate_kbps} kbps is not an Opus bitrate"
             )));
         }
@@ -62,7 +62,9 @@ impl OpusCodec {
             1 => Channels::Mono,
             2 => Channels::Stereo,
             channels => {
-                return Err(CodecError(format!("{channels} channels, use 1 or 2")));
+                return Err(CodecError::Failed(format!(
+                    "{channels} channels, use 1 or 2"
+                )));
             }
         };
         let mut encoder = opusic_c::Encoder::new(channels, SampleRate::Hz48000, Application::Audio)
@@ -215,7 +217,8 @@ impl LogicalStream {
             headers: Arc::default(),
             pages: PacketWriter::new(Vec::new()),
             // Every logical stream of a chain needs another one.
-            serial: getrandom::u32().map_err(|err| CodecError(format!("no serial: {err}")))?,
+            serial: getrandom::u32()
+                .map_err(|err| CodecError::Failed(format!("no serial: {err}")))?,
             granule: 0,
             packets_in_page: 0,
         };
@@ -258,7 +261,7 @@ impl LogicalStream {
     ) -> Result<(), CodecError> {
         self.pages
             .write_packet(packet, self.serial, info, granule)
-            .map_err(|err| CodecError(format!("Ogg: {err}")))?;
+            .map_err(|err| CodecError::Failed(format!("Ogg: {err}")))?;
         out.append(self.pages.inner_mut());
         Ok(())
     }
@@ -291,5 +294,5 @@ fn comment_header(tags: &StreamTags) -> Vec<u8> {
 }
 
 fn opus_error(err: ErrorCode) -> CodecError {
-    CodecError(format!("libopus: {}", err.message()))
+    CodecError::Failed(format!("libopus: {}", err.message()))
 }

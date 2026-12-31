@@ -21,3 +21,38 @@ services:
       interval: 1s
       timeout: 2s
       retries: 30
+
+  # The Shoutcast DNAS, a free but closed-source server. The image is five years old and will not
+  # change any more, so it is pinned and gets nothing but its config file and two ports.
+  shoutcast:
+    image: vimagick/shoutcast@sha256:0051189de63cc99f68f4aee9d6857313f9d825a14fd3e8553f533029cfe31a03
+    platform: linux/amd64
+    command: ['./sc_serv', '/etc/sc_serv.conf']
+    user: '65534:65534'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    mem_limit: 256m
+    pids_limit: 128
+    networks: [no-internet]
+    configs:
+      - source: shoutcast
+        target: /etc/sc_serv.conf
+    ports:
+      - '127.0.0.1:${SHOUTCAST_PORT:?run pnpm test-servers:up}:9000'
+      - '127.0.0.1:${SHOUTCAST_SOURCE_PORT:?run pnpm test-servers:up}:9001'
+    healthcheck:
+      test: ['CMD', 'bash', '-c', '</dev/tcp/127.0.0.1/9000 && </dev/tcp/127.0.0.1/9001']
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+configs:
+  shoutcast:
+    file: ./shoutcast.conf
+
+networks:
+  # Its packages keep an address that only exists on this machine, so nothing answers them.
+  no-internet:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: 'false'

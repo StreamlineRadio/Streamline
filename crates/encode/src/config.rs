@@ -8,6 +8,7 @@ use serde::Serialize;
 use specta::Type;
 use streamline_db::encoder_configs::EncoderConfig;
 
+use crate::aac::aac_kbps;
 use crate::opus::OPUS_KBPS;
 
 /// The config field a [`ConfigError`] belongs to. It serializes as the field's camel case name.
@@ -86,9 +87,6 @@ const SAMPLE_RATES: [u32; 4] = [22_050, 32_000, 44_100, 48_000];
 const MP3_KBPS_MPEG_1: [u32; 13] = [32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 /// The MPEG-2 bitrates at 22.05 kHz that the builder has a setting for. Same gap: no 56 or 144.
 const MP3_KBPS_MPEG_2: [u32; 12] = [8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128, 160];
-/// A placeholder for AAC until its encoder exists. ENC-06 replaces it with the codec's real limits
-/// and a drift test like the ones for the other formats.
-const AAC_KBPS: RangeInclusive<u32> = 8..=512;
 
 /// What libvorbis has a mode for. `None` for a sample rate or a channel count we don't offer.
 fn vorbis_kbps(sample_rate: u32, channels: u16) -> Option<RangeInclusive<u32>> {
@@ -146,8 +144,8 @@ impl Format {
         match self {
             Self::Mp3 if sample_rate <= 24_000 => MP3_KBPS_MPEG_2.contains(&kbps),
             Self::Mp3 => MP3_KBPS_MPEG_1.contains(&kbps),
-            Self::Aac => AAC_KBPS.contains(&kbps),
             // Refused channels are an error of their own.
+            Self::Aac => aac_kbps(sample_rate, channels).is_none_or(|range| range.contains(&kbps)),
             Self::OggVorbis => {
                 vorbis_kbps(sample_rate, channels).is_none_or(|range| range.contains(&kbps))
             }
@@ -286,7 +284,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{BitrateMode, FlacCodec, Mp3Codec, OpusCodec, PcmFormat, StreamTags, VorbisCodec};
+    use crate::{
+        AacCodec, AacProgram, BitrateMode, FlacCodec, Mp3Codec, OpusCodec, PcmFormat, StreamTags,
+        VorbisCodec,
+    };
 
     /// The Icecast config the Electron manager tests start encoders with.
     fn icecast() -> EncoderConfig {
@@ -643,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_channel_count_does_not_also_refuse_a_vorbis_bitrate() {
+    fn a_refused_channel_count_does_not_also_refuse_the_bitrate() {
         let encoder_config = EncoderConfig {
             format: "ogg-vorbis".to_string(),
             channels: 6,
@@ -655,28 +656,62 @@ mod tests {
             errors(&encoder_config),
             [ConfigError::UnsupportedChannels(6)]
         );
+        assert_eq!(
+            errors(&EncoderConfig {
+                format: "aac".to_string(),
+                ..encoder_config
+            }),
+            [ConfigError::UnsupportedChannels(6)]
+        );
+    }
+
+    /// The tests with the real program check that it keeps to these.
+    #[test]
+    fn aac_takes_the_bitrates_the_codec_takes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for sample_rate in SAMPLE_RATES {
+            for channels in [1, 2] {
+                let format = PcmFormat {
+                    sample_rate,
+                    channels: usize::from(channels),
+                };
+                for bitrate_kbps in 0..=600 {
+                    let encoder_config = EncoderConfig {
+                        format: "aac".to_string(),
+                        sample_rate,
+                        channels,
+                        bitrate_kbps,
+                        ..icecast()
+                    };
+                    let program = AacProgram::bundled();
+                    let codec =
+                        AacCodec::new(bitrate_kbps, format, program, runtime.handle().clone());
+                    assert_eq!(
+                        validate_config(&encoder_config).is_ok(),
+                        codec.is_ok(),
+                        "{bitrate_kbps} kbps at {sample_rate} Hz with {channels} channels"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn aac_takes_8_to_512_kbps() {
-        for (bitrate_kbps, valid) in [(0, false), (7, false), (8, true), (512, true), (513, false)]
-        {
+    fn aac_takes_48_to_448_kbps_in_the_format_of_the_engine() {
+        let refused = |bitrate_kbps| {
             let encoder_config = EncoderConfig {
                 format: "aac".to_string(),
                 sample_rate: 48_000,
+                channels: 2,
                 bitrate_kbps,
                 ..icecast()
             };
-            assert_eq!(
-                errors(&encoder_config),
-                if valid {
-                    vec![]
-                } else {
-                    vec![ConfigError::UnsupportedBitrate(bitrate_kbps)]
-                },
-                "{bitrate_kbps} kbps"
-            );
-        }
+            validate_config(&encoder_config).is_err()
+        };
+        let taken: Vec<u32> = (0..=600).filter(|&kbps| !refused(kbps)).collect();
+        assert_eq!(taken, Vec::from_iter(48..=448));
     }
 
     #[test]

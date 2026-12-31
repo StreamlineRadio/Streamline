@@ -10,7 +10,7 @@ import { killGroup, liveLeaders } from './process-groups.ts';
 import { waitUntil } from './wait.ts';
 import { Session } from './webdriver.ts';
 
-const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+export const repoRoot = path.resolve(import.meta.dirname, '../../../..');
 export const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
 export const appPath = path.join(
 	targetDir,
@@ -24,6 +24,8 @@ const SECOND_LAUNCH_TIMEOUT_MS = 30_000;
 export interface StartOptions {
 	/** More variables for the app, on top of the ones of this process. */
 	environment?: Record<string, string>;
+	/** The arguments that the app gets, such as the file that the user opens with it. */
+	args?: string[];
 	/**
 	 * A data folder of the caller's, for a run that starts on the data of an earlier one. `stop`
 	 * leaves it, and its data, where they are. Without one the run gets a new folder, which `stop`
@@ -190,6 +192,7 @@ interface StartParts {
 	environment: NodeJS.ProcessEnv;
 	pickPorts: () => Promise<number[]>;
 	application: string;
+	args: string[];
 	dataDir: string;
 }
 
@@ -197,13 +200,14 @@ const startOnce = async ({
 	environment,
 	pickPorts,
 	application,
+	args,
 	dataDir
 }: StartParts): Promise<Started> => {
 	await rm(path.join(dataDir, DISCOVERY_FILE), { force: true });
 	const driver = await spawnDriver(environment, pickPorts);
 	let inspect: DevInspect | undefined;
 	try {
-		const ui = await Promise.race([Session.create(driver.url, application), driver.failed]);
+		const ui = await Promise.race([Session.create(driver.url, application, args), driver.failed]);
 		inspect = await DevInspect.connect(dataDir);
 		// The driver of another app with the same inspector port gets into this one within this time.
 		await Promise.race([sleep(SETTLE_MS), driver.failed]);
@@ -234,6 +238,7 @@ const startOnFreePorts = async (parts: StartParts): Promise<Started> => {
  */
 export const startApp = async ({
 	environment,
+	args = [],
 	dataDir: givenDataDir,
 	pickPorts = twoFreePorts,
 	application = appPath
@@ -258,6 +263,7 @@ export const startApp = async ({
 			environment: appEnvironment(dataDir, environment),
 			pickPorts,
 			application,
+			args,
 			dataDir
 		});
 	} catch (err) {

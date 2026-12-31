@@ -281,7 +281,7 @@ async fn shown_title(icecast: &Icecast, mount: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
+pub async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
     let deadline = Instant::now() + within;
     loop {
         let shown = shown_title(icecast, mount).await;
@@ -345,19 +345,23 @@ async fn a_title_with_a_wrong_password_is_refused() {
 }
 
 #[tokio::test]
-async fn a_title_for_a_mount_without_a_source_is_refused() {
+async fn a_title_from_before_the_source_goes_out_again() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
+    let _turn = SOURCES.lock().await;
+    let mount = mount("title-early");
+    let icecast_config = source_config(&icecast, &mount);
+    let title_config = icecast_config.clone();
     let (_titles, mut receiver) = watch::channel(title("Title"));
+    let sending = tokio::spawn(async move { send_titles(&title_config, &mut receiver).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let outcome = send_titles(
-        &source_config(&icecast, &mount("title-gone")),
-        &mut receiver,
-    )
-    .await;
+    let pump = go_live(&icecast, &icecast_config).await;
 
-    assert_eq!(outcome, Err(StreamError::MountNotFound));
+    wait_for_title(&icecast, &mount, "Title", Duration::from_secs(15)).await;
+    sending.abort();
+    hang_up(&icecast, &mount, pump).await;
 }
 
 #[tokio::test]
@@ -374,13 +378,10 @@ async fn an_ogg_mount_takes_no_title_updates() {
     let pump = go_live(&icecast, &icecast_config).await;
     let (_titles, mut receiver) = watch::channel(title("Title"));
 
-    let outcome = send_titles(&icecast_config, &mut receiver).await;
+    let sending = send_titles(&icecast_config, &mut receiver);
+    let outcome = tokio::time::timeout(Duration::from_secs(4), sending).await;
 
-    assert_eq!(
-        outcome,
-        Err(StreamError::Protocol(
-            "the mount does not take title updates".to_owned()
-        ))
-    );
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(shown_title(&icecast, &mount).await, None);
     hang_up(&icecast, &mount, pump).await;
 }

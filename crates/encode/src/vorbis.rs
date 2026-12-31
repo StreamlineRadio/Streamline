@@ -104,7 +104,7 @@ impl LogicalStream {
     /// Writes the header pages.
     fn start(bitrate_kbps: u32, format: PcmFormat, tags: &StreamTags) -> Result<Self, CodecError> {
         let refused = || {
-            CodecError(format!(
+            CodecError::Failed(format!(
                 "libvorbis has no mode for {bitrate_kbps} kbps at {} Hz with {} channels",
                 format.sample_rate, format.channels
             ))
@@ -159,5 +159,5 @@ struct SendEncoder(VorbisEncoder<Written>);
 unsafe impl Send for SendEncoder {}
 
 fn vorbis_error(err: VorbisError) -> CodecError {
-    CodecError(format!("libvorbis: {err}"))
+    CodecError::Failed(format!("libvorbis: {err}"))
 }

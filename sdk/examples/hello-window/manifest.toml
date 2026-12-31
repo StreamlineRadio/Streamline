@@ -2,7 +2,7 @@ id = "com.example.hello-window"
 name = "Hello window"
 version = "1.0.0"
 author = "Example"
-hostApi = "^1.0.0"
+hostApi = "^1.1.0"
 kind = "window"
 
 [ui]

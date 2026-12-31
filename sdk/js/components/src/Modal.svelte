@@ -26,7 +26,10 @@
 	function blockAllButTop() {
 		const top = topDialog();
 		for (const { element, windowDialogs } of openDialogs) {
-			if (!windowDialogs) element.toggleAttribute('inert', element !== top);
+			if (!top || windowDialogs) continue;
+			// One can be written inside another, and what is inert is so all the way down. The inner one
+			// covers the outer one by itself.
+			element.toggleAttribute('inert', !element.contains(top) && !top.contains(element));
 		}
 	}
 
@@ -139,6 +142,8 @@
 	 * was in this one too.
 	 */
 	function dropLeftOver(event: MouseEvent) {
+		// One written inside this one sees to its own clicks.
+		if ((event.target as Element).closest('[data-modal]') !== event.currentTarget) return;
 		if (event.detail <= 1) {
 			if (event.type === 'mousedown') pressedIn = openDialog;
 		} else if (pressedIn !== openDialog) {
@@ -149,7 +154,11 @@
 
 	/** A held key was for the dialog that was here before, or would answer this one twice. */
 	function dropHeldKey(event: KeyboardEvent) {
-		if (event.repeat && event.key === 'Enter') event.preventDefault();
+		// Where Enter writes a new line, a held one writes more and answers nothing.
+		const writesLines = (event.target as Element).matches(
+			'textarea, [contenteditable]:not([contenteditable="false"])'
+		);
+		if (event.repeat && event.key === 'Enter' && !writesLines) event.preventDefault();
 	}
 
 	/** Only the top dialog answers, so stacked dialogs don't all close or share the focus. */

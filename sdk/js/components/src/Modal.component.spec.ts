@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach, onTestFinished } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte';
-import { createRawSnippet, type ComponentProps } from 'svelte';
+import { createRawSnippet, mount, unmount, type ComponentProps } from 'svelte';
 
 vi.mock('@fortawesome/svelte-fontawesome', () => ({
 	FontAwesomeIcon: vi.fn()
@@ -354,6 +354,71 @@ describe('Modals that cover the page, on each other', () => {
 		expect(await fireEvent.keyDown(save, { key: 'Enter' })).toBe(true);
 		expect(await fireEvent.keyDown(save, { key: 'Enter', repeat: true })).toBe(false);
 		expect(await fireEvent.keyDown(save, { key: 'a', repeat: true })).toBe(true);
+	});
+
+	it('leave a held Enter alone where it writes new lines', async () => {
+		const { getByRole, getByTestId } = render(Modal, {
+			title: 'Note',
+			onClose: vi.fn(),
+			children: body(
+				'<textarea></textarea><div contenteditable="" data-testid="editor"></div>' +
+					'<div contenteditable="false" data-testid="fixed"></div>'
+			)
+		});
+		const isKept = (field: HTMLElement) => fireEvent.keyDown(field, { key: 'Enter', repeat: true });
+
+		expect(await isKept(getByRole('textbox'))).toBe(true);
+		expect(await isKept(getByTestId('editor'))).toBe(true);
+		expect(await isKept(getByTestId('fixed'))).toBe(false);
+	});
+
+	/** As `<Modal><Modal /></Modal>` puts them: the second one is inside the first. */
+	const writtenInside = (dialog: HTMLElement) => ({
+		target: dialog,
+		props: { title: 'Sure?', onClose: vi.fn(), children: body('<button>Yes</button>') }
+	});
+
+	it('leave one that is written inside another to be used, with its double-clicks', async () => {
+		const below = renderDialog();
+		const around = over();
+		const aroundQuit = within(around.container).getByRole('button', { name: 'Quit' });
+		const inner = render(Modal, writtenInside(dialogOf(aroundQuit) as HTMLElement));
+		const yes = within(inner.container).getByRole('button', { name: 'Yes' });
+		const press = vi.fn();
+		yes.addEventListener('click', press);
+
+		expect(yes.closest('[inert]')).toBeNull();
+		expect(dialogOf(below.save)).toHaveAttribute('inert');
+		await click(yes, 1);
+		expect(await click(yes, 2)).toBe(true);
+		expect(press).toHaveBeenCalledTimes(2);
+
+		inner.unmount();
+		expect(dialogOf(aroundQuit)).not.toHaveAttribute('inert');
+		// The second click of a double-click that closed the inner one.
+		expect(await click(aroundQuit, 2)).toBe(false);
+	});
+
+	it('leave one that opens together with the dialog around it to be used', async () => {
+		const withOneInside = createRawSnippet(() => ({
+			render: () => '<div></div>',
+			setup: (element) => {
+				const { target, props } = writtenInside(element as HTMLElement);
+				const inner = mount(Modal, { target, props });
+				return () => void unmount(inner);
+			}
+		}));
+
+		const { getByRole } = render(Modal, {
+			title: 'Settings',
+			onClose: vi.fn(),
+			children: withOneInside
+		});
+
+		const yes = getByRole('button', { name: 'Yes' });
+		expect(yes.closest('[inert]')).toBeNull();
+		await click(yes, 1);
+		expect(await click(yes, 2)).toBe(true);
 	});
 });
 

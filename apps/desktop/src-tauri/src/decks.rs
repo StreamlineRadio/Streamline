@@ -906,7 +906,8 @@ pub(crate) mod tests {
         }
         assert_eq!(encoder.dropped_blocks(), 0);
         let peak = |block: &Block| block[0].iter().copied().fold(0.0, f32::max);
-        let full = peak(&heard[0]);
+        // A late block is silence, so the first one doesn't tell.
+        let full = heard.iter().map(peak).fold(0.0, f32::max);
         let fading = heard.iter().map(peak).filter(|peak| *peak < full).count();
         let blocks_of_fade = (LAYOUT_FADE.as_secs_f32() * 48_000.0 / 256.0) as usize;
         assert!(fading >= blocks_of_fade - 10, "{fading} blocks");
@@ -919,20 +920,34 @@ pub(crate) mod tests {
         rig.play_long_song("deck-c", "next");
     }
 
+    /// Has a layout fade out for longer than `wait_until` waits, so nothing that waits for it passes.
+    fn fade_for_too_long(rig: &Rig) {
+        lock(&rig.decks.following).layout_fade = 2 * WAIT;
+    }
+
+    fn wait_until(what: &str, reached: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !reached() {
+            assert!(Instant::now() < deadline, "it never {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn only_another_layout_has_a_long_fade_and_only_when_something_plays() {
         let rig = Rig::new();
         rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
         rig.play_long_song("deck-b", "leaves");
-        let started = Instant::now();
+        fade_for_too_long(&rig);
 
-        rig.save(&[("deck-a", "A")]).unwrap();
-        rig.layouts
-            .save(layout("other", &[("deck-c", "A")]))
-            .unwrap();
-        rig.decks.follow();
+        for (layout_id, deck) in [("main", "deck-a"), ("other", "deck-c")] {
+            rig.layouts.save(layout(layout_id, &[(deck, "A")])).unwrap();
+            thread::scope(|scope| {
+                let following = scope.spawn(|| rig.decks.follow());
+                wait_until("follows without a fade", || following.is_finished());
+            });
+        }
 
-        assert!(started.elapsed() < LAYOUT_FADE, "{:?}", started.elapsed());
         assert!(rig.decks.deck("deck-c").is_ok());
     }
 
@@ -982,19 +997,21 @@ pub(crate) mod tests {
         let rig = Rig::new();
         rig.save(&[("deck-a", "A")]).unwrap();
         play_loud(&rig, "deck-a");
+        fade_for_too_long(&rig);
         rig.layouts
             .save(layout("other", &[("deck-c", "A")]))
             .unwrap();
 
         thread::scope(|scope| {
             scope.spawn(|| rig.decks.follow());
-            thread::sleep(Duration::from_millis(50));
-            let started = Instant::now();
+            wait_until("switches", || rig.decks.deck("deck-a").is_err());
 
-            rig.engine.stop();
-            rig.decks.stop();
+            let quitting = scope.spawn(|| {
+                rig.engine.stop();
+                rig.decks.stop();
+            });
 
-            assert!(started.elapsed() < LAYOUT_FADE / 2);
+            wait_until("quits without the fade", || quitting.is_finished());
         });
 
         assert_eq!(rig.decks.deck("deck-c").err(), Some(DeckError::NoDeck));

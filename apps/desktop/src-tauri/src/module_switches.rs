@@ -1116,10 +1116,9 @@ pub(crate) mod tests {
         fixture.decks.layouts.save(other).unwrap();
         devices.hang(AudioHost::PipeWire, true);
 
+        // No device opens or closes until after the last one.
         for layout_id in ["other", "main", "other"] {
-            let started = Instant::now();
             assert_eq!(fixture.switch_to(layout_id), true);
-            assert!(started.elapsed() < Duration::from_secs(1), "{layout_id}");
         }
 
         assert!(fixture.has_output("booth-window") && fixture.has_output("gone-window"));

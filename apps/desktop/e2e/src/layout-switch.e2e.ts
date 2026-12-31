@@ -350,7 +350,10 @@ await describeWithIcecast('another layout on air', (icecast) => {
 		const [lateBeforeTone, from] = [await lateBlocks(), await hear(2)];
 		const to = await hear(2);
 		const lateInTone = (await lateBlocks()) - lateBeforeTone;
-		assertOnlyLateBlocks(measureTone(await decodePart(listener.heard, from, to)), lateInTone);
+		const heardTone = measureTone(await decodePart(listener.heard, from, to));
+		test.diagnostic(JSON.stringify({ ...heardTone, lateInTone }));
+		// Some of these were late just before what is measured here: the count is of a longer time.
+		assertOnlyLateBlocks(heardTone, lateInTone, 0);
 
 		const { health } = await readStats(probe);
 		assert.equal(health.encoderDropoutsPcm, 0);

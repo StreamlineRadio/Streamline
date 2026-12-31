@@ -10,7 +10,8 @@ use streamline_core::toasts::{Toast, ToastId, Toasts};
 
 use super::{EncoderRunState, lock};
 
-/// An encoder that isn't live for this long keeps failing. A shorter hiccup gives no message.
+/// An encoder that isn't live for this long keeps failing. A shorter hiccup gives no message. The
+/// time that it waits for the user, who has to unlock the keychain, doesn't count.
 const KEEPS_FAILING_AFTER: Duration = Duration::from_secs(30);
 /// An encoder is live again once it stays live for this long. Less belongs to the same problem: with
 /// a server that lets it on and hangs up at once, the message would come and go with every try.
@@ -70,12 +71,14 @@ impl Problems {
 
     /// The encoder is in this state at `now`. It has to say so often, also when nothing changed, as
     /// that is when its message comes and goes. `why_stopped` is the message of an encoder that
-    /// failed, when there is a better one than the general message.
+    /// failed, when there is a better one than the general message. `waited_for_user` tells that until
+    /// `now` it couldn't try.
     pub(super) fn see(
         &self,
         encoder_id: &str,
         state: EncoderRunState,
         why_stopped: Option<&Toast>,
+        waited_for_user: bool,
         now: Instant,
     ) {
         let mut watched = lock(&self.watched);
@@ -94,6 +97,9 @@ impl Problems {
         }
         let problem = problem.get_or_insert_with(|| Problem::new(now));
         problem.live_since = None;
+        if waited_for_user {
+            problem.since = now;
+        }
         if state == EncoderRunState::Failed {
             if !problem.has_stopped {
                 problem.has_stopped = true;
@@ -158,12 +164,13 @@ mod tests {
     use streamline_encode::AacProgram;
     use streamline_test_ffmpeg::Fake;
 
-    use super::super::tests::wait_until;
+    use super::super::tests::{FailingCodec, PromptingKeychain, wait_until};
     use super::super::{StreamConfig, StreamFormat};
     use super::EncoderRunState::{Connecting, Failed, Live, Reconnecting};
     use super::*;
     use crate::test_host::{
-        Host, Source, config, fake_icecast, host, host_with_aac, open_toasts, status, take_source,
+        Host, Source, config, fake_icecast, host, host_with_aac, host_with_keychain, open_toasts,
+        status, take_source,
     };
 
     /// The encoders `main` and `backup`, which have just started, on a clock that the test moves.
@@ -197,7 +204,7 @@ mod tests {
         /// The encoder is in this state for so many seconds, and says so twice a second.
         fn is(&mut self, encoder_id: &str, state: EncoderRunState, seconds: u32) {
             for _ in 0..=2 * seconds {
-                self.problems.see(encoder_id, state, None, self.now);
+                self.problems.see(encoder_id, state, None, false, self.now);
                 self.now += Duration::from_millis(500);
             }
         }
@@ -296,7 +303,8 @@ mod tests {
         let disk_full = Toast::error("recording_stopped_disk_full").param("name", "Show");
 
         for _ in 0..3 {
-            rig.problems.see("main", Failed, Some(&disk_full), rig.now);
+            rig.problems
+                .see("main", Failed, Some(&disk_full), false, rig.now);
         }
 
         let open = open_toasts(&rig.store);
@@ -658,6 +666,52 @@ mod tests {
             assert_eq!(messages(&host.store), []);
             assert_eq!(status(&host.store, "main")["state"], "stopped");
         }
+    }
+
+    /// A stream to this port, which waits until the user unlocks the keychain or closes its prompt.
+    fn waiting_for_the_keychain(port: u16) -> (Host, mpsc::Sender<()>) {
+        let (answer, prompt) = mpsc::channel();
+        let host = host_with_keychain(true, Box::new(PromptingKeychain(Mutex::new(prompt))));
+        host.record_password_in_keychain(port);
+        (host, answer)
+    }
+
+    #[test]
+    fn the_30_seconds_start_once_the_user_has_unlocked_the_keychain() {
+        let server = MoodyServer::new();
+        let (host, answer) = waiting_for_the_keychain(server.port);
+        host.start(main_stream(server.port)).unwrap();
+        wait_for_a_look(&host);
+        host.let_time_pass(Duration::from_secs(600));
+        wait_for_a_look(&host);
+        assert_eq!(status(&host.store, "main")["state"], "connecting");
+        assert_eq!(messages(&host.store), []);
+
+        answer.send(()).unwrap();
+        wait_for_state(&host, "reconnecting");
+        host.let_time_pass(Duration::from_secs(20));
+        wait_for_a_look(&host);
+        assert_eq!(messages(&host.store), []);
+
+        host.let_time_pass(Duration::from_secs(10));
+        wait_until("the message", || !messages(&host.store).is_empty());
+        assert_eq!(messages(&host.store), [keeps_failing("main")]);
+    }
+
+    #[test]
+    fn an_encoder_that_stops_while_the_keychain_waits_says_so() {
+        let server = MoodyServer::new();
+        let (host, _answer) = waiting_for_the_keychain(server.port);
+        {
+            let _entered = host.runtime.enter();
+            host.encoders
+                .start_with(main_stream(server.port), None, Box::new(FailingCodec))
+                .unwrap();
+        }
+
+        wait_until("the encoder to stop", || !host.encoders.is_running("main"));
+
+        assert_eq!(messages(&host.store), [stopped("main")]);
     }
 
     /// The Encoders window asks for it.

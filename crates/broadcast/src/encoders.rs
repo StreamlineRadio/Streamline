@@ -427,6 +427,8 @@ struct CurrentRun {
     server: Option<StreamServer>,
     /// For a restart on the same server, which goes on with it and doesn't wait on the keychain.
     entered_password: Option<SecretString>,
+    /// The keychain may wait on its unlock prompt, so on the user.
+    waits_for_password: bool,
 }
 
 impl CurrentRun {
@@ -764,6 +766,7 @@ impl Encoders {
             status,
             codec_failure: None,
             why_stopped: None,
+            waits_for_password: server.is_some() && entered_password.is_none(),
             server,
             entered_password,
         };
@@ -945,12 +948,18 @@ impl Encoders {
             return false;
         };
         let previous = current.shown_status();
+        let waited_for_user = current.waits_for_password;
         update(current);
         let shown = current.shown_status();
         self.publish_status(encoder_id, &previous, &shown);
         let why_stopped = current.why_stopped.as_ref();
-        self.problems
-            .see(encoder_id, shown.state, why_stopped, (self.clock)());
+        self.problems.see(
+            encoder_id,
+            shown.state,
+            why_stopped,
+            waited_for_user,
+            (self.clock)(),
+        );
         true
     }
 
@@ -1014,6 +1023,9 @@ impl Encoders {
             });
             return;
         };
+        self.report(&encoder_id, run, |current| {
+            current.waits_for_password = false;
+        });
         let _ = has_password.send(true);
         let failure = self
             .stream_until_refused(&config, run, password, &mut bytes)
@@ -1301,8 +1313,9 @@ mod tests {
         host_with_aac, host_with_keychain, open_toasts, server, snapshot, status,
     };
 
-    /// A keychain that shows its unlock prompt until the test drops the sender.
-    struct PromptingKeychain(Mutex<mpsc::Receiver<()>>);
+    /// A keychain that shows its unlock prompt until the test answers it, which gives the password
+    /// `hackme`, or drops the sender, which leaves it locked.
+    pub(super) struct PromptingKeychain(pub(super) Mutex<mpsc::Receiver<()>>);
 
     impl Keychain for PromptingKeychain {
         fn set(&self, _secret_ref: &str, _password: &SecretString) -> Result<(), KeychainError> {
@@ -1310,8 +1323,10 @@ mod tests {
         }
 
         fn get(&self, _secret_ref: &str) -> Result<SecretString, KeychainError> {
-            let _ = lock(&self.0).recv();
-            Err(KeychainError::Locked)
+            match lock(&self.0).recv() {
+                Ok(()) => Ok(SecretString::from("hackme")),
+                Err(_) => Err(KeychainError::Locked),
+            }
         }
 
         fn delete(&self, _secret_ref: &str) -> Result<(), KeychainError> {
@@ -1320,7 +1335,7 @@ mod tests {
     }
 
     /// Fails on the first audio it gets.
-    struct FailingCodec;
+    pub(super) struct FailingCodec;
 
     impl Codec for FailingCodec {
         fn pcm_format(&self) -> PcmFormat {

@@ -24,7 +24,7 @@ pub const INSTANCE: &str = "host";
 const FIELD: &str = "open";
 
 /// Toasts kept open at most. Raising one more drops the oldest, but one for a problem that lasts only
-/// when they all are.
+/// when all the older ones are.
 pub const MAX_OPEN: usize = 20;
 
 /// Information and success toasts count down from this.
@@ -219,7 +219,9 @@ impl Toasts {
             inner.actions.insert(toast_id, outcome);
         }
         while inner.open.len() > MAX_OPEN {
-            let oldest = inner.open.iter().position(|open| !open.is_lasting());
+            // The last one is the one just raised, which nobody has seen yet.
+            let mut older = inner.open.iter().take(inner.open.len() - 1);
+            let oldest = older.position(|open| !open.is_lasting());
             if let Some(dropped) = inner.open.remove(oldest.unwrap_or_default())
                 && let Some(outcome) = inner.actions.remove(&dropped.id)
             {
@@ -382,6 +384,21 @@ mod tests {
         assert_eq!(open.len(), MAX_OPEN);
         assert_eq!(open[0].id, lasting_id);
         assert!(open.iter().all(|toast| toast.id != first_id));
+    }
+
+    #[test]
+    fn a_new_toast_shows_although_all_the_others_are_for_problems_that_last() {
+        let (store, toasts) = toasts();
+        let lasting: Vec<_> = (0..MAX_OPEN)
+            .map(|_| toasts.raise_lasting(Toast::error("encoder_stopped")))
+            .collect();
+
+        let new_id = toasts.raise(Toast::info("new"));
+
+        let (subscription, mut mirror) = mirrored(&store);
+        let open = open_in(&subscription, &mut mirror);
+        let open: Vec<_> = open.iter().map(|toast| toast.id).collect();
+        assert_eq!(open, [&lasting[1..], &[new_id]].concat());
     }
 
     #[test]

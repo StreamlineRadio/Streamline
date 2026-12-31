@@ -160,7 +160,8 @@ fn run_config(row: EncoderConfig) -> Option<RunConfig> {
     if row.kind == "file" {
         return RecordingConfig::from_row(row).map(RunConfig::Recording);
     }
-    stream_encoder(row).map(|encoder| RunConfig::Stream(encoder.config))
+    stream_encoder(row)
+        .map(|SavedEncoder { name, config }| RunConfig::Stream(StreamConfig { name, ..config }))
 }
 
 /// None for a row that isn't MP3 to Icecast: the webview has no dialog for one yet.
@@ -177,6 +178,7 @@ fn stream_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
         name: row.name,
         config: StreamConfig {
             encoder_id: row.id,
+            name: String::new(),
             format: StreamFormat::parse(&row.format)?,
             bitrate_kbps: row.bitrate_kbps,
             sample_rate: row.sample_rate,

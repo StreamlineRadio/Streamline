@@ -15,6 +15,7 @@ use streamline_encode::{
 use streamline_stream::{FileError, FileOutput, FileStatus};
 use tokio::runtime::Handle;
 
+use super::problems::shown_name;
 use super::{
     EncoderError, EncoderFailure, EncoderRunState, Encoders, MAX_ENCODERS, Sink, check, failed,
 };
@@ -25,6 +26,8 @@ const MEGABYTE: u64 = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingConfig {
     pub encoder_id: String,
+    /// What the messages for the user call it.
+    pub name: String,
     pub format: RecordingFormat,
     /// FLAC doesn't use it.
     pub bitrate_kbps: u32,
@@ -91,6 +94,7 @@ impl RecordingConfig {
             .find(|format| format.name() == row.format)?;
         Some(Self {
             encoder_id: row.id,
+            name: row.name,
             format,
             bitrate_kbps: row.bitrate_kbps,
             sample_rate: row.sample_rate,
@@ -102,10 +106,10 @@ impl RecordingConfig {
     }
 
     /// The row in the `encoder_configs` table.
-    pub fn row(&self, name: String) -> EncoderConfig {
+    pub fn row(&self) -> EncoderConfig {
         EncoderConfig {
             id: self.encoder_id.clone(),
-            name,
+            name: self.name.clone(),
             kind: "file".to_owned(),
             format: self.format.name().to_owned(),
             bitrate_kbps: self.bitrate_kbps,
@@ -206,21 +210,22 @@ impl Encoders {
         config: RecordingConfig,
         start_output: impl FnOnce(ByteReader, OnFile) -> io::Result<FileOutput>,
     ) -> Result<(), EncoderError> {
-        check(&config.row(String::new()))?;
+        check(&config.row())?;
         if self.lock().unfinished_files().len() >= MAX_ENCODERS as usize {
             return Err(failed("too many recordings still wait for a disk"));
         }
-        let encoder_id = config.encoder_id.clone();
+        let (encoder_id, name) = (config.encoder_id.clone(), config.name.clone());
         let encoders = Arc::downgrade(self);
         let codec_maker = config.codec_maker(self.aac_program.clone(), self.runtime.clone());
         self.launch(
             &config.encoder_id,
+            &config.name,
             None,
             |on_status| Encoder::start_files(codec_maker, config.rotation(), on_status),
             |run, reader, _| {
                 let on_file = move |status| {
                     if let Some(encoders) = encoders.upgrade() {
-                        encoders.on_file(&encoder_id, run, status);
+                        encoders.on_file(&encoder_id, &name, run, status);
                     }
                 };
                 let output = start_output(reader, Box::new(on_file))?;
@@ -230,8 +235,9 @@ impl Encoders {
     }
 
     /// Runs on the thread that writes the files. A run that was stopped can still fail, at the last
-    /// bytes of its file, and the user has to know that too.
-    fn on_file(self: &Arc<Self>, encoder_id: &str, run: u64, status: FileStatus) {
+    /// bytes of its file, and the user has to know that too. That is no problem of an encoder that
+    /// runs, so its message goes away after a while.
+    fn on_file(self: &Arc<Self>, encoder_id: &str, name: &str, run: u64, status: FileStatus) {
         match status {
             FileStatus::Writing(path) => {
                 tracing::info!(encoder_id, path = %path.display(), "recording to a file");
@@ -258,11 +264,16 @@ impl Encoders {
                     FileError::TooLarge => "recording_stopped_too_large",
                     FileError::Failed(_) => "recording_stopped_failed",
                 };
-                self.toasts
-                    .raise(Toast::error(message_key).param("file", path));
-                self.report(encoder_id, run, |current| {
-                    current.status.fail((&error).into())
+                let why_stopped = Toast::error(message_key)
+                    .param("name", shown_name(name))
+                    .param("file", path);
+                let is_current = self.report(encoder_id, run, |current| {
+                    current.status.fail((&error).into());
+                    current.why_stopped = Some(why_stopped.clone());
                 });
+                if !is_current {
+                    self.toasts.raise(why_stopped);
+                }
                 let encoders = Arc::clone(self);
                 let encoder_id = encoder_id.to_owned();
                 self.runtime
@@ -298,6 +309,7 @@ mod tests {
     fn recording(folder: &Path, format: RecordingFormat) -> RecordingConfig {
         RecordingConfig {
             encoder_id: "recording".to_owned(),
+            name: "Recording".to_owned(),
             format,
             bitrate_kbps: 128,
             sample_rate: 48_000,
@@ -563,13 +575,18 @@ mod tests {
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
         assert_eq!(open[0]["kind"], "error");
         assert_eq!(open[0]["messageKey"], message_key);
-        assert_eq!(open[0]["params"], json!({ "file": file }));
+        assert_eq!(
+            open[0]["params"],
+            json!({ "name": shown_name("Recording"), "file": file })
+        );
+        assert_eq!(open[0]["countdownMs"], Value::Null);
         for messages in [
             include_str!("../../../../apps/desktop/ui/messages/en.json"),
             include_str!("../../../../apps/desktop/ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
             let message = messages[message_key].as_str().unwrap();
+            assert!(message.contains("{name}"), "{message}");
             assert!(message.contains("{file}"), "{message}");
         }
     }
@@ -643,6 +660,8 @@ mod tests {
             open[0]["messageKey"], "recording_stopped_disk_full",
             "{open}"
         );
+        assert_eq!(open[0]["params"]["name"], shown_name("Recording"));
+        assert_eq!(open[0]["countdownMs"], 15_000);
     }
 
     fn hanging_recording(host: &Host, encoder_id: &str) -> (mpsc::Sender<()>, TempDir) {
@@ -771,16 +790,16 @@ mod tests {
                 ..recording(Path::new("/recordings"), format)
             };
 
-            let row = config.row("Show".to_owned());
+            let row = config.row();
 
-            assert_eq!(row.name, "Show");
+            assert_eq!(row.name, "Recording");
             assert_eq!(RecordingConfig::from_row(row), Some(config));
         }
     }
 
     #[test]
     fn a_row_that_is_no_recording_or_has_no_encoder_is_none() {
-        let row = recording(Path::new("/recordings"), RecordingFormat::Mp3).row(String::new());
+        let row = recording(Path::new("/recordings"), RecordingFormat::Mp3).row();
 
         for (kind, format) in [("icecast", "mp3"), ("file", "wma")] {
             let row = EncoderConfig {

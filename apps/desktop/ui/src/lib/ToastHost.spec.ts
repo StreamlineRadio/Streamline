@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
 import type { OpenToast, ToastKind } from './bindings';
 import ToastHost from './ToastHost.svelte';
 
@@ -149,6 +150,51 @@ describe('ToastHost', () => {
 		expect(screen.getAllByRole('alert').map((alert) => alert.textContent?.trim())).toEqual([
 			'first'
 		]);
+	});
+
+	describe('the message of an encoder with a problem', () => {
+		afterEach(() => overwriteGetLocale(() => 'en'));
+
+		it.each([
+			[
+				'en',
+				'encoder_keeps_failing',
+				"The encoder \u2068Main\u2069 isn't live because of a problem. It keeps trying. The Encoders window says why."
+			],
+			[
+				'nl',
+				'encoder_keeps_failing',
+				'De encoder \u2068Main\u2069 is niet live door een probleem. Hij blijft het proberen. In het venster Encoders staat waarom.'
+			],
+			[
+				'en',
+				'encoder_stopped',
+				'The encoder \u2068Main\u2069 stopped because of a problem. The Encoders window says why.'
+			],
+			[
+				'nl',
+				'encoder_stopped',
+				'De encoder \u2068Main\u2069 is gestopt door een probleem. In het venster Encoders staat waarom.'
+			]
+		] as const)('names it (%s, %s)', (locale, messageKey, text) => {
+			overwriteGetLocale(() => locale);
+
+			render(ToastHost, { toasts: [toast({ messageKey, params: { name: '\u2068Main\u2069' } })] });
+
+			expect(screen.getByRole('alert').textContent.trim()).toBe(text);
+		});
+
+		it('stays until the user closes it', async () => {
+			vi.useFakeTimers();
+			const params = { name: '\u2068Main\u2069' };
+			render(ToastHost, { toasts: [toast({ id: 3, messageKey: 'encoder_stopped', params })] });
+
+			vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+			expect(toastClose).not.toHaveBeenCalled();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+			expect(toastClose).toHaveBeenCalledExactlyOnceWith(3, false);
+		});
 	});
 
 	describe('closing', () => {

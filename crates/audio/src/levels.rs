@@ -6,10 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::block_ring::Ring;
-use crate::{Block, CHANNELS};
+use crate::{BLOCK_FRAMES, Block, CHANNELS};
 
 /// The `node` of the entry for the graph's output node.
 pub const MASTER_NODE: u32 = u32::MAX;
+
+/// Frames measured side by side, which the compiler turns into vector instructions: 5 times
+/// faster for a meter node than one by one (`benches/node_cost.rs`).
+const LANES: usize = 8;
+const _: () = assert!(BLOCK_FRAMES.is_multiple_of(LANES));
 
 /// Per channel: the largest absolute sample of one block, and the sum of its squares.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -24,13 +29,16 @@ impl BlockLevel {
     pub fn of(block: &Block) -> Self {
         let mut level = Self::default();
         for (channel, samples) in block.iter().enumerate() {
-            let mut peak = 0.0_f32;
-            let mut sum_squares = 0.0_f32;
-            for sample in samples {
-                peak = peak.max(sample.abs());
-                sum_squares += sample * sample;
+            let mut peaks = [0.0_f32; LANES];
+            let mut sums = [0.0_f32; LANES];
+            for frames in samples.as_chunks::<LANES>().0 {
+                for ((peak, sum), sample) in peaks.iter_mut().zip(&mut sums).zip(frames) {
+                    *peak = peak.max(sample.abs());
+                    *sum += sample * sample;
+                }
             }
-            level.peak[channel] = peak;
+            let sum_squares: f32 = sums.iter().sum();
+            level.peak[channel] = peaks.into_iter().fold(0.0, f32::max);
             level.sum_squares[channel] = if sum_squares.is_nan() {
                 0.0
             } else {
@@ -113,7 +121,7 @@ impl LevelReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BLOCK_FRAMES, SILENCE};
+    use crate::SILENCE;
 
     /// Left holds a constant, right alternates between plus and minus its value.
     fn square_right(left: f32, right: f32) -> Block {
@@ -150,6 +158,19 @@ mod tests {
         block[1][9] = 0.5;
 
         assert_eq!(BlockLevel::of(&block).peak, [0.75, 0.5]);
+    }
+
+    #[test]
+    fn every_frame_counts() {
+        for frame in 0..BLOCK_FRAMES {
+            let mut block = SILENCE;
+            block[1][frame] = -0.5;
+
+            let level = BlockLevel::of(&block);
+
+            assert_eq!(level.peak, [0.0, 0.5], "frame {frame}");
+            assert_eq!(level.sum_squares, [0.0, 0.25], "frame {frame}");
+        }
     }
 
     #[test]

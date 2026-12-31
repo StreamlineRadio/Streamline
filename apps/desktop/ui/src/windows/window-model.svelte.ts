@@ -1,6 +1,14 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
-import { isReachable, MINIMUM_WINDOW_SIZE, moveInside, type Rect, type Size } from './geometry';
+import { freeSpot } from './free-spot';
+import {
+	isReachable,
+	MINIMIZED_HEIGHT,
+	MINIMUM_WINDOW_SIZE,
+	moveInside,
+	type Rect,
+	type Size
+} from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import {
 	parseSettings,
@@ -20,6 +28,8 @@ export class WindowModel {
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
 	#isShown: (moduleWindow: ModuleInstance) => boolean;
+	/** What the next window to add waits for: the layout that loads, and the window before it. */
+	#arriving: Promise<unknown> = Promise.resolve();
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
 	#singletonSaves?: SettingsSaves;
 	#defaultsSaves = new SvelteMap<string, SettingsSaves>();
@@ -44,8 +54,69 @@ export class WindowModel {
 		this.#isShown = isShown;
 	}
 
+	load() {
+		return this.#inTurn(() => this.#load());
+	}
+
+	/**
+	 * Adds a window of a module in the first free spot, on top, and returns its id. One at a time,
+	 * because each one takes a spot that the next can't have.
+	 */
+	add(moduleId: string, size: Size) {
+		return this.#inTurn(() => {
+			const taken = this.shown.map((candidate) => this.rectOf(candidate));
+			return this.#add(moduleId, { ...freeSpot(size, taken, this.viewport), ...size });
+		});
+	}
+
+	/**
+	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
+	 * id. In turn, so it finds a window of the module that is still being added.
+	 */
+	open(moduleId: string, size: Size) {
+		return this.#inTurn(async () => {
+			const existing = this.#stackingOrder()
+				.reverse()
+				.find((candidate) => candidate.moduleId === moduleId);
+			if (existing) {
+				this.bringToFront(existing.id);
+				return existing.id;
+			}
+			const width = Math.min(size.width, this.viewport.width);
+			const height = Math.min(size.height, this.viewport.height);
+			return this.#add(moduleId, {
+				x: Math.round((this.viewport.width - width) / 2),
+				y: Math.round((this.viewport.height - height) / 2),
+				width,
+				height
+			});
+		});
+	}
+
+	async #add(moduleId: string, place: Rect) {
+		const added = await commands.layoutAddInstance(moduleId, place);
+		this.windows.push(added);
+		this.#putOnTop(this.#find(added.id)!);
+		return added.id;
+	}
+
+	remove(instanceId: string) {
+		if (!this.#find(instanceId)) return;
+		this.windows = this.windows.filter((candidate) => candidate.id !== instanceId);
+		this.#renumber(this.#stackingOrder());
+		commands
+			.layoutRemoveInstance(instanceId)
+			.catch((err) => console.warn('cannot remove the window', err));
+	}
+
+	#inTurn<Answer>(work: () => Promise<Answer>) {
+		const turn = this.#arriving.then(work);
+		this.#arriving = turn.catch(() => {});
+		return turn;
+	}
+
 	// The windows wait for the defaults, so none shows a standard value that then changes.
-	async load() {
+	async #load() {
 		const [layout, defaults] = await Promise.all([
 			commands.layoutActive(),
 			commands.windowDefaults().catch((err) => {
@@ -58,8 +129,33 @@ export class WindowModel {
 		this.#renumber(this.#stackingOrder());
 	}
 
-	rectOf({ x, y, width, height }: Rect): Rect {
-		return { x, y, width, height };
+	/** What a window takes on screen: of a minimized one only the title bar. */
+	rectOf({ x, y, width, height, minimized }: ModuleInstance): Rect {
+		return { x, y, width, height: minimized ? MINIMIZED_HEIGHT : height };
+	}
+
+	setMinimized(instanceId: string, minimized: boolean) {
+		const moduleWindow = this.#find(instanceId);
+		if (!moduleWindow) return;
+		moduleWindow.minimized = minimized;
+		commands
+			.layoutUpdateInstance(instanceId, { minimized })
+			.catch((err) => console.warn('cannot save that the window is minimized', err));
+	}
+
+	/** Without a name a window shows the one of its module, and a Deck gets a letter from Rust. */
+	async rename(instanceId: string, name: string) {
+		const moduleWindow = this.#find(instanceId);
+		const title = name.trim();
+		if (!moduleWindow || title === moduleWindow.title) return;
+		const before = moduleWindow.title;
+		if (title) moduleWindow.title = title;
+		try {
+			moduleWindow.title = (await commands.layoutRenameInstance(instanceId, title)) ?? before;
+		} catch (err) {
+			moduleWindow.title = before;
+			console.warn('cannot rename the window', err);
+		}
 	}
 
 	moveBy(instanceId: string, dx: number, dy: number, snapping = false) {
@@ -78,7 +174,7 @@ export class WindowModel {
 
 	resizeBy(instanceId: string, delta: Rect, snapEdges?: ResizeEdges) {
 		const moduleWindow = this.#find(instanceId);
-		if (!moduleWindow) return;
+		if (!moduleWindow || moduleWindow.minimized) return;
 		const { x, y, width, height } = this.#pointerRect(moduleWindow);
 		const rect = {
 			x: x + delta.x,
@@ -110,8 +206,9 @@ export class WindowModel {
 	saveGeometry(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
 		if (!moduleWindow) return;
+		const { x, y, width, height } = moduleWindow;
 		commands
-			.layoutUpdateInstance(instanceId, this.rectOf(moduleWindow))
+			.layoutUpdateInstance(instanceId, { x, y, width, height })
 			.catch((err) => console.warn('cannot save the window geometry', err));
 	}
 
@@ -209,48 +306,19 @@ export class WindowModel {
 		if (!this.#measured) return;
 		for (const moduleWindow of this.shown) {
 			if (isReachable(moduleWindow, this.viewport)) continue;
-			Object.assign(moduleWindow, moveInside(this.rectOf(moduleWindow), this.viewport));
+			const { x, y } = moveInside(this.rectOf(moduleWindow), this.viewport);
+			Object.assign(moduleWindow, { x, y });
 			this.saveGeometry(moduleWindow.id);
 		}
 	}
 
-	/**
-	 * Brings the front window of the module to the front of all, or adds one in the middle. Gives its
-	 * id.
-	 */
-	async open(moduleId: string, size: Size) {
-		const existing = this.#stackingOrder()
-			.reverse()
-			.find((candidate) => candidate.moduleId === moduleId);
-		if (existing) {
-			this.bringToFront(existing.id);
-			return existing.id;
-		}
-		const layout = await commands.layoutActive();
-		if (!layout) throw new Error('there is no active layout');
-		const width = Math.min(size.width, this.viewport.width);
-		const height = Math.min(size.height, this.viewport.height);
-		const added: ModuleInstance = {
-			id: crypto.randomUUID(),
-			moduleId,
-			title: '',
-			x: Math.round((this.viewport.width - width) / 2),
-			y: Math.round((this.viewport.height - height) / 2),
-			width,
-			height,
-			zIndex: this.windows.length + 1,
-			minimized: false,
-			settingsJson: '{}'
-		};
-		await commands.layoutSave({ ...layout, instances: [...layout.instances, added] });
-		this.windows.push(added);
-		return added.id;
-	}
-
 	bringToFront(instanceId: string) {
 		const moduleWindow = this.#find(instanceId);
-		if (!moduleWindow || this.frontId === instanceId) return;
-		const others = this.#stackingOrder().filter((candidate) => candidate.id !== instanceId);
+		if (moduleWindow && this.frontId !== instanceId) this.#putOnTop(moduleWindow);
+	}
+
+	#putOnTop(moduleWindow: ModuleInstance) {
+		const others = this.#stackingOrder().filter((candidate) => candidate.id !== moduleWindow.id);
 		this.#renumber([...others, moduleWindow]);
 	}
 
@@ -317,7 +385,8 @@ export class WindowModel {
 	}
 
 	#show(moduleWindow: ModuleInstance, { rect, guides }: Snapped) {
-		Object.assign(moduleWindow, rect);
+		const height = moduleWindow.minimized ? moduleWindow.height : rect.height;
+		Object.assign(moduleWindow, rect, { height });
 		this.guides = guides;
 	}
 

@@ -1,0 +1,9 @@
+FFmpeg {version}
+
+Streamline encodes AAC with the program streamline-ffmpeg that comes with it. That is FFmpeg {version} (https://ffmpeg.org), built to do only this. Streamline runs it as a program of its own.
+
+FFmpeg is free software. It is licensed under the GNU Lesser General Public License, version 2.1 or later. The text of that license is at the end of this file. FFmpeg comes without any warranty.
+
+Streamline changed nothing in the source code of FFmpeg. The complete source code is in streamline-ffmpeg-{version}-source.tar.gz, which you can download at the same place as Streamline itself. It has the archive as FFmpeg published it (https://ffmpeg.org/releases/ffmpeg-{version}.tar.xz, SHA-256 {sha256}) and the scripts that built this program.
+
+This is how the program was built:

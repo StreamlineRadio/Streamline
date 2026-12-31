@@ -4,16 +4,20 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use streamline_core::pool::{BackgroundPool, CancelToken, JobHandle, Lane, QueueFull};
 use streamline_core::priority::lower_to_lowest;
-use streamline_db::songs::{self, Song};
-use streamline_db::{Error, Writer, song_id};
-use streamline_media::{AnalysisError, LoadError, ReadGate};
+use streamline_db::songs::{self, Song, SongAnalysis};
+use streamline_db::{Connection, Error, Writer, song_id};
+use streamline_media::{
+    Analysis, AnalysisError, CoverArt, CoverArtError, LoadError, ReadGate, read_cover_picture,
+};
 
+use crate::cover_turns::CoverTurns;
 use crate::{millis, now_millis};
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
@@ -23,6 +27,13 @@ const LAST_RETRY: Duration = Duration::from_secs(1);
 const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(250);
 
 const RETRY_THREAD: &str = "streamline-analyzer-retry";
+
+/// [`streamline_media::analyze`], in whose place the tests put a pass over a file that breaks.
+type AnalyzeFile = Arc<
+    dyn Fn(&Path, &Arc<ReadGate>, &dyn Fn() -> bool) -> Result<Analysis, AnalysisError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyzeError {
@@ -41,7 +52,9 @@ pub enum AnalyzeError {
 }
 
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
-/// under the song id, and the song row records that it is done.
+/// under the song id, and its loudness and cue points, which go in the song row. The cover in its
+/// tags goes to the cache too, as thumbnails. For a file that can't be decoded the row records that
+/// instead, and no pass reads it again. A file that can't be read is tried again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind.
@@ -52,6 +65,9 @@ pub struct Analyzer {
     pool: BackgroundPool,
     cache_dir: PathBuf,
     pending: Arc<Mutex<Pending>>,
+    /// Every clone of the analyzer shares them.
+    cover_turns: Arc<CoverTurns>,
+    analyze_file: AnalyzeFile,
 }
 
 /// What [`Analyzer::analyze_pending`] has still to do. Every clone of the analyzer shares it.
@@ -126,14 +142,19 @@ impl Analyzer {
             pool,
             cache_dir,
             pending: Arc::default(),
+            cover_turns: Arc::default(),
+            analyze_file: Arc::new(|path, read_gate, cancelled| {
+                streamline_media::analyze(path, read_gate, cancelled)
+            }),
         }
     }
 
     /// Analyses one song on `lane`: [`Lane::Interactive`] for the song that plays next, which
-    /// never waits for bulk work. Does nothing for a song that has been analysed as its file is
-    /// now. The job's key is the song id, so `BackgroundPool::cancel_key` stops it. A song that
-    /// still waits in [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and
-    /// goes back to waiting when this job is cancelled.
+    /// never waits for bulk work. Does nothing for a song that has been analysed, or that failed
+    /// to decode, as its file is now. The job's key is the song id, so
+    /// `BackgroundPool::cancel_key` stops it. A song that still waits in
+    /// [`Analyzer::analyze_pending`] leaves it, so it isn't analysed twice, and goes back to
+    /// waiting when this job is cancelled.
     ///
     /// A full queue on the lane refuses the job with [`QueueFull`]. Nothing changes then, so the
     /// caller can ask again later.
@@ -152,7 +173,7 @@ impl Analyzer {
         let song = song.clone();
         let key = song.id.clone();
         Ok(place.submit(&key, move |cancel| {
-            let outcome = analyzer.run(&song, cancel);
+            let outcome = analyzer.run(&song, lane, cancel);
             if !matches!(outcome, Err(AnalyzeError::Cancelled)) {
                 requeue.ended_without_a_cancel();
             }
@@ -204,8 +225,10 @@ impl Analyzer {
             // cancels it.
             drop(place.submit(&key, move |cancel| {
                 let _done = done;
-                match analyzer.run(&song, cancel) {
+                match analyzer.run(&song, Lane::Bulk, cancel) {
                     Ok(()) | Err(AnalyzeError::Cancelled) => {}
+                    // Logged where the song was marked.
+                    Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {}
                     Err(err) => tracing::warn!(%err, path = song.path, "cannot analyse a song"),
                 }
             }));
@@ -284,38 +307,138 @@ impl Analyzer {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
+    fn run(&self, song: &Song, lane: Lane, cancel: &CancelToken) -> Result<(), AnalyzeError> {
         if !song.needs_analysis() {
             return Ok(());
         }
         check_unchanged(song)?;
-        let analysis = streamline_media::analyze(Path::new(&song.path), &self.read_gate, || {
+        let analyzed = (self.analyze_file)(Path::new(&song.path), &self.read_gate, &|| {
             cancel.is_cancelled()
-        })
-        .map_err(|err| match err {
-            AnalysisError::Cancelled => AnalyzeError::Cancelled,
-            AnalysisError::Failed(reason) => AnalyzeError::Decode(reason),
-        })?;
+        });
+        let analysis = match analyzed {
+            Ok(analysis) => analysis,
+            Err(AnalysisError::Cancelled) => return Err(AnalyzeError::Cancelled),
+            Err(AnalysisError::Failed(reason)) => {
+                if fails_until_the_file_changes(&reason) {
+                    self.mark_failed(song, &reason, cancel)?;
+                }
+                return Err(AnalyzeError::Decode(reason));
+            }
+        };
+        let cover_art = self.make_cover_art(song, lane, cancel)?;
         analysis
             .store(&self.cache_dir, &song.id)
             .map_err(|err| AnalyzeError::Cache(err.kind()))?;
-        self.record(song, cancel)
+        let has_cover_art =
+            cover_art.is_some_and(|cover_art| self.store_cover_art(song, &cover_art));
+        self.record(song, &analysis, has_cover_art, cancel)
     }
 
-    /// Writes that the song is analysed, and returns once that is committed. A song whose file
-    /// changed meanwhile has a new id by now, so nothing is written for it.
-    fn record(&self, song: &Song, cancel: &CancelToken) -> Result<(), AnalyzeError> {
+    /// The cover of the song. `None` when it has none, or none that can be used: that is logged,
+    /// and the rest of the analysis stands. A read that fails ends the pass, as it does for the
+    /// audio, so the next pass tries again.
+    fn make_cover_art(
+        &self,
+        song: &Song,
+        lane: Lane,
+        cancel: &CancelToken,
+    ) -> Result<Option<CoverArt>, AnalyzeError> {
+        let cover_art = match read_cover_picture(Path::new(&song.path), &self.read_gate) {
+            Ok(None) => return Ok(None),
+            Ok(Some(picture)) => {
+                let _turn = self
+                    .cover_turns
+                    .take(lane, || cancel.is_cancelled())
+                    .ok_or(AnalyzeError::Cancelled)?;
+                picture.to_cover_art()
+            }
+            Err(CoverArtError::Io(kind)) => return Err(AnalyzeError::Decode(LoadError::Io(kind))),
+            Err(err) => Err(err),
+        };
+        Ok(cover_art
+            .inspect_err(|reason| {
+                tracing::warn!(
+                    ?reason,
+                    path = song.path,
+                    "a song has a cover that cannot be used"
+                );
+            })
+            .ok())
+    }
+
+    /// Puts the cover of the song in the cache. When that fails it is logged, and the song has no
+    /// cover until its file changes.
+    fn store_cover_art(&self, song: &Song, cover_art: &CoverArt) -> bool {
+        cover_art
+            .store(&self.cache_dir, &song.id)
+            .inspect_err(|err| {
+                tracing::warn!(%err, path = song.path, "cannot write the cover of a song to the cache");
+            })
+            .is_ok()
+    }
+
+    /// Writes what the pass found out about the song, and returns once that is committed. A song
+    /// whose file changed meanwhile has a new id by now, so nothing is written for it.
+    fn record(
+        &self,
+        song: &Song,
+        analysis: &Analysis,
+        has_cover_art: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), AnalyzeError> {
+        let measured = SongAnalysis {
+            loudness_lufs: analysis.loudness.integrated_lufs,
+            true_peak_dbtp: analysis.loudness.true_peak_dbtp,
+            cue_in_ms: analysis.cue_points.in_ms,
+            cue_out_ms: analysis.cue_points.out_ms,
+            has_cover_art,
+        };
         let analyzed_at = now_millis();
+        let id = song.id.clone();
+        self.write(cancel, move |conn| {
+            songs::set_analysis(conn, &id, &measured, analyzed_at).map(drop)
+        })
+    }
+
+    /// Writes that the song's file can't be decoded, and logs why once that is committed. Like
+    /// [`Analyzer::record`], it writes nothing for a song whose file changed meanwhile.
+    fn mark_failed(
+        &self,
+        song: &Song,
+        reason: &LoadError,
+        cancel: &CancelToken,
+    ) -> Result<(), AnalyzeError> {
+        let id = song.id.clone();
+        let marked = Arc::new(AtomicBool::new(false));
+        let marked_by_writer = Arc::clone(&marked);
+        self.write(cancel, move |conn| {
+            let updated = songs::set_analysis_failed(conn, &id)?;
+            marked_by_writer.store(updated, Ordering::Relaxed);
+            Ok(())
+        })?;
+        if marked.load(Ordering::Relaxed) {
+            tracing::warn!(
+                ?reason,
+                path = song.path,
+                "cannot decode a song, leaving it until its file changes"
+            );
+        }
+        Ok(())
+    }
+
+    /// Makes `change` on the writer, again after a pause while its queue is full, and returns
+    /// once it is committed. A cancelled pass writes nothing.
+    fn write(
+        &self,
+        cancel: &CancelToken,
+        change: impl Fn(&Connection) -> Result<(), Error> + Clone + Send + 'static,
+    ) -> Result<(), AnalyzeError> {
         let mut pause = FIRST_RETRY;
         let committed = loop {
             if cancel.is_cancelled() {
                 return Err(AnalyzeError::Cancelled);
             }
-            let id = song.id.clone();
-            let written = self
-                .writer
-                .write(move |conn| songs::set_analysis(conn, &id, analyzed_at).map(drop));
-            match written {
+            match self.writer.write(change.clone()) {
                 Ok(committed) => break committed,
                 Err(Error::WriterFull) => {
                     thread::sleep(pause);
@@ -328,6 +451,20 @@ impl Analyzer {
             .blocking_recv()
             .map_err(|_| Error::WriterStopped)??;
         Ok(())
+    }
+}
+
+/// Whether another pass over the same file would fail in the same way. A read that failed can
+/// work later: a share comes back, or a permission is restored.
+fn fails_until_the_file_changes(reason: &LoadError) -> bool {
+    match reason {
+        LoadError::Empty
+        | LoadError::Truncated
+        | LoadError::Unsupported
+        | LoadError::UnsupportedCodec
+        | LoadError::NoAudio
+        | LoadError::Corrupt => true,
+        LoadError::Io(_) | LoadError::Busy => false,
     }
 }
 
@@ -348,16 +485,25 @@ fn check_unchanged(song: &Song) -> Result<(), AnalyzeError> {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::time::SystemTime;
 
-    use streamline_core::media_protocol::peaks_path;
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::Picture;
+    use lofty::tag::{Tag, TagExt};
+    use streamline_core::media_protocol::{ART_SIZES, art_path, peaks_path};
     use streamline_core::pool::{JobError, QueuePlace};
     use streamline_db::Connection;
-    use streamline_media::{PEAK_LEVELS, read_seek_points};
+    use streamline_media::{PEAK_LEVELS, analyze_broken_file, read_seek_points};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::testing::TestLibrary;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -372,6 +518,17 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/audio")
             .join(name)
+    }
+
+    fn set_cover(path: &Path, cover: &[u8]) {
+        let mut tag = Tag::new(lofty::read_from_path(path).unwrap().primary_tag_type());
+        tag.push_picture(Picture::unchecked(cover.to_vec()).build());
+        tag.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    /// Two halves, 64 x 32 pixels.
+    fn cover() -> Vec<u8> {
+        fs::read(fixture("../pictures/progressive.jpg")).unwrap()
     }
 
     struct Setup {
@@ -457,6 +614,8 @@ mod tests {
                 missing: false,
                 peaks_key: None,
                 analyzed_at: None,
+                analysis_failed_key: None,
+                artwork_key: None,
             };
             let to_write = song.clone();
             block_on(async {
@@ -470,12 +629,73 @@ mod tests {
             self.song(&song.path)
         }
 
+        /// Like [`Setup::add_song`], for a file with these bytes as its cover.
+        fn add_song_with_cover(&self, fixture_name: &str, name: &str, cover: &[u8]) -> Song {
+            let path = self.music.join(name);
+            fs::copy(fixture(fixture_name), &path).unwrap();
+            set_cover(&path, cover);
+            self.scan(&path)
+        }
+
+        /// Which of the thumbnails of the song the cache has.
+        fn stored_art(&self, song: &Song) -> [bool; ART_SIZES.len()] {
+            ART_SIZES.map(|size| art_path(&self.cache, &song.id, size).is_file())
+        }
+
         fn song(&self, path: &str) -> Song {
             songs::get_by_path(&self.reader, path).unwrap().unwrap()
         }
 
         fn analyzed(&self, song: &Song) -> bool {
-            !self.song(&song.path).needs_analysis()
+            let row = self.song(&song.path);
+            row.analyzed_at.is_some() && row.peaks_key.as_deref() == Some(row.id.as_str())
+        }
+
+        /// The row of the song is marked as one that failed to decode.
+        fn marked(&self, song: &Song) -> bool {
+            let row = self.song(&song.path);
+            row.analysis_failed_key.as_deref() == Some(row.id.as_str())
+        }
+
+        fn run(&self, song: &Song, lane: Lane) -> Result<(), AnalyzeError> {
+            block_on(self.analyzer.analyze(song, lane).unwrap().join()).unwrap()
+        }
+
+        /// Analyses the pending songs, and returns once none waits or has a job.
+        fn run_pending(&self, songs: Vec<Song>) {
+            self.analyzer.analyze_pending(songs);
+            self.wait_until(
+                || self.pending_counts() == (0, 0),
+                "the pending songs were not let go",
+            );
+        }
+
+        /// Every read of the pass fails or panics once `broken_after` bytes are read.
+        fn break_reads(&mut self, broken_after: u64, panics: bool) {
+            self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+                analyze_broken_file(path, broken_after, panics, read_gate, cancelled)
+            });
+        }
+
+        /// The pass reads the file as it is again.
+        fn mend_reads(&mut self) {
+            self.analyzer.analyze_file = Arc::new(|path, read_gate, cancelled| {
+                streamline_media::analyze(path, read_gate, cancelled)
+            });
+        }
+
+        /// Holds a pass back before it opens the file: the receiver hears that it got there, and
+        /// the sender lets it go on.
+        fn pause_the_pass(&mut self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (arrived_sender, arrived) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+                arrived_sender.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                streamline_media::analyze(path, read_gate, cancelled)
+            });
+            (arrived, release)
         }
 
         /// Fills every thread of the bulk lane with a job that waits until the sender is dropped.
@@ -540,6 +760,168 @@ mod tests {
         }
         let seek_points = read_seek_points(&setup.cache, &song.id).unwrap();
         assert!(!seek_points.is_empty());
+    }
+
+    #[test]
+    fn an_analysis_stores_the_loudness_the_true_peak_and_the_cue_points() {
+        let setup = Setup::new();
+        for (fixture_name, name) in [
+            ("silence/edges.flac", "edges.flac"),
+            ("silence/silent.flac", "silent.flac"),
+        ] {
+            let song = setup.add_song(fixture_name, name);
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            let read_gate = Arc::new(ReadGate::new());
+            let measured =
+                streamline_media::analyze(&fixture(fixture_name), &read_gate, || false).unwrap();
+            assert_eq!(
+                songs::get_analysis(&setup.reader, &song.id).unwrap(),
+                Some(SongAnalysis {
+                    loudness_lufs: measured.loudness.integrated_lufs,
+                    true_peak_dbtp: measured.loudness.true_peak_dbtp,
+                    cue_in_ms: measured.cue_points.in_ms,
+                    cue_out_ms: measured.cue_points.out_ms,
+                    has_cover_art: false,
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_analysis_stores_the_cover_and_sets_the_artwork_key() {
+        let setup = Setup::new();
+        for (fixture_name, name) in [
+            ("mp3-cbr.mp3", "a.mp3"),
+            ("flac.flac", "a.flac"),
+            ("aac-faststart.m4a", "a.m4a"),
+        ] {
+            let song = setup.add_song_with_cover(fixture_name, name, &cover());
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            let analyzed = setup.song(&song.path);
+            assert_eq!(analyzed.artwork_key.as_deref(), Some(song.id.as_str()));
+            assert!(setup.analyzed(&song), "{name}");
+            assert_eq!(setup.stored_art(&song), [true; _], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_song_without_a_cover_is_analysed_and_has_no_artwork_key() {
+        let setup = Setup::new();
+        let song = setup.add_song("mp3-cbr.mp3", "a.mp3");
+
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+        assert_eq!(setup.stored_art(&song), [false; _]);
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_used_does_not_fail_the_analysis() {
+        let setup = Setup::new();
+        let cut_off = &cover()[..200];
+        for (name, bytes) in [("cut-off.flac", cut_off), ("text.flac", b"not a picture")] {
+            let song = setup.add_song_with_cover("flac.flac", name, bytes);
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            assert!(setup.analyzed(&song), "{name}");
+            assert!(!setup.marked(&song), "{name}");
+            assert_eq!(setup.song(&song.path).artwork_key, None, "{name}");
+            assert_eq!(setup.stored_art(&song), [false; _], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_stored_does_not_fail_the_analysis() {
+        let setup = Setup::new();
+        fs::create_dir(&setup.cache).unwrap();
+        fs::write(setup.cache.join("art"), "a file where the folder goes").unwrap();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+    }
+
+    #[test]
+    fn a_share_that_drops_before_the_cover_is_read_ends_the_pass_and_the_next_tries_again() {
+        let mut setup = Setup::new();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        let elsewhere = setup.music.join("elsewhere");
+        let dropped_to = elsewhere.clone();
+        setup.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
+            let analysis = streamline_media::analyze(path, read_gate, cancelled);
+            fs::rename(path, &dropped_to).unwrap();
+            analysis
+        });
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Decode(LoadError::Io(io::ErrorKind::NotFound)))
+            ),
+            "{outcome:?}"
+        );
+        assert!(!setup.marked(&song));
+        assert!(setup.song(&song.path).needs_analysis());
+        assert!(!setup.cache.exists(), "something is stored");
+
+        fs::rename(&elsewhere, &song.path).unwrap();
+        setup.mend_reads();
+        setup.run_pending(vec![setup.song(&song.path)]);
+
+        assert!(setup.analyzed(&song));
+        assert_eq!(setup.stored_art(&song), [true; _]);
+    }
+
+    #[test]
+    fn a_cover_waits_for_its_turn_until_the_job_is_cancelled() {
+        let setup = Setup::new();
+        let first = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        let second = setup.add_song_with_cover("flac.flac", "b.flac", &cover());
+        let without_cover = setup.add_song("flac.flac", "c.flac");
+        let turn = setup.analyzer.cover_turns.take(Lane::Bulk, || false);
+
+        setup.run(&without_cover, Lane::Bulk).unwrap();
+        let cancelled = setup.analyzer.analyze(&first, Lane::Bulk).unwrap();
+        let waiting = setup.analyzer.analyze(&second, Lane::Interactive).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(!setup.analyzed(&first) && !setup.analyzed(&second));
+        cancelled.cancel();
+        assert!(matches!(
+            block_on(cancelled.join()),
+            Err(JobError::Cancelled)
+        ));
+        assert!(!peaks_path(&setup.cache, &first.id, 0).exists());
+
+        drop(turn);
+
+        block_on(waiting.join()).unwrap().unwrap();
+        assert_eq!(setup.stored_art(&second), [true; _]);
+    }
+
+    #[test]
+    fn a_song_that_loses_its_cover_loses_its_artwork_key() {
+        let setup = Setup::new();
+        let song = setup.add_song_with_cover("flac.flac", "a.flac", &cover());
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        let without_cover = setup.add_song("flac.flac", "a.flac");
+        assert_ne!(without_cover.id, song.id);
+        setup.run(&without_cover, Lane::Bulk).unwrap();
+
+        assert!(setup.analyzed(&without_cover));
+        assert_eq!(setup.song(&song.path).artwork_key, None);
+        assert_eq!(setup.stored_art(&without_cover), [false; _]);
     }
 
     #[test]
@@ -616,19 +998,325 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_decoded_stays_unanalysed() {
+    fn a_file_that_fails_to_decode_is_marked_and_gets_no_job_again() {
         let setup = Setup::new();
-        let path = setup.music.join("notes.mp3");
-        fs::write(&path, b"this is not audio").unwrap();
-        let song = setup.scan(&path);
+        let song = setup.add_song("bad/zero-channels.wav", "a.wav");
 
-        let outcome = block_on(setup.analyzer.analyze(&song, Lane::Bulk).unwrap().join());
+        setup.run_pending(vec![song.clone()]);
 
+        assert!(setup.marked(&song));
+        assert!(!setup.analyzed(&song));
+        let release = setup.occupy_bulk_lane();
+        setup.analyzer.analyze_pending(vec![setup.song(&song.path)]);
+        assert_eq!(setup.pending_counts(), (0, 0));
+        drop(release);
+    }
+
+    /// The header of a WAV file, and no samples.
+    fn wav_without_samples() -> Vec<u8> {
+        let mut wav = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        // PCM, mono, 8000 Hz, 16 bits.
+        wav.extend_from_slice(b"\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0");
+        wav.extend_from_slice(b"data\0\0\0\0");
+        wav
+    }
+
+    #[test]
+    fn every_reason_that_says_the_file_is_bad_marks_the_song() {
+        let setup = Setup::new();
+        let silent = setup.music.join("no-samples.wav");
+        fs::write(&silent, wav_without_samples()).unwrap();
+        let songs = [
+            (
+                setup.add_song("bad/empty.mp3", "empty.mp3"),
+                LoadError::Empty,
+            ),
+            (
+                setup.add_song("bad/truncated.flac", "truncated.flac"),
+                LoadError::Truncated,
+            ),
+            (
+                setup.add_song("bad/not-audio.mp3", "not-audio.mp3"),
+                LoadError::Unsupported,
+            ),
+            (
+                setup.add_song("bad/alac.m4a", "alac.m4a"),
+                LoadError::UnsupportedCodec,
+            ),
+            (setup.scan(&silent), LoadError::NoAudio),
+            (
+                setup.add_song("bad/zero-channels.wav", "corrupt.wav"),
+                LoadError::Corrupt,
+            ),
+        ];
+
+        for (song, reason) in songs {
+            let outcome = setup.run(&song, Lane::Bulk);
+
+            assert!(
+                matches!(&outcome, Err(AnalyzeError::Decode(found)) if *found == reason),
+                "{reason:?}: {outcome:?}"
+            );
+            assert!(setup.marked(&song), "{reason:?}");
+            assert!(!setup.song(&song.path).needs_analysis(), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_decoder_marks_the_song() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        setup.break_reads(100, true);
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(outcome, Err(AnalyzeError::Decode(LoadError::Corrupt))),
+            "{outcome:?}"
+        );
+        assert!(setup.marked(&song));
+    }
+
+    #[test]
+    fn a_marked_song_that_becomes_next_is_not_read_again() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        setup.run_pending(vec![song.clone()]);
+        setup.analyzer.analyze_file = Arc::new(|path, _, _| panic!("{path:?} was read again"));
+
+        let outcome = setup.run(&setup.song(&song.path), Lane::Interactive);
+
+        assert!(matches!(outcome, Ok(())), "{outcome:?}");
+    }
+
+    /// An analyzer over the library of the test, which caches in `cache`.
+    fn analyzer_of(test: &TestLibrary, cache: &TempDir) -> Analyzer {
+        Analyzer::new(
+            Arc::clone(&test.writer),
+            Arc::clone(&test.read_gate),
+            test.pool.clone(),
+            cache.path().to_owned(),
+        )
+    }
+
+    /// The pass fails on `broken`, the file check sees the file turn into `flac.flac`, and the
+    /// pass after it stores the peaks.
+    fn assert_a_mended_file_is_analysed_again(broken: &[u8]) {
+        let test = TestLibrary::new();
+        let cache = tempfile::tempdir().unwrap();
+        let analyzer = analyzer_of(&test, &cache);
+        let path = test.create("a.flac", broken);
+        test.import_music();
+        let failed = test.song(&path).unwrap();
+        let outcome = block_on(analyzer.analyze(&failed, Lane::Bulk).unwrap().join());
         assert!(
             matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
             "{outcome:?}"
         );
+        assert!(!test.song(&path).unwrap().needs_analysis());
+
+        fs::write(&path, fs::read(fixture("flac.flac")).unwrap()).unwrap();
+        // A time of its own, so the check sees a change also when the size is the same.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        test.library
+            .check_files(std::slice::from_ref(&failed.id))
+            .unwrap();
+        test.wait_until_checks_done();
+
+        let changed = test.song(&path).unwrap();
+        assert_ne!(changed.id, failed.id);
+        assert!(changed.needs_analysis());
+        let outcome = block_on(analyzer.analyze(&changed, Lane::Bulk).unwrap().join());
+        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        assert_eq!(
+            test.song(&path).unwrap().peaks_key.as_deref(),
+            Some(changed.id.as_str())
+        );
+        assert!(peaks_path(cache.path(), &changed.id, 0).exists());
+    }
+
+    #[test]
+    fn a_marked_song_whose_file_changes_size_is_analysed_again() {
+        assert_a_mended_file_is_analysed_again(b"this is not audio");
+    }
+
+    #[test]
+    fn a_marked_song_whose_file_changes_only_its_time_is_analysed_again() {
+        let size = fs::metadata(fixture("flac.flac")).unwrap().len();
+        assert_a_mended_file_is_analysed_again(&vec![b'x'; size as usize]);
+    }
+
+    #[test]
+    fn a_file_that_changes_during_a_pass_that_fails_leaves_the_song_unmarked() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        let (arrived, release) = setup.pause_the_pass();
+        let handle = setup.analyzer.analyze(&song, Lane::Bulk).unwrap();
+        arrived.recv_timeout(WAIT).expect("the pass started");
+
+        let touched = File::options().write(true).open(&song.path).unwrap();
+        touched
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let rescanned = setup.scan(Path::new(&song.path));
+        release.send(()).unwrap();
+
+        let outcome = block_on(handle.join());
+        assert!(
+            matches!(outcome, Ok(Err(AnalyzeError::Decode(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        assert!(rescanned.needs_analysis());
         assert!(setup.song(&song.path).needs_analysis());
+    }
+
+    #[test]
+    fn a_cancelled_pass_marks_no_song() {
+        let mut setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "a.mp3");
+        let (arrived, release) = setup.pause_the_pass();
+        setup.analyzer.analyze_pending(vec![song.clone()]);
+        arrived.recv_timeout(WAIT).expect("the pass started");
+
+        setup.pool.cancel_key(&song.id);
+        release.send(()).unwrap();
+        setup.wait_until(
+            || setup.pending_counts() == (0, 0),
+            "the cancelled job did not end",
+        );
+
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        assert!(!setup.analyzed(&song));
+    }
+
+    #[test]
+    fn a_share_that_drops_marks_no_song_and_the_next_pass_tries_it_again() {
+        let size = fs::metadata(fixture("flac.flac")).unwrap().len();
+        // Before the probe is finished, and after audio was decoded.
+        for broken_after in [100, size * 3 / 4] {
+            let mut setup = Setup::new();
+            let song = setup.add_song("flac.flac", "a.flac");
+            setup.break_reads(broken_after, false);
+
+            let outcome = setup.run(&song, Lane::Bulk);
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(AnalyzeError::Decode(LoadError::Io(
+                        io::ErrorKind::ConnectionReset
+                    )))
+                ),
+                "after {broken_after} bytes: {outcome:?}"
+            );
+            let row = setup.song(&song.path);
+            assert_eq!(row.analysis_failed_key, None);
+            assert!(row.needs_analysis());
+
+            setup.mend_reads();
+            setup.run_pending(vec![row]);
+
+            assert!(setup.analyzed(&song));
+            assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_not_marked_and_is_analysed_once_it_is_back() {
+        let setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        let elsewhere = setup.music.join("elsewhere");
+        fs::rename(&song.path, &elsewhere).unwrap();
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Unreadable(io::ErrorKind::NotFound))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        fs::rename(&elsewhere, &song.path).unwrap();
+        setup.run_pending(vec![setup.song(&song.path)]);
+        assert!(setup.analyzed(&song));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_opened_is_not_marked_and_is_analysed_once_it_may() {
+        let setup = Setup::new();
+        let song = setup.add_song("flac.flac", "a.flac");
+        fs::set_permissions(&song.path, Permissions::from_mode(0o000)).unwrap();
+
+        let outcome = setup.run(&song, Lane::Bulk);
+
+        assert!(
+            matches!(
+                outcome,
+                Err(AnalyzeError::Decode(LoadError::Io(
+                    io::ErrorKind::PermissionDenied
+                )))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(setup.song(&song.path).analysis_failed_key, None);
+        fs::set_permissions(&song.path, Permissions::from_mode(0o644)).unwrap();
+        setup.run_pending(vec![setup.song(&song.path)]);
+        assert!(setup.analyzed(&song));
+    }
+
+    /// What the whole test run logs.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_song_that_fails_to_decode_is_logged_once() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        // Global, because the pass runs on a thread of the pool.
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+        .unwrap();
+        let setup = Setup::new();
+        let song = setup.add_song("bad/not-audio.mp3", "logged-once.mp3");
+
+        setup.run_pending(vec![song.clone()]);
+        setup.run_pending(vec![setup.song(&song.path)]);
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // By the file name: the log writes the path quoted, which doubles each `\` of Windows.
+        let about_the_song: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("logged-once.mp3"))
+            .collect();
+        assert_eq!(about_the_song.len(), 1, "{about_the_song:?}");
+        assert!(
+            about_the_song[0].contains("Unsupported"),
+            "{about_the_song:?}"
+        );
     }
 
     #[test]

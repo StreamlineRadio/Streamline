@@ -1,0 +1,25 @@
+{
+	"name": "@streamline/ffmpeg-tools",
+	"version": "0.0.1",
+	"private": true,
+	"license": "AGPL-3.0-only",
+	"type": "module",
+	"scripts": {
+		"check": "tsc --noEmit",
+		"lint": "prettier --check . && eslint .",
+		"lint:fix": "prettier --write . && eslint --fix .",
+		"test": "node --test \"*.test.ts\""
+	},
+	"lint-staged": {
+		"*.ts": [
+			"prettier --write",
+			"eslint --fix --quiet"
+		],
+		"*.{json,md}": "prettier --write"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.11",
+		"eslint": "^10.16.0",
+		"typescript": "^6.0.3"
+	}
+}

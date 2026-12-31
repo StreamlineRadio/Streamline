@@ -18,6 +18,8 @@ pub enum Step {
     Hangup,
     /// Reads the request, answers with this status and closes the connection.
     Reply(u16),
+    /// Reads the request and never answers, until the client hangs up.
+    Silence,
     /// Lets the source on and takes its audio, until the source hangs up or the time is up.
     Accept(Option<Duration>),
 }
@@ -25,6 +27,8 @@ pub enum Step {
 #[derive(Clone)]
 pub struct Connection {
     pub at: Instant,
+    /// The first line of the request.
+    pub request: String,
     pub body: Vec<u8>,
     /// The client hung up.
     pub closed: bool,
@@ -64,6 +68,7 @@ impl Server {
                     let mut connections = lock(&accepted);
                     connections.push(Connection {
                         at: Instant::now(),
+                        request: String::new(),
                         body: Vec::new(),
                         closed: false,
                     });
@@ -120,14 +125,21 @@ async fn serve(
             Ok(count) => received.extend_from_slice(&buffer[..count]),
         }
     };
-    lock(&connections)[index]
-        .body
-        .extend_from_slice(&received[head_end..]);
+    {
+        let connection = &mut lock(&connections)[index];
+        let head = String::from_utf8_lossy(&received[..head_end]);
+        connection.request = head.lines().next().unwrap_or_default().to_owned();
+        connection.body.extend_from_slice(&received[head_end..]);
+    }
     match step {
         Step::Hangup => {}
         Step::Reply(status) => {
             let reply = format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\n\r\n");
             let _ = socket.write_all(reply.as_bytes()).await;
+        }
+        Step::Silence => {
+            let _ = socket.read(&mut [0]).await;
+            lock(&connections)[index].closed = true;
         }
         Step::Accept(limit) => {
             if socket.write_all(CONTINUE).await.is_err() {

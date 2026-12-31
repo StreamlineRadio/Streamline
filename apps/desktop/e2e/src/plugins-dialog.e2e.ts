@@ -585,6 +585,6 @@ describe('the list of plugins', () => {
 		await pressButton('Open its window');
 
 		await waitUntil('the dialogs to go', async () => !(await isThere(DIALOG)));
-		await waitUntil('its window', () => isThere(`section[aria-label="${DROPPED}"]`));
+		await waitUntil('its window', () => isThere('section[aria-label="Dropped"]'));
 	});
 });

@@ -39,7 +39,7 @@ export class StoreMirror {
 					entry.state as StoreState
 				])
 			);
-			for (const entryKey of [...this.#present]) {
+			for (const entryKey of Array.from(this.#present)) {
 				if (!received.has(entryKey)) this.#drop(entryKey);
 			}
 			for (const [entryKey, state] of received) this.#put(entryKey, state);

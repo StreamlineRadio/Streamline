@@ -23,7 +23,7 @@ const DEVICE_CALLBACKS: u64 = 40;
 struct Level;
 
 impl Node for Level {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         *output = [[LEVEL; BLOCK_FRAMES]; CHANNELS];
     }
 }

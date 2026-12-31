@@ -107,34 +107,6 @@ ${requires.join('')}${settings}`;
 };
 
 /**
- * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `ui/dist/`.
- * It can get another id, and leave out one of its files.
- */
-export const packExample = (
-	name: string,
-	{ moduleId, without }: { moduleId?: string; without?: string } = {}
-): Buffer => {
-	const example = path.join(repoRoot, 'sdk/examples', name);
-	const built = path.join(example, 'ui/dist');
-	const names = readdirSync(built, { recursive: true, withFileTypes: true })
-		.filter((entry) => entry.isFile())
-		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
-	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
-	const files: Record<string, string | Buffer> = {
-		...Object.fromEntries(
-			names.map((file) => [
-				`ui/${file.replaceAll(path.sep, '/')}`,
-				readFileSync(path.join(built, file))
-			])
-		),
-		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
-		'logic.wasm': EMPTY_COMPONENT
-	};
-	if (without) delete files[without];
-	return pack(files);
-};
-
-/**
  * A `.slplugin` of a module with the logic of `dev/test-module/background`. Its command `act` of
  * `test:background@1` does whatever a test asks, such as show a message. The id has to start with
  * `test.`, because the interface is from there. The module only has a window when it gets a page for
@@ -186,6 +158,34 @@ kind = "headless"
 `,
 		'logic.wasm': EMPTY_COMPONENT
 	});
+
+/**
+ * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `ui/dist/`.
+ * It can get another id, and leave out one of its files.
+ */
+export const packExample = (
+	name: string,
+	{ moduleId, without }: { moduleId?: string; without?: string } = {}
+): Buffer => {
+	const example = path.join(repoRoot, 'sdk/examples', name);
+	const built = path.join(example, 'ui/dist');
+	const names = readdirSync(built, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
+	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
+	const files: Record<string, string | Buffer> = {
+		...Object.fromEntries(
+			names.map((file) => [
+				`ui/${file.replaceAll(path.sep, '/')}`,
+				readFileSync(path.join(built, file))
+			])
+		),
+		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
+		'logic.wasm': EMPTY_COMPONENT
+	};
+	if (without) delete files[without];
+	return pack(files);
+};
 
 const inUi = (ui: Record<string, string>) =>
 	Object.fromEntries(Object.entries(ui).map(([name, content]) => [`ui/${name}`, content]));

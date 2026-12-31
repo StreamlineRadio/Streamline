@@ -38,3 +38,8 @@ encode "$source_wav" edges.mp3 -c:a libmp3lame -b:a 192k
 
 ffmpeg_quiet -f lavfi -i "anullsrc=r=44100:cl=stereo:d=3" -c:a pcm_s16le "$work_dir/silent.wav"
 encode "$work_dir/silent.wav" silent.flac -c:a flac
+
+# 2 s of the chord, 20 s of digital silence and 2 s of the chord, in a file without a length in it.
+gap="if(between(t\,2\,22)\,0\,${chord})"
+ffmpeg_quiet -f lavfi -i "aevalsrc=exprs=${gap}:s=44100:d=24" -c:a pcm_s16le "$work_dir/gap.wav"
+encode "$work_dir/gap.wav" gap.aac -c:a aac -b:a 64k

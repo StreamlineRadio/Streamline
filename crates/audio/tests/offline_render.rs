@@ -24,7 +24,7 @@ struct HotTone {
 }
 
 impl Node for HotTone {
-    fn process(&mut self, _input: &Block, output: &mut Block) {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
         self.rendered_on
             .lock()
             .unwrap()

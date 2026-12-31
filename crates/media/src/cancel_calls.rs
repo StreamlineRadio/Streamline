@@ -92,8 +92,8 @@ mod tests {
 
         cancel_until_it_ends(thread);
 
-        for _ in 0..3 {
-            assert_eq!(reads_ended.recv_timeout(WAIT), Ok(ABORTED));
+        for read in 1..=3 {
+            assert_eq!(reads_ended.recv_timeout(WAIT), Ok(ABORTED), "read {read}");
         }
     }
 

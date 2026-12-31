@@ -94,7 +94,8 @@ export interface HostApi {
 	/**
 	 * Sends a command to an instance. The names of the command and of the arguments in the payload are
 	 * in camelCase. Commands to one instance are done one at a time, in the order in which they were
-	 * sent. Rejects with a `HostError`.
+	 * sent. Rejects with a `HostError`. When the page of the app hung, the answer can get lost. That is
+	 * a `failed` too, and then the command may have been done.
 	 *
 	 * For an interface of the app, the command, its payload and its answer have their types. For one of
 	 * another plugin the answer is unknown.

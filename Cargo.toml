@@ -3,6 +3,7 @@ resolver = "3"
 members = [
 	"apps/desktop/src-tauri",
 	"crates/*",
+	"dev/test-ffmpeg",
 	"dev/test-module",
 	"dev/test-module/background",
 	"dev/test-module/guest",
@@ -36,3 +37,7 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 undocumented_unsafe_blocks = "warn"
+
+# The analysis pass of a debug build spends most of its time in here.
+[profile.dev.package.ebur128]
+opt-level = 3

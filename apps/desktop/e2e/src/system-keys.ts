@@ -1,12 +1,13 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 
 /** The largest coordinate of X11, which stops at the edge of the screen. */
 const FARTHEST = '32767';
 
-async function xdotool(...args: string[]): Promise<void> {
+async function xdotool(args: string[], display = process.env.DISPLAY): Promise<void> {
 	try {
-		await promisify(execFile)('xdotool', args);
+		await promisify(execFile)('xdotool', args, { env: { ...process.env, DISPLAY: display } });
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
 		throw new Error(
@@ -26,7 +27,7 @@ async function xdotool(...args: string[]): Promise<void> {
  */
 export async function putSystemMouseAside(): Promise<void> {
 	if (process.env.WAYLAND_DISPLAY !== undefined) return;
-	await xdotool('mousemove', FARTHEST, FARTHEST);
+	await xdotool(['mousemove', FARTHEST, FARTHEST]);
 }
 
 /**
@@ -35,10 +36,43 @@ export async function putSystemMouseAside(): Promise<void> {
  */
 export async function whileShiftIsHeld(action: () => Promise<unknown>): Promise<void> {
 	if (process.env.WAYLAND_DISPLAY !== undefined) return void (await action());
-	await xdotool('keydown', 'Shift_L');
+	await xdotool(['keydown', 'Shift_L']);
 	try {
 		await action();
 	} finally {
-		await xdotool('keyup', 'Shift_L');
+		await xdotool(['keyup', 'Shift_L']);
 	}
+}
+
+export interface Display {
+	/** For the app: X11, also when this runs under Wayland. */
+	environment: Record<string, string>;
+	/** Moves the mouse and presses its buttons, by the commands of xdotool. */
+	useMouse: (...commands: (string | number)[]) => Promise<void>;
+	stop: () => void;
+}
+
+/**
+ * A display with one app on it and a mouse that no other test moves. A list or a menu that is open
+ * only takes the mouse of the display: WebDriver sends its own to the webview.
+ */
+export async function startDisplay(): Promise<Display> {
+	const server = spawn('Xvfb', ['-displayfd', '1', '-screen', '0', '1280x800x24'], {
+		stdio: ['ignore', 'pipe', 'ignore']
+	});
+	try {
+		await once(server, 'spawn');
+	} catch (err) {
+		throw new Error('This test needs a display of its own. Install the xvfb package.', {
+			cause: err
+		});
+	}
+	process.once('exit', () => server.kill());
+	const [displayNumber] = (await once(server.stdout, 'data')) as [Buffer];
+	const display = `:${String(displayNumber).trim()}`;
+	return {
+		environment: { DISPLAY: display, GDK_BACKEND: 'x11' },
+		useMouse: (...commands) => xdotool(commands.map(String), display),
+		stop: () => server.kill()
+	};
 }

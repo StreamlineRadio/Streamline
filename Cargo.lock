@@ -5407,6 +5407,7 @@ name = "streamline"
 version = "0.0.1"
 dependencies = [
  "assert_no_alloc",
+ "block2 0.6.2",
  "gtk",
  "libc",
  "memory-stats",

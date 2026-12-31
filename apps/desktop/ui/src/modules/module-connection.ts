@@ -162,6 +162,11 @@ export class ModuleConnection {
 		this.#port?.postMessage({ kind: 'settingsChanged', values } satisfies HostMessage);
 	}
 
+	/** The page says that the user presses or lets go in it. */
+	hear(what: 'pressed' | 'letGo') {
+		this.#songDrags?.hear(what);
+	}
+
 	/** What the user set last in the settings dialog may still wait, and nobody would save it later. */
 	close() {
 		for (const stop of this.#stopFollowing) stop();

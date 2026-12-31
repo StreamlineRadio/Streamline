@@ -370,12 +370,21 @@ describe('the modules in the app', () => {
 		assert.equal(await first, false);
 		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
 
+		// A question that comes while the window is there goes on top of it.
+		const installWindowWaits = () =>
+			run<boolean>(`return document.querySelector('[role="dialog"]').inert;`);
 		const second = setEnabled(DECK, false);
-		await dialogsBecome([QUESTION], `${QUESTION}: Cancel`);
+		await dialogsBecome([INSTALL, QUESTION], `${QUESTION}: Cancel`);
+		assert.equal(await installWindowWaits(), true);
 		await app.ui.press(KEYS.escape);
 		assert.equal(await second, false);
 		await dialogsBecome([INSTALL], `${INSTALL}: Cancel`);
-		await app.ui.press(KEYS.escape);
+		assert.equal(await installWindowWaits(), false);
+		// Its button, which has the focus again, closes it.
+		const { x, y, width, height } = await run<Place>(
+			'return document.activeElement.getBoundingClientRect().toJSON();'
+		);
+		await app.ui.clickAt({ x: x + width / 2, y: y + height / 2 });
 
 		await waitUntil('no dialog', async () => (await dialogs()).titles.length === 0);
 		assert.equal(await deckIsPlaying(), true);

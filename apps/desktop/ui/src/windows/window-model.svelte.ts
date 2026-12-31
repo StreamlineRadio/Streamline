@@ -1,5 +1,10 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
+import {
+	commands,
+	type LayoutSummary,
+	type ModuleInstance,
+	type SettingKey
+} from '../lib/bindings';
 import { freeSpot } from './free-spot';
 import {
 	isReachable,
@@ -20,6 +25,8 @@ import {
 
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
+	/** All layouts, in the order in which they were made. */
+	layouts = $state<LayoutSummary[]>([]);
 	/** The windows on screen. Those of a module that is off or hidden are away, and keep their place. */
 	shown = $derived(this.windows.filter((moduleWindow) => this.#isShown(moduleWindow)));
 	viewport = $state<Size>({ width: 0, height: 0 });
@@ -59,6 +66,21 @@ export class WindowModel {
 	}
 
 	/**
+	 * Shows the windows of another layout once it has taken over. The ones there are stay until what
+	 * plays has faded out, and for good when the user says no.
+	 */
+	switchLayout(layoutId: string) {
+		return this.#inTurn(async () => {
+			const switched = await commands.layoutSwitch(layoutId).catch((err) => {
+				console.warn('cannot switch to the layout', err);
+				// Either one can be open now.
+				return true;
+			});
+			if (switched) await this.#load();
+		});
+	}
+
+	/**
 	 * Adds a window of a module in the first free spot, on top, and returns its id. One at a time,
 	 * because each one takes a spot that the next can't have.
 	 */
@@ -90,14 +112,19 @@ export class WindowModel {
 
 	// The windows wait for the defaults, so none shows a standard value that then changes.
 	async #load() {
-		const [layout, defaults] = await Promise.all([
+		const [layout, layouts, defaults] = await Promise.all([
 			commands.layoutActive(),
+			commands.layoutList().catch((err) => {
+				console.warn('cannot load the list of layouts', err);
+				return [];
+			}),
 			commands.windowDefaults().catch((err) => {
 				console.warn('cannot load the window defaults', err);
 				return {};
 			})
 		]);
 		this.windowDefaults = defaults;
+		this.layouts = layouts;
 		this.windows = layout?.instances ?? [];
 		this.#renumber(this.#stackingOrder());
 	}

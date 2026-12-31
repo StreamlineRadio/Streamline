@@ -106,9 +106,16 @@ export const commands = {
 	 * Saves the layout and replaces its module windows, and its routing when there is one in
 	 * `layout`. An active layout becomes the active one.
 	 * The modules and the decks follow the layout that is active then, also after a failed save, which
-	 * can leave either layout active.
+	 * can leave either layout active. A save that has another layout take over, or the active one close,
+	 * asks like `layout_switch`, and answers `false` when nothing was saved.
 	 */
-	layoutSave: (layout: LayoutToSave_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
+	layoutSave: (layout: LayoutToSave_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("layout_save", { layout }, options),
+	/**
+	 * Has another layout take over as the active one. What plays fades out first, which takes a second, and
+	 * what the new layout has runs by the time that this answers. While the app is on air the user is asked
+	 * first: `false` when he kept the layout that is open.
+	 */
+	layoutSwitch: (layoutId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("layout_switch", { layoutId }, options),
 	/**
 	 * Adds an empty window of a module to the active layout, in front of the others, and returns it.
 	 * The module or the deck of it runs by then, or says in its window why not.

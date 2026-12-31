@@ -629,6 +629,20 @@ impl Layouts {
         result
     }
 
+    /// Has the layout with this id take over as the active one, as it is stored, and waits for the
+    /// commit like `save`. Nothing changes when it is the active one already.
+    pub fn switch_to(&self, id: &str) -> Result<(), LayoutError> {
+        if self.active().is_some_and(|active| active.id == id) {
+            return Ok(());
+        }
+        let layout = self.load(id)?;
+        let layout = layout.ok_or_else(|| LayoutError::NotFound(id.to_owned()))?;
+        self.save(Layout {
+            is_active: true,
+            ..layout
+        })
+    }
+
     /// Changes one module window of the active layout and schedules a save. Does nothing
     /// without an active layout, or when it has no such window.
     pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) {
@@ -1268,6 +1282,49 @@ mod tests {
             .collect();
         assert_eq!(active, ["second"]);
         assert_eq!(layouts.active().unwrap().id, "second");
+    }
+
+    #[test]
+    fn a_switch_opens_the_other_layout_as_it_was_and_keeps_the_changes_of_the_first() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("other", false)).unwrap();
+        layouts.save(layout("main", true)).unwrap();
+        let other = layouts.load("other").unwrap().unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+
+        layouts.switch_to("other").unwrap();
+
+        let active = layouts.active().unwrap();
+        assert_eq!((active.id.as_str(), active.is_active), ("other", true));
+        assert_eq!(active.instances, other.instances);
+        assert_eq!(active.routing, other.routing);
+        let stored = fixture.stored_instance("main", "main-deck").unwrap();
+        assert_eq!(stored.x, 99.0);
+        let open: Vec<bool> = layouts
+            .list()
+            .unwrap()
+            .iter()
+            .map(|it| it.is_active)
+            .collect();
+        assert_eq!(open, [true, false]);
+        drop(layouts);
+        assert_eq!(fixture.open(SAVE_DEBOUNCE).active().unwrap().id, "other");
+    }
+
+    #[test]
+    fn a_switch_to_the_open_layout_or_to_none_changes_nothing() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(layout("main", true)).unwrap();
+        layouts.update_instance("main-deck", move_to(99.0));
+        let before = layouts.active().unwrap();
+
+        layouts.switch_to("main").unwrap();
+        let unknown = layouts.switch_to("gone");
+
+        assert_eq!(unknown, Err(LayoutError::NotFound("gone".to_owned())));
+        assert_eq!(layouts.active().unwrap(), before);
     }
 
     #[test]
@@ -2868,6 +2925,65 @@ mod tests {
 
         assert!(layouts.set_encoder_inputs(Vec::new()));
         assert!(to_mixer("main") && to_mixer("other"));
+    }
+
+    /// The window of a plugin that is gone holds the one free input of the mixer, and another plugin
+    /// would like to have it.
+    #[test]
+    fn a_window_without_its_plugin_keeps_its_place_in_the_wiring_when_the_layout_comes_back() {
+        const STINGS: &str = "com.bob.stings";
+        let mut known = Plugins::clone(&plugins());
+        let jingles = known.read.get_mut(JINGLES).unwrap();
+        let free = format!("{MIXER}?free").parse().unwrap();
+        jingles.ports[0].connect = Some(Connect::All(vec![free]));
+        let stings = jingles.clone();
+        known.read.insert(STINGS.to_owned(), stings);
+        known.installed.insert(STINGS.to_owned());
+        let mut without_jingles = known.clone();
+        without_jingles.read.remove(JINGLES);
+        without_jingles.installed.remove(JINGLES);
+
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.set_plugins(Arc::new(known));
+        let mut main = plugin_layout("main");
+        let last = instance("main-stings", STINGS, "");
+        main.instances.push(last);
+        let deck = Endpoint::new(NodeId::Module("main-0".to_owned()), routing::OUT);
+        main.routing.manual_ports = vec![deck];
+        layouts.save(main).unwrap();
+        layouts.save(plugin_layout("other")).unwrap();
+        layouts.switch_to("main").unwrap();
+        let everything = [
+            "main-jingles → main-mixer",
+            "main-mixer → host:master",
+            "main-stings → host:monitor",
+        ];
+        let connected = |layouts: &Layouts| {
+            let active = layouts.active().unwrap();
+            assert_eq!(active.id, "main");
+            assert_eq!(active.routing.manual_ports.len(), 1);
+            let mut connected = connections(&active);
+            connected.sort();
+            connected
+        };
+        assert_eq!(connected(&layouts), everything);
+
+        layouts.set_plugins(Arc::new(without_jingles.clone()));
+        for _ in 0..2 {
+            layouts.switch_to("other").unwrap();
+            layouts.switch_to("main").unwrap();
+            assert_eq!(connected(&layouts), everything);
+        }
+        layouts.switch_to("other").unwrap();
+        drop(layouts);
+
+        // The next start of the app knows no plugin yet.
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.switch_to("main").unwrap();
+        assert_eq!(connected(&layouts), everything);
+        layouts.set_plugins(Arc::new(without_jingles));
+        assert_eq!(connected(&layouts), everything);
     }
 
     /// The same plugins, with a mixer that asks for the monitor and plays for nobody else.

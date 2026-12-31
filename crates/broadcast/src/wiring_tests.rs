@@ -1851,3 +1851,79 @@ fn an_encoder_gets_nothing_of_what_a_dj_heard_of_a_microphone_while_the_engine_s
         assert_silent(&encoder.blocks());
     }
 }
+
+/// The way from one layout to another, as `Decks::follow` has the engine go it: the sound of the old one
+/// fades out in the graph that it plays in, and then the new graph comes.
+#[test]
+fn a_switch_to_another_layout_fades_out_and_in_again_and_no_encoder_misses_a_frame() {
+    const FADE_BLOCKS: usize = 100;
+    let mut studio = Studio::new();
+    let old = [studio.playing_deck("a"), studio.playing_deck("b")];
+    studio.change(&[&old[0], &old[1]], &on_air_and_talk());
+    let mut encoders =
+        [("host:master", LEVEL), ("bus:talk", talk_level())].map(|(input, level)| {
+            let tap_id = level.to_bits().into();
+            (studio.encoder(tap_id, input), input, level)
+        });
+    studio.listen();
+    for (encoder, input, level) in &mut encoders {
+        encoder.assert_hears(input);
+        let before = samples(&encoder.blocks(), 0);
+        assert!((before.last().unwrap() - *level).abs() < 1e-5);
+    }
+
+    let fade_frames = FADE_BLOCKS * BLOCK_FRAMES;
+    let fade = Duration::from_secs_f64(fade_frames as f64 / f64::from(SAMPLE_RATE));
+    for deck in &old {
+        deck.player.player.close_over(fade);
+    }
+    studio.playback.start_over();
+    while !old.iter().all(|deck| deck.player.player.is_closed()) {
+        studio.playback.play();
+    }
+    let faded_in = studio.playback.stream.len();
+    assert_eq!(faded_in, FADE_BLOCKS);
+    let gain = |frame: usize| {
+        let played = (frame + 1).saturating_sub(LOOKAHEAD_FRAMES);
+        let left = fade_frames.saturating_sub(played) as f32 / fade_frames as f32;
+        left * left
+    };
+    let mut heard = Vec::new();
+    for (encoder, input, level) in &mut encoders {
+        encoder.assert_hears(input);
+        let blocks = encoder.blocks();
+        assert_eq!(blocks.len(), faded_in);
+        for channel in 0..2 {
+            for (frame, sample) in samples(&blocks, channel).into_iter().enumerate() {
+                let expected = *level * gain(frame);
+                assert!(
+                    (sample - expected).abs() < 1e-5,
+                    "{input}, frame {frame}: {sample} is not {expected}"
+                );
+            }
+        }
+        heard.push(blocks);
+    }
+
+    let new = studio.playing_deck("c");
+    studio.change(&[&new], &deck_routing(["c"]));
+
+    let rendered = studio.playback.stream.len();
+    for ((encoder, input, _), before) in encoders.iter_mut().zip(heard) {
+        if *input == "host:master" {
+            encoder.assert_hears(input);
+        } else {
+            encoder.assert_fell_back();
+        }
+        let blocks = encoder.blocks();
+        assert_eq!(blocks.len(), rendered);
+        let both = [before, blocks].concat();
+        // An encoder that falls back fades to the master while the new deck fades in on that.
+        let ramps_at_once = if *input == "host:master" { 1.0 } else { 2.0 };
+        let largest_step = 1.01 * ramps_at_once * LEVEL / FADE_FRAMES as f32;
+        assert!(steepest(&both) <= largest_step, "{}", steepest(&both));
+        assert_eq!(both.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+        let silent = samples(&both, 0).iter().filter(|it| **it == 0.0).count();
+        assert!(silent < 2 * BLOCKS * BLOCK_FRAMES, "{silent}");
+    }
+}

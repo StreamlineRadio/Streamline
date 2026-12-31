@@ -18,8 +18,10 @@ const SHIFT_TOLERANCE_FRAMES = 0.1;
 const LEVEL_TOLERANCE = 0.05;
 /** The tone itself is below this share of its level for a twelfth of a period. */
 const QUIET_LEVEL = 0.25;
+/** What an MP3 leaves of a silence is far below this share of the tone. */
+const SILENT_LEVEL = 0.001;
 /** The silence of a late block can lie across two windows, and the tone has jumped in the next one. */
-const BREAKS_PER_LATE_BLOCK = 3;
+export const BREAKS_PER_LATE_BLOCK = 3;
 /**
  * 80 ms. A silent device is lost after 100 ms (ADR 0003), so a timer that makes up for that time
  * puts some 17 silent blocks in a row on air. A thread without real-time priority is rarely this late.
@@ -83,12 +85,17 @@ export interface HeardTone {
 	longestSilenceFrames: number;
 }
 
-/** What is left of the tone of `toneWav` in samples of it. They start and end in the whole tone. */
-export const measureTone = (samples: Float32Array): HeardTone => {
+const toneWindows = (samples: Float32Array): ToneWindow[] => {
 	const windows: ToneWindow[] = [];
 	for (let start = 0; start + WINDOW_FRAMES <= samples.length; start += WINDOW_FRAMES) {
 		windows.push(toneWindow(samples.subarray(start, start + WINDOW_FRAMES)));
 	}
+	return windows;
+};
+
+/** What is left of the tone of `toneWav` in samples of it. They start and end in the whole tone. */
+export const measureTone = (samples: Float32Array): HeardTone => {
+	const windows = toneWindows(samples);
 	const levels = windows.map(({ level }) => level).sort((a, b) => a - b);
 	const usualLevel = levels[Math.floor(levels.length / 2)];
 	assert.ok(usualLevel > 0.1, `there is no tone: its level is ${usualLevel}`);
@@ -106,6 +113,37 @@ export const measureTone = (samples: Float32Array): HeardTone => {
 		shiftedFrames: shift(windows[0].phase, windows[windows.length - 1].phase),
 		longestSilenceFrames: longestQuietFrames(samples, usualLevel * QUIET_LEVEL)
 	};
+};
+
+export interface HeardFade {
+	/** From the last of the whole tone to the first of the silence. */
+	seconds: number;
+	/** The windows where the tone jumps, gets louder, or falls faster than a fade over a second does. */
+	breaks: { atSecond: number; level: number; before: number; jumpedFrames: number }[];
+	/** The level at the end, as a share of the one at the start. */
+	remainder: number;
+}
+
+/** The fade-out in samples that start in the whole tone of `toneWav` and end in silence. */
+export const measureFade = (samples: Float32Array): HeardFade => {
+	const windows = toneWindows(samples);
+	const fullLevel = windows[0].level;
+	assert.ok(fullLevel > 0.1, `there is no tone: its level is ${fullLevel}`);
+	const shares = windows.map(({ level }) => level / fullLevel);
+	const windowSeconds = WINDOW_FRAMES / SAMPLE_RATE;
+	const breaks = windows.slice(1).flatMap(({ phase }, i) => {
+		const [before, level] = [shares[i], shares[i + 1]];
+		// Of a tone that is nearly gone there is no phase to speak of.
+		const jumpedFrames = level < QUIET_LEVEL ? 0 : shift(windows[i].phase, phase);
+		const isSmooth =
+			Math.abs(jumpedFrames) <= JUMP_TOLERANCE_FRAMES &&
+			level - before <= LEVEL_TOLERANCE &&
+			before - level <= 2 * windowSeconds + LEVEL_TOLERANCE;
+		return isSmooth ? [] : [{ atSecond: (i + 1) * windowSeconds, level, before, jumpedFrames }];
+	});
+	const start = shares.findLastIndex((share) => share > 1 - LEVEL_TOLERANCE);
+	const end = shares.findIndex((share) => share < SILENT_LEVEL);
+	return { seconds: (end - start) * windowSeconds, breaks, remainder: shares[shares.length - 1] };
 };
 
 /**

@@ -141,6 +141,14 @@
 		model.bringIntoView();
 	}
 
+	export function layouts() {
+		return model.layouts;
+	}
+
+	export function switchLayout(layoutId: string) {
+		model.switchLayout(layoutId).catch((err) => console.warn('cannot show the layout', err));
+	}
+
 	const windowsOver = ({ zIndex }: ModuleInstance) =>
 		model.shown.filter((other) => other.zIndex > zIndex);
 

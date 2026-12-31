@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-layout-switch"
+description = "Enables the layout_switch command without any pre-configured scope."
+commands.allow = ["layout_switch"]
+
+[[permission]]
+identifier = "deny-layout-switch"
+description = "Denies the layout_switch command without any pre-configured scope."
+commands.deny = ["layout_switch"]

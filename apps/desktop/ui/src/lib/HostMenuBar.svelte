@@ -4,7 +4,7 @@
 	import { getLocale } from '../paraglide/runtime.js';
 	import type { AddableModule } from '../modules/addable-modules';
 	import type { ClockDevice } from './audio-clock';
-	import { commands, type AudioHost } from './bindings';
+	import { commands, type AudioHost, type LayoutSummary } from './bindings';
 	import MenuBar, { type Menu } from './MenuBar.svelte';
 
 	let {
@@ -17,8 +17,10 @@
 		dmabufRenderer,
 		version,
 		modules,
+		layouts,
 		onbringwindowsintoview,
-		onaddmodule
+		onaddmodule,
+		onswitchlayout
 	}: {
 		/** The clock that is stored: `auto`, `timer` or the id of a device. */
 		audioClock: string;
@@ -32,8 +34,10 @@
 		version: string;
 		/** The modules the user can add a window of. */
 		modules: AddableModule[];
+		layouts: LayoutSummary[];
 		onbringwindowsintoview: () => void;
 		onaddmodule: (module: AddableModule) => void;
+		onswitchlayout: (layoutId: string) => void;
 	} = $props();
 
 	const hostLabels: Record<AudioHost, () => string> = {
@@ -239,6 +243,21 @@
 			id: 'view',
 			label: m.menu_view(),
 			entries: [
+				...(layouts.length > 1
+					? [
+							{
+								id: 'layout',
+								label: m.menu_layout(),
+								entries: layouts.map(({ id, name, isActive }) => ({
+									id,
+									label: name,
+									kind: 'radio' as const,
+									checked: isActive,
+									onchoose: () => onswitchlayout(id)
+								}))
+							}
+						]
+					: []),
 				{
 					id: 'snap-windows',
 					label: m.snap_windows(),

@@ -29,6 +29,7 @@
 		"allow-layout-load",
 		"allow-layout-active",
 		"allow-layout-save",
+		"allow-layout-switch",
 		"allow-layout-add-instance",
 		"allow-layout-remove-instance",
 		"allow-layout-rename-instance",

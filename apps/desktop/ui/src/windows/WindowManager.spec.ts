@@ -14,8 +14,10 @@ import type { WindowSaves, WindowSetting } from './window-settings';
 const {
 	layoutActive,
 	layoutAddInstance,
+	layoutList,
 	layoutRemoveInstance,
 	layoutRenameInstance,
+	layoutSwitch,
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
@@ -26,8 +28,10 @@ const {
 } = vi.hoisted(() => ({
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
+	layoutList: vi.fn(),
 	layoutRemoveInstance: vi.fn(),
 	layoutRenameInstance: vi.fn(),
+	layoutSwitch: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
@@ -44,8 +48,10 @@ vi.mock('../lib/bindings', () => ({
 	commands: {
 		layoutActive,
 		layoutAddInstance,
+		layoutList,
 		layoutRemoveInstance,
 		layoutRenameInstance,
+		layoutSwitch,
 		layoutUpdateInstance,
 		settingsSet,
 		windowDefaults,
@@ -152,6 +158,8 @@ describe('WindowManager', () => {
 	beforeEach(() => {
 		layoutActive.mockReset();
 		layoutAddInstance.mockReset();
+		layoutList.mockReset();
+		layoutList.mockResolvedValue([]);
 		layoutRemoveInstance.mockReset();
 		layoutRemoveInstance.mockResolvedValue(null);
 		layoutRenameInstance.mockReset();

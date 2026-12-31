@@ -26,6 +26,8 @@ const TITLE = {
 	view: '[data-testid="menu-view"]',
 	help: '[data-testid="menu-help"]'
 };
+/** The first entry, once `showWindows` has added a second layout. */
+const LAYOUT_ITEM = '[data-testid="menu-view-layout"]';
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
 const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
@@ -560,7 +562,7 @@ describe('the menu bar of the real app', () => {
 		it('closes the menu, and leaves the focus on its title', async () => {
 			await app.ui.click(TITLE.view);
 			await waitUntil('the View menu', () => menuIsOpen('View'));
-			await waitUntil('Snap windows to have the focus', () => hasFocus(SNAP_ITEM));
+			await waitUntil('Layout to have the focus', () => hasFocus(LAYOUT_ITEM));
 
 			await loseTheFocus();
 

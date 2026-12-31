@@ -10,7 +10,9 @@ const {
 	audioHosts,
 	layoutActive,
 	layoutAddInstance,
+	layoutList,
 	layoutRemoveInstance,
+	layoutSwitch,
 	encoderList,
 	encoderSave,
 	encoderStart,
@@ -31,7 +33,9 @@ const {
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
+	layoutList: vi.fn(),
 	layoutRemoveInstance: vi.fn(async () => null),
+	layoutSwitch: vi.fn(async () => true),
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
@@ -55,7 +59,9 @@ vi.mock('./lib/bindings', () => ({
 		audioHosts,
 		layoutActive,
 		layoutAddInstance,
+		layoutList,
 		layoutRemoveInstance,
+		layoutSwitch,
 		encoderList,
 		encoderSave,
 		encoderStart,
@@ -123,6 +129,7 @@ describe('App', () => {
 		appVersion.mockResolvedValue('1.2.3');
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
 		layoutActive.mockResolvedValue(null);
+		layoutList.mockResolvedValue([]);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		toastClose.mockResolvedValue(undefined);
@@ -521,6 +528,40 @@ describe('App', () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		expect(screen.queryAllByRole('region', { name: /Deck/ })).toHaveLength(0);
+	});
+
+	it('shows the windows of the layout that the user picks in the View menu, and marks that one', async () => {
+		const { id, name, isActive, createdAt, updatedAt } = deckLayout;
+		const main = { id, name, isActive, createdAt, updatedAt };
+		const evening = { ...main, id: 'evening', name: 'Evening', isActive: false };
+		const [deck] = deckLayout.instances;
+		layoutActive.mockResolvedValue(deckLayout);
+		layoutList.mockResolvedValue([main, evening]);
+		render(App);
+		await screen.findByRole('region', { name: 'Deck: A' });
+		const openLayouts = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
+			return screen.findByRole('menu', { name: 'Layout' });
+		};
+
+		const submenu = await openLayouts();
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			...evening,
+			instances: [{ ...deck, id: 'deck-b', title: 'B' }]
+		});
+		layoutList.mockResolvedValue([
+			{ ...main, isActive: false },
+			{ ...evening, isActive: true }
+		]);
+		await fireEvent.click(within(submenu).getByRole('menuitemradio', { name: 'Evening' }));
+
+		expect(await screen.findByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
+		expect(layoutSwitch).toHaveBeenCalledExactlyOnceWith('evening');
+		expect(screen.queryByRole('region', { name: 'Deck: A' })).not.toBeInTheDocument();
+		const marked = within(await openLayouts()).getByRole('menuitemradio', { checked: true });
+		expect(marked).toHaveTextContent('Evening');
 	});
 
 	describe('windows of one module', () => {

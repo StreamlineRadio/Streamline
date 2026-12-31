@@ -14,6 +14,9 @@
 //! Each Local Output window plays on a device of its own choice, so this computer also plays nothing
 //! while the layout has no such window. A microphone goes by its window in the same way. The app can be
 //! without the Microphone module, and then a window of it opens no device.
+//!
+//! When another layout takes over, all that ran in the windows of the old one stops. While the app is on
+//! air, the user is asked first.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
@@ -23,7 +26,7 @@ use streamline_broadcast::microphones::{MicrophoneSettings, MicrophoneWindow};
 use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
-    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts,
+    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, LayoutError, Layouts,
     MICROPHONE_MODULE_ID,
 };
 use streamline_core::onair::OnAir;
@@ -36,8 +39,9 @@ use tokio::sync::Mutex;
 use crate::decks::Decks;
 use crate::module_commands::popped_out_instance;
 
-/// The choices of the question.
+/// The choices of the questions.
 const TURN_OFF: &str = "turnOff";
+const SWITCH: &str = "switch";
 const CANCEL: &str = "cancel";
 
 pub struct ModuleSwitches {
@@ -52,13 +56,14 @@ pub struct ModuleSwitches {
     following_outputs: StdMutex<()>,
     /// The same for the microphones.
     following_microphones: StdMutex<()>,
-    /// Held for a whole change, the question too. So there is one question at a time, and the
-    /// change that came last is the last one done.
+    /// Held for a whole change, also of the layout, the question too. So there is one question at a
+    /// time, and the change that came last is the last one done.
     changing: Mutex<()>,
 }
 
 impl ModuleSwitches {
-    /// The built-in modules go by the stored switches from here on.
+    /// The built-in modules go by the stored switches from here on. An encoder can start on its own
+    /// input after this: what the layout has is in the engine then.
     pub fn new(
         lifecycle: Arc<ModuleLifecycle>,
         decks: Option<Arc<Decks>>,
@@ -82,9 +87,10 @@ impl ModuleSwitches {
         };
         for module_id in [
             DECK_MODULE_ID,
-            ENCODERS_MODULE_ID,
             LOCAL_OUTPUT_MODULE_ID,
             MICROPHONE_MODULE_ID,
+            // Last, or an encoder that starts would miss the nodes that have yet to come.
+            ENCODERS_MODULE_ID,
         ] {
             switches.switch_built_in(module_id, switches.lifecycle.is_enabled(module_id));
         }
@@ -122,14 +128,75 @@ impl ModuleSwitches {
         blocking(move || lifecycle.set_hidden(&module_id, hidden)).await
     }
 
+    /// Has this layout take over as the open one, unless it is that already. What plays fades out, and
+    /// the streams go on: an encoder whose input isn't in the new layout gets the master. On air this
+    /// asks first. False when the user kept the layout that is open, or when nothing showed the question.
+    pub async fn switch_layout<R: Runtime>(
+        self: &Arc<Self>,
+        app: AppHandle<R>,
+        layout_id: String,
+    ) -> Result<bool, LayoutError> {
+        let opened_id = layout_id.clone();
+        let switch = move |layouts: &Layouts| layouts.switch_to(&opened_id);
+        self.save_layout(app, &layout_id, true, switch).await
+    }
+
+    /// Does `save`, after which the layout with this id is the open one, or isn't. When it takes over
+    /// from another one or closes, this goes like `switch_layout`, and nothing is saved when the user
+    /// says no. The decks follow the layout that is open then, also after a failed save, which can
+    /// leave either one open.
+    pub async fn save_layout<R: Runtime>(
+        self: &Arc<Self>,
+        app: AppHandle<R>,
+        layout_id: &str,
+        is_open_then: bool,
+        save: impl FnOnce(&Layouts) -> Result<(), LayoutError> + Send + 'static,
+    ) -> Result<bool, LayoutError> {
+        let _changing = self.changing.lock().await;
+        if !self.may_open(layout_id, is_open_then).await {
+            return Ok(false);
+        }
+        let switches = Arc::clone(self);
+        blocking(move || {
+            let saved = save(&switches.layouts);
+            switches.follow_layout(&app);
+            saved.map(|()| true)
+        })
+        .await
+    }
+
+    async fn may_open(&self, layout_id: &str, is_open_then: bool) -> bool {
+        let Some(open) = self.layouts.active() else {
+            return true;
+        };
+        if is_open_then == (open.id == layout_id) || !self.on_air.is_on_air() {
+            return true;
+        }
+        let message_key = if self.deck_plays() {
+            "layout_switch_playing_message"
+        } else {
+            "layout_switch_message"
+        };
+        let question = Dialog::new("layout_switch_title", message_key, CANCEL)
+            .button(SWITCH, "layout_switch_confirm")
+            .button(CANCEL, "layout_switch_cancel")
+            .warning();
+        self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(SWITCH)
+    }
+
+    fn deck_plays(&self) -> bool {
+        self.decks.as_ref().is_some_and(|decks| decks.is_playing())
+    }
+
     async fn may_turn_off(&self, module_id: &str) -> bool {
-        let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
         let would_go_silent = || {
             let audio_engine = self.audio_engine.as_ref();
             audio_engine.is_some_and(|audio_engine| audio_engine.outputs().may_play())
         };
         let (title_key, message_key) = match module_id {
-            DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
+            DECK_MODULE_ID if self.deck_plays() => {
+                ("module_off_deck_title", "module_off_deck_message")
+            }
             ENCODERS_MODULE_ID if self.on_air.is_on_air() => {
                 ("module_off_encoders_title", "module_off_encoders_message")
             }
@@ -293,7 +360,7 @@ fn pop_outs_to_close<R: Runtime>(
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await
-        .expect("switching a module does not panic")
+        .expect("switching a module or a layout does not panic")
 }
 
 #[cfg(test)]
@@ -306,6 +373,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
     use streamline_audio::device_watch::DeviceWatch;
+    use streamline_broadcast::encoders::StreamConfig;
     use streamline_broadcast::local_output;
     #[cfg(debug_assertions)]
     use streamline_broadcast::microphones;
@@ -313,12 +381,14 @@ pub(crate) mod tests {
     use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
+    use streamline_core::health::Health;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
     #[cfg(debug_assertions)]
-    use streamline_core::layouts::WindowPlace;
+    use streamline_core::layouts::{ModuleInstance, WindowPlace};
     use streamline_core::routing;
     #[cfg(debug_assertions)]
-    use streamline_core::routing::{Endpoint, IN, NodeId};
+    use streamline_core::routing::IN;
+    use streamline_core::routing::{Endpoint, NodeId, OUT};
     use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -337,7 +407,7 @@ pub(crate) mod tests {
     use crate::deck;
     #[cfg(debug_assertions)]
     use crate::deck::tests::fixture;
-    use crate::decks::tests::Rig;
+    use crate::decks::tests::{Rig, layout};
     use crate::page_watch::OpeningWindows;
     use crate::ui_messages::{self, MESSAGE_FILES};
 
@@ -436,8 +506,9 @@ pub(crate) mod tests {
             Self::with(folder, host, crate::plugin_discovery::bundled())
         }
 
-        fn with(folder: tempfile::TempDir, host: Host, built_ins: Bundled) -> Self {
+        fn with(folder: tempfile::TempDir, mut host: Host, built_ins: Bundled) -> Self {
             let decks = Rig::new();
+            host.encoders = encoders_on(&host, &decks.engine);
             let modules = Arc::new(Modules::new(Arc::clone(&host.store), []));
             let modules = lifecycle_with(&host.store, folder.path(), modules, built_ins);
             decks.save(&[("deck-a", "A")]).unwrap();
@@ -495,26 +566,76 @@ pub(crate) mod tests {
 
         /// Turns the module off, and answers the question that comes with one of its choices.
         fn turn_off_and_answer(&self, module_id: &str, choice: &str) -> Value {
+            let turn_off = || self.set_enabled(module_id, false);
+            let (reply, question) = self.answer(turn_off, choice);
+            let buttons = question["buttons"].as_array().unwrap().iter();
+            let red = buttons.filter(|button| button["isDanger"] == true);
+            assert_eq!(
+                red.count(),
+                usize::from(module_id == LOCAL_OUTPUT_MODULE_ID)
+            );
+            reply
+        }
+
+        /// The reply to `ask`, and the question that came first. It is answered with one of its choices.
+        fn answer(&self, ask: impl FnOnce() -> Value, choice: &str) -> (Value, Value) {
             let (store, dialogs) = (&self.host.store, &self.dialogs);
             thread::scope(|scope| {
-                let answer = scope.spawn(move || {
-                    let question = wait_for_question(store);
-                    assert_eq!(question["isWarning"], true);
-                    assert_eq!(question["cancelChoice"], CANCEL);
-                    let buttons = question["buttons"].as_array().unwrap().iter();
-                    let red = buttons.filter(|button| button["isDanger"] == true);
-                    assert_eq!(
-                        red.count(),
-                        usize::from(module_id == LOCAL_OUTPUT_MODULE_ID)
-                    );
-                    let dialog_id = question["id"].as_u64().unwrap() as u32;
-                    assert!(dialogs.shown(dialog_id));
-                    assert!(dialogs.answer(dialog_id, choice.to_owned()));
-                });
-                let reply = self.set_enabled(module_id, false);
-                answer.join().unwrap();
-                reply
+                let answer = scope.spawn(move || answer_question(store, dialogs, choice));
+                let reply = ask();
+                (reply, answer.join().unwrap())
             })
+        }
+
+        fn switch_to(&self, layout_id: &str) -> Value {
+            let args = json!({"layoutId": layout_id});
+            invoke(&self.window, "layout_switch", args)
+        }
+
+        /// The layout `main` that is open has the deck `deck-a`. This one has `deck-b`.
+        fn with_another_layout(self) -> Self {
+            let other = layout("other", &[("deck-b", "A")]);
+            let other = Layout {
+                is_active: false,
+                ..other
+            };
+            self.decks.layouts.save(other).unwrap();
+            self
+        }
+
+        fn open_layout(&self) -> String {
+            self.decks.layouts.active().unwrap().id
+        }
+
+        /// The ids of the decks that are there, of those of both layouts.
+        fn decks_there(&self) -> Vec<&'static str> {
+            let decks = &self.decks.decks;
+            let mut there = vec!["deck-a", "deck-b"];
+            there.retain(|deck| decks.deck(deck).is_ok());
+            there
+        }
+
+        /// The encoder `main` streams this deck to a server that takes everything.
+        fn stream(&self, deck: &str) -> test_host::Source {
+            let host = &self.host;
+            host.store_password(host.port, "hackme");
+            let stream = StreamConfig {
+                input: Endpoint::new(NodeId::Module(deck.to_owned()), OUT),
+                ..config(host.port, "/live")
+            };
+            host.start_and_wait(stream, None).unwrap();
+            let source = host.next_source();
+            self.wait_until("on air", || host.on_air.is_on_air());
+            source
+        }
+
+        #[track_caller]
+        fn wait_until(&self, what: &str, reached: impl Fn() -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !reached() {
+                assert!(Instant::now() < deadline, "never {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// Whether the output of this Local Output window is there.
@@ -563,6 +684,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Encoders that hear this engine, with all else of the host.
+    fn encoders_on(host: &Host, audio_engine: &Arc<AudioEngine>) -> Arc<Encoders> {
+        Arc::new(Encoders::new(
+            Some(Arc::clone(audio_engine)),
+            Arc::clone(&host.secrets),
+            Arc::new(Health::new(Arc::clone(&host.store))),
+            Arc::new(Toasts::new(Arc::clone(&host.store))),
+            Arc::clone(&host.on_air),
+            Arc::clone(&host.store),
+            host.runtime.handle().clone(),
+        ))
+    }
+
     #[cfg(debug_assertions)]
     fn host_on(devices: &TestDevices) -> Host {
         let mut host = host();
@@ -581,6 +715,17 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "nothing asks");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Waits for the question, and answers it with one of its choices.
+    fn answer_question(store: &Store, dialogs: &Dialogs, choice: &str) -> Value {
+        let question = wait_for_question(store);
+        assert_eq!(question["isWarning"], true);
+        assert_eq!(question["cancelChoice"], CANCEL);
+        let dialog_id = question["id"].as_u64().unwrap() as u32;
+        assert!(dialogs.shown(dialog_id));
+        assert!(dialogs.answer(dialog_id, choice.to_owned()));
+        question
     }
 
     fn open(app: &App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
@@ -607,6 +752,218 @@ pub(crate) mod tests {
             Ok(body) => body.deserialize().expect("a JSON reply"),
             Err(err) => err,
         }
+    }
+
+    #[test]
+    fn on_air_another_layout_opens_once_the_user_says_so() {
+        let fixture = Fixture::new().with_another_layout();
+        fixture.host.on_air.set("main", true);
+        fixture.decks.play_long_song("deck-a", "on");
+        let switch = || fixture.switch_to("other");
+
+        let (reply, question) = fixture.answer(switch, CANCEL);
+
+        assert_eq!(reply, false);
+        assert_eq!(question["messageKey"], "layout_switch_playing_message");
+        assert_eq!(fixture.open_layout(), "main");
+        assert!(fixture.decks.decks.is_playing());
+        assert_eq!(fixture.decks_there(), ["deck-a"]);
+
+        let (reply, _) = fixture.answer(switch, SWITCH);
+
+        assert_eq!(reply, true);
+        assert_eq!(fixture.open_layout(), "other");
+        assert_eq!(fixture.decks_there(), ["deck-b"]);
+        assert_eq!(fixture.deck_state(), Value::Null);
+
+        let (_, question) = fixture.answer(|| fixture.switch_to("main"), SWITCH);
+        assert_eq!(question["messageKey"], "layout_switch_message", "all rests");
+    }
+
+    #[test]
+    fn a_layout_opens_without_a_question_off_air_and_the_open_one_always() {
+        let fixture = Fixture::new().with_another_layout();
+        fixture.decks.play_long_song("deck-a", "on");
+
+        fixture.host.on_air.set("main", true);
+        assert_eq!(fixture.switch_to("main"), true);
+        assert!(fixture.decks.decks.is_playing());
+        fixture.host.on_air.set("main", false);
+
+        assert_eq!(fixture.switch_to("other"), true);
+        assert_eq!(fixture.decks_there(), ["deck-b"]);
+    }
+
+    #[test]
+    fn a_save_asks_only_when_it_opens_another_layout_or_closes_the_open_one() {
+        let fixture = Fixture::new().with_another_layout();
+        let save = |id: &str, deck: &str, is_active: bool| {
+            let mut layout = json!(layout(id, &[(deck, "A")]));
+            layout["isActive"] = json!(is_active);
+            invoke(&fixture.window, "layout_save", json!({"layout": layout}))
+        };
+        fixture.host.on_air.set("main", true);
+
+        assert_eq!(save("main", "deck-a", true), true);
+        assert_eq!(save("other", "deck-b", false), true);
+        for (id, deck, is_active) in [("third", "deck-c", true), ("main", "deck-a", false)] {
+            let (kept, _) = fixture.answer(|| save(id, deck, is_active), CANCEL);
+            assert_eq!(kept, false);
+            assert_eq!(fixture.open_layout(), "main");
+        }
+        assert_eq!(fixture.decks.layouts.list().unwrap().len(), 2);
+
+        let (saved, _) = fixture.answer(|| save("other", "deck-b", true), SWITCH);
+        assert_eq!(saved, true);
+        assert_eq!(fixture.open_layout(), "other");
+        let (saved, _) = fixture.answer(|| save("other", "deck-b", false), SWITCH);
+        assert_eq!(saved, true);
+        assert_eq!(fixture.decks.layouts.active(), None);
+        assert!(fixture.decks_there().is_empty());
+        assert_eq!(fixture.switch_to("main"), true, "none was open");
+    }
+
+    #[test]
+    fn of_two_quick_switches_the_last_one_counts_and_each_has_a_question_of_its_own() {
+        let fixture = Fixture::new().with_another_layout();
+        fixture.decks.play_long_song("deck-a", "on");
+        fixture.host.on_air.set("main", true);
+        let switches = fixture.app.state::<Arc<ModuleSwitches>>();
+        let start = |layout_id: &str| {
+            let switches = Arc::clone(&switches);
+            let (app, layout_id) = (fixture.app.handle().clone(), layout_id.to_owned());
+            tauri::async_runtime::spawn(async move { switches.switch_layout(app, layout_id).await })
+        };
+        let (store, dialogs) = (&fixture.host.store, &fixture.dialogs);
+
+        let first = start("other");
+        wait_for_question(store);
+        let second = start("main");
+        answer_question(store, dialogs, SWITCH);
+        fixture.wait_until("the first switch", || fixture.open_layout() == "other");
+        assert!(fixture.decks.decks.deck("deck-b").is_err(), "it fades out");
+        answer_question(store, dialogs, SWITCH);
+        for switch in [first, second] {
+            let switched = tauri::async_runtime::block_on(switch).unwrap();
+            assert_eq!(switched, Ok(true));
+        }
+
+        assert_eq!(fixture.open_layout(), "main");
+        assert_eq!(fixture.decks_there(), ["deck-a"]);
+        assert!(!fixture.decks.decks.is_playing(), "the deck is a new one");
+    }
+
+    #[test]
+    fn an_encoder_streams_on_over_a_switch_and_gets_its_own_input_back() {
+        let fixture = Fixture::new().with_another_layout();
+        let host = &fixture.host;
+        let mut source = fixture.stream("deck-a");
+        let status = || test_host::status(&host.store, "main");
+        let hears = |node: &str, has_fallen_back: bool| {
+            status()["input"]["node"] == node && status()["hasFallenBack"] == has_fallen_back
+        };
+        assert!(hears("deck-a", false));
+        fixture.decks.play_long_song("deck-a", "on");
+
+        fixture.answer(|| fixture.switch_to("other"), SWITCH);
+
+        fixture.wait_until("the master", || hears("host:master", true));
+        let toasts = test_host::open_toasts(&host.store);
+        assert_eq!(toasts.as_array().unwrap().len(), 1);
+        assert_eq!(toasts[0]["messageKey"], "encoder_input_missing");
+        fixture.decks.play_long_song("deck-b", "next");
+
+        fixture.answer(|| fixture.switch_to("main"), SWITCH);
+
+        fixture.wait_until("its own deck", || hears("deck-a", false));
+        source.read(1_000);
+        assert!(
+            host.no_source_within(Duration::from_millis(100)),
+            "one login"
+        );
+        let status = status();
+        assert_eq!(status["state"], "live");
+        assert_eq!(
+            (&status["dropoutsPcm"], &status["dropoutsNet"]),
+            (&json!(0), &json!(0))
+        );
+    }
+
+    /// As in an app that starts its encoders itself.
+    #[test]
+    fn an_encoder_that_starts_as_soon_as_the_modules_run_hears_its_own_input_and_says_nothing() {
+        let mut host = host();
+        let rig = Rig::new();
+        host.encoders = encoders_on(&host, &rig.engine);
+        rig.layouts
+            .save(layout("main", &[("deck-a", "A")]))
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        host.store_password(host.port, "hackme");
+
+        ModuleSwitches::new(
+            lifecycle(&host.store, folder.path()),
+            Some(Arc::clone(&rig.decks)),
+            Arc::clone(&host.encoders),
+            Some(Arc::clone(&rig.engine)),
+            Arc::clone(&host.on_air),
+            Arc::new(Dialogs::new(Arc::clone(&host.store))),
+            rig.layouts.clone(),
+        );
+        let input = Endpoint::new(NodeId::Module("deck-a".to_owned()), OUT);
+        let stream = StreamConfig {
+            input,
+            ..config(host.port, "/live")
+        };
+        host.start_and_wait(stream, None).unwrap();
+        host.next_source().read(1_000);
+
+        let status = test_host::status(&host.store, "main");
+        assert_eq!(status["input"]["node"], "deck-a");
+        assert_eq!(status["hasFallenBack"], false);
+        assert_eq!(test_host::open_toasts(&host.store), json!([]));
+    }
+
+    /// The layouts have a device each, the other one also one that is gone, and no device answers.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_switch_waits_for_no_device_and_the_ones_that_are_there_open_in_the_end() {
+        let devices = TestDevices::new(&["speakers", "booth"]);
+        let fixture = Fixture::on(&devices);
+        let add_output = |device: &str| {
+            let window = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+            let args = json!({"windowId": window, "deviceId": devices.id(device)});
+            invoke(&fixture.window, "output_select", args);
+            window
+        };
+        let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
+        let open_devices = || audio_engine.outputs().windows_and_devices().1;
+        add_output("speakers");
+        fixture.wait_until("the speakers", || {
+            open_devices() == [devices.id("speakers")]
+        });
+        let mut other = layout("other", &[("deck-b", "A")]);
+        other.is_active = false;
+        for device in ["booth", "gone"] {
+            other.instances.push(ModuleInstance {
+                id: format!("{device}-window"),
+                module_id: LOCAL_OUTPUT_MODULE_ID.to_owned(),
+                settings_json: json!({"deviceId": devices.id(device)}).to_string(),
+                ..other.instances[0].clone()
+            });
+        }
+        fixture.decks.layouts.save(other).unwrap();
+        devices.hang(AudioHost::PipeWire, true);
+
+        for layout_id in ["other", "main", "other"] {
+            let started = Instant::now();
+            assert_eq!(fixture.switch_to(layout_id), true);
+            assert!(started.elapsed() < Duration::from_secs(1), "{layout_id}");
+        }
+
+        assert!(fixture.has_output("booth-window") && fixture.has_output("gone-window"));
+        devices.hang(AudioHost::PipeWire, false);
+        fixture.wait_until("the booth", || open_devices() == [devices.id("booth")]);
     }
 
     #[test]
@@ -639,6 +996,11 @@ pub(crate) mod tests {
             "module_off_local_output_message",
             "module_off_confirm",
             "module_off_cancel",
+            "layout_switch_title",
+            "layout_switch_message",
+            "layout_switch_playing_message",
+            "layout_switch_confirm",
+            "layout_switch_cancel",
         ];
         for (locale, _) in MESSAGE_FILES {
             for key in keys {

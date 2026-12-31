@@ -1,7 +1,7 @@
 //! The commands of the modules. `module_rpc` is the way from the UI of a module to its logic, and to
 //! that of others: `hostApi.rpc`. `module_subscribe` is the way back: `hostApi.state.subscribe`. The
-//! others turn modules on and off, load one again that stopped, and close the messages of those
-//! without a window.
+//! others turn modules on and off, load one again that stopped, tell which one opens its page, and
+//! close the messages of those without a window.
 
 use std::sync::Arc;
 
@@ -17,11 +17,16 @@ use tauri::{Manager, Runtime, Webview};
 use tokio::sync::oneshot;
 
 use crate::module_switches::{self, ModuleSwitches};
+use crate::page_watch::OpeningWindows;
 use crate::state::StoreSubscriptions;
 use crate::system_input::{self, HeldKeys, PointerPlace};
 
 /// The window of a module that popped out has this and the id of its instance as its label.
 const POPOUT_LABEL: &str = "module-";
+
+pub fn pop_out_label(instance_id: &str) -> String {
+    format!("{POPOUT_LABEL}{instance_id}")
+}
 
 /// The instance whose UI is alone in the window with this label.
 pub fn popped_out_instance(webview_label: &str) -> Option<&str> {
@@ -136,8 +141,8 @@ fn check_may_drag_songs<R: Runtime>(
 #[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DragInput {
-    /// Where the pointer is in the window that asks, while the main mouse button is down. Always
-    /// null on Linux and macOS, where the webview shows it.
+    /// Where the pointer is in the window that asks, while the main mouse button is down for a press
+    /// in it. Always null on Linux and macOS, where the webview shows it.
     pressed_at: Option<PointerPlace>,
     /// Null where the system can't tell, as under Wayland.
     keys: Option<HeldKeys>,
@@ -211,6 +216,18 @@ pub async fn module_load_again<R: Runtime>(
     webview
         .state::<Arc<ModuleLifecycle>>()
         .load_again(&window_id);
+    Ok(())
+}
+
+/// The page tells which of its windows opens the page of its module, before it does, and `None` when
+/// the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
+#[tauri::command]
+pub async fn module_opening<R: Runtime>(
+    webview: Webview<R>,
+    window_id: Option<String>,
+) -> Result<(), CommandError> {
+    let opening = webview.state::<OpeningWindows>();
+    opening.set(webview.label(), window_id);
     Ok(())
 }
 

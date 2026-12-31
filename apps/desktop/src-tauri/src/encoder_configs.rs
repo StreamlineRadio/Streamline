@@ -1,14 +1,16 @@
-//! The encoders the user saved, in the `encoder_configs` table. For now each one is MP3 to
-//! Icecast. A config never holds the password. Its server can change here without the password
-//! going along: that stays with the server it was saved for (see `streamline_core::secrets`).
+//! The encoders the user saved, in the `encoder_configs` table. The webview only lists and saves
+//! MP3 to Icecast for now; an AAC stream or a recording that is in the table can be started. A
+//! config never holds the password. Its server can change here without the password going along:
+//! that stays with the server it was saved for (see `streamline_core::secrets`).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use streamline_broadcast::encoders::recording::RecordingConfig;
 use streamline_broadcast::encoders::{
-    EncoderError, EncoderFieldError, Encoders, StreamConfig, encoder_config, encoder_field, failed,
-    invalid_fields, password_ref,
+    EncoderError, EncoderFieldError, Encoders, StreamConfig, StreamFormat, encoder_config,
+    encoder_field, failed, invalid_fields, password_ref,
 };
 use streamline_core::secrets::Secrets;
 use streamline_db::encoder_configs::{self, EncoderConfig};
@@ -23,6 +25,13 @@ pub struct SavedEncoder {
     pub name: String,
     #[serde(flatten)]
     pub config: StreamConfig,
+}
+
+/// What a saved encoder runs with.
+#[derive(Debug, PartialEq)]
+pub enum RunConfig {
+    Stream(StreamConfig),
+    Recording(RecordingConfig),
 }
 
 /// The saved encoders, in the order they were first saved.
@@ -114,10 +123,9 @@ impl EncoderConfigs {
     }
 
     /// The config of the encoder that is saved under this id.
-    pub fn get(&self, encoder_id: &str) -> Result<StreamConfig, EncoderError> {
+    pub fn get(&self, encoder_id: &str) -> Result<RunConfig, EncoderError> {
         let row = encoder_configs::get(&self.db(), encoder_id).map_err(failed)?;
-        row.and_then(saved_encoder)
-            .map(|encoder| encoder.config)
+        row.and_then(run_config)
             .ok_or_else(|| failed("no encoder is saved under this id"))
     }
 
@@ -147,15 +155,29 @@ impl EncoderConfigs {
     }
 }
 
-/// None for a row that isn't MP3 to Icecast: the encoders can't run one yet.
+/// None for a row that the encoders can't run yet.
+fn run_config(row: EncoderConfig) -> Option<RunConfig> {
+    if row.kind == "file" {
+        return RecordingConfig::from_row(row).map(RunConfig::Recording);
+    }
+    stream_encoder(row).map(|encoder| RunConfig::Stream(encoder.config))
+}
+
+/// None for a row that isn't MP3 to Icecast: the webview has no dialog for one yet.
 fn saved_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
-    if row.kind != "icecast" || row.format != "mp3" {
+    stream_encoder(row).filter(|encoder| encoder.config.format == StreamFormat::Mp3)
+}
+
+/// None for a row that isn't a stream to Icecast in a format that the encoders can stream.
+fn stream_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
+    if row.kind != "icecast" {
         return None;
     }
     Some(SavedEncoder {
         name: row.name,
         config: StreamConfig {
             encoder_id: row.id,
+            format: StreamFormat::parse(&row.format)?,
             bitrate_kbps: row.bitrate_kbps,
             sample_rate: row.sample_rate,
             channels: row.channels,
@@ -297,6 +319,15 @@ mod tests {
             .write(move |conn| encoder_configs::save(conn, &recording))
             .unwrap();
 
+        let aac = EncoderConfig {
+            id: "aac".to_owned(),
+            format: "aac".to_owned(),
+            ..encoder_config(&config(8000, "/live"), "AAC".to_owned())
+        };
+        configs
+            .write(move |conn| encoder_configs::save(conn, &aac))
+            .unwrap();
+
         let ids: Vec<_> = configs
             .list()
             .unwrap()
@@ -305,6 +336,11 @@ mod tests {
             .collect();
 
         assert_eq!(ids, ["main"]);
+        // It runs all the same.
+        let Ok(RunConfig::Stream(aac)) = configs.get("aac") else {
+            panic!("the encoder has no config to run with");
+        };
+        assert_eq!(aac.format, StreamFormat::Aac);
     }
 
     #[test]

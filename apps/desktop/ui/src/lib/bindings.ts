@@ -68,7 +68,10 @@ export const commands = {
 	deckSeek: (deckId: string, seconds: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_seek", { deckId, seconds }, options),
 	/** Linear gain, from 0 to 1.4125 (+3 dB). 1 is 0 dB. */
 	deckSetVolume: (deckId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_set_volume", { deckId, volume }, options),
-	/** Fades the playing song out over `duration_ms`, then empties the deck. */
+	/**
+	 * Fades the song out over `duration_ms`, then empties the deck. A paused song plays while it
+	 * fades.
+	 */
 	deckFadeOut: (deckId: string, durationMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("deck_fade_out", { deckId, durationMs }, options),
 	/**
 	 * Starts the stream of the encoder that is saved under this id, in place of a running one. A
@@ -80,6 +83,9 @@ export const commands = {
 	 * stops or another password is saved. Without it the stream reads the password that is stored for
 	 * its server. When there is none, the encoder stops and the answer is `noPassword`: ask the user,
 	 * and start with what they enter.
+	 * 
+	 * An encoder that records to files needs no password. Whether it can write its file shows in its
+	 * status.
 	 * 
 	 * Returns whether the encoder started. It did not when it was stopped while the keychain waited
 	 * on its unlock prompt.
@@ -101,6 +107,22 @@ export const commands = {
 	 * can leave either layout active.
 	 */
 	layoutSave: (layout: Layout, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_save", { layout }, options),
+	/**
+	 * Adds an empty window of a module to the active layout, in front of the others, and returns it.
+	 * The module or the deck of it runs by then, or says in its window why not.
+	 */
+	layoutAddInstance: (moduleId: string, place: WindowPlace, options?: InvokeOptions) => __TAURI_INVOKE<ModuleInstance>("layout_add_instance", { moduleId, place }, options),
+	/**
+	 * Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
+	 * with the last Local Output window the sound on this computer.
+	 */
+	layoutRemoveInstance: (instanceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("layout_remove_instance", { instanceId }, options),
+	/**
+	 * Gives a window of the active layout another title, which the messages about it and the order of
+	 * the decks for the Library follow at once. An empty one takes the title off, and a Deck then gets
+	 * a letter again. Returns the title the window has now, or `null` when there is no such window.
+	 */
+	layoutRenameInstance: (instanceId: string, title: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("layout_rename_instance", { instanceId, title }, options),
 	/**
 	 * Changes one module window of the active layout, such as its position, size or settings, which
 	 * the module in it hears of. The database follows once nothing has changed for half a second.
@@ -159,9 +181,16 @@ export const commands = {
 	 * is above the first item and the number of items is below the last, as the list was when the
 	 * webview drew it, or to the bottom without a line. Inside one list this orders it. Out of All
 	 * media the items are added, since they stay in the library. The entries keep their order among
-	 * themselves. An id that is not an entry of that list any more is skipped.
+	 * themselves. An id that is not an entry of that list any more is skipped. [`library_undo_songs`]
+	 * undoes it.
 	 */
 	libraryMove: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move", { fromFolderId, entryIds, toFolderId, line }, options),
+	/**
+	 * Moves the entries within their list to a line, as [`library_move`] does, for a press of the keys
+	 * that move songs. The moves of one `key_row` that come right after each other are one change for
+	 * [`library_undo_songs`].
+	 */
+	libraryMoveByKeys: (folderId: string, entryIds: LibraryId[], line: number, keyRow: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_move_by_keys", { folderId, entryIds, line, keyRow }, options),
 	/** "Sort all": sorts the whole list at once, which keeps its old order for [`library_undo_sort`]. */
 	librarySort: (folderId: string, field: LibrarySortField, direction: LibrarySortDirection, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_sort", { folderId, field, direction }, options),
 	/**
@@ -187,9 +216,15 @@ export const commands = {
 	 */
 	libraryUndoSort: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_undo_sort", { folderId }, options),
 	/**
+	 * "Undo" of the last change to what is in a list: songs that were moved, also to another list, or
+	 * removed from a folder go back to their places, and songs that were added to a folder leave it
+	 * again. When the folder they were in is gone, this is refused with [`LibraryError::FolderGone`].
+	 */
+	libraryUndoSongs: (options?: InvokeOptions) => __TAURI_INVOKE<LibraryUndoneSongs_Serialize>("library_undo_songs", undefined, options),
+	/**
 	 * "Remove from this folder": takes the entries out of the list. The items stay in the library,
 	 * except when the list is All media: there this is "Remove from the library". An id that is not
-	 * an entry any more is skipped.
+	 * an entry any more is skipped. [`library_undo_songs`] undoes a removal from a folder.
 	 */
 	libraryRemove: (folderId: string, entryIds: LibraryId[], options?: InvokeOptions) => __TAURI_INVOKE<null>("library_remove", { folderId, entryIds }, options),
 	/**
@@ -201,7 +236,7 @@ export const commands = {
 	/**
 	 * Adds the items of the entries of the list `from_folder_id` to the list `to_folder_id`, at a
 	 * line or at the bottom as [`library_move`] does, and leaves the entries where they are. A list
-	 * may then hold an item more than once.
+	 * may then hold an item more than once. [`library_undo_songs`] undoes it.
 	 */
 	libraryAddTo: (fromFolderId: string, entryIds: LibraryId[], toFolderId: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_add_to", { fromFolderId, entryIds, toFolderId, line }, options),
 	/**
@@ -310,6 +345,11 @@ export const commands = {
 	 * user closes one or when its time is over.
 	 */
 	moduleMessageClose: (moduleId: string, messageId: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_message_close", { moduleId, messageId }, options),
+	/**
+	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
+	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
+	 */
+	moduleOpening: (windowId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_opening", { windowId }, options),
 	/**
 	 * Stores the password of a saved encoder, which goes to `server` and to no other one. On
 	 * `noKeychain` nothing was stored: ask the user, pass the answer to `secret_choose_fallback`, then
@@ -536,6 +576,8 @@ export type DialogButton = {
 	choice: string,
 	/**  A Paraglide message key. */
 	labelKey: string,
+	/**  The button is red. */
+	isDanger: boolean,
 };
 
 /**  What the system says about the mouse and the keys right now. */
@@ -544,8 +586,8 @@ export type DragInput = DragInput_Serialize | DragInput_Deserialize;
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Deserialize = {
 	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
-	 *  null on Linux and macOS, where the webview shows it.
+	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
+	 *  in it. Always null on Linux and macOS, where the webview shows it.
 	 */
 	pressedAt?: PointerPlace | null,
 	/**  Null where the system can't tell, as under Wayland. */
@@ -555,8 +597,8 @@ export type DragInput_Deserialize = {
 /**  What the system says about the mouse and the keys right now. */
 export type DragInput_Serialize = {
 	/**
-	 *  Where the pointer is in the window that asks, while the main mouse button is down. Always
-	 *  null on Linux and macOS, where the webview shows it.
+	 *  Where the pointer is in the window that asks, while the main mouse button is down for a press
+	 *  in it. Always null on Linux and macOS, where the webview shows it.
 	 */
 	pressedAt: PointerPlace | null,
 	/**  Null where the system can't tell, as under Wayland. */
@@ -586,8 +628,22 @@ export type EncoderFailure =
 "certificate" | "tls" | "protocol" | 
 /**  None is stored or the keychain doesn't give it, and none was entered. */
 "noPassword" | 
-/**  The MP3 encoder failed. */
-"codec";
+/**  The encoder failed. */
+"codec" | 
+/**  The program that encodes AAC isn't there. */
+"aacMissing" | 
+/**  The system doesn't let the program that encodes AAC start. A virus scanner can do that. */
+"aacBlocked" | 
+/**  The program that encodes AAC stopped or hung. The encoder starts it again until it works. */
+"aacFailed" | 
+/**  The folder of the recording isn't there, or its file was deleted. */
+"fileMissing" | 
+/**  There is no permission to write the recording there. */
+"fileNotWritable" | "diskFull" | 
+/**  The drive doesn't take larger files. */
+"fileTooLarge" | 
+/**  The drive or the network share of the recording failed. */
+"fileFailed";
 
 /**  What the app checks on top of `validate_config`. */
 export type EncoderFieldError = 
@@ -595,9 +651,14 @@ export type EncoderFieldError =
 { kind: "invalidEncoderId" } | { kind: "missingName" };
 
 export type EncoderRunState = 
-/**  The first connection is being made. */
-"connecting" | "live" | 
-/**  The connection was refused or dropped, and a new one is waiting or being made. */
+/**  The first connection is being made, or the first file. */
+"connecting" | 
+/**  The stream is on the server, or the recording is written to its file. */
+"live" | 
+/**
+ *  The connection was refused or dropped, and a new one is waiting or being made. Or the
+ *  encoder gives nothing after a crash of its program, which it starts again.
+ */
 "reconnecting" | 
 /**  Stopped by an error that a retry can't fix. */
 "failed" | 
@@ -608,6 +669,9 @@ export type EncoderRunState =
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_Deserialize;
 
@@ -615,12 +679,15 @@ export type EncoderStatusView = EncoderStatusView_Serialize | EncoderStatusView_
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Deserialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError?: EncoderFailure | null,
 	/**
@@ -634,9 +701,9 @@ export type EncoderStatusView_Deserialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners?: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
-	/**  Encoded bytes the stream fell too far behind to send. */
+	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
 };
@@ -645,12 +712,15 @@ export type EncoderStatusView_Deserialize = {
  *  The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
  *  instance. The encoder sends its counts twice a second, as live values. The stream sends its
  *  state when it changes. A stopped or failed encoder keeps its last counts until it starts again.
+ *  For a recording the file is what the connection is for a stream. While the program that encodes
+ *  AAC gives nothing after a crash, the state is `Reconnecting` with that error, whatever the stream
+ *  or the file does.
  */
 export type EncoderStatusView_Serialize = {
 	state: EncoderRunState,
 	/**
-	 *  Why the last connection failed or ended, or why the encoder stopped. It stays once the
-	 *  stream is live again.
+	 *  Why the last connection failed or ended, why the encoder stopped, or why there is nothing to
+	 *  send. The error of a connection stays once the stream is live again.
 	 */
 	lastError: EncoderFailure | null,
 	/**
@@ -664,9 +734,9 @@ export type EncoderStatusView_Serialize = {
 	bitrateKbps: number,
 	/**  None until the stream reports a count. */
 	listeners: number | null,
-	/**  Input frames at 48 kHz that never reached the encoder. */
+	/**  Input frames at 48 kHz that never reached the encoder, or that it lost. */
 	dropoutsPcm: number,
-	/**  Encoded bytes the stream fell too far behind to send. */
+	/**  Encoded bytes the stream fell too far behind to send, or the disk to write. */
 	dropoutsNet: number,
 	bufferedSeconds: number,
 };
@@ -743,6 +813,11 @@ export type HealthFrame = {
 	renderLoadPercent: number,
 	/**  Blocks the render thread was late for. Each went out as silence. */
 	lateBlocks: number,
+	/**
+	 *  Scheduled events, such as the start of a song or a crossfade, that didn't run on the audio
+	 *  frame they were planned for.
+	 */
+	lateEvents: number,
 	/**  Device callbacks that played silence because the output ring had no block for them. */
 	deviceUnderruns: number,
 	/**  Input frames the encoders dropped because they fell behind. */
@@ -785,7 +860,6 @@ export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch_Deserialize = {
-	title?: string | null,
 	x?: number | null,
 	y?: number | null,
 	width?: number | null,
@@ -797,7 +871,6 @@ export type InstancePatch_Deserialize = {
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch_Serialize = {
-	title: string | null,
 	x: number | null,
 	y: number | null,
 	width: number | null,
@@ -919,7 +992,7 @@ export type LibraryError =
  *  changed.
  */
 { kind: "listChanged" } | 
-/**  The list was not the last one sorted, or it changed since. */
+/**  There is no change that can be undone, or not any more. */
 { kind: "nothingToUndo" } | 
 /**  A folder there has this name already, ignoring capitals. Nothing changed. */
 { kind: "folderNameTaken"; 
@@ -1059,6 +1132,25 @@ export type LibrarySortDirection = "ascending" | "descending";
 /**  What "Sort all" sorts by. */
 export type LibrarySortField = "title" | "artist" | "album" | "length" | "fileName" | "dateAddedToList" | "dateAddedToLibrary";
 
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs = LibraryUndoneSongs_Serialize | LibraryUndoneSongs_Deserialize;
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Deserialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId?: string | null,
+};
+
+/**  What the undo of a change to what is in a list did. */
+export type LibraryUndoneSongs_Serialize = {
+	/**  How many songs can't go back, as they are not in the library any more. */
+	missing: number,
+	/**  The list that songs were taken out of: the one they had moved to, or were added to. */
+	leftFolderId: string | null,
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
@@ -1178,13 +1270,39 @@ export type ModuleStatus =
 /**  The user turned the module off. */
 "off";
 
-/**  What the user can switch of a module. */
-export type ModuleSwitch = {
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch = ModuleSwitch_Serialize | ModuleSwitch_Deserialize;
+
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch_Deserialize = {
 	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
 	builtIn: boolean,
 	enabled: boolean,
 	/**  Its windows are away while it runs on. */
 	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name?: { [key in string]: string } | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize?: WindowSize | null,
+};
+
+/**  What the user can switch of a module, and what a new window of it takes. */
+export type ModuleSwitch_Serialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name: { [key in string]: string } | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize: WindowSize | null,
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
@@ -1281,6 +1399,8 @@ export type PathProblem =
 export type PointerPlace = {
 	x: number,
 	y: number,
+	/**  Another window is over it, such as an open list of a `<select>` in this one. */
+	isCovered: boolean,
 };
 
 export type RefusedPath = {
@@ -1351,6 +1471,11 @@ export type SettingKey =
  */
 "ui.snapWindows" | 
 /**
+ *  Whether closing a module window asks first. "Don't ask again" turns it off, and the View menu
+ *  turns it back on. A window that stops something when it closes asks whatever this is.
+ */
+"ui.askBeforeClosingWindow" | 
+/**
  *  Whether WebKitGTK may use its DMABUF renderer on Linux. Off by default: it costs 35 to 40
  *  MiB per window and blanks the window on some graphics drivers. Read before the app starts,
  *  so a change applies at the next start.
@@ -1396,8 +1521,12 @@ export type SettingsForm_Serialize = {
 };
 
 export type StopReason = "crashed" | 
-/**  It took too long or computed too much, or its start never ended. */
+/**  It took too long or computed too much, its start never ended, or its page did not answer. */
 "hung" | 
+/**  Its page asked for more than the app can take. */
+"flooded" | 
+/**  One of the pages in a window did one of the above, and nothing tells which. */
+"suspected" | 
 /**  The package is not the one that was installed. */
 "changed" | 
 /**  The package is gone or damaged, or this version of the app can't run it. */
@@ -1431,10 +1560,10 @@ export type StoreUpdate = {
 	live: LiveValue[],
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig = StreamConfig_Serialize | StreamConfig_Deserialize;
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Deserialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1459,7 +1588,7 @@ export type StreamConfig_Deserialize = {
 	url?: string | null,
 };
 
-/**  An MP3 stream to an Icecast server. */
+/**  A stream to an Icecast server. */
 export type StreamConfig_Serialize = {
 	encoderId: string,
 	bitrateKbps: number,
@@ -1503,6 +1632,20 @@ export type ToastKind = "success" | "info" | "warning" | "error";
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */
 { kind: "invalid"; message: string } | { kind: "db"; message: string };
+
+/**  Where a new module window goes, and how big it is. */
+export type WindowPlace = {
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+};
+
+/**  The size of a new window. */
+export type WindowSize = {
+	width: number,
+	height: number,
+};
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

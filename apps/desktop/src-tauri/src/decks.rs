@@ -272,6 +272,8 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
     use serde_json::{Map, Value, json};
     use streamline_audio::{Block, SILENCE};
     use streamline_broadcast::audio::RunningEngine;
@@ -290,6 +292,14 @@ pub(crate) mod tests {
     use crate::deck::tests::{add_song, fixture, long_song};
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    /// Reads what the app sends into the type that the SDK has for it. A field that only one of the
+    /// two has fails the test.
+    pub(crate) fn read_with_the_sdk<T: Serialize + DeserializeOwned>(sent: Value) -> T {
+        let read = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), sent);
+        read
+    }
 
     /// Decks in an engine on the null backend, which plays in real time without a device, and the
     /// layouts they follow.

@@ -5,7 +5,10 @@ import type { HostStore } from '../lib/store.svelte';
 import { MeterCanvas } from '../meters/meter-canvas';
 import type { HostMessage, PageRequest } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { PageOfDialog } from '../windows/page-in-dialog';
+import type { PageSettings } from '../windows/window-settings';
 import { ModuleConnection } from './module-connection';
+import { PageDialogs } from './page-dialogs.svelte';
 
 const { commands, FakeChannel } = vi.hoisted(() => ({
 	commands: {
@@ -26,6 +29,8 @@ vi.mock('@tauri-apps/api/core', async (original) => ({
 }));
 
 const DECK = 'streamline:deck@1';
+const QUESTION = { text: 'Delete it?', confirm: 'Delete', cancel: 'Keep' };
+const DIALOG = { width: 320, height: 160 };
 
 /** The page of a module at its end of the port, and what the window around it does for it. */
 class Page {
@@ -33,26 +38,28 @@ class Page {
 	received: HostMessage[] = [];
 	readonly showToast = vi.fn();
 	readonly meterCanvas = new MeterCanvas();
+	readonly dialogs = new PageDialogs('window-1', undefined);
 	readonly frame = document.createElement('iframe');
 	readonly connection: ModuleConnection;
 	readonly #connected = new Set<() => void>();
 
-	constructor() {
+	constructor(inDialog?: { settings: PageSettings } | { dialog: PageOfDialog }) {
 		const store = {
 			onConnect: (listener: () => void) => {
 				this.#connected.add(listener);
 				return () => this.#connected.delete(listener);
 			}
 		} as unknown as HostStore;
-		const { showToast, meterCanvas } = this;
-		this.connection = new ModuleConnection({
+		const { showToast, meterCanvas, dialogs } = this;
+		const host = {
 			windowId: 'window-1',
 			instanceId: 'com.alice.jingles',
 			store,
-			showToast,
-			meterCanvas,
 			frame: () => this.frame
-		});
+		};
+		this.connection = new ModuleConnection(
+			inDialog ? { ...host, ...inDialog } : { ...host, showToast, meterCanvas, dialogs }
+		);
 		this.open();
 	}
 
@@ -142,6 +149,283 @@ describe('ModuleConnection', () => {
 		style.setProperty('--color-primary-900', 'black');
 		await settled();
 		expect(page.received).toHaveLength(1);
+	});
+
+	describe('in the settings dialog', () => {
+		const save = vi.fn<PageSettings['save']>();
+		const setUnsaved = vi.fn();
+		const close = vi.fn();
+		let dialogPage: Page;
+		const saveSetting = (id: number, value: number): PageRequest => ({
+			id,
+			kind: 'saveSetting',
+			key: 'fade',
+			value
+		});
+
+		beforeEach(async () => {
+			save.mockReset().mockResolvedValue(undefined);
+			setUnsaved.mockReset();
+			close.mockReset();
+			dialogPage = new Page({
+				settings: {
+					values: { fade: 3 },
+					save,
+					setUnsaved,
+					setMissing: vi.fn(),
+					focusPage: vi.fn(),
+					close
+				}
+			});
+			await settled();
+		});
+
+		afterEach(() => dialogPage.connection.close());
+
+		it('tells the page the values of its settings, which a window does not get', async () => {
+			expect(dialogPage.received[0]).toMatchObject({ kind: 'connected', settings: { fade: 3 } });
+			expect(page.received[0]).toMatchObject({ kind: 'connected' });
+			expect(page.received[0]).not.toHaveProperty('settings.fade');
+
+			dialogPage.connection.showSettings({ fade: 4 });
+			await settled();
+			expect(dialogPage.received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('saves one setting at a time, in order, and at most 16 wait', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+
+			await dialogPage.sends(...Array.from({ length: 17 }, (_, id) => saveSetting(id, id)));
+
+			expect(save.mock.calls).toEqual([['fade', 0]]);
+			expect(dialogPage.about(16)).toEqual([{ kind: 'refused', id: 16, error: { kind: 'busy' } }]);
+			answers[0]();
+			await settled();
+			expect(dialogPage.about(0)).toEqual([{ kind: 'answered', id: 0, value: null }]);
+			expect(save.mock.calls).toEqual([
+				['fade', 0],
+				['fade', 1]
+			]);
+		});
+
+		it('still saves what waits when the dialog closes, once', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2), saveSetting(3, 3));
+			expect(save.mock.calls).toEqual([['fade', 1]]);
+
+			dialogPage.connection.close();
+			dialogPage.connection.close();
+
+			const all = [
+				['fade', 1],
+				['fade', 2],
+				['fade', 3]
+			];
+			expect(save.mock.calls).toEqual(all);
+			answers.forEach((answer) => answer());
+			await settled();
+			expect(save.mock.calls).toEqual(all);
+		});
+
+		it('leaves a save that fails after the dialog closed to the dialog', async () => {
+			save.mockRejectedValue(new Error('the disk is full'));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
+
+			dialogPage.connection.close();
+			await settled();
+
+			expect(save).toHaveBeenCalledTimes(2);
+		});
+
+		it('still saves what waits when the page opens again, and 16 wait at most', async () => {
+			const answers: (() => void)[] = [];
+			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
+			await dialogPage.sends(...Array.from({ length: 16 }, (_, id) => saveSetting(id, id)));
+
+			dialogPage.open();
+			await dialogPage.sends(saveSetting(50, 50));
+
+			expect(dialogPage.about(50)).toEqual([{ kind: 'refused', id: 50, error: { kind: 'busy' } }]);
+			answers[0]();
+			await settled();
+			expect(save.mock.calls).toEqual([
+				['fade', 0],
+				['fade', 1]
+			]);
+		});
+
+		it('refuses a save without an answer 5 seconds after the page of the app subscribed again', async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
+			save.mockImplementationOnce(() => new Promise<void>(() => {}));
+			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
+
+			dialogPage.storeConnectsAgain();
+			await vi.advanceTimersByTimeAsync(5000);
+			await settled();
+			vi.useRealTimers();
+
+			const error = { kind: 'failed', reason: expect.any(String) };
+			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error }]);
+			expect(dialogPage.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
+		});
+
+		it('says why a setting is not saved', async () => {
+			const wrong = { kind: 'wrongPayload', problem: 'too much' };
+			save.mockRejectedValueOnce(wrong).mockRejectedValueOnce(new Error('the disk is full'));
+
+			await dialogPage.sends(saveSetting(1, 500), saveSetting(2, 5));
+
+			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error: wrong }]);
+			expect(dialogPage.about(2)).toEqual([
+				{ kind: 'refused', id: 2, error: { kind: 'failed', reason: 'the disk is full' } }
+			]);
+		});
+
+		it('has commands and state, and refuses what is for a window', async () => {
+			const refused: PageRequest[] = [
+				{ id: 1, kind: 'showToast', toast: { kind: 'info', text: 'Hi' } },
+				{ id: 2, kind: 'coverArt', songId: 'song', size: 64 },
+				{ id: 3, kind: 'takeSongs' },
+				{ id: 4, kind: 'pressSongs' },
+				{ id: 5, kind: 'showMeter', source: { instance: 'deck-a', interface: DECK } },
+				{ id: 6, kind: 'ask', question: QUESTION },
+				{ id: 7, kind: 'openDialog', dialog: DIALOG },
+				{ id: 8, kind: 'closeDialog' }
+			];
+
+			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
+
+			expect(dialogPage.about(9)).toEqual([{ kind: 'answered', id: 9, value: null }]);
+			for (const { id } of refused) {
+				expect(dialogPage.about(id)).toEqual([
+					{ kind: 'refused', id, error: { kind: 'unsupported' } }
+				]);
+			}
+			expect(dialogPage.showToast).not.toHaveBeenCalled();
+		});
+
+		it('refuses a window the settings', async () => {
+			await page.sends(
+				saveSetting(1, 5),
+				{ id: 2, kind: 'setUnsaved', unsaved: true },
+				{ id: 3, kind: 'escape' },
+				{ id: 4, kind: 'closeDialog' }
+			);
+
+			for (const id of [1, 2, 3, 4]) {
+				expect(page.about(id)).toEqual([{ kind: 'refused', id, error: { kind: 'unsupported' } }]);
+			}
+			expect(save).not.toHaveBeenCalled();
+		});
+
+		it('closes the dialog on Escape, with what was said before it', async () => {
+			const told: string[] = [];
+			setUnsaved.mockImplementation((unsaved) => told.push(unsaved ? 'unsaved' : 'saved'));
+			close.mockImplementation(() => told.push('close'));
+
+			await dialogPage.sends(
+				{ id: 1, kind: 'setUnsaved', unsaved: true },
+				{ id: 2, kind: 'escape' }
+			);
+
+			expect(told).toEqual(['unsaved', 'close']);
+		});
+
+		it('forgets what was unsaved when the page opens again', async () => {
+			await dialogPage.sends({ id: 1, kind: 'setUnsaved', unsaved: true });
+			expect(setUnsaved).toHaveBeenLastCalledWith(true);
+
+			dialogPage.open();
+
+			expect(setUnsaved).toHaveBeenLastCalledWith(false);
+		});
+	});
+
+	describe('in a dialog that the module opened', () => {
+		const told: unknown[] = [];
+		let dialogPage: Page;
+
+		beforeEach(async () => {
+			told.length = 0;
+			dialogPage = new Page({
+				dialog: {
+					title: 'Rename',
+					value: { name: 'Intro' },
+					setUnsaved: (unsaved) => told.push(unsaved ? 'unsaved' : 'saved'),
+					setMissing: vi.fn(),
+					focusPage: vi.fn(),
+					close: () => told.push('close'),
+					answer: (value) => told.push({ answer: value })
+				}
+			});
+			await settled();
+			told.length = 0;
+		});
+
+		afterEach(() => dialogPage.connection.close());
+
+		it('gives the page what the window gave along', () => {
+			expect(dialogPage.received[0]).toMatchObject({ dialog: { value: { name: 'Intro' } } });
+			expect(dialogPage.received[0]).not.toHaveProperty('settings.fade');
+			expect(page.received[0]).not.toHaveProperty('dialog.value');
+		});
+
+		it('takes its answer, and Escape with what is unsaved', async () => {
+			await dialogPage.sends(
+				{ id: 1, kind: 'setUnsaved', unsaved: true },
+				{ id: 2, kind: 'escape' },
+				{ id: 3, kind: 'closeDialog', answer: { name: 'Outro' } }
+			);
+
+			expect(told).toEqual(['unsaved', 'close', { answer: { name: 'Outro' } }]);
+		});
+
+		it('has commands and state, and refuses what is for a window or for the settings', async () => {
+			const refused: PageRequest[] = [
+				{ id: 1, kind: 'showToast', toast: { kind: 'info', text: 'Hi' } },
+				{ id: 2, kind: 'takeSongs' },
+				{ id: 3, kind: 'saveSetting', key: 'fade', value: 3 },
+				{ id: 4, kind: 'ask', question: QUESTION },
+				{ id: 5, kind: 'openDialog', dialog: DIALOG }
+			];
+
+			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
+
+			expect(dialogPage.about(9)).toEqual([{ kind: 'answered', id: 9, value: null }]);
+			for (const { id } of refused) {
+				expect(dialogPage.about(id)).toEqual([
+					{ kind: 'refused', id, error: { kind: 'unsupported' } }
+				]);
+			}
+		});
+	});
+
+	describe('dialogs', () => {
+		it('open for the page of a window, which gets the answer', async () => {
+			await page.sends({ id: 1, kind: 'ask', question: QUESTION });
+			page.dialogs.current!.answer(true);
+			await settled();
+			await page.sends({ id: 2, kind: 'openDialog', dialog: DIALOG });
+			page.dialogs.current!.answer({ name: 'Outro' });
+			await settled();
+
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: true }]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: { name: 'Outro' } }]);
+		});
+
+		it.each([
+			['opens again', () => page.open()],
+			['is gone', () => page.connection.close()]
+		])('go when that page %s', async (_what, end) => {
+			await page.sends({ id: 1, kind: 'openDialog', dialog: DIALOG });
+			expect(page.dialogs.current).toBeDefined();
+
+			end();
+
+			expect(page.dialogs.current).toBeUndefined();
+		});
 	});
 
 	describe('commands', () => {

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach, onTestFinished } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte';
 import { createRawSnippet, type ComponentProps } from 'svelte';
 
@@ -43,6 +43,25 @@ describe('Modal', () => {
 		render(Modal, { title: 'T', onClose, children: childrenSnippet });
 		await fireEvent.keyDown(window, { key: 'Escape' });
 		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('stays open for a held Escape and for the rest of a double-click, which were for the one before it', async () => {
+		const onClose = vi.fn();
+		const { getByTitle } = render(Modal, { title: 'T', onClose, children: childrenSnippet });
+
+		expect(await fireEvent.keyDown(window, { key: 'Escape', repeat: true })).toBe(false);
+		await fireEvent.click(getByTitle('Close'), { detail: 2 });
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.click(getByTitle('Close'), { detail: 1 });
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('says that the Escape was for it, so what is around a page of a plugin leaves it alone', async () => {
+		render(Modal, { title: 'T', onClose: vi.fn(), children: childrenSnippet });
+
+		expect(await fireEvent.keyDown(window, { key: 'Escape' })).toBe(false);
+		expect(await fireEvent.keyDown(window, { key: 'Enter' })).toBe(true);
 	});
 
 	it('renders eyebrow when provided', () => {
@@ -189,6 +208,22 @@ describe('the focus of a Modal', () => {
 		}
 	);
 
+	it('goes round before a control at the end that nobody sees', async () => {
+		// jsdom has no layout, and so doesn't have this.
+		HTMLElement.prototype.checkVisibility = function (this: HTMLElement) {
+			return getComputedStyle(this).visibility === 'visible';
+		};
+		onTestFinished(() => void Reflect.deleteProperty(HTMLElement.prototype, 'checkVisibility'));
+		const { close, cancel, save } = renderDialog();
+		save.style.visibility = 'hidden';
+		cancel.focus();
+
+		expect(await pressTab()).toBe(true);
+		expect(close).toHaveFocus();
+		expect(await pressTab(true)).toBe(true);
+		expect(cancel).toHaveFocus();
+	});
+
 	it('comes into the dialog with Tab and Shift+Tab from outside it', async () => {
 		const { close, save } = renderDialog();
 
@@ -275,6 +310,7 @@ describe('a Modal of a module window', () => {
 				for (const button of content.querySelectorAll('button')) button.disabled = false;
 			};
 		},
+		isOpen: () => layer.childElementCount > 0,
 		isInFocus: () => inFocus
 	});
 
@@ -321,6 +357,26 @@ describe('a Modal of a module window', () => {
 		expect(dialog.getByRole('textbox', { name: 'Name' })).toBeInTheDocument();
 		expect(within(moduleWindow).queryByRole('dialog')).not.toBeInTheDocument();
 		expect(moduleWindow).toHaveTextContent('');
+	});
+
+	it('gives the focus back to the window when it goes together with the dialog over it', async () => {
+		const below = await renderInWindow('Below');
+		const top = await renderInWindow('Top');
+		expect(top.dialog.getByRole('textbox')).toHaveFocus();
+
+		below.unmount();
+		top.unmount();
+
+		expect(opener).toHaveFocus();
+	});
+
+	it('leaves the user in another window when it closes, also with the focus still in it', async () => {
+		const { unmount } = await renderInWindow();
+		inFocus = false;
+
+		unmount();
+
+		expect(opener).not.toHaveFocus();
 	});
 
 	it('does not say it blocks the page, and puts no dark layer over it', async () => {

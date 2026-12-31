@@ -1,29 +1,38 @@
 //! The analysis pass: one decode of a song that makes everything the UI and the deck want to know
-//! about the file. For now that is its peaks and, for an MP3, its seek points. Loudness (MED-08)
-//! and silence-trim cues (MED-09) join the same pass.
+//! about the file: its peaks, its loudness, its cue points and, for an MP3, its seek points.
 //!
 //! The pass reads the file through the [`ReadGate`], so it waits while a deck loads or seeks, and
-//! it takes no resampling or engine formatting: it works on the audio as decoded.
+//! it doesn't resample: it works at the sample rate of the file. The loudness and the cue points
+//! are those of the two channels that a deck plays: a mono song is in both of them, and of a
+//! surround song only the front left and right are.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
 use streamline_core::media_protocol::{is_song_id, peaks_path};
 use symphonia::core::io::MediaSource;
-use tempfile::NamedTempFile;
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::broken_file::BrokenFile;
+use crate::cache_file::write_file;
+use crate::cue_points::CueFinder;
+use crate::engine_format::append_stereo;
+use crate::gated_file::GatedFile;
+use crate::loudness::LoudnessMeter;
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
-use crate::source::{Source, packet_error};
-use crate::{LoadError, Peaks, ReadGate, SeekPoints};
+use crate::source::{ReadError, Source, packet_error};
+use crate::{CuePoints, LoadError, Loudness, Peaks, ReadGate, SeekPoints};
 
 /// What one pass learned about a song.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
     pub peaks: Peaks,
+    pub loudness: Loudness,
+    pub cue_points: CuePoints,
     /// Empty unless the file is an MP3.
     pub seek_points: SeekPoints,
 }
@@ -34,6 +43,12 @@ pub enum AnalysisError {
     Failed(LoadError),
 }
 
+impl From<io::Error> for AnalysisError {
+    fn from(err: io::Error) -> Self {
+        AnalysisError::Failed(LoadError::Io(err.kind()))
+    }
+}
+
 /// Analyses the file at `path`. `cancelled` is asked between packets, and the pass returns
 /// [`AnalysisError::Cancelled`] as soon as it says yes.
 pub fn analyze(
@@ -41,24 +56,47 @@ pub fn analyze(
     read_gate: &Arc<ReadGate>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    let file = File::open(path).map_err(|err| AnalysisError::Failed(LoadError::Io(err.kind())))?;
-    let media = GatedFile {
-        file,
-        read_gate: Arc::clone(read_gate),
-    };
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    analyze_media(Box::new(media), extension, cancelled)
+    let media = GatedFile::open(path, read_gate)?;
+    analyze_media(Box::new(media), extension_of(path), cancelled)
+}
+
+/// Like [`analyze`], of a file that breaks once `broken_after` bytes of it are read: its reads
+/// fail like a share that drops, or with `panics` they panic, as a decoder bug would.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn analyze_broken_file(
+    path: &Path,
+    broken_after: u64,
+    panics: bool,
+    read_gate: &Arc<ReadGate>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Analysis, AnalysisError> {
+    let media = BrokenFile::new(GatedFile::open(path, read_gate)?, broken_after, panics);
+    analyze_media(Box::new(media), extension_of(path), cancelled)
+}
+
+fn extension_of(path: &Path) -> Option<&str> {
+    path.extension().and_then(|extension| extension.to_str())
 }
 
 /// Analyses a stream. `extension` is a hint for the format, as in [`analyze`]. A panic in a decoder
-/// fails the analysis like a corrupt file does.
+/// fails the analysis like a corrupt file does. A read that fails fails it with [`LoadError::Io`].
 pub(crate) fn analyze_media(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
-        .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)))
+    let read_error = ReadError::default();
+    let media = read_error.watch(media);
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
+        .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)));
+    // A reader can take a read that fails for the end of the audio, or for damage in it, so
+    // what it made of the file then says nothing about the file.
+    match read_error.first() {
+        Some(kind) if outcome != Err(AnalysisError::Cancelled) => {
+            Err(AnalysisError::Failed(LoadError::Io(kind)))
+        }
+        _ => outcome,
+    }
 }
 
 fn decode(
@@ -68,8 +106,11 @@ fn decode(
 ) -> Result<Analysis, AnalysisError> {
     let mut source = Source::open_with_offsets(media, extension).map_err(AnalysisError::Failed)?;
     let mut peaks = PeaksBuilder::new(source.sample_rate);
+    let mut loudness = LoudnessMeter::new(source.sample_rate);
+    let mut cue_points = CueFinder::new(source.sample_rate);
     let mut seek_points = SeekPointsBuilder::new(source.sample_rate);
     let mut heard_audio = false;
+    let mut stereo = Vec::new();
     loop {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
@@ -80,6 +121,10 @@ fn decode(
         let Some(packet) = packet else { break };
         heard_audio = true;
         peaks.push(packet.samples, packet.channels);
+        stereo.clear();
+        append_stereo(packet.samples, packet.channels, &mut stereo);
+        loudness.push(&stereo);
+        cue_points.push(&stereo);
         if let Some((offset, header)) = packet.location {
             seek_points.observe(packet.timestamp, offset, header);
         }
@@ -89,6 +134,8 @@ fn decode(
     }
     Ok(Analysis {
         peaks: peaks.finish(),
+        loudness: loudness.finish(),
+        cue_points: cue_points.finish(source.stated_duration()),
         seek_points: seek_points.finish(),
     })
 }
@@ -122,47 +169,11 @@ pub fn read_seek_points(cache_dir: &Path, song_id: &str) -> Option<SeekPoints> {
     SeekPoints::from_bytes(&bytes)
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(directory)?;
-    let mut file = NamedTempFile::new_in(directory)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|err| err.error)?;
-    Ok(())
-}
-
-/// A file whose every read waits for the [`ReadGate`], so the pass yields to decks.
-struct GatedFile {
-    file: File,
-    read_gate: Arc<ReadGate>,
-}
-
-impl Read for GatedFile {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_gate.read(|| self.file.read(buffer))
-    }
-}
-
-impl Seek for GatedFile {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.file.seek(to)
-    }
-}
-
-impl MediaSource for GatedFile {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.file.metadata().ok().map(|metadata| metadata.len())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::f32::consts::PI;
+    use std::fs::File;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::thread;
@@ -170,7 +181,7 @@ mod tests {
 
     use super::*;
 
-    const FORMATS: [&str; 12] = [
+    const FORMATS: [&str; 13] = [
         "mp3-cbr.mp3",
         "mp3-cbr-art.mp3",
         "mp3-vbr-xing.mp3",
@@ -182,6 +193,7 @@ mod tests {
         "opus.opus",
         "opus-mono.opus",
         "opus.m4a",
+        "opus-5.1.opus",
         "wav.wav",
     ];
 
@@ -241,6 +253,42 @@ mod tests {
         }
     }
 
+    /// A 48 kHz WAV file of 32-bit float samples.
+    fn wav(channels: u16, samples: &[f32]) -> Vec<u8> {
+        const SAMPLE_RATE: u32 = 48_000;
+        let data_bytes = 4 * samples.len() as u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data_bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(3_u16.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(SAMPLE_RATE.to_le_bytes());
+        wav.extend((SAMPLE_RATE * u32::from(channels) * 4).to_le_bytes());
+        wav.extend((channels * 4).to_le_bytes());
+        wav.extend(32_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_bytes.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        wav
+    }
+
+    /// The analysis of 20 s of 1 kHz with a level in dBFS for each channel, after 1 s of silence.
+    fn analyze_tone(levels: &[f32]) -> Analysis {
+        let samples: Vec<f32> = (0..21 * 48_000)
+            .flat_map(|frame| {
+                let tone = (2.0 * PI * (frame % 48) as f32 / 48.0).sin();
+                let audible = if frame < 48_000 { 0.0 } else { tone };
+                levels
+                    .iter()
+                    .map(move |level| audible * 10_f32.powf(level / 20.0))
+            })
+            .collect();
+        let file = wav(levels.len() as u16, &samples);
+        analyze_media(Box::new(Cursor::new(file)), Some("wav"), || false).unwrap()
+    }
+
     fn counting(bytes: Vec<u8>) -> (Box<dyn MediaSource>, Arc<AtomicU64>) {
         let bytes_read = Arc::new(AtomicU64::new(0));
         let stream = CountingStream {
@@ -268,6 +316,131 @@ mod tests {
             let loudest = peaks.level(0).iter().max().copied().unwrap();
             assert!(loudest > 1_000, "{name}: peaks up to {loudest}");
         }
+    }
+
+    /// The levels are those that FFmpeg's `ebur128` filter measures, which rounds to 0.1.
+    #[test]
+    fn every_format_gets_a_loudness_and_a_true_peak() {
+        for name in FORMATS {
+            let loudness = analyze_fixture(name).loudness;
+
+            let (expected_lufs, expected_dbtp) = match name {
+                "opus-mono.opus" => (-14.3, -7.7),
+                "mp3-cbr.mp3" | "mp3-cbr-art.mp3" => (-13.6, -6.9),
+                _ => (-13.3, -6.6),
+            };
+            let lufs = loudness.integrated_lufs.unwrap();
+            let dbtp = loudness.true_peak_dbtp.unwrap();
+            assert!((lufs - expected_lufs).abs() < 0.1, "{name}: {lufs} LUFS");
+            assert!((dbtp - expected_dbtp).abs() < 0.2, "{name}: {dbtp} dBTP");
+        }
+    }
+
+    /// The files of `fixtures/audio/silence`, with the cues of its README.
+    #[test]
+    fn the_cue_points_are_within_10_ms_of_the_silence_in_the_silence_fixtures() {
+        for (name, in_ms, out_ms) in [
+            ("silence/edges.flac", 500, 2_500),
+            ("silence/edges.mp3", 500, 2_500),
+            ("silence/silent.flac", 0, 3_000),
+        ] {
+            let cue_points = analyze_fixture(name).cue_points;
+
+            assert!(
+                cue_points.in_ms.abs_diff(in_ms) <= 10 && cue_points.out_ms.abs_diff(out_ms) <= 10,
+                "{name}: {cue_points:?}"
+            );
+        }
+    }
+
+    fn open_fixture(name: &str) -> Source {
+        let path = fixture(name);
+        let file = File::open(&path).unwrap();
+        Source::open(Box::new(file), extension_of(&path)).unwrap()
+    }
+
+    /// The AAC files decode to 19 ms more than their duration, because the last packet is filled up.
+    #[test]
+    fn a_song_without_silence_at_its_end_has_its_duration_as_the_cue_out() {
+        for (name, out_ms) in [
+            ("aac-faststart.m4a", 3_023),
+            ("aac-moov-end.m4a", 3_023),
+            ("mp3-cbr.mp3", 3_000),
+            ("vorbis.ogg", 3_000),
+            ("wav.wav", 3_000),
+        ] {
+            let cue_points = analyze_fixture(name).cue_points;
+
+            assert_eq!(cue_points, CuePoints { in_ms: 0, out_ms }, "{name}");
+            let duration = open_fixture(name).stated_duration().unwrap();
+            assert!(Duration::from_millis(out_ms as u64) <= duration, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_millisecond_at_the_end_is_not_in_the_cue_out() {
+        for level in [0.0, 0.5] {
+            // 3000.02 ms.
+            let file = wav(1, &vec![level; 144_001]);
+
+            let analysis = analyze_media(Box::new(Cursor::new(file)), Some("wav"), || false);
+
+            let cue_points = analysis.unwrap().cue_points;
+            assert_eq!((cue_points.in_ms, cue_points.out_ms), (0, 3_000));
+        }
+    }
+
+    #[test]
+    fn a_guess_of_the_length_cuts_no_audio_off() {
+        assert_eq!(open_fixture("mp3-vbr-notoc.mp3").stated_duration(), None);
+        let vbr = analyze_fixture("mp3-vbr-notoc.mp3").cue_points;
+        assert!((3_000..=3_031).contains(&vbr.out_ms), "{vbr:?}");
+
+        // 24 s, of which the last two can be heard.
+        let gap = open_fixture("silence/gap.aac");
+        assert!(gap.duration.unwrap() < Duration::from_secs(20));
+        assert_eq!(gap.stated_duration(), None);
+        let raw_aac = analyze_fixture("silence/gap.aac").cue_points;
+        assert!((24_000..=24_050).contains(&raw_aac.out_ms), "{raw_aac:?}");
+    }
+
+    #[test]
+    fn a_silent_song_has_no_loudness_and_plays_whole() {
+        let analysis = analyze_fixture("silence/silent.flac");
+
+        assert_eq!(
+            analysis.loudness,
+            Loudness {
+                integrated_lufs: None,
+                true_peak_dbtp: None
+            }
+        );
+        assert_eq!(
+            analysis.cue_points,
+            CuePoints {
+                in_ms: 0,
+                out_ms: 3_000
+            }
+        );
+    }
+
+    #[test]
+    fn a_mono_song_is_as_loud_as_the_same_song_in_both_channels() {
+        let mono = analyze_tone(&[-23.0]);
+
+        assert_eq!(mono.loudness, analyze_tone(&[-23.0, -23.0]).loudness);
+        assert!((mono.loudness.integrated_lufs.unwrap() + 23.0).abs() < 0.1);
+        assert_eq!(mono.cue_points.in_ms, 1_000);
+    }
+
+    /// The levels are those of signal 6 of EBU Tech 3341, in the order of a WAV file: the front
+    /// left and right, the centre and the surrounds. All five are -23 LUFS, and a deck plays two.
+    #[test]
+    fn a_surround_song_is_as_loud_as_the_front_pair_that_a_deck_plays() {
+        let surround = analyze_tone(&[-28.0, -28.0, -24.0, -30.0, -30.0]);
+
+        assert_eq!(surround.loudness, analyze_tone(&[-28.0, -28.0]).loudness);
+        assert!((surround.loudness.integrated_lufs.unwrap() + 28.0).abs() < 0.1);
     }
 
     #[test]
@@ -369,6 +542,207 @@ mod tests {
         let result = analyze_media(Box::new(stream), Some("mp3"), || false);
 
         assert_eq!(result, Err(AnalysisError::Failed(LoadError::Corrupt)));
+    }
+
+    /// A file with one read that fails with `kind` and then works again, like a share that drops
+    /// for a moment.
+    struct OneBadRead {
+        inner: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+        fails_at: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for OneBadRead {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == self.fails_at {
+                return Err(self.kind.into());
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for OneBadRead {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    impl MediaSource for OneBadRead {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    const DROPPED: Result<Analysis, AnalysisError> = Err(AnalysisError::Failed(LoadError::Io(
+        io::ErrorKind::ConnectionReset,
+    )));
+
+    #[test]
+    fn a_share_that_drops_fails_the_pass_with_the_read_error_however_far_it_was() {
+        let read_gate = Arc::new(ReadGate::new());
+        for name in FORMATS {
+            let path = fixture(name);
+            let length = fs::metadata(&path).unwrap().len();
+            // An eighth of the file more each time, until a share that drops there gives audio
+            // first. The index at the end of an M4A takes a while.
+            let after_audio = (1..=16)
+                .map(|eighths| length * eighths / 8)
+                .find(|&broken_after| {
+                    let file = BrokenFile::new(File::open(&path).unwrap(), broken_after, false);
+                    Source::open(Box::new(file), extension_of(&path))
+                        .is_ok_and(|mut source| matches!(source.next_packet(), Ok(Some(_))))
+                })
+                .expect(name);
+
+            // At 100 bytes the probe isn't finished.
+            for broken_after in [0, 100, after_audio] {
+                let result = analyze_broken_file(&path, broken_after, false, &read_gate, || false);
+
+                assert_eq!(result, DROPPED, "{name} broken after {broken_after} bytes");
+            }
+        }
+    }
+
+    /// Analyses the fixture with one read at a time failing with `kind`, and gives each result to
+    /// `check` with the analysis of a run without a failure.
+    fn with_one_bad_read(
+        name: &str,
+        kind: io::ErrorKind,
+        check: impl Fn(Result<Analysis, AnalysisError>, &Analysis, usize),
+    ) {
+        let path = fixture(name);
+        let bytes = fs::read(&path).unwrap();
+        let run = |fails_at| {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let media = OneBadRead {
+                inner: Cursor::new(bytes.clone()),
+                reads: Arc::clone(&reads),
+                fails_at,
+                kind,
+            };
+            let result = analyze_media(Box::new(media), extension_of(&path), || false);
+            (result, reads.load(Ordering::SeqCst))
+        };
+        let (whole, reads) = run(usize::MAX);
+        let whole = whole.unwrap();
+
+        for fails_at in 0..reads {
+            check(run(fails_at).0, &whole, fails_at);
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_fails_the_pass_even_when_the_decoder_goes_on() {
+        for name in FORMATS {
+            with_one_bad_read(
+                name,
+                io::ErrorKind::ConnectionReset,
+                |result, _, fails_at| {
+                    assert_eq!(result, DROPPED, "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        for name in FORMATS {
+            with_one_bad_read(
+                name,
+                io::ErrorKind::Interrupted,
+                |result, whole, fails_at| {
+                    assert_eq!(result.as_ref(), Ok(whole), "{name}: read {fails_at}");
+                },
+            );
+        }
+    }
+
+    /// The fixture with the footer of an APEv2 tag that says the tag is longer than the file.
+    fn with_an_ape_footer_too_long(name: &str) -> Vec<u8> {
+        let mut bytes = fs::read(fixture(name)).unwrap();
+        let tag_length = u32::try_from(bytes.len()).unwrap() + 1_000;
+        bytes.extend_from_slice(b"APETAGEX");
+        // Version 2, the length, one item, no flags and 8 reserved bytes.
+        for field in [2_000, tag_length, 1, 0, 0, 0] {
+            bytes.extend_from_slice(&u32::to_le_bytes(field));
+        }
+        bytes
+    }
+
+    #[test]
+    fn an_ape_footer_that_says_its_tag_is_longer_than_the_file_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let analyze_with_footer = |name: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, with_an_ape_footer_too_long(name)).unwrap();
+            analyze(&path, &Arc::new(ReadGate::new()), || false)
+        };
+
+        for name in ["mp3-cbr.mp3", "vorbis.ogg", "wav.wav", "flac.flac"] {
+            let result = analyze_with_footer(name);
+
+            assert_eq!(result, Ok(analyze_fixture(name)), "{name}");
+        }
+    }
+
+    /// A file on a drive that fails one seek.
+    struct OneBadSeek {
+        inner: Cursor<Vec<u8>>,
+        seeks: Arc<AtomicUsize>,
+        fails_at: usize,
+    }
+
+    impl Read for OneBadSeek {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for OneBadSeek {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            if self.seeks.fetch_add(1, Ordering::SeqCst) == self.fails_at {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            self.inner.seek(to)
+        }
+    }
+
+    impl MediaSource for OneBadSeek {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_seek_that_the_drive_fails_fails_the_pass_even_when_the_decoder_goes_on() {
+        for name in FORMATS {
+            let path = fixture(name);
+            let run = |fails_at| {
+                let seeks = Arc::new(AtomicUsize::new(0));
+                let media = OneBadSeek {
+                    inner: Cursor::new(fs::read(&path).unwrap()),
+                    seeks: Arc::clone(&seeks),
+                    fails_at,
+                };
+                let result = analyze_media(Box::new(media), extension_of(&path), || false);
+                (result, seeks.load(Ordering::SeqCst))
+            };
+            let (whole, seeks) = run(usize::MAX);
+            assert!(whole.is_ok() && seeks > 0, "{name}");
+
+            for fails_at in 0..seeks {
+                assert_eq!(run(fails_at).0, DROPPED, "{name}: seek {fails_at}");
+            }
+        }
     }
 
     #[test]

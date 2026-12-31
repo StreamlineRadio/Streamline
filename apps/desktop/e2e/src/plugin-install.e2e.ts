@@ -83,7 +83,7 @@ describe('installing a plugin', () => {
 	const pluginPageSays = async (text: string) => {
 		await waitUntil('the page of the plugin', async () => {
 			try {
-				await app.ui.switchToFrame(`section[aria-label="${JINGLES}"] iframe`);
+				await app.ui.switchToFrame(`iframe[title="${JINGLES}"]`);
 				return (await app.ui.text('body')).includes(text);
 			} catch {
 				return false;

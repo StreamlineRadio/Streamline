@@ -17,16 +17,16 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::support::{icecast_config, mp3_source};
+use crate::support::{icecast_config, mp3_source, title};
 
 /// `ICECAST_MAX_SOURCES` in `dev/docker-compose.test.yml`.
 const MAX_SOURCES: usize = 10;
 
 /// One test fills the server, and the others would be refused then. Tests that put sources on it
 /// take turns.
-static SOURCES: Mutex<()> = Mutex::const_new(());
+pub static SOURCES: Mutex<()> = Mutex::const_new(());
 
-fn mount(name: &str) -> String {
+pub fn mount(name: &str) -> String {
     format!("/str01-{name}-{}", process::id())
 }
 
@@ -79,7 +79,7 @@ async fn live_mounts(icecast: &Icecast) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(String, String)> {
+pub async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(String, String)> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mounts = live_mounts(icecast).await;
@@ -97,13 +97,13 @@ async fn wait_for_mount(icecast: &Icecast, mount: &str, live: bool) -> Vec<(Stri
 
 /// Drops the client and waits until Icecast has let go of the mount, so the next test finds the
 /// source slot free.
-async fn hang_up(icecast: &Icecast, mount: &str, pump: JoinHandle<StreamError>) {
+pub async fn hang_up(icecast: &Icecast, mount: &str, pump: JoinHandle<StreamError>) {
     pump.abort();
     let _ = pump.await;
     wait_for_mount(icecast, mount, false).await;
 }
 
-fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
+pub fn source_config(icecast: &Icecast, mount: &str) -> IcecastConfig {
     icecast_config(icecast.port, mount, &icecast.source_password)
 }
 
@@ -269,7 +269,7 @@ async fn the_server_shows_the_station_details() {
 }
 
 /// The title the server shows for the mount, once it has one.
-async fn title(icecast: &Icecast, mount: &str) -> Option<String> {
+async fn shown_title(icecast: &Icecast, mount: &str) -> Option<String> {
     let listed = sources(icecast).await;
     let source = listed.iter().find(|source| {
         source["listenurl"]
@@ -281,10 +281,10 @@ async fn title(icecast: &Icecast, mount: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
+pub async fn wait_for_title(icecast: &Icecast, mount: &str, expected: &str, within: Duration) {
     let deadline = Instant::now() + within;
     loop {
-        let shown = title(icecast, mount).await;
+        let shown = shown_title(icecast, mount).await;
         if shown.as_deref() == Some(expected) {
             return;
         }
@@ -305,7 +305,7 @@ async fn the_server_shows_each_title_within_a_few_seconds() {
     let mount = mount("title");
     let icecast_config = source_config(&icecast, &mount);
     let pump = go_live(&icecast, &icecast_config).await;
-    let (titles, mut receiver) = watch::channel("Test Artist - First Title".to_owned());
+    let (titles, mut receiver) = watch::channel(title("Test Artist - First Title"));
     let sending = tokio::spawn(async move { send_titles(&icecast_config, &mut receiver).await });
 
     wait_for_title(
@@ -315,7 +315,7 @@ async fn the_server_shows_each_title_within_a_few_seconds() {
         Duration::from_secs(2),
     )
     .await;
-    titles.send("Café ☃ & 100% 日本".to_owned()).unwrap();
+    titles.send(title("Café ☃ & 100% 日本")).unwrap();
 
     wait_for_title(
         &icecast,
@@ -333,7 +333,7 @@ async fn a_title_with_a_wrong_password_is_refused() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let (_titles, mut receiver) = watch::channel(title("Title"));
 
     let outcome = send_titles(
         &icecast_config(icecast.port, &mount("title-password"), "not-the-password"),
@@ -345,19 +345,23 @@ async fn a_title_with_a_wrong_password_is_refused() {
 }
 
 #[tokio::test]
-async fn a_title_for_a_mount_without_a_source_is_refused() {
+async fn a_title_from_before_the_source_goes_out_again() {
     let Some(icecast) = streamline_test_servers::icecast() else {
         return;
     };
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let _turn = SOURCES.lock().await;
+    let mount = mount("title-early");
+    let icecast_config = source_config(&icecast, &mount);
+    let title_config = icecast_config.clone();
+    let (_titles, mut receiver) = watch::channel(title("Title"));
+    let sending = tokio::spawn(async move { send_titles(&title_config, &mut receiver).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let outcome = send_titles(
-        &source_config(&icecast, &mount("title-gone")),
-        &mut receiver,
-    )
-    .await;
+    let pump = go_live(&icecast, &icecast_config).await;
 
-    assert_eq!(outcome, Err(StreamError::MountNotFound));
+    wait_for_title(&icecast, &mount, "Title", Duration::from_secs(15)).await;
+    sending.abort();
+    hang_up(&icecast, &mount, pump).await;
 }
 
 #[tokio::test]
@@ -372,15 +376,12 @@ async fn an_ogg_mount_takes_no_title_updates() {
         ..source_config(&icecast, &mount)
     };
     let pump = go_live(&icecast, &icecast_config).await;
-    let (_titles, mut receiver) = watch::channel("Title".to_owned());
+    let (_titles, mut receiver) = watch::channel(title("Title"));
 
-    let outcome = send_titles(&icecast_config, &mut receiver).await;
+    let sending = send_titles(&icecast_config, &mut receiver);
+    let outcome = tokio::time::timeout(Duration::from_secs(4), sending).await;
 
-    assert_eq!(
-        outcome,
-        Err(StreamError::Protocol(
-            "the mount does not take title updates".to_owned()
-        ))
-    );
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(shown_title(&icecast, &mount).await, None);
     hang_up(&icecast, &mount, pump).await;
 }

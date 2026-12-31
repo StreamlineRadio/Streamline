@@ -13,8 +13,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use secrecy::SecretString;
-use streamline_encode::{BitrateMode, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat};
+use streamline_encode::{BitrateMode, Encoder, INPUT_SAMPLE_RATE, Mp3Codec, PcmFormat, StreamTags};
 use streamline_stream::{IcecastConfig, StreamError, StreamState, stream_with_reconnect};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use ports::ClosedPort;
@@ -88,8 +89,10 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
     let counted_live = Arc::clone(&live);
     let source_password = icecast.source_password.clone();
     let config = icecast_config(icecast.port, &mount, &source_password);
+    let titles = watch::channel(StreamTags::default()).1;
+    let no_titles = titles.clone();
     let going_live = tokio::spawn(async move {
-        stream_with_reconnect(&config, &mut reader, move |status| {
+        stream_with_reconnect(&config, &mut reader, &no_titles, move |status| {
             if status.state == StreamState::Live {
                 counted_live.fetch_add(1, Ordering::SeqCst);
             }
@@ -111,6 +114,7 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
     let refused = stream_with_reconnect(
         &icecast_config(icecast.port, &mount, WRONG_PASSWORD),
         &mut reader,
+        &titles,
         |_| {},
     )
     .await;
@@ -123,6 +127,7 @@ async fn logs_never_hold_the_password_when_the_stream_goes_live_is_refused_or_re
         stream_with_reconnect(
             &icecast_config(closed_port.port, &mount, &source_password),
             &mut reader,
+            &titles,
             move |status| {
                 if status.state == StreamState::Reconnecting {
                     counted_retried.fetch_add(1, Ordering::SeqCst);

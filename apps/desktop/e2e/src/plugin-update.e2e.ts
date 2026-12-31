@@ -24,7 +24,8 @@ maxLength = 20
 default = "Hello"
 `;
 /** One of the app, and not that of a window. */
-const DIALOG = '[data-modal] [role="dialog"]';
+/** The top one: dialogs lie on each other, and those below are inert. */
+const DIALOG = '[data-modal] [role="dialog"]:not([inert])';
 const MENU_ITEM = '[role="menuitem"]';
 const WINDOW = '[data-window-id="jingles-1"]';
 const PLACEHOLDER = "This module isn't installed.";
@@ -272,13 +273,13 @@ describe('updating and removing a plugin', () => {
 
 	it('goes back to an older version, and has that one after a restart', async () => {
 		await drop('jingles-1.slplugin');
-		const asked = await dialogSays('Do you want to go back to version 1.0.0?');
-		assert.match(asked, /What version 2\.0\.0 saved may not work in the older version\./);
+		const asked = await dialogSays('Do you want to downgrade it to version 1.0.0?');
+		assert.match(asked, /may break on settings that version 2\.0\.0 saved\./);
 		await press('Cancel');
 		await dialogIsGone();
 		await pageIsOf('2.0.0');
 
-		await update('jingles-1.slplugin', 'Go back', '1.0.0');
+		await update('jingles-1.slplugin', 'Downgrade', '1.0.0');
 		await app.stop();
 		await start();
 
@@ -410,7 +411,7 @@ describe('updating and removing a plugin', () => {
 		);
 
 		await drop('jingles-of-bob.slplugin');
-		const asked = await dialogSays('Wil je terug naar versie 1.0.0?');
+		const asked = await dialogSays('Wil je die downgraden naar versie 1.0.0?');
 		assert.match(asked, /Er wordt uitgezonden\./);
 		assert.match(asked, /van een andere maker/);
 		const overflow = await run<number[]>(
@@ -421,7 +422,7 @@ describe('updating and removing a plugin', () => {
 		);
 		assert.deepEqual(overflow, [0, 0], 'the box of the question or the window scrolls');
 
-		await confirm('Teruggaan');
+		await confirm('Downgraden');
 		await dialogSays('Je hebt nu versie 1.0.0.', COMPILE_TIMEOUT_MS);
 
 		const states = await run<{ text: string; places: string }[]>('return window.statesOfDialog;');

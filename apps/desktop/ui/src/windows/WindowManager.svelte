@@ -1,16 +1,26 @@
 <script lang="ts">
-	import { IconButton, type ShowToast } from '@streamline/components';
-	import { faCircleExclamation, faGear } from '@fortawesome/free-solid-svg-icons';
-	import { onMount, type Snippet } from 'svelte';
+	import { ContextMenu, IconButton, type ShowToast } from '@streamline/components';
+	import {
+		faChevronDown,
+		faChevronUp,
+		faCircleExclamation,
+		faGear,
+		faXmark,
+		faPlus
+	} from '@fortawesome/free-solid-svg-icons';
+	import { onMount, tick, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import type { AddableModule } from '../modules/addable-modules';
 	import { windowTitle } from '../modules/window-title';
-	import type { ModuleInstance, SettingKey } from '../lib/bindings';
+	import { commands, type ModuleInstance, type SettingKey } from '../lib/bindings';
 	import type { Size } from './geometry';
 	import { clipAround, movedBy, overlaps, without, withShadow } from '../meters/holes';
 	import { MeterCanvas, setMeterCanvas, type MeterHoles } from '../meters/meter-canvas';
 	import { m } from '../paraglide/messages.js';
+	import CloseWindow, { type ClosingNote } from './CloseWindow.svelte';
 	import { DialogLayer, type LayerDialog } from './dialog-layer.svelte';
 	import Dimmed from './Dimmed.svelte';
+	import { MINIMIZED_HEIGHT } from './geometry';
 	import { interactDialog, interactWindow } from './interact-window';
 	import ModuleToasts from './ModuleToasts.svelte';
 	import { WindowModel } from './window-model.svelte';
@@ -24,14 +34,19 @@
 	} from './window-settings';
 	import { WindowToasts } from './window-toasts.svelte';
 	import WindowSettings from './WindowSettings.svelte';
+	import WindowTitle from './WindowTitle.svelte';
 
 	let {
 		content,
 		windowSettings,
 		settingsPageHeight,
 		settingsPage,
+		titleOf = windowTitle,
+		closingNote,
 		isShown = () => true,
-		snapWindows = true
+		modules = [],
+		snapWindows = true,
+		askBeforeClosing = true
 	}: {
 		/**
 		 * What a window shows. The second value says whether it is the window in focus, which it is
@@ -44,9 +59,16 @@
 		/** Of the page that the module has in its settings dialog, when it has one. */
 		settingsPageHeight?: (moduleWindow: ModuleInstance) => number | undefined;
 		settingsPage?: Snippet<[ModuleInstance, PageSettings]>;
+		titleOf?: (moduleWindow: ModuleInstance) => string;
+		/** What the question before closing a window adds. The second value: no other window has its module. */
+		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
 		isShown?: (moduleWindow: ModuleInstance) => boolean;
+		/** The modules the user can add a window of. */
+		modules?: AddableModule[];
 		snapWindows?: boolean;
+		/** Whether closing a window asks first. One that stops something when it closes always does. */
+		askBeforeClosing?: boolean;
 	} = $props();
 
 	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
@@ -58,10 +80,14 @@
 	/** The windows whose settings are open. */
 	const settingsOpenIn = new SvelteSet<string>();
 
-	/** The toasts and the settings of a window go with it, and so does the focus. */
+	/** The windows that ask whether to close. */
+	const askingIn = new SvelteSet<string>();
+
+	/** The toasts and the dialogs of a window go with it, and so does the focus. */
 	const forgetWhenGone = (windowId: string) => () => () => {
 		windowToasts.forget(windowId);
 		settingsOpenIn.delete(windowId);
+		askingIn.delete(windowId);
 		if (focusedId === windowId) focusedId = undefined;
 	};
 
@@ -113,6 +139,11 @@
 			saveSettings: (changes) => model.saveSettings([moduleWindow.id], changes),
 			saveSingletonSetting: (key, value) => model.saveSingletonSetting(key, value)
 		};
+	}
+
+	function showProblems({ id, minimized }: ModuleInstance) {
+		windowToasts.unfoldAll(id);
+		if (minimized) model.setMinimized(id, false);
 	}
 
 	const ofWindow = (declared: WindowSetting[]) => declared.filter((setting) => !setting.shared);
@@ -172,6 +203,72 @@
 		meterCanvas.layOut();
 	});
 
+	let workspace: HTMLElement;
+	/** Where the user asked for the menu with the modules. */
+	let menuAt = $state<{ x: number; y: number }>();
+
+	const menuItems = $derived([
+		{
+			label: m.menu_add_window(),
+			items:
+				modules.length > 0
+					? modules.map((module) => ({
+							label: module.name,
+							icon: faPlus,
+							onselect: () => addWindow(module)
+						}))
+					: [{ label: m.no_modules_to_add(), disabled: true }]
+		}
+	]);
+
+	function openMenu(event: MouseEvent) {
+		if (event.target !== workspace) return;
+		event.preventDefault();
+		menuAt = { x: event.clientX, y: event.clientY };
+	}
+
+	/** The focus goes to the new window, so the keyboard goes on from there. */
+	export async function addWindow({ id, size }: AddableModule) {
+		try {
+			const windowId = await model.add(id, size);
+			await tick();
+			workspace.querySelector<HTMLElement>(`[data-window-id="${windowId}"] button`)?.focus();
+		} catch (err) {
+			console.warn('cannot add the window', err);
+		}
+	}
+
+	const noteOf = (moduleWindow: ModuleInstance) =>
+		closingNote?.(
+			moduleWindow,
+			model.windows.filter(({ moduleId }) => moduleId === moduleWindow.moduleId).length === 1
+		);
+
+	function askToClose(moduleWindow: ModuleInstance) {
+		const note = noteOf(moduleWindow);
+		if (askBeforeClosing || (note?.stops && note.applies)) askingIn.add(moduleWindow.id);
+		else closeWindow(moduleWindow.id);
+	}
+
+	/**
+	 * The focus was in the window. It doesn't go into another one, whose module would then get the
+	 * next keys, such as the arrows that seek in a deck.
+	 */
+	async function closeWindow(windowId: string) {
+		model.remove(windowId);
+		await tick();
+		if (document.activeElement !== document.body) return;
+		// Only for now: a press on a plain part of a window would give it the focus too.
+		workspace.tabIndex = -1;
+		workspace.focus();
+	}
+
+	function stopAsking() {
+		commands
+			.settingsSet('ui.askBeforeClosingWindow', false)
+			.catch((err) => console.warn('cannot save the setting of the close question', err));
+	}
+
 	/** The window the user works in. None when that is another part of the app, such as the header. */
 	let focusedId = $state<string>();
 
@@ -205,7 +302,12 @@
 
 <!-- Not `overflow-hidden`: that still scrolls to a focused control, so all windows seem to move. -->
 <div
-	class="absolute inset-0 overflow-clip"
+	bind:this={workspace}
+	class="absolute inset-0 overflow-clip focus:outline-none"
+	role="group"
+	aria-label={m.window_workspace()}
+	oncontextmenu={openMenu}
+	onblur={() => workspace.removeAttribute('tabindex')}
 	bind:clientWidth={model.viewport.width}
 	bind:clientHeight={model.viewport.height}
 >
@@ -214,9 +316,13 @@
 	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
-		{@const title = windowTitle(moduleWindow)}
+		{@const title = titleOf(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
 		{@const ownMeterHoles = meterHoles?.get(moduleWindow.id)}
+		{@const { minimized } = moduleWindow}
+		{@const hiddenProblems = minimized
+			? windowToasts.problemsIn(moduleWindow.id)
+			: windowToasts.foldedIn(moduleWindow.id)}
 		<section
 			class={[
 				'absolute flex flex-col rounded-lg border border-primary-700 shadow-xl data-in-focus:border-secondary-600',
@@ -234,6 +340,7 @@
 			onpointerdowncapture={() => model.bringToFront(moduleWindow.id)}
 			onfocusin={() => model.bringToFront(moduleWindow.id)}
 			{@attach interactWindow({
+				resizable: !minimized,
 				onMove: (dx, dy, bypassSnap) =>
 					model.moveBy(moduleWindow.id, dx, dy, snapWindows && !bypassSnap),
 				onResize: (delta, edges, bypassSnap) =>
@@ -255,26 +362,26 @@
 				inFocus={moduleWindow.id === focusedId}
 			>
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
-					<div
-						class="min-w-0 flex-1 truncate px-3 text-xs leading-8 font-medium text-primary-100"
-						data-drag-handle
-					>
+					<WindowTitle
 						{title}
-					</div>
-					{#if windowToasts.foldedIn(moduleWindow.id) > 0}
+						name={moduleWindow.title}
+						moduleName={titleOf({ ...moduleWindow, title: '' })}
+						onrename={(name) => model.rename(moduleWindow.id, name)}
+					/>
+					{#if hiddenProblems > 0}
 						<div class="shrink-0 pr-1">
 							<IconButton
 								icon={faCircleExclamation}
-								title={m.window_problems_show({ count: windowToasts.foldedIn(moduleWindow.id) })}
+								title={m.window_problems_show({ count: hiddenProblems })}
 								size="xs"
 								active
 								activeVariant="danger"
-								onclick={() => windowToasts.unfoldAll(moduleWindow.id)}
+								onclick={() => showProblems(moduleWindow)}
 							/>
 						</div>
 					{/if}
 					{#if declared}
-						<div class="shrink-0 pr-2">
+						<div class="shrink-0 pr-1">
 							<IconButton
 								icon={faGear}
 								title={m.window_settings()}
@@ -283,17 +390,38 @@
 							/>
 						</div>
 					{/if}
+					<div class="shrink-0 pr-1">
+						<IconButton
+							icon={minimized ? faChevronDown : faChevronUp}
+							title={minimized ? m.window_restore() : m.window_minimize()}
+							size="xs"
+							onclick={() => model.setMinimized(moduleWindow.id, !minimized)}
+						/>
+					</div>
+					<div class="shrink-0 pr-2">
+						<IconButton
+							icon={faXmark}
+							title={m.window_close()}
+							size="xs"
+							onclick={() => askToClose(moduleWindow)}
+						/>
+					</div>
 				</div>
-				<div class="relative min-h-0 flex-1 overflow-hidden">
+				<!-- Minimized, the module stays as big as it was under the title bar, so it goes on as it is. -->
+				<div
+					class={['relative overflow-hidden', minimized ? 'invisible shrink-0' : 'min-h-0 flex-1']}
+					style:height={minimized ? `${moduleWindow.height - MINIMIZED_HEIGHT}px` : undefined}
+					inert={minimized}
+				>
 					{@render content?.(
 						moduleWindow,
-						moduleWindow.id === focusedId && !dialogLayer.has(moduleWindow.id),
+						moduleWindow.id === focusedId && !minimized && !dialogLayer.has(moduleWindow.id),
 						showToast,
 						savesOf(moduleWindow)
 					)}
 					<ModuleToasts
 						toasts={windowToasts.in(moduleWindow.id)}
-						paused={dialogLayer.has(moduleWindow.id)}
+						paused={minimized || dialogLayer.has(moduleWindow.id)}
 						onclose={(toastId) => windowToasts.close(moduleWindow.id, toastId)}
 						onfold={(toastId) => windowToasts.fold(moduleWindow.id, toastId)}
 						onfit={(fits) => windowToasts.setFit(moduleWindow.id, fits)}
@@ -313,6 +441,18 @@
 						onmakedefault={() => model.makeDefault(moduleWindow.id, ofWindow(declared), false)}
 						onuseforall={() => model.makeDefault(moduleWindow.id, ofWindow(declared), true)}
 						onclose={() => settingsOpenIn.delete(moduleWindow.id)}
+					/>
+				{/if}
+				{#if askingIn.has(moduleWindow.id)}
+					<CloseWindow
+						windowTitle={title}
+						addable={modules.some(({ id }) => id === moduleWindow.moduleId)}
+						note={noteOf(moduleWindow)}
+						onclose={(dontAskAgain) => {
+							if (dontAskAgain) stopAsking();
+							closeWindow(moduleWindow.id);
+						}}
+						oncancel={() => askingIn.delete(moduleWindow.id)}
 					/>
 				{/if}
 			</WindowDialogs>
@@ -353,3 +493,13 @@
 		</div>
 	{/each}
 </div>
+
+{#if menuAt}
+	<ContextMenu
+		items={menuItems}
+		label={m.menu_modules()}
+		x={menuAt.x}
+		y={menuAt.y}
+		onClose={() => (menuAt = undefined)}
+	/>
+{/if}

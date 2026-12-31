@@ -2,9 +2,9 @@
 //! stays open for as long as the stream does.
 
 use std::io;
+#[cfg(debug_assertions)]
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -15,28 +15,18 @@ use rustls_platform_verifier::Verifier;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use streamline_encode::ByteReader;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio_rustls::TlsConnector;
 
 use crate::StreamError;
+#[cfg(debug_assertions)]
+use crate::connection::connect_to;
+use crate::connection::{
+    Connection, Socket, Transport, host_header, in_time, open_socket, single_line, write_and_flush,
+};
 
-/// How long the connect, the TLS handshake and the server's answer may take together, for a source
-/// and for a title update. That is more than the 10 seconds Windows may spend on a certificate's
-/// revocation data, so a slow check still gives its verdict, and less than the 15 seconds Icecast
-/// gives a client to send its request head.
-pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(13);
-/// How long one write may block before the server counts as gone. A server that keeps the
-/// connection open but stops reading would otherwise block it forever.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The size of the socket's send buffer. Audio in the kernel's buffers when the server stops
-/// reading is lost on a reconnect, and the write timeout only starts once they are full. 64 KiB
-/// is about 4 seconds at 128 kbps. The kernel may round the size up.
-const SEND_BUFFER_BYTES: u32 = 64 * 1024;
-/// How long to wait before asking the byte ring again when it's empty.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
@@ -73,18 +63,9 @@ pub struct IcecastConfig {
     pub connect_address: Option<SocketAddr>,
 }
 
-/// A connection to the server, with TLS over it or without.
-pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
-
-pub(crate) type Socket = Box<dyn Transport>;
-
 /// A source that Icecast let on. Dropping it hangs up.
 pub struct IcecastClient {
-    socket: Socket,
-    /// A write started and didn't finish, so the server holds a cut-short piece of the stream.
-    interrupted: bool,
+    pub(crate) connection: Connection,
 }
 
 impl IcecastClient {
@@ -122,65 +103,21 @@ impl IcecastClient {
             }
         }
         outcome.map(|socket| Self {
-            socket,
-            interrupted: false,
+            connection: Connection::new(socket),
         })
     }
 
     /// Writes the bytes. A write that fails, times out or is dropped half way leaves a cut-short
     /// piece of the stream on the server, so every later call fails too: connect again.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
-        if self.interrupted {
-            return Err(StreamError::Network(
-                "an earlier write did not finish".to_owned(),
-            ));
-        }
-        self.interrupted = true;
-        tokio::time::timeout(WRITE_TIMEOUT, write_and_flush(&mut self.socket, bytes))
-            .await
-            .map_err(|_| StreamError::Network("timed out sending to the server".to_owned()))??;
-        self.interrupted = false;
-        Ok(())
+        self.connection.send(bytes).await
     }
 
     /// Sends what the encoder writes, in order, until the connection fails. Dropping the future
     /// stops it, and the reader keeps what it hasn't handed out.
     pub async fn send_from(&mut self, reader: &mut ByteReader) -> StreamError {
-        loop {
-            match reader.pop() {
-                Some(chunk) => {
-                    if let Err(err) = self.send(&chunk).await {
-                        return err;
-                    }
-                }
-                None => tokio::time::sleep(POLL_INTERVAL).await,
-            }
-        }
+        self.connection.send_from(reader).await
     }
-}
-
-/// Writes all of `bytes` and waits until the socket has taken them. A TLS stream can keep what it
-/// encrypted in a buffer of its own after a write returns. Flushing makes the write wait for the
-/// kernel, so the timeout starts as soon as its buffers are full, as it does without TLS.
-pub(crate) async fn write_and_flush(
-    socket: &mut (impl AsyncWrite + Unpin),
-    bytes: &[u8],
-) -> io::Result<()> {
-    socket.write_all(bytes).await?;
-    socket.flush().await
-}
-
-/// Gives an exchange with the server [`HANDSHAKE_TIMEOUT`] to finish.
-pub(crate) async fn in_time<T>(
-    exchange: impl Future<Output = Result<T, StreamError>>,
-) -> Result<T, StreamError> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange)
-        .await
-        .unwrap_or_else(|_| {
-            Err(StreamError::Network(
-                "timed out waiting for the server".to_owned(),
-            ))
-        })
 }
 
 async fn handshake(
@@ -203,7 +140,7 @@ async fn handshake(
 /// The right to do a TLS handshake. Dropping it lets the next one start.
 pub(crate) type Turn = OwnedMutexGuard<()>;
 
-/// The TLS handshakes of one stream, or of one run of title updates.
+/// The TLS handshakes of one stream, or of its title updates.
 pub(crate) struct TlsHandshakes<'a> {
     extra_roots: &'a [Vec<u8>],
     /// Held by the handshake that runs, until its thread is done. A certificate check that
@@ -237,6 +174,17 @@ impl<'a> TlsHandshakes<'a> {
         }
     }
 
+    /// The same checks, that these don't wait for. A title whose check hangs doesn't hold up the
+    /// stream.
+    pub(crate) fn of_the_titles(&self) -> Self {
+        Self {
+            extra_roots: self.extra_roots,
+            in_flight: Arc::default(),
+            #[cfg(test)]
+            verifier: self.verifier.clone(),
+        }
+    }
+
     /// Waits for the handshake that runs. Take the turn before the time of the connect starts: a
     /// check gets all of that time, and the server doesn't get a connection that only waits.
     pub(crate) async fn turn(&self) -> Result<Turn, StreamError> {
@@ -263,7 +211,13 @@ pub(crate) async fn open(
     tls_handshakes: &TlsHandshakes<'_>,
     turn: Turn,
 ) -> Result<Socket, StreamError> {
-    let socket = open_socket(icecast_config).await?;
+    #[cfg(debug_assertions)]
+    let socket = match icecast_config.connect_address {
+        Some(address) => connect_to(address).await?,
+        None => open_socket(&icecast_config.host, icecast_config.port).await?,
+    };
+    #[cfg(not(debug_assertions))]
+    let socket = open_socket(&icecast_config.host, icecast_config.port).await?;
     if !icecast_config.tls {
         return Ok(Box::new(socket));
     }
@@ -346,39 +300,12 @@ fn tls_error(err: io::Error) -> StreamError {
     }
 }
 
-/// Connects to the first address of the host that answers, with a capped send buffer.
-async fn open_socket(icecast_config: &IcecastConfig) -> io::Result<TcpStream> {
-    #[cfg(debug_assertions)]
-    if let Some(address) = icecast_config.connect_address {
-        return connect_to(address).await;
-    }
-    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    let host = (icecast_config.host.as_str(), icecast_config.port);
-    for address in tokio::net::lookup_host(host).await? {
-        match connect_to(address).await {
-            Ok(socket) => return Ok(socket),
-            Err(err) => last_error = err,
-        }
-    }
-    Err(last_error)
-}
-
-async fn connect_to(address: SocketAddr) -> io::Result<TcpStream> {
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    socket.set_send_buffer_size(SEND_BUFFER_BYTES)?;
-    socket.connect(address).await
-}
-
 /// The `PUT` request that asks to become the source of the mount.
 fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
     let before_authorization = format!(
         "PUT {mount} HTTP/1.1\r\nHost: {host}\r\n",
         mount = single_line(&icecast_config.mount),
-        host = host_header(icecast_config),
+        host = host_header(&icecast_config.host, icecast_config.port),
     );
     let after_authorization = format!(
         "User-Agent: Streamline/{version}\r\n\
@@ -397,17 +324,6 @@ fn request_head(icecast_config: &IcecastConfig) -> Zeroizing<String> {
         channels = icecast_config.channels,
     );
     head_with_authorization(icecast_config, &before_authorization, &after_authorization)
-}
-
-/// The value of the `Host` header.
-pub(crate) fn host_header(icecast_config: &IcecastConfig) -> String {
-    let host = single_line(&icecast_config.host);
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
-    format!("{host}:{port}", port = icecast_config.port)
 }
 
 /// The request head with the `Authorization` header between the two halves, in a buffer of
@@ -461,14 +377,6 @@ fn station_headers(icecast_config: &IcecastConfig) -> String {
     headers
 }
 
-/// The text without control characters. A line break in a request value would end its line and
-/// start another header.
-pub(crate) fn single_line(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_control())
-        .collect()
-}
-
 /// The status of the server's first response, read up to the end of its head. A body stays unread.
 /// A status line that isn't HTTP fails as soon as it is in, without waiting for a head to end.
 async fn read_status(socket: &mut (impl AsyncRead + Unpin)) -> Result<u16, StreamError> {
@@ -518,6 +426,7 @@ pub(crate) fn parse_status(status_line: &[u8]) -> Result<u16, StreamError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::HANDSHAKE_TIMEOUT;
     use crate::test_tls::{WaitingVerifier, acceptor, until};
 
     /// The runtime has one thread, so the test itself only goes on if the check doesn't hold it.

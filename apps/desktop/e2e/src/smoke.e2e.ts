@@ -69,6 +69,7 @@ describe('the app', () => {
 		);
 
 		assert.equal(engine.outputDevice, null);
+		assert.equal(engine.clock, 'timer');
 		await assert.rejects(
 			app.inspect.call('drop_device', { id: 'alsa:hw:0,0' }),
 			/the null backend has no output devices/

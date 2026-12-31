@@ -32,12 +32,18 @@ const FOR_ONE_SERVER: [HeaderName; 4] = [
     header::HOST,
 ];
 
-/// All that goes along with a redirect from HTTPS to HTTP.
-const FOR_EVERYONE: [HeaderName; 6] = [
+/// All that goes along with a redirect from HTTPS to HTTP. The conditions are here because a request
+/// does something else without them.
+const FOR_EVERYONE: [HeaderName; 11] = [
     header::ACCEPT,
     header::ACCEPT_ENCODING,
     header::ACCEPT_LANGUAGE,
     HeaderName::from_static("icy-metadata"),
+    header::IF_MATCH,
+    header::IF_MODIFIED_SINCE,
+    header::IF_NONE_MATCH,
+    header::IF_RANGE,
+    header::IF_UNMODIFIED_SINCE,
     header::RANGE,
     header::USER_AGENT,
 ];
@@ -224,10 +230,6 @@ impl Outgoing {
     }
 
     fn keep_headers_for_everyone(&mut self) {
-        // Without `If-Range` a part can be of another version of the file than the module has.
-        if self.headers.contains_key(header::IF_RANGE) {
-            self.headers.remove(header::RANGE);
-        }
         let names = self.headers.keys();
         let others = names.filter(|name| !FOR_EVERYONE.contains(name));
         let others: Vec<_> = others.cloned().collect();

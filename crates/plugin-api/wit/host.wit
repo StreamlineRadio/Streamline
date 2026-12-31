@@ -292,10 +292,10 @@ interface http {
 	/// don't go to another server or another port. After 303, and after 301 and 302 of a `POST`, the
 	/// next request is a `GET` without the body.
 	///
-	/// From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range`
-	/// and `User-Agent` go along, and `Range` only without an `If-Range`. A request that would send
-	/// its body again is `insecure` there. What doesn't go along isn't sent after a later redirect
-	/// either.
+	/// From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`,
+	/// `If-Match`, `If-Modified-Since`, `If-None-Match`, `If-Range`, `If-Unmodified-Since`, `Range` and
+	/// `User-Agent` go along. A request that would send its body again is `insecure` there. What
+	/// doesn't go along isn't sent after a later redirect either.
 	send: func(request: request) -> result<response, http-error>;
 }
 

@@ -344,7 +344,7 @@ let length = stream.read(&mut part)?;
 - Your instance waits for the server, and its other commands, messages and timers wait too. Other plugins go on.
 - The app follows 10 redirects at most, also from HTTPS to HTTP. After a 303, and after a 301 or 302 of a `POST`, the next request is a `GET` without the body. After the other ones it is the same request again, with its body.
 - `Authorization`, `Cookie`, `Proxy-Authorization` and `Host` don't go along to another server or port. All other headers do, so also a key in a header with a name of its own.
-- From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range` and `User-Agent` go along. With an `If-Range` the `Range` stays behind too, and you get the whole file. A user name and password in the address of the redirect aren't sent. A request that would send its body again fails with `PermissionDenied`. When you do want that, send it to the `http://` address yourself.
+- From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range`, `User-Agent` and the conditions go along. Those are `If-Match`, `If-Modified-Since`, `If-None-Match`, `If-Range` and `If-Unmodified-Since`. A user name and password in the address of the redirect aren't sent. A request that would send its body again fails with `PermissionDenied`. When you do want that, send it to the `http://` address yourself.
 - What stayed behind isn't sent after a later redirect either, also not over HTTPS.
 - The app adds `User-Agent`, `Accept` and `Host` when you don't. It always decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
 - A user name and password in the address, as in `https://alice:secret@example.org/`, go to the server as `Authorization`.

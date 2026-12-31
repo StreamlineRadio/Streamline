@@ -694,13 +694,14 @@ fn names(request: &str) -> Vec<&str> {
     names
 }
 
-const WITHOUT_ENCRYPTION: [&str; 8] = [
+const WITHOUT_ENCRYPTION: [&str; 9] = [
     "accept",
     "accept-encoding",
     "accept-language",
     "connection",
     "host",
     "icy-metadata",
+    "if-none-match",
     "range",
     "user-agent",
 ];
@@ -722,7 +723,7 @@ fn a_redirect_to_another_server_doesnt_get_what_was_for_the_first() {
         let host = header(&other, "host");
         assert!(host[0].starts_with("127.0.0.1:"), "{other}");
         let mut all = WITHOUT_ENCRYPTION.to_vec();
-        all.extend(["content-type", "if-none-match", "referer", "x-api-key"]);
+        all.extend(["content-type", "referer", "x-api-key"]);
         all.sort_unstable();
         assert_eq!(names(&other), all);
     }
@@ -762,17 +763,31 @@ fn a_redirect_from_https_to_http_has_a_few_headers_and_no_body() {
         assert!(reason.contains(says), "{reason}");
         assert!(!reason.contains("/end"), "{reason}");
     }
+}
 
-    // A server that has another file by now would give a part of that one.
-    let mut request = with_headers("GET", "");
-    let headers = request["headers"].as_array_mut().unwrap();
-    headers.push(json!(["If-Range", "\"abc\""]));
-    let got = sent_on(&rig, &request, 302, to_http).unwrap();
-    assert!(!names(&got).contains(&"if-range"), "{got}");
-    assert!(!names(&got).contains(&"range"), "{got}");
-    let got = sent_on(&rig, &request, 302, ("https", Some("https"))).unwrap();
-    assert_eq!(header(&got, "if-range"), ["\"abc\""]);
-    assert_eq!(header(&got, "range"), ["bytes=0-99"]);
+/// Without its condition a request does something else: a download goes on in another version of the
+/// file, or the server deletes a version that the module never saw.
+#[test]
+fn a_redirect_from_https_to_http_keeps_the_conditions() {
+    const TIME: &str = "Thu, 31 Dec 2026 09:00:00 GMT";
+    let rig = any_module();
+    let the_rest = ["Range", "bytes=100-"];
+
+    for (method, headers) in [
+        ("GET", vec![the_rest, ["If-Match", "\"abc\""]]),
+        ("GET", vec![the_rest, ["If-Unmodified-Since", TIME]]),
+        ("GET", vec![the_rest, ["If-Range", "\"abc\""]]),
+        ("DELETE", vec![["If-Match", "\"abc\""]]),
+        ("GET", vec![["If-None-Match", "\"abc\""]]),
+        ("GET", vec![["If-Modified-Since", TIME]]),
+    ] {
+        let request = json!({ "method": method, "headers": headers });
+        let got = sent_on(&rig, &request, 307, ("https", Some("http"))).unwrap();
+        assert!(got.starts_with(&format!("{method} /end ")), "{got}");
+        for [name, value] in headers {
+            assert_eq!(header(&got, name), [value], "{got}");
+        }
+    }
 }
 
 #[test]

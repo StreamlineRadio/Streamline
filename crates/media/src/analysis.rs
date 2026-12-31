@@ -11,6 +11,7 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use streamline_core::media_protocol::{is_song_id, peaks_path};
 use symphonia::core::io::MediaSource;
@@ -30,6 +31,8 @@ use crate::{CuePoints, LoadError, Loudness, Peaks, ReadGate, SeekPoints};
 /// What one pass learned about a song.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
+    /// How long the song is: what its file says, or else how much audio is in it.
+    pub duration: Duration,
     pub peaks: Peaks,
     pub loudness: Loudness,
     pub cue_points: CuePoints,
@@ -109,7 +112,7 @@ fn decode(
     let mut loudness = LoudnessMeter::new(source.sample_rate);
     let mut cue_points = CueFinder::new(source.sample_rate);
     let mut seek_points = SeekPointsBuilder::new(source.sample_rate);
-    let mut heard_audio = false;
+    let mut frames = 0;
     let mut stereo = Vec::new();
     loop {
         if cancelled() {
@@ -119,7 +122,7 @@ fn decode(
             .next_packet()
             .map_err(|err| AnalysisError::Failed(packet_error(err)))?;
         let Some(packet) = packet else { break };
-        heard_audio = true;
+        frames += (packet.samples.len() / packet.channels) as u64;
         peaks.push(packet.samples, packet.channels);
         stereo.clear();
         append_stereo(packet.samples, packet.channels, &mut stereo);
@@ -129,13 +132,15 @@ fn decode(
             seek_points.observe(packet.timestamp, offset, header);
         }
     }
-    if !heard_audio {
+    if frames == 0 {
         return Err(AnalysisError::Failed(LoadError::NoAudio));
     }
+    let decoded = Duration::from_secs_f64(frames as f64 / f64::from(source.sample_rate));
     Ok(Analysis {
+        duration: source.duration.unwrap_or(decoded),
         peaks: peaks.finish(),
         loudness: loudness.finish(),
-        cue_points: cue_points.finish(source.stated_duration()),
+        cue_points: cue_points.finish(source.duration),
         seek_points: seek_points.finish(),
     })
 }
@@ -177,7 +182,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
 
@@ -372,7 +376,7 @@ mod tests {
             let cue_points = analyze_fixture(name).cue_points;
 
             assert_eq!(cue_points, CuePoints { in_ms: 0, out_ms }, "{name}");
-            let duration = open_fixture(name).stated_duration().unwrap();
+            let duration = open_fixture(name).duration.unwrap();
             assert!(Duration::from_millis(out_ms as u64) <= duration, "{name}");
         }
     }
@@ -392,16 +396,27 @@ mod tests {
 
     #[test]
     fn a_guess_of_the_length_cuts_no_audio_off() {
-        assert_eq!(open_fixture("mp3-vbr-notoc.mp3").stated_duration(), None);
+        assert_eq!(open_fixture("mp3-vbr-notoc.mp3").duration, None);
         let vbr = analyze_fixture("mp3-vbr-notoc.mp3").cue_points;
         assert!((3_000..=3_031).contains(&vbr.out_ms), "{vbr:?}");
 
         // 24 s, of which the last two can be heard.
-        let gap = open_fixture("silence/gap.aac");
-        assert!(gap.duration.unwrap() < Duration::from_secs(20));
-        assert_eq!(gap.stated_duration(), None);
+        assert_eq!(open_fixture("silence/gap.aac").duration, None);
         let raw_aac = analyze_fixture("silence/gap.aac").cue_points;
         assert!((24_000..=24_050).contains(&raw_aac.out_ms), "{raw_aac:?}");
+    }
+
+    #[test]
+    fn the_duration_is_what_the_file_says_or_else_how_much_audio_it_has() {
+        for name in FORMATS {
+            let duration = analyze_fixture(name).duration.as_secs_f64();
+            assert!((2.99..3.04).contains(&duration), "{name}: {duration} s");
+            if let Some(stated) = open_fixture(name).duration {
+                assert_eq!(duration, stated.as_secs_f64(), "{name}");
+            }
+        }
+        let raw_aac = analyze_fixture("silence/gap.aac").duration.as_secs_f64();
+        assert!((24.0..24.05).contains(&raw_aac), "{raw_aac} s");
     }
 
     #[test]

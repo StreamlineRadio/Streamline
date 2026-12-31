@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{FORMATS, fixture, new_deck, next_event};
 use streamline_media::{
-    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, READY_FRAMES, ReadGate, SeekMode,
-    SeekPoints, analyze, read_metadata,
+    Deck, DeckEvent, DeckOutput, ENGINE_SAMPLE_RATE, LoadError, Metadata, READY_FRAMES, ReadGate,
+    SeekMode, SeekPoints, analyze, read_metadata,
 };
 
 fn write_wav(path: &Path, sample_rate: u32, frames: u32, sample: impl Fn(u32) -> f32) {
@@ -276,7 +276,12 @@ fn only_a_load_with_metadata_carries_the_tags_of_the_file() {
         panic!("expected the song to load, got {event:?}");
     };
     assert_eq!(load_id, load);
-    assert_eq!(metadata, Some(read_metadata(&song)));
+    let expected = Metadata {
+        // That of the event is the one of the song.
+        duration_sec: None,
+        ..read_metadata(&song, &Arc::new(ReadGate::new()), || false)
+    };
+    assert_eq!(metadata, Some(expected));
 }
 
 #[test]
@@ -358,7 +363,7 @@ fn during_a_scan(check: impl FnOnce(&Arc<ReadGate>)) {
         move || {
             while scanning.load(Ordering::Relaxed) {
                 for name in FORMATS {
-                    read_gate.read(|| read_metadata(&fixture(name)));
+                    read_metadata(&fixture(name), &read_gate, || false);
                 }
             }
         }
@@ -1488,5 +1493,77 @@ fn a_stream_cut_from_a_longer_one_plays_and_seeks_like_a_whole_file() {
             let from_cut = read_frames(&mut cut_output, 7_200);
             assert!(from_cut == from_whole, "{name} at {seconds} s");
         }
+    }
+}
+
+/// The fixtures that don't say how long they are, with how many seconds that is.
+const WITHOUT_A_LENGTH: [(&str, f64); 2] =
+    [("silence/gap.aac", 24.03), ("mp3-vbr-notoc.mp3", 3.03)];
+
+#[test]
+fn a_song_that_does_not_say_how_long_it_is_gets_its_length_after_it_loaded() {
+    for (name, seconds) in WITHOUT_A_LENGTH {
+        let (deck, mut output) = new_deck();
+        let song_load = deck.load(fixture(name));
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { duration: None, .. }),
+            "{name}: {event:?}"
+        );
+
+        let event = wait_for_event(&deck);
+
+        let DeckEvent::LengthFound { load_id, duration } = event else {
+            panic!("{name}: expected the length, got {event:?}");
+        };
+        assert_eq!(load_id, song_load, "{name}");
+        let found = duration.as_secs_f64();
+        assert!((found - seconds).abs() < 0.05, "{name}: {found} s");
+        let played = read_to_end(&mut output).len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
+        assert!((found - played).abs() < 0.05, "{name}: {played} s played");
+    }
+}
+
+#[test]
+fn an_exact_seek_reaches_every_place_of_a_song_that_does_not_say_how_long_it_is() {
+    for (name, seconds) in WITHOUT_A_LENGTH {
+        for part in [0.3, 0.7, 0.99] {
+            let (deck, mut output) = new_deck();
+            deck.load(fixture(name));
+            assert_loaded(next_event(&deck, &mut output), &fixture(name));
+            let position = Duration::from_secs_f64(seconds * part);
+
+            deck.seek(position, SeekMode::Exact);
+
+            assert_eq!(
+                next_event(&deck, &mut output),
+                DeckEvent::Seeked { position }
+            );
+            let left = read_to_end(&mut output).len() as f64 / 2.0 / f64::from(ENGINE_SAMPLE_RATE);
+            let expected = seconds * (1.0 - part);
+            assert!(
+                (left - expected).abs() < 0.05,
+                "{name}: {left} s after {part} of the song"
+            );
+        }
+    }
+}
+
+#[test]
+fn tags_that_come_with_a_load_have_no_guess_of_the_length() {
+    for (name, _) in WITHOUT_A_LENGTH {
+        let (deck, mut output) = new_deck();
+
+        deck.load_with_metadata(fixture(name));
+
+        let event = next_event(&deck, &mut output);
+        let DeckEvent::Loaded {
+            metadata: Some(metadata),
+            ..
+        } = event
+        else {
+            panic!("{name}: expected tags, got {event:?}");
+        };
+        assert_eq!(metadata.duration_sec, None, "{name}");
     }
 }

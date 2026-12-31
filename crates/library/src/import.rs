@@ -885,26 +885,39 @@ fn read(
             (None, Some((size, mtime, _))) => (size, mtime, true),
             (None, None) => (file.size, file.mtime, false),
         };
+        let song = (!unchanged).then(|| {
+            let read_gate = &shared.read_gate;
+            read_song(&file.path, size, mtime, added_at, read_gate, &has_to_stop)
+        });
+        // The read for its length can have been cut off, so the file is read again the next time.
+        if song
+            .as_ref()
+            .is_some_and(|song| song.duration_sec.is_none())
+            && has_to_stop()
+        {
+            break;
+        }
         files.push(BatchFile {
             path: file.path.clone(),
             root: file.root,
             song_id: song_id(&file.path, size, mtime),
-            song: (!unchanged)
-                .then(|| read_song(&file.path, size, mtime, added_at, &shared.read_gate)),
+            song,
         });
     }
     Ok(files)
 }
 
-/// The song for the file as it is on disk: its tags and audio properties are read now.
+/// The song for the file as it is on disk: its tags and audio properties are read now. Once
+/// `cancelled`, it can be without its duration.
 pub(crate) fn read_song(
     path: &str,
     size: i64,
     mtime: i64,
     added_at: i64,
-    read_gate: &ReadGate,
+    read_gate: &Arc<ReadGate>,
+    cancelled: impl Fn() -> bool,
 ) -> Song {
-    let metadata = read_gate.read(|| read_metadata(Path::new(path)));
+    let metadata = read_metadata(Path::new(path), read_gate, cancelled);
     Song {
         id: song_id(path, size, mtime),
         path: path.to_owned(),
@@ -1396,6 +1409,7 @@ impl<'a> Batches<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::slice;
@@ -1417,7 +1431,7 @@ mod tests {
 
     use super::{
         BATCH_SIZE, BatchFile, Batches, FoundFile, Halt, ImportError, ImportRequest,
-        QUEUED_IMPORTS_LIMIT, path_order, read,
+        QUEUED_IMPORTS_LIMIT, found, path_order, read,
     };
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{
@@ -1534,7 +1548,7 @@ mod tests {
             path: path.to_owned(),
             root: 0,
             song_id: song_id(path, 5, 1),
-            song: Some(super::read_song(path, 5, 1, 1, &test.read_gate)),
+            song: Some(super::read_song(path, 5, 1, 1, &test.read_gate, || false)),
         }
     }
 
@@ -1579,6 +1593,52 @@ mod tests {
         assert_eq!((song.file_size, song.file_mtime), (5, mtime));
         assert!(!song.missing);
         assert_eq!(pending(&test), []);
+    }
+
+    #[test]
+    fn an_add_finds_out_how_long_a_song_is_that_does_not_say_it() {
+        let test = TestLibrary::new();
+        let songs = [
+            ("silence/gap.aac", "gap.aac", 24.03),
+            ("mp3-vbr-notoc.mp3", "vbr.mp3", 3.03),
+        ]
+        .map(|(name, copy, seconds)| {
+            (
+                test.create(copy, &fs::read(fixture(name)).unwrap()),
+                seconds,
+            )
+        });
+
+        test.import_music();
+
+        for (path, seconds) in songs {
+            let duration = test.song(&path).unwrap().duration_sec.unwrap();
+            assert!((duration - seconds).abs() < 0.05, "{path}: {duration} s");
+        }
+    }
+
+    #[test]
+    fn a_song_whose_length_is_not_found_before_the_stop_is_left_for_the_next_time() {
+        let test = TestLibrary::new();
+        let song = fs::read(fixture("silence/gap.aac")).unwrap();
+        let files = ["a.aac", "b.aac"].map(|name| {
+            let path = test.create(name, &song);
+            let metadata = fs::metadata(&path).unwrap();
+            found(path, 0, &metadata).unwrap()
+        });
+        // The stop comes while the second song is read.
+        let asked = Cell::new(0);
+        let packets = 1_036;
+
+        let read = read(&test.library.shared, &files, 0, false, || {
+            asked.set(asked.get() + 1);
+            asked.get() > packets + 100
+        })
+        .unwrap();
+
+        let paths: Vec<&str> = read.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, [files[0].path.as_str()]);
+        assert!(read[0].song.as_ref().unwrap().duration_sec.is_some());
     }
 
     #[test]

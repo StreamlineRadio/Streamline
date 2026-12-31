@@ -2,6 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
+use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -16,12 +17,14 @@ use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffere
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
+use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
 
+use crate::adts;
 use crate::end_tags::without_end_tags;
+use crate::hidden_tags::WithoutTags;
 use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
 use crate::skipped_tag::SkippedTag;
-use crate::tag_pictures::without_pictures;
 use crate::vorbis_header::has_normal_codebooks;
 use crate::{LoadError, SeekMode};
 
@@ -68,6 +71,8 @@ pub(crate) struct Source {
     output_gain: f32,
     time_base: TimeBase,
     pub sample_rate: u32,
+    pub channels: Option<usize>,
+    /// `None` when the file doesn't say it.
     pub duration: Option<Duration>,
     /// Where the audio ends, in frames, when the file says so. A reader that starts at a seek
     /// point doesn't know it, so the end is trimmed here.
@@ -213,6 +218,7 @@ impl Source {
         if sample_rate > MAX_SAMPLE_RATE {
             return Err(LoadError::Corrupt);
         }
+        let channels = codec_params.channels.as_ref().map(Channels::count);
         let is_opus = codec_params.codec == CODEC_ID_OPUS;
         let opus_header = codec_params
             .extra_data
@@ -240,14 +246,16 @@ impl Source {
             .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
             .map_err(packet_error)?;
         let is_mp3 = codec_params.codec == CODEC_ID_MP3;
-        let guessed_length = is_mp3 && track.padding.is_none();
+        let guessed_mp3_length = is_mp3 && track.padding.is_none();
         let guessed_end = track
             .num_frames
-            .filter(|_| guessed_length)
+            .filter(|_| guessed_mp3_length)
             .and_then(|frames| Timestamp::try_from(frames).ok());
+        // Symphonia guesses the length of a raw AAC file from the size of some of its packets.
+        let is_raw_aac = format.format_info().format == FORMAT_ID_ADTS;
         let exact_frames = track
             .num_frames
-            .filter(|_| !guessed_length)
+            .filter(|_| !guessed_mp3_length && !is_raw_aac)
             .map(|frames| frames.saturating_add_signed(-audio_start));
         let duration = exact_frames
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
@@ -268,6 +276,7 @@ impl Source {
             output_gain,
             time_base,
             sample_rate,
+            channels,
             duration,
             exact_end,
             guessed_end,
@@ -280,11 +289,65 @@ impl Source {
         })
     }
 
-    /// The duration, if the file says what it is. For a raw AAC file `duration` is a guess from the
-    /// size of some of its packets, and can be far too short.
-    pub fn stated_duration(&self) -> Option<Duration> {
-        self.duration
-            .filter(|_| self.format.format_info().format != FORMAT_ID_ADTS)
+    /// The length of what is played and the bytes of its packets, from here to the end of the file.
+    /// `None` once `cancelled`, and without any audio.
+    ///
+    /// Only a few packets are decoded. A packet with the format of the first one is played, unless it
+    /// comes after one that the decoder refused: then it can be some bytes that look like it. Whether
+    /// the decoder takes any other packet can't be told from its format.
+    pub fn count_packets(self, cancelled: impl Fn() -> bool) -> Option<(Duration, u64)> {
+        let Self {
+            mut format,
+            mut decoder,
+            track_id,
+            is_mp3,
+            audio_start,
+            time_base,
+            ..
+        } = self;
+        let mut next_packet: Box<dyn FnMut() -> Option<_>> =
+            if format.format_info().format == FORMAT_ID_ADTS {
+                let mut stream = format.into_inner();
+                Box::new(move || {
+                    let (packet_format, packet) = adts::next_packet(&mut stream)?;
+                    Some((Some(packet_format), packet))
+                })
+            } else {
+                Box::new(move || {
+                    // An error ends the song when it plays, too.
+                    let packet = format.next_packet().ok()??;
+                    let packet_format = is_mp3.then(|| mp3_format(&packet.data));
+                    Some((packet_format, packet))
+                })
+            };
+        let mut song_format = None;
+        let mut frames = 0;
+        let mut bytes = 0;
+        let mut refused = 0;
+        while refused <= MAX_DECODE_ERRORS
+            && let Some((packet_format, packet)) = next_packet()
+        {
+            if cancelled() {
+                return None;
+            }
+            if packet.track_id != track_id {
+                continue;
+            }
+            let is_like_the_first = packet_format.is_none() || packet_format == song_format;
+            if (refused > 0 || !is_like_the_first) && decoder.decode(&packet).is_err() {
+                refused += 1;
+                continue;
+            }
+            refused = 0;
+            song_format = song_format.or(packet_format);
+            let start = packet.pts.get().max(audio_start);
+            let end = packet.pts.saturating_add(packet.dur).get();
+            frames += (end - start).max(0);
+            bytes += packet.data.len() as u64;
+        }
+        let length = time_base.calc_time_saturating(Timestamp::new(frames));
+        let length = length.as_secs_f64();
+        (length > 0.0).then(|| (Duration::from_secs_f64(length), bytes))
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one
@@ -409,6 +472,7 @@ impl Source {
         let required = self
             .timestamp_at(position)
             .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
+        let media = without_end_tags(media, false)?;
         let starting_at_the_point = StartingAt::open(media, point)?;
         let stream = MediaSourceStream::new(Box::new(starting_at_the_point), Default::default());
         let mut format = probe(stream, Some("mp3"))
@@ -571,6 +635,22 @@ impl Source {
     }
 }
 
+/// What all packets of an MP3 have in common, or else the decoder refuses them: the MPEG version and
+/// layer, the sample rate, and whether it is mono.
+fn mp3_format(packet: &[u8]) -> [u8; 2] {
+    const VERSION_AND_LAYER: u8 = 0x1E;
+    const SAMPLE_RATE: u8 = 0x0C;
+    const CHANNELS: u8 = 0xC0;
+    const MONO: u8 = 0xC0;
+    match *packet {
+        [_, b1, b2, b3, ..] => [
+            b1 & VERSION_AND_LAYER,
+            b2 & SAMPLE_RATE | u8::from(b3 & CHANNELS == MONO),
+        ],
+        _ => [0; 2],
+    }
+}
+
 /// What decoding needs from the identification header of an Opus stream.
 struct OpusHeader {
     /// The frames at the start of the stream that warm up the decoder, and that aren't audio.
@@ -610,11 +690,15 @@ fn codecs() -> &'static CodecRegistry {
     &CODECS
 }
 
-/// Symphonia's readers, which pass over ID3v2 tags.
+/// Symphonia's readers, which pass over the tags of a file.
 fn formats() -> &'static Probe {
     static FORMATS: LazyLock<Probe> = LazyLock::new(|| {
         let mut probe = Probe::new();
         probe.register_metadata_at_tier::<SkippedTag<'_>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<FlacReader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<IsoMp4Reader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<OggReader<'_>>>(Tier::Preferred);
+        probe.register_format_at_tier::<WithoutTags<WavReader<'_>>>(Tier::Preferred);
         symphonia::default::register_enabled_formats(&mut probe);
         probe
     });
@@ -639,8 +723,8 @@ fn probe(
         .map_err(load_error)
 }
 
-/// A file's media stream without the pictures in its tags, with a check that it has bytes. A FLAC
-/// file ends where a tag at its end starts.
+/// A file's media stream, with a check that it has bytes. A FLAC, MP3 or raw AAC file ends where the
+/// tags at its end start.
 fn start_reading(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
@@ -651,10 +735,17 @@ fn start_reading(
     let mut media = media;
     // Before the load notes the errors, so one that the check gets over is never the reason of
     // another failure. The analysis pass watches `media` further out, and does fail on it.
-    if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("flac")) {
-        media = without_end_tags(media).map_err(|err| LoadError::Io(err.kind()))?;
+    let is_one_of = |names: &[&str]| {
+        extension.is_some_and(|extension| {
+            names
+                .iter()
+                .any(|name| extension.eq_ignore_ascii_case(name))
+        })
+    };
+    let is_flac = is_one_of(&["flac"]);
+    if is_flac || is_one_of(&["mp3", "aac"]) {
+        media = without_end_tags(media, is_flac).map_err(|err| LoadError::Io(err.kind()))?;
     }
-    media = without_pictures(media).map_err(|err| LoadError::Io(err.kind()))?;
     let read_error = ReadError::default();
     let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
     let mut start = Vec::new();

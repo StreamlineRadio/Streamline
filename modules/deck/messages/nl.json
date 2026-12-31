@@ -14,6 +14,7 @@
 	"deck_position": "Pos",
 	"deck_duration": "Duur",
 	"deck_remaining": "Rest",
+	"deck_time_unknown": "--:--",
 	"deck_seek": "Positie in het nummer",
 	"deck_volume": "Volume",
 	"deck_volume_db": "{decibels} dB",

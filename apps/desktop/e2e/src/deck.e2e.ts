@@ -7,7 +7,7 @@ import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
-import { silentWav } from './silent-wav.ts';
+import { silentWav, writeLongWav } from './silent-wav.ts';
 import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
 
@@ -16,6 +16,8 @@ const STATE_TIMEOUT_MS = 10_000;
 const DRAG_TRIES = 3;
 const DRAG_TIMEOUT_MS = 2_000;
 const LONG_SONG_SECONDS = 60;
+/** Half of it is over 100 minutes too, so all three times are at their longest there. */
+const HOURS_LONG_SONG_SECONDS = 5 * 60 * 60;
 const DECK_INTERFACE = 'streamline:deck@1';
 const SONG_SECONDS = 30;
 const FADE_OUT_SECONDS = 3;
@@ -871,6 +873,37 @@ describe('the messages in the deck window', () => {
 				getComputedStyle(element).overflowY !== 'auto' || element.scrollHeight <= element.clientHeight);`
 		);
 
+	const TIMES = ['deck-position', 'deck-duration', 'deck-remaining'];
+
+	const times = async () =>
+		(await Promise.all(TIMES.map((testId) => textOf(`[data-testid="${testId}"]`)))).join(' ');
+
+	/** The letters the times are in, once for all that have the same ones. */
+	const lettersOfTheTimes = () =>
+		app.ui.executeScript<string[]>(
+			`const letters = arguments[0].map((testId) => {
+				const { fontFamily, fontSize } = getComputedStyle(document.querySelector('[data-testid="' + testId + '"]'));
+				return fontSize + ' ' + fontFamily;
+			});
+			return [...new Set(letters)];`,
+			TIMES
+		);
+
+	/** Whether there is room between the three times, and between them and the edges of their panel. */
+	const areTimesApart = () =>
+		app.ui.executeScript<boolean>(
+			`const times = arguments[0].map((testId) => document.querySelector('[data-testid="' + testId + '"]'));
+			const panel = times[0].parentElement.parentElement.getBoundingClientRect();
+			const texts = times.map((time) => {
+				const range = document.createRange();
+				range.selectNodeContents(time);
+				return range.getBoundingClientRect();
+			});
+			const edges = [panel.left, ...texts.flatMap(({ left, right }) => [left, right]), panel.right];
+			return edges.every((edge, i) => i % 2 === 0 || edges[i] - edges[i - 1] >= 1);`,
+			TIMES
+		);
+
 	const dismissTheMessage = async () => {
 		await toastsAreInPlace(app.ui);
 		await app.ui.click(`${TOAST} button[aria-label="Dismiss"]`);
@@ -945,6 +978,59 @@ describe('the messages in the deck window', () => {
 					return ['color', 'backgroundColor', 'borderColor'].every((name) => eject[name] === stop[name]);`
 				)
 			);
+		});
+	}
+
+	for (const [width, height] of SIZES) {
+		it(`moves nothing when a mix of 5 hours comes into an empty deck, at ${width}x${height}`, async () => {
+			await showDeck(width, height);
+			await clickButton('Eject');
+			await waitUntil('the empty deck', async () => (await currentTitle()) === null);
+			await app.ui.reload();
+			await waitUntil('the deck window', () =>
+				app.ui.executeScript<boolean>(
+					`return document.querySelector('[data-testid="deck-duration"]') !== null`
+				)
+			);
+			const before = await deckPlaces();
+			const letters = await lettersOfTheTimes();
+			assert.equal(letters.length, 1);
+			// Only a wide deck has room for these.
+			assert.equal(letters[0].includes('monospace'), width === 480, letters[0]);
+			const mix = path.join(app.dataDir, 'mix.wav');
+			await writeLongWav(mix, HOURS_LONG_SONG_SECONDS);
+
+			await app.inspect.call('drop_files', { paths: [mix] });
+			await loadFile(mix, false);
+			await waitUntil('the mix', async () => (await currentTitle()) === 'mix');
+			await app.inspect.call('rpc', {
+				command: 'deck_seek',
+				args: { deckId: 'deck-a', seconds: HOURS_LONG_SONG_SECONDS / 2 }
+			});
+			await waitUntil('the middle of the mix', async () => (await times()).startsWith('150:00.0'));
+
+			assert.equal(await times(), '150:00.0 300:00.0 -150:00.0');
+			assert.deepEqual(await lettersOfTheTimes(), letters);
+			assert.deepEqual(await deckPlaces(), before);
+			assert.ok(await fitsInTheDeck(), 'nothing scrolls');
+			assert.ok(await areTimesApart(), 'the times are in their panel, and not in each other');
+		});
+
+		it(`fits in the deck again after it had to scroll, at ${width}x${height}`, async () => {
+			await showDeck(width, height);
+			const before = await deckPlaces();
+			const setHeight = (value: string) =>
+				app.ui.executeScript(
+					`document.querySelector('[data-deck-window]').style.height = arguments[0]; return null;`,
+					value
+				);
+
+			await setHeight('3rem');
+			await waitUntil('the deck to scroll', async () => !(await fitsInTheDeck()));
+			await setHeight('');
+
+			await waitUntil('the deck to fit', fitsInTheDeck, DRAG_TIMEOUT_MS);
+			assert.deepEqual(await deckPlaces(), before);
 		});
 	}
 

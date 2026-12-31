@@ -387,6 +387,7 @@ impl Analyzer {
         cancel: &CancelToken,
     ) -> Result<(), AnalyzeError> {
         let measured = SongAnalysis {
+            duration_sec: Some(analysis.duration.as_secs_f64()),
             loudness_lufs: analysis.loudness.integrated_lufs,
             true_peak_dbtp: analysis.loudness.true_peak_dbtp,
             cue_in_ms: analysis.cue_points.in_ms,
@@ -779,6 +780,7 @@ mod tests {
             assert_eq!(
                 songs::get_analysis(&setup.reader, &song.id).unwrap(),
                 Some(SongAnalysis {
+                    duration_sec: Some(measured.duration.as_secs_f64()),
                     loudness_lufs: measured.loudness.integrated_lufs,
                     true_peak_dbtp: measured.loudness.true_peak_dbtp,
                     cue_in_ms: measured.cue_points.in_ms,
@@ -786,6 +788,23 @@ mod tests {
                     has_cover_art: false,
                 }),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_analysis_gives_a_song_that_does_not_say_how_long_it_is_its_real_duration() {
+        let setup = Setup::new();
+        for (fixture_name, seconds) in [("silence/gap.aac", 24.03), ("mp3-vbr-notoc.mp3", 3.03)] {
+            let song = setup.add_song(fixture_name, fixture_name.rsplit('/').next().unwrap());
+            assert_eq!(song.duration_sec, None);
+
+            setup.run(&song, Lane::Bulk).unwrap();
+
+            let duration = setup.song(&song.path).duration_sec.unwrap();
+            assert!(
+                (duration - seconds).abs() < 0.05,
+                "{fixture_name}: {duration} s"
             );
         }
     }

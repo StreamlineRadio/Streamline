@@ -8,14 +8,16 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
-use streamline_core::priority::raise_above_normal;
+use streamline_core::priority::{lower_to_lowest, raise_above_normal};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
+use crate::gated_file::GatedFile;
 use crate::metadata::metadata_of;
 use crate::read_gate::DeckBusy;
 use crate::song_file::{open_song_file, stop_reads};
+use crate::song_length::find_length;
 use crate::source::{Source, packet_error};
 use crate::{ENGINE_SAMPLE_RATE, LoadError, Metadata, ReadGate, SeekPoints};
 
@@ -26,6 +28,7 @@ const RING_FRAMES: usize = 480_000;
 
 const DECK_THREAD: &str = "deck";
 const SONG_THREAD: &str = "deck-song";
+const LENGTH_THREAD: &str = "deck-length";
 /// The deck runs one load at a time. A load that a newer one replaced or that gave up stops, and so
 /// does the thread of a song that left the deck. A read that hangs is stopped where the platform can
 /// do that (`song_file`). The deck leaves the others to end when their file answers, and starts no
@@ -55,7 +58,8 @@ pub enum DeckEvent {
         /// What `Deck::load` returned for this load.
         load_id: u64,
         path: PathBuf,
-        /// `None` when the file doesn't say, such as an MP3 without a LAME or Xing tag.
+        /// `None` when the file doesn't say, such as a raw AAC file or an MP3 without a LAME tag. A
+        /// [`DeckEvent::LengthFound`] follows then.
         duration: Option<Duration>,
         /// The tags of the file, for a [`Deck::load_with_metadata`].
         metadata: Option<Metadata>,
@@ -68,6 +72,14 @@ pub enum DeckEvent {
         load_id: u64,
         path: PathBuf,
         reason: LoadError,
+    },
+    /// How long the song on the deck is, when its file doesn't say it. This takes a read of the whole
+    /// file, which starts once the read-ahead of the song is full and waits while a deck loads or
+    /// seeks. A file that can't be read to its end has no such event.
+    LengthFound {
+        /// What `Deck::load` returned for the load of the song. The deck can have another by now.
+        load_id: u64,
+        duration: Duration,
     },
     /// The audio at the new position is ready.
     Seeked {
@@ -144,8 +156,8 @@ struct Shared {
     /// load from the moment it asks for the old audio to be dropped.
     switching: AtomicBool,
     starved: AtomicBool,
-    /// The thread of the load that runs, and the threads of reads the deck no longer waits for that
-    /// still run.
+    /// The thread of the load that runs, the one that finds out how long the song is, and the threads
+    /// of reads the deck no longer waits for that still run.
     load_threads: AtomicUsize,
     /// Set by the control side: a load that is ready waits with the switch to its song.
     loads_held: AtomicBool,
@@ -718,7 +730,7 @@ impl SongFile {
         // after the end opens the file again.
         if self.decoded_all {
             match open(opener, &self.path, &self.cancelled) {
-                Ok(source) => self.source = source,
+                Ok((source, _)) => self.source = source,
                 Err(_) => return (Vec::new(), position),
             }
         }
@@ -799,6 +811,10 @@ struct Playing {
     thread: JoinHandle<()>,
     /// The read that is not answered yet.
     reading: Option<Reading>,
+    /// The file, until the thread that finds out how long the song is starts. `None` when the file
+    /// says it, or can't be read twice.
+    without_length: Option<PathBuf>,
+    length_thread: Option<JoinHandle<()>>,
 }
 
 enum Reading {
@@ -818,9 +834,12 @@ impl Playing {
         self.reading = Some(reading);
     }
 
-    /// Lets the thread of the song end, and stops its read where that can be done. One that is at a
-    /// read can still hang there, so it counts as a load thread until it ends.
+    /// Lets the threads of the song end, and stops their reads where that can be done. One that is at
+    /// a read can still hang there, so it counts as a load thread until it ends.
     fn leave(self, shared: &Arc<Shared>) {
+        if let Some(thread) = self.length_thread {
+            stop_reads(&self.cancelled, thread);
+        }
         if self.reading.is_some() {
             let _ = self.reads.send(Read::Leave(LoadThread::count(shared)));
             stop_reads(&self.cancelled, self.thread);
@@ -937,6 +956,7 @@ impl DeckThread {
         self.start_seek();
         self.end_rewinds();
         self.read_ahead();
+        self.find_length();
         let reading = self
             .playing
             .as_ref()
@@ -1050,7 +1070,7 @@ impl DeckThread {
                 let started = decode_start(&opener, load, &load_cancelled);
                 // Before the answer, so the next load never counts a thread that has answered.
                 drop(counted);
-                let (song, first, metadata) = match started {
+                let ((song, without_length), first, metadata) = match started {
                     Ok(Some(started)) => started,
                     Ok(None) => return,
                     Err(reason) => {
@@ -1059,7 +1079,7 @@ impl DeckThread {
                         return;
                     }
                 };
-                let song_start = (song.source.duration, song.decoded_all);
+                let song_start = (song.source.duration, song.decoded_all, without_length);
                 let _ = answer.send(Ok((song_start, first, metadata)));
                 deck_thread.unpark();
                 song.answer_reads(&asked, &answers, &opener, &deck_thread);
@@ -1075,7 +1095,7 @@ impl DeckThread {
                 return None;
             }
             match started.try_recv() {
-                Ok(Ok(((duration, decoded_all), first, metadata))) => {
+                Ok(Ok(((duration, decoded_all, without_length), first, metadata))) => {
                     let playing = Playing {
                         load_id,
                         duration,
@@ -1085,6 +1105,8 @@ impl DeckThread {
                         cancelled,
                         thread,
                         reading: None,
+                        without_length,
+                        length_thread: None,
                     };
                     return Some(Ok((playing, first, metadata)));
                 }
@@ -1291,6 +1313,44 @@ impl DeckThread {
         }
     }
 
+    /// Starts to find out how long the song is, when its file doesn't say it. That reads the whole
+    /// file, so it waits until the read-ahead is full: the song itself comes first.
+    fn find_length(&mut self) {
+        let Some(playing) = &mut self.playing else {
+            return;
+        };
+        let read_ahead_is_full =
+            self.shared.at_end.load(Ordering::Acquire) || self.ring.slots() < 2 * REFILL_FRAMES;
+        let Some(path) = playing.without_length.take_if(|_| read_ahead_is_full) else {
+            return;
+        };
+        let counted = LoadThread::count(&self.shared);
+        let load_id = playing.load_id;
+        let opener = Arc::clone(&self.opener);
+        let cancelled = Arc::clone(&playing.cancelled);
+        let read_gate = Arc::clone(&self.read_gate);
+        let events = self.events.clone();
+        // Without this thread, nobody knows how long the song is.
+        playing.length_thread = thread::Builder::new()
+            .name(LENGTH_THREAD.into())
+            .spawn(move || {
+                let _counted = counted;
+                lower_to_lowest(LENGTH_THREAD);
+                let Ok(media) = read_gate.read(|| opener(&path, &cancelled)) else {
+                    return;
+                };
+                let media = Box::new(GatedFile::new(media, &read_gate));
+                let is_cancelled = || cancelled.load(Ordering::Relaxed);
+                if let Some(length) = find_length(media, extension_of(&path), is_cancelled) {
+                    let _ = events.send(DeckEvent::LengthFound {
+                        load_id,
+                        duration: length.duration,
+                    });
+                }
+            })
+            .ok();
+    }
+
     fn push_pending(&mut self) {
         let (pushed, _) = self
             .ring
@@ -1325,20 +1385,25 @@ impl Drop for LoadThread {
 /// The song, its first 100 ms, and its tags when the load asked for them.
 type Started<T> = (T, Vec<f32>, Option<Metadata>);
 
+/// A song, and what goes in [`Playing::without_length`] with it.
+type Opened = (SongFile, Option<PathBuf>);
+
 /// Reads the tags when the load asks for them, opens the file and decodes its first 100 ms. `None`
 /// once the load is cancelled.
 fn decode_start(
     opener: &Opener,
     load: Load,
     cancelled: &Arc<AtomicBool>,
-) -> Result<Option<Started<SongFile>>, LoadError> {
+) -> Result<Option<Started<Opened>>, LoadError> {
     let metadata = load
         .with_metadata
         .then(|| metadata_of(&load.path, opener(&load.path, cancelled)));
     if cancelled.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let source = open(opener, &load.path, cancelled)?;
+    let (source, can_be_read_twice) = open(opener, &load.path, cancelled)?;
+    let without_length =
+        (source.duration.is_none() && can_be_read_twice).then(|| load.path.clone());
     let mut song = SongFile {
         path: load.path,
         cancelled: Arc::clone(cancelled),
@@ -1357,13 +1422,22 @@ fn decode_start(
     if first.is_empty() {
         return Err(song.read_error.unwrap_or(LoadError::NoAudio));
     }
-    Ok(Some((song, first, metadata)))
+    Ok(Some(((song, without_length), first, metadata)))
 }
 
-fn open(opener: &Opener, path: &Path, cancelled: &Arc<AtomicBool>) -> Result<Source, LoadError> {
+/// The song, and whether its file can be read twice, which a pipe can't.
+fn open(
+    opener: &Opener,
+    path: &Path,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<(Source, bool), LoadError> {
     let media = opener(path, cancelled).map_err(|err| LoadError::Io(err.kind()))?;
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    Source::open(media, extension)
+    let can_be_read_twice = media.is_seekable();
+    Ok((Source::open(media, extension_of(path))?, can_be_read_twice))
+}
+
+fn extension_of(path: &Path) -> Option<&str> {
+    path.extension().and_then(|extension| extension.to_str())
 }
 
 #[cfg(test)]
@@ -3659,5 +3733,208 @@ mod tests {
                 reason: LoadError::Io(io::ErrorKind::ConnectionReset),
             }
         );
+    }
+
+    /// A song of five minutes that doesn't say how long it is.
+    fn long_mp3_without_length(directory: &Path) -> PathBuf {
+        let song = fixture_copy(directory, "mp3-vbr-notoc.mp3", "long.mp3");
+        let bytes = std::fs::read(&song).unwrap();
+        std::fs::write(&song, bytes.repeat(100)).unwrap();
+        song
+    }
+
+    /// A deck, and when it opened each file. The first open is that of the load. The next one, for the
+    /// length of the song, gives what `second` makes of the file.
+    fn deck_with_another_second_file(
+        read_gate: &Arc<ReadGate>,
+        second: impl Fn(File) -> Box<dyn MediaSource> + Send + Sync + 'static,
+    ) -> (Deck, DeckOutput, Arc<Mutex<Vec<Instant>>>) {
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::clone(&opens);
+        let opener: Opener = Arc::new(move |path, _| {
+            let file = File::open(path)?;
+            let mut opened = opened.lock().unwrap();
+            opened.push(Instant::now());
+            if opened.len() == 2 {
+                Ok(second(file))
+            } else {
+                Ok(Box::new(file))
+            }
+        });
+        let clock = Arc::new(Instant::now);
+        let (deck, output) = Deck::with_opener(Arc::clone(read_gate), opener, clock).unwrap();
+        (deck, output, opens)
+    }
+
+    #[test]
+    fn a_song_plays_and_leaves_while_the_read_for_its_length_hangs() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "mp3-vbr-notoc.mp3", "song.mp3");
+        let hang = Hang::new();
+        let (stalled, waiting) = (Arc::clone(&hang.stalled), Arc::clone(&hang.waiting));
+        let (deck, mut output, _) = deck_with_another_second_file(&hang.read_gate, move |file| {
+            Box::new(StalledFile {
+                file,
+                stalled: Arc::clone(&stalled),
+                waiting: Arc::clone(&waiting),
+            })
+        });
+
+        deck.load(&song);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { duration: None, .. }
+        ));
+        hang.wait_for_hung_reads(1);
+        let mut block = vec![0.0; 2 * 4_096];
+        while !output.is_finished() {
+            if output.read(&mut block) == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(output.position() > 3 * u64::from(ENGINE_SAMPLE_RATE));
+
+        deck.load(fixture_copy(directory.path(), "wav.wav", "next.wav"));
+        let event = next_event(&deck, &mut output);
+        assert!(matches!(event, DeckEvent::Loaded { .. }), "{event:?}");
+        assert_eq!(deck.shared.load_threads.load(Ordering::Relaxed), 1);
+        drop(hang);
+        wait_until(
+            || deck.shared.load_threads.load(Ordering::Relaxed) == 0,
+            "the read for the length still counts",
+        );
+        // The song has left the deck, so nobody needs its length.
+        assert!(deck.events().try_recv().is_err());
+    }
+
+    #[test]
+    fn the_length_of_a_song_that_leaves_the_deck_is_not_read_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = long_mp3_without_length(directory.path());
+        // The whole file takes half a minute.
+        let (deck, mut output, opens) = deck_with_another_second_file(&Arc::default(), |file| {
+            let delay = Duration::from_millis(50);
+            Box::new(SlowFile { file, delay })
+        });
+        deck.load(&song);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        wait_until(|| opens.lock().unwrap().len() == 2, "no second read");
+
+        deck.unload();
+
+        let left_at = Instant::now();
+        while deck.shared.load_threads.load(Ordering::Relaxed) > 0 {
+            output.sync();
+            assert!(left_at.elapsed() < WAIT, "the file is still read");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_read_for_the_length_waits_until_the_read_ahead_is_full() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = long_mp3_without_length(directory.path());
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::clone(&opens);
+        let (deck, mut output) = deck_with_opener(move |path| {
+            opened.lock().unwrap().push(Instant::now());
+            let delay = Duration::from_millis(20);
+            let file = File::open(path)?;
+            Ok(Box::new(SlowFile { file, delay }))
+        });
+
+        deck.load(&song);
+
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        wait_until(|| opens.lock().unwrap().len() == 2, "no second read");
+        // 10 s of the song are 85 KB, so 21 reads.
+        let opens = opens.lock().unwrap();
+        let waited = opens[1] - opens[0];
+        assert!(waited > Duration::from_millis(300), "{waited:?}");
+    }
+
+    #[test]
+    fn the_read_for_the_length_waits_while_a_deck_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "mp3-vbr-notoc.mp3", "song.mp3");
+        let read_gate = Arc::new(ReadGate::new());
+        let (deck, mut output, opens) =
+            deck_with_another_second_file(&read_gate, |file| Box::new(file));
+        let other_deck_loads = read_gate.deck_busy();
+        deck.load(&song);
+        assert!(matches!(
+            next_event(&deck, &mut output),
+            DeckEvent::Loaded { .. }
+        ));
+        wait_until(
+            || deck.shared.load_threads.load(Ordering::Relaxed) == 1,
+            "no thread for the length",
+        );
+
+        let event = deck.events().recv_timeout(Duration::from_millis(100));
+
+        assert!(event.is_err(), "{event:?}");
+        assert_eq!(opens.lock().unwrap().len(), 1);
+        drop(other_deck_loads);
+        let event = next_event(&deck, &mut output);
+        assert!(matches!(event, DeckEvent::LengthFound { .. }), "{event:?}");
+    }
+
+    /// Like a pipe: what was read is gone.
+    struct ReadOnce(File);
+
+    impl Read for ReadOnce {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Seek for ReadOnce {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl MediaSource for ReadOnce {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_file_that_can_be_read_only_once_is_not_read_again_for_its_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "mp3-vbr-notoc.mp3", "song.mp3");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opened = Arc::clone(&opens);
+        let (deck, mut output) = deck_with_opener(move |path| {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(ReadOnce(File::open(path)?)))
+        });
+
+        deck.load(&song);
+
+        let event = next_event(&deck, &mut output);
+        assert!(
+            matches!(event, DeckEvent::Loaded { duration: None, .. }),
+            "{event:?}"
+        );
+        wait_until(
+            || deck.shared.at_end.load(Ordering::Acquire),
+            "the read-ahead did not finish",
+        );
+        let event = deck.events().recv_timeout(Duration::from_millis(100));
+        assert!(event.is_err(), "{event:?}");
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
     }
 }

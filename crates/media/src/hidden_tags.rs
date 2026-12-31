@@ -1,124 +1,256 @@
-//! Symphonia reads every picture in the tags of a file into memory when it opens the file, and it
-//! refuses a FLAC file with a broken one. Nothing that plays or analyses a song needs them, so here
-//! they are made to look like filling, which Symphonia passes over without reading it. Those in an
-//! ID3v2 tag need no change, because the tag as a whole is skipped, see `skipped_tag`.
-//!
-//! The pictures of an Ogg file are read all the same. They are text in the middle of its pages,
-//! which have checksums.
+//! Symphonia reads every picture and comment in the tags of a file into memory when it opens the
+//! file, and it refuses a FLAC file with a broken picture. Nothing that plays or analyses a song
+//! needs them, so here they are made to look like filling, which Symphonia passes over without
+//! reading it. Those in an ID3v2 or APE tag need no change, because the tag as a whole is skipped,
+//! see `skipped_tag`. For those in an Ogg file, see `ogg_comments`.
 
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::slice;
 
-use symphonia::core::io::MediaSource;
+use symphonia::core::errors::Result;
+use symphonia::core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
+use symphonia::core::formats::{
+    FormatInfo, FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo, Track,
+};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, ScopedStream, SeekBuffered};
+use symphonia::core::meta::Metadata;
+use symphonia::core::packet::Packet;
 
-use crate::changed_file::{Change, ChangedFile, read_at};
-use crate::id3v2::{Id3v2Tag, id3v2_tags};
+use crate::changed_file::{Change, ChangedFile, Headers, read_at};
+use crate::ogg_comments::WithoutComments;
 
-/// How many headers of a file are looked at. A normal file has far fewer, and one that has more
-/// keeps the pictures after them.
-const MAX_HEADERS: usize = 100;
+pub(crate) const FLAC_LAST_BLOCK: u8 = 0x80;
+pub(crate) const FLAC_PADDING: u8 = 1;
+pub(crate) const FLAC_COMMENTS: u8 = 4;
+pub(crate) const FLAC_PICTURE: u8 = 6;
 
-/// `media`, a file of any format, whose reader finds no pictures in it. A file that fails to read
-/// while they are looked for is used as it is, so it plays as far as it can be read. Only a failure
-/// to go back to its start fails this.
-pub(crate) fn without_pictures(
-    mut media: Box<dyn MediaSource>,
-) -> io::Result<Box<dyn MediaSource>> {
-    if !media.is_seekable() {
-        return Ok(media);
+/// Takes the place of `Reader`, one of Symphonia's, and lets it read the file without the tags in
+/// it. This happens where Symphonia finds the file to start, and that isn't always where the tag
+/// reader does.
+pub(crate) struct WithoutTags<Reader>(Reader);
+
+impl<Reader: Scoreable> Scoreable for WithoutTags<Reader> {
+    fn score(stream: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+        Reader::score(stream)
     }
-    let changes = find_changes(media.as_mut()).unwrap_or_default();
-    Ok(Box::new(ChangedFile::new(media, changes)?))
 }
 
-/// What to change of the file.
-fn find_changes(media: &mut dyn MediaSource) -> io::Result<Vec<Change>> {
-    let mut changes = Vec::new();
-    hide_ape_tag(media, &mut changes)?;
-    let start = id3v2_tags(media)?.last().map_or(0, Id3v2Tag::end);
-    let first_bytes: [u8; 8] = read_at(media, start)?;
-    if first_bytes.starts_with(b"fLaC") {
-        hide_flac_pictures(media, start + 4, &mut changes)?;
-    } else if first_bytes.ends_with(b"ftyp") {
-        hide_mp4_tags(media, start, &mut changes)?;
+impl<'s, Reader: ProbeableFormat<'s>> ProbeableFormat<'s> for WithoutTags<Reader> {
+    fn try_probe_new(
+        stream: MediaSourceStream<'s>,
+        options: FormatOptions,
+    ) -> Result<Box<dyn FormatReader + 's>> {
+        Reader::try_probe_new(without_tags(stream)?, options)
     }
-    Ok(changes)
+
+    fn probe_data() -> &'static [ProbeFormatData] {
+        Reader::probe_data()
+    }
 }
 
-/// Makes the footer of an APE tag at the end of the file unknown. An ID3v1 tag can follow it.
-fn hide_ape_tag(media: &mut dyn MediaSource, changes: &mut Vec<Change>) -> io::Result<()> {
-    const FOOTER_BYTES: u64 = 32;
-    const ID3V1_BYTES: u64 = 128;
-    let length = media.byte_len().unwrap_or(0);
-    for from_end in [FOOTER_BYTES, FOOTER_BYTES + ID3V1_BYTES] {
-        let Some(at) = length.checked_sub(from_end) else {
-            break;
+/// Symphonia asks for this, and only uses the reader itself.
+impl<Reader: FormatReader> FormatReader for WithoutTags<Reader> {
+    fn format_info(&self) -> &FormatInfo {
+        self.0.format_info()
+    }
+
+    fn media_info(&self) -> &MediaInfo {
+        self.0.media_info()
+    }
+
+    fn metadata(&mut self) -> Metadata<'_> {
+        self.0.metadata()
+    }
+
+    fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
+        self.0.seek(mode, to)
+    }
+
+    fn tracks(&self) -> &[Track] {
+        self.0.tracks()
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        self.0.next_packet()
+    }
+
+    fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+    where
+        Self: 's,
+    {
+        Box::new(self.0).into_inner()
+    }
+}
+
+/// A stream that another stream reads from. A read of a stream that fails loses the bytes that it
+/// got before that, so here one gives what is there and leaves the failure to the next one.
+pub(crate) struct InnerStream<'s>(pub(crate) MediaSourceStream<'s>);
+
+impl Read for InnerStream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some((first, rest)) = buffer.split_first_mut() else {
+            return Ok(0);
         };
-        if read_at::<8>(media, at)? == *b"APETAGEX" {
-            changes.push((at, 0));
+        if self.0.read(slice::from_mut(first))? == 0 {
+            return Ok(0);
         }
+        let there = rest.len().min(self.0.unread_buffer_len());
+        Ok(1 + self.0.read(&mut rest[..there])?)
     }
-    Ok(())
 }
 
-/// Turns the picture blocks into padding.
-fn hide_flac_pictures(
-    media: &mut dyn MediaSource,
-    mut at: u64,
-    changes: &mut Vec<Change>,
-) -> io::Result<()> {
-    const LAST: u8 = 0x80;
-    const PADDING: u8 = 1;
-    const PICTURE: u8 = 6;
-    for _ in 0..MAX_HEADERS {
-        let [kind, length @ ..] = read_at::<4>(media, at)?;
-        if kind & !LAST == PICTURE {
-            changes.push((at, kind & LAST | PADDING));
+impl Seek for InnerStream<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+impl MediaSource for InnerStream<'_> {
+    fn is_seekable(&self) -> bool {
+        self.0.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.0.byte_len()
+    }
+}
+
+/// `stream`, which is at the marker of a format, without the tags in the file that starts there. A
+/// file that fails to read while they are looked for is used as it is from there on, so it plays as
+/// far as it can be read. Only a failure to go back to the marker fails this.
+fn without_tags(mut stream: MediaSourceStream<'_>) -> io::Result<MediaSourceStream<'_>> {
+    if !stream.is_seekable() {
+        return Ok(stream);
+    }
+    let marker_at = stream.pos();
+    // The marker of an MP4 file is in its first atom, which its reader goes back to.
+    let start = marker_at.saturating_sub(4);
+    let marker = read_at(&mut stream, marker_at).unwrap_or_default();
+    let media: Box<dyn MediaSource> = if marker == *b"OggS" {
+        Box::new(WithoutComments::new(InnerStream(stream)))
+    } else {
+        let mut changes = Vec::new();
+        let length = stream.byte_len().unwrap_or(0);
+        let mut headers = Headers::new(&mut stream)?;
+        match &marker {
+            b"fLaC" => changes = hide_flac_tags(&mut headers, marker_at + 4),
+            b"RIFF" => {
+                let _ = hide_wav_tags(&mut headers, marker_at, &mut changes);
+            }
+            b"ftyp" => {
+                let _ = hide_mp4_tags(&mut headers, start..length, &mut changes);
+            }
+            _ => {}
         }
-        if kind & LAST != 0 {
+        Box::new(ChangedFile::new(InnerStream(stream), changes)?)
+    };
+    let mut stream = MediaSourceStream::new(media, Default::default());
+    stream.seek(SeekFrom::Start(start))?;
+    stream.ignore_bytes(marker_at - start)?;
+    Ok(stream)
+}
+
+/// The metadata blocks of a FLAC file.
+pub(crate) struct FlacBlocks {
+    next_at: Option<u64>,
+}
+
+pub(crate) struct FlacBlock {
+    pub(crate) at: u64,
+    pub(crate) kind: u8,
+    is_last: bool,
+}
+
+impl FlacBlocks {
+    pub(crate) fn new(at: u64) -> Self {
+        Self { next_at: Some(at) }
+    }
+
+    /// `None` after the last one, and where the file can't be read.
+    pub(crate) fn next(&mut self, headers: &mut Headers<impl Read + Seek>) -> Option<FlacBlock> {
+        let at = self.next_at?;
+        let [first_byte, high, middle, low] = headers.read_at(at).ok()?;
+        let is_last = first_byte & FLAC_LAST_BLOCK != 0;
+        let length = u64::from(u32::from_be_bytes([0, high, middle, low]));
+        self.next_at = (!is_last).then_some(at + 4 + length);
+        Some(FlacBlock {
+            at,
+            kind: first_byte & !FLAC_LAST_BLOCK,
+            is_last,
+        })
+    }
+}
+
+/// Turns the tags into padding. Symphonia gives up on a file at its second stream info.
+fn hide_flac_tags(headers: &mut Headers<impl Read + Seek>, start: u64) -> Vec<Change> {
+    const STREAM_INFO: u8 = 0;
+    let mut changes = Vec::new();
+    let mut blocks = FlacBlocks::new(start);
+    while let Some(block) = blocks.next(headers) {
+        if block.kind == STREAM_INFO && block.at > start {
             break;
         }
-        let [high, middle, low] = length;
-        at += 4 + u64::from(u32::from_be_bytes([0, high, middle, low]));
+        if matches!(block.kind, FLAC_COMMENTS | FLAC_PICTURE) {
+            let last = if block.is_last { FLAC_LAST_BLOCK } else { 0 };
+            changes.push((block.at, last | FLAC_PADDING));
+        }
+    }
+    changes
+}
+
+/// Gives the lists before the audio a name that Symphonia doesn't know.
+fn hide_wav_tags(
+    headers: &mut Headers<impl Read + Seek>,
+    start: u64,
+    changes: &mut Vec<Change>,
+) -> io::Result<()> {
+    let size = u32::from_le_bytes(headers.read_at(start + 4)?);
+    let end = start + 8 + u64::from(size);
+    let mut at = start + 12;
+    while at < end {
+        let [i0, i1, i2, i3, size @ ..] = headers.read_at::<8>(at)?;
+        match &[i0, i1, i2, i3] {
+            b"data" => return Ok(()),
+            b"LIST" => changes.push((at, b' ')),
+            _ => {}
+        }
+        let size = u64::from(u32::from_le_bytes(size));
+        at += 8 + size.next_multiple_of(2);
     }
     Ok(())
 }
 
-/// Turns the tags of an MP4 file into free space.
+/// Gives the atoms with tags a name that Symphonia doesn't know. It reads those at the top and
+/// those in `moov`, and once it knows that one, it stops at the audio.
 fn hide_mp4_tags(
-    media: &mut dyn MediaSource,
-    mut at: u64,
+    headers: &mut Headers<impl Read + Seek>,
+    atoms: Range<u64>,
     changes: &mut Vec<Change>,
 ) -> io::Result<()> {
-    let mut end = media.byte_len().unwrap_or(0);
-    for _ in 0..MAX_HEADERS {
-        if at >= end {
-            break;
-        }
-        let [s0, s1, s2, s3, kind @ ..] = read_at::<8>(media, at)?;
+    let mut at = atoms.start;
+    let mut has_moov = false;
+    while at < atoms.end {
+        let [s0, s1, s2, s3, kind @ ..] = headers.read_at::<8>(at)?;
         let (header_length, size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
-            0 => (8, end - at),
-            1 => (16, u64::from_be_bytes(read_at(media, at + 8)?)),
+            0 => (8, atoms.end - at),
+            1 => (16, u64::from_be_bytes(headers.read_at(at + 8)?)),
             size => (8, u64::from(size)),
         };
         if size < header_length {
             break;
         }
-        // The tags are in `moov`, `udta`, `meta` and `ilst`, one in the other. The first three are
-        // entered, and everything else is passed over.
-        at = match &kind {
+        let end = at.saturating_add(size);
+        match &kind {
+            b"udta" | b"meta" => changes.push((at + 4, b' ')),
             b"moov" => {
-                end = end.min(at.saturating_add(size));
-                at + header_length
+                has_moov = true;
+                let _ = hide_mp4_tags(headers, at + header_length..end.min(atoms.end), changes);
             }
-            b"udta" => at + header_length,
-            // Its version and flags come before what is in it.
-            b"meta" => at + header_length + 4,
-            b"ilst" => {
-                changes.extend((at + 4..).zip(*b"free"));
-                break;
-            }
-            _ => at.saturating_add(size),
-        };
+            b"mdat" | b"moof" if has_moov => break,
+            _ => {}
+        }
+        at = end;
     }
     Ok(())
 }
@@ -326,7 +458,7 @@ mod tests {
         let duration = |name: &str, file: Vec<u8>| {
             let extension = name.rsplit('.').next();
             let source = Source::open(Box::new(Cursor::new(file)), extension);
-            source.ok().and_then(|source| source.stated_duration())
+            source.ok().and_then(|source| source.duration)
         };
         for (name, song) in songs {
             let expected = duration(name, fixture(name));
@@ -445,8 +577,29 @@ mod tests {
         }
     }
 
-    /// The same as [`without_pictures`] found on its way through damaged headers must end, and
-    /// never fail a file that reads fine.
+    /// A copy that was cut off can have nothing but zeros after its start.
+    #[test]
+    fn a_file_that_can_not_be_read_fails_before_its_end_is_read() {
+        for (name, start) in [("flac.flac", 42), ("wav.wav", 36)] {
+            let mut song = fixture(name);
+            song.truncate(start);
+            song.resize(4 * 1024 * 1024, 0);
+            let bytes_read = Arc::new(AtomicU64::new(0));
+            let media = CountingFile {
+                file: Cursor::new(song),
+                bytes_read: Arc::clone(&bytes_read),
+            };
+
+            let source = Source::open(Box::new(media), name.rsplit('.').next());
+
+            assert!(source.is_err(), "{name}");
+            let bytes_read = bytes_read.load(Ordering::Relaxed);
+            assert!(bytes_read < 2 * 1024 * 1024, "{name}: {bytes_read} bytes");
+        }
+    }
+
+    /// The search for tags on its way through damaged headers must end, and never fail a file that
+    /// reads fine.
     #[test]
     fn damaged_tags_neither_fail_nor_hang() {
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
@@ -456,22 +609,32 @@ mod tests {
             state ^= state << 17;
             state as usize
         };
-        for name in ["mp3-cbr.mp3", "aac-faststart.m4a", "flac.flac"] {
+        for (name, marker_at) in [
+            ("aac-faststart.m4a", 4),
+            ("aac-moov-end.m4a", 4),
+            ("flac.flac", 0),
+            ("vorbis.ogg", 0),
+            ("wav.wav", 0),
+        ] {
             let front = picture(PictureType::CoverFront, MimeType::Png, vec![7; 1_000]);
             let song = song_with_pictures(name, vec![front]);
             for _ in 0..500 {
                 let mut damaged = song.clone();
                 for _ in 0..1 + random() % 8 {
-                    let at = random() % 3_000;
+                    let at = marker_at + 4 + random() % 3_000;
                     damaged[at] = random() as u8;
                 }
-                damaged.truncate(random() % song.len());
+                damaged.truncate((marker_at + 4).max(random() % song.len()));
+                let expected = damaged.len() - marker_at;
+                let media = Box::new(Cursor::new(damaged));
+                let mut stream = MediaSourceStream::new(media, Default::default());
+                stream.ignore_bytes(marker_at as u64).unwrap();
 
-                let mut media = without_pictures(Box::new(Cursor::new(damaged.clone()))).unwrap();
+                let mut stream = without_tags(stream).unwrap();
 
                 let mut read = Vec::new();
-                media.read_to_end(&mut read).unwrap();
-                assert_eq!(read.len(), damaged.len(), "{name}");
+                stream.read_to_end(&mut read).unwrap();
+                assert_eq!(read.len(), expected, "{name}");
             }
         }
     }

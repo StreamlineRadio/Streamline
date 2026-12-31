@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
 use lofty::ogg::tag::VorbisComments;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
-use streamline_media::read_metadata;
+use streamline_media::{Metadata, ReadGate};
 
 /// Fixture, codec, sample rate.
 const FIXTURES: [(&str, &str, u32); 10] = [
@@ -24,6 +25,11 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/audio")
         .join(name)
+}
+
+/// The tags and properties of a file that no deck waits for.
+fn read_metadata(song: &Path) -> Metadata {
+    streamline_media::read_metadata(song, &Arc::new(ReadGate::new()), || false)
 }
 
 fn tagged_copy(directory: &Path, name: &str, title: &str) -> PathBuf {
@@ -104,10 +110,7 @@ fn untagged_files_get_their_file_name_and_audio_properties() {
         assert_eq!(metadata.sample_rate, Some(sample_rate), "{name}");
         assert_eq!(metadata.channels, Some(2), "{name}");
         let duration = metadata.duration_sec.unwrap();
-        // Without a Xing header, lofty guesses a VBR MP3's length from its first frame.
-        if name != "mp3-vbr-notoc.mp3" {
-            assert!((2.9..3.1).contains(&duration), "{name}: {duration} s");
-        }
+        assert!((2.9..3.1).contains(&duration), "{name}: {duration} s");
         let bitrate = metadata.bitrate_kbps.unwrap();
         assert!((32..=1_500).contains(&bitrate), "{name}: {bitrate} kbps");
     }
@@ -209,4 +212,40 @@ fn a_zero_nominal_vorbis_bitrate_falls_back_to_the_overall_bitrate() {
 
     let bitrate = read_metadata(&copy).bitrate_kbps.unwrap();
     assert!((32..=1_500).contains(&bitrate), "{bitrate} kbps");
+}
+
+#[test]
+fn a_raw_aac_file_gets_its_real_length_and_its_audio_properties() {
+    let metadata = read_metadata(&fixture("silence/gap.aac"));
+
+    let duration = metadata.duration_sec.unwrap();
+    assert!((24.0..24.05).contains(&duration), "{duration} s");
+    assert_eq!(metadata.codec, Some("AAC"));
+    assert_eq!(metadata.sample_rate, Some(44_100));
+    assert_eq!(metadata.channels, Some(1));
+    // 44,799 bytes in 24.03 s, and each of the 1,035 packets has a header of 7 bytes.
+    let bitrate = metadata.bitrate_kbps.unwrap();
+    assert!((12..=15).contains(&bitrate), "{bitrate} kbps");
+}
+
+#[test]
+fn an_mp3_without_a_length_gets_the_bitrate_of_the_whole_song() {
+    let name = "mp3-vbr-notoc.mp3";
+    let bytes = std::fs::metadata(fixture(name)).unwrap().len() as f64;
+
+    let bitrate = f64::from(read_metadata(&fixture(name)).bitrate_kbps.unwrap());
+
+    let expected = bytes * 8.0 / 3.03 / 1_000.0;
+    assert!((bitrate - expected).abs() < 2.0, "{bitrate} kbps");
+}
+
+#[test]
+fn a_length_that_is_no_longer_needed_is_left_out() {
+    let read_gate = Arc::new(ReadGate::new());
+
+    let metadata =
+        streamline_media::read_metadata(&fixture("silence/gap.aac"), &read_gate, || true);
+
+    assert_eq!(metadata.title, "gap");
+    assert_eq!(metadata.duration_sec, None);
 }

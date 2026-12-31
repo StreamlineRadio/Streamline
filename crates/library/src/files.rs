@@ -234,7 +234,14 @@ fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Upda
             Err(_) => (!song.missing).then_some(FileChange::Gone),
             Ok(file) if file != (song.file_size, song.file_mtime) => {
                 let (size, mtime) = file;
-                let tags = read_song(&song.path, size, mtime, now_millis(), &shared.read_gate);
+                let read_gate = &shared.read_gate;
+                let tags = read_song(&song.path, size, mtime, now_millis(), read_gate, || {
+                    cancel.is_cancelled()
+                });
+                // The read for its length can have been cut off.
+                if tags.duration_sec.is_none() && cancel.is_cancelled() {
+                    break;
+                }
                 Some(FileChange::Changed(Box::new(tags)))
             }
             Ok(_) => song.missing.then_some(FileChange::Back),
@@ -366,7 +373,8 @@ impl Library {
     /// old file still works is never changed. A file that is not the old one, because its size or
     /// modification time differ, is read for its tags. The items keep their places and play
     /// counts. If another item has the new path, the two become one with the places of both, and
-    /// the play counts added up.
+    /// the play counts added up. An item whose new file doesn't say its length has none, unless an
+    /// item has it for that same file.
     ///
     /// A path on the network (`\\server\share`), a file that is not audio and one that can't
     /// be opened are refused with the reason. It reads the disk, so call it off the async
@@ -414,14 +422,13 @@ impl Library {
                     ..candidate.clone()
                 }
             } else {
-                read_song(
-                    &new_file,
-                    size,
-                    mtime,
-                    candidate.added_at,
-                    &self.shared.read_gate,
-                )
+                let read_gate = &self.shared.read_gate;
+                let added_at = candidate.added_at;
+                // Not to its end, which a file that doesn't say its length would take: nothing can
+                // stop this.
+                read_song(&new_file, size, mtime, added_at, read_gate, || true)
             };
+            let file = self.with_known_length(file, &candidate)?;
             moves.push((candidate.id, file));
         }
         let mut fixed = 0;
@@ -441,6 +448,27 @@ impl Library {
             })?;
         }
         Ok(Located { fixed })
+    }
+
+    /// `file` with its length, when that is known: from the item that has its path and is for this
+    /// same file, from `file` itself, or from `old` when only the tags or the modification time of
+    /// that changed.
+    fn with_known_length(&self, file: Song, old: &Song) -> Result<Song, Error> {
+        let at_its_path = songs::get_by_path(&self.reader(), &file.path)?
+            .filter(|song| (song.file_size, song.file_mtime) == (file.file_size, file.file_mtime));
+        let old = Some(old).filter(|old| old.file_size == file.file_size);
+        let known = [at_its_path.as_ref(), Some(&file), old]
+            .into_iter()
+            .flatten()
+            .find(|song| song.duration_sec.is_some())
+            .unwrap_or(&file);
+        Ok(Song {
+            duration_sec: known.duration_sec,
+            bitrate_kbps: known.bitrate_kbps.or(file.bitrate_kbps),
+            sample_rate: known.sample_rate.or(file.sample_rate),
+            channels: known.channels.or(file.channels),
+            ..file.clone()
+        })
     }
 
     fn opens(&self, path: &str) -> bool {
@@ -638,7 +666,7 @@ mod tests {
     use std::io;
     use std::path::Path;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use lofty::config::WriteOptions;
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
@@ -1262,6 +1290,116 @@ mod tests {
         let song = test.song(&new).unwrap();
         assert_eq!(song.title.as_deref(), Some("Found"));
         assert_eq!(song.codec.as_deref(), Some("MP3"));
+    }
+
+    /// The length, bitrate, sample rate and channels of the song at `path`.
+    fn audio_properties(
+        test: &TestLibrary,
+        path: &str,
+    ) -> (Option<f64>, Option<u32>, Option<u32>, Option<u16>) {
+        let song = test.song(path).unwrap();
+        (
+            song.duration_sec,
+            song.bitrate_kbps,
+            song.sample_rate,
+            song.channels,
+        )
+    }
+
+    /// The file is a raw AAC file. To find out its length takes a read of the whole file, and nothing
+    /// can stop a locate.
+    #[test]
+    fn a_located_file_that_does_not_say_its_length_only_gets_the_one_of_the_same_file() {
+        let file = fixture("silence/gap.aac");
+        let test = TestLibrary::new();
+        let path = test.create("a.aac", &file);
+        test.import_music();
+        let its_own = audio_properties(&test, &path);
+        assert!((its_own.0.unwrap() - 24.03).abs() < 0.05);
+        let of_the_old_file = (Some(5.0), Some(6), Some(7), Some(8));
+        let unknown = (None, None, None, None);
+
+        let cases = [
+            (
+                "other tags of the same size",
+                file.len(),
+                None,
+                of_the_old_file,
+            ),
+            ("another size", file.len() - 1, None, unknown),
+            ("in the library", file.len() - 1, Some(&file[..]), its_own),
+            (
+                "in the library and of the same size",
+                file.len(),
+                Some(&file[..]),
+                its_own,
+            ),
+            (
+                "in the library, and changed since",
+                file.len() - 1,
+                Some(&file[..20_000]),
+                unknown,
+            ),
+        ];
+        for ((what, old_size, in_library, expected), seconds_later) in
+            cases.into_iter().flat_map(|case| [(case, 0), (case, 60)])
+        {
+            let test = TestLibrary::new();
+            let old = test.create("old.aac", &vec![0; old_size]);
+            let new = test.path("new.aac");
+            let set_modified = |path: &str, seconds: u64| {
+                let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds);
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(modified).unwrap();
+            };
+            set_modified(&old, 0);
+            if let Some(in_library) = in_library {
+                fs::write(&new, in_library).unwrap();
+                set_modified(&new, seconds_later);
+            }
+            test.import_music();
+            let old_id = item(&test, "old.aac");
+            let id = old_id.clone();
+            test.write(move |conn| {
+                conn.execute(
+                    "UPDATE songs SET duration_sec = 5, bitrate_kbps = 6, sample_rate = 7,
+                         channels = 8
+                     WHERE id = ?1",
+                    [&id],
+                )?;
+                Ok(())
+            });
+            fs::remove_file(&old).unwrap();
+            fs::write(&new, &file).unwrap();
+            set_modified(&new, seconds_later);
+
+            test.library.locate(&old_id, &new).unwrap();
+
+            let found = audio_properties(&test, &new);
+            assert_eq!(found, expected, "{what}, {seconds_later} s later");
+        }
+    }
+
+    #[test]
+    fn a_located_file_says_what_the_item_with_its_length_does_not_know() {
+        let file = fixture("mp3-vbr-notoc.mp3");
+        let test = TestLibrary::new();
+        let old = test.create("old.mp3", &vec![0; file.len()]);
+        test.import_music();
+        let old_id = item(&test, "old.mp3");
+        test.write(|conn| {
+            conn.execute("UPDATE songs SET duration_sec = 5", [])?;
+            Ok(())
+        });
+        fs::remove_file(&old).unwrap();
+        let new = test.path("new.mp3");
+        fs::write(&new, &file).unwrap();
+
+        test.library.locate(&old_id, &new).unwrap();
+
+        let song = test.song(&new).unwrap();
+        assert_eq!(song.duration_sec, Some(5.0));
+        assert!(song.sample_rate.is_some() && song.channels.is_some());
     }
 
     #[test]

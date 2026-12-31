@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
-import { targetDir } from './app.ts';
+import { repoRoot, targetDir } from './app.ts';
 
 const LOCAL_FILE = 0x04034b50;
 const DIRECTORY_ENTRY = 0x02014b50;
@@ -14,11 +14,47 @@ const DATE = 0x21;
 /** The smallest logic there is: a WebAssembly component with nothing in it, which starts and runs. */
 const EMPTY_COMPONENT = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
 
+/** For the manifest of a module: a setting of each kind. */
+export const SETTINGS_OF_EVERY_KIND = `
+[[settings]]
+key = "switch"
+label = { en = "A switch", nl = "Een schakelaar" }
+type = "switch"
+default = false
+
+[[settings]]
+key = "number"
+label = { en = "A number", nl = "Een getal" }
+type = "number"
+minimum = 0
+maximum = 60
+step = 0.5
+unit = { en = "seconds", nl = "seconden" }
+default = 10
+
+[[settings]]
+key = "choice"
+label = { en = "A choice", nl = "Een keuze" }
+type = "choice"
+choices = [
+	{ value = "first", label = { en = "The first", nl = "De eerste" } },
+	{ value = "second", label = { en = "The second", nl = "De tweede" } },
+]
+default = "first"
+
+[[settings]]
+key = "text"
+label = { en = "A text", nl = "Een tekst" }
+type = "text"
+maxLength = 20
+default = "Hello"
+`;
+
 /**
  * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
  * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
  * and with their description, which can't have commands because the logic has none. With
- * `isSingleton` one instance is behind all its windows.
+ * `isSingleton` one instance is behind all its windows. `settings` goes into the manifest as it is.
  */
 export const packModule = (
 	moduleId: string,
@@ -26,8 +62,18 @@ export const packModule = (
 	{
 		controls = [],
 		brings = {},
-		isSingleton = false
-	}: { controls?: string[]; brings?: Record<string, string>; isSingleton?: boolean } = {}
+		isSingleton = false,
+		settings = '',
+		name = 'E2E',
+		version = '1.0.0'
+	}: {
+		controls?: string[];
+		brings?: Record<string, string>;
+		isSingleton?: boolean;
+		settings?: string;
+		name?: string;
+		version?: string;
+	} = {}
 ): Buffer => {
 	const requires = controls.map(
 		(name) => `
@@ -37,8 +83,8 @@ access = "control"
 `
 	);
 	const manifest = `id = "${moduleId}"
-name = "E2E"
-version = "1.0.0"
+name = "${name}"
+version = "${version}"
 author = "E2E"
 hostApi = "^1.0.0"
 kind = "window"
@@ -47,7 +93,7 @@ implements = ${JSON.stringify(Object.keys(brings))}
 
 [ui]
 defaultSize = { width = 480, height = 320 }
-${requires.join('')}`;
+${requires.join('')}${settings}`;
 	return pack({
 		'manifest.toml': manifest,
 		'logic.wasm': EMPTY_COMPONENT,
@@ -61,49 +107,76 @@ ${requires.join('')}`;
 /**
  * A `.slplugin` of a module with the logic of `dev/test-module/background`. Its command `act` of
  * `test:background@1` does whatever a test asks, such as show a message. The id has to start with
- * `test.`, because the interface is from there. The module only has a window when it gets a `ui`.
+ * `test.`, because the interface is from there. The module only has a window when it gets a page for
+ * one, `index.js`. `settings` goes into the manifest as it is.
  */
 export const packBackgroundModule = (
 	moduleId: string,
 	name: string,
-	ui?: Record<string, string>
+	ui: Record<string, string> = {},
+	{
+		isSingleton = false,
+		settings = '',
+		version = '1.0.0'
+	}: { isSingleton?: boolean; settings?: string; version?: string } = {}
 ): Buffer => {
+	const hasWindow = 'index.js' in ui;
 	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
 	return pack({
 		'manifest.toml': `id = "${moduleId}"
 name = "${name}"
-version = "1.0.0"
+version = "${version}"
 author = "E2E"
 hostApi = "^1.1.0"
-kind = "${ui ? 'window' : 'headless'}"
+kind = "${hasWindow ? 'window' : 'headless'}"
+singleton = ${isSingleton}
 implements = ["test:background@1"]
-${ui ? '[ui]\ndefaultSize = { width = 480, height = 320 }' : ''}
-`,
+${hasWindow ? '[ui]\ndefaultSize = { width = 480, height = 320 }' : ''}
+${settings}`,
 		'logic.wasm': readFileSync(
 			path.join(targetDir, 'wasm32-wasip2/release/streamline_test_background.wasm')
 		),
 		'interfaces/background.wit': readFileSync(new URL('wit/background.wit', source)),
-		...inUi(ui ?? {})
+		...inUi(ui)
 	});
 };
 
 /**
- * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `dist/`. It
- * can get another id, and leave out one of its files.
+ * A `.slplugin` of a module without a window that does nothing. That of `packBackgroundModule` can take
+ * more than ten seconds to compile on a busy computer, and runs only after that. This one doesn't.
+ */
+export const packIdleModule = (moduleId: string, name: string): Buffer =>
+	pack({
+		'manifest.toml': `id = "${moduleId}"
+name = "${name}"
+version = "1.0.0"
+author = "E2E"
+hostApi = "^1.0.0"
+kind = "headless"
+`,
+		'logic.wasm': EMPTY_COMPONENT
+	});
+
+/**
+ * The `.slplugin` of an example of the SDK for UIs, as `pnpm build-examples` made its `ui/dist/`.
+ * It can get another id, and leave out one of its files.
  */
 export const packExample = (
 	name: string,
 	{ moduleId, without }: { moduleId?: string; without?: string } = {}
 ): Buffer => {
-	const example = path.resolve(import.meta.dirname, '../../../../sdk/examples', name);
-	const built = path.join(example, 'dist');
+	const example = path.join(repoRoot, 'sdk/examples', name);
+	const built = path.join(example, 'ui/dist');
 	const names = readdirSync(built, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
 		.map((entry) => path.relative(built, path.join(entry.parentPath, entry.name)));
 	const manifest = readFileSync(path.join(example, 'manifest.toml'), 'utf8');
 	const files: Record<string, string | Buffer> = {
 		...Object.fromEntries(
-			names.map((file) => [file.replaceAll(path.sep, '/'), readFileSync(path.join(built, file))])
+			names.map((file) => [
+				`ui/${file.replaceAll(path.sep, '/')}`,
+				readFileSync(path.join(built, file))
+			])
 		),
 		'manifest.toml': moduleId ? manifest.replace(/^id = .*$/m, `id = "${moduleId}"`) : manifest,
 		'logic.wasm': EMPTY_COMPONENT

@@ -7,6 +7,8 @@ export interface WindowDialogs {
 	 * own window. Returns what undoes both at once.
 	 */
 	open: (dialog: HTMLElement) => () => void;
+	/** Whether the window has a dialog now. */
+	isOpen: () => boolean;
 	/** Whether the user works in the window or in its dialogs, so Escape and Tab are for the top one. */
 	isInFocus: () => boolean;
 }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SongDrag, addSongTarget } from '../lib/song-drag';
-import type { DragInput } from '../lib/bindings';
+import type { DragInput, LastPress } from '../lib/bindings';
 import type { HostMessage, PageQuestion } from '../module-page/port-messages';
 import { PageSongDrags } from './page-song-drags';
 
@@ -79,7 +79,7 @@ describe('PageSongDrags', () => {
 		document.elementFromPoint = (x, y) => document.elementsFromPoint(x, y)[0] ?? null;
 		[isActive, isHovered] = [true, true];
 		commands.moduleMayDragSongs.mockReset().mockResolvedValue(null);
-		input = { pressedAt: null, keys: null };
+		input = { pointer: null, keys: null, lastPress: null };
 		commands.moduleDragInput.mockReset().mockImplementation(async () => input);
 		deck.hover.mockReset();
 		deck.drop.mockReset();
@@ -289,6 +289,30 @@ describe('PageSongDrags', () => {
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
 
+		/** WebKit leaves a frame looking pressed while a list or menu of its page is open, and after it. */
+		it.each<[what: string, lastPress: LastPress]>([
+			['a list or menu had the mouse since the press', { kind: 'elsewhere' }],
+			['the user pressed on the deck', { kind: 'inPage', x: 230, y: 0 }]
+		])('go nowhere when the system says that %s', async (_what, lastPress) => {
+			input.lastPress = lastPress;
+			await dragsToDeck();
+			asks({ kind: 'dropSongs', at: point(130) });
+			letsGo(230);
+			await later(1000);
+
+			expect(deck.drop).not.toHaveBeenCalled();
+		});
+
+		it('go on when the system says that the user pressed in the page', async () => {
+			input.lastPress = { kind: 'inPage', x: 110, y: 0 };
+			await dragsToDeck();
+			asks({ kind: 'dropSongs', at: point(130) });
+			letsGo(230);
+			await later();
+
+			expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+		});
+
 		it('need a press each', async () => {
 			await dragsToDeck();
 			letsGo(230);
@@ -342,11 +366,17 @@ describe('PageSongDrags', () => {
 		});
 	});
 
-	/** The system says whether the button is down and where the pointer is, in physical pixels. */
+	/** The system says where the pointer is, in physical pixels, and whether the button is down. */
 	describe('out of a page in WebView2', () => {
 		const SCALE = 1.5;
+		const holding = (x: number, isCovered = false): DragInput => ({
+			pointer: { x: x * SCALE, y: 0, isCovered, isPressed: true },
+			keys: null,
+			lastPress: null
+		});
 		const holdsAt = (x: number, isCovered = false) =>
-			(input.pressedAt = { x: x * SCALE, y: 0, isCovered });
+			(input.pointer = holding(x, isCovered).pointer);
+		const isUpAt = (x: number) => (input.pointer = { ...holding(x).pointer!, isPressed: false });
 
 		/** The app can hear of the pointer long after it was there. The event says when that was. */
 		function hears(type: string, target: EventTarget, init: PointerEventInit = {}, at?: number) {
@@ -358,7 +388,7 @@ describe('PageSongDrags', () => {
 
 		/** The system knows it first, and then the app hears of the pointer. */
 		function letsGoOnWindows(x: number) {
-			input.pressedAt = null;
+			isUpAt(x);
 			hears('pointerover', window, { clientX: x });
 		}
 
@@ -375,7 +405,8 @@ describe('PageSongDrags', () => {
 			vi.stubGlobal('chrome', { webview: {} });
 			vi.stubGlobal('devicePixelRatio', SCALE);
 			[isActive, isHovered] = [false, false];
-			input = { pressedAt: null, keys: { shift: false, copy: false } };
+			input = { ...holding(110), keys: { shift: false, copy: false } };
+			isUpAt(110);
 			comesOver(frame);
 		});
 
@@ -442,7 +473,7 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			expect(told).toEqual([]);
 
-			answers[0]({ pressedAt: { x: 110 * SCALE, y: 0, isCovered: false }, keys: null });
+			answers[0](holding(110));
 			await later();
 
 			expect(told.at(-1)).toEqual({
@@ -452,7 +483,7 @@ describe('PageSongDrags', () => {
 		});
 
 		it.each([
-			['nobody presses', () => (input.pressedAt = null)],
+			['nobody presses', () => isUpAt(110)],
 			[
 				'the user presses in another window, and goes over this one',
 				() => {
@@ -533,14 +564,14 @@ describe('PageSongDrags', () => {
 				for (const [index, hear] of [...hearing, () => {}].entries()) {
 					if (index === heardBefore) {
 						await later(3);
-						answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
+						answer(holding(230));
 						await later();
 						if (then === 'has let go') {
-							input.pressedAt = null;
+							isUpAt(230);
 							await later(100);
 						}
 					}
-					if (index === hearing.length - 1) input.pressedAt = null;
+					if (index === hearing.length - 1) isUpAt(230);
 					hear();
 					drops();
 					await nextFrame();
@@ -560,9 +591,9 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			const letGoAt = performance.now() + 1;
 			await later(5);
-			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
+			answer(holding(230));
 			await later();
-			input.pressedAt = null;
+			isUpAt(230);
 			hears('pointerover', window, { clientX: 230 }, letGoAt);
 			asks({ kind: 'dropSongs', at: point(130) });
 			await later();
@@ -583,6 +614,80 @@ describe('PageSongDrags', () => {
 		beforeEach(() => {
 			otherFrame = document.createElement('iframe');
 			document.body.append(otherFrame);
+			const { elementsFromPoint } = document;
+			document.elementsFromPoint = (x, y) =>
+				x >= 300 && x < 400 ? [otherFrame] : elementsFromPoint(x, y);
+		});
+
+		describe('while the page of another module says all the time that the user does something in it', () => {
+			const keepsSaying = (event: 'pressed' | 'letGo') => {
+				const saying = setInterval(() => says(otherFrame, event), 1);
+				return () => clearInterval(saying);
+			};
+
+			it.each([
+				['pressed', 220],
+				['letGo', 220],
+				['pressed', 350],
+				['letGo', 350]
+			] as const)('go on when it is %s, with the pointer at %i on the way', async (event, x) => {
+				const stop = keepsSaying(event);
+				await later(100);
+				await dragsToDeckOnWindows();
+				holdsAt(x);
+				await later(500);
+				holdsAt(230);
+				await later(100);
+				letsGoOnWindows(230);
+				asks({ kind: 'dropSongs', at: point(130) });
+				await later(100);
+				stop();
+
+				expect(told).toEqual([]);
+				expect(deck.drop).toHaveBeenCalledExactlyOnceWith([SONG], elsewhere(230));
+			});
+
+			it('go on the next time too, after one that went over it and ended in the page', async () => {
+				const other = new PageSongDrags({ windowId: 'window-2', frame: () => otherFrame });
+				await dragsToDeckOnWindows();
+				holdsAt(350);
+				other.hear('pressed');
+				await nextFrame();
+				isUpAt(110);
+				drags.hear('letGo');
+				await later(50);
+				await dragsToDeckOnWindows();
+
+				expect(told).toEqual([]);
+			});
+
+			/** The app doesn't know then whether the user let go in between and pressed there. */
+			it.each([
+				['go nowhere', 'is over that one', false, 0],
+				['go on', 'is in a list that hangs over that one', true, 1]
+			])(
+				'%s when the app hung, and the pointer %s now',
+				async (_what, _where, isCovered, drops) => {
+					holdsAt(110);
+					asks(...starts());
+					await nextFrame();
+					let answer!: (said: DragInput) => void;
+					commands.moduleDragInput.mockImplementationOnce(
+						() => new Promise((resolve) => (answer = resolve))
+					);
+					await later(400);
+					says(otherFrame, 'pressed');
+					answer(holding(350, isCovered));
+					await later();
+					holdsAt(230);
+					await nextFrame();
+					letsGoOnWindows(230);
+					asks({ kind: 'dropSongs', at: point(130) });
+					await later();
+
+					expect(deck.drop).toHaveBeenCalledTimes(drops);
+				}
+			);
 		});
 
 		/**
@@ -591,18 +696,20 @@ describe('PageSongDrags', () => {
 		 * goes on then, until the user presses elsewhere or lets go there.
 		 */
 		describe('while the page has the mouse without a press', () => {
-			const pressesAfterwards: [what: string, hearing: () => void][] = [
-				['presses on the deck', () => hears('pointerdown', deckWindow, { buttons: 1 })],
+			const pressesAfterwards: [what: string, at: number, hearing: () => void][] = [
+				['presses on the deck', 230, () => hears('pointerdown', deckWindow, { buttons: 1 })],
 				[
 					'comes over the deck with the button down, and presses there',
+					230,
 					() => {
 						comesOver(deckWindow, 1);
 						hears('pointerdown', deckWindow, { buttons: 1 });
 					}
 				],
-				['presses in another module', () => says(otherFrame, 'pressed')],
+				['presses in another module', 350, () => says(otherFrame, 'pressed')],
 				[
 					'comes over another module with the button down, and presses there',
+					350,
 					() => {
 						comesOver(otherFrame, 1);
 						says(otherFrame, 'pressed');
@@ -610,9 +717,9 @@ describe('PageSongDrags', () => {
 				]
 			];
 
-			it.each(pressesAfterwards)('are refused when the user %s', async (_what, hear) => {
+			it.each(pressesAfterwards)('are refused when the user %s', async (_what, at, hear) => {
 				await later(500);
-				holdsAt(230);
+				holdsAt(at);
 				hear();
 				asks(...starts());
 				await nextFrame();
@@ -626,9 +733,9 @@ describe('PageSongDrags', () => {
 
 			it.each(pressesAfterwards)(
 				'go nowhere when the app hears only after the system that the user %s',
-				async (_what, hear) => {
+				async (_what, at, hear) => {
 					await later(500);
-					holdsAt(230);
+					holdsAt(at);
 					asks(...starts());
 					await nextFrame();
 					hear();
@@ -639,6 +746,20 @@ describe('PageSongDrags', () => {
 					expect(deck.drop).not.toHaveBeenCalled();
 				}
 			);
+
+			it('are refused when the user went on to the deck after a press in another module', async () => {
+				const other = new PageSongDrags({ windowId: 'window-2', frame: () => otherFrame });
+				await later(500);
+				holdsAt(350);
+				says(otherFrame, 'pressed');
+				other.hear('pressed');
+				await nextFrame();
+				holdsAt(230);
+				asks(...starts());
+				await nextFrame();
+
+				expect(told).toEqual([refused]);
+			});
 
 			it.each([
 				['the deck', () => hears('pointerup', deckWindow, { clientX: 230 })],
@@ -750,8 +871,8 @@ describe('PageSongDrags', () => {
 			expect(deck.drop).not.toHaveBeenCalled();
 		});
 
-		/** The user clicks in the page, goes on to the deck and presses there, all during one question. */
-		async function pressesDuringTheQuestion() {
+		/** The user clicks in the page, goes on and presses at `x`, all during one question. */
+		async function pressesDuringTheQuestion(x: number) {
 			holdsAt(110);
 			asks(...starts());
 			await nextFrame();
@@ -762,7 +883,7 @@ describe('PageSongDrags', () => {
 			await nextFrame();
 			const goesOnAt = performance.now();
 			await later(100);
-			holdsAt(230);
+			holdsAt(x);
 			answer(input);
 			await later();
 			asks({ kind: 'dropSongs', at: point(130) });
@@ -770,7 +891,7 @@ describe('PageSongDrags', () => {
 		}
 
 		it('do not go along with a click when the user presses elsewhere before the system answers', async () => {
-			await pressesDuringTheQuestion();
+			await pressesDuringTheQuestion(230);
 			await later(200);
 			letsGoOnWindows(230);
 			await later(1000);
@@ -779,13 +900,13 @@ describe('PageSongDrags', () => {
 		});
 
 		it.each([
-			['on the deck', () => hears('pointerdown', deckWindow, { clientX: 230, buttons: 1 })],
-			['in another module', () => says(otherFrame, 'pressed')]
+			['on the deck', 230, () => hears('pointerdown', deckWindow, { clientX: 230, buttons: 1 })],
+			['in another module', 350, () => says(otherFrame, 'pressed')]
 		])(
 			'do not go along with a click when the user also lets go elsewhere before the app hears of the press %s',
-			async (_where, hear) => {
-				await pressesDuringTheQuestion();
-				input.pressedAt = null;
+			async (_where, x, hear) => {
+				await pressesDuringTheQuestion(x);
+				isUpAt(x);
 				hear();
 				await later(1000);
 
@@ -802,7 +923,7 @@ describe('PageSongDrags', () => {
 			asks(...starts());
 			// The page of the app hung in between, so all of this comes in one animation frame.
 			hears('pointerover', frame, {}, performance.now() + 100);
-			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
+			answer(holding(230));
 			await later(100);
 			hears('pointerover', deckWindow, { clientX: 230 });
 			holdsAt(230);
@@ -823,7 +944,7 @@ describe('PageSongDrags', () => {
 			);
 			await nextFrame();
 			asks({ kind: 'cancelSongs' });
-			answer({ pressedAt: { x: 230 * SCALE, y: 0, isCovered: false }, keys: null });
+			answer(holding(230));
 			await nextFrame();
 			letsGoOnWindows(230);
 			asks({ kind: 'dropSongs', at: point(130) });
@@ -842,7 +963,7 @@ describe('PageSongDrags', () => {
 			expect(asked).toBeGreaterThan(5);
 			expect(asked).toBeLessThanOrEqual(11);
 
-			input.pressedAt = null;
+			isUpAt(110);
 			await nextFrame();
 			commands.moduleDragInput.mockClear();
 			await later(2000);

@@ -85,6 +85,12 @@ pub fn save(conn: &Connection, plugin: &Plugin) -> Result<(), Error> {
     Ok(())
 }
 
+/// The plugin isn't installed any more. What it kept is still there.
+pub fn remove(conn: &Connection, module_id: &str) -> Result<(), Error> {
+    conn.execute("DELETE FROM plugins WHERE module_id = ?1", [module_id])?;
+    Ok(())
+}
+
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Plugin> {
     let stored_source: String = row.get("source")?;
     let source = PluginSource::parse(&stored_source).ok_or_else(|| {
@@ -126,6 +132,18 @@ mod tests {
 
         assert_eq!(list(&conn).unwrap(), []);
         assert_eq!(get(&conn, "com.alice.jingles").unwrap(), None);
+    }
+
+    #[test]
+    fn a_removed_plugin_is_gone_and_the_others_stay() {
+        let (_dir, conn) = test_db();
+        save(&conn, &plugin("com.alice.jingles", "1.2.0")).unwrap();
+        save(&conn, &plugin("com.bob.mixer", "0.3.0")).unwrap();
+
+        remove(&conn, "com.alice.jingles").unwrap();
+        remove(&conn, "com.alice.never").unwrap();
+
+        assert_eq!(list(&conn).unwrap(), [plugin("com.bob.mixer", "0.3.0")]);
     }
 
     #[test]

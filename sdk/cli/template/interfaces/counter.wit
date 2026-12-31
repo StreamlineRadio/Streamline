@@ -1,0 +1,14 @@
+package com-example:my-plugin-counter@1.0.0;
+
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Counts one more.
+	add: func() -> result<_, call-error>;
+}
+
+interface state {
+	record fields {
+		count: u32,
+	}
+}

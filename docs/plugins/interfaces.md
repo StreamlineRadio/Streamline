@@ -1,8 +1,8 @@
 # Interfaces of the app
 
-A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. Their types are WIT files in `crates/plugin-api/wit/interfaces`: `interface commands` has the commands, and `interface state` the state and the events. [The SDK](./js-sdk.md#the-types-of-the-interfaces) has them in TypeScript. A plugin can also bring [interfaces of its own](./own-interfaces.md). In Rust, the [SDK](./rust-sdk.md) has those of the Deck, the library and `now-playing-source` in types.
+A module reads and controls another one through an interface. This page has the interfaces that the app itself comes with. Their types are WIT files in `crates/plugin-api/wit/interfaces`: `interface commands` has the commands, and `interface state` the state and the events. [The SDK](./js-sdk.md#the-types-of-the-interfaces) has them in TypeScript, and [the one for logic](./rust-sdk.md#reading-others) in Rust, with the same names. A plugin can also bring [interfaces of its own](./own-interfaces.md).
 
-Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type, except a field that is "for the app itself". Don't use one of those: it can change or go away in any version, and the SDK has no type for it.
+Within a major version an interface only grows. New commands, fields and events can come, and so can new keys in a JSON value, new optional fields in the types of a command, and new reasons for a failure. So ignore what you don't know. What is here keeps its name and its type, except a field that is "for the app itself". Don't use one of those: it can change or go away in any version, and the SDKs have no type for it.
 
 ## Using one
 
@@ -104,20 +104,27 @@ The songs of the user, in lists. There is one library, and it always runs. The i
 
 When the app starts, your plugin can be there before the library is. A command is `unavailable` then. Subscribe to the interface, and send your first command once you get the state of `library`.
 
-A list is `all-media`, which has every song, or a folder. The folders are in the state. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
+A list is `all-media`, which has every song, or a folder. The folders are in the state, as a tree, so `read` is enough to show them. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
 
 ### Commands
 
-| Command                           | What it does                                                                                                                                                                                                                                         |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `readList(query)`                 | Reads a page of a list. The query is `{folderId, text, offset, limit}`. A page has at most 200 entries, and that many when you leave out `limit`. With a `text` it has only the songs with all of those words in their title, artist, album or path. |
-| `findSongs(songs)`                | Looks up at most 200 songs, each by `{id}` or `{path}`. The answer has them in the same order, with `null` for one that isn't in the library.                                                                                                        |
-| `addFiles(request)`               | Adds at most 200 files and folders to the bottom of a list. The request is `{paths, folderId}`. It gives the `importId`, and the paths that it refused.                                                                                              |
-| `stopAdding(importId)`            | Stops an add, also one that waits. What it added stays.                                                                                                                                                                                              |
-| `removeSongs(songs)`              | Takes at most 1000 songs out of every list, by their ids. The files stay on the disk.                                                                                                                                                                |
-| `deleteFiles(songs, permanently)` | Deletes the files of at most 200 songs from the disk, and takes the songs out of the library. The files go to the trash, or are gone for good when `permanently` is true.                                                                            |
+| Command                            | What it does                                                                                                                                                                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readList(query)`                  | Reads a page of a list. The query is `{folderId, text, offset, limit}`. A page has at most 200 entries, and that many when you leave out `limit`. With a `text` it has only the songs with all of those words in their title, artist, album or path.           |
+| `findSongs(songs)`                 | Looks up at most 200 songs, each by `{id}` or `{path}`. The answer has them in the same order, with `null` for one that isn't in the library.                                                                                                                  |
+| `addFiles(request)`                | Adds at most 200 files and folders to the bottom of a list. The request is `{paths, folderId}`. It gives the `importId`, and the paths that it refused.                                                                                                        |
+| `stopAdding(importId)`             | Stops an add, also one that waits. What it added stays.                                                                                                                                                                                                        |
+| `removeSongs(songs)`               | Takes at most 1000 songs out of every list, by their ids. The files stay on the disk.                                                                                                                                                                          |
+| `deleteFiles(songs, permanently)`  | Deletes the files of at most 200 songs from the disk, and takes the songs out of the library. The files go to the trash, or are gone for good when `permanently` is true.                                                                                      |
+| `createFolder(name, parentId)`     | Makes a folder at the bottom of another one, or of the top without `parentId`, and gives its id.                                                                                                                                                               |
+| `renameFolder(folderId, name)`     | Gives a folder another name.                                                                                                                                                                                                                                   |
+| `moveFolder(request)`              | Moves a folder with everything in it. The request is `{folderId, parentId, beforeId}`. It goes into `parentId`, or to the top without one, above the folder `beforeId` there.                                                                                  |
+| `deleteFolder(folderId)`           | Deletes a folder with the folders in it. The songs stay in the library.                                                                                                                                                                                        |
+| `addEntries(request)`              | Puts at most 1000 songs in a folder, by their ids and in the order given. The request is `{folderId, songs, beforeId}`. The answer has the id of each new entry in the same order, with `null` for a song that isn't in the library.                           |
+| `moveEntries(request)`             | Moves at most 1000 entries to another list, or to another place in their own. The request is `{fromFolderId, entries, toFolderId, beforeId}`. The answer has the ids that the entries have now in the same order, with `null` for one that wasn't in the list. |
+| `removeEntries(folderId, entries)` | Takes at most 1000 entries out of a folder, by their ids. The songs stay in the library.                                                                                                                                                                       |
 
-The user isn't asked before any of these, also not before files are deleted. Ask it yourself when your plugin should.
+The user isn't asked before any of these, also not before files or folders are deleted. Ask it yourself when your plugin should.
 
 A song is `{id, title, artist, album, duration, path, missing}`. The `id` is the one that `load` of a deck takes. A song gets another id when its file changes, for example when someone edits its tags. The `path` stays the same then, so keep that one when you want to find the song again later. When the file moves, both are new. A folder can have the same song twice. That's why each entry of a page has an `id` of its own next to its `song`.
 
@@ -134,11 +141,68 @@ A song is `{id, title, artist, album, duration, path, missing}`. The `id` is the
 
 When `removalFailed` is true, the files are deleted but the songs are still in the library. `removeSongs` takes them out.
 
+#### Folders
+
+The name of a folder loses the spaces around it, and is cut to 255 characters. Two folders in the same place can't have the same name, and capitals don't count for that. `createFolder`, `renameFolder` and `moveFolder` fail with `nameTaken` then. They don't join the two folders and don't make up another name, so try one yourself, such as `Jingles (1)`. No folder can be called `All media`.
+
+`moveFolder` puts the folder at the bottom when you leave out `beforeId`, or when that folder is no longer in the place that it goes to. The id of a folder stays the same when it gets another name or another place.
+
+The answer of `createFolder` can come before the new folder is in `folders`.
+
+The user has no limit on how deep, how many or how large the folders are. Every change of a folder sends all of `folders`, and your logic has 16 MiB of memory for everything. With `Followed` of [the Rust SDK](./rust-sdk.md#reading-others) that is enough for about 15,000 folders. With more, logic that follows the library crashes when it gets them.
+
+#### Entries
+
+Use the `id` of an entry to move it, to remove it, or to put something above it with `beforeId`. Without a `beforeId`, or when that entry is no longer there, songs go to the bottom.
+
+An entry keeps its id for as long as it is in its list, also when the user sorts the list or edits the tags of the file. In another list it gets a new id, which is in the answer of `moveEntries`. An id is never used again for another entry.
+
+An old id can come back, for the same song in the same list. That happens when the user undoes one of these:
+
+- They moved songs to another folder, or removed them from one.
+- They moved a folder onto one with the same name, which joined the two.
+
+So don't throw away what you keep for an entry as soon as its id is gone.
+
+An id that is no longer in the list isn't an error. `moveEntries` answers `null` for it, and `removeEntries` skips it. `removeEntries` does nothing for a folder that is gone either.
+
+`moveEntries` keeps the order that the entries have in their list, whatever the order of your request.
+
+`all-media` is different in three ways:
+
+- `moveEntries` out of it adds the songs to the folder. They stay in `all-media`.
+- `removeEntries` from it takes the songs out of the library and out of every folder, as `removeSongs` does.
+- Nothing can be put in it by the id of a song or an entry, because it has every song already. `addEntries` to it, and `moveEntries` to it from a folder, fail with `allMedia`. Moving entries to another place in it is fine.
+
+#### Undo
+
+There is no undo for what a plugin does. The Library has an Undo button for the last change of the user, and your changes don't show up there. That button stays, except when you change something that it is for:
+
+- You move or remove one of the songs that the user moved or added last, or take a song out of the library that they moved, added or removed last.
+- You delete the folder that those songs would go back to, or the one that they are in now.
+- You move the folder that the user moved last.
+- You change the list or the level of folders that the user sorted last.
+
+Putting something where it is already doesn't count.
+
+You can also put a song back in the folder that the user just moved it out of or removed it from, with `addEntries` or `moveEntries`. Undo then leaves your entry alone and doesn't put theirs next to it, and still takes back the rest. When you put back all the songs that they removed, there is nothing left to undo and the button goes away.
+
+If you delete the folder that the user moved last, or the one it was in, the button stays and the Library tells the user that the folder can't go back.
+
+#### Reasons
+
 A command can fail with one of the errors of `call-error`. `failed` comes with one of these reasons:
 
 - `folderGone`: there is no list with this id.
+- `nameTaken`: a folder in that place has this name already.
+- `nameEmpty`: the name has nothing but spaces.
+- `intoItself`: a folder can't go into itself, or into a folder that is in it.
+- `allMedia`: `all-media` can't be renamed, moved or deleted, has no folders in it, and takes no songs from a folder.
+- `tooDeep`: the folder, or one in it, would be more than 32 levels deep.
+- `tooManyFolders`: the library has 10,000 folders.
+- `treeTooLarge`: `folders` in the state would take more than 1 MiB as JSON. 10,000 folders fit when their names have 33 letters on average. You can still move and delete folders then, and give them names that aren't longer.
+- `tooMany`: you gave more songs, entries or paths than the command takes. Nothing is done then.
 - `internal`: something went wrong in the app. The log of the app has the cause.
-- `tooMany`: you gave more songs or paths than the command takes. Nothing is done then.
 
 More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell.
 
@@ -175,6 +239,10 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only on
 
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
 
+A folder that is made, renamed, moved or deleted has no event. It changes `folders`, and `revision` goes up with it.
+
+A move to the place where a folder or an entry is already, or a rename to the same name, succeeds and changes nothing. So `revision` stays the same, and nothing is sent.
+
 A page that you read while the list changes can miss a song or have one twice. Read the list again when `revision` went up while you read it.
 
 ## streamline:master@1
@@ -197,3 +265,13 @@ Has a title for the listeners. Every Deck window shows this too, under the same 
 | `sendMetadata`  | boolean          | Whether the title may go to the listeners. A Deck always says `true`, it has no setting for it yet. |
 
 The listeners of every stream see the title of one source at a time: of those with both `isPlaying` and `sendMetadata`, the one that started last. When that one stops, the title of the one that still plays comes back. When nothing plays, the last title stays. A title that changes while it plays goes out too, but never more than one every 3 seconds.
+
+Several can play at once, such as two decks. To show one song, take the source that started last, among those that play and have a title. With [`followState`](./js-sdk.md#following-others) that is:
+
+```ts
+const song = [...sources.values()]
+	.filter((source) => source.isPlaying && source.nowPlaying)
+	.sort((one, other) => (other.lastStartedAt ?? 0) - (one.lastStartedAt ?? 0))[0]?.nowPlaying;
+```
+
+Any field can be missing, as in a deck that couldn't start. When you send the title to listeners, also leave out the sources with `sendMetadata` `false`.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 use streamline_core::logging;
-use streamline_media::{Deck, DeckEvent, SeekMode};
+use streamline_media::{Deck, DeckEvent, DeckFeed, SeekMode};
 
 use crate::agc::AgcHandle;
 use crate::backend::Backend;
@@ -36,7 +36,9 @@ use crate::realtime::build_output_stream;
 use crate::scheduler::{QUEUE_CAPACITY, timeline};
 use crate::sink::OutputSink;
 use crate::tap::{TapHandle, tap_ring};
-use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
+use crate::test_decks::{
+    new_deck, ramp_samples, ramp_song, render_until_event, render_until_loaded,
+};
 #[cfg(target_os = "linux")]
 use crate::test_device::silent_device_on;
 use crate::test_device::{DEVICE_THREAD, microphone, silent_device};
@@ -568,6 +570,24 @@ fn fading_a_player_out_does_not_allocate() {
         0
     );
     assert_eq!(player.faded(), 1);
+}
+
+#[test]
+fn a_song_that_goes_silent_and_comes_back_for_a_read_that_stalls_does_not_allocate() {
+    let (mut feed, output) = DeckFeed::new();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut graph = builder.compile(node).unwrap();
+    feed.push(&ramp_samples(0..700));
+    player.play();
+
+    let mut render = || allocations_in(|| (0..3).for_each(|_| graph.render()));
+    assert_eq!(render(), 0);
+    assert_eq!(player.underruns(), 2);
+    feed.push(&ramp_samples(700..2_000));
+    assert_eq!(render(), 0);
+    assert_eq!(player.underruns(), 2);
 }
 
 #[test]

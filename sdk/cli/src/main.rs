@@ -14,12 +14,14 @@ use streamline_plugin_host::compile_if_asked;
 const USAGE: &str = "\
 streamline-plugin makes plugins for Streamline.
 
-  streamline-plugin new <id>           makes a plugin with a window in a new folder,
-                                       such as `streamline-plugin new com.alice.jingles`
-  streamline-plugin build              builds the logic and the web UI
-  streamline-plugin pack               builds them and makes the .slplugin file in dist/
-  streamline-plugin validate           checks manifest.toml
-  streamline-plugin validate <file>    checks a .slplugin file, as Streamline does when it loads it
+  streamline-plugin new <id>              makes a plugin with a window in a new folder,
+                                          such as `streamline-plugin new com.alice.jingles`
+  streamline-plugin new <id> --page-only  makes one that is only a page, without logic
+  streamline-plugin build                 builds the logic and the web UI
+  streamline-plugin pack                  builds them and makes the .slplugin file in dist/
+  streamline-plugin validate              checks manifest.toml
+  streamline-plugin validate <file>       checks a .slplugin file, as Streamline does when it
+                                          loads it
 
 All but `new` work in the folder that you are in, which has the manifest.toml of the plugin.
 ";
@@ -33,7 +35,10 @@ fn main() -> ExitCode {
     let here = Path::new("");
     let done = match words[..] {
         [] | ["help" | "--help" | "-h", ..] | [_, "--help" | "-h"] => Ok(USAGE.to_owned()),
-        ["new", module_id] => new::new(module_id),
+        ["new", "--page-only", module_id] | ["new", module_id, "--page-only"] => {
+            new::new(module_id, true)
+        }
+        ["new", module_id] => new::new(module_id, false),
         ["build"] => check::read_manifest(here)
             .and_then(|_| build::build(here))
             .map(|_| String::new()),

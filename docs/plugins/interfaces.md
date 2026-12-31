@@ -265,3 +265,13 @@ Has a title for the listeners. Every Deck window shows this too, under the same 
 | `sendMetadata`  | boolean          | Whether the title may go to the listeners. A Deck always says `true`, it has no setting for it yet. |
 
 The listeners of every stream see the title of one source at a time: of those with both `isPlaying` and `sendMetadata`, the one that started last. When that one stops, the title of the one that still plays comes back. When nothing plays, the last title stays. A title that changes while it plays goes out too, but never more than one every 3 seconds.
+
+Several can play at once, such as two decks. To show one song, take the source that started last, among those that play and have a title. With [`followState`](./js-sdk.md#following-others) that is:
+
+```ts
+const song = [...sources.values()]
+	.filter((source) => source.isPlaying && source.nowPlaying)
+	.sort((one, other) => (other.lastStartedAt ?? 0) - (one.lastStartedAt ?? 0))[0]?.nowPlaying;
+```
+
+Any field can be missing, as in a deck that couldn't start. When you send the title to listeners, also leave out the sources with `sendMetadata` `false`.

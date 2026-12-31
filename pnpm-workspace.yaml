@@ -2,6 +2,7 @@ packages:
   - 'apps/desktop/ui'
   - 'apps/desktop/e2e'
   - 'sdk/cli/template/ui'
+  - 'sdk/cli/template-page/ui'
   - 'sdk/js/*'
   - 'sdk/examples/*/ui'
   - 'modules/*'

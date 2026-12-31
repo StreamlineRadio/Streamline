@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use streamline_core::pool::{CancelToken, Lane};
 use streamline_core::priority::lower_to_lowest;
 use streamline_db::songs::{self, Song};
-use streamline_db::{Connection, folder_entries};
+use streamline_db::{Connection, Error, folder_entries};
 
 use crate::analyzer::{AnalyzeError, Analyzer, fails_until_the_file_changes};
 use crate::cache_sweep::{CacheSweep, Swept};
@@ -42,7 +42,8 @@ const IDLE_PAUSE: Duration = Duration::from_millis(250);
 /// `/mnt/a` and `/media/b` share only `/`, and two drives of Windows share nothing.
 const SHARED_PARTS: usize = 2;
 
-/// How long an analysis takes to get to the lists that show the length of its song.
+/// Between two times that the lists hear of songs that were analysed. They hear of all songs of that
+/// time at once, because each time they read their pages again.
 const TELL_PAUSE: Duration = Duration::from_secs(2);
 
 /// When the pass does what.
@@ -103,8 +104,8 @@ struct State {
     /// The cache or the database failed, so no song of a lap starts before `retry_at`.
     paused: bool,
     hanging: Vec<HangingFolder>,
-    /// Songs whose length in the lists is an old one.
-    new_lengths: Vec<String>,
+    /// Songs that the lists show as they were before their analysis.
+    changed_songs: Vec<String>,
 }
 
 /// A folder on disk with files that hang. Laps skip the songs in it until none does.
@@ -262,17 +263,26 @@ impl Pass {
         let mut state = self.state();
         state.running.remove(&song.id);
         let changed = matches!(outcome, Err(AnalyzeError::Changed));
+        // Not `is_unplayable`: a song can come back while its analysis runs, and the lists then show
+        // its old mark.
+        let was_marked = song.is_marked_as_failed();
         match outcome {
             Ok(length) => {
                 state.set_aside.remove(&song.path);
                 let shown = song.duration_sec.map(f64::round);
-                if length.is_some_and(|length| shown != Some(length.as_secs_f64().round())) {
-                    state.new_lengths.push(song.id.clone());
+                let has_other_length =
+                    length.is_some_and(|length| shown != Some(length.as_secs_f64().round()));
+                if has_other_length || was_marked {
+                    state.changed_songs.push(song.id.clone());
                 }
             }
             Err(AnalyzeError::Cancelled) => {}
             // Logged where the song was marked.
-            Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {}
+            Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {
+                if !was_marked {
+                    state.changed_songs.push(song.id.clone());
+                }
+            }
             Err(err) => {
                 let stops_the_laps =
                     matches!(err, AnalyzeError::Cache(_) | AnalyzeError::Database(_));
@@ -439,7 +449,7 @@ impl Runner {
                 state.let_go(now);
             }
             if !(self.start_next() || self.go_on_with_the_lap(now) || self.sweep(now)) {
-                self.tell_new_lengths(now);
+                self.tell_the_lists(now);
                 self.pass.wait();
             }
         }
@@ -531,22 +541,30 @@ impl Runner {
         true
     }
 
-    /// Has the lists read again that show a song whose length turned out to be another one.
-    fn tell_new_lengths(&mut self, now: Instant) {
+    /// Has the lists read again that show a song whose length turned out to be another one, or that
+    /// can't be played, or can be now.
+    fn tell_the_lists(&mut self, now: Instant) {
         if now < self.next_tell_at {
             return;
         }
-        let song_ids = mem::take(&mut self.pass.state().new_lengths);
+        let song_ids = mem::take(&mut self.pass.state().changed_songs);
         if song_ids.is_empty() {
             return;
         }
         self.next_tell_at = now + TELL_PAUSE;
-        let told = self.pass.library.change(move |conn| {
-            let lists = folder_entries::folders_holding(conn, &song_ids)?;
-            Ok(Changed::details((), lists))
+        let told = self.pass.library.change({
+            let song_ids = song_ids.clone();
+            move |conn| {
+                let lists = folder_entries::folders_holding(conn, &song_ids)?;
+                Ok(Changed::details((), lists))
+            }
         });
-        if let Err(err) = told {
-            tracing::warn!(%err, "the lists don't know the length of the analysed songs");
+        match told {
+            Ok(()) => {}
+            Err(Error::WriterFull) => self.pass.state().changed_songs.extend(song_ids),
+            Err(err) => {
+                tracing::warn!(%err, "the lists show the analysed songs as they were before");
+            }
         }
     }
 }
@@ -1110,19 +1128,193 @@ mod tests {
                     Ok(())
                 });
             }
-            let revision = || test.library_state()["revision"].as_u64().unwrap();
-            let before = revision();
+            let before = revision(&test);
 
             let _pass = started(&test);
 
             wait_until_analysed(&test, &paths);
             if !is_known {
-                wait_until(|| revision() > before, "the lists were not told");
+                wait_until(|| revision(&test) > before, "the lists were not told");
                 assert!(test.song(&paths[0]).unwrap().duration_sec.is_some());
             }
             thread::sleep(A_WHILE);
-            assert_eq!(revision(), before + u64::from(!is_known));
+            assert_eq!(revision(&test), before + u64::from(!is_known));
         }
+    }
+
+    /// Adds this many songs that no deck can play, in the folder `folder` of the music.
+    fn add_damaged_songs(test: &TestLibrary, folder: &str, count: usize) -> Vec<String> {
+        let paths = (0..count)
+            .map(|index| {
+                test.copy_fixture("bad/not-audio.mp3", &format!("{folder}/{index:02}.mp3"))
+            })
+            .collect();
+        test.import(test.request(ALL_MEDIA, &[folder]));
+        paths
+    }
+
+    fn is_unplayable(test: &TestLibrary, path: &str) -> bool {
+        test.song(path).unwrap().is_unplayable()
+    }
+
+    fn revision(test: &TestLibrary) -> u64 {
+        test.library_state()["revision"].as_u64().unwrap()
+    }
+
+    /// As if the version of the app before this one could not decode the songs.
+    fn mark_in_another_version(test: &TestLibrary) {
+        test.write(|conn| {
+            conn.execute(
+                "UPDATE songs SET analysis_failed_key = id, analysis_failed_version = '0.0.0'",
+                [],
+            )?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_lists_hear_of_a_song_that_turns_out_to_be_unplayable() {
+        let test = TestLibrary::new();
+        let paths = add_damaged_songs(&test, "a", 1);
+        let before = revision(&test);
+
+        let _pass = started(&test);
+
+        wait_until(|| is_unplayable(&test, &paths[0]), "it was not marked");
+        wait_until(|| revision(&test) > before, "the lists were not told");
+        thread::sleep(A_WHILE);
+        assert_eq!(revision(&test), before + 1);
+    }
+
+    #[test]
+    fn many_songs_that_turn_out_to_be_unplayable_change_the_lists_only_now_and_then() {
+        let test = TestLibrary::new();
+        let paths = add_damaged_songs(&test, "a", 60);
+        let before = revision(&test);
+
+        let start = Instant::now();
+        let pass = started(&test);
+
+        wait_until(
+            || paths.iter().all(|path| is_unplayable(&test, path)),
+            "not every song was marked",
+        );
+        let is_told = || {
+            let state = pass.pass.state();
+            state.running.is_empty() && state.changed_songs.is_empty()
+        };
+        wait_until(
+            || is_told() && revision(&test) > before,
+            "the lists were not told of every song",
+        );
+        let told = revision(&test) - before;
+        let most = 2 + start.elapsed().as_secs() / TELL_PAUSE.as_secs();
+        assert!(told <= most, "the lists were told {told} times");
+    }
+
+    #[test]
+    fn the_lists_hear_of_a_song_later_when_the_writer_has_no_room() {
+        let test = TestLibrary::new();
+        let paths = add_songs(&test, "a", 1);
+        let pass = AnalysisPass::new(&test.library, test.open_database(), test.cache());
+        let song_id = test.song(&paths[0]).unwrap().id;
+        pass.pass.state().changed_songs.push(song_id);
+        let mut runner = Runner::new(Arc::clone(&pass.pass));
+        let before = revision(&test);
+
+        let full = test.fill_writer_queue();
+        runner.tell_the_lists(Instant::now());
+        full.release();
+        runner.tell_the_lists(Instant::now() + TELL_PAUSE);
+
+        assert_eq!(revision(&test), before + 1);
+        assert!(pass.pass.state().changed_songs.is_empty());
+    }
+
+    #[test]
+    fn a_song_that_stays_unplayable_after_an_update_is_read_once_and_the_lists_stay_as_they_are() {
+        let test = TestLibrary::new();
+        let paths = add_damaged_songs(&test, "a", 1);
+        mark_in_another_version(&test);
+        let before = revision(&test);
+        let (reads, count_reads) = counted();
+
+        let pass = started_with(&test, FAST, count_reads);
+
+        wait_until(
+            || !test.song(&paths[0]).unwrap().needs_analysis(),
+            "this version did not look at it",
+        );
+        drop(pass);
+        let (reads_after_a_restart, count_reads) = counted();
+        let _pass = started_with(&test, FAST, count_reads);
+        thread::sleep(A_WHILE);
+        assert!(is_unplayable(&test, &paths[0]));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(reads_after_a_restart.load(Ordering::SeqCst), 0);
+        assert_eq!(revision(&test), before);
+    }
+
+    #[test]
+    fn a_song_that_can_be_played_after_an_update_loses_the_mark_and_the_lists_hear_of_it() {
+        let test = TestLibrary::new();
+        let paths = add_songs(&test, "a", 1);
+        mark_in_another_version(&test);
+        assert!(is_unplayable(&test, &paths[0]));
+        let before = revision(&test);
+
+        let _pass = started(&test);
+
+        wait_until_analysed(&test, &paths);
+        assert!(!is_unplayable(&test, &paths[0]));
+        wait_until(|| revision(&test) > before, "the lists were not told");
+    }
+
+    #[test]
+    fn the_lists_hear_whether_a_song_lost_its_mark_also_when_it_still_counted_as_missing() {
+        for can_be_played in [true, false] {
+            let test = TestLibrary::new();
+            let paths = if can_be_played {
+                add_songs(&test, "a", 1)
+            } else {
+                add_damaged_songs(&test, "a", 1)
+            };
+            mark_in_another_version(&test);
+            // Its drive is back, and no check has seen that yet.
+            test.write(|conn| {
+                conn.execute("UPDATE songs SET missing = 1", [])?;
+                Ok(())
+            });
+            let song = || test.song(&paths[0]).unwrap();
+            let before = revision(&test);
+
+            let pass = started(&test);
+            pass.analyze_next(&song().id);
+
+            wait_until(|| !song().needs_analysis(), "it was not analysed");
+            if can_be_played {
+                wait_until(|| revision(&test) > before, "the lists were not told");
+            }
+            thread::sleep(A_WHILE);
+            assert_eq!(revision(&test), before + u64::from(can_be_played));
+        }
+    }
+
+    #[test]
+    fn an_unplayable_song_keeps_its_mark_while_its_drive_is_away_after_an_update() {
+        let test = TestLibrary::new();
+        let paths = add_damaged_songs(&test, "a", 1);
+        mark_in_another_version(&test);
+        fs::rename(&paths[0], test.path("elsewhere")).unwrap();
+
+        let pass = started(&test);
+
+        wait_until(
+            || pass.pass.state().set_aside.contains(&paths[0]),
+            "the song that is away was not tried",
+        );
+        let song = test.song(&paths[0]).unwrap();
+        assert!(song.is_unplayable() && song.needs_analysis());
     }
 
     #[test]

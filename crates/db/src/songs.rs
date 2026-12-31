@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, folder_entries};
 
+/// The version of the app, which all of its crates share.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// A row of the `songs` table. Timestamps are in milliseconds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
@@ -34,20 +37,36 @@ pub struct Song {
     pub peaks_key: Option<String>,
     pub analyzed_at: Option<i64>,
     /// The song id of the file that the analysis pass could not decode. A file that changed has
-    /// a new id, so it gets another pass.
+    /// a new id, so it gets another pass. `None` again when a pass can decode the file.
     pub analysis_failed_key: Option<String>,
+    /// The version of the app that could not decode it. Another version may read more kinds of
+    /// files, so it gives the song one pass of its own.
+    pub analysis_failed_version: Option<String>,
     /// The song id that the thumbnails of the cover in the cache go by. The analysis pass fills it,
     /// like [`Song::peaks_key`]. `None` when the file has no cover that can be used.
     pub artwork_key: Option<String>,
 }
 
 impl Song {
-    /// The analysis pass has not run on the file as it is now: it has neither analysed it nor
-    /// failed to decode it.
+    /// The analysis pass of this version of the app has not run on the file as it is now: no
+    /// version has analysed it, and this one has not failed to decode it.
     pub fn needs_analysis(&self) -> bool {
         let id = Some(self.id.as_str());
         (self.analyzed_at.is_none() || self.peaks_key.as_deref() != id)
-            && self.analysis_failed_key.as_deref() != id
+            && !(self.is_marked_as_failed()
+                && self.analysis_failed_version.as_deref() == Some(APP_VERSION))
+    }
+
+    /// The analysis pass of some version of the app could not decode the file as it is now. A song
+    /// that is missing keeps this mark for when it is back.
+    pub fn is_marked_as_failed(&self) -> bool {
+        self.analysis_failed_key.as_deref() == Some(self.id.as_str())
+    }
+
+    /// The analysis pass could not decode the file as it is now, so no deck can play it. False
+    /// while the file is missing: then that is all there is to say about it.
+    pub fn is_unplayable(&self) -> bool {
+        !self.missing && self.is_marked_as_failed()
     }
 }
 
@@ -156,7 +175,8 @@ pub fn set_analysis(
              duration_sec = :duration_sec,
              peaks_key = id, loudness_lufs = :loudness_lufs, true_peak_dbtp = :true_peak_dbtp,
              cue_in_ms = :cue_in_ms, cue_out_ms = :cue_out_ms,
-             artwork_key = CASE WHEN :has_cover_art THEN id END, analyzed_at = :analyzed_at
+             artwork_key = CASE WHEN :has_cover_art THEN id END, analyzed_at = :analyzed_at,
+             analysis_failed_key = NULL, analysis_failed_version = NULL
          WHERE id = :id",
         named_params! {
             ":id": id,
@@ -195,12 +215,12 @@ pub fn get_analysis(conn: &Connection, id: &str) -> Result<Option<SongAnalysis>,
         .optional()?)
 }
 
-/// Records that the file of the song with this id can't be decoded. Returns false when no song
-/// has the id any more, because its file changed after the pass started.
+/// Records that this version of the app can't decode the file of the song with this id. Returns
+/// false when no song has the id any more, because its file changed after the pass started.
 pub fn set_analysis_failed(conn: &Connection, id: &str) -> Result<bool, Error> {
     let updated = conn.execute(
-        "UPDATE songs SET analysis_failed_key = id WHERE id = ?1",
-        [id],
+        "UPDATE songs SET analysis_failed_key = id, analysis_failed_version = ?2 WHERE id = ?1",
+        [id, APP_VERSION],
     )?;
     Ok(updated > 0)
 }
@@ -267,11 +287,14 @@ pub fn library_to_analyze(
             "SELECT songs.* FROM songs
              WHERE path > ?1 AND NOT missing
                  AND (analyzed_at IS NULL OR peaks_key IS NOT id)
-                 AND analysis_failed_key IS NOT id
+                 AND (analysis_failed_key IS NOT id OR analysis_failed_version IS NOT ?3)
                  AND {IN_LIBRARY}
              ORDER BY path LIMIT ?2"
         ))?
-        .query_map(rusqlite::params![after.unwrap_or(""), limit], from_row)?
+        .query_map(
+            rusqlite::params![after.unwrap_or(""), limit, APP_VERSION],
+            from_row,
+        )?
         .collect::<Result<_, _>>()?)
 }
 
@@ -462,6 +485,7 @@ pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
         peaks_key: row.get("peaks_key")?,
         analyzed_at: row.get("analyzed_at")?,
         analysis_failed_key: row.get("analysis_failed_key")?,
+        analysis_failed_version: row.get("analysis_failed_version")?,
         artwork_key: row.get("artwork_key")?,
     })
 }
@@ -494,6 +518,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            analysis_failed_version: None,
             artwork_key: None,
         }
     }
@@ -688,6 +713,7 @@ mod tests {
             &[
                 "/m/changed.mp3",
                 "/m/done.mp3",
+                "/m/failed-before-the-update.mp3",
                 "/m/failed.mp3",
                 "/m/forgotten.mp3",
                 "/m/missing.mp3",
@@ -702,13 +728,17 @@ mod tests {
         set_file(&conn, &id("changed"), &song("/m/changed.mp3", 1, 2)).unwrap();
         forget_cached(&conn, &id("forgotten")).unwrap();
         set_analysis_failed(&conn, &id("failed")).unwrap();
+        fail_in_another_version(&conn, &id("failed-before-the-update"));
         set_missing(&conn, &id("missing"), true).unwrap();
         folder_entries::remove_songs(&conn, &[id("removed")]).unwrap();
 
         let first = library_to_analyze(&conn, None, 2).unwrap();
         let second = library_to_analyze(&conn, Some("/m/forgotten.mp3"), 2).unwrap();
 
-        assert_eq!(paths(&first), ["/m/changed.mp3", "/m/forgotten.mp3"]);
+        assert_eq!(
+            paths(&first),
+            ["/m/changed.mp3", "/m/failed-before-the-update.mp3"]
+        );
         assert_eq!(paths(&second), ["/m/new.mp3"]);
         let needing: Vec<Song> = library_after(&conn, None, 100)
             .unwrap()
@@ -1150,11 +1180,12 @@ mod tests {
         let new = song("/music/a.mp3", 1024, 1);
         let failed = Song {
             analysis_failed_key: Some(new.id.clone()),
+            analysis_failed_version: Some(APP_VERSION.to_owned()),
             ..new.clone()
         };
         let failed_before_a_change = Song {
             analysis_failed_key: Some(song_id("/music/a.mp3", 1024, 0)),
-            ..new
+            ..failed.clone()
         };
 
         assert!(!failed.needs_analysis());
@@ -1194,6 +1225,71 @@ mod tests {
         upsert(&conn, &original).unwrap();
 
         assert!(!get(&conn, &original.id).unwrap().unwrap().needs_analysis());
+    }
+
+    /// As if the version of the app before this one found out that it can't decode the song.
+    fn fail_in_another_version(conn: &Connection, id: &str) {
+        set_analysis_failed(conn, id).unwrap();
+        conn.execute(
+            "UPDATE songs SET analysis_failed_version = '0.0.0' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_song_that_failed_to_decode_is_analysed_once_more_by_another_version_of_the_app() {
+        let (_dir, conn) = test_db();
+        let song = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &song).unwrap();
+        let stored = || get(&conn, &song.id).unwrap().unwrap();
+
+        fail_in_another_version(&conn, &song.id);
+
+        // It keeps the mark until this version knows better.
+        assert!(stored().needs_analysis() && stored().is_unplayable());
+        set_analysis_failed(&conn, &song.id).unwrap();
+        assert!(!stored().needs_analysis() && stored().is_unplayable());
+
+        fail_in_another_version(&conn, &song.id);
+        set_analysis(&conn, &song.id, &ANALYSIS, 5_000).unwrap();
+        assert!(!stored().needs_analysis() && !stored().is_unplayable());
+    }
+
+    #[test]
+    fn a_song_is_unplayable_once_its_file_failed_to_decode_and_until_the_file_changes() {
+        for change in CHANGES {
+            let (_dir, conn) = test_db();
+            let damaged = song("/music/a.mp3", 1024, 1);
+            let repaired = song("/music/a.mp3", 1024, 2);
+            let is_unplayable =
+                |song: &Song| get(&conn, &song.id).unwrap().unwrap().is_unplayable();
+            upsert(&conn, &damaged).unwrap();
+            assert!(!is_unplayable(&damaged), "it was not analysed yet");
+
+            set_analysis_failed(&conn, &damaged.id).unwrap();
+            assert!(is_unplayable(&damaged));
+
+            change(&conn, &damaged, &repaired).unwrap();
+            assert!(!is_unplayable(&repaired), "nobody looked at the new file");
+            set_analysis_failed(&conn, &repaired.id).unwrap();
+            assert!(is_unplayable(&repaired), "the new file is damaged too");
+        }
+    }
+
+    #[test]
+    fn a_missing_song_is_not_unplayable_until_its_file_is_back() {
+        let (_dir, conn) = test_db();
+        let song = song("/music/a.mp3", 1024, 1);
+        upsert(&conn, &song).unwrap();
+        set_analysis_failed(&conn, &song.id).unwrap();
+
+        for missing in [true, false] {
+            set_missing(&conn, &song.id, missing).unwrap();
+
+            let stored = get(&conn, &song.id).unwrap().unwrap();
+            assert_eq!(stored.is_unplayable(), !missing);
+        }
     }
 
     #[test]

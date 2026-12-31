@@ -1777,6 +1777,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            analysis_failed_version: None,
             artwork_key: None,
         };
         songs::upsert(&conn, &original).unwrap();

@@ -3961,6 +3961,78 @@ describe('Library in the compact view', () => {
 		});
 	});
 
+	describe("songs that can't be played", () => {
+		const CANT_PLAY = "Streamline can't play this file.";
+		const MISSING = "This file can't be found or read.";
+		const iconIn = (songRow: HTMLElement) => songRow.querySelector('[role="img"] svg')!.innerHTML;
+
+		it.each([false, true])(
+			'greys the song out with an icon of its own and its explanation, compact: %s',
+			async (compact) => {
+				const damaged = item(0, { title: 'Damaged', artist: 'Someone', unplayable: true });
+				const gone = item(1, { title: 'Gone', missing: true });
+				renderLibrary({ compact, total: 3, first: [damaged, gone, soWhat] });
+
+				const songRow = await row(/Damaged/);
+
+				const icon = within(songRow).getByRole('img');
+				expect(icon).toHaveAccessibleName(CANT_PLAY);
+				expect(icon).toHaveAttribute('title', CANT_PLAY);
+				expect(songRow).toHaveAccessibleName(expect.stringContaining(CANT_PLAY));
+				expect(songRow).toHaveAttribute('title', `${CANT_PLAY}\n/music/0.mp3`);
+				expect(songRow.querySelector('.opacity-50')).toHaveTextContent('Damaged');
+				expect(iconIn(songRow)).not.toBe(iconIn(await row(/Gone/)));
+				expect(within(await row(/So What/)).queryByRole('img')).not.toBeInTheDocument();
+			}
+		);
+
+		it('shows only that the file is missing when it is that too', async () => {
+			renderLibrary({ first: [item(0, { title: 'Gone', missing: true, unplayable: true })] });
+
+			const icon = within(await row(/Gone/)).getByRole('img');
+
+			expect(icon).toHaveAccessibleName(MISSING);
+		});
+
+		it('draws the icon again each time that the state of a song changes in its row', async () => {
+			const view = renderLibrary({ first: [help, soWhat] });
+			const button = await row(/Help!/);
+			const states: [Partial<LibraryItem>, string | undefined][] = [
+				[{ unplayable: true }, 'file-circle-xmark'],
+				[{ missing: true }, 'circle-exclamation'],
+				[{ unplayable: true }, 'file-circle-xmark'],
+				[{}, undefined],
+				[{ missing: true }, 'circle-exclamation'],
+				[{}, undefined]
+			];
+
+			for (const [index, [state, icon]] of states.entries()) {
+				vi.mocked(view.host.page).mockResolvedValue(pageAt(0, 2, [{ ...help, ...state }, soWhat]));
+				await refreshList(view, index + 2);
+
+				expect(await row(/Help!/), 'the row stays').toBe(button);
+				expect(button.querySelector<SVGElement>('[role="img"] svg')?.dataset.icon).toBe(icon);
+			}
+		});
+
+		it('has the same menu as any other song, and still goes to the deck on a double click', async () => {
+			const { host } = renderLibrary({
+				first: [help, item(1, { title: 'Damaged', unplayable: true })]
+			});
+			const menuOf = async (title: RegExp) => {
+				await fireEvent.contextMenu(await row(title));
+				const entries = screen.getAllByRole('menuitem').map((entry) => entry.textContent!.trim());
+				await fireEvent.keyDown(screen.getAllByRole('menuitem')[0], { key: 'Escape' });
+				return entries;
+			};
+			expect(await menuOf(/Damaged/)).toEqual(await menuOf(/Help!/));
+
+			await fireEvent.dblClick(await row(/Damaged/));
+
+			expect(host.loadSong).toHaveBeenCalledExactlyOnceWith('song-1');
+		});
+	});
+
 	describe('missing songs', () => {
 		it('greys a missing song out with the error icon and its explanation, in a row that stays 24 px', async () => {
 			renderLibrary({

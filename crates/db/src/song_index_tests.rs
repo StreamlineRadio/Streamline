@@ -109,6 +109,7 @@ fn song(path: &str, file_mtime: i64, title: Option<&str>) -> Song {
         peaks_key: None,
         analyzed_at: None,
         analysis_failed_key: None,
+        analysis_failed_version: None,
         artwork_key: None,
     }
 }

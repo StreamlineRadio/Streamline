@@ -6,6 +6,7 @@
 		faCircleExclamation,
 		faEllipsisVertical,
 		faFileCirclePlus,
+		faFileCircleXmark,
 		faFolderPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
@@ -619,7 +620,19 @@
 		});
 	}
 
-	const missingTitle = (item: LibraryItem) => `${m.library_missing()}\n${item.path}`;
+	/**
+	 * The mark lies over the end of the texts: its margin takes back its own width and the gap before
+	 * it, so nothing in the row moves when it comes or goes. A long text fades out before the mark.
+	 */
+	const MARK = 'relative -ml-7 flex w-5 shrink-0 justify-end text-danger-400';
+	const UNDER_MARK = 'mask-r-from-[calc(100%-2rem)] mask-r-to-[calc(100%-1.25rem)]';
+
+	/** What is wrong with the file of a song. */
+	function markOf(item: LibraryItem) {
+		if (item.missing) return { icon: faCircleExclamation, text: m.library_missing() };
+		if (item.unplayable) return { icon: faFileCircleXmark, text: m.library_unplayable() };
+		return undefined;
+	}
 
 	/** The entries of the rows from `first` to `last`, if the pages that are there hold all of them. */
 	function knownEntryIds(first: number, last: number): number[] | undefined {
@@ -1118,10 +1131,11 @@
 						aria-posinset={index + 1}
 					>
 						{#if item}
+							{@const mark = markOf(item)}
 							{@const dimmed =
-								item.missing || (drags.dragging !== undefined && selection.has(item.entryId))}
+								mark !== undefined || (drags.dragging !== undefined && selection.has(item.entryId))}
 							<SongRow
-								title={item.missing ? missingTitle(item) : item.path}
+								title={mark ? `${mark.text}\n${item.path}` : item.path}
 								selected={selection.has(item.entryId)}
 								{inFocus}
 								onactivate={() => load(item)}
@@ -1132,7 +1146,8 @@
 									class={[
 										'flex min-w-0 flex-1',
 										compact ? 'items-baseline gap-2' : 'flex-col',
-										dimmed && 'opacity-50'
+										dimmed && 'opacity-50',
+										mark && UNDER_MARK
 									]}
 								>
 									<span class="truncate text-sm">
@@ -1152,14 +1167,12 @@
 										</span>
 									{/if}
 								</span>
-								{#if item.missing}
-									<span
-										role="img"
-										aria-label={m.library_missing()}
-										title={m.library_missing()}
-										class="shrink-0 text-danger-400"
-									>
-										<FontAwesomeIcon icon={faCircleExclamation} />
+								{#if mark}
+									<span role="img" aria-label={mark.text} title={mark.text} class={MARK}>
+										<!-- svelte-fontawesome reads `icon` once, so a new icon needs a new component. -->
+										{#key mark.icon}
+											<FontAwesomeIcon icon={mark.icon} />
+										{/key}
 									</span>
 								{/if}
 								{#if item.durationSec != null}

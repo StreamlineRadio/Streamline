@@ -169,7 +169,8 @@ pub mod library {
     #[non_exhaustive]
     pub enum Event {
         /// Songs came into these lists, left them or got another place, or a song in them changed, such
-        /// as one whose file is missing now. It comes after its `revision` is in the state.
+        /// as one whose file is missing now or turned out to be unplayable. It comes after its
+        /// `revision` is in the state.
         ListsChanged(ListsChanged),
     }
 

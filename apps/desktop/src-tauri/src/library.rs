@@ -253,6 +253,8 @@ pub struct LibraryItem {
     path: String,
     /// The last check of the file could not open it.
     missing: bool,
+    /// The analysis could not decode the file, so no deck can play it. False when it is missing.
+    unplayable: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -1163,6 +1165,7 @@ impl From<Item> for LibraryItem {
         Self {
             entry_id: LibraryId(item.entry_id),
             title: title_of(&song),
+            unplayable: song.is_unplayable(),
             song_id: song.id,
             artist: song.artist,
             album: song.album,
@@ -1369,7 +1372,7 @@ mod tests {
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_db::folders::ALL_MEDIA;
-    use streamline_db::pending_imports;
+    use streamline_db::{pending_imports, songs};
     use streamline_library::ReadGate;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -2125,6 +2128,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            analysis_failed_version: None,
             artwork_key: None,
         }
     }
@@ -3114,6 +3118,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            analysis_failed_version: None,
             artwork_key: None,
         };
 
@@ -3126,6 +3131,31 @@ mod tests {
         assert_eq!(item.title, "a.mp3");
         assert_eq!(item.entry_id, LibraryId(7));
         assert!(item.missing);
+    }
+
+    #[test]
+    fn an_item_shows_that_its_file_cannot_be_played_until_it_is_missing() {
+        let app = TestApp::new();
+        let all = library_of(&app, &["damaged", "new"]);
+        let song_id = song_id_of(&all, "damaged").as_str().unwrap().to_owned();
+        let mark = |missing: bool| {
+            let song_id = song_id.clone();
+            let written = app.writer.write(move |conn| {
+                songs::set_analysis_failed(conn, &song_id)?;
+                songs::set_missing(conn, &song_id, missing).map(drop)
+            });
+            written.unwrap().blocking_recv().unwrap().unwrap();
+            let page = app.page("", 0);
+            let marks = |title: &str| {
+                let item = item_of(&page, title);
+                (item["missing"].clone(), item["unplayable"].clone())
+            };
+            [marks("damaged"), marks("new")]
+        };
+
+        let plays = (json!(false), json!(false));
+        assert_eq!(mark(false), [(json!(false), json!(true)), plays.clone()]);
+        assert_eq!(mark(true), [(json!(true), json!(false)), plays]);
     }
 
     /// Whether each item of the page has a file that the last check could open, by title.

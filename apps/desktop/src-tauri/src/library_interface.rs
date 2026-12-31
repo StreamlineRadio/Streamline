@@ -165,6 +165,7 @@ struct SongValue {
     duration: Option<f64>,
     path: String,
     missing: bool,
+    unplayable: bool,
 }
 
 impl From<Song> for SongValue {
@@ -172,6 +173,7 @@ impl From<Song> for SongValue {
         let tag = |text: String| cut(&text, MAX_TAG_CHARS);
         Self {
             title: tag(title_of(&song)),
+            unplayable: song.is_unplayable(),
             id: song.id,
             artist: song.artist.map(tag),
             album: song.album.map(tag),
@@ -1099,6 +1101,7 @@ mod tests {
             peaks_key: None,
             analyzed_at: None,
             analysis_failed_key: None,
+            analysis_failed_version: None,
             artwork_key: None,
         }
     }
@@ -1244,6 +1247,40 @@ mod tests {
         assert_eq!(found, json!([song, null, song, null, null, null]));
         // The window of a plugin gets the same as its logic.
         assert_eq!(shop.window("findSongs", songs), Ok(found));
+    }
+
+    #[test]
+    fn a_plugin_hears_which_songs_cannot_be_played_in_a_list_a_search_and_a_lookup() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["New", "Damaged", "Damaged and gone"].map(str::to_owned));
+        let [_, damaged, gone] = <[String; 3]>::try_from(song_ids.clone()).unwrap();
+        shop.write(move |conn| {
+            songs::set_analysis_failed(conn, &damaged)?;
+            songs::set_analysis_failed(conn, &gone)?;
+            songs::set_missing(conn, &gone, true).map(drop)
+        });
+        let marks = |song: &Value| {
+            let (missing, unplayable) = (&song["missing"], &song["unplayable"]);
+            (missing.as_bool().unwrap(), unplayable.as_bool().unwrap())
+        };
+
+        let all = shop.logic("readList", query(ALL_MEDIA, "", 0)).unwrap();
+        let found = shop.window("readList", query(ALL_MEDIA, "damaged", 0));
+        let song_refs: Vec<Value> = song_ids.iter().map(|id| json!({"id": id})).collect();
+        let looked_up = shop
+            .logic("findSongs", json!({"songs": song_refs}))
+            .unwrap();
+
+        let in_page = |page: &Value| -> Vec<(bool, bool)> {
+            let entries = page["entries"].as_array().unwrap().iter();
+            entries.map(|entry| marks(&entry["song"])).collect()
+        };
+        // As they are in the list: a new song, a damaged one, and one that is only missing.
+        let expected = [(false, false), (false, true), (true, false)];
+        assert_eq!(in_page(&all), expected);
+        assert_eq!(in_page(&found.unwrap()), expected[1..]);
+        let looked_up: Vec<_> = looked_up.as_array().unwrap().iter().map(marks).collect();
+        assert_eq!(looked_up, expected);
     }
 
     #[test]

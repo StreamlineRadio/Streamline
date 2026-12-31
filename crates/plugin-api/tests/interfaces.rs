@@ -168,8 +168,8 @@ fn the_library_has_these_commands_with_these_types() {
     assert_commands(LIBRARY_WIT, &interfaces::library(), commands);
 }
 
-/// A new field goes at the end and is an `option`, and `song-ref` can get new cases. The rest stays
-/// as it is here, because plugins are built for it.
+/// A new field goes at the end, is an `option` and is in `CAME_LATER` of `wit_types.rs`, and
+/// `song-ref` can get new cases. The rest stays as it is here, because plugins are built for it.
 #[test]
 fn the_values_of_the_library_have_these_types() {
     let expected = BTreeMap::from([
@@ -183,6 +183,7 @@ fn the_values_of_the_library_have_these_types() {
                 "duration: option<f64>,",
                 "path: string,",
                 "missing: bool,",
+                "unplayable: option<bool>,",
             ],
         ),
         ("record entry", vec!["id: u64,", "song: song,"]),

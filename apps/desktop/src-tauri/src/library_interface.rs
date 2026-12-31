@@ -568,7 +568,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::decks::tests::Rig;
+    use crate::decks::tests::{Rig, read_with_the_sdk};
 
     const LIBRARIAN: &str = "test:librarian@1";
     /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sdk_reads_what_the_library_shows_and_sends() {
+    fn the_sdk_has_the_types_of_what_the_library_shows_and_sends() {
         let shop = Shop::new();
         shop.logic("follow", Value::Null).unwrap();
         let pop = shop.library.create_folder(None, "Pop").unwrap();
@@ -1095,10 +1095,13 @@ mod tests {
         let song_ids = shop.seed(["Intro".to_owned()]);
         shop.library.add_entries(&loud, 0, &song_ids).unwrap();
 
-        let shown = shop.wait_until_shown("the folders", |library| {
+        let mut shown = shop.wait_until_shown("the folders", |library| {
             library["folders"][0]["children"][0].is_object()
         });
-        let shown: library::State = serde_json::from_value(Value::Object(shown)).unwrap();
+        for name in ["undoSortFolderId", "undoFolders", "undoSongs"] {
+            shown.remove(name).expect("it is for the app itself");
+        }
+        let shown: library::State = read_with_the_sdk(Value::Object(shown));
         assert_eq!(shown.folders[0].name, "Pop");
         assert_eq!(shown.folders[0].children[0].id, loud);
         assert!(shown.revision > 0);
@@ -1113,11 +1116,10 @@ mod tests {
             name: name.to_owned(),
             payload: payload.to_owned(),
         };
-        assert!(matches!(
-            library::Event::read(&event),
-            Some(library::Event::ListsChanged { folder_ids: Some(folder_ids), .. })
-                if folder_ids == [loud]
-        ));
+        let changed: library::ListsChanged = read_with_the_sdk(event.read().unwrap());
+        assert_eq!(changed.folder_ids, Some(vec![loud]));
+        let changed = library::Event::ListsChanged(changed);
+        assert_eq!(library::Event::read(&event), Some(changed));
     }
 
     #[test]
@@ -1185,9 +1187,7 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), MAX_ADDS, "{ids:?}");
         assert!(!ids.contains(&first), "{ids:?}");
-        // As a plugin with the SDK reads it.
-        let imports: Vec<library::Import> =
-            serde_json::from_value(state["imports"].clone()).unwrap();
+        let imports: Vec<library::Import> = read_with_the_sdk(state["imports"].clone());
         assert!(imports.iter().all(|import| import.state == "waiting"));
         assert!(add(PLUGIN).is_ok());
         drop(release);

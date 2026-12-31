@@ -2,7 +2,8 @@
 //! `interface commands`, and the state and the events in `interface state`, as in the description
 //! that a plugin brings with an interface of its own.
 //!
-//! The types of the SDK for JavaScript are made of them here.
+//! The types of the SDK for JavaScript are made of them here, and those of the state and the events
+//! in the SDK for Rust. That one has the commands from wit-bindgen.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
@@ -14,6 +15,11 @@ use wit_parser::{Docs, Field, Function, Interface, PackageId, Resolve, Type, Typ
 const TYPESCRIPT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../sdk/js/components/src/interfaces.ts"
+);
+
+const RUST_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../sdk/rust/src/interfaces.rs"
 );
 
 const WIT_FILES: [(&str, &str); 4] = [
@@ -81,6 +87,45 @@ impl Described {
             None => &[],
             Some(_) => panic!("the events of {} are no variant", self.name),
         }
+    }
+
+    /// What the names of WIT that have a hyphen are called in another language: those of types, and
+    /// those of commands, parameters, fields and cases.
+    fn names(
+        &self,
+        type_name: impl Fn(&str) -> String,
+        member_name: impl Fn(&str) -> String,
+    ) -> BTreeMap<String, String> {
+        // The names of types first: an event can have the same name as the type of its payload.
+        let mut names = BTreeMap::new();
+        let mut members: Vec<&str> = Vec::new();
+        for (_, ty) in &self.wit.types {
+            names.extend(ty.name.iter().map(|it| (it.clone(), type_name(it))));
+            match &ty.kind {
+                TypeDefKind::Record(it) => members.extend(it.fields.iter().map(|it| &*it.name)),
+                TypeDefKind::Variant(it) => members.extend(it.cases.iter().map(|it| &*it.name)),
+                _ => {}
+            }
+        }
+        for command in self.commands() {
+            members.push(&command.name);
+            members.extend(command.params.iter().map(|it| &*it.name));
+        }
+        names.extend(
+            members
+                .into_iter()
+                .map(|it| (it.to_owned(), member_name(it))),
+        );
+        names.retain(|in_wit, _| in_wit.contains('-'));
+        names
+    }
+
+    /// The types of an interface besides the state and the events themselves.
+    fn own_types<'a>(&self, interface: &'a Interface) -> impl Iterator<Item = TypeId> + use<'a> {
+        let types = interface.types.iter();
+        types
+            .filter(|(name, _)| !["fields", "live-fields", "events"].contains(&&***name))
+            .map(|(_, ty)| *ty)
     }
 
     /// Every type in what the app sends: the answers, the state and the events.
@@ -154,15 +199,45 @@ fn capitalized(word: &str) -> String {
     word[..1].to_uppercase() + &word[1..]
 }
 
-/// Fields that no WIT file can have, by the type in TypeScript that they are in.
-const NOT_IN_WIT: [(&str, &str); 1] = [(
-    "LibraryFolder",
-    "\t/** The folders in it, in the order of the user. */\n\tchildren: LibraryFolder[];\n",
+fn pascal_case(name: &str) -> String {
+    name.split('-').map(capitalized).collect()
+}
+
+/// Fields that no WIT file can have, because they are a list of the record that they are in: the
+/// interface, the record, the field and its documentation.
+const LISTS_OF_ITSELF: [(&str, &str, &str, &str); 1] = [(
+    interfaces::LIBRARY,
+    "folder",
+    "children",
+    "The folders in it, in the order of the user.",
 )];
+
+/// The name and the documentation of those fields in one record.
+fn lists_of_itself(
+    interface: &str,
+    record: &str,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let all = LISTS_OF_ITSELF.into_iter();
+    all.filter(move |it| (it.0, it.1) == (interface, record))
+        .map(|(_, _, field, docs)| (field, docs))
+}
 
 /// What the documentation of a field says when it is only for the app itself. A plugin does get the
 /// field, but it is no part of what the interface promises, so the types leave it out.
 const FOR_THE_APP_ITSELF: &str = "For the app itself.";
+
+fn is_for_the_app_itself(field: &Field) -> bool {
+    let docs = field.docs.contents.as_deref().unwrap_or_default();
+    docs.trim() == FOR_THE_APP_ITSELF
+}
+
+/// The text of the documentation, with the names of another language in it.
+fn documentation(docs: &Docs, names: &BTreeMap<String, String>) -> Option<String> {
+    let text = docs.contents.as_ref()?.trim().to_owned();
+    Some(names.iter().fold(text, |text, (in_wit, name)| {
+        text.replace(&format!("`{in_wit}`"), &format!("`{name}`"))
+    }))
+}
 
 /// The TypeScript of one interface of the app, with the names and the values as they are in JSON.
 struct TypeScript<'a> {
@@ -178,31 +253,16 @@ struct TypeScript<'a> {
 impl<'a> TypeScript<'a> {
     fn new(described: &'a Described) -> Self {
         let package = &described.wit.packages[described.package].name;
+        let prefix = pascal_case(&package.name);
+        let type_name = |name: &str| format!("{prefix}{}", pascal_case(name));
         let mut typescript = TypeScript {
             described,
-            prefix: pascal_case(&package.name),
-            names: BTreeMap::new(),
+            names: described.names(type_name, camel_case),
+            prefix,
             given: HashSet::new(),
         };
-        // The names of types first: an event can have the same name as the type of its payload.
-        for (_, ty) in &described.wit.types {
-            if let Some(name) = &ty.name {
-                typescript.name(name, typescript.type_name(name));
-            }
-        }
-        for (_, ty) in &described.wit.types {
-            match &ty.kind {
-                TypeDefKind::Record(record) => typescript.members(&record.fields, |it| &it.name),
-                TypeDefKind::Variant(variant) => typescript.members(&variant.cases, |it| &it.name),
-                _ => {}
-            }
-        }
-        for command in described.commands() {
-            typescript.name(&command.name, camel_case(&command.name));
-            typescript.members(&command.params, |it| &it.name);
-            for parameter in &command.params {
-                described.look_into(parameter.ty, &mut typescript.given);
-            }
+        for parameter in described.commands().flat_map(|it| &it.params) {
+            described.look_into(parameter.ty, &mut typescript.given);
         }
         typescript.refuse_records_that_go_both_ways();
         typescript
@@ -223,18 +283,6 @@ impl<'a> TypeScript<'a> {
                     self.described.name
                 );
             }
-        }
-    }
-
-    fn members<T>(&mut self, members: &[T], name: impl Fn(&T) -> &str) {
-        for member in members {
-            self.name(name(member), camel_case(name(member)));
-        }
-    }
-
-    fn name(&mut self, in_wit: &str, name: String) {
-        if in_wit.contains('-') {
-            self.names.insert(in_wit.to_owned(), name);
         }
     }
 
@@ -286,13 +334,9 @@ impl<'a> TypeScript<'a> {
     }
 
     fn docs(&self, docs: &Docs, indent: &str) -> String {
-        let Some(text) = &docs.contents else {
+        let Some(text) = documentation(docs, &self.names) else {
             return String::new();
         };
-        let mut text = text.trim().to_owned();
-        for (in_wit, name) in &self.names {
-            text = text.replace(&format!("`{in_wit}`"), &format!("`{name}`"));
-        }
         if !text.contains('\n') {
             return format!("{indent}/** {text} */\n");
         }
@@ -334,13 +378,14 @@ impl<'a> TypeScript<'a> {
 
     fn definition(&self, id: TypeId) -> Option<String> {
         let ty = &self.described.wit.types[id];
-        let name = self.type_name(ty.name.as_ref()?);
+        let in_wit = ty.name.as_ref()?;
+        let name = self.type_name(in_wit);
         let docs = self.docs(&ty.docs, "");
         match &ty.kind {
             TypeDefKind::Record(record) => {
                 let mut fields = self.fields(&record.fields, self.given.contains(&id));
-                for (_, missing) in NOT_IN_WIT.iter().filter(|(ty, _)| *ty == name) {
-                    fields += missing;
+                for (field, docs) in lists_of_itself(self.described.name, in_wit) {
+                    write!(fields, "\t/** {docs} */\n\t{field}: {name}[];\n").unwrap();
                 }
                 Some(format!("{docs}export interface {name} {{\n{fields}}}\n"))
             }
@@ -392,10 +437,9 @@ impl<'a> TypeScript<'a> {
         }
         let package = &self.described.wit.packages[self.described.package];
         for interface in package.interfaces.values() {
-            let types = self.described.wit.interfaces[*interface].types.iter();
-            let own =
-                types.filter(|(name, _)| !["fields", "live-fields", "events"].contains(&&***name));
-            definitions.extend(own.filter_map(|(_, ty)| self.definition(*ty)));
+            let interface = &self.described.wit.interfaces[*interface];
+            let own = self.described.own_types(interface);
+            definitions.extend(own.filter_map(|ty| self.definition(ty)));
         }
         definitions
     }
@@ -413,18 +457,174 @@ impl<'a> TypeScript<'a> {
     }
 }
 
-fn is_for_the_app_itself(field: &Field) -> bool {
-    let docs = field.docs.contents.as_deref().unwrap_or_default();
-    docs.trim() == FOR_THE_APP_ITSELF
+/// Interfaces that a plugin shows something under itself. It fills in the types for that, so they
+/// are not `non_exhaustive`.
+const SHOWN_BY_PLUGINS: [&str; 1] = [interfaces::NOW_PLAYING_SOURCE];
+
+/// What no field can be called in Rust.
+const WORDS_OF_RUST: &str = "\
+    abstract as async await become box break const continue crate do dyn else enum extern false final \
+    fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static \
+    struct super trait true try type typeof unsafe unsized use virtual where while yield";
+
+/// The Rust of the state and the events of one interface of the app, with the names of the
+/// TypeScript. What is the prefix there is the module here, such as `deck::Song` for `DeckSong`.
+struct Rust<'a> {
+    described: &'a Described,
+    /// What the names of WIT that have a hyphen are called here.
+    names: BTreeMap<String, String>,
 }
 
-fn pascal_case(name: &str) -> String {
-    name.split('-').map(capitalized).collect()
+impl<'a> Rust<'a> {
+    fn new(described: &'a Described) -> Self {
+        Rust {
+            described,
+            names: described.names(pascal_case, snake_case),
+        }
+    }
+
+    fn ty(&self, ty: Type) -> String {
+        let ty = match ty {
+            Type::Bool => return "bool".to_owned(),
+            Type::U32 => return "u32".to_owned(),
+            Type::U64 => return "u64".to_owned(),
+            Type::F64 => return "f64".to_owned(),
+            Type::String => return "String".to_owned(),
+            Type::Id(ty) => &self.described.wit.types[ty],
+            ty => panic!("there is no Rust for {ty:?} yet"),
+        };
+        match &ty.kind {
+            TypeDefKind::Record(_) => pascal_case(ty.name.as_ref().unwrap()),
+            TypeDefKind::Option(ty) => format!("Option<{}>", self.ty(*ty)),
+            TypeDefKind::List(ty) => format!("Vec<{}>", self.ty(*ty)),
+            TypeDefKind::Tuple(tuple) => {
+                let types: Vec<_> = tuple.types.iter().map(|ty| self.ty(*ty)).collect();
+                format!("({})", types.join(", "))
+            }
+            kind => panic!("there is no Rust for a {} yet", kind.as_str()),
+        }
+    }
+
+    fn docs(&self, docs: &Docs) -> String {
+        let text = documentation(docs, &self.names).unwrap_or_default();
+        text.lines().map(doc_line).collect()
+    }
+
+    fn fields(&self, fields: &[Field]) -> String {
+        let promised = fields.iter().filter(|it| !is_for_the_app_itself(it));
+        let fields = promised.map(|field| {
+            let (docs, name) = (self.docs(&field.docs), snake_case(&field.name));
+            assert!(
+                !WORDS_OF_RUST.split(' ').any(|word| word == name),
+                "`{name}` of {} is a word of Rust, so call the field something else in WIT",
+                self.described.name
+            );
+            format!("{docs}pub {name}: {},\n", self.ty(field.ty))
+        });
+        fields.collect()
+    }
+
+    /// A field that isn't there has its default, so a plugin also reads what an app shows that is
+    /// older than its SDK.
+    fn structure(&self, docs: &str, name: &str, fields: &str) -> String {
+        let non_exhaustive = if SHOWN_BY_PLUGINS.contains(&self.described.name) {
+            ""
+        } else {
+            "#[non_exhaustive]\n"
+        };
+        format!(
+            "{docs}#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]\n\
+             #[serde(rename_all = \"camelCase\", default)]\n\
+             {non_exhaustive}pub struct {name} {{\n{}}}\n",
+            indented(fields)
+        )
+    }
+
+    fn events(&self) -> String {
+        let events = self.described.events().iter().map(|event| {
+            let payload = event.ty.map(|ty| format!("({})", self.ty(ty)));
+            let (docs, name) = (self.docs(&event.docs), pascal_case(&event.name));
+            format!("{docs}{name}{},\n", payload.unwrap_or_default())
+        });
+        format!(
+            "/// The events, each with its payload. A later Streamline can have more.\n\
+             #[derive(Debug, Clone, PartialEq, Deserialize)]\n\
+             #[serde(tag = \"name\", content = \"payload\", rename_all = \"camelCase\")]\n\
+             #[non_exhaustive]\n\
+             pub enum Event {{\n{}}}\n\n{READ_EVENT}",
+            indented(&events.collect::<String>())
+        )
+    }
+
+    /// The module with everything of this interface.
+    fn module(&self) -> String {
+        let state = self.described.part("state").expect("it shows something");
+        let mut docs = self.docs(&state.docs);
+        if !docs.is_empty() {
+            docs += "///\n";
+        }
+        docs += "/// A field that isn't there is `None`, `false`, 0 or empty.\n";
+        let fields = ["fields", "live-fields"].map(|it| self.described.fields(it));
+        let mut definitions = vec![self.structure(&docs, "State", &self.fields(&fields.concat()))];
+        if !self.described.events().is_empty() {
+            definitions.push(self.events());
+        }
+        for ty in self.described.own_types(state) {
+            let ty = &self.described.wit.types[ty];
+            let (Some(in_wit), TypeDefKind::Record(record)) = (&ty.name, &ty.kind) else {
+                panic!("there is only Rust for records yet");
+            };
+            let name = pascal_case(in_wit);
+            let mut fields = self.fields(&record.fields);
+            for (field, docs) in lists_of_itself(self.described.name, in_wit) {
+                write!(fields, "/// {docs}\npub {field}: Vec<{name}>,\n").unwrap();
+            }
+            definitions.push(self.structure(&self.docs(&ty.docs), &name, &fields));
+        }
+        let interface = self.described.name;
+        let package = &self.described.wit.packages[self.described.package].name;
+        let content = format!(
+            "use serde::{{Deserialize, Serialize}};\n\n\
+             pub const INTERFACE: &str = {interface:?};\n\n{}",
+            definitions.join("\n")
+        );
+        let name = snake_case(&package.name);
+        format!("pub mod {name} {{\n{}}}\n", indented(&content))
+    }
 }
 
-/// Writes the types of the SDK for JavaScript. `pnpm bindings` runs only this test for them.
+const READ_EVENT: &str = "\
+impl Event {
+    /// `None` for an event of another interface, and for one that this version of the SDK doesn't
+    /// know.
+    pub fn read(event: &crate::state::Event) -> Option<Self> {
+        event.read_as(INTERFACE)
+    }
+}
+";
+
+fn snake_case(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+fn doc_line(line: &str) -> String {
+    match line {
+        "" => "///\n".to_owned(),
+        line => format!("/// {line}\n"),
+    }
+}
+
+fn indented(text: &str) -> String {
+    let lines = text.lines().map(|line| match line {
+        "" => "\n".to_owned(),
+        line => format!("    {line}\n"),
+    });
+    lines.collect()
+}
+
+/// Writes the types of the SDK for JavaScript. `pnpm bindings` runs only this test and the next one.
 #[test]
-fn export_interface_types() {
+fn export_interface_types_for_javascript() {
     let described = Described::all();
     let interfaces: Vec<_> = described.iter().map(TypeScript::new).collect();
     let entries: String = interfaces.iter().map(TypeScript::entry).collect();
@@ -445,6 +645,21 @@ fn export_interface_types() {
         write!(text, "\n{definition}").unwrap();
     }
     fs::write(TYPESCRIPT_PATH, text).unwrap();
+}
+
+#[test]
+fn export_interface_types_for_rust() {
+    let modules = Described::all().map(|it| Rust::new(&it).module());
+    let text = format!(
+        "// Source: crates/plugin-api/wit/interfaces. Update with `pnpm bindings`.\n\
+         // This file is generated, so don't edit it.\n\n{}",
+        modules.join("\n")
+    );
+    // Cargo builds the SDK again when the file is written, also with the same text.
+    if fs::read_to_string(RUST_PATH).is_ok_and(|current| current == text) {
+        return;
+    }
+    fs::write(RUST_PATH, text).unwrap();
 }
 
 #[test]
@@ -501,4 +716,14 @@ fn a_field_for_the_app_itself_is_not_in_the_types() {
     let definitions = TypeScript::new(&described).definitions().concat();
 
     assert!(definitions.contains("export interface PlaylistState {\n\tcount: number;\n}"));
+    let rust = Rust::new(&described).module();
+    assert!(rust.contains("pub struct State {\n        pub count: u32,\n    }"));
+}
+
+#[test]
+#[should_panic(expected = "`loop` of com.alice:player@1 is a word of Rust")]
+fn a_field_that_is_a_word_of_rust_is_refused_before_anything_is_written() {
+    let text = "package com-alice:player@1.0.0;
+        interface state { record fields { loop: bool } }";
+    Rust::new(&Described::new("com.alice:player@1", text)).module();
 }

@@ -163,7 +163,7 @@ impl Scheduler {
 
     /// Plays the song in `player` from where it is, with its first sample in `frame`. It does what
     /// `PlayerHandle::play` does, so a song that plays by then goes on, and one that fades out by
-    /// then comes back.
+    /// then comes back. In the middle of the song the start is as soft as that of `play` too.
     ///
     /// When a load, a seek or a rewind is on its way by then, the song starts at the first block in
     /// which it is ready, and when the load fails, the one that was there does. A `pause`, a `stop`
@@ -271,7 +271,7 @@ impl Timeline {
             .next_frame
             .store(self.next_frame, Ordering::Release);
         self.take_due_events(first_frame);
-        graph.render_with(&self.due);
+        graph.render_with(first_frame, &self.due);
         let late_events = self
             .due
             .iter()
@@ -333,7 +333,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use streamline_media::{Deck, DeckEvent, SeekMode};
+    use streamline_media::{Deck, DeckEvent, DeckFeed, SeekMode};
 
     use super::*;
     use crate::Block;
@@ -341,7 +341,10 @@ mod tests {
     use crate::crossfader::{Curve, INPUT_A, INPUT_B};
     use crate::graph::{GraphBuilder, Node, NodeId, swap_channel};
     use crate::offline::{Script, render_on_timeline};
-    use crate::test_decks::{new_deck, ramp_sample, ramp_song, render_until_loaded, write_song};
+    use crate::test_decks::{
+        new_deck, ramp_sample, ramp_samples, ramp_song, render_until_loaded, soft_start_gain,
+        write_song,
+    };
     use crate::test_nodes::constant_graph;
     use crate::utility::Bus;
 
@@ -355,23 +358,27 @@ mod tests {
     /// Notes the `Stop`s it gets, by their `fade_frames`, and at which engine frame they ran.
     struct Recorder {
         target: TargetId,
-        first_frame: u64,
         ran: Arc<Mutex<Vec<(u64, u32)>>>,
     }
 
     impl Node for Recorder {
         fn process(&mut self, _inputs: &[Block], _output: &mut Block) {}
 
-        fn process_events(&mut self, events: &[DueEvent], _inputs: &[Block], _output: &mut Block) {
+        fn process_events(
+            &mut self,
+            first_frame: u64,
+            events: &[DueEvent],
+            _inputs: &[Block],
+            _output: &mut Block,
+        ) {
             for event in events_for(events, self.target) {
                 let Action::Stop { fade_frames } = event.action else {
                     unreachable!("the tests only schedule stops for it");
                 };
-                let frame = self.first_frame + event.offset as u64;
+                let frame = first_frame + event.offset as u64;
                 self.ran.lock().unwrap().push((frame, fade_frames));
                 event.set_has_run(true);
             }
-            self.first_frame += BLOCK;
         }
     }
 
@@ -392,7 +399,6 @@ mod tests {
             let mut builder = GraphBuilder::new();
             let node = builder.add(Recorder {
                 target,
-                first_frame: 0,
                 ran: Arc::clone(&ran),
             });
             let xruns = XrunCounters::default();
@@ -702,6 +708,15 @@ mod tests {
             }
         }
 
+        /// One player, whose deck has what the test gives it.
+        fn fed_by_hand() -> (DeckFeed, Self) {
+            let (feed, output) = DeckFeed::new();
+            let mut show = Self::with_empty_decks(0, None);
+            show.players = vec![PlayerHandle::new(output)];
+            show.graph = Box::new(graph_of(&show.players, None));
+            (feed, show)
+        }
+
         fn play_at(&mut self, player: usize, frame: u64) -> EventId {
             self.scheduler
                 .play_at(&self.players[player], frame)
@@ -756,6 +771,22 @@ mod tests {
                 .checked_sub(first_frame)
                 .map_or(0.0, |song_frame| ramp_sample(song_frame as u64))
         }
+    }
+
+    /// A ramp song that rested at `song_frame` and goes on from there in `first_frame`.
+    fn silence_then_goes_on(first_frame: usize, song_frame: u64) -> impl Fn(usize) -> f32 {
+        move |frame| {
+            frame.checked_sub(first_frame).map_or(0.0, |index| {
+                ramp_sample(song_frame + index as u64) * soft_start_gain(index)
+            })
+        }
+    }
+
+    /// The frames that a song still plays on its way down to a pause.
+    const PAUSE_FRAMES: usize = 239;
+
+    fn ramp_down_gain(index: usize) -> f32 {
+        239_usize.saturating_sub(index) as f32 / 240.0
     }
 
     fn assert_samples(actual: &[f32], expected: impl Fn(usize) -> f32) {
@@ -818,15 +849,165 @@ mod tests {
         show.players[0].pause();
         show.play_at(0, 3 * BLOCK + 300);
         let [left, _] = show.render(3);
-        assert_samples(&left, |frame| {
-            let song_frame = |frame| 3 * BLOCK as usize + frame - 300;
-            if frame < 300 {
-                0.0
-            } else {
-                ramp_sample(song_frame(frame) as u64)
-            }
+        assert_close(&left[..PAUSE_FRAMES], |frame| {
+            ramp_sample(3 * BLOCK + frame as u64) * ramp_down_gain(frame)
         });
+        assert_samples(
+            &left[PAUSE_FRAMES..],
+            silence_then_goes_on(300 - PAUSE_FRAMES, 3 * BLOCK + PAUSE_FRAMES as u64),
+        );
         assert_eq!(show.late_events(), 0);
+    }
+
+    #[test]
+    fn a_start_in_the_block_of_a_pause_waits_for_the_end_of_the_ramp() {
+        let directory = tempfile::tempdir().unwrap();
+        for first_frame in [0, 100, 250] {
+            let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+            show.players[0].play();
+            show.render(1);
+
+            show.players[0].pause();
+            show.play_at(0, BLOCK + first_frame);
+            let [left, _] = show.render(3);
+
+            assert_close(&left[..BLOCK_FRAMES], |frame| {
+                ramp_sample(BLOCK + frame as u64) * ramp_down_gain(frame)
+            });
+            assert_samples(
+                &left[BLOCK_FRAMES..],
+                silence_then_goes_on(0, BLOCK + PAUSE_FRAMES as u64),
+            );
+            assert!(show.players[0].is_playing());
+            assert_eq!(show.late_events(), 1);
+        }
+    }
+
+    #[test]
+    fn the_soft_start_of_a_song_that_goes_on_does_not_show_the_blocks_or_what_comes_in_meanwhile() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let changes: [fn(&mut Show); 4] = [
+            |_| {},
+            |show| show.players[0].play(),
+            |show| {
+                show.players[0].pause();
+                show.players[0].play();
+            },
+            |show| *show.graph = graph_of(&show.players, None),
+        ];
+        // From the first milliseconds of the song too.
+        for (cut_off_at, goes_on_at) in [(1, 2), (1, 255), (200, 256), (200, 455), (300, 500)] {
+            for change in changes {
+                let mut show = Show::new(&[&song], None);
+                show.players[0].play();
+                show.stop_at(0, cut_off_at, 0);
+                show.play_at(0, goes_on_at);
+
+                // The block of the start, and then the rest.
+                let blocks = goes_on_at / BLOCK + 1;
+                let mut left = show.render(blocks)[0].clone();
+                change(&mut show);
+                left.extend_from_slice(&show.render(3)[0]);
+
+                let [played, rested] = [cut_off_at as usize, goes_on_at as usize];
+                assert_samples(&left[..played], silence_then_ramp(0));
+                assert_samples(
+                    &left[played..],
+                    silence_then_goes_on(rested - played, cut_off_at),
+                );
+                assert_eq!((show.players[0].underruns(), show.late_events()), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_is_paused_during_its_soft_start_comes_in_softly_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].play();
+        show.stop_at(0, 10, 0);
+        show.play_at(0, 200);
+        show.render(1);
+
+        show.players[0].pause();
+        // It played 10 frames, and 56 after the start.
+        assert_close(&show.render(1)[0], |frame| {
+            ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
+        });
+        show.players[0].play();
+
+        let resting = 66 + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, resting));
+    }
+
+    #[test]
+    fn a_read_that_stalls_during_the_soft_start_goes_down_from_there() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..400));
+        show.players[0].play();
+        show.stop_at(0, 10, 0);
+        show.play_at(0, 200);
+        assert_samples(&show.render(1)[0][200..], silence_then_goes_on(0, 10));
+
+        // It played 10 frames, and 56 after the start.
+        assert_close(&show.render(1)[0], |frame| {
+            ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
+        });
+        feed.push(&ramp_samples(400..2_000));
+
+        let silent_at = 66 + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, silent_at));
+    }
+
+    #[test]
+    fn a_planned_start_waits_in_silence_while_the_deck_has_too_little_to_ramp_down_again() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        // 6 frames to play in the block of the start, and a frame too few for a ramp after them.
+        feed.push(&ramp_samples(0..6 + 239));
+        show.play_at(0, 250);
+        assert_samples(&show.render(2)[0], |_| 0.0);
+        assert!(show.players[0].is_playing());
+
+        feed.push(&ramp_samples(245..2_000));
+        assert_samples(&show.render(2)[0], silence_then_ramp(0));
+    }
+
+    #[test]
+    fn an_event_inside_the_block_of_a_stalled_read_does_not_cut_the_ramp_short() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..256 + 400));
+        show.players[0].play();
+        show.play_at(0, BLOCK + 100);
+        show.render(1);
+
+        // The 400 frames are enough up to the event and not after it, so the ramp starts there and
+        // goes on in the next block, here in another graph.
+        let mut left = show.render(1)[0].clone();
+        *show.graph = graph_of(&show.players, None);
+        left.extend_from_slice(&show.render(1)[0]);
+        assert_close(&left, |frame| {
+            let gain = frame.checked_sub(100).map_or(1.0, ramp_down_gain);
+            ramp_sample(BLOCK + frame as u64) * gain
+        });
+        assert_eq!(position_of(&show.players[0]), 256 + 100 + 239);
+    }
+
+    #[test]
+    fn a_start_right_after_a_fade_out_that_is_over_is_soft() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        for fade_frames in [50, 100] {
+            let mut show = Show::new(&[&song], None);
+            show.players[0].play();
+            show.stop_at(0, 100, fade_frames);
+            show.play_at(0, 200);
+
+            let [left, _] = show.render(3);
+
+            assert_samples(&left[200..], silence_then_goes_on(0, 200));
+            assert_eq!(show.players[0].faded(), 1);
+        }
     }
 
     fn fade_gain(index: usize, length: usize) -> f32 {
@@ -1019,12 +1200,14 @@ mod tests {
         show.stop_at(0, 2 * BLOCK, 2_000);
         show.render(1);
         show.players[0].pause();
-        assert_samples(&show.render(1)[0], |_| 0.0);
-        show.players[0].play();
-        let song_frame = 3 * BLOCK as usize - 300;
-        assert_samples(&show.render(2)[0], |frame| {
-            ramp_sample((song_frame + frame) as u64)
+        let paused_at = 3 * BLOCK - 300;
+        assert_close(&show.render(1)[0], |frame| {
+            let fade_gain = fade_gain(BLOCK_FRAMES + frame, 2_000);
+            ramp_sample(paused_at + frame as u64) * fade_gain * ramp_down_gain(frame)
         });
+        show.players[0].play();
+        let resting = paused_at + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(2)[0], silence_then_goes_on(0, resting));
         assert_eq!(show.players[0].faded(), 0);
     }
 
@@ -1304,8 +1487,7 @@ mod tests {
             }
             let [ramp_down, _] = show.render(1);
             assert_close(&ramp_down, |frame| {
-                ramp_sample(4 * BLOCK + frame as u64) * (239_usize.saturating_sub(frame)) as f32
-                    / 240.0
+                ramp_sample(4 * BLOCK + frame as u64) * ramp_down_gain(frame)
             });
             if !is_planned {
                 show.players[0].play();
@@ -1320,10 +1502,12 @@ mod tests {
     }
 
     /// Renders the song that plays until the deck switches to other audio: the old one fades out in
-    /// the last of these blocks, and the deck queues the new one a moment later.
-    fn render_until_switched(show: &mut Show) {
+    /// the last of these blocks, and the deck queues the new one a moment later. `before_each_block`
+    /// gets the player.
+    fn render_until_switched(show: &mut Show, before_each_block: impl Fn(&PlayerHandle)) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            before_each_block(&show.players[0]);
             let before = position_of(&show.players[0]);
             show.render(1);
             if !(before..=before + BLOCK).contains(&position_of(&show.players[0])) {
@@ -1335,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_after_a_song_was_cut_off_during_a_switch_does_not_fade_in() {
+    fn a_start_after_a_song_was_cut_off_during_a_switch_is_soft_only_in_the_middle_of_a_song() {
         let directory = tempfile::tempdir().unwrap();
         // Longer than the read-ahead, so the seek has to read the file.
         let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
@@ -1360,7 +1544,7 @@ mod tests {
                     show.players[0].play();
                     show.render(4);
                     switch(&show, &next_song);
-                    render_until_switched(&mut show);
+                    render_until_switched(&mut show, |_| {});
 
                     cut(&mut show);
                     show.render(1);
@@ -1379,12 +1563,71 @@ mod tests {
                     }
 
                     let [left, _] = show.render(1);
-                    assert_samples(&left, |frame| ramp_sample(position + frame as u64));
+                    if position == 0 {
+                        assert_samples(&left, silence_then_ramp(0));
+                    } else {
+                        assert_samples(&left, silence_then_goes_on(0, position));
+                    }
                     assert_eq!(show.players[0].underruns(), underruns, "{event:?}");
                     assert_eq!(show.late_events(), 0);
                 }
             }
         }
+    }
+
+    /// A fade-out ends in the block in which the deck switches to the start of a song, and `start`
+    /// comes before a block without the player.
+    fn assert_starts_sharp_after_a_fade_that_ends_in_a_switch(start: impl Fn(&mut Show)) {
+        let directory = tempfile::tempdir().unwrap();
+        // Longer than the blocks that render until the switch.
+        let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
+        let next_song = ramp_song(directory.path(), 4_000);
+        let switches: [fn(&Deck, &Path); 2] = [
+            |deck, _| deck.seek(Duration::ZERO, SeekMode::Exact),
+            |deck, next_song| {
+                deck.load(next_song);
+            },
+        ];
+        for switch in switches {
+            let mut show = Show::new(&[&song], None);
+            show.players[0].play();
+            show.render(4);
+            switch(&show.decks[0], &next_song);
+            render_until_switched(&mut show, |player| {
+                player.play_fading_out(length_of(BLOCK));
+            });
+            assert!(!show.players[0].is_playing());
+            // The new audio is all there by now.
+            show.decks[0]
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let position = position_of(&show.players[0]);
+
+            start(&mut show);
+            let [left, _] = show.render(2);
+
+            // The deck can have had the new audio in the block of the switch already.
+            if position == 0 {
+                assert_samples(&left, silence_then_ramp(0));
+            } else {
+                assert_samples(&left, silence_then_goes_on(0, position));
+            }
+            assert_eq!(show.late_events(), 0);
+        }
+    }
+
+    #[test]
+    fn a_planned_start_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| {
+            let next_frame = show.scheduler.next_frame();
+            show.play_at(0, next_frame);
+        });
+    }
+
+    #[test]
+    fn a_play_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| show.players[0].play());
     }
 
     #[test]
@@ -1434,7 +1677,7 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "the song did not start");
         };
-        assert_samples(&heard, |frame| ramp_sample(target + frame as u64));
+        assert_samples(&heard, silence_then_goes_on(0, target));
         let player = &show.players[0];
         assert_eq!((player.underruns(), show.late_events()), (0, 1));
     }

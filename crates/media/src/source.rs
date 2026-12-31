@@ -32,6 +32,9 @@ use crate::{LoadError, SeekMode};
 /// packet that fails is skipped.
 const MAX_DECODE_ERRORS: usize = 100;
 
+/// The highest that songs have. Above it, the header of the file is broken.
+const MAX_SAMPLE_RATE: u32 = 768_000;
+
 /// An MP3 frame can take part of its audio data from the bit reservoir of up to this many frames
 /// before it.
 const RESERVOIR_FRAMES: u64 = 4;
@@ -212,6 +215,9 @@ impl Source {
             .sample_rate
             .filter(|rate| *rate > 0)
             .ok_or(LoadError::NoAudio)?;
+        if sample_rate > MAX_SAMPLE_RATE {
+            return Err(LoadError::Corrupt);
+        }
         let channels = codec_params.channels.as_ref().map(Channels::count);
         let is_opus = codec_params.codec == CODEC_ID_OPUS;
         let opus_header = codec_params

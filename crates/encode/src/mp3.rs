@@ -74,7 +74,7 @@ impl Mp3Codec {
         with_tag: bool,
     ) -> Result<Self, CodecError> {
         let bitrate = lame_bitrate(bitrate_kbps, format.sample_rate).ok_or_else(|| {
-            CodecError(format!(
+            CodecError::Failed(format!(
                 "{bitrate_kbps} kbps is not an MP3 bitrate at {} Hz",
                 format.sample_rate
             ))
@@ -196,7 +196,7 @@ fn lame_bitrate(kbps: u32, sample_rate: u32) -> Option<Bitrate> {
 }
 
 fn lame_error(err: impl Display) -> CodecError {
-    CodecError(format!("LAME: {err}"))
+    CodecError::Failed(format!("LAME: {err}"))
 }
 
 #[cfg(test)]

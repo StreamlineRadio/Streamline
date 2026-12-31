@@ -1,7 +1,9 @@
 apps/
 modules/
 sdk/*
+!sdk/cli/
 !sdk/examples/
 scripts/
+tools/ffmpeg/
 target/
 pnpm-lock.yaml

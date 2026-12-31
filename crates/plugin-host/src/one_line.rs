@@ -8,7 +8,7 @@ const MAX_LENGTH: usize = 4_000;
 /// Makes text fit for the log and the screen. A module chooses the names of its functions and of
 /// what it imports, and they end up in what wasmtime says. They can be 100 KB long, and have line
 /// breaks or characters in them that make the rest look different.
-pub(crate) fn one_line(text: impl Display) -> String {
+pub fn one_line(text: impl Display) -> String {
     let mut line = String::new();
     for char in text.to_string().chars().take(MAX_LENGTH) {
         match char {

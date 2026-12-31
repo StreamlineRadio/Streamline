@@ -240,6 +240,21 @@ async fn leaves_space_around_the_title_out() {
 }
 
 #[tokio::test]
+async fn a_title_that_a_shoutcast_server_skips_goes_out_as_it_is() {
+    for (text, song) in [
+        ("Track 1", "Track%201"),
+        ("(Song)", "%28Song%29"),
+        ("Radio Online", "Radio%20Online"),
+    ] {
+        let server = MetadataServer::ok().await;
+
+        let (_titles, _sending) = send_titles_to(&server, text);
+
+        assert_eq!(server.first_request().await[0].song(), song);
+    }
+}
+
+#[tokio::test]
 async fn cuts_a_title_that_would_make_the_request_too_long_for_icecast() {
     let server = MetadataServer::ok().await;
 
@@ -252,20 +267,8 @@ async fn cuts_a_title_that_would_make_the_request_too_long_for_icecast() {
 }
 
 #[tokio::test]
-async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
-    for (status, expected) in [
-        (401, StreamError::Auth),
-        (403, StreamError::Forbidden),
-        (404, StreamError::MountNotFound),
-        (
-            400,
-            StreamError::Protocol("unexpected status 400".to_owned()),
-        ),
-        (
-            500,
-            StreamError::Protocol("unexpected status 500".to_owned()),
-        ),
-    ] {
+async fn a_refused_login_ends_the_run_with_its_error_and_is_not_tried_again() {
+    for (status, expected) in [(401, StreamError::Auth), (403, StreamError::Forbidden)] {
         let server = MetadataServer::start(status).await;
 
         let (_titles, sending) = send_titles_to(&server, "Title");
@@ -278,48 +281,38 @@ async fn a_refusal_ends_the_run_with_its_error_and_is_not_tried_again() {
     }
 }
 
+/// Icecast says 200 to a mount that takes no titles, and a proxy without a server behind it says
+/// anything. The run waits for a better answer.
 #[tokio::test]
-async fn a_mount_that_takes_no_title_updates_is_a_protocol_error_even_with_status_200() {
-    for body_in_second_write in [false, true] {
-        let server = MetadataServer::answering(Answer {
-            body_in_second_write,
+async fn any_other_refusal_is_tried_again_three_seconds_later() {
+    let mut runs = Vec::new();
+    for answer in [
+        Answer::new(404, ""),
+        Answer::new(400, ""),
+        Answer::new(500, ""),
+        Answer::new(200, NOT_ACCEPTED),
+        Answer {
+            body_in_second_write: true,
             ..Answer::new(200, NOT_ACCEPTED)
-        })
-        .await;
-
-        let (_titles, sending) = send_titles_to(&server, "Title");
-
-        let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
-            .await
-            .expect("the run never ended");
-        assert_eq!(
-            outcome.unwrap(),
-            Err(StreamError::Protocol(
-                "the mount does not take title updates".to_owned()
-            )),
-            "body in a second write: {body_in_second_write}"
-        );
-        assert_eq!(server.requests().len(), 1);
+        },
+        Answer {
+            declared_length: Some("18446744073709551615"),
+            ..Answer::new(200, &"x".repeat(10_000))
+        },
+    ] {
+        let server = MetadataServer::answering(answer).await;
+        let started = Instant::now();
+        let sending = send_titles_to(&server, "Title");
+        runs.push((server, started, sending));
     }
-}
 
-#[tokio::test]
-async fn a_content_length_too_big_to_add_is_a_protocol_error_and_not_a_panic() {
-    let server = MetadataServer::answering(Answer {
-        declared_length: Some("18446744073709551615"),
-        ..Answer::new(200, &"x".repeat(10_000))
-    })
-    .await;
-
-    let (_titles, sending) = send_titles_to(&server, "Title");
-
-    let outcome = tokio::time::timeout(Duration::from_secs(5), sending)
-        .await
-        .expect("the run never ended");
-    assert_eq!(
-        outcome.expect("the run panicked"),
-        Err(StreamError::Protocol("the response is too long".to_owned()))
-    );
+    for (index, (server, started, (_titles, sending))) in runs.iter().enumerate() {
+        eventually("another try", || server.requests().len() >= 2).await;
+        // From before the first request, so a slow machine can only make it longer.
+        let wait = server.requests()[1].at - *started;
+        assert!(wait >= Duration::from_secs(3), "answer {index}: {wait:?}");
+        assert!(!sending.is_finished(), "answer {index}");
+    }
 }
 
 #[tokio::test]

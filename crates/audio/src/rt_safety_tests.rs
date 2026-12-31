@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 use streamline_core::logging;
-use streamline_media::{Deck, DeckEvent, SeekMode};
+use streamline_media::{Deck, DeckEvent, DeckFeed, SeekMode};
 
 use crate::agc::AgcHandle;
 use crate::backend::Backend;
@@ -18,19 +18,25 @@ use crate::block_ring::block_ring;
 use crate::clock::{ClockSource, ClockState, EngineClock, TimerClock};
 use crate::collector::uncollected;
 use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
+use crate::delay::DelayHandle;
+use crate::ducker::{DuckerHandle, SIDECHAIN};
 use crate::engine::{Clock, Engine};
+use crate::eq::{Band, EqHandle};
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
 use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
 use crate::parameter::parameter;
+use crate::pipe::{OutputFormat, Pipes};
 use crate::player::PlayerHandle;
 use crate::realtime::build_output_stream;
 use crate::scheduler::{QUEUE_CAPACITY, timeline};
 use crate::sink::OutputSink;
 use crate::tap::{TapHandle, tap_ring};
-use crate::test_decks::{new_deck, ramp_song, render_until_event, render_until_loaded};
+use crate::test_decks::{
+    new_deck, ramp_samples, ramp_song, render_until_event, render_until_loaded,
+};
 #[cfg(target_os = "linux")]
 use crate::test_device::silent_device_on;
 use crate::test_device::{DEVICE_THREAD, silent_device};
@@ -310,6 +316,63 @@ fn an_agc_does_not_allocate_also_when_it_changes_and_goes_on_in_a_new_graph() {
 }
 
 #[test]
+fn a_ducker_an_eq_and_a_delay_do_not_allocate_also_when_they_change_and_go_on_in_a_new_graph() {
+    let (ducker, eq, delay) = (
+        DuckerHandle::default(),
+        EqHandle::default(),
+        DelayHandle::default(),
+    );
+    let voice = GainHandle::default();
+    let effects_graph = || {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.5));
+        let voice_node = builder.add(voice.node());
+        let ducker_node = builder.add(ducker.node());
+        let eq_node = builder.add(eq.node());
+        let output_node = builder.add(delay.node());
+        builder.connect(source, voice_node);
+        builder.connect(source, ducker_node);
+        builder.connect_sidechain(voice_node, ducker_node, SIDECHAIN);
+        builder.connect(ducker_node, eq_node);
+        builder.connect(eq_node, output_node);
+        builder.compile(output_node).unwrap()
+    };
+    let mut current = Box::new(effects_graph());
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(effects_graph());
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    let gain_reduction_db = ducker.gain_reduction_db();
+
+    assert_eq!(
+        allocations_in(|| {
+            for _ in 0..100 {
+                timeline.render(&mut current);
+            }
+            assert!((gain_reduction_db.get() + 12.0).abs() < 0.1);
+            voice.set_gain_db(f32::NEG_INFINITY);
+            ducker.set_threshold_db(-20.0);
+            ducker.set_depth_db(-6.0);
+            ducker.set_attack(Duration::from_millis(50));
+            ducker.set_hold(Duration::from_millis(100));
+            ducker.set_release(Duration::from_millis(100));
+            for band in [Band::Low, Band::Mid, Band::High] {
+                eq.set_gain_db(band, 6.0);
+            }
+            delay.set_time(Duration::from_secs(2));
+            delay.set_feedback(0.9);
+            timeline.render(&mut current);
+            receiver.swap_in(&mut current);
+            for _ in 0..500 {
+                timeline.render(&mut current);
+            }
+        }),
+        0
+    );
+    assert_eq!(gain_reduction_db.get(), 0.0);
+    assert!(current.output()[0][0] > 0.5);
+}
+
+#[test]
 fn setting_and_reading_a_live_key_does_not_allocate() {
     let key = LiveKey::new(0.0);
     let reader = key.clone();
@@ -347,6 +410,69 @@ fn rendering_into_taps_does_not_allocate_even_when_their_rings_overflow() {
     );
     assert_eq!(reader.dropped_blocks(), 4);
     assert!(reader.pop().is_some());
+}
+
+#[test]
+fn pipes_do_not_allocate_or_free_whatever_happens_to_them() {
+    let pipes = Pipes::default();
+    let (output, input) = (pipes.output(), pipes.input());
+    let pipe_graph = || {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(output.node());
+        let output_node = builder.add(input.node());
+        builder.connect(source, output_node);
+        Box::new(builder.compile(output_node).unwrap())
+    };
+    let mut graph = pipe_graph();
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    let mut allocations = 0;
+    let mut render = |graph: &mut Graph, blocks: usize| {
+        allocations += allocations_in(|| {
+            for _ in 0..blocks {
+                timeline.render(graph);
+            }
+        });
+    };
+    let format = OutputFormat {
+        stock: Duration::from_millis(20),
+        ..OutputFormat::default()
+    };
+    let samples = [0.5; 4 * BLOCK_FRAMES * CHANNELS];
+    let mut frames = [[0.0; CHANNELS]; BLOCK_FRAMES];
+
+    let mut writer = output.open(format).unwrap();
+    let mut reader = input.open(format.stock).unwrap();
+    render(&mut graph, 1);
+    writer.write(&samples).unwrap();
+    // Late, and with a reader that is too slow.
+    render(&mut graph, 10);
+    assert_eq!(writer.underruns(), 1);
+    reader.read(&mut frames).unwrap();
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    writer.clear();
+    render(&mut graph, 1);
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    // Taken over twice, by one that nobody has any more when the render thread lets go of it.
+    let gone_already = output.open(format).unwrap();
+    drop((writer, gone_already));
+    let mut writer = output.open(format).unwrap();
+    drop(reader);
+    drop(input.open(format.stock).unwrap());
+    let _reader = input.open(format.stock).unwrap();
+    render(&mut graph, 1);
+    graph = pipe_graph();
+    writer.write(&samples).unwrap();
+    assert!(!writer.try_finish().unwrap());
+    render(&mut graph, 5);
+    assert!(writer.try_finish().unwrap());
+    writer.write(&samples).unwrap();
+    render(&mut graph, 1);
+    drop((writer, output, input));
+    render(&mut graph, 2);
+
+    assert_eq!(allocations, 0);
 }
 
 #[test]
@@ -402,6 +528,24 @@ fn fading_a_player_out_does_not_allocate() {
         0
     );
     assert_eq!(player.faded(), 1);
+}
+
+#[test]
+fn a_song_that_goes_silent_and_comes_back_for_a_read_that_stalls_does_not_allocate() {
+    let (mut feed, output) = DeckFeed::new();
+    let player = PlayerHandle::new(output);
+    let mut builder = GraphBuilder::new();
+    let node = builder.add(player.node());
+    let mut graph = builder.compile(node).unwrap();
+    feed.push(&ramp_samples(0..700));
+    player.play();
+
+    let mut render = || allocations_in(|| (0..3).for_each(|_| graph.render()));
+    assert_eq!(render(), 0);
+    assert_eq!(player.underruns(), 2);
+    feed.push(&ramp_samples(700..2_000));
+    assert_eq!(render(), 0);
+    assert_eq!(player.underruns(), 2);
 }
 
 #[test]

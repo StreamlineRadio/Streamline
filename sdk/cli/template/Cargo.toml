@@ -1,0 +1,13 @@
+[package]
+name = "my-plugin-logic"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+streamline-sdk = { path = "../../rust" }
+
+# Only for the workspace of Streamline.
+[lints]

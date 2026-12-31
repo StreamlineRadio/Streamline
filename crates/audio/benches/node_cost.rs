@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 
 use streamline_audio::agc::AgcHandle;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
+use streamline_audio::delay::{DelayHandle, MOST_FEEDBACK};
+use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
+use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
+use streamline_audio::pipe::{DEFAULT_STOCK, InputPipe, OutputFormat, OutputPipe, Pipes};
 use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
@@ -114,6 +118,36 @@ fn timeline_block_time(
     })
 }
 
+/// Like `block_time`, for output pipes that play. Filling their stocks is not in the time.
+fn playing_pipes_time(ports: &[OutputPipe]) -> Duration {
+    let mut graph = chain(|builder, index| builder.add(ports[index as usize].node()));
+    let mut writers: Vec<_> = ports
+        .iter()
+        .map(|port| port.open(OutputFormat::default()).unwrap())
+        .collect();
+    let samples = [0.25; CHANNELS * BLOCK_FRAMES];
+    let mut fill = || {
+        for writer in &mut writers {
+            while writer.try_write(&mut &samples[..]).unwrap() {}
+        }
+    };
+    let mut rounds: Vec<Duration> = (0..ROUNDS)
+        .map(|_| {
+            let mut time = Duration::ZERO;
+            for _ in 0..BLOCKS_PER_ROUND {
+                fill();
+                let started = Instant::now();
+                graph.render();
+                time += started.elapsed();
+                black_box(graph.output());
+            }
+            time / BLOCKS_PER_ROUND
+        })
+        .collect();
+    rounds.sort();
+    rounds[ROUNDS / 2]
+}
+
 fn median_time(mut render_block: impl FnMut(u32)) -> Duration {
     let mut rounds: Vec<Duration> = (0..ROUNDS)
         .map(|_| {
@@ -160,7 +194,37 @@ fn main() {
     for agc in &gated_agcs[1..] {
         agc.set_gate_db(-20.0);
     }
+    let duckers: Vec<DuckerHandle> = (0..NODES).map(|_| DuckerHandle::default()).collect();
+    let ducker_chain = |has_source: bool| {
+        let mut voice = None;
+        chain(|builder, index| {
+            let node = builder.add(duckers[index as usize].node());
+            if has_source {
+                let voice = *voice.get_or_insert_with(|| builder.add(Noise::new()));
+                builder.connect_sidechain(voice, node, SIDECHAIN);
+            }
+            node
+        })
+    };
+    let eqs: Vec<EqHandle> = (0..NODES).map(|_| EqHandle::default()).collect();
+    let eq_chain = || chain(|builder, index| builder.add(eqs[index as usize].node()));
+    let delays: Vec<DelayHandle> = (0..NODES).map(|_| DelayHandle::default()).collect();
+    let delay_chain = || chain(|builder, index| builder.add(delays[index as usize].node()));
     let key = LiveKey::new(0.0);
+    let pipes = Pipes::default();
+    let outputs: Vec<OutputPipe> = (0..NODES).map(|_| pipes.output()).collect();
+    let inputs: Vec<InputPipe> = (0..NODES).map(|_| pipes.input()).collect();
+    let output_chain = || chain(|builder, index| builder.add(outputs[index as usize].node()));
+    let input_chain = || chain(|builder, index| builder.add(inputs[index as usize].node()));
+    let output_at_rest = block_time(output_chain(), |_| {});
+    let output_that_plays = playing_pipes_time(&outputs);
+    let input_at_rest = block_time(input_chain(), |_| {});
+    let readers: Vec<_> = inputs
+        .iter()
+        .map(|port| port.open(DEFAULT_STOCK).unwrap())
+        .collect();
+    let input_that_is_open = block_time(input_chain(), |_| {});
+    drop(readers);
     let cases = [
         (
             "bus",
@@ -215,9 +279,42 @@ fn main() {
             }),
         ),
         (
+            "ducker without a source",
+            timeline_block_time(ducker_chain(false), |_, _| {}),
+        ),
+        (
+            "ducker that hears noise",
+            timeline_block_time(ducker_chain(true), |_, _| {}),
+        ),
+        ("eq at rest", timeline_block_time(eq_chain(), |_, _| {})),
+        (
+            "eq, all bands always in a ramp",
+            timeline_block_time(eq_chain(), |_, block| {
+                for eq in &eqs {
+                    for band in [Band::Low, Band::Mid, Band::High] {
+                        eq.set_gain_db(band, if block % 2 == 0 { -0.1 } else { 0.0 });
+                    }
+                }
+            }),
+        ),
+        ("delay", timeline_block_time(delay_chain(), |_, _| {})),
+        (
+            "delay with feedback, always in a fade to a new time",
+            timeline_block_time(delay_chain(), |_, block| {
+                for delay in &delays {
+                    delay.set_feedback(MOST_FEEDBACK);
+                    delay.set_time(Duration::from_millis(250 + u64::from(block % 2)));
+                }
+            }),
+        ),
+        (
             "bus that sets a live key",
             block_time(chain(|builder, _| builder.add(Shows(key.clone()))), |_| {}),
         ),
+        ("output pipe that is not open", output_at_rest),
+        ("output pipe that plays", output_that_plays),
+        ("input pipe that is not open", input_at_rest),
+        ("input pipe that nobody reads", input_that_is_open),
     ];
     let graphs_alone = timeline_time(None);
     let timeline_cases = [

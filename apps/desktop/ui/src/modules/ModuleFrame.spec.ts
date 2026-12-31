@@ -1,7 +1,9 @@
 import { clearMocks, mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { commands } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
 import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import { ARE_YOU_THERE, type PageMessage } from '../module-page/page-message';
@@ -12,7 +14,7 @@ import ModuleFrame from './ModuleFrame.svelte';
 
 const { moduleOpening } = vi.hoisted(() => ({ moduleOpening: vi.fn() }));
 
-vi.mock('../lib/bindings', () => ({ commands: { moduleOpening } }));
+vi.mock('../lib/bindings', () => ({ commands: { moduleOpening, moduleDragInput: vi.fn() } }));
 
 const MODULE_ID = 'com.alice.jingles';
 const FAILURE = "This module can't be loaded.";
@@ -86,6 +88,7 @@ describe('ModuleFrame', () => {
 		clearMocks();
 		overwriteGetLocale(() => 'en');
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 
 	it('opens the page of the module, in a sandbox without an origin', async () => {
@@ -202,6 +205,20 @@ describe('ModuleFrame', () => {
 		expect(isShown(frame)).toBe(true);
 	});
 
+	it('asks the system about a press on Windows when the page says that there is one', async () => {
+		vi.stubGlobal('chrome', { webview: {} });
+		const moduleDragInput = vi
+			.spyOn(commands, 'moduleDragInput')
+			.mockResolvedValue({ pointer: null, keys: null, lastPress: null });
+		const { frame } = await renderFrame();
+		await says(frame, 'opened');
+		expect(moduleDragInput).not.toHaveBeenCalled();
+
+		await says(frame, 'pressed');
+
+		expect(moduleDragInput).toHaveBeenCalledExactlyOnceWith('jingles-1');
+	});
+
 	it('has the focus like any other control once the user works in the module', async () => {
 		const { container, frame } = await renderFrame();
 		const onfocusin = vi.fn();
@@ -216,6 +233,154 @@ describe('ModuleFrame', () => {
 		await says(frame, 'used');
 		expect(onfocusin).toHaveBeenCalledOnce();
 		expect(onfocusin.mock.calls[0][0].target).toBe(frame);
+	});
+
+	describe('in the settings dialog', () => {
+		async function renderInSettings() {
+			const values = new SvelteMap([['fade', 3]]);
+			const pageSettings = {
+				get values() {
+					return Object.fromEntries(values);
+				},
+				save: vi.fn(async () => null),
+				setUnsaved: vi.fn(),
+				setMissing: vi.fn(),
+				focusPage: vi.fn(),
+				close: vi.fn()
+			};
+			const { rerender } = render(ModuleFrame, {
+				windowId: MODULE_ID,
+				moduleId: MODULE_ID,
+				run: 1,
+				instanceId: MODULE_ID,
+				store: new HostStore(),
+				settings: pageSettings
+			});
+			await hostKnows();
+			const frame = screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Settings`);
+			return { frame, values, pageSettings, rerender };
+		}
+
+		it('opens the page for the settings in the same sandbox, without a meter canvas', async () => {
+			const { frame } = await renderInSettings();
+
+			expect(frame.src).toBe('streamline-module://localhost/com.alice.jingles/settings');
+			expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			expect(isShown(frame)).toBe(true);
+		});
+
+		it('gives the page the values, and again when they change', async () => {
+			const { frame, values } = await renderInSettings();
+			const { received } = await opensWithPort(frame);
+			await vi.waitFor(() => expect(received).toHaveLength(1));
+			expect(received[0]).toMatchObject({ kind: 'connected', settings: { fade: 3 } });
+
+			values.set('fade', 4);
+
+			await vi.waitFor(() => expect(received).toHaveLength(2));
+			expect(received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('says that the page is missing when it does not load, or is gone, and when it is back', async () => {
+			const { frame, pageSettings } = await renderInSettings();
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
+
+			await says(frame, 'opened');
+			await says(frame, 'failed');
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(true);
+
+			await says(frame, 'opened');
+			await says(frame, 'loaded');
+			expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
+		});
+
+		it('says that the page is missing when it only keeps loading, until it is there', async () => {
+			vi.useFakeTimers();
+			try {
+				const { frame, pageSettings, rerender } = await renderInSettings();
+				await says(frame, 'opened');
+				await vi.advanceTimersByTimeAsync(9000);
+				await rerender({ run: 2 });
+				expect(pageSettings.setMissing).not.toHaveBeenCalledWith(true);
+
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(pageSettings.setMissing).toHaveBeenLastCalledWith(true);
+				expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
+
+				await says(screen.getByTitle<HTMLIFrameElement>(frame.title), 'loaded');
+				expect(pageSettings.setMissing).toHaveBeenLastCalledWith(false);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('has nothing unsaved any more once the page is gone', async () => {
+			const { frame, pageSettings, rerender } = await renderInSettings();
+			const { port } = await opensWithPort(frame);
+			port.postMessage(JSON.stringify({ id: 1, kind: 'setUnsaved', unsaved: true }));
+			await vi.waitFor(() => expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(true));
+
+			await rerender({ run: null });
+
+			expect(pageSettings.setUnsaved).toHaveBeenLastCalledWith(false);
+		});
+	});
+
+	describe('in a dialog that the module opened', () => {
+		async function renderInDialog() {
+			const dialog = {
+				title: 'Rename',
+				value: { name: 'Intro' },
+				setUnsaved: vi.fn(),
+				setMissing: vi.fn(),
+				focusPage: vi.fn(),
+				close: vi.fn(),
+				answer: vi.fn()
+			};
+			const { rerender } = render(ModuleFrame, {
+				windowId: 'jingles-1',
+				moduleId: MODULE_ID,
+				run: 1,
+				instanceId: 'jingles-1',
+				store: new HostStore(),
+				dialog
+			});
+			await hostKnows();
+			const frame = screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Rename`);
+			return { frame, dialog, rerender };
+		}
+
+		it('opens the page for a dialog in the same sandbox, with what the window gave along', async () => {
+			const { frame } = await renderInDialog();
+
+			expect(frame.src).toBe('streamline-module://localhost/com.alice.jingles/dialog');
+			expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+			const { received } = await opensWithPort(frame);
+			await vi.waitFor(() => expect(received).toHaveLength(1));
+			expect(received[0]).toMatchObject({ dialog: { value: { name: 'Intro' } } });
+		});
+
+		it('gives the page the keyboard once it shows', async () => {
+			const { frame, dialog } = await renderInDialog();
+			await says(frame, 'opened');
+			expect(dialog.focusPage).not.toHaveBeenCalled();
+			dialog.focusPage.mockImplementation(() => expect(isShown(frame)).toBe(true));
+
+			await says(frame, 'loaded');
+
+			expect(dialog.focusPage).toHaveBeenCalledOnce();
+		});
+
+		it('says that the page is missing when it does not load', async () => {
+			const { frame, dialog } = await renderInDialog();
+
+			await fireEvent.load(frame);
+
+			expect(dialog.setMissing).toHaveBeenLastCalledWith(true);
+			expect(screen.getByRole('status')).toHaveTextContent(FAILURE);
+		});
 	});
 
 	// It would take the moves of the pointer from the window that the user drags over it.

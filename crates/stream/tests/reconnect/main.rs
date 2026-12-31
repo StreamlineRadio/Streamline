@@ -10,4 +10,5 @@ mod ports;
 mod scripted;
 mod server;
 mod support;
+mod titles;
 mod tls;

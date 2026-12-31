@@ -25,6 +25,7 @@ const MAX_MESSAGE_LENGTH: usize = 500;
 const MAX_VERSION_LENGTH: usize = 100;
 const MAX_KEY_LENGTH: usize = 100;
 
+const MAX_PORTS: usize = 50;
 const MAX_SETTINGS: usize = 50;
 const MAX_CHOICES: usize = 50;
 /// In characters, and in every language.
@@ -40,6 +41,9 @@ const MAX_STEPS: f64 = 1e12;
 /// From the size below which the window manager doesn't let a window shrink.
 const WINDOW_WIDTH: RangeInclusive<u32> = 200..=10_000;
 const WINDOW_HEIGHT: RangeInclusive<u32> = 150..=10_000;
+
+/// From a line of text to about what a dialog on a small screen has room for. It scrolls below that.
+const SETTINGS_PAGE_HEIGHT: RangeInclusive<u32> = 40..=600;
 
 /// The manifest of a module. Everything in it has been checked, except for the publisher of a
 /// [reserved id](ModuleId::is_reserved) and whether there is an interface with each name.
@@ -70,9 +74,14 @@ pub struct Manifest {
     /// The interfaces of other modules it uses.
     #[serde(default)]
     pub requires: Vec<Requirement>,
+    /// Where sound goes into it and comes out of it.
+    #[serde(default)]
+    pub ports: Vec<Port>,
     /// The settings that the app shows for it, in this order.
     #[serde(default)]
     pub settings: Vec<Setting>,
+    /// The part of the settings dialog that the module draws itself, below the settings.
+    pub settings_page: Option<SettingsPage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -97,6 +106,14 @@ pub struct WindowUi {
     pub popout: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsPage {
+    /// In CSS pixels. The dialog has this room for it from the start, so nothing moves when the page
+    /// is there, or when what is in it changes.
+    pub height: u32,
+}
+
 /// In CSS pixels, with the frame and the title bar that the app draws around the module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +129,28 @@ pub struct Requirement {
     pub access: Access,
 }
 
+/// An end of the connections in the routing graph.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Port {
+    /// What the routing graph knows it by.
+    #[serde(deserialize_with = "port_name")]
+    pub name: String,
+    pub label: Text,
+    #[serde(rename = "type")]
+    pub kind: PortKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortKind {
+    Input,
+    Output,
+    /// An input that the module only listens to, as a ducker does to the microphone. Nothing of it
+    /// may be in what comes out of the module.
+    Sidechain,
+}
+
 /// A setting that the app shows in the settings dialog of the module and keeps for it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "SettingInManifest")]
@@ -121,6 +160,8 @@ pub struct Setting {
     pub label: Text,
     /// What its values can be, and the one until the user chooses another.
     pub kind: SettingKind,
+    /// Whether the app has a control for it. Without one it is for the settings page of the module.
+    pub in_form: bool,
     /// See [`Manifest::shares`].
     shared: Option<bool>,
 }
@@ -201,6 +242,8 @@ struct SettingInManifest {
     #[serde(rename = "type")]
     setting_type: SettingType,
     default: DefaultInManifest,
+    #[serde(default = "yes")]
+    form: bool,
     shared: Option<bool>,
     minimum: Option<f64>,
     maximum: Option<f64>,
@@ -254,6 +297,7 @@ impl TryFrom<SettingInManifest> for Setting {
             key: setting.key,
             label: setting.label,
             kind,
+            in_form: setting.form,
             shared: setting.shared,
         })
     }
@@ -506,6 +550,13 @@ impl Manifest {
                 .iter()
                 .map(|requirement| &requirement.interface),
         )?;
+        if self.ports.len() > MAX_PORTS {
+            return Err(format!(
+                "`ports` has {}, and {MAX_PORTS} is the most",
+                self.ports.len()
+            ));
+        }
+        check_unique("ports", self.ports.iter().map(|port| &port.name))?;
         if self.settings.len() > MAX_SETTINGS {
             return Err(format!(
                 "`settings` has {}, and {MAX_SETTINGS} is the most",
@@ -513,6 +564,7 @@ impl Manifest {
             ));
         }
         check_unique("settings", self.settings.iter().map(|setting| &setting.key))?;
+        self.check_settings_page()?;
         match (self.kind, &self.ui) {
             (Kind::Window, Some(ui)) => ui.check(),
             (Kind::Window, None) => {
@@ -522,6 +574,25 @@ impl Manifest {
                 Err("`ui` is for the window of a module, and a headless module has none".to_owned())
             }
             (Kind::Headless, None) => self.check_headless(),
+        }
+    }
+
+    fn check_settings_page(&self) -> Result<(), String> {
+        let hidden = self.settings.iter().find(|setting| !setting.in_form);
+        match (&self.settings_page, hidden) {
+            (Some(SettingsPage { height }), _) if !SETTINGS_PAGE_HEIGHT.contains(height) => {
+                Err(format!(
+                    "`settingsPage.height` is {height}, and it has to be from {} to {}",
+                    SETTINGS_PAGE_HEIGHT.start(),
+                    SETTINGS_PAGE_HEIGHT.end()
+                ))
+            }
+            (None, Some(setting)) => Err(format!(
+                "the setting {} has `form = false`, so only a `settingsPage` can show it, and there \
+                 is none",
+                setting.key
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -718,6 +789,23 @@ fn line<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
     Ok(text)
 }
 
+fn port_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    let is_name = name.len() <= MAX_KEY_LENGTH
+        && name.split('.').all(|part| {
+            part.starts_with(|first: char| first.is_ascii_alphabetic())
+                && part.chars().all(|letter| letter.is_ascii_alphanumeric())
+        });
+    if is_name {
+        Ok(name)
+    } else {
+        Err(D::Error::custom(format!(
+            "{name:?} is not the name of a port, such as \"out\" or \"in.a\": letters and digits, a \
+             letter first, with dots in between, {MAX_KEY_LENGTH} characters at most"
+        )))
+    }
+}
+
 fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let key = String::deserialize(deserializer)?;
     let is_key = key.len() <= MAX_KEY_LENGTH
@@ -808,6 +896,7 @@ kind = "headless"
         assert_eq!(manifest.implements, []);
         assert_eq!(manifest.requires, []);
         assert_eq!(manifest.settings, []);
+        assert_eq!(manifest.ports, []);
     }
 
     #[test]
@@ -1370,6 +1459,99 @@ default = ""
         assert_refused(&settings(51), &["`settings` has 51, and 50 is the most"]);
     }
 
+    fn port(name: &str, kind: &str) -> String {
+        format!("\n[[ports]]\nname = \"{name}\"\nlabel = \"Port\"\ntype = \"{kind}\"\n")
+    }
+
+    #[test]
+    fn a_module_with_and_one_without_a_window_can_have_ports_also_a_sidechain() {
+        for manifest in [WINDOW, HEADLESS] {
+            let manifest = Manifest::parse(&format!(
+                "{manifest}{}{}{}",
+                port("in.a", "input"),
+                r#"
+[[ports]]
+name = "sc"
+label = { en = "Listens to", nl = "Luistert naar" }
+type = "sidechain"
+"#,
+                port("out", "output"),
+            ))
+            .unwrap();
+
+            let ports: Vec<_> = manifest
+                .ports
+                .iter()
+                .map(|port| (port.name.as_str(), port.label.in_language("nl"), port.kind))
+                .collect();
+            assert_eq!(
+                ports,
+                [
+                    ("in.a", "Port", PortKind::Input),
+                    ("sc", "Luistert naar", PortKind::Sidechain),
+                    ("out", "Port", PortKind::Output),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_that_is_not_one_is_refused() {
+        for kind in ["audio", "Sidechain", ""] {
+            assert_refused(
+                &format!("{WINDOW}{}", port("sc", kind)),
+                &["ports", &format!("unknown variant `{kind}`"), "`sidechain`"],
+            );
+        }
+        for name in [
+            "", "1", "in a", "in#a", "in?free", ".in", "in.", "in..a", "é",
+        ] {
+            assert_refused(
+                &format!("{WINDOW}{}", port(name, "input")),
+                &["ports", &format!("{name:?} is not the name of a port")],
+            );
+        }
+        assert!(Manifest::parse(&format!("{WINDOW}{}", port(&"a".repeat(100), "input"))).is_ok());
+        assert_refused(
+            &format!("{WINDOW}{}", port(&"a".repeat(101), "input")),
+            &["is not the name of a port"],
+        );
+        for field in ["name", "label", "type"] {
+            assert_refused(
+                &format!("{WINDOW}{}", without(&port("in", "input"), field)),
+                &["ports", &format!("missing field `{field}`")],
+            );
+        }
+        assert_refused(
+            &format!("{WINDOW}{}gain = 1", port("in", "input")),
+            &["ports", "unknown field `gain`"],
+        );
+    }
+
+    #[test]
+    fn two_ports_with_one_name_are_refused_also_when_they_are_of_another_kind() {
+        assert_refused(
+            &format!(
+                "{WINDOW}{}{}",
+                port("voice", "input"),
+                port("voice", "sidechain")
+            ),
+            &["`ports` has voice twice"],
+        );
+    }
+
+    #[test]
+    fn a_module_has_so_many_ports_at_most() {
+        let ports = |count: usize| {
+            let all: String = (0..count)
+                .map(|index| port(&format!("in{index}"), "input"))
+                .collect();
+            format!("{WINDOW}{all}")
+        };
+        assert!(Manifest::parse(&ports(50)).is_ok());
+        assert_refused(&ports(51), &["`ports` has 51, and 50 is the most"]);
+    }
+
     #[test]
     fn a_field_the_manifest_needs_is_named_when_it_is_missing() {
         for field in ["id", "name", "version", "author", "hostApi", "kind"] {
@@ -1409,7 +1591,6 @@ default = ""
     #[test]
     fn the_fields_of_later_host_apis_are_refused_by_name() {
         for (field, tables) in [
-            ("ports", "[[ports]]\nname = \"out\"\nkind = \"audio\""),
             ("actions", "[[actions]]\nid = \"talk\"\nhold = true"),
             ("dsp", "[[dsp]]\nname = \"gain\""),
         ] {
@@ -1425,7 +1606,7 @@ default = ""
     fn something_unknown_may_need_a_newer_streamline() {
         let hint = "The module may need a newer version of Streamline";
         for text in [
-            format!("{WINDOW}\n[[ports]]\nname = \"out\"\n"),
+            format!("{WINDOW}\n[[actions]]\nid = \"talk\"\n"),
             format!("{WINDOW}resizable = true"),
             format!(
                 "{WINDOW}{}",
@@ -1449,7 +1630,7 @@ default = ""
 
             assert_eq!(Manifest::parse(&manifest), expected);
             assert_eq!(
-                Manifest::parse(&format!("{manifest}\n[[ports]]\nname = \"out\"\n")),
+                Manifest::parse(&format!("{manifest}\n[[actions]]\nid = \"talk\"\n")),
                 expected
             );
         }
@@ -1519,7 +1700,7 @@ default = ""
         let second = Version::new(2, 0, 0);
         let refused = |range: &str| {
             let text = format!(
-                "{}\n[[ports]]\nname = \"out\"\n",
+                "{}\n[[actions]]\nid = \"talk\"\n",
                 WINDOW.replace("^1.0.0", range)
             );
             Manifest::parse_for(&text, &second).unwrap_err()
@@ -1528,7 +1709,10 @@ default = ""
         let err = refused(">=1.0");
         assert!(matches!(err, ManifestError::NeverTested { .. }), "{err:?}");
         let message = err.to_string();
-        for part in ["never tested with host API 2.0.0", "unknown field `ports`"] {
+        for part in [
+            "never tested with host API 2.0.0",
+            "unknown field `actions`",
+        ] {
             assert!(message.contains(part), "no {part:?} in: {message}");
         }
 
@@ -1757,6 +1941,41 @@ default = ""
             &format!("{HEADLESS}{}shared = false\n", setting("askFirst")),
             &["askFirst", "`shared = false`", "headless"],
         );
+    }
+
+    #[test]
+    fn a_module_can_draw_a_part_of_its_settings_dialog() {
+        let page = "[settingsPage]\nheight = 160\n";
+        for module in [WINDOW, HEADLESS] {
+            let manifest = Manifest::parse(&format!("{module}\n{page}")).unwrap();
+
+            assert_eq!(manifest.settings_page, Some(SettingsPage { height: 160 }));
+            assert_eq!(Manifest::parse(module).unwrap().settings_page, None);
+        }
+        for height in [39, 601] {
+            assert_refused(
+                &format!("{WINDOW}\n[settingsPage]\nheight = {height}\n"),
+                &["`settingsPage.height`", &height.to_string(), "40 to 600"],
+            );
+        }
+        assert_refused(&format!("{WINDOW}\n[settingsPage]\n"), &["height"]);
+        assert_refused(
+            &format!("{WINDOW}\n{page}width = 100\n"),
+            &["unknown field `width`"],
+        );
+    }
+
+    #[test]
+    fn a_setting_is_in_the_form_unless_the_module_shows_it_itself() {
+        let page = "\n[settingsPage]\nheight = 160\n";
+        let own = format!("{WINDOW}{}form = false\n", setting("color"));
+
+        let manifest = Manifest::parse(&format!("{own}{page}")).unwrap();
+
+        assert!(!manifest.settings[0].in_form);
+        let plain = format!("{WINDOW}{}", setting("color"));
+        assert!(Manifest::parse(&plain).unwrap().settings[0].in_form);
+        assert_refused(&own, &["color", "`form = false`", "`settingsPage`"]);
     }
 
     #[test]

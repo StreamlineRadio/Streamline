@@ -9,10 +9,11 @@ use std::time::Duration;
 use streamline_core::toasts::Toast;
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    BitrateMode, ByteReader, Codec, Encoder, FlacCodec, MakeCodec, Mp3Codec, OpusCodec, PcmFormat,
-    Rotation, StreamTags, VorbisCodec,
+    AacCodec, AacProgram, BitrateMode, ByteReader, Codec, Encoder, FlacCodec, MakeCodec, Mp3Codec,
+    OpusCodec, PcmFormat, Rotation, StreamTags, VorbisCodec,
 };
 use streamline_stream::{FileError, FileOutput, FileStatus};
+use tokio::runtime::Handle;
 
 use super::{
     EncoderError, EncoderFailure, EncoderRunState, Encoders, MAX_ENCODERS, Sink, check, failed,
@@ -20,7 +21,7 @@ use super::{
 
 const MEGABYTE: u64 = 1024 * 1024;
 
-/// A recording. AAC has no encoder yet.
+/// A recording.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingConfig {
     pub encoder_id: String,
@@ -42,18 +43,26 @@ pub struct RecordingConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingFormat {
     Mp3,
+    Aac,
     OggVorbis,
     Opus,
     Flac,
 }
 
 impl RecordingFormat {
-    const ALL: [Self; 4] = [Self::Mp3, Self::OggVorbis, Self::Opus, Self::Flac];
+    const ALL: [Self; 5] = [
+        Self::Mp3,
+        Self::Aac,
+        Self::OggVorbis,
+        Self::Opus,
+        Self::Flac,
+    ];
 
     /// As the `encoder_configs` table has it.
     fn name(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
+            Self::Aac => "aac",
             Self::OggVorbis => "ogg-vorbis",
             Self::Opus => "opus",
             Self::Flac => "flac",
@@ -63,6 +72,7 @@ impl RecordingFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
+            Self::Aac => "aac",
             Self::OggVorbis => "ogg",
             Self::Opus => "opus",
             Self::Flac => "flac",
@@ -71,7 +81,7 @@ impl RecordingFormat {
 }
 
 impl RecordingConfig {
-    /// `None` for a row that isn't a recording, or is one in a format that has no encoder.
+    /// `None` for a row that isn't a recording, or is one in a format that we don't know.
     pub fn from_row(row: EncoderConfig) -> Option<Self> {
         if row.kind != "file" {
             return None;
@@ -130,7 +140,7 @@ impl RecordingConfig {
         }
     }
 
-    fn codec_maker(&self) -> MakeCodec {
+    fn codec_maker(&self, aac_program: AacProgram, runtime: Handle) -> MakeCodec {
         let (format, bitrate_kbps) = (self.format, self.bitrate_kbps);
         let pcm_format = PcmFormat {
             sample_rate: self.sample_rate,
@@ -142,6 +152,12 @@ impl RecordingConfig {
                     bitrate_kbps,
                     BitrateMode::Constant,
                     pcm_format,
+                )?),
+                RecordingFormat::Aac => Box::new(AacCodec::new(
+                    bitrate_kbps,
+                    pcm_format,
+                    aac_program.clone(),
+                    runtime.clone(),
                 )?),
                 RecordingFormat::OggVorbis => Box::new(VorbisCodec::new(
                     bitrate_kbps,
@@ -196,10 +212,11 @@ impl Encoders {
         }
         let encoder_id = config.encoder_id.clone();
         let encoders = Arc::downgrade(self);
+        let codec_maker = config.codec_maker(self.aac_program.clone(), self.runtime.clone());
         self.launch(
             &config.encoder_id,
             None,
-            |on_status| Encoder::start_files(config.codec_maker(), config.rotation(), on_status),
+            |on_status| Encoder::start_files(codec_maker, config.rotation(), on_status),
             |run, reader, _| {
                 let on_file = move |status| {
                     if let Some(encoders) = encoders.upgrade() {
@@ -218,7 +235,8 @@ impl Encoders {
         match status {
             FileStatus::Writing(path) => {
                 tracing::info!(encoder_id, path = %path.display(), "recording to a file");
-                self.report(encoder_id, run, |view| {
+                self.report(encoder_id, run, |current| {
+                    let view = &mut current.status;
                     if view.state == EncoderRunState::Connecting {
                         view.state = EncoderRunState::Live;
                         view.has_been_live = true;
@@ -242,7 +260,9 @@ impl Encoders {
                 };
                 self.toasts
                     .raise(Toast::error(message_key).param("file", path));
-                self.report(encoder_id, run, |view| view.fail((&error).into()));
+                self.report(encoder_id, run, |current| {
+                    current.status.fail((&error).into())
+                });
                 let encoders = Arc::clone(self);
                 let encoder_id = encoder_id.to_owned();
                 self.runtime
@@ -263,11 +283,14 @@ mod tests {
 
     use serde_json::{Value, json};
     use streamline_stream::{Disk, OutputFile};
+    use streamline_test_ffmpeg::{Fake, fake_frames};
     use tempfile::TempDir;
 
     use super::super::FILES_WAIT;
     use super::*;
-    use crate::test_host::{Host, SOURCE_TIMEOUT, config, fake_icecast, host, open_toasts, status};
+    use crate::test_host::{
+        Host, SOURCE_TIMEOUT, config, fake_icecast, host, host_with_aac, open_toasts, status,
+    };
 
     /// The most that closing the app gives the encoders.
     const QUIT_WAIT: Duration = Duration::from_secs(3);
@@ -406,7 +429,8 @@ mod tests {
 
     #[test]
     fn every_format_is_recorded() {
-        let host = host();
+        let ffmpeg = Fake::new(&["encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
         let folder = tempfile::tempdir().unwrap();
 
         for format in RecordingFormat::ALL {
@@ -426,6 +450,7 @@ mod tests {
 
         for (extension, start) in [
             ("mp3", &b"\xFF"[..]),
+            ("aac", b"\xFF\xF1"),
             ("ogg", b"OggS"),
             ("opus", b"OggS"),
             ("flac", b"fLaC"),
@@ -433,6 +458,81 @@ mod tests {
             let path = folder.path().join(format!("show.{extension}"));
             assert!(fs::read(&path).unwrap().starts_with(start), "{extension}");
         }
+    }
+
+    #[test]
+    fn an_aac_recording_goes_on_in_its_file_after_a_crash_of_the_program() {
+        let ffmpeg = Fake::new(&["crash-after 20", "encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let folder = tempfile::tempdir().unwrap();
+
+        host.encoders
+            .start_recording(recording(folder.path(), RecordingFormat::Aac))
+            .unwrap();
+        wait_until("audio after the crash", || {
+            status(&host.store, "recording")["secondsEncoded"].as_f64() > Some(1.5)
+        });
+        assert_eq!(status(&host.store, "recording")["state"], "live");
+        assert!(status(&host.store, "recording")["dropoutsPcm"].as_u64() > Some(0));
+        host.encoders.stop("recording");
+
+        let files = fs::read_dir(folder.path()).unwrap().count();
+        assert_eq!(files, 1);
+        let frames = fake_frames(&fs::read(folder.path().join("show.aac")).unwrap());
+        let numbers: Vec<u32> = frames.iter().map(|frame| frame.number).collect();
+        let after_the_crash = numbers.len() as u32 - 20;
+        assert!(after_the_crash > 20);
+        assert_eq!(numbers, Vec::from_iter((0..20).chain(0..after_the_crash)));
+    }
+
+    /// The tries come after 0, 1 and 2 seconds.
+    #[test]
+    fn an_aac_recording_stays_open_while_its_program_keeps_crashing() {
+        let ffmpeg = Fake::new(&["crash-after 20", "crash-after 0", "crash-after 0", "encode"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let folder = tempfile::tempdir().unwrap();
+
+        host.encoders
+            .start_recording(recording(folder.path(), RecordingFormat::Aac))
+            .unwrap();
+        wait_for_state(&host, "reconnecting");
+        let recovering = status(&host.store, "recording");
+        assert_eq!(recovering["lastError"], "aacFailed");
+        assert!(!host.on_air.is_on_air());
+        wait_for_state(&host, "live");
+        assert_eq!(status(&host.store, "recording")["lastError"], Value::Null);
+        assert_eq!(ffmpeg.starts().len(), 4);
+        host.encoders.stop("recording");
+
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        let frames = fake_frames(&fs::read(folder.path().join("show.aac")).unwrap());
+        let numbers: Vec<u32> = frames.iter().map(|frame| frame.number).collect();
+        let after_the_gap = numbers.len() as u32 - 20;
+        assert!(after_the_gap > 20);
+        assert_eq!(numbers, Vec::from_iter((0..20).chain(0..after_the_gap)));
+        assert_eq!(open_toasts(&host.store), json!([]));
+    }
+
+    /// Each of them holds its encoder up for a second.
+    #[test]
+    fn quitting_does_not_add_up_the_programs_that_go_on() {
+        let ffmpeg = Fake::new(&["never-ends"]);
+        let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+        let folder = tempfile::tempdir().unwrap();
+        for number in 0..4 {
+            host.encoders
+                .start_recording(RecordingConfig {
+                    encoder_id: format!("recording-{number}"),
+                    ..recording(folder.path(), RecordingFormat::Aac)
+                })
+                .unwrap();
+        }
+        wait_until("all of them", || ffmpeg.starts().len() == 4);
+
+        let quitting = Instant::now();
+        host.encoders.stop_all();
+
+        assert!(quitting.elapsed() < QUIT_WAIT, "{:?}", quitting.elapsed());
     }
 
     #[test]
@@ -682,7 +782,7 @@ mod tests {
     fn a_row_that_is_no_recording_or_has_no_encoder_is_none() {
         let row = recording(Path::new("/recordings"), RecordingFormat::Mp3).row(String::new());
 
-        for (kind, format) in [("icecast", "mp3"), ("file", "aac"), ("file", "wma")] {
+        for (kind, format) in [("icecast", "mp3"), ("file", "wma")] {
             let row = EncoderConfig {
                 kind: kind.to_owned(),
                 format: format.to_owned(),

@@ -455,7 +455,7 @@ fn the_next_file_keeps_the_title_of_the_stream() {
         |_| {},
     )
     .unwrap();
-    encoder.start_stream(StreamTags {
+    reader.stream_starter().start_stream(StreamTags {
         title: Some("A Title".to_owned()),
         artist: None,
     });

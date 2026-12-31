@@ -4,6 +4,7 @@ import './page-language';
 export { default as DbMeter } from './DbMeter.svelte';
 export { default as MasterLevel } from './MasterLevel.svelte';
 export { default as OnAirIndicator } from './OnAirIndicator.svelte';
+export { default as Question } from './Question.svelte';
 export {
 	default as StatusBar,
 	type EncoderStatus,

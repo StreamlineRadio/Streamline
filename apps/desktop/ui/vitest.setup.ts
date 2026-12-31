@@ -7,6 +7,9 @@ globalThis.ResizeObserver ??= class {
 	disconnect() {}
 };
 
+// Nor does it scroll.
+Element.prototype.scrollTo ??= () => {};
+
 // jsdom lacks the Web Animations API that Svelte 5 transitions use. This stub ends every animation
 // at once, so what `out:` takes away is gone in component tests.
 if (!Element.prototype.animate) {

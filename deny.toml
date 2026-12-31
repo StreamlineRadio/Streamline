@@ -13,9 +13,7 @@ all-features = true
 # Unmaintained crates deeper in the tree (like the GTK 3 bindings under Tauri) are not ours to replace.
 unmaintained = "workspace"
 unused-ignored-advisory = "deny"
-ignore = [
-	{ id = "RUSTSEC-2026-0724", reason = "Fixed in zbus 6.9, which tauri-plugin-opener and the keychain crates don't allow yet. A program on the same computer can cut Streamline off from the keychain until it restarts, no secrets leak; updating is #923." },
-]
+ignore = []
 
 [licenses]
 # Every license here must be compatible with AGPL-3.0-only. GPL is left out on purpose: GPL-only components are

@@ -1035,7 +1035,7 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     if !at_spot.is_empty() {
         let position = pending_imports::spot_position(conn, &import)?;
         let entry_ids = folder_entries::insert(conn, target, position, &at_spot)?;
-        merged_adds::note_entries(conn, target, &entry_ids)?;
+        merged_adds::note_entries(conn, target, &entry_ids, false)?;
         last_entry_id = entry_ids.last().copied();
         lists.push(target.to_owned());
     }
@@ -1044,7 +1044,7 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
         if !song_ids.is_empty() {
             let bottom = folder_entries::count(conn, &folder_id)?;
             let entry_ids = folder_entries::insert(conn, &folder_id, bottom, &song_ids)?;
-            merged_adds::note_entries(conn, &folder_id, &entry_ids)?;
+            merged_adds::note_entries(conn, &folder_id, &entry_ids, false)?;
             lists.push(folder_id);
         }
     }

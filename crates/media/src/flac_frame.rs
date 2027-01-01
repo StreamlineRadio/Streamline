@@ -3,10 +3,14 @@
 //! Two files that are joined into one have the stream info of the first at their start, and that says
 //! nothing about the rest. Symphonia's reader only reads what it says.
 
+use std::io;
+use std::ops::Range;
+
 use symphonia::core::checksum::{Crc8Ccitt, Crc16Ansi};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_FLAC;
-use symphonia::core::io::Monitor;
+use symphonia::core::io::{MediaSource, Monitor};
 
+use crate::end_tags::read_before;
 use crate::frames::FrameFormat;
 
 pub(crate) const MARKER: &[u8] = b"fLaC";
@@ -20,6 +24,9 @@ const MAX_BLOCK: u16 = u16::MAX;
 /// The audio of a frame can look like a header by chance. This many are tried, so a file full of them
 /// doesn't take long.
 const HEADERS_TRIED: usize = 16;
+
+/// How much is read for a frame in the middle of a file. This holds a few of the longest that are common.
+const SEARCHED_BYTES: u64 = 128 * 1024;
 
 /// How many bytes come before the first frame, as far as the `start` of a file says it.
 pub(crate) fn metadata_bytes(start: &[u8]) -> u64 {
@@ -46,7 +53,7 @@ pub(crate) struct StreamInfo {
     /// 0 when it isn't known.
     max_frame_bytes: u32,
     /// In each channel. 0 when it isn't known.
-    pub samples: u64,
+    samples: u64,
 }
 
 impl StreamInfo {
@@ -86,23 +93,22 @@ impl StreamInfo {
         (self.samples > 0).then_some(seconds)
     }
 
-    /// Whether this is about the song that a file ends with. `last` is the last frame of the file, and the
-    /// first one starts at `audio_start`. A file that is cut short doesn't count.
-    pub fn is_about(&self, last: &LastFrame, audio_start: u64) -> bool {
+    /// Whether `last`, the last frame of a file with its first one at `audio_start`, can be one of this
+    /// song. Every song counts from 0. So with another song before it, there can be more bytes before it
+    /// than its number allows.
+    pub fn may_hold(&self, last: &FoundFrame, audio_start: u64) -> bool {
+        last.header.format(self) == self.format
+            && self.has_room(audio_start..last.start, 0..last.header.first_sample(self))
+    }
+
+    /// Whether the frames with these samples, and a part of one more, can take up these bytes.
+    fn has_room(&self, bytes: Range<u64>, samples: Range<u64>) -> bool {
         let max_frame_bytes = match self.max_frame_bytes {
             0 => longest_frame(self.format, self.max_block.into()),
             bytes => bytes.into(),
         };
-        let header = &last.header;
-        let frames_before = match header.number {
-            BlockNumber::Frame(number) => number,
-            BlockNumber::Sample(number) => number.div_ceil(self.min_block.max(1).into()),
-        };
-        // Another song at the end counts from 0 again. So where it is as long as the first, or the first
-        // doesn't say its length, there can be more bytes before the last frame than its number allows.
-        header.format(self) == self.format
-            && (self.samples == 0 || header.end(self) == self.samples)
-            && last.start.saturating_sub(audio_start) <= frames_before * max_frame_bytes
+        let frames = (samples.end - samples.start).div_ceil(self.min_block.max(1).into()) + 1;
+        bytes.end.saturating_sub(bytes.start) <= frames.saturating_mul(max_frame_bytes)
     }
 }
 
@@ -215,13 +221,12 @@ impl FlacHeader {
         }
     }
 
-    /// How many samples its song has up to its end, in each channel.
-    pub fn end(&self, stream_info: &StreamInfo) -> u64 {
-        let start = match self.number {
+    /// How many samples its song has before it, in each channel.
+    fn first_sample(&self, stream_info: &StreamInfo) -> u64 {
+        match self.number {
             BlockNumber::Frame(number) => number * u64::from(stream_info.max_block),
             BlockNumber::Sample(number) => number,
-        };
-        start + u64::from(self.samples)
+        }
     }
 
     /// How long the frame can be at most.
@@ -269,48 +274,85 @@ impl FrameChecksum {
     }
 }
 
-/// The last frame in some bytes of a file.
+/// A whole frame in some bytes, or in a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LastFrame {
+pub(crate) struct FoundFrame {
     pub header: FlacHeader,
-    /// Where it starts in them, or in the file.
+    /// Where it starts in them.
     pub start: u64,
-    /// The bytes end with it. Otherwise it is cut short, or there is something else behind it.
-    pub ends_the_bytes: bool,
+    /// They end with it.
+    pub is_at_the_end: bool,
 }
 
-/// The last frame in `bytes`: a whole one at their end, or else the one that follows the last whole one.
-pub(crate) fn last_frame(bytes: &[u8]) -> Option<LastFrame> {
-    let mut later: Vec<(usize, FlacHeader)> = Vec::new();
+/// The last whole frame in `bytes`.
+pub(crate) fn last_frame(bytes: &[u8]) -> Option<FoundFrame> {
+    let mut ends = vec![bytes.len()];
     for start in (0..bytes.len()).rev() {
         let Some(header) = FlacHeader::parse(&bytes[start..]) else {
             continue;
         };
         let mut checksum = FrameChecksum::new();
-        let next = later
+        if let Some(end) = ends
             .iter()
             .rev()
-            .find(|(next, _)| checksum.is_whole(&bytes[start..*next]));
-        if let Some(&(start, header)) = next {
-            return Some(LastFrame {
+            .find(|end| checksum.is_whole(&bytes[start..**end]))
+        {
+            return Some(FoundFrame {
                 header,
                 start: start as u64,
-                ends_the_bytes: false,
+                is_at_the_end: *end == bytes.len(),
             });
         }
-        if checksum.is_whole(&bytes[start..]) {
-            return Some(LastFrame {
-                header,
-                start: start as u64,
-                ends_the_bytes: true,
-            });
-        }
-        later.push((start, header));
-        if later.len() == HEADERS_TRIED {
+        ends.push(start);
+        if ends.len() > HEADERS_TRIED {
             break;
         }
     }
     None
+}
+
+/// Whether a file holds more than the song of `stream_info`, which it starts with. `last` is its last
+/// whole frame, and the first one starts at `audio_start`.
+///
+/// Too many bytes before the last frame can also come from a wrong number in the stream info. So this
+/// halves them, and goes on in the half that has too many, until it finds a frame that is out of order.
+pub(crate) fn holds_more_songs(
+    media: &mut dyn MediaSource,
+    stream_info: &StreamInfo,
+    audio_start: u64,
+    last: &FoundFrame,
+) -> io::Result<bool> {
+    let is_of_the_song =
+        |frame: &FoundFrame| frame.header.format(stream_info) == stream_info.format;
+    if !is_of_the_song(last) {
+        return Ok(true);
+    }
+    let mut bytes = audio_start..last.start;
+    let mut samples = 0..last.header.first_sample(stream_info);
+    while !stream_info.has_room(bytes.clone(), samples.clone()) {
+        let middle = bytes.start.midpoint(bytes.end);
+        let before = read_before(media, middle, SEARCHED_BYTES)?;
+        let read_from = middle - before.len() as u64;
+        let found = last_frame(&before).filter(|found| read_from + found.start > bytes.start);
+        let Some(found) = found else {
+            // Such as the picture of the next song.
+            bytes.start = middle;
+            continue;
+        };
+        let start = read_from + found.start;
+        let sample = found.header.first_sample(stream_info);
+        if !is_of_the_song(&found) || !(samples.start..=samples.end).contains(&sample) {
+            return Ok(true);
+        }
+        if stream_info.has_room(bytes.start..start, samples.start..sample) {
+            bytes.start = start;
+            samples.start = sample;
+        } else {
+            bytes.end = start;
+            samples.end = sample;
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -374,8 +416,8 @@ mod tests {
             assert_eq!(header.format(&stream_info(&file)), expected);
             assert_eq!(header.samples, 4_096);
             let last = last_frame(&file).unwrap();
-            assert_eq!(last.header.samples, 904);
-            assert_eq!(last.header.end(&stream_info(&file)), 5_000);
+            assert_eq!((last.header.samples, last.is_at_the_end), (904, true));
+            assert_eq!(last.header.first_sample(&stream_info(&file)), 4_096);
             for broken in 0..header.bytes {
                 let mut first_frame = first_frame.to_vec();
                 first_frame[broken] ^= 0x10;
@@ -385,47 +427,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_song_is_told_from_another_one_that_the_file_ends_with() {
-        let song = flac(44_100, 16, 2, 50_000);
-        let is_one_song = |file: &[u8]| {
-            let last = last_frame(file).unwrap();
-            stream_info(file).is_about(&last, metadata_bytes(file))
-        };
+    /// Whether another song is found in the file, and whether its bytes were searched for it.
+    fn finds_more_songs(file: &[u8]) -> (bool, bool) {
+        let stream_info = stream_info(file);
+        let last = last_frame(file).unwrap();
+        let audio_start = metadata_bytes(file);
+        let is_searched = !stream_info.may_hold(&last, audio_start);
+        let mut media = Cursor::new(file.to_vec());
+        let found =
+            is_searched && holds_more_songs(&mut media, &stream_info, audio_start, &last).unwrap();
+        (found, is_searched)
+    }
 
-        assert!(is_one_song(&song));
-        assert!(is_one_song(&[&song[..], &[0x55; 20_000]].concat()));
-        assert!(!is_one_song(&song[..song.len() - 40_000]), "cut short");
-        // A damaged file can say that its metadata is longer than it is.
-        assert!(stream_info(&song).is_about(&last_frame(&song).unwrap(), song.len() as u64));
-        for (what, other) in [
+    #[test]
+    fn another_song_is_found_by_the_format_or_the_numbers_of_the_frames() {
+        let song = flac(44_100, 16, 2, 50_000);
+        for (what, others) in [
             ("the same", song.clone()),
             ("a shorter one", flac(44_100, 16, 2, 20_000)),
             ("a longer one", flac(44_100, 16, 2, 80_000)),
             ("another rate", flac(48_000, 16, 2, 50_000)),
             ("mono", flac(44_100, 16, 1, 50_000)),
             ("24 bits", flac(44_100, 24, 2, 50_000)),
+            (
+                "there and back",
+                [flac(48_000, 16, 2, 9_000), song.clone()].concat(),
+            ),
         ] {
-            assert!(!is_one_song(&[&song[..], &other].concat()), "{what}");
+            let file = [&song[..], &others].concat();
+            assert_eq!(finds_more_songs(&file), (true, true), "{what}");
         }
     }
 
     #[test]
-    fn the_last_frame_is_found_with_something_else_behind_it() {
-        let song = flac(44_100, 16, 2, 50_000);
-        let last = last_frame(&song).unwrap();
-        assert!(last.ends_the_bytes);
-
-        for file in [
-            [&song[..], &[1; 100]].concat(),
-            song[..song.len() - 1].to_vec(),
-            song[..last.start as usize + 100].to_vec(),
+    fn a_song_that_is_damaged_or_says_something_wrong_is_still_one() {
+        let song = flac(44_100, 16, 2, 400_000);
+        let length = song.len();
+        let changed = |range: Range<usize>, byte: u8| {
+            let mut file = song.clone();
+            file[range].fill(byte);
+            file
+        };
+        for (what, file) in [
+            ("whole", song.clone()),
+            ("without its last byte", song[..length - 1].to_vec()),
+            ("without its second half", song[..length / 2].to_vec()),
+            (
+                "without its middle",
+                [&song[..length / 3], &song[length / 2..]].concat(),
+            ),
+            (
+                "without its start",
+                [&song[..200], &song[length / 2..]].concat(),
+            ),
+            ("zeros in the middle", changed(length / 3..length / 2, 0)),
+            ("zeros at the end", changed(length * 2 / 3..length, 0)),
+            ("no length", changed(22..26, 0)),
+            ("another length", changed(24..25, 0x55)),
         ] {
-            let found = last_frame(&file).unwrap();
-            assert_eq!((found.header, found.start), (last.header, last.start));
-            assert!(!found.ends_the_bytes);
+            assert_eq!(finds_more_songs(&file), (false, false), "{what}");
         }
+        let more_bytes = [&song[..length / 2], &vec![0; length], &song[length / 2..]].concat();
+        for (what, file) in [
+            ("a smaller largest frame", changed(16..17, 1)),
+            ("other bytes in between", more_bytes),
+        ] {
+            assert_eq!(finds_more_songs(&file), (false, true), "{what}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_audio_hold_no_last_frame() {
         assert_eq!(last_frame(&[]), None);
         assert_eq!(last_frame(&[0; 1_000]), None);
+        let file = flac(44_100, 16, 2, 5_000);
+        let last = last_frame(&[&file[..], &[1; 100]].concat()).unwrap();
+        assert!(!last.is_at_the_end);
     }
 }

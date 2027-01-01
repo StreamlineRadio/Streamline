@@ -27,9 +27,12 @@ const PLACE_INTERVAL: f64 = 10.0;
 /// An MP3 with this many bytes or less behind the song of its tag ends with that song.
 const LARGEST_REST: u64 = 8 * 1024;
 
-/// Up to this many are searched for another song when the file is opened. Behind more of them, there can
-/// be one until the file was read to its end.
-const SEARCHED_REST: u64 = 1024 * 1024;
+/// With more behind it, another song is looked for when the file is opened. It starts after this many
+/// other bytes at most, or after a tag. One that comes later is found when the file is read up to there.
+const SEARCHED_BYTES: u64 = 32 * 1024;
+
+/// How much of an MP3 that doesn't say its length is read for a guess of its bitrate, in seconds.
+const READ_FOR_A_GUESS: f64 = 1.0;
 
 /// How much of a FLAC file is looked through at once for the end of a frame.
 const FLAC_BLOCK_BYTES: usize = 4 * 1024;
@@ -174,8 +177,10 @@ pub(crate) struct FrameReader {
     stated_seconds: Option<f64>,
     /// Where the last of those songs starts.
     last_song: Option<u64>,
-    /// All of the file was looked through.
-    is_all_read: bool,
+    /// No other song is expected after those.
+    is_length_known: bool,
+    /// The file counts as ended where no frame was found up to here.
+    searched_to: u64,
     /// Some of the places that were passed, in the order they play. The first is the start of the song.
     passed: Vec<Place>,
     /// When the last of them plays, in seconds.
@@ -212,14 +217,10 @@ impl FrameReader {
         Self::new(stream, Codec::Flac, 0)
     }
 
-    /// Like [`FrameReader::of_flac`], but it reads nothing yet. It has to seek first.
-    pub fn of_unread_flac(stream: MediaSourceStream<'static>) -> Self {
-        Self::unread(stream, Codec::Flac, 0)
-    }
-
-    fn unread(stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> Self {
+    fn new(mut stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> io::Result<Self> {
+        go_to(&mut stream, start)?;
         let start = Place::start_of_file(start);
-        Self {
+        let mut reader = Self {
             stream,
             codec,
             place: start,
@@ -227,27 +228,34 @@ impl FrameReader {
             first_part: start.part,
             stated_seconds: Some(0.0),
             last_song: None,
-            is_all_read: false,
+            is_length_known: false,
+            searched_to: u64::MAX,
             passed: vec![start],
             last_passed: 0.0,
-        }
-    }
-
-    fn new(stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> io::Result<Self> {
-        let mut reader = Self::unread(stream, codec, start);
-        let start = reader.place;
-        reader.return_to(start)?;
+        };
         reader.next()?;
         reader.first_part = reader.place.part;
-        let rest = reader.first_part.length.and_then(|length| length.rest);
-        if let Some(rest) = rest.filter(|rest| (LARGEST_REST + 1..=SEARCHED_REST).contains(rest))
-            && let Some(end) = reader.stream.byte_len()
-        {
-            reader.return_to(Place::behind_the_start(end - rest, 0.0))?;
-            reader.next()?;
+        if let Some(length) = reader.first_part.length {
+            reader.is_length_known = !reader.holds_a_song_after(&length);
         }
         reader.return_to(start)?;
         Ok(reader)
+    }
+
+    /// Whether another song starts where the one of the tag ends. An error there is none of that song.
+    fn holds_a_song_after(&mut self, length: &PartLength) -> bool {
+        let Some((end, rest)) = self.stream.byte_len().zip(length.rest) else {
+            return false;
+        };
+        if length.ends_the_song() {
+            return false;
+        }
+        self.searched_to = end - rest + SEARCHED_BYTES;
+        let found = self
+            .return_to(Place::behind_the_start(end - rest, 0.0))
+            .and_then(|()| self.next());
+        self.searched_to = u64::MAX;
+        found.is_ok_and(|frame| frame.is_some())
     }
 
     /// `None` when the file has no frame.
@@ -262,9 +270,7 @@ impl FrameReader {
 
     /// The seconds of all the file. `None` as long as another song can follow, or when it doesn't say it.
     pub fn seconds(&self) -> Option<f64> {
-        let length = self.first_part.length;
-        let is_known = self.is_all_read || length.is_some_and(|length| length.ends_the_song());
-        self.stated_seconds.filter(|_| is_known)
+        self.stated_seconds.filter(|_| self.is_length_known)
     }
 
     /// Adds the song that starts at the place, of which the file says this length. A seek can bring the
@@ -303,7 +309,7 @@ impl FrameReader {
         let samples = match samples {
             // No such file says where it ends, so it ends where no more of it can be read.
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                self.is_all_read |= !self.place.is_near;
+                self.is_length_known |= !self.place.is_near;
                 return Ok(None);
             }
             samples => samples?,
@@ -408,9 +414,15 @@ impl FrameReader {
                 self.place.offset = self.stream.pos() - bytes.len() as u64;
                 return Ok((header, bytes));
             }
+            let start = self.stream.pos();
             if self.skip_id3v2_tag(bytes)? {
+                let tag = self.stream.pos() - start;
+                self.searched_to = self.searched_to.saturating_add(tag);
                 bytes = self.stream.read_quad_bytes()?;
             } else {
+                if start > self.searched_to {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
                 bytes.rotate_left(1);
                 bytes[3] = self.stream.read_u8()?;
             }
@@ -727,20 +739,36 @@ impl FrameReader {
         Some((place, point.header))
     }
 
+    /// The last place that the file was read up to without a gap, as far as it is known.
+    fn furthest(&self) -> Place {
+        match self.passed.last() {
+            Some(passed) if self.place.is_near || passed.time() > self.place.time() => *passed,
+            _ => self.place,
+        }
+    }
+
     /// Like [`FrameReader::seek`], but in an MP3 it guesses where the position is from the bitrate,
     /// so it doesn't read the file up to there.
     pub fn seek_near(&mut self, position: f64) -> io::Result<bool> {
+        if self.codec != Codec::Mp3 {
+            return self.seek(position, None);
+        }
         let start = self.passed[0].offset;
-        let furthest = match self.passed.last() {
-            Some(passed) if self.place.is_near || passed.time() > self.place.time() => *passed,
-            _ => self.place,
-        };
         let bytes_per_second = match (self.seconds(), self.stream.byte_len()) {
             (Some(seconds), Some(length)) => (length - start) as f64 / seconds,
-            _ => (furthest.offset - start) as f64 / furthest.time(),
+            _ => {
+                if self.furthest().time() < READ_FOR_A_GUESS
+                    && !self.seek(READ_FOR_A_GUESS.min(position), None)?
+                {
+                    return Ok(false);
+                }
+                let furthest = self.furthest();
+                (furthest.offset - start) as f64 / furthest.time()
+            }
         };
-        let offset = start + (position * bytes_per_second) as u64;
-        if self.codec != Codec::Mp3 || !bytes_per_second.is_normal() || offset <= furthest.offset {
+        let furthest = self.furthest();
+        let offset = start.saturating_add((position * bytes_per_second) as u64);
+        if !bytes_per_second.is_normal() || offset <= furthest.offset {
             return self.seek(position, None);
         }
         self.return_to(Place {

@@ -91,10 +91,16 @@ pub(crate) struct Decoded {
     bytes: u64,
     /// How far the file had been read when the last one came out.
     read_to: u64,
+    /// When the last one starts in the file, in seconds.
+    last_start: f64,
+    /// One of them started before the one that it came after.
+    started_over: bool,
 }
 
 impl Decoded {
     pub fn push(&mut self, packet: &Packet<'_>, position: &ReadPosition) {
+        self.started_over |= packet.start + MARGIN_SECONDS < self.last_start;
+        self.last_start = packet.start;
         self.seconds += packet.seconds;
         self.bytes += packet.bytes as u64;
         self.read_to = position.get();
@@ -114,6 +120,10 @@ impl Decoded {
         }
         if source.is_ogg() {
             return self.is_cut_off_ogg(source.into_stream(), cancelled);
+        }
+        // Another song of the same format, which Symphonia's reader goes on in somewhere in the middle.
+        if self.started_over {
+            return Some(true);
         }
         let bytes_per_second = self.bytes as f64 / self.seconds;
         let stated = source.stated_seconds;

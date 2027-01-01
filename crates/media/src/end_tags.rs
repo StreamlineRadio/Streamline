@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use symphonia::core::io::MediaSource;
 
-use crate::flac_frame::{LastFrame, last_frame};
+use crate::flac_frame::{FoundFrame, last_frame};
 use crate::id3v2::{FOOTER_START, HEADER_BYTES, synchsafe};
 
 const ID3V1_BYTES: usize = 128;
@@ -19,9 +19,8 @@ const APE_FOOTER_BYTES: usize = 32;
 const TAIL_BYTES: u64 = 512;
 /// The same for a FLAC file, whose last frame is looked for too. A common one fits in this.
 const FLAC_TAIL_BYTES: u64 = 32 * 1024;
-/// Where no frame is found in that, there can be longer ones, or other bytes behind them. So these are
-/// tried after it, and the last holds nearly any frame that FLAC can have.
-const LONGER_FLAC_TAILS_BYTES: [u64; 2] = [256 * 1024, 1024 * 1024];
+/// This holds the longest frame that FLAC has.
+const LONGEST_FRAME_BYTES: u64 = 2 * 1024 * 1024 + 1024;
 /// No tag is shorter than lyrics without any text.
 const TAG_START_BYTES: u64 = 15;
 /// Some programs add a tag without looking for the one that is there. More than this in a row are
@@ -40,34 +39,32 @@ pub(crate) fn without_end_tags(
     ending_at(media, audio_end.map(|(end, _)| end))
 }
 
-/// Like [`without_end_tags`], of a FLAC file, and with its last frame.
+/// Like [`without_end_tags`], of a FLAC file, and with its last whole frame.
 pub(crate) fn without_flac_end_tags(
     mut media: Box<dyn MediaSource>,
-) -> io::Result<(Box<dyn MediaSource>, Option<LastFrame>)> {
-    let Some((end, last)) = last_flac_frame(media.as_mut()).unwrap_or(None) else {
-        return Ok((ending_at(media, None)?, None));
+) -> io::Result<(Box<dyn MediaSource>, Option<FoundFrame>)> {
+    let (last_frame, end) = match last_flac_frame(media.as_mut()) {
+        Ok(Some((last_frame, end))) => (Some(last_frame), end),
+        _ => (None, None),
     };
-    // The audio can hold the bytes a tag starts with by chance, and a file can be cut short before its
-    // tag. Only what follows a whole frame is left out.
-    let end = last.ends_the_bytes.then_some(end);
-    Ok((ending_at(media, end)?, Some(last)))
+    Ok((ending_at(media, end)?, last_frame))
 }
 
-/// Where the tags at the end of the file start, and the last frame before that.
-fn last_flac_frame(media: &mut dyn MediaSource) -> io::Result<Option<(u64, LastFrame)>> {
+/// The last whole frame, and where it ends when only tags come after it. The audio can hold the bytes a
+/// tag starts with by chance, and a file can be cut short before its tag.
+fn last_flac_frame(media: &mut dyn MediaSource) -> io::Result<Option<(FoundFrame, Option<u64>)>> {
     let Some((end, mut tail)) = audio_end(media, FLAC_TAIL_BYTES)? else {
         return Ok(None);
     };
     let mut last = last_frame(&tail);
-    for tail_bytes in LONGER_FLAC_TAILS_BYTES {
-        if last.is_none() && (tail.len() as u64) < end {
-            tail = read_before(media, end, tail_bytes)?;
-            last = last_frame(&tail);
-        }
+    // Without a tag there can be nothing but zeros at the end, in a copy that was cut off.
+    if last.is_none() && media.byte_len() != Some(end) {
+        tail = read_before(media, end, LONGEST_FRAME_BYTES)?;
+        last = last_frame(&tail);
     }
     Ok(last.map(|mut last| {
         last.start += end - tail.len() as u64;
-        (end, last)
+        (last, last.is_at_the_end.then_some(end))
     }))
 }
 
@@ -110,7 +107,11 @@ fn audio_end(media: &mut dyn MediaSource, tail_bytes: u64) -> io::Result<Option<
 }
 
 /// The `count` bytes before `end`, or all of them when there are fewer.
-fn read_before(media: &mut dyn MediaSource, end: u64, count: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_before(
+    media: &mut dyn MediaSource,
+    end: u64,
+    count: u64,
+) -> io::Result<Vec<u8>> {
     let start = end.saturating_sub(count);
     media.seek(SeekFrom::Start(start))?;
     let mut bytes = vec![0; (end - start) as usize];

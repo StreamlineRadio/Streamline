@@ -4,6 +4,7 @@
 use std::f64::consts::TAU;
 use std::fs;
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -725,16 +726,15 @@ fn noise(count: usize) -> impl Iterator<Item = u8> {
 
 /// A quiet song of `frames` samples in 44.1 kHz stereo with a short loud noise in it. So its largest
 /// frame is much larger than the others.
-fn uneven_flac(frames: usize, bits_per_sample: u32, options: Options) -> Vec<u8> {
+fn uneven_flac(frames: usize) -> Vec<u8> {
     let loud = frames / 2..frames / 2 + 9_000;
     let samples: Vec<i32> = (0..frames)
         .zip(noise(4 * frames).collect::<Vec<_>>().as_chunks::<4>().0)
         .flat_map(|(frame, noise)| {
             let quiet = (tone(frame as f64 / 44_100.0, 0) * 200.0).round() as i32;
-            let noise =
-                [i32::from_le_bytes(*noise); 2].map(|noise| noise >> (33 - bits_per_sample));
+            let noise = i32::from_le_bytes(*noise) >> 17;
             if loud.contains(&frame) {
-                [noise[0], !noise[1] / 2]
+                [noise, !noise / 2]
             } else {
                 [quiet; 2]
             }
@@ -742,7 +742,7 @@ fn uneven_flac(frames: usize, bits_per_sample: u32, options: Options) -> Vec<u8>
         .collect();
     let mut file = Cursor::new(Vec::new());
     let mut writer =
-        FlacSampleWriter::new(&mut file, options, 44_100, bits_per_sample, 2, None).unwrap();
+        FlacSampleWriter::new(&mut file, Options::default(), 44_100, 16, 2, None).unwrap();
     writer.write(&samples).unwrap();
     writer.finalize().unwrap();
     file.into_inner()
@@ -755,116 +755,132 @@ fn without_length(mut flac: Vec<u8>) -> Vec<u8> {
     flac
 }
 
+/// Songs of one format, as they are and without their lengths.
+fn flacs_of_one_format(parts: &[f64]) -> [(Vec<u8>, String); 2] {
+    let parts: Vec<Part> = parts
+        .iter()
+        .map(|seconds| part(44_100, 2, *seconds))
+        .collect();
+    let songs = files("flac", &parts);
+    let what: Vec<f64> = parts.iter().map(|part| part.seconds).collect();
+    [
+        (songs.concat(), format!("{what:?} s")),
+        (
+            songs.into_iter().flat_map(without_length).collect(),
+            format!("{what:?} s without a length"),
+        ),
+    ]
+}
+
 #[test]
-fn two_flacs_of_one_format_play_to_the_end() {
-    let flac = |frames| uneven_flac(frames, 16, Options::default());
-    let long_frames = |frames| {
-        let options = Options::default().block_size(32_768).unwrap();
-        uneven_flac(frames, 24, options)
-    };
-    let song = flac(150_000);
-    let junk: Vec<u8> = noise(3_000_000).collect();
-    for (what, extension, frames, file) in [
-        (
-            "a shorter one",
-            "flac",
-            270_000,
-            [song.clone(), flac(120_000)].concat(),
-        ),
-        (
-            "a longer one",
-            "flac",
-            330_000,
-            [song.clone(), flac(180_000)].concat(),
-        ),
-        (
-            "the same",
-            "flac",
-            300_000,
-            [song.clone(), song.clone()].concat(),
-        ),
-        (
-            "three",
-            "flac",
-            420_000,
-            [&song[..], &flac(120_000), &song].concat(),
-        ),
-        (
-            "no length",
-            "flac",
-            270_000,
-            [without_length(song.clone()), without_length(flac(120_000))].concat(),
-        ),
-        (
-            "another extension",
-            "wav",
-            270_000,
-            [song.clone(), flac(120_000)].concat(),
-        ),
-        (
-            "long frames",
-            "flac",
-            275_000,
-            [long_frames(150_000), long_frames(125_000)].concat(),
-        ),
-        (
-            "many other bytes behind them",
-            "flac",
-            270_000,
-            [&song[..], &flac(120_000), &junk].concat(),
-        ),
-    ] {
-        let length = f64::from(frames) / 44_100.0;
-        // The last frame can't be told from other bytes right behind it.
-        let margin = if what.starts_with("many") {
-            0.1
-        } else {
-            0.0005
-        };
+fn flacs_of_one_format_play_to_the_end() {
+    for parts in [&[3.0, 3.0][..], &[3.0, 2.0], &[3.0, 6.0], &[3.0, 1.0, 2.0]] {
+        let length: f64 = parts.iter().sum();
+        for (file, what) in flacs_of_one_format(parts) {
+            let played = played("flac", &file);
+            let played_seconds = seconds(&played);
+            assert!(
+                (played_seconds - length).abs() < 0.0005,
+                "{what}: {played_seconds} s"
+            );
+            let error = largest_error(&played, 0.0, length, 2);
+            assert!(error < 0.02, "{what}: {error}");
 
-        let played = seconds(&played(extension, &file));
-        let analysis = analysis(extension, &file);
-
-        assert!(
-            (played - length).abs() < margin,
-            "{what}: {played} s of {length} s"
-        );
-        let analysed = analysis.duration.as_secs_f64();
-        assert!(
-            (analysed - length).abs() < margin,
-            "{what}: {analysed} s of {length} s"
-        );
-        assert!(!analysis.stops_early, "{what}");
+            let analysis = analysis("flac", &file);
+            let analysed = analysis.duration.as_secs_f64();
+            assert!((analysed - length).abs() < 0.0005, "{what}: {analysed} s");
+            assert!(!analysis.stops_early, "{what}");
+        }
     }
 }
 
 #[test]
-fn a_seek_in_two_flacs_of_one_format_lands_in_the_right_song() {
-    let flac = |frames| uneven_flac(frames, 16, Options::default());
-    let song = song("flac", &[flac(150_000), flac(120_000)].concat());
-    let whole = {
-        let (_deck, mut output) = load(&song.path, None);
-        read_to_end(&mut output)
-    };
-    let (deck, mut output) = load(&song.path, None);
-    for position in [5.0, 1.0, 3.5, 2.0, 0.0] {
-        deck.seek(Duration::from_secs_f64(position), SeekMode::Exact);
-        let event = next_answer(&deck, &mut output);
-        assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+fn a_seek_in_flacs_of_one_format_lands_in_the_right_song() {
+    for (file, what) in flacs_of_one_format(&[3.0, 6.0]) {
+        let song = song("flac", &file);
+        let (deck, mut output) = load(&song.path, None);
+        for mode in [SeekMode::Exact, SeekMode::Coarse] {
+            for position in [7.0, 2.0, 3.5, 0.0, 8.0] {
+                deck.seek(Duration::from_secs_f64(position), mode);
+                let event = next_answer(&deck, &mut output);
+                assert!(
+                    matches!(event, DeckEvent::Seeked { .. }),
+                    "{what}: {event:?}"
+                );
 
-        let rest = read_to_end(&mut output);
+                let rest = read_to_end(&mut output);
 
-        let expected = &whole[2 * (position * 48_000.0) as usize..];
-        assert!(
-            rest.len().abs_diff(expected.len()) <= 2,
-            "from {position} s"
-        );
-        // Past the first samples, which the resampler makes from what comes before them.
-        for (at, (sample, expected)) in rest.iter().zip(expected).enumerate().skip(1_000) {
-            assert!(
-                (sample - expected).abs() < 0.3,
-                "from {position} s: {sample} at {at}, not {expected}"
-            );
+                let margin = if mode == SeekMode::Exact { 0.0005 } else { 0.2 };
+                assert!(
+                    (seconds(&rest) - (9.0 - position)).abs() < margin,
+                    "{what}, {mode:?}: {} s from {position} s",
+                    seconds(&rest)
+                );
+            }
+        }
+    }
+}
+
+/// The largest frame of these songs is much larger than the others. So there are never too many bytes for
+/// one song, and only the numbers of the frames that go back while it plays tell that there are more.
+#[test]
+fn a_flac_that_does_not_play_all_of_its_songs_stops_early() {
+    let song = uneven_flac(300_000);
+    let longer = uneven_flac(600_000);
+    let mut damaged = song.clone();
+    let middle = song.len() / 2;
+    damaged[middle..middle + 3_000].fill(0x55);
+    for (what, songs) in [
+        ("the same", [song.clone(), song.clone()]),
+        ("a shorter one", [song.clone(), uneven_flac(200_000)]),
+        ("a longer one", [song.clone(), longer.clone()]),
+        ("a damaged one before it", [damaged, song.clone()]),
+        (
+            "no length",
+            [without_length(song.clone()), without_length(song.clone())],
+        ),
+        (
+            "no length and a longer one",
+            [without_length(song.clone()), without_length(longer)],
+        ),
+    ] {
+        assert!(analysis("flac", &songs.concat()).stops_early, "{what}");
+    }
+    assert!(!analysis("flac", &song).stops_early);
+
+    // Only a file that is named like a FLAC is searched for more songs.
+    let [(songs, _), _] = flacs_of_one_format(&[3.0, 3.0]);
+    assert!(analysis("wav", &songs).stops_early);
+}
+
+#[test]
+fn what_a_song_lacks_takes_nothing_from_the_one_after_it() {
+    let first = part(44_100, 2, 3.0);
+    let whole = flac(first, &samples(first, 0.0));
+    let mut damaged = whole.clone();
+    let middle = whole.len() / 2;
+    damaged[middle..middle + 30_000].fill(0x55);
+    // A frame starts with this, and then the number of 4,096 samples that it has before it.
+    let later = whole
+        .windows(5)
+        .position(|bytes| bytes[..2] == [0xFF, 0xF8] && bytes[4] == 12)
+        .unwrap();
+    let audio = whole
+        .windows(5)
+        .position(|bytes| bytes[..2] == [0xFF, 0xF8] && bytes[4] == 0)
+        .unwrap();
+    let starts_later = [&whole[..audio], &whole[later..]].concat();
+    for second in [part(44_100, 2, 4.0), part(48_000, 2, 4.0)] {
+        let second = flac(second, &samples(second, 0.0));
+        let alone = played("flac", &second);
+        for (what, first) in [("damaged", &damaged), ("starts later", &starts_later)] {
+            let joined = played("flac", &[&first[..], &second].concat());
+
+            assert!(joined.len() > alone.len() + 48_000, "{what}");
+            let after_the_first = &joined[joined.len() - alone.len()..];
+            // Past the first samples, which the resampler makes from what comes before them.
+            let error = error_of(&after_the_first[1_000..], &alone[1_000..]);
+            assert!(error < 0.02, "{what}: {error}");
         }
     }
 }
@@ -931,23 +947,33 @@ fn other_bytes_behind_a_song_take_nothing_from_it() {
     }
 }
 
+/// A FLAC with many other bytes in it can play as far as its first song goes, and then it has to say that
+/// it isn't whole.
+fn assert_whole_or_marked(extension: &str, what: &str, found: &Analysis, whole: Range<f64>) {
+    let analysed = found.duration.as_secs_f64();
+    let may_miss_a_song =
+        extension == "flac" && (what.starts_with("64") || what.starts_with("500"));
+    if may_miss_a_song && !whole.contains(&analysed) {
+        assert!(found.stops_early, "{extension}, {what}: {analysed} s");
+    } else {
+        assert!(
+            whole.contains(&analysed),
+            "{extension}, {what}: {analysed} s"
+        );
+        assert!(!found.stops_early, "{extension}, {what}");
+    }
+}
+
 #[test]
 fn a_song_behind_other_bytes_plays_too() {
     let part = part(44_100, 2, 2.0);
     for extension in ["mp3", "flac"] {
         let files = files(extension, &[part, part]);
         for (what, other) in other_bytes() {
-            let file = [&files[0][..], &other, &files[1]].concat();
-
-            let found = analysis(extension, &file);
+            let found = analysis(extension, &[&files[0][..], &other, &files[1]].concat());
 
             // The last frame of a FLAC can't be told from other bytes right behind it.
-            let analysed = found.duration.as_secs_f64();
-            assert!(
-                (3.9..4.001).contains(&analysed),
-                "{extension}, {what}: {analysed} s"
-            );
-            assert!(!found.stops_early, "{extension}, {what}");
+            assert_whole_or_marked(extension, &what, &found, 3.9..4.001);
         }
     }
 }
@@ -960,12 +986,7 @@ fn two_songs_with_other_bytes_behind_them_are_whole_and_without_their_end_they_a
         for (what, other) in other_bytes() {
             let found = analysis(extension, &[&first[..], &second, &other].concat());
 
-            let analysed = found.duration.as_secs_f64();
-            assert!(
-                (analysed - 6.0).abs() < 0.0005,
-                "{extension}, {what}: {analysed} s"
-            );
-            assert!(!found.stops_early, "{extension}, {what}");
+            assert_whole_or_marked(extension, &what, &found, 5.9995..6.0005);
         }
 
         let half = &second[..second.len() / 2];

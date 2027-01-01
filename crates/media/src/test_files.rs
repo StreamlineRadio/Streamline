@@ -1,11 +1,12 @@
-//! Files for the tests: songs with pictures in their tags, and files whose open or read waits until
-//! the test ends the wait. Those are a named pipe that nothing writes to, and a file that another
-//! program holds a write lease on.
+//! Files for the tests: songs with pictures in their tags, a file that counts what is read from it, and
+//! files whose open or read waits until the test ends the wait. Those are a named pipe that nothing
+//! writes to, and a file that another program holds a write lease on.
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use lofty::file::TaggedFileExt;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag, TagExt};
+use symphonia::core::io::MediaSource;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::WriteLease;
@@ -275,4 +277,34 @@ pub(crate) fn picture(kind: PictureType, mime_type: MimeType, data: Vec<u8>) -> 
         .pic_type(kind)
         .mime_type(mime_type)
         .build()
+}
+
+/// A file that counts the bytes read from it.
+pub(crate) struct CountingFile {
+    pub file: Cursor<Vec<u8>>,
+    pub bytes_read: Arc<AtomicU64>,
+}
+
+impl Read for CountingFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
+impl Seek for CountingFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl MediaSource for CountingFile {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.file.get_ref().len() as u64)
+    }
 }

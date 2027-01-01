@@ -173,6 +173,28 @@ export class Session {
 	}
 
 	/**
+	 * Moves the mouse pointer to each of `points`, in viewport pixels, one right after the other, so
+	 * it rests on none but the last.
+	 */
+	async sweepPointer(points: { x: number; y: number }[]): Promise<void> {
+		await send('POST', `${this.#url}/actions`, {
+			actions: [
+				{
+					type: 'pointer',
+					id: 'mouse',
+					parameters: { pointerType: 'mouse' },
+					actions: points.map(({ x, y }) => ({
+						type: 'pointerMove',
+						duration: 0,
+						x: Math.round(x),
+						y: Math.round(y)
+					}))
+				}
+			]
+		});
+	}
+
+	/**
 	 * Moves the mouse pointer to `to`, in viewport pixels, and keeps it there while `action` runs. The
 	 * mouse of the display can also move into the page, see `drag`, and until `action` is done the
 	 * page drops what comes from any other place.

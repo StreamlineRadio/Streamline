@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
@@ -7,6 +8,8 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const STORE_TIMEOUT_MS = 10_000;
+/** Well over the time the pointer rests on another entry before that takes the submenu over. */
+const PAST_SUBMENU_REST_MS = 600;
 const LINUX_ONLY = { skip: process.platform !== 'linux' };
 /** The values WebDriver gives these keys. */
 const KEYS = {
@@ -308,6 +311,19 @@ describe('the menu bar of the real app', () => {
 			await app.ui.movePointer(await centre(ALSA));
 
 			assert.equal(await submenuIsOpen(), true);
+			await closeEverything();
+		});
+
+		it('stays open when the pointer only passes over the entry under its own, and out of the menu', async () => {
+			await openSettings();
+			await app.ui.movePointer(await centre(AUDIO_HOST));
+			await waitUntil('the submenu', submenuIsOpen);
+			const under = await centre(LOUDNESS_TARGET_ITEM);
+
+			await app.ui.sweepPointer([under, { x: under.x, y: under.y + 100 }]);
+			await sleep(PAST_SUBMENU_REST_MS);
+
+			assert.equal(await menuIsOpen('Audio host'), true, 'the entry under its own took over');
 			await closeEverything();
 		});
 

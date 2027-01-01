@@ -316,6 +316,7 @@
 			class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-primary-100 hover:bg-primary-800 focus:bg-primary-800 focus:outline-none disabled:text-primary-500 disabled:hover:bg-transparent"
 			onclick={() => choose(entry)}
 			onpointerenter={inSubmenu ? undefined : hoverEntryWithoutSubmenu}
+			onpointerleave={inSubmenu ? undefined : stayInSubmenu}
 		>
 			{#if kind !== 'action'}
 				<span class="inline-flex size-3 shrink-0 items-center justify-center">
@@ -404,6 +405,7 @@
 								class="flex w-full items-center justify-between gap-4 px-3 py-1.5 text-left text-xs text-primary-100 hover:bg-primary-800 focus:bg-primary-800 focus:outline-none disabled:text-primary-500 disabled:hover:bg-transparent aria-expanded:bg-primary-800"
 								onclick={() => openSubmenuOf(entry, true)}
 								onpointerenter={(event) => hoverSubmenuParent(event, entry)}
+								onpointerleave={stayInSubmenu}
 							>
 								{entry.label}
 								<svg viewBox="0 0 16 16" class="size-3 shrink-0" aria-hidden="true">

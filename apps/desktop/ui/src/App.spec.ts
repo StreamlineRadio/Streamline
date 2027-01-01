@@ -1143,6 +1143,36 @@ describe('App', () => {
 		});
 	});
 
+	it('marks the stored loudness target and stores the one the user picks', async () => {
+		render(App);
+		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+		subscriptions[0][0].onmessage([
+			{
+				kind: 'snapshot',
+				epoch: 1,
+				seq: 1,
+				entries: [
+					{
+						instance: 'host',
+						interface: 'streamline:settings@1',
+						state: { 'ui.loudnessTarget': -23 }
+					}
+				]
+			}
+		]);
+
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Loudness target' }));
+		await vi.waitFor(() =>
+			expect(
+				screen.getByRole('menuitemradio', { name: '-23 LUFS (broadcast in Europe)' })
+			).toBeChecked()
+		);
+		await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Off' }));
+
+		expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.loudnessTarget', 0);
+	});
+
 	describe('the audio host', () => {
 		const settingsSnapshot = (host: string) => ({
 			kind: 'snapshot',

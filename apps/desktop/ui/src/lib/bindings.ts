@@ -1450,7 +1450,12 @@ export type SettingKey =
  *  Whether the Library checks the file of every item when Streamline starts, and not only
  *  of the items in view and the ones that load.
  */
-"library.checkAllMediaAtStart";
+"library.checkAllMediaAtStart" | 
+/**
+ *  The loudness in LUFS that the master is compared with, -70 to -1, and 0 for none. It only
+ *  changes what the status bar shows, never the sound.
+ */
+"ui.loudnessTarget";
 
 export type SettingValue = boolean | number | string;
 

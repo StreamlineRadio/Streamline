@@ -212,6 +212,14 @@ describe('the encoder count in the status bar of the real app', () => {
 
 /** The tooltip on the master level, which is only there while the mouse or the focus is on it. */
 const LOUDNESS = '[data-slot="master-level"] [role="tooltip"]';
+/** The line in it that compares the loudness with the target. */
+const COMPARISON = `${LOUDNESS} [data-testid="loudness-comparison"]`;
+
+const setLoudnessTarget = (app: RunningApp, value: number) =>
+	app.inspect.call('rpc', {
+		command: 'settings_set',
+		args: { key: 'ui.loudnessTarget', value }
+	});
 /** The room that a tooltip takes, and whether its values are on one line. */
 interface Size {
 	x: number;
@@ -347,6 +355,52 @@ describe('the level of the master in the real app', () => {
 		});
 		assert.deepEqual(await marks('[data-slot="master-level"] [role="meter"]'), []);
 	});
+
+	it('says how far the loudness is from a target, and nothing of one without', async () => {
+		await app.ui.withPointerAt(await middleOf('[data-slot="master-level"]'), async () => {
+			const line = () =>
+				run<string | null>(
+					`return document.querySelector(arguments[0])?.textContent.trim() ?? null;`,
+					COMPARISON
+				);
+			const says = (what: string, expected: RegExp) =>
+				waitUntil(what, async () => expected.test((await line()) ?? ''));
+			const size = () =>
+				run<{ width: number; height: number }>(
+					`const { width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
+					return { width, height };`,
+					LOUDNESS
+				);
+			await waitUntil('the tooltip', () =>
+				run<boolean>('return document.querySelector(arguments[0]) !== null;', LOUDNESS)
+			);
+			const withoutTarget = await size();
+			assert.equal(await line(), null);
+
+			// The tone is about -6.7 LUFS.
+			await setLoudnessTarget(app, -16);
+			await says('the loudness above', /^(9|10)\.\d LU above the target of -16 LUFS$/);
+			const above = await size();
+			assert.ok(above.height > withoutTarget.height, 'the tooltip has no line more');
+			await setLoudnessTarget(app, -7);
+			await says('the loudness on target', /^On target$/);
+			await setLoudnessTarget(app, -1);
+			await says('the loudness below', /^[56]\.\d LU below the target of -1 LUFS$/);
+
+			await setLoudnessTarget(app, -16);
+			await says('the loudness above again', /above the target of -16 LUFS$/);
+			await app.ui.executeScript(
+				`document.querySelector('[data-window-id="deck-1"] button[title="Pause"]').click();
+				return null;`
+			);
+			await says('a dash in silence', /^–$/);
+			assert.deepEqual(await size(), above);
+
+			await setLoudnessTarget(app, 0);
+			await waitUntil('the line to go', async () => (await line()) === null);
+			assert.deepEqual(await size(), withoutTarget);
+		});
+	});
 });
 
 const NARROW_WINDOW = { width: 800, height: 560 };
@@ -356,6 +410,8 @@ interface Language {
 	locale: string;
 	load: string;
 	loudness: [momentary: string, shortTerm: string, truePeak: string];
+	/** Every kind of line that compares with a target of -16 LUFS, with the widest numbers. */
+	comparisons: string[];
 	encoders: { none: string; one: string; many: string };
 }
 
@@ -365,6 +421,12 @@ const LANGUAGES: Language[] = [
 		locale: 'en_GB.UTF-8',
 		load: 'Load',
 		loudness: ['Momentary (0.4 s)', 'Short-term (3 s)', 'True peak'],
+		comparisons: [
+			'–',
+			'On target',
+			'88.8 LU above the target of -16 LUFS',
+			'88.8 LU below the target of -16 LUFS'
+		],
 		encoders: { none: '0 encoders active', one: '1 encoder active', many: '10 encoders active' }
 	},
 	{
@@ -372,6 +434,12 @@ const LANGUAGES: Language[] = [
 		locale: 'nl_NL.UTF-8',
 		load: 'Belasting',
 		loudness: ['Momentaan (0,4 s)', 'Korte termijn (3 s)', 'True peak'],
+		comparisons: [
+			'–',
+			'Op het doel',
+			'88,8 LU boven het doel van -16 LUFS',
+			'88,8 LU onder het doel van -16 LUFS'
+		],
 		encoders: { none: '0 encoders actief', one: '1 encoder actief', many: '10 encoders actief' }
 	}
 ];
@@ -504,6 +572,40 @@ for (const language of LANGUAGES) {
 				assert.ok(sizes[0].isOneLine);
 				assert.ok(sizes[0].x >= 0 && sizes[0].x + sizes[0].width <= (await windowWidth()));
 				assert.ok(sizes[0].y + sizes[0].height <= level.y);
+				assert.deepEqual(moved(before, await placements(app)), []);
+			});
+		});
+
+		it('keeps the size of the tooltip whatever its line on the target says, and stays in the window', async () => {
+			await setLoudnessTarget(app, -16);
+			const before = await placements(app);
+			const level = before.find(({ slot }) => slot === 'master-level');
+			assert.ok(level);
+			const middle = { x: level.x + level.width / 2, y: level.y + level.height / 2 };
+
+			await app.ui.withPointerAt(middle, async () => {
+				await waitUntil('the line on the target', () =>
+					app.ui.executeScript(`return document.querySelector(arguments[0]) !== null;`, COMPARISON)
+				);
+				const sizes = await app.ui.executeScript<Size[]>(
+					`const tooltip = document.querySelector(arguments[1]);
+					const line = document.querySelector(arguments[2]);
+					const lineHeight = parseFloat(getComputedStyle(line).lineHeight);
+					return arguments[0].map((text) => {
+						line.textContent = text;
+						const { x, y, width, height } = tooltip.getBoundingClientRect();
+						const isOneLine = line.getBoundingClientRect().height < lineHeight * 1.5;
+						return { x, y, width, height, isOneLine };
+					});`,
+					language.comparisons,
+					LOUDNESS,
+					COMPARISON
+				);
+
+				for (const size of sizes) assert.deepEqual(size, sizes[0]);
+				assert.ok(sizes[0].isOneLine);
+				assert.ok(sizes[0].x >= 0 && sizes[0].x + sizes[0].width <= (await windowWidth()));
+				assert.ok(sizes[0].y >= 0 && sizes[0].y + sizes[0].height <= level.y);
 				assert.deepEqual(moved(before, await placements(app)), []);
 			});
 		});

@@ -33,6 +33,11 @@
 	const masterLoudness = $derived(
 		store.state('master', 'streamline:master@1')?.loudness as MasterLoudness | undefined
 	);
+	// The host stores 0 for no target.
+	const loudnessTarget = $derived(
+		(store.state('host', 'streamline:settings@1')?.['ui.loudnessTarget'] as number | undefined) ||
+			undefined
+	);
 
 	const percent = (value: unknown) => (typeof value === 'number' ? value : undefined);
 	const levels = (value: unknown): [number, number] =>
@@ -57,6 +62,7 @@
 	renderLoad={percent(health?.renderLoadPercent)}
 	masterLevel={levels(masterRms)}
 	{masterLoudness}
+	{loudnessTarget}
 	warning={health?.warning === true}
 	{problems}
 />

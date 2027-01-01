@@ -21,6 +21,7 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	snapWindows: true,
 	askBeforeClosing: true,
 	dmabufRenderer: false,
+	loudnessTarget: 0,
 	version: '1.2.3',
 	modules: [],
 	onbringwindowsintoview: vi.fn(),
@@ -323,7 +324,7 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Audio host']);
+				).toEqual(['Audio host', 'Loudness target']);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
@@ -353,7 +354,7 @@ describe('HostMenuBar', () => {
 					within(menu)
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Graphics', 'Audio host']);
+				).toEqual(['Graphics', 'Audio host', 'Loudness target']);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
 				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
@@ -822,6 +823,133 @@ describe('HostMenuBar', () => {
 
 				expect(settingsSet).not.toHaveBeenCalled();
 			});
+		});
+	});
+
+	describe('the Loudness target submenu of Settings', () => {
+		const targetItem = () => screen.getByRole('menuitem', { name: 'Loudness target' });
+		const submenu = () => screen.getByRole('menu', { name: 'Loudness target' });
+		const radio = (name: string) => within(submenu()).getByRole('menuitemradio', { name });
+		const radioTexts = () =>
+			within(submenu())
+				.getAllByRole('menuitemradio')
+				.map((entry) => entry.textContent?.trim());
+		const openTargets = async () => {
+			await openMenu('Settings');
+			await fireEvent.click(targetItem());
+			await screen.findByRole('menu', { name: 'Loudness target' });
+		};
+
+		it('offers Off and the common targets, with the stored one marked', async () => {
+			render(HostMenuBar, props({ loudnessTarget: -23 }));
+
+			await openTargets();
+
+			expect(radioTexts()).toEqual([
+				'Off',
+				'-14 LUFS (music streaming)',
+				'-16 LUFS (podcasts)',
+				'-18 LUFS (speech)',
+				'-23 LUFS (broadcast in Europe)',
+				'-24 LUFS (TV in the US)'
+			]);
+			expect(radio('-23 LUFS (broadcast in Europe)')).toBeChecked();
+			expect(within(submenu()).getAllByRole('menuitemradio', { checked: true })).toHaveLength(1);
+		});
+
+		it('marks Off while there is no target', async () => {
+			render(HostMenuBar, props());
+
+			await openTargets();
+
+			expect(radio('Off')).toBeChecked();
+		});
+
+		it('marks nothing for a target that it does not offer', async () => {
+			render(HostMenuBar, props({ loudnessTarget: -15.5 }));
+
+			await openTargets();
+
+			expect(within(submenu()).queryAllByRole('menuitemradio', { checked: true })).toEqual([]);
+		});
+
+		it('says where it shows, and that it does not change the sound', async () => {
+			render(HostMenuBar, props());
+
+			await openTargets();
+
+			expect(
+				within(submenu()).getByText(
+					"Shows at the level in the status bar. It doesn't change the sound."
+				)
+			).toBeInTheDocument();
+		});
+
+		it.each([
+			['Off', 0],
+			['-14 LUFS (music streaming)', -14],
+			['-16 LUFS (podcasts)', -16],
+			['-18 LUFS (speech)', -18],
+			['-23 LUFS (broadcast in Europe)', -23],
+			['-24 LUFS (TV in the US)', -24]
+		])('stores %s as %i when the user picks it, and closes everything', async (name, stored) => {
+			render(HostMenuBar, props({ loudnessTarget: -1 }));
+			await openTargets();
+
+			await fireEvent.click(radio(name));
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.loudnessTarget', stored);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('follows the stored target while it is open', async () => {
+			const { rerender } = render(HostMenuBar, props());
+			await openTargets();
+
+			await rerender(props({ loudnessTarget: -16 }));
+
+			expect(radio('-16 LUFS (podcasts)')).toBeChecked();
+			expect(radio('Off')).not.toBeChecked();
+		});
+
+		it('warns and carries on when the host does not take the target', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			settingsSet.mockRejectedValue(new Error('no IPC'));
+			render(HostMenuBar, props());
+			await openTargets();
+
+			await fireEvent.click(radio('-16 LUFS (podcasts)'));
+
+			await waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot store the loudness target', new Error('no IPC'))
+			);
+		});
+
+		it('speaks Dutch on a Dutch system', async () => {
+			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			render(HostMenuBar, props());
+
+			await fireEvent.click(title('Instellingen'));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Luidheidsdoel' }));
+
+			const targets = screen.getByRole('menu', { name: 'Luidheidsdoel' });
+			expect(
+				within(targets)
+					.getAllByRole('menuitemradio')
+					.map((entry) => entry.textContent?.trim())
+			).toEqual([
+				'Uit',
+				'-14 LUFS (muziekstreaming)',
+				'-16 LUFS (podcasts)',
+				'-18 LUFS (spraak)',
+				'-23 LUFS (omroep in Europa)',
+				'-24 LUFS (tv in de VS)'
+			]);
+			expect(
+				within(targets).getByText(
+					'Te zien bij het niveau in de statusbalk. Het geluid verandert er niet door.'
+				)
+			).toBeInTheDocument();
 		});
 	});
 

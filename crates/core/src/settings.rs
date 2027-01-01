@@ -42,6 +42,10 @@ const MAX_DEVICE_ID_LENGTH: usize = 256;
 const DEFAULT_CLOCK: &str = "auto";
 /// Linear gain, at most 0 dB.
 const OUTPUT_VOLUME: RangeInclusive<f64> = 0.0..=1.0;
+/// LUFS. The meter of the master shows no loudness under -70 LUFS.
+const LOUDNESS_TARGET: RangeInclusive<f64> = -70.0..=-1.0;
+/// What `ui.loudnessTarget` is while there is no target.
+const NO_LOUDNESS_TARGET: i32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum SettingKey {
@@ -88,6 +92,10 @@ pub enum SettingKey {
     /// of the items in view and the ones that load.
     #[serde(rename = "library.checkAllMediaAtStart")]
     LibraryCheckAllMediaAtStart,
+    /// The loudness in LUFS that the master is compared with, -70 to -1, and 0 for none. It only
+    /// changes what the status bar shows, never the sound.
+    #[serde(rename = "ui.loudnessTarget")]
+    UiLoudnessTarget,
 }
 
 /// The values of `audio.host`. Auto is cpal's order: PipeWire when its daemon runs, then
@@ -142,8 +150,8 @@ impl FromStr for AudioHost {
 pub enum SettingValue {
     Bool(bool),
     Integer(i32),
-    /// Any other number. Only `audio.outputVolume` takes one, and only the Local Output sets it.
-    /// From the UI it only lets such a number reach the checks, so it is refused with an
+    /// Any other number, which `audio.outputVolume` and `ui.loudnessTarget` take. From the UI
+    /// it also lets such a number reach the checks of the other keys, so it is refused with an
     /// `invalid` error instead of a failure to read the arguments.
     #[specta(skip)]
     Real(f64),
@@ -169,7 +177,7 @@ impl From<streamline_db::Error> for SettingsError {
 }
 
 impl SettingKey {
-    const ALL: [SettingKey; 12] = [
+    const ALL: [SettingKey; 13] = [
         SettingKey::AudioClock,
         SettingKey::AudioBufferFrames,
         SettingKey::AudioHost,
@@ -182,6 +190,7 @@ impl SettingKey {
         SettingKey::UiDmabufRenderer,
         SettingKey::LibraryAskBeforeRemovingFromFolder,
         SettingKey::LibraryCheckAllMediaAtStart,
+        SettingKey::UiLoudnessTarget,
     ];
 
     /// The name the key has in the database, the store and the UI.
@@ -199,6 +208,7 @@ impl SettingKey {
             SettingKey::UiDmabufRenderer => "ui.dmabufRenderer",
             SettingKey::LibraryAskBeforeRemovingFromFolder => "library.askBeforeRemovingFromFolder",
             SettingKey::LibraryCheckAllMediaAtStart => "library.checkAllMediaAtStart",
+            SettingKey::UiLoudnessTarget => "ui.loudnessTarget",
         }
     }
 
@@ -207,7 +217,9 @@ impl SettingKey {
             SettingKey::AudioClock | SettingKey::AudioHost | SettingKey::AudioOutputDevice => {
                 FieldType::String
             }
-            SettingKey::AudioBufferFrames | SettingKey::AudioOutputVolume => FieldType::Number,
+            SettingKey::AudioBufferFrames
+            | SettingKey::AudioOutputVolume
+            | SettingKey::UiLoudnessTarget => FieldType::Number,
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
@@ -235,6 +247,7 @@ impl SettingKey {
             SettingKey::UiDmabufRenderer | SettingKey::LibraryCheckAllMediaAtStart => {
                 Some(SettingValue::Bool(false))
             }
+            SettingKey::UiLoudnessTarget => Some(SettingValue::Integer(NO_LOUDNESS_TARGET)),
         }
     }
 
@@ -280,6 +293,22 @@ impl SettingKey {
                 Ok(())
             }
             (SettingKey::AudioOutputVolume, _) => invalid("a number from 0 to 1"),
+            (SettingKey::UiLoudnessTarget, SettingValue::Integer(NO_LOUDNESS_TARGET)) => Ok(()),
+            (SettingKey::UiLoudnessTarget, SettingValue::Integer(lufs))
+                if LOUDNESS_TARGET.contains(&f64::from(*lufs)) =>
+            {
+                Ok(())
+            }
+            (SettingKey::UiLoudnessTarget, SettingValue::Real(lufs))
+                if LOUDNESS_TARGET.contains(lufs) =>
+            {
+                Ok(())
+            }
+            (SettingKey::UiLoudnessTarget, _) => invalid(&format!(
+                "a number from {} to {}, or {NO_LOUDNESS_TARGET} for none",
+                LOUDNESS_TARGET.start(),
+                LOUDNESS_TARGET.end()
+            )),
             (
                 SettingKey::SecretsFileFallback
                 | SettingKey::UpdatesAutoCheck
@@ -311,6 +340,10 @@ impl SettingKey {
             }
             SettingKey::AudioBufferFrames => SettingValue::Integer(stored.parse().ok()?),
             SettingKey::AudioOutputVolume => SettingValue::Real(stored.parse().ok()?),
+            SettingKey::UiLoudnessTarget => match stored.parse() {
+                Ok(whole) => SettingValue::Integer(whole),
+                Err(_) => SettingValue::Real(stored.parse().ok()?),
+            },
             SettingKey::SecretsFileFallback
             | SettingKey::UpdatesAutoCheck
             | SettingKey::UiSnapWindows
@@ -624,7 +657,8 @@ mod tests {
                 "ui.askBeforeClosingWindow": true,
                 "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
-                "library.checkAllMediaAtStart": false
+                "library.checkAllMediaAtStart": false,
+                "ui.loudnessTarget": 0
             })
             .as_object()
             .unwrap()
@@ -845,6 +879,69 @@ mod tests {
     }
 
     #[test]
+    fn a_loudness_target_is_stored_and_read_back_and_0_turns_it_off() {
+        let fixture = Fixture::new();
+
+        for target in [
+            SettingValue::Integer(-16),
+            SettingValue::Real(-16.5),
+            SettingValue::Integer(-70),
+            SettingValue::Integer(-1),
+            SettingValue::Integer(0),
+        ] {
+            fixture
+                .settings
+                .set(SettingKey::UiLoudnessTarget, target.clone())
+                .unwrap();
+
+            let (store, settings) = fixture.restart();
+            assert_eq!(
+                settings.get(SettingKey::UiLoudnessTarget).unwrap(),
+                Some(target.clone())
+            );
+            assert_eq!(
+                published(&store)["ui.loudnessTarget"],
+                to_json(Some(target))
+            );
+        }
+    }
+
+    #[test]
+    fn a_loudness_target_outside_its_range_is_refused_and_a_stored_one_is_ignored() {
+        let fixture = Fixture::new();
+
+        for target in [
+            SettingValue::Integer(-71),
+            SettingValue::Real(-70.1),
+            SettingValue::Real(-0.5),
+            SettingValue::Integer(1),
+            SettingValue::Integer(16),
+            SettingValue::Real(f64::NAN),
+            SettingValue::Bool(false),
+            text("-16"),
+        ] {
+            let outcome = fixture
+                .settings
+                .set(SettingKey::UiLoudnessTarget, target.clone());
+            assert!(
+                matches!(outcome, Err(SettingsError::Invalid(_))),
+                "{target:?}: {outcome:?}"
+            );
+        }
+        for stored in ["-100", "14", "loud", "NaN", "-inf", ""] {
+            fixture.write_row("ui.loudnessTarget", stored);
+
+            let (store, settings) = fixture.restart();
+            assert_eq!(
+                settings.get(SettingKey::UiLoudnessTarget).unwrap(),
+                Some(SettingValue::Integer(0)),
+                "{stored:?}"
+            );
+            assert_eq!(published(&store)["ui.loudnessTarget"], json!(0));
+        }
+    }
+
+    #[test]
     fn the_file_fallback_cannot_be_set_here() {
         let Fixture {
             store, settings, ..
@@ -1003,7 +1100,8 @@ mod tests {
                 "ui.askBeforeClosingWindow": true,
                 "ui.dmabufRenderer": false,
                 "library.askBeforeRemovingFromFolder": true,
-                "library.checkAllMediaAtStart": false
+                "library.checkAllMediaAtStart": false,
+                "ui.loudnessTarget": 0
             })
             .as_object()
             .unwrap()

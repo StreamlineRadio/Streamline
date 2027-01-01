@@ -7,6 +7,7 @@
 
 	let {
 		audioHost,
+		loudnessTarget,
 		snapWindows,
 		askBeforeClosing,
 		dmabufRenderer,
@@ -16,6 +17,8 @@
 		onaddmodule
 	}: {
 		audioHost: AudioHost;
+		/** In LUFS, and 0 for none. */
+		loudnessTarget: number;
 		snapWindows: boolean;
 		askBeforeClosing: boolean;
 		dmabufRenderer: boolean;
@@ -64,6 +67,21 @@
 			.catch((err) => console.warn('cannot store the audio host', err));
 	}
 
+	const loudnessTargets = [
+		{ lufs: 0, label: m.settings_loudness_target_off },
+		{ lufs: -14, label: m.settings_loudness_target_music_streaming },
+		{ lufs: -16, label: m.settings_loudness_target_podcasts },
+		{ lufs: -18, label: m.settings_loudness_target_speech },
+		{ lufs: -23, label: m.settings_loudness_target_europe },
+		{ lufs: -24, label: m.settings_loudness_target_us_tv }
+	];
+
+	function chooseLoudnessTarget(lufs: number) {
+		commands
+			.settingsSet('ui.loudnessTarget', lufs)
+			.catch((err) => console.warn('cannot store the loudness target', err));
+	}
+
 	// WebKitGTK is the web view on Linux only, and the renderer is read at the next start.
 	const onLinux = /linux/i.test(navigator.userAgent);
 
@@ -92,9 +110,8 @@
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
-				// Graphics comes first, with one entry on the line of its own, so the pointer goes straight
-				// into its submenu. Audio host comes last: an entry under it would close its submenu when
-				// the pointer goes diagonally from Audio host into the submenu.
+				// Graphics has one entry, on the line of its own, so the pointer goes straight into its
+				// submenu.
 				...(onLinux
 					? [
 							{
@@ -131,6 +148,20 @@
 							onchoose: () => chooseHost(host)
 						})),
 						{ id: 'hint', label: m.settings_audio_host_hint(), kind: 'info', apart: true }
+					]
+				},
+				{
+					id: 'loudness-target',
+					label: m.settings_loudness_target(),
+					entries: [
+						...loudnessTargets.map(({ lufs, label }) => ({
+							id: String(lufs),
+							label: label(),
+							kind: 'radio' as const,
+							checked: lufs === loudnessTarget,
+							onchoose: () => chooseLoudnessTarget(lufs)
+						})),
+						{ id: 'hint', label: m.settings_loudness_target_hint(), kind: 'info', apart: true }
 					]
 				}
 			]

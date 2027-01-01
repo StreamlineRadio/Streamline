@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MenuBar, { type Menu } from './MenuBar.svelte';
 
@@ -890,7 +891,7 @@ describe('MenuBar', () => {
 			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
 		});
 
-		it('closes when the pointer moves onto another entry of the menu', async () => {
+		it('closes once the pointer rests on another entry of the menu', async () => {
 			render(MenuBar, { menus: settings() });
 			await openSettings();
 			await fireEvent.pointerEnter(parent());
@@ -898,7 +899,120 @@ describe('MenuBar', () => {
 
 			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Plain' }));
 
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+			await waitFor(() =>
+				expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument()
+			);
+		});
+
+		it('stays open when the pointer goes over another entry on the way to it', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+			vi.useFakeTimers();
+
+			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Plain' }));
+			vi.advanceTimersByTime(100);
+			await fireEvent.pointerEnter(screen.getByRole('menu', { name: 'Host' }));
+			vi.advanceTimersByTime(1000);
+			await tick();
+
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+		});
+
+		it('stays closed when it was closed with a key while the pointer rested on another entry', async () => {
+			const twoSubmenus = settings();
+			twoSubmenus[0].entries.push({ id: 'other', label: 'Other', entries: [] });
+			render(MenuBar, { menus: twoSubmenus });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+			vi.useFakeTimers();
+
+			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Other' }));
+			await key(parent(), 'Escape');
+			vi.advanceTimersByTime(1000);
+			await tick();
+
 			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.queryByRole('menu', { name: 'Other' })).not.toBeInTheDocument();
+		});
+
+		describe('when the pointer leaves another entry before it rested there', () => {
+			const entry = (name: string) => screen.getByRole('menuitem', { name });
+			const isOpen = (name: string) => screen.queryByRole('menu', { name }) !== null;
+			const pass = async (name: string) => {
+				await fireEvent.pointerEnter(entry(name));
+				vi.advanceTimersByTime(60);
+				await fireEvent.pointerLeave(entry(name));
+			};
+			const wait = async (milliseconds: number) => {
+				vi.advanceTimersByTime(milliseconds);
+				await tick();
+			};
+
+			beforeEach(async () => {
+				const twoSubmenus = settings();
+				twoSubmenus[0].entries.push({ id: 'other', label: 'Other', entries: [] });
+				render(MenuBar, { menus: twoSubmenus });
+				await openSettings();
+				await fireEvent.pointerEnter(parent());
+				await submenu();
+				vi.useFakeTimers();
+			});
+
+			it.each(['Plain', 'Other'])(
+				'stays open after a brush of %s and out of the menu',
+				async (name) => {
+					await pass(name);
+					await wait(1000);
+
+					expect(isOpen('Host')).toBe(true);
+					expect(isOpen('Other')).toBe(false);
+				}
+			);
+
+			it('stays open on a steep way into it, over an entry and then outside the menu', async () => {
+				await pass('Other');
+				await wait(300);
+				expect(isOpen('Host')).toBe(true);
+
+				await fireEvent.pointerEnter(screen.getByRole('menu', { name: 'Host' }));
+				await wait(1000);
+
+				expect(isOpen('Host')).toBe(true);
+				expect(isOpen('Other')).toBe(false);
+			});
+
+			it('goes to the next entry that the pointer comes to rest on', async () => {
+				await pass('Plain');
+				await fireEvent.pointerEnter(entry('Other'));
+				await wait(200);
+
+				expect(isOpen('Other')).toBe(true);
+				expect(isOpen('Host')).toBe(false);
+			});
+
+			it('stays open when the pointer goes back to its own entry', async () => {
+				await pass('Other');
+				await fireEvent.pointerEnter(parent());
+				await wait(1000);
+
+				expect(isOpen('Host')).toBe(true);
+				expect(isOpen('Other')).toBe(false);
+			});
+
+			it('has no rest left to run once the menu is closed', async () => {
+				await fireEvent.pointerEnter(entry('Other'));
+				expect(vi.getTimerCount()).toBe(1);
+
+				await fireEvent.click(title('Settings'));
+				// Less than the rest, and enough for what closing itself leaves to run.
+				await wait(50);
+
+				expect(vi.getTimerCount()).toBe(0);
+			});
 		});
 
 		it('runs the entry that is chosen and closes everything, with the focus on the title', async () => {

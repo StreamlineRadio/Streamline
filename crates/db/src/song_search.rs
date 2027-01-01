@@ -16,6 +16,9 @@ pub struct SearchQuery {
     pub text: String,
     pub offset: u32,
     pub limit: u32,
+    /// Only the songs with a mark: the file is missing, or a deck can't play the song, or not to
+    /// its end.
+    pub only_marked: bool,
 }
 
 /// An entry of the list, with its song.
@@ -35,7 +38,8 @@ pub struct SearchPage {
 
 /// A page of the list's items that contain every whitespace-separated term of the query text in
 /// their title, artist, album or path, in the order of the list. Missing items are in it too.
-/// Blank text matches every item, and then the page is a range lookup on the position.
+/// With [`SearchQuery::only_marked`] only the items with a mark do. Blank text matches every item,
+/// and without that filter the page is then a range lookup on the position.
 ///
 /// Matching ignores case for ASCII only, which is as far as SQLite's `LIKE` goes. The total and
 /// the page come from one snapshot, so they agree while the writer writes. It can't run inside
@@ -44,7 +48,7 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
     let limit = query.limit.min(PAGE_SIZE);
     let terms: Vec<&str> = query.text.split_whitespace().collect();
     let _snapshot = conn.unchecked_transaction()?;
-    if terms.is_empty() {
+    if terms.is_empty() && !query.only_marked {
         let total = conn.query_row(
             "SELECT COUNT(*) FROM folder_entries WHERE folder_id = ?1",
             [&query.folder_id],
@@ -60,7 +64,14 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
         return Ok(SearchPage { items, total });
     }
 
-    let matches = matching_entries(conn, &query.folder_id, &terms, 0, u32::MAX)?;
+    let matches = matching_entries(
+        conn,
+        &query.folder_id,
+        &terms,
+        query.only_marked,
+        0,
+        u32::MAX,
+    )?;
     let mut item = conn.prepare(ITEM)?;
     let items = matches
         .iter()
@@ -74,19 +85,20 @@ pub fn search(conn: &Connection, query: &SearchQuery) -> Result<SearchPage, Erro
     })
 }
 
-/// The entry ids of the list's items that match the text, from the `offset`th on and at most
+/// The entry ids of the list's items that match the text and the filter, from the `offset`th on and at most
 /// `limit`, in the order of the list. It matches as [`search`] does, but answers with nothing
 /// but ids and is not cut to a page, so the webview can select a whole list with one call.
 pub fn entry_ids(
     conn: &Connection,
     folder_id: &str,
     text: &str,
+    only_marked: bool,
     offset: u32,
     limit: u32,
 ) -> Result<Vec<i64>, Error> {
     let terms: Vec<&str> = text.split_whitespace().collect();
-    if !terms.is_empty() {
-        return matching_entries(conn, folder_id, &terms, offset, limit);
+    if !terms.is_empty() || only_marked {
+        return matching_entries(conn, folder_id, &terms, only_marked, offset, limit);
     }
     let end = i64::from(offset) + i64::from(limit);
     Ok(conn
@@ -100,11 +112,13 @@ pub fn entry_ids(
 }
 
 /// The ids of the folder's entries that have each of the terms in their title, artist, album or
-/// path, from the `offset`th on and at most `limit`, in the order of the folder.
+/// path, and with `only_marked` also a mark, from the `offset`th on and at most `limit`, in the
+/// order of the folder.
 fn matching_entries(
     conn: &Connection,
     folder_id: &str,
     terms: &[&str],
+    only_marked: bool,
     offset: u32,
     limit: u32,
 ) -> Result<Vec<i64>, Error> {
@@ -115,7 +129,7 @@ fn matching_entries(
         EVERY_ENTRY
     };
     let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
-    let filter: String = (5..patterns.len() + 5)
+    let mut filter: String = (5..patterns.len() + 5)
         .map(|number| {
             let in_any_field = ["title", "artist", "album", "path"]
                 .map(|column| format!("songs.{column} LIKE ?{number} ESCAPE '\\'"))
@@ -123,6 +137,10 @@ fn matching_entries(
             format!(" AND ({in_any_field})")
         })
         .collect();
+    if only_marked {
+        filter.push_str(" AND ");
+        filter.push_str(songs::HAS_MARK);
+    }
     let mut parameters: Vec<&dyn ToSql> = vec![&folder_id, &index_query, &limit, &offset];
     parameters.extend(patterns.iter().map(|pattern| pattern as &dyn ToSql));
     Ok(conn
@@ -221,7 +239,7 @@ mod tests {
     use super::*;
     use crate::folder_entries;
     use crate::folders::{self, ALL_MEDIA, Folder};
-    use crate::songs::set_missing;
+    use crate::songs::{SongAnalysis, set_analysis, set_analysis_failed, set_missing};
     use crate::test_db;
 
     fn add_song(
@@ -286,6 +304,14 @@ mod tests {
             text: text.to_string(),
             offset: 0,
             limit: PAGE_SIZE,
+            only_marked: false,
+        }
+    }
+
+    fn marked(folder_id: &str, text: &str) -> SearchQuery {
+        SearchQuery {
+            only_marked: true,
+            ..query(folder_id, text)
         }
     }
 
@@ -634,19 +660,36 @@ mod tests {
             .map(|item| item.entry_id)
             .collect();
 
-        assert_eq!(entry_ids(&conn, ALL_MEDIA, "", 0, 10).unwrap(), all);
-        assert_eq!(entry_ids(&conn, ALL_MEDIA, "  ", 3, 4).unwrap(), all[3..7]);
-        assert_eq!(entry_ids(&conn, ALL_MEDIA, "", 8, 100).unwrap(), all[8..]);
-        assert!(entry_ids(&conn, ALL_MEDIA, "", 10, 5).unwrap().is_empty());
-        assert!(entry_ids(&conn, ALL_MEDIA, "", 0, 0).unwrap().is_empty());
-        let even: Vec<i64> = all.iter().copied().step_by(2).collect();
-        assert_eq!(entry_ids(&conn, ALL_MEDIA, "even", 0, 100).unwrap(), even);
+        assert_eq!(entry_ids(&conn, ALL_MEDIA, "", false, 0, 10).unwrap(), all);
         assert_eq!(
-            entry_ids(&conn, ALL_MEDIA, "EVEN", 1, 2).unwrap(),
+            entry_ids(&conn, ALL_MEDIA, "  ", false, 3, 4).unwrap(),
+            all[3..7]
+        );
+        assert_eq!(
+            entry_ids(&conn, ALL_MEDIA, "", false, 8, 100).unwrap(),
+            all[8..]
+        );
+        assert!(
+            entry_ids(&conn, ALL_MEDIA, "", false, 10, 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            entry_ids(&conn, ALL_MEDIA, "", false, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+        let even: Vec<i64> = all.iter().copied().step_by(2).collect();
+        assert_eq!(
+            entry_ids(&conn, ALL_MEDIA, "even", false, 0, 100).unwrap(),
+            even
+        );
+        assert_eq!(
+            entry_ids(&conn, ALL_MEDIA, "EVEN", false, 1, 2).unwrap(),
             even[1..3]
         );
         assert!(
-            entry_ids(&conn, ALL_MEDIA, "nothing", 0, 100)
+            entry_ids(&conn, ALL_MEDIA, "nothing", false, 0, 100)
                 .unwrap()
                 .is_empty()
         );
@@ -672,7 +715,7 @@ mod tests {
         .unwrap();
 
         for text in ["", "m"] {
-            let ids = entry_ids(&conn, ALL_MEDIA, text, 0, u32::MAX).unwrap();
+            let ids = entry_ids(&conn, ALL_MEDIA, text, false, 0, u32::MAX).unwrap();
             assert_eq!(ids.len(), (PAGE_SIZE * 3) as usize, "{text:?}");
         }
     }
@@ -762,5 +805,153 @@ mod tests {
             assert_eq!(page.items.len(), PAGE_SIZE as usize, "text {text:?}");
             assert_eq!(page.total, PAGE_SIZE + 5, "text {text:?}");
         }
+    }
+
+    /// Of a song whose audio the analysis found to stop before its end.
+    fn stops_early(conn: &Connection, song_id: &str) {
+        let analysis = SongAnalysis {
+            duration_sec: Some(1.0),
+            loudness_lufs: None,
+            true_peak_dbtp: None,
+            cue_in_ms: 0,
+            cue_out_ms: 1_000,
+            has_cover_art: false,
+            stops_early: true,
+        };
+        assert!(set_analysis(conn, song_id, &analysis, 1).unwrap());
+    }
+
+    /// A song of each kind, in All media in this order: one that plays, one whose file is missing,
+    /// one that doesn't play, one that stops early, and one whose damaged file was replaced.
+    fn seed_marks(conn: &Connection) -> Vec<String> {
+        let names = ["plays", "missing", "unplayable", "early", "replaced"];
+        let song_ids =
+            names.map(|name| add_song(conn, &format!("/m/{name}.mp3"), Some(name), Some("Band")));
+        enter(conn, ALL_MEDIA, &song_ids);
+        set_missing(conn, &song_ids[1], true).unwrap();
+        set_analysis_failed(conn, &song_ids[2]).unwrap();
+        stops_early(conn, &song_ids[3]);
+        conn.execute(
+            "UPDATE songs SET analysis_failed_key = 'the id it had' WHERE id = ?1",
+            [&song_ids[4]],
+        )
+        .unwrap();
+        song_ids.to_vec()
+    }
+
+    fn found(conn: &Connection, query: &SearchQuery) -> (Vec<String>, u32) {
+        let page = search(conn, query).unwrap();
+        let names = page.items.iter().filter_map(|item| item.song.title.clone());
+        (names.collect(), page.total)
+    }
+
+    #[test]
+    fn only_marked_lists_the_songs_with_a_mark_in_the_order_of_the_list() {
+        let (_dir, conn) = test_db();
+        let song_ids = seed_marks(&conn);
+
+        assert_eq!(
+            found(&conn, &marked(ALL_MEDIA, "")),
+            (
+                vec!["missing".into(), "unplayable".into(), "early".into()],
+                3
+            )
+        );
+        assert_eq!(found(&conn, &query(ALL_MEDIA, "")).1, 5);
+
+        set_missing(&conn, &song_ids[1], false).unwrap();
+        set_missing(&conn, &song_ids[0], true).unwrap();
+
+        assert_eq!(
+            found(&conn, &marked(ALL_MEDIA, "")),
+            (vec!["plays".into(), "unplayable".into(), "early".into()], 3)
+        );
+    }
+
+    #[test]
+    fn a_damaged_song_that_goes_missing_stays_in_the_marked_songs() {
+        let (_dir, conn) = test_db();
+        let song_ids = seed_marks(&conn);
+
+        set_missing(&conn, &song_ids[2], true).unwrap();
+        set_missing(&conn, &song_ids[3], true).unwrap();
+
+        assert_eq!(found(&conn, &marked(ALL_MEDIA, "")).1, 3);
+    }
+
+    #[test]
+    fn only_marked_looks_in_the_list_it_is_asked_for() {
+        let (_dir, conn) = test_db();
+        let song_ids = seed_marks(&conn);
+        add_folder(&conn, "pop");
+        // A song that is in the folder twice shows twice.
+        let [plays, missing, early] = [0, 1, 3].map(|index| song_ids[index].clone());
+        let entries =
+            folder_entries::insert(&conn, "pop", 0, &[&early, &plays, &missing, &early]).unwrap();
+
+        let page = search(&conn, &marked("pop", "")).unwrap();
+
+        let entry_ids: Vec<i64> = page.items.iter().map(|item| item.entry_id).collect();
+        assert_eq!(entry_ids, [entries[0], entries[2], entries[3]]);
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            entry_ids,
+            super::entry_ids(&conn, "pop", "", true, 0, u32::MAX).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_search_works_inside_the_marked_songs() {
+        let (_dir, conn) = test_db();
+        seed_marks(&conn);
+
+        assert_eq!(
+            found(&conn, &marked(ALL_MEDIA, "band")),
+            (
+                vec!["missing".into(), "unplayable".into(), "early".into()],
+                3
+            )
+        );
+        assert_eq!(
+            found(&conn, &marked(ALL_MEDIA, "play")),
+            (vec!["unplayable".into()], 1)
+        );
+        // Too short for the index.
+        assert_eq!(
+            found(&conn, &marked(ALL_MEDIA, "ly")),
+            (vec!["early".into()], 1)
+        );
+        assert_eq!(found(&conn, &marked(ALL_MEDIA, "plays.mp3")), (vec![], 0));
+    }
+
+    #[test]
+    fn a_page_of_marked_songs_starts_at_its_offset_among_them() {
+        let (_dir, conn) = test_db();
+        seed_marks(&conn);
+        let every = super::entry_ids(&conn, ALL_MEDIA, "", true, 0, u32::MAX).unwrap();
+
+        let page = search(
+            &conn,
+            &SearchQuery {
+                offset: 1,
+                limit: 1,
+                ..marked(ALL_MEDIA, "")
+            },
+        )
+        .unwrap();
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entry_id, every[1]);
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            super::entry_ids(&conn, ALL_MEDIA, "", true, 1, 5).unwrap(),
+            every[1..]
+        );
+        assert_eq!(
+            super::entry_ids(&conn, ALL_MEDIA, "", false, 0, u32::MAX)
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }

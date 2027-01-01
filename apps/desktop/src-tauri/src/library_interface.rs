@@ -502,6 +502,7 @@ fn read_list(conn: &Connection, query: ListQuery) -> Result<Value, CommandError>
             text: cut(&query.text.unwrap_or_default(), MAX_SEARCH_CHARS),
             offset: query.offset,
             limit: query.limit.unwrap_or(PAGE_SIZE),
+            only_marked: false,
         },
     )
     .map_err(refusal)?;
@@ -1064,6 +1065,7 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: PAGE_SIZE,
+                only_marked: false,
             };
             let page = self.library.page(&query).unwrap();
             page.items.into_iter().map(|item| item.song).collect()
@@ -1343,7 +1345,13 @@ mod tests {
         let mut shown = shop.wait_until_shown("the folders", |library| {
             library["folders"][0]["children"][0].is_object()
         });
-        for name in ["undoSortFolderId", "undoFolders", "undoSongs"] {
+        for name in [
+            "undoSortFolderId",
+            "undoFolders",
+            "undoSongs",
+            "fileCheckDone",
+            "fileCheckTotal",
+        ] {
             shown.remove(name).expect("it is for the app itself");
         }
         let shown: library::State = read_with_the_sdk(Value::Object(shown));

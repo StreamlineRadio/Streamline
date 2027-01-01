@@ -47,12 +47,13 @@
 		pickFiles: () => commands.pickFiles(songFiles, true),
 		pickFile: () => commands.pickFiles(songFiles, false),
 		pickFolders: () => commands.pickFolders(true),
-		page: (folderId, text, offset) => commands.libraryPage(folderId, text, offset),
+		page: (folderId, text, offset, onlyMarked) =>
+			commands.libraryPage(folderId, text, offset, onlyMarked),
 		checkAdd: (folderId, paths) => commands.libraryCheckAdd(folderId, paths),
 		add: async (request) => (await commands.libraryAdd(request)).skipped,
 		stopImport: (importId) => commands.libraryStopImport(importId),
-		entryIds: (folderId, text, offset, count) =>
-			commands.libraryEntryIds(folderId, text, offset, count),
+		entryIds: (folderId, text, offset, count, onlyMarked) =>
+			commands.libraryEntryIds(folderId, text, offset, count, onlyMarked),
 		move: (folderId, entryIds, line) => commands.libraryMove(folderId, entryIds, folderId, line),
 		moveByKeys: (folderId, entryIds, line, keyRow) =>
 			commands.libraryMoveByKeys(folderId, entryIds, line, keyRow),
@@ -80,6 +81,7 @@
 		dragSongs: (folderId, entryIds) =>
 			new SongDrag(() => commands.librarySongIds(folderId, entryIds)),
 		checkFiles: (songIds) => commands.libraryCheck(songIds),
+		checkAllFiles: () => commands.libraryCheckAll(),
 		locate: (folderId, entryId, path) => commands.libraryLocate(folderId, entryId, path),
 		deleteFromDevice: (items, permanently) => commands.libraryDeleteFromDevice(items, permanently),
 		saveOpenFolder: (folderId) => {
@@ -116,6 +118,7 @@
 <Library
 	revision={library.revision}
 	imports={library.imports}
+	fileCheck={library.fileCheck}
 	undoSortFolderId={library.undoSortFolderId}
 	undoFolders={library.undoFolders}
 	undoSongs={library.undoSongs}

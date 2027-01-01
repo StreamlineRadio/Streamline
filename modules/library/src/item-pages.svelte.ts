@@ -13,10 +13,12 @@ const KEPT_PAGES = 5;
  * requests and an old answer never replaces a newer one.
  */
 export class ItemPages {
-	/** `undefined` until the first answer. */
+	/** `undefined` until the first answer, and again when the Library forgets the count. */
 	total = $state<number | undefined>(undefined);
 	/** The last request failed. The next `show` asks again. */
 	failed = $state(false);
+	/** Counts the answers that were taken in, each of which may change the rows. */
+	answers = $state(0);
 	#pages = $state.raw<{ page: number; items: LibraryItem[] }[]>([]);
 	#fetchPage: (text: string, offset: number) => Promise<ItemPage>;
 	#text = '';
@@ -77,9 +79,9 @@ export class ItemPages {
 	}
 
 	/**
-	 * Another list shows, such as another folder: lists it from the top. Its items are not those of
-	 * the list before, so none of those show meanwhile. The count stays until the answer, so the
-	 * list keeps its size.
+	 * Another list shows, such as another folder, or only a part of it: lists it from the top. Its
+	 * items are not those of the list before, so none of those show meanwhile. The count stays until
+	 * the answer, so the list keeps its size.
 	 */
 	reopen() {
 		this.#pages = [];
@@ -133,6 +135,7 @@ export class ItemPages {
 		const others = this.#replaceAll ? [] : this.#pages.filter((kept) => kept.page !== page);
 		this.#replaceAll = false;
 		this.total = answer.total;
+		this.answers++;
 		this.#fresh.push(page);
 		const nearest = this.#wanted[0] ?? page;
 		this.#pages = [...others, { page, items: answer.items }]

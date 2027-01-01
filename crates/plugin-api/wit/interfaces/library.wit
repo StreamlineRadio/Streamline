@@ -263,6 +263,10 @@ interface state {
 		undo-folders: option<string>,
 		/// For the app itself.
 		undo-songs: option<string>,
+		/// For the app itself.
+		file-check-done: option<u64>,
+		/// For the app itself.
+		file-check-total: option<u64>,
 	}
 
 	record lists-changed {

@@ -30,6 +30,9 @@ export interface ItemPage {
 /** The id of the fixed list with every item. */
 export const ALL_MEDIA = 'all-media';
 
+/** More entries than a list holds: the host answers with the ones there are. */
+export const EVERY_ENTRY = 2 ** 32 - 1;
+
 /** The key of the window setting that gives the rows one line each. */
 export const COMPACT_VIEW = 'compactView';
 
@@ -183,14 +186,21 @@ export interface DragPoint extends Position {
 	copy: boolean;
 }
 
+/** How far a check of all files is: the songs it has been through, of those in the library. */
+export type FileCheck = { done: number; total: number };
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
 	pickFiles(): Promise<string[]>;
 	/** Opens the folder picker. Empty when the user cancels. */
 	pickFolders(): Promise<string[]>;
-	/** The page of the list that starts at `offset`. Blank text matches every item. */
-	page(folderId: string, text: string, offset: number): Promise<ItemPage>;
+	/**
+	 * The page of the list that starts at `offset`. Blank text matches every item. With
+	 * `onlyMarked`, only the items with a mark: a missing file, or one that a deck can't play, or
+	 * not to its end.
+	 */
+	page(folderId: string, text: string, offset: number, onlyMarked: boolean): Promise<ItemPage>;
 	/** Which of the paths are folders, and which of those clash with a folder in the list. */
 	checkAdd(folderId: string, paths: string[]): Promise<AddCheck>;
 	/**
@@ -201,10 +211,17 @@ export interface LibraryHost {
 	/** Ends the add. What it already added stays. */
 	stopImport(importId: number): Promise<unknown>;
 	/**
-	 * The ids of the entries at the positions `offset` to `offset + count` of the items of the list
-	 * that match the text, in the order of the list. It is how a range, or all of a list, gets selected.
+	 * The ids of the entries at the positions `offset` to `offset + count` of the items that `page`
+	 * lists for the text and `onlyMarked`, in the order of the list. It is how a range, or all of a
+	 * list, gets selected.
 	 */
-	entryIds(folderId: string, text: string, offset: number, count: number): Promise<number[]>;
+	entryIds(
+		folderId: string,
+		text: string,
+		offset: number,
+		count: number,
+		onlyMarked: boolean
+	): Promise<number[]>;
 	/**
 	 * Moves the entries to the line of their list, in order, where 0 is above the first item and the
 	 * number of items is below the last, as the list is drawn now.
@@ -294,6 +311,11 @@ export interface LibraryHost {
 	 * The list changes its revision when a check found something.
 	 */
 	checkFiles(songIds: string[]): Promise<unknown>;
+	/**
+	 * Checks the files of all songs in the background, also of those that were never in view. How far
+	 * that is comes in as a `FileCheck`. Does nothing while such a check runs.
+	 */
+	checkAllFiles(): Promise<unknown>;
 	/** Opens the file picker for one song. Empty when the user cancels. */
 	pickFile(): Promise<string[]>;
 	/**

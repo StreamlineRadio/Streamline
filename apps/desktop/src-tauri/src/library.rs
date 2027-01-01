@@ -270,13 +270,15 @@ pub struct LibraryPage {
 
 /// A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
 /// `offset` on. With search text, the items that have every word of it in their title, artist,
-/// album or path, in the order of the list.
+/// album or path, in the order of the list. With `only_marked`, which is off when left out, only
+/// the items whose file is missing, or that a deck can't play, or not to its end.
 #[tauri::command]
 pub async fn library_page(
     library: State<'_, Arc<Library>>,
     folder_id: String,
     text: String,
     offset: u32,
+    only_marked: Option<bool>,
 ) -> Result<LibraryPage, LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
@@ -286,6 +288,7 @@ pub async fn library_page(
                 text: cut(&text, MAX_SEARCH_CHARS),
                 offset,
                 limit: PAGE_SIZE,
+                only_marked: only_marked.unwrap_or(false),
             })
             .map_err(db_error)?;
         Ok(LibraryPage {
@@ -411,8 +414,8 @@ pub async fn library_stop_import(
 }
 
 /// The ids of the entries at the positions `offset` to `offset + count` of the items of the list
-/// `folder_id` that match the text, in the order of the list. This is how the webview selects a
-/// whole range, or all of the list, without having every page.
+/// `folder_id` that [`library_page`] finds for `text` and `only_marked`, in the order of the list.
+/// This is how the webview selects a whole range, or all of the list, without having every page.
 #[tauri::command]
 pub async fn library_entry_ids(
     library: State<'_, Arc<Library>>,
@@ -420,11 +423,18 @@ pub async fn library_entry_ids(
     text: String,
     offset: u32,
     count: u32,
+    only_marked: Option<bool>,
 ) -> Result<Vec<LibraryId>, LibraryError> {
     let library = Arc::clone(&library);
     blocking(move || {
         library
-            .entry_ids(&folder_id, &cut(&text, MAX_SEARCH_CHARS), offset, count)
+            .entry_ids(
+                &folder_id,
+                &cut(&text, MAX_SEARCH_CHARS),
+                only_marked.unwrap_or(false),
+                offset,
+                count,
+            )
             .map(|entry_ids| entry_ids.into_iter().map(LibraryId).collect())
             .map_err(db_error)
     })
@@ -825,6 +835,16 @@ pub async fn library_check(
     library
         .check_files(&song_ids)
         .map_err(|_| LibraryError::Busy)
+}
+
+/// Checks the file of every item of the library on the background pool, as "Check all" at startup
+/// does. The Library window asks for it when it shows only the items that can't play, so that a
+/// file that went away is among them without its row having been in view. Does nothing while such
+/// a check runs.
+#[tauri::command]
+pub async fn library_check_all(library: State<'_, Arc<Library>>) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.check_all_files().map_err(|_| LibraryError::Busy)).await
 }
 
 /// "Locate file": gives the item of the entry the file the user just picked, and fixes the other
@@ -1982,6 +2002,33 @@ pub(crate) mod tests {
         assert_eq!(middle, json!(ids[1..3]));
         assert_eq!(found, json!(ids[2..3]));
         assert_eq!(everything, json!(ids));
+    }
+
+    #[test]
+    fn the_webview_gets_only_the_marked_songs_when_it_asks_for_them() {
+        let app = TestApp::new();
+        let music = app.music(&["a", "b", "c"]);
+        app.add(&[&music]);
+        let ids = entry_ids(&app.wait_for_total(3));
+        let all = app.page("", 0);
+        std::fs::remove_file(music.join("b.mp3")).unwrap();
+        app.invoke("library_check", json!({"songIds": [song_id_of(&all, "b")]}));
+        app.wait_for_page("b missing", |page| {
+            missing(page) == pairs(&[("a", false), ("b", true), ("c", false)])
+        });
+
+        let page = app.invoke(
+            "library_page",
+            json!({"folderId": ALL_MEDIA, "text": "", "offset": 0, "onlyMarked": true}),
+        );
+        let selected = app.invoke(
+            "library_entry_ids",
+            json!({"folderId": ALL_MEDIA, "text": "", "offset": 0, "count": 10, "onlyMarked": true}),
+        );
+
+        assert_eq!(titles(&page), ["b"]);
+        assert_eq!(page["total"], 1);
+        assert_eq!(selected, json!([ids[1]]));
     }
 
     #[test]

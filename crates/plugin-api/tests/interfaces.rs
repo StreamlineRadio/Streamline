@@ -336,6 +336,8 @@ fn the_state_and_the_events_have_these_types() {
                 "undo-sort-folder-id: option<string>,",
                 "undo-folders: option<string>,",
                 "undo-songs: option<string>,",
+                "file-check-done: option<u64>,",
+                "file-check-total: option<u64>,",
             ],
         ),
         (
@@ -385,6 +387,8 @@ fn the_library_shows_this_state() {
             ("undoFolders", FieldType::String),
             ("undoSongs", FieldType::String),
             ("imports", FieldType::Json),
+            ("fileCheckDone", FieldType::Number),
+            ("fileCheckTotal", FieldType::Number),
         ],
     );
     assert!(library.has_event("listsChanged"));

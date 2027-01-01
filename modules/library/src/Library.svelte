@@ -7,6 +7,7 @@
 		faEllipsisVertical,
 		faFileCirclePlus,
 		faFileCircleXmark,
+		faFilterCircleXmark,
 		faFolderPlus
 	} from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
@@ -36,8 +37,10 @@
 	import { Selection } from './selection.svelte';
 	import {
 		ALL_MEDIA,
+		EVERY_ENTRY,
 		type CopyWhat,
 		type DragOver,
+		type FileCheck,
 		type ImportProgress,
 		type LibraryHost,
 		type LibraryItem,
@@ -64,6 +67,8 @@
 		revision: number;
 		/** The adds that run or wait. */
 		imports: ImportProgress[];
+		/** How far a check of all files is, or `null` while none runs. */
+		fileCheck: FileCheck | null;
 		/** The list whose last sort can be undone, if there is one. */
 		undoSortFolderId: string | null;
 		/** The last change of the folders that can be undone. */
@@ -93,6 +98,7 @@
 	const {
 		revision,
 		imports,
+		fileCheck,
 		undoSortFolderId,
 		undoFolders,
 		undoSongs,
@@ -139,7 +145,7 @@
 		{ what: 'fileLocation', label: () => m.library_copy_file_location() }
 	];
 
-	const pages = new ItemPages((text, offset) => host.page(shownFolderId, text, offset));
+	const pages = new ItemPages((text, offset) => host.page(shownFolderId, text, offset, onlyMarked));
 	const tracker = new ImportTracker(showFinished, showUnreadable);
 	const selection = new Selection();
 	const viewChecks = new ViewChecks((songIds) => host.checkFiles(songIds));
@@ -150,6 +156,8 @@
 	let chosenFolderId = $state(untrack(() => startFolderId));
 	/** What the search looks through while a folder is open. */
 	let searchScope = $state<'list' | 'library'>('list');
+	/** "Show only songs that can't play", which each window has for itself and doesn't keep. */
+	let onlyMarked = $state(false);
 	/** The folders whose subfolders show in the tree. */
 	const expanded = new SvelteSet<string>();
 	let isPicking = $state(false);
@@ -194,6 +202,8 @@
 	const openFolder = $derived(listed.find((folder) => folder.id === openFolderId));
 	const total = $derived(pages.total ?? 0);
 	const hasSearchText = $derived(searchText.trim() !== '');
+	/** A search, or only the songs that can't play, leaves songs out of the list. */
+	const isNarrowed = $derived(hasSearchText || onlyMarked);
 	/** The list the rows are of: the open one, or All media for a search of the whole library. */
 	const shownFolderId = $derived(
 		hasSearchText && searchScope === 'library' ? ALL_MEDIA : openFolderId
@@ -234,11 +244,18 @@
 	/** How to close the toast of each problem that shows now. */
 	const closeProblems = new SvelteMap<string, () => void>();
 	const listStatus = $derived.by(() => {
-		if (!importShown) {
-			return pages.total === undefined
-				? ''
-				: m.library_song_count({ count: total, total: numbers.format(total) });
-		}
+		const wording = onlyMarked ? m.library_cant_play_count : m.library_song_count;
+		const songCount =
+			pages.total === undefined ? '' : wording({ count: total, total: numbers.format(total) });
+		// While all files are checked the list may not be complete yet, so that stands for the count.
+		const songLine =
+			onlyMarked && fileCheck
+				? m.library_checking_files({
+						done: numbers.format(fileCheck.done),
+						total: numbers.format(fileCheck.total)
+					})
+				: songCount;
+		if (!importShown) return songLine;
 		const progress =
 			importShown.state !== 'adding'
 				? m.library_adding_waiting()
@@ -248,9 +265,14 @@
 							done: numbers.format(importShown.done),
 							total: numbers.format(importShown.total)
 						});
-		return imports.length > 1
-			? `${progress} · ${m.library_more_adds({ count: imports.length - 1 })}`
-			: progress;
+		return [
+			progress,
+			imports.length > 1 ? m.library_more_adds({ count: imports.length - 1 }) : '',
+			// While songs are added the line still says that only some of the songs show.
+			onlyMarked ? songLine : ''
+		]
+			.filter(Boolean)
+			.join(' · ');
 	});
 	const statusText = $derived(
 		selection.size > 0
@@ -309,8 +331,8 @@
 		get shownFolderId() {
 			return shownFolderId;
 		},
-		get hasSearchText() {
-			return hasSearchText;
+		get isNarrowed() {
+			return isNarrowed;
 		},
 		get listElement() {
 			return listElement;
@@ -367,8 +389,8 @@
 		get total() {
 			return total;
 		},
-		get hasSearchText() {
-			return hasSearchText;
+		get isNarrowed() {
+			return isNarrowed;
 		},
 		get openFolderId() {
 			return openFolderId;
@@ -408,7 +430,7 @@
 			{ label: m.library_select_all(), disabled: total === 0, onselect: selectAll },
 			{
 				label: m.library_sort_all(),
-				disabled: total === 0 || hasSearchText,
+				disabled: total === 0 || isNarrowed,
 				items: [
 					...sortFields.map(({ field, label }) => ({
 						label: label(),
@@ -419,6 +441,12 @@
 					})),
 					{ label: m.library_sort_shuffle(), onselect: shuffle }
 				]
+			},
+			{
+				label: m.library_only_cant_play(),
+				checked: onlyMarked,
+				separator: true,
+				onselect: toggleOnlyMarked
 			}
 		];
 		if (!menu?.ofRow) return listItems;
@@ -490,6 +518,14 @@
 		if (revision === shownRevision) return;
 		shownRevision = revision;
 		untrack(() => pages.refresh());
+	});
+
+	// A new page may no longer have a selected song. This waits for it, as the rows of before stay,
+	// and can be clicked, until it is there. An open menu or question keeps the songs it was opened
+	// for, so it also waits for those to close.
+	$effect(() => {
+		if (!pages.answers || !onlyMarked || menu || questions.asking) return;
+		untrack(() => void deselectUnshown());
 	});
 
 	// Another list shows, such as another folder: its rows are not those of the list before.
@@ -565,6 +601,40 @@
 		pages.search(searchText);
 		if (listElement) listElement.scrollTop = 0;
 		scrollTop = 0;
+	}
+
+	/** Turns "Show only songs that can't play" on or off, and lists from the top, as a search does. */
+	function toggleOnlyMarked() {
+		onlyMarked = !onlyMarked;
+		selection.clear();
+		// The count of the list as it was would be wrong in the new line, so it waits for the answer.
+		pages.total = undefined;
+		pages.reopen();
+		if (listElement) listElement.scrollTop = 0;
+		scrollTop = 0;
+		// A file that went away is only known of once its row was in view, or by a check of all files.
+		if (onlyMarked) {
+			host.checkAllFiles().catch((err) => console.warn('could not check all files', err));
+		}
+	}
+
+	/**
+	 * A song that lost its mark leaves the list that shows only the songs that can't play, and the
+	 * selection with it, so that what the user then removes or deletes is what shows.
+	 */
+	async function deselectUnshown() {
+		if (selection.size === 0) return;
+		const { answers } = pages;
+		try {
+			const shown = new Set(
+				await host.entryIds(shownFolderId, searchText, 0, EVERY_ENTRY, onlyMarked)
+			);
+			// After a newer page, or with a menu or question opened since, a later run does this.
+			if (!onlyMarked || answers !== pages.answers || menu || questions.asking) return;
+			selection.drop(selection.ids.filter((entryId) => !shown.has(entryId)));
+		} catch (err) {
+			console.warn('cannot see which of the selected songs still show', err);
+		}
 	}
 
 	function openFolderAt(folderId: string) {
@@ -651,7 +721,7 @@
 		const known = knownEntryIds(first, last);
 		if (known) return known;
 		try {
-			return await host.entryIds(shownFolderId, searchText, first, last - first + 1);
+			return await host.entryIds(shownFolderId, searchText, first, last - first + 1, onlyMarked);
 		} catch (err) {
 			console.warn('cannot select the songs', err);
 			say([changeErrorToast(err, m.library_select_failed())]);
@@ -669,9 +739,11 @@
 		if (range && selection.anchor !== null) {
 			const change = selection.expectChange();
 			const input = inputCount;
+			const askedRevision = revision;
 			const found = await rangeTo(index, item, previousSongId);
 			if (found && selection.version === change && input === inputCount) {
 				selection.range(found.entryIds, additive, found.anchorId);
+				if (onlyMarked && revision !== askedRevision) void deselectUnshown();
 			}
 		} else if (additive) {
 			selection.toggle(item.entryId);
@@ -727,9 +799,11 @@
 		if (total === 0) return;
 		const change = selection.expectChange();
 		const input = inputCount;
+		const askedRevision = revision;
 		const entryIds = await entryIdsBetween(0, total - 1);
 		if (entryIds && selection.version === change && input === inputCount) {
 			selection.selectAll(entryIds);
+			if (onlyMarked && revision !== askedRevision) void deselectUnshown();
 		}
 	}
 
@@ -1202,7 +1276,14 @@
 				<div
 					class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 p-2 text-center"
 				>
-					{#if hasSearchText}
+					{#if onlyMarked}
+						<!-- An empty list says nothing yet while files are still checked. -->
+						{#if !fileCheck}
+							<p class="text-xs text-primary-300">
+								{hasSearchText ? m.library_no_cant_play_matches() : m.library_all_can_play()}
+							</p>
+						{/if}
+					{:else if hasSearchText}
 						<p class="text-xs text-primary-300">{m.library_no_matches()}</p>
 					{:else if shownFolderId !== ALL_MEDIA}
 						<p class="text-sm font-medium text-primary-200">{m.library_folder_empty_title()}</p>
@@ -1222,6 +1303,15 @@
 
 	<div data-library-status class="flex h-6 shrink-0 items-center gap-1.5 text-xs text-primary-300">
 		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>
+		{#if onlyMarked}
+			<IconButton
+				icon={faFilterCircleXmark}
+				title={m.library_show_all()}
+				size="xs"
+				active
+				onclick={toggleOnlyMarked}
+			/>
+		{/if}
 		<div class="flex h-6 w-16 shrink-0 items-center justify-end">
 			{#if importShown}
 				<button

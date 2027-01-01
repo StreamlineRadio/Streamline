@@ -56,6 +56,13 @@ export class Selection {
 		this.version++;
 	}
 
+	/** Takes these songs out of the selection, as far as they are in it. */
+	drop(entryIds: number[]) {
+		let hasDropped = false;
+		for (const entryId of entryIds) hasDropped = this.#ids.delete(entryId) || hasDropped;
+		if (hasDropped) this.version++;
+	}
+
 	selectAll(entryIds: number[]) {
 		this.#ids.clear();
 		for (const entryId of entryIds) this.#ids.add(entryId);

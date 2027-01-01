@@ -18,6 +18,21 @@
 	"library_empty_title": "Nog geen nummers",
 	"library_empty_hint": "Voeg bestanden of een map met muziek toe om de bibliotheek te vullen, of sleep ze hierheen.",
 	"library_no_matches": "Geen nummers gevonden.",
+	"library_only_cant_play": "Alleen nummers tonen die niet afspelen",
+	"library_show_all": "Alle nummers tonen",
+	"library_cant_play_count": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} nummer dat niet afspeelt",
+				"countPlural=*": "{total} nummers die niet afspelen"
+			}
+		}
+	],
+	"library_checking_files": "Bestanden controleren: {done} van {total}",
+	"library_all_can_play": "Alles hier is af te spelen.",
+	"library_no_cant_play_matches": "Geen nummers gevonden die niet afspelen.",
 	"library_list_failed": "De nummers laadden niet. Scroll of pas het zoeken aan om het opnieuw te proberen.",
 	"library_missing": "Dit bestand is niet te vinden of te lezen.",
 	"library_unplayable": "Streamline kan dit bestand niet afspelen.",

@@ -1,11 +1,8 @@
 import { tick } from 'svelte';
 import { m } from './paraglide/messages.js';
 import type { Selection } from './selection.svelte';
-import type { LibraryHost } from './types';
+import { EVERY_ENTRY, type LibraryHost } from './types';
 import { changeErrorToast, type Said } from './words';
-
-/** More entries than a list holds: the host answers with the ones there are. */
-const EVERY_ENTRY = 2 ** 32 - 1;
 
 /** Presses of Alt+Up and Down that come sooner after each other than this are one move for "Undo". */
 const KEY_ROW_PAUSE_MS = 1_000;
@@ -27,7 +24,8 @@ type KeyMove = {
 interface KeyMovesContext {
 	readonly host: LibraryHost;
 	readonly shownFolderId: string;
-	readonly hasSearchText: boolean;
+	/** A search, or only the songs that can't play, leaves songs out of the list. */
+	readonly isNarrowed: boolean;
 	readonly listElement: HTMLElement | undefined;
 	selection: Selection;
 	say(toasts: Said[]): void;
@@ -63,7 +61,7 @@ export function createKeyMoves(library: KeyMovesContext) {
 	/** The list as the host has it right now. */
 	async function currentEntryIds(folderId: string): Promise<number[] | undefined> {
 		try {
-			return await library.host.entryIds(folderId, '', 0, EVERY_ENTRY);
+			return await library.host.entryIds(folderId, '', 0, EVERY_ENTRY, false);
 		} catch (err) {
 			console.warn('cannot read the list', err);
 			say([changeErrorToast(err, m.library_move_failed())]);
@@ -114,7 +112,7 @@ export function createKeyMoves(library: KeyMovesContext) {
 	 * drops the presses that wait, and so does closing the library.
 	 */
 	function pressToMoveByOne(step: 1 | -1, isHeldDown: boolean) {
-		if (library.hasSearchText || selection.size === 0) return;
+		if (library.isNarrowed || selection.size === 0) return;
 		keyRow = keyRowOfPress();
 		if (isHeldDown && isMovingWithKeys) return;
 		waitingKeyMoves.push({

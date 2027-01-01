@@ -13,6 +13,8 @@
 		disabled?: boolean;
 		/** The item takes something away, so it looks like it. */
 		destructive?: boolean;
+		/** For an item that turns something on and off: whether it is on. It then has a check. */
+		checked?: boolean;
 		/** Draws a line above the item. */
 		separator?: boolean;
 	}

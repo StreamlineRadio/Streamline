@@ -53,7 +53,9 @@ pub use streamline_media::ReadGate;
 /// `move`; `undoSongs`, the last change to what is in a list when that is what can be undone:
 /// `order`, `move` (to another list), `add` or `remove` (at most one of these three is set: there is
 /// one Undo, for the last change of any kind); and `imports`, the adds that run or wait, in the order
-/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. Those of the user come
+/// they run, as `{ id, state, total, done, alreadyThere, unreadable }`. `fileCheckDone` and
+/// `fileCheckTotal` say how far a check of all files is, and are null while none runs; they are for
+/// the app itself. Those of the user come
 /// before those of modules. `state` is `waiting` (also when it made way for the user, and then it
 /// keeps its counts), `adding`, `diskMissing` (tried again at the next start) or `failed` (also
 /// tried again at the next start). `total` is null until the files are counted, `alreadyThere` counts
@@ -92,7 +94,8 @@ struct Shared {
     /// The adds that run or wait. Their progress is published while holding this lock, so it
     /// reaches the store in order.
     imports: Mutex<import::Imports>,
-    /// The checks of files that wait. Never held while taking another lock.
+    /// The checks of files that wait. Never held while taking another lock, other than the
+    /// store's: how far "Check all" is gets published while holding it, so it arrives in order.
     checks: Mutex<files::Checks>,
     /// See [`Shared::on_change`].
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -462,6 +465,7 @@ impl Library {
         fields.insert("undoFolders".to_owned(), undo.1.into());
         fields.insert("undoSongs".to_owned(), undo.2.into());
         import::publish(&self.shared, &self.shared.imports(), fields);
+        files::publish(&self.shared, &self.shared.checks(), Map::new());
         Ok(())
     }
 

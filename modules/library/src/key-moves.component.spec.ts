@@ -228,7 +228,7 @@ describe('Library', () => {
 					expect.any(String)
 				)
 			);
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 2 ** 32 - 1);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 2 ** 32 - 1, false);
 		});
 
 		it('moves the song back when the list does not show the first move yet', async () => {
@@ -438,7 +438,7 @@ describe('Library', () => {
 				await finishMove(2);
 
 				expect(move).toHaveBeenNthCalledWith(2, 'all-media', [3], 5);
-				expect(entryIds).toHaveBeenLastCalledWith('all-media', '', 0, 2 ** 32 - 1);
+				expect(entryIds).toHaveBeenLastCalledWith('all-media', '', 0, 2 ** 32 - 1, false);
 			});
 
 			describe('when the user changes the order of the list after the press', () => {

@@ -55,8 +55,8 @@ interface SongsDragged {
 	at: Position;
 	entryIds: number[];
 	fromFolderId: string;
-	/** The songs a search found can only go to other modules: no Library window takes them. */
-	isFromSearch: boolean;
+	/** The songs of a narrowed list can only go to other modules: no Library window takes them. */
+	isFromNarrowed: boolean;
 }
 
 /** What the drags use of the Library. */
@@ -69,7 +69,8 @@ interface DragsContext {
 	scrollTop: number;
 	readonly rowHeight: number;
 	readonly total: number;
-	readonly hasSearchText: boolean;
+	/** A search, or only the songs that can't play, leaves songs out of the list. */
+	readonly isNarrowed: boolean;
 	readonly openFolderId: string;
 	readonly shownFolderId: string;
 	readonly folders: FolderNode[] | undefined;
@@ -123,7 +124,7 @@ export function createDrags(library: DragsContext) {
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
 	const pointer = $derived(
-		dragging?.isFromSearch ? null : (dragging?.at ?? draggedIn?.at ?? library.dragOver)
+		dragging?.isFromNarrowed ? null : (dragging?.at ?? draggedIn?.at ?? library.dragOver)
 	);
 	/** The list the dragged songs are from. `undefined` for files from the file manager. */
 	const songsFrom = $derived(dragging?.fromFolderId ?? draggedIn?.fromFolderId);
@@ -216,7 +217,7 @@ export function createDrags(library: DragsContext) {
 		const rect = library.listElement.getBoundingClientRect();
 		const isOverList = isInside(position, rect);
 		if (songsFrom !== undefined && !isOverList) return null;
-		if (library.hasSearchText || !isOverList)
+		if (library.isNarrowed || !isOverList)
 			return { kind: 'outline', folderId: library.openFolderId };
 		const line = lineAt(
 			position.y,
@@ -349,16 +350,16 @@ export function createDrags(library: DragsContext) {
 			library.lastSongId = item.entryId;
 			if (!selection.has(item.entryId)) selection.only(item.entryId);
 			const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
-			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
+			dragging = { at: origin, entryIds, fromFolderId, isFromNarrowed: library.isNarrowed };
 			outgoing = library.host.dragSongs(fromFolderId, entryIds);
 			return true;
 		},
 		move(at, { shift, add }) {
 			if (!dragging) return;
 			outgoing?.move({ ...at, shift, copy: add });
-			const { fromFolderId, isFromSearch } = dragging;
+			const { fromFolderId, isFromNarrowed } = dragging;
 			dragging = { ...dragging, at };
-			if (isFromSearch) return;
+			if (isFromNarrowed) return;
 			const other = songDropTargetAt(at, asDropTarget);
 			if (other !== hoveredWindow) hoveredWindow?.hover(null, fromFolderId);
 			hoveredWindow = other;
@@ -366,7 +367,7 @@ export function createDrags(library: DragsContext) {
 		},
 		drop(at, { shift, add }) {
 			if (!dragging) return;
-			const { fromFolderId, entryIds, isFromSearch } = dragging;
+			const { fromFolderId, entryIds, isFromNarrowed } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
 				: landingOf(targetAt(at, fromFolderId));
@@ -375,7 +376,7 @@ export function createDrags(library: DragsContext) {
 				say([failure(m.library_drag_failed())]);
 			});
 			endDrag();
-			if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
+			if (landing && !isFromNarrowed) dropSongs(fromFolderId, entryIds, landing, add);
 		},
 		cancel: endDrag
 	};

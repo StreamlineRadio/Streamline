@@ -19,7 +19,7 @@ use streamline_db::{Connection, Error, folder_entries};
 
 use crate::analyzer::{AnalyzeError, Analyzed, Analyzer, fails_until_the_file_changes};
 use crate::cache_sweep::{CacheSweep, Swept};
-use crate::song_reads::ReadLeftBehind;
+use crate::song_reads::Hanging;
 use crate::{Changed, Library};
 
 const PASS_THREAD: &str = "streamline-analysis";
@@ -37,10 +37,6 @@ const NEXT_LIMIT: usize = 16;
 /// How long the thread sleeps while there is nothing it can do. A job that ends and a song that
 /// loads wake it.
 const IDLE_PAUSE: Duration = Duration::from_millis(250);
-
-/// The parts that the folders of two files that hang must share at least, to count as one drive:
-/// `/mnt/a` and `/media/b` share only `/`, and two drives of Windows share nothing.
-const SHARED_PARTS: usize = 2;
 
 /// Between two times that the lists hear of songs that were analysed. They hear of all songs of that
 /// time at once, because each time they read their pages again.
@@ -103,15 +99,10 @@ struct State {
     retry_at: Option<Instant>,
     /// The cache or the database failed, so no song of a lap starts before `retry_at`.
     paused: bool,
-    hanging: Vec<HangingFolder>,
+    /// Laps skip the songs in these folders.
+    hanging: Hanging,
     /// Songs that the lists show as they were before their analysis.
     changed_songs: Vec<String>,
-}
-
-/// A folder on disk with files that hang. Laps skip the songs in it until none does.
-struct HangingFolder {
-    path: PathBuf,
-    reads: Vec<ReadLeftBehind>,
 }
 
 impl AnalysisPass {
@@ -238,7 +229,7 @@ impl Pass {
             }
         };
         let Some(song) = song else { return true };
-        if self.state().hangs(&song.path) {
+        if self.state().hanging.holds(&song.path) {
             return true;
         }
         if !self.library.pool.has_room(lane) {
@@ -298,7 +289,7 @@ impl Pass {
                 state.paused |= stops_the_laps;
                 state.set_aside.insert(song.path.clone());
                 if let AnalyzeError::Hangs(read) = err {
-                    state.add_hanging(Path::new(&song.path), read);
+                    state.hanging.add(Path::new(&song.path), read);
                 }
             }
         }
@@ -337,46 +328,11 @@ impl State {
         !self.running.contains_key(&song.id) && !self.set_aside.contains(&song.path)
     }
 
-    fn hangs(&self, path: &str) -> bool {
-        self.hanging
-            .iter()
-            .any(|folder| Path::new(path).starts_with(&folder.path))
-    }
-
-    /// The files next to one that hangs most likely hang too, so laps skip its folder. The folders of
-    /// two files that hang become the folder that both are in, which soon is the whole drive.
-    fn add_hanging(&mut self, path: &Path, read: ReadLeftBehind) {
-        let folder = path.parent().unwrap_or(path);
-        for hanging in &mut self.hanging {
-            let shared: PathBuf = hanging
-                .path
-                .components()
-                .zip(folder.components())
-                .take_while(|(one, other)| one == other)
-                .map(|(part, _)| part)
-                .collect();
-            if shared.components().count() >= SHARED_PARTS {
-                hanging.path = shared;
-                hanging.reads.push(read);
-                return;
-            }
-        }
-        self.hanging.push(HangingFolder {
-            path: folder.to_owned(),
-            reads: vec![read],
-        });
-    }
-
     /// Lets the songs go again that waited for a drive that answers now, or for the time to try again.
     /// A song that hung itself waits for that time too: its read can end just after the limit every
     /// time, and would start again without end.
     fn let_go(&mut self, now: Instant) {
-        let count = self.hanging.len();
-        for folder in &mut self.hanging {
-            folder.reads.retain(ReadLeftBehind::still_hangs);
-        }
-        self.hanging.retain(|folder| !folder.reads.is_empty());
-        if self.hanging.len() < count {
+        if self.hanging.let_go() {
             self.lap_needed = true;
         }
         if self.retry_at.is_some_and(|retry_at| now >= retry_at) {
@@ -583,6 +539,7 @@ mod tests {
     use streamline_media::AnalysisError;
 
     use super::*;
+    use crate::song_reads::ReadLeftBehind;
     use crate::testing::TestLibrary;
 
     /// Only for what hangs: the pass runs at the lowest priority.
@@ -979,14 +936,15 @@ mod tests {
             ..State::default()
         };
         let running = Arc::new(());
-        state.add_hanging(Path::new("/mnt/nas/1.mp3"), ReadLeftBehind::of(&running));
+        let read = ReadLeftBehind::of(&running);
+        state.hanging.add(Path::new("/mnt/nas/1.mp3"), read);
         state.let_go(now);
-        assert!(state.hangs("/mnt/nas/2.mp3") && !state.lap_needed);
+        assert!(state.hanging.holds("/mnt/nas/2.mp3") && !state.lap_needed);
 
         drop(running);
         state.let_go(now);
 
-        assert!(!state.hangs("/mnt/nas/2.mp3") && state.lap_needed);
+        assert!(!state.hanging.holds("/mnt/nas/2.mp3") && state.lap_needed);
         assert!(state.set_aside.contains("/media/disk/1.mp3") && state.paused);
         state.let_go(now + NEVER);
         assert!(state.set_aside.is_empty() && !state.paused);
@@ -1422,16 +1380,11 @@ mod tests {
     fn files_that_hang_in_two_folders_count_for_the_folder_that_both_are_in() {
         let folders = |paths: &[&str]| {
             let running = Arc::new(());
-            let mut state = State::default();
+            let mut hanging = Hanging::default();
             for path in paths {
-                state.add_hanging(Path::new(path), ReadLeftBehind::of(&running));
+                hanging.add(Path::new(path), ReadLeftBehind::of(&running));
             }
-            let folders: Vec<_> = state
-                .hanging
-                .iter()
-                .map(|folder| folder.path.clone())
-                .collect();
-            folders
+            hanging.folders()
         };
 
         assert_eq!(folders(&["/mnt/nas/a/1.mp3"]), [Path::new("/mnt/nas/a")]);

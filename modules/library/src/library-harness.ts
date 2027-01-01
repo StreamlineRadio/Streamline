@@ -122,6 +122,7 @@ export function renderLibrary({
 			cancel: () => {}
 		})),
 		checkFiles: vi.fn<LibraryHost['checkFiles']>(async () => null),
+		checkAllFiles: vi.fn<LibraryHost['checkAllFiles']>(async () => null),
 		pickFile: vi.fn<LibraryHost['pickFile']>(async () => []),
 		locate: vi.fn<LibraryHost['locate']>(async () => 1),
 		deleteFromDevice: vi.fn<LibraryHost['deleteFromDevice']>(async (): Promise<DeleteOutcome> => ({
@@ -173,6 +174,7 @@ export function renderLibrary({
 		startFolderId,
 		dragOver,
 		compact,
+		fileCheck: null,
 		host
 	});
 	return {

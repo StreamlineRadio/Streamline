@@ -264,6 +264,7 @@ fn only_the_main_window_reaches_the_library() {
         "library_undo_folders",
         "library_delete_folder",
         "library_check",
+        "library_check_all",
         "library_locate",
         "library_delete_from_device",
         "library_copy",

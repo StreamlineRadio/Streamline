@@ -276,13 +276,14 @@ impl Library {
         read_page(&self.reader(), query)
     }
 
-    /// The ids of the entries that [`Library::page`] finds for `text`, from the `offset`th on and
-    /// at most `limit` of them, in the order of the list. A page holds 200 items at most, and
+    /// The ids of the entries that [`Library::page`] finds for `text` and `only_marked`, from the
+    /// `offset`th on and at most `limit` of them, in the order of the list. A page holds 200 items at most, and
     /// this has no such cut: it is how the webview selects a whole list.
     pub fn entry_ids(
         &self,
         folder_id: &str,
         text: &str,
+        only_marked: bool,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<i64>, Error> {
@@ -290,6 +291,7 @@ impl Library {
             &self.reader(),
             folder_id,
             &cut_search_text(text),
+            only_marked,
             offset,
             limit,
         )
@@ -460,6 +462,7 @@ mod tests {
             text: text.to_owned(),
             offset: 0,
             limit: PAGE_SIZE,
+            only_marked: false,
         }
     }
 
@@ -875,9 +878,12 @@ mod tests {
         test.library.move_entries(&pop, &[ids[3]], &pop, 0).unwrap();
         let in_order = test.entry_ids_of(&pop);
 
-        let all = test.library.entry_ids(&pop, "", 0, 100).unwrap();
-        let middle = test.library.entry_ids(&pop, "", 1, 3).unwrap();
-        let found = test.library.entry_ids(&pop, "mp3 d", 0, 100).unwrap();
+        let all = test.library.entry_ids(&pop, "", false, 0, 100).unwrap();
+        let middle = test.library.entry_ids(&pop, "", false, 1, 3).unwrap();
+        let found = test
+            .library
+            .entry_ids(&pop, "mp3 d", false, 0, 100)
+            .unwrap();
 
         assert_eq!(all, in_order);
         assert_eq!(middle, in_order[1..4]);
@@ -890,7 +896,7 @@ mod tests {
         test.add_to_library(&["/m/song.mp3"]);
         let found = |text: String| {
             test.library
-                .entry_ids(ALL_MEDIA, &text, 0, 10)
+                .entry_ids(ALL_MEDIA, &text, false, 0, 10)
                 .unwrap()
                 .len()
         };

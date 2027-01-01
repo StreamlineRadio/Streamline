@@ -2569,7 +2569,7 @@ mod songs_that_go_along {
     }
 
     #[test]
-    fn an_encoder_keeps_every_sample_of_the_deck_that_the_user_chose() {
+    fn an_encoder_keeps_every_sample_of_the_deck_that_the_user_chose_also_when_names_change() {
         let (mut studio, mut decks) = playing(&["a", "b"]);
         let mut encoder = studio.encoder(1, "b");
         studio.listen();
@@ -2577,13 +2577,21 @@ mod songs_that_go_along {
         encoder.assert_hears("b");
 
         let routing = go_along(&mut decks, &["evening-a", "evening-b"]);
+        studio.wiring.open_layout();
+        studio.change(&decks.iter().collect::<Vec<_>>(), &routing);
+        encoder.assert_hears("b");
+        let after = samples(&encoder.blocks(), 0);
+
+        // The names of the two decks change places within the layout.
+        decks[0].player.go_to("evening-a", vec!["b".to_owned()]);
+        decks[1].player.go_to("evening-b", vec!["a".to_owned()]);
         studio.change(&decks.iter().collect::<Vec<_>>(), &routing);
 
         encoder.assert_hears("b");
-        let heard = [before, samples(&encoder.blocks(), 0)].concat();
+        let heard = [before, after, samples(&encoder.blocks(), 0)].concat();
         // The limiter of the encoder starts with silence.
         let heard = &heard[LOOKAHEAD_FRAMES..];
-        assert_eq!(heard.len(), 2 * BLOCKS * BLOCK_FRAMES - LOOKAHEAD_FRAMES);
+        assert_eq!(heard.len(), 3 * BLOCKS * BLOCK_FRAMES - LOOKAHEAD_FRAMES);
         let count = |sample: f32| (sample * 32_768.0) as u32 - 1;
         for pair in heard.windows(2) {
             assert_eq!(count(pair[1]), (count(pair[0]) + 3) % 8_192);

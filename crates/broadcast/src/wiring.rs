@@ -16,7 +16,8 @@
 //!
 //! A player can go to the window of another layout. The connections that it has go by that window then,
 //! so it plays on as it is. An encoder that the user gave the deck of one layout hears the same deck in
-//! the others.
+//! the others. It looks for that deck when it starts, when the user chooses, and when another layout
+//! opens, and never in between: a new or renamed deck doesn't change what is on air.
 //!
 //! What the DJ hears of a microphone (`SELF_MONITOR`) is there before push-to-talk, so it never gets on
 //! air: not to the master and not to an encoder, whatever the routing says, also not while that changes,
@@ -76,6 +77,8 @@ pub(crate) struct Wiring {
     is_changing: bool,
     /// Whether an input that isn't here may be on its way.
     inputs_may_come: bool,
+    /// Whether the next change is the one to another layout.
+    opens_layout: bool,
 }
 
 /// An encoder, by the id of the tap that it reads.
@@ -84,6 +87,9 @@ struct Encoder {
     tap: TapHandle,
     /// What the user chose.
     chosen: Endpoint,
+    /// The same in the layout that is open: another window when `chosen` is a deck of another layout.
+    /// It doesn't have to be there.
+    wanted: Endpoint,
     /// `None` for one that hears the master.
     own_input: Option<OwnInput>,
     heard: watch::Sender<Heard>,
@@ -201,8 +207,7 @@ impl<'a> Wanted<'a> {
         };
         let edges = routing.edges.iter();
         let edges = edges.filter(|edge| routing.input_kind(&edge.to) == Some(edge.target_kind));
-        let to_encoders = encoders.iter();
-        let to_encoders = to_encoders.filter_map(|encoder| encoder.wanted_edge(players));
+        let to_encoders = encoders.iter().filter_map(Encoder::wanted_edge);
         let edges = edges.cloned().chain(to_encoders);
         let edges: Vec<Edge> = edges.filter(|edge| has_output(&edge.from)).collect();
         let all_edges: Vec<&Edge> = edges.iter().collect();
@@ -301,13 +306,18 @@ impl Encoder {
         NodeId::Module(format!("encoder:{tap_id}"))
     }
 
+    /// Looks for what the user chose among these players, by the windows that they are in now.
+    fn look_among(&mut self, players: &[EnginePlayer]) {
+        self.wanted.clone_from(&self.chosen);
+        if let Some(player) = players.iter().find(|it| it.was_of(&self.chosen.node)) {
+            self.wanted.node = player.window();
+        }
+    }
+
     /// The connection for what the user chose. `None` for the master, which the encoder has a tap on.
-    fn wanted_edge(&self, players: &[EnginePlayer]) -> Option<Edge> {
-        let is_chosen = |player: &&EnginePlayer| player.was_of(&self.chosen.node);
-        let node = players.iter().find(is_chosen).map(EnginePlayer::window);
-        let node = node.unwrap_or_else(|| self.chosen.node.clone());
+    fn wanted_edge(&self) -> Option<Edge> {
         (self.chosen.node != MASTER).then(|| Edge {
-            from: Endpoint::new(node, &self.chosen.port),
+            from: self.wanted.clone(),
             to: Endpoint::new(Self::node(self.tap_id), IN),
             origin: Origin::Auto,
             target_kind: TargetKind::Input,
@@ -458,12 +468,18 @@ impl Wiring {
             routing: Routing::default(),
             is_changing: false,
             inputs_may_come: false,
+            opens_layout: false,
         }
     }
 
     /// While they may, no encoder is told that its input isn't here. The next change after that tells.
     pub(crate) fn set_inputs_may_come(&mut self, inputs_may_come: bool) {
         self.inputs_may_come = inputs_may_come;
+    }
+
+    /// The next change is the one to another layout, so every encoder looks for its deck in it.
+    pub(crate) fn open_layout(&mut self) {
+        self.opens_layout = true;
     }
 
     fn has_player(&self, player: &EnginePlayer) -> bool {
@@ -491,6 +507,11 @@ impl Wiring {
         send: impl FnOnce(Graph),
     ) -> Option<Unfinished<'a>> {
         self.follow_windows(players);
+        if mem::take(&mut self.opens_layout) {
+            for encoder in &mut self.encoders {
+                encoder.look_among(players);
+            }
+        }
         let replaced = self.set_params(routing);
         let mut wanted = Wanted::new(players, microphones, routing, &self.encoders, replaced);
         let edges: Vec<&Edge> = wanted.edges.iter().collect();
@@ -898,12 +919,13 @@ impl Wiring {
         let mut encoder = Encoder {
             tap_id,
             tap,
+            wanted: chosen.clone(),
             chosen,
             own_input: None,
             heard,
         };
-        let edge = encoder.wanted_edge(&self.players);
-        if let Some(edge) = edge.filter(|edge| self.fits(edge)) {
+        encoder.look_among(&self.players);
+        if let Some(edge) = encoder.wanted_edge().filter(|edge| self.fits(edge)) {
             encoder.own_input = Some(OwnInput::new(EncoderInputHandle::from_start()));
             encoder.tell(true);
             self.connections.push(Connection {
@@ -929,11 +951,12 @@ impl Wiring {
         self.connections.retain(|it| it.edge.to.node != node);
     }
 
-    /// What the encoder on this tap hears from the next change on.
+    /// What the encoder on this tap hears from the next change on. The same as before changes nothing.
     pub(crate) fn choose_input(&mut self, tap_id: u64, chosen: Endpoint) {
         let mut encoders = self.encoders.iter_mut();
-        if let Some(encoder) = encoders.find(|encoder| encoder.tap_id == tap_id) {
+        if let Some(encoder) = encoders.find(|it| it.tap_id == tap_id && it.chosen != chosen) {
             encoder.chosen = chosen;
+            encoder.look_among(&self.players);
         }
     }
 

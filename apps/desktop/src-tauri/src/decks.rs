@@ -244,7 +244,10 @@ impl Decks {
             .map(|deck| deck.player.clone())
             .collect();
         players.extend(added.iter().map(|deck| deck.player.clone()));
-        self.audio_engine.set_players(players, &routing);
+        match is_same_layout {
+            true => self.audio_engine.set_players(players, &routing),
+            false => self.audio_engine.open_layout(players, &routing),
+        }
         routing.publish(&waiting, &self.shared.store);
         for deck in &added {
             deck.control.start(&self.runtime, deck.player.meter());
@@ -331,8 +334,8 @@ impl Decks {
 }
 
 impl OpenDeck {
-    /// The engine has it in this window from the next `set_players` on. An encoder whose input is the
-    /// same deck in another layout, of these windows, hears it.
+    /// The engine has it in this window from its next change on. An encoder whose input is the same deck
+    /// in another layout, of these windows, finds it there.
     fn go_to(&mut self, window: &DeckWindow, elsewhere: &[DeckWindow]) {
         let same = elsewhere.iter().filter(|other| other.is_same_deck(window));
         let other_windows = same.map(|other| other.id.clone()).collect();
@@ -1241,7 +1244,10 @@ pub(crate) mod tests {
         use super::*;
 
         /// Every block that the encoder on this tap gets while `switch` runs, and for a while after it.
+        /// The only silence in it is that of the blocks that the engine was late for.
+        #[cfg(debug_assertions)]
         fn heard_over(rig: &Rig, switch: impl FnOnce() + Send) -> Vec<Block> {
+            let late_before = rig.engine_count("lateBlocks");
             let mut encoder = rig.engine.add_master_tap(1).unwrap();
             let mut heard = Vec::new();
             thread::scope(|scope| {
@@ -1257,6 +1263,9 @@ pub(crate) mod tests {
             });
             assert_eq!(encoder.dropped_blocks(), 0);
             rig.engine.remove_tap(1);
+            let silent = heard.iter().filter(|block| **block == SILENCE).count();
+            let late = rig.engine_count("lateBlocks") - late_before;
+            assert!(silent as u64 <= late, "{silent} silent, {late} late");
             heard
         }
 
@@ -1271,6 +1280,7 @@ pub(crate) mod tests {
         }
 
         /// A rig that counts the decks that it starts.
+        #[cfg(debug_assertions)]
         fn counting_rig() -> (Rig, Arc<AtomicU32>) {
             let read_gate = Arc::new(ReadGate::new());
             let starts = Arc::new(AtomicU32::new(0));
@@ -1283,6 +1293,7 @@ pub(crate) mod tests {
         }
 
         #[test]
+        #[cfg(debug_assertions)]
         fn a_song_plays_on_in_the_deck_with_the_same_letter() {
             let (rig, starts) = counting_rig();
             rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
@@ -1291,7 +1302,7 @@ pub(crate) mod tests {
             let before = rig.wait_for("deck-b", "the volume", |state| state["volume"] == 0.5);
             let count = starts.load(Ordering::Relaxed);
 
-            let heard = heard_over(&rig, || {
+            heard_over(&rig, || {
                 switch_to(&rig, "evening", &[("evening-b", "B"), ("evening-c", "C")]);
             });
 
@@ -1316,9 +1327,6 @@ pub(crate) mod tests {
             // Only the one that wasn't there yet, and no file was read again.
             assert_eq!(starts.load(Ordering::Relaxed), count + 1);
             assert!(rig.events_within(Duration::from_millis(50)).is_empty());
-            let silent = heard.iter().filter(|block| **block == SILENCE).count();
-            // The engine of a test can be late for a block, and that is silence too.
-            assert!(silent < 5, "{silent} of {} blocks", heard.len());
         }
 
         #[test]
@@ -1374,6 +1382,7 @@ pub(crate) mod tests {
         }
 
         #[test]
+        #[cfg(debug_assertions)]
         fn a_song_goes_along_next_to_one_that_fades_out_and_listens_to_its_window_meanwhile() {
             let rig = Rig::new();
             rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
@@ -1398,8 +1407,6 @@ pub(crate) mod tests {
             );
             assert!(has_no_deck(&rig, "deck-a") && has_no_deck(&rig, "deck-b"));
             assert!(heard.len() as f32 > LAYOUT_FADE.as_secs_f32() * 48_000.0 / 256.0);
-            let silent = heard.iter().filter(|block| **block == SILENCE).count();
-            assert!(silent < 5, "{silent} of {} blocks", heard.len());
         }
 
         #[test]
@@ -1505,6 +1512,182 @@ pub(crate) mod tests {
             rig.decks.set_enabled(true);
 
             assert_eq!(rig.state("evening-a")["currentSong"], Value::Null);
+        }
+    }
+
+    /// The user gave the encoder a deck of `main`. What it hears only changes when another layout opens,
+    /// when the user gives it another input, or when its deck closes.
+    mod a_running_encoder {
+        use streamline_audio::tap::TapReader;
+        use streamline_core::routing::{Edge, IN, Origin, TargetKind};
+
+        use super::*;
+
+        struct RunningEncoder {
+            tap_id: u64,
+            _tap: TapReader,
+        }
+
+        impl RunningEncoder {
+            fn start(rig: &Rig, tap_id: u64, chosen: &str) -> Self {
+                let input = Endpoint::new(NodeId::Module(chosen.to_owned()), OUT);
+                let (_tap, _) = rig.engine.add_tap(tap_id, input).unwrap();
+                Self { tap_id, _tap }
+            }
+
+            /// The Deck window that it hears. `None` for the master.
+            fn window(&self, rig: &Rig) -> Option<String> {
+                let encoder = NodeId::Module(format!("encoder:{}", self.tap_id));
+                let is_heard = |window: &String| {
+                    rig.engine.has_connection(&Edge {
+                        from: Endpoint::new(NodeId::Module(window.clone()), OUT),
+                        to: Endpoint::new(encoder.clone(), IN),
+                        origin: Origin::Auto,
+                        target_kind: TargetKind::Input,
+                    })
+                };
+                let open = lock(&rig.decks.open);
+                open.iter()
+                    .map(|deck| deck.window.id.clone())
+                    .find(is_heard)
+            }
+
+            #[track_caller]
+            fn assert_hears(&self, rig: &Rig, window: impl Into<Option<&'static str>>) {
+                assert_eq!(self.window(rig).as_deref(), window.into());
+            }
+        }
+
+        const MASTER: Option<&str> = None;
+        const MAIN: &[(&str, &str)] = &[("deck-a", "A"), ("deck-b", "B")];
+
+        /// Opens the layout, or has the open one follow when it is that.
+        fn open(rig: &Rig, id: &str, deck_windows: &[(&str, &str)]) {
+            rig.layouts.save(layout(id, deck_windows)).unwrap();
+            rig.decks.follow();
+        }
+
+        fn rename(rig: &Rig, window: &str, title: &str) {
+            rig.layouts.rename_instance(window, title).unwrap();
+            rig.decks.follow();
+        }
+
+        #[test]
+        fn stays_on_the_master_when_a_new_deck_gets_the_letter_of_its_deck() {
+            let rig = Rig::new();
+            open(&rig, "main", MAIN);
+            let encoder = RunningEncoder::start(&rig, 1, "deck-b");
+            encoder.assert_hears(&rig, "deck-b");
+            open(&rig, "evening", &[("evening-a", "A")]);
+            encoder.assert_hears(&rig, MASTER);
+
+            let with_b = [("evening-a", "A"), ("evening-b", "B")];
+            open(&rig, "evening", &with_b);
+
+            encoder.assert_hears(&rig, MASTER);
+            RunningEncoder::start(&rig, 2, "deck-b").assert_hears(&rig, "evening-b");
+            open(&rig, "main", MAIN);
+            encoder.assert_hears(&rig, "deck-b");
+            open(&rig, "evening", &with_b);
+            encoder.assert_hears(&rig, "evening-b");
+        }
+
+        #[test]
+        fn stays_on_its_deck_when_that_gets_another_name() {
+            let rig = Rig::new();
+            open(&rig, "main", MAIN);
+            let encoder = RunningEncoder::start(&rig, 1, "deck-b");
+            open(&rig, "evening", &[("evening-b", "B")]);
+            encoder.assert_hears(&rig, "evening-b");
+
+            rename(&rig, "evening-b", "Talk");
+            encoder.assert_hears(&rig, "evening-b");
+            open(
+                &rig,
+                "evening",
+                &[("evening-b", "Talk"), ("evening-new", "B")],
+            );
+            encoder.assert_hears(&rig, "evening-b");
+            // What a save of the encoder does when its input is the same.
+            let same = Endpoint::new(NodeId::Module("deck-b".to_owned()), OUT);
+            rig.engine.set_tap_input(1, same);
+
+            encoder.assert_hears(&rig, "evening-b");
+            RunningEncoder::start(&rig, 2, "deck-b").assert_hears(&rig, "evening-new");
+            open(&rig, "main", MAIN);
+            encoder.assert_hears(&rig, "deck-b");
+            open(&rig, "evening", &[("evening-b", "Talk")]);
+            encoder.assert_hears(&rig, MASTER);
+        }
+
+        #[test]
+        fn stays_on_the_master_when_a_deck_gets_the_name_of_its_deck() {
+            let rig = Rig::new();
+            open(&rig, "main", MAIN);
+            let encoder = RunningEncoder::start(&rig, 1, "deck-b");
+            open(&rig, "evening", &[("evening-c", "C")]);
+
+            rename(&rig, "evening-c", "B");
+
+            encoder.assert_hears(&rig, MASTER);
+            RunningEncoder::start(&rig, 2, "deck-b").assert_hears(&rig, "evening-c");
+            open(&rig, "main", MAIN);
+            encoder.assert_hears(&rig, "deck-b");
+            open(&rig, "evening", &[("evening-c", "B")]);
+            encoder.assert_hears(&rig, "evening-c");
+        }
+
+        #[test]
+        fn of_two_decks_with_one_name_stays_on_its_own_when_the_first_one_closes() {
+            let main = [("one", "Jingles"), ("two", "Jingles")];
+            let rig = Rig::new();
+            open(&rig, "main", &main);
+            let on_first = RunningEncoder::start(&rig, 1, "one");
+            let on_second = RunningEncoder::start(&rig, 2, "two");
+            let evening = [("evening-one", "Jingles"), ("evening-two", "Jingles")];
+            open(&rig, "evening", &evening);
+            on_first.assert_hears(&rig, "evening-one");
+            on_second.assert_hears(&rig, "evening-two");
+
+            open(&rig, "evening", &evening[1..]);
+
+            on_first.assert_hears(&rig, MASTER);
+            on_second.assert_hears(&rig, "evening-two");
+            open(&rig, "main", &main);
+            on_first.assert_hears(&rig, "one");
+            on_second.assert_hears(&rig, "two");
+            open(&rig, "evening", &evening[1..]);
+            on_first.assert_hears(&rig, "evening-two");
+            on_second.assert_hears(&rig, MASTER);
+        }
+
+        #[test]
+        fn stays_on_its_deck_when_the_windows_get_another_order() {
+            let rig = Rig::new();
+            open(&rig, "main", &[("one", "Jingles"), ("two", "Jingles")]);
+            let encoder = RunningEncoder::start(&rig, 1, "one");
+            let mut evening = [("evening-one", "Jingles"), ("evening-two", "Jingles")];
+            open(&rig, "evening", &evening);
+
+            evening.reverse();
+            open(&rig, "evening", &evening);
+
+            encoder.assert_hears(&rig, "evening-one");
+        }
+
+        #[test]
+        fn gets_its_deck_back_when_the_deck_is_off_for_a_while() {
+            let rig = Rig::new();
+            open(&rig, "main", MAIN);
+            let encoder = RunningEncoder::start(&rig, 1, "deck-b");
+            open(&rig, "evening", &[("evening-b", "B")]);
+            rename(&rig, "evening-b", "Talk");
+
+            rig.decks.set_enabled(false);
+            encoder.assert_hears(&rig, MASTER);
+            rig.decks.set_enabled(true);
+
+            encoder.assert_hears(&rig, "evening-b");
         }
     }
 

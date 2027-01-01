@@ -124,9 +124,9 @@ impl EnginePlayer {
         meter_instance(self.node)
     }
 
-    /// From the next `set_players` on it is in the window `instance`, where it plays on as it is. An
-    /// encoder whose input is one of `other_windows`, which are the same deck in other layouts, hears it
-    /// too.
+    /// From the next `set_players` or `open_layout` on it is in the window `instance`, where it plays on
+    /// as it is. An encoder whose input is one of `other_windows`, which are the same deck in other
+    /// layouts, finds it there.
     pub fn go_to(&mut self, instance: impl Into<String>, other_windows: Vec<String>) {
         self.instance = instance.into();
         self.other_windows = other_windows;
@@ -380,6 +380,17 @@ impl AudioEngine {
     /// players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
         let _changing = self.lock_changes();
+        let microphones = self.microphones.sources();
+        self.change(&players, &microphones, routing);
+    }
+
+    /// The same for the players of another layout. Every encoder whose input is a deck looks for the same
+    /// deck among them. Otherwise only one that starts or gets another input does.
+    pub fn open_layout(&self, players: Vec<EnginePlayer>, routing: &Routing) {
+        let _changing = self.lock_changes();
+        if let Some(parts) = self.lock().as_mut() {
+            parts.wiring.open_layout();
+        }
         let microphones = self.microphones.sources();
         self.change(&players, &microphones, routing);
     }

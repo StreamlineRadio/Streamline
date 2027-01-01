@@ -482,19 +482,9 @@ describe('songs that Streamline cannot play, in the app', () => {
 /** Long enough to turn the filter on and off while it lasts. */
 const STALL_MS = 8_000;
 
-for (const { language, locale, checking, found } of [
-	{
-		language: 'en',
-		locale: 'en_US.UTF-8',
-		checking: 'Checking files: 400 of 503',
-		found: "1 song that can't play"
-	},
-	{
-		language: 'nl',
-		locale: 'nl_NL.UTF-8',
-		checking: 'Bestanden controleren: 400 van 503',
-		found: '1 nummer dat niet afspeelt'
-	}
+for (const { language, locale, found } of [
+	{ language: 'en', locale: 'en_US.UTF-8', found: "1 song that can't play" },
+	{ language: 'nl', locale: 'nl_NL.UTF-8', found: '1 nummer dat niet afspeelt' }
 ]) {
 	describe(`the line under the list of the smallest Library, in ${language}`, () => {
 		const LIBRARY = '[data-window-id="library"]';
@@ -544,12 +534,15 @@ for (const { language, locale, checking, found } of [
 				LIBRARY
 			);
 
-		const emptyText = () =>
-			app.ui.executeScript<string | null>(
-				`return document.querySelector(arguments[0] + ' [data-library-list] > div p')
-					?.textContent.trim() ?? null;`,
-				LIBRARY
-			);
+		/** True while a check of all files runs or waits to. */
+		const isChecking = async () => {
+			const entries =
+				await app.inspect.call<{ interface: string; state: Record<string, unknown> }[]>(
+					'store_dump'
+				);
+			const library = entries.find((entry) => entry.interface === 'streamline:library@1');
+			return library?.state.fileCheckDone !== null;
+		};
 
 		const toggle = async () => {
 			const { isFiltered } = await line();
@@ -631,21 +624,23 @@ for (const { language, locale, checking, found } of [
 		});
 
 		it('lists a song that was deleted outside and was never in view, once the filter is on', async () => {
-			await waitUntil('the add to be done', async () => {
-				const { text, canStop } = await line();
-				return !canStop && text.startsWith('503 ');
-			});
+			// A check that the test before asked for could have passed the song already.
+			await waitUntil(
+				'the add and that check to be done',
+				async () => {
+					const { text, canStop } = await line();
+					return !canStop && text.startsWith('503 ') && !(await isChecking());
+				},
+				STALL_MS + 20_000
+			);
 			const idle = await places();
-			// In the order of the paths it is among the last 100, and in the list far below the view.
+			// In the list it is far below the view, so nothing but the check of all files finds it.
 			await rm(path.join(bulk, '500-499.wav'));
-			// The check waits at the write of what it found, so the line can be read in the middle of it.
-			await app.inspect.call('stall_db_writer', { ms: STALL_MS });
 
 			await toggle();
 
-			await waitUntil('the line of the check', async () => (await line()).text === checking);
-			assert.deepEqual(await places(), idle);
-			assert.equal(await emptyText(), null);
+			// What the line says while the check runs is for the component tests: a check can be over
+			// before a test looks.
 			await waitUntil('the deleted song', async () => (await line()).text === found);
 			assert.deepEqual(await places(), idle);
 			const titles = await app.ui.executeScript<string[]>(

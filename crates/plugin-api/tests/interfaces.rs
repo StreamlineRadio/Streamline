@@ -92,6 +92,28 @@ fn assert_commands<const COUNT: usize>(
     assert_eq!(schema.commands().collect::<Vec<_>>(), names);
 }
 
+/// `read` is enough for these. Every other command, also one that comes later, needs `control`.
+#[test]
+fn only_the_library_has_commands_that_read_is_enough_for() {
+    let only_reading: Vec<_> = interfaces::all()
+        .iter()
+        .flat_map(|(interface, schema)| {
+            schema
+                .commands()
+                .filter(|command| schema.only_reads(command))
+                .map(move |command| format!("{interface} {command}"))
+        })
+        .collect();
+
+    assert_eq!(
+        only_reading,
+        [
+            "streamline:library@1 findSongs",
+            "streamline:library@1 readList"
+        ]
+    );
+}
+
 #[test]
 fn a_client_calls_the_same_commands_on_an_instance() {
     for wit in [DECK_WIT, LIBRARY_WIT, HELLO_WIT] {

@@ -6,7 +6,7 @@ Within a major version an interface only grows. New commands, fields and events 
 
 ## Using one
 
-Say in `manifest.toml` what you need. `read` gives the state and the events, `control` the commands too.
+Say in `manifest.toml` what you need. `read` gives the state and the events, and the commands that change nothing, which only [the Library](#streamlinelibrary1) has. `control` gives all of that and every other command.
 
 ```toml
 [[requires]]
@@ -104,7 +104,9 @@ The songs of the user, in lists. There is one library, and it always runs. The i
 
 When the app starts, your plugin can be there before the library is. A command is `unavailable` then. Subscribe to the interface, and send your first command once you get the state of `library`.
 
-A list is `all-media`, which has every song, or a folder. The folders are in the state, as a tree, so `read` is enough to show them. The songs aren't, so read those per page. You need `control` for that too, because `readList` and `findSongs` are commands.
+A list is `all-media`, which has every song, or a folder. The folders are in the state, as a tree. The songs aren't, so read those per page with `readList`.
+
+`read` is enough to show all of that. `readList` and `findSongs` change nothing, so they work with it, from your logic and from your page. Every other command needs `control`, and is `denied` without it.
 
 ### Commands
 

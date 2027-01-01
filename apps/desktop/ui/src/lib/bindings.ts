@@ -522,7 +522,10 @@ export type CommandError = { kind: "unknownInterface" } |
 { kind: "unknownVersion" } | { kind: "unknownCommand" } | { kind: "wrongPayload"; problem: string } | 
 /**  The payload or the result takes more than `MAX_PAYLOAD_BYTES`. */
 { kind: "tooLarge" } | 
-/**  The manifest of the sender doesn't require control over the interface. */
+/**
+ *  The manifest of the sender doesn't require control over the interface. For a command that
+ *  only reads, it doesn't require the interface at all.
+ */
 { kind: "denied" } | 
 /**  The target or the sender is not running. */
 { kind: "unavailable" } | 

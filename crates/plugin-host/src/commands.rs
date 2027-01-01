@@ -46,7 +46,8 @@ pub enum CommandError {
     /// The payload or the result takes more than `MAX_PAYLOAD_BYTES`.
     #[error("the payload or the result is too large")]
     TooLarge,
-    /// The manifest of the sender doesn't require control over the interface.
+    /// The manifest of the sender doesn't require control over the interface. For a command that
+    /// only reads, it doesn't require the interface at all.
     #[error("the module may not send this command")]
     Denied,
     /// The target or the sender is not running.
@@ -284,7 +285,7 @@ impl Modules {
         if !known.has_command(command) {
             return Err(CommandError::UnknownCommand);
         }
-        if sender_id != target_id && !sender.controls(interface) {
+        if sender_id != target_id && !sender.may_send(interface, &known, command) {
             return Err(CommandError::Denied);
         }
         let running = self.running();
@@ -422,8 +423,9 @@ pub(crate) fn described(
     Ok(commands)
 }
 
-/// Gives a module the `client` of each interface that it controls. It gets the functions that it
-/// imports, and those that the app or the target doesn't know answer `unsupported`.
+/// Gives a module the `client` of each interface of which it may send a command. It gets all the
+/// functions that it imports: those that it may not send answer `denied`, and those that the app or
+/// the target doesn't know answer `unsupported`.
 pub(crate) fn link(
     linker: &mut Linker<InstanceState>,
     component: &Component,
@@ -438,7 +440,7 @@ pub(crate) fn link(
         else {
             continue;
         };
-        let Some(interface) = contract.controlled_in_wit(&interface) else {
+        let Some(interface) = contract.client_in_wit(&interface) else {
             return Err(wasmtime::Error::msg(format!(
                 "it imports {import}, and its manifest doesn't require control over {interface}"
             )));

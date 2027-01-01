@@ -112,7 +112,7 @@ await hostApi.rpc('deck-1', 'streamline:deck@1', 'seek', { seconds: 30 });
 
 `rpc(instanceId, interface, command, payload)` sends a command to an instance and gives its answer. The names of the command and its arguments are in camelCase. The payload is an object, and you can leave it out. An answer without a value is `null`.
 
-You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. [Interfaces of the app](./interfaces.md) has the commands of the app. In TypeScript, [the SDK](./js-sdk.md#the-types-of-the-interfaces) has their types, and those of the state and the events.
+You can always send commands to your own instance. For another one your manifest has to require the interface with `access = "control"`. For `readList` and `findSongs` of the Library, `read` is enough. [Interfaces of the app](./interfaces.md) has the commands of the app. In TypeScript, [the SDK](./js-sdk.md#the-types-of-the-interfaces) has their types, and those of the state and the events.
 
 Commands to one instance are done one at a time, in the order in which you sent them. A command to another instance doesn't wait for those. A command that you sent may still be done after your window closes.
 
@@ -125,7 +125,7 @@ When a command is refused, the promise rejects with a `HostError`. Its `kind` sa
 | `unknownCommand`   | The interface has no such command                                               |
 | `wrongPayload`     | The payload doesn't fit the command. `message` says what is wrong               |
 | `tooLarge`         | The payload or the answer is larger than 1 MiB                                  |
-| `denied`           | Your manifest doesn't require control over the interface                        |
+| `denied`           | Your manifest doesn't give the access that the command needs                    |
 | `unavailable`      | The instance isn't there or doesn't run                                         |
 | `unsupported`      | The other module has an older version of the interface, without this command    |
 | `busy`             | Too many commands wait, for the other module or in this window. Try again later |
@@ -283,7 +283,7 @@ interface = "streamline:library@1"
 access = "read"
 ```
 
-`read` is enough for the drag itself. To look up the titles of the songs with `findSongs` you need `control`.
+`read` is enough for the drag, and to look up the titles of the songs with `findSongs`.
 
 This lets the user drag songs out of a list:
 

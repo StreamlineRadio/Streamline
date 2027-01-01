@@ -73,10 +73,11 @@ pub fn now_playing_source() -> InterfaceSchema {
         .field("sendMetadata", FieldType::Bool)
 }
 
+/// Its `read_command`s change nothing, so `read` is enough for them. The others need `control`.
 pub fn library() -> InterfaceSchema {
     InterfaceSchema::new()
-        .command("readList")
-        .command("findSongs")
+        .read_command("readList")
+        .read_command("findSongs")
         .command("addFiles")
         .command("stopAdding")
         .command("removeSongs")

@@ -1,6 +1,9 @@
 //! `streamline:library@1`: the songs of the user, in lists. There is one instance, [`INSTANCE`], and
 //! the functions take its id first.
 //!
+//! [`read_list`] and [`find_songs`] change nothing, so `read` in the manifest is enough for them.
+//! Every other command needs `control`.
+//!
 //! When the app starts, a plugin can be there before the library is. A command is
 //! [`Unavailable`](crate::CallError::Unavailable) then, so wait with the first one until the library
 //! shows its state.

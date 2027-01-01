@@ -1558,6 +1558,19 @@ describe('WindowModel', () => {
 			expect(windowOf(model, 'second')).toMatchObject({ x: 512, y: 16, zIndex: 2 });
 		});
 
+		it('does not put it on a minimized new window in the middle of a full layout', async () => {
+			const model = await modelWith(instance('full', { x: 0, y: 0, width: 1000, height: 640 }));
+			model.viewport = { width: 1000, height: 640 };
+			rustAdds('first', 'second');
+
+			await model.add('streamline.deck', SIZE);
+			model.setMinimized('first', true);
+			await model.add('streamline.deck', SIZE);
+
+			expect(windowOf(model, 'first')).toMatchObject({ x: 260, y: 216 });
+			expect(windowOf(model, 'second')).toMatchObject({ x: 293, y: 249 });
+		});
+
 		it('takes no account of a window that is away', async () => {
 			layoutActive.mockResolvedValue(
 				layoutOf(instance('hidden', { x: 16, y: 16, moduleId: 'library' }))

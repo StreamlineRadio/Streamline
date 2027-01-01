@@ -23,6 +23,7 @@
 	let enteredMs = $derived<number | null | undefined>(heardMs);
 	let error = $state('');
 	let numberField: HTMLInputElement;
+	let errorText: HTMLElement | null;
 
 	const invalid = $derived(m.local_output_delay_invalid({ longest: longestMs }));
 	const isWrong = $derived(enteredMs !== heardMs);
@@ -44,12 +45,19 @@
 	async function save(event: SubmitEvent) {
 		event.preventDefault();
 		if (isWrong) {
-			error = invalid;
 			numberField.focus();
+			await show(invalid);
 			return;
 		}
 		error = '';
-		await onsave(heardMs).catch(() => (error = m.local_output_delay_not_saved()));
+		await onsave(heardMs).catch(() => show(m.local_output_delay_not_saved()));
+	}
+
+	/** In a small window the dialog scrolls, and then the error can be out of view. */
+	async function show(reason: string) {
+		error = reason;
+		await tick();
+		errorText?.scrollIntoView({ block: 'nearest' });
 	}
 
 	/** The dialog gives the focus to the place that this is in. From there it goes on to the slider. */
@@ -100,7 +108,9 @@
 	<div class="grid text-xs *:[grid-area:1/1]">
 		<span class="invisible" aria-hidden="true">{invalid}</span>
 		<span class="invisible" aria-hidden="true">{m.local_output_delay_not_saved()}</span>
-		<span class="text-danger-300 select-text" role="alert">{error}</span>
+		<span bind:this={errorText} class="self-start text-danger-300 select-text" role="alert">
+			{error}
+		</span>
 	</div>
 	<div class="mt-auto flex flex-wrap justify-end gap-2">
 		<button

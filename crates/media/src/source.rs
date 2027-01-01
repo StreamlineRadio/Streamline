@@ -1,4 +1,5 @@
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::mem;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -17,13 +18,14 @@ use symphonia::core::formats::{
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet as EncodedPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
 
 use crate::end_tags::{without_end_tags, without_flac_end_tags};
-use crate::flac_frame::{self, FlacHeader, StreamInfo};
+use crate::flac_frame::{self, LastFrame, StreamInfo};
 use crate::frame_decoder::FrameDecoder;
-use crate::frames::FrameReader;
+use crate::frames::{FrameFormat, FrameReader};
 use crate::hidden_tags::WithoutTags;
 use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
@@ -70,6 +72,8 @@ enum Packets {
 
 /// The audio track that one of Symphonia's readers found, and its decoder.
 struct Track {
+    /// Only of a FLAC file.
+    flac: Option<FlacPlace>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -85,6 +89,23 @@ struct Track {
     /// Opus only: what the header's output gain makes of the decoded samples.
     output_gain: f32,
     time_base: TimeBase,
+}
+
+/// How far a FLAC file was read, in samples. Another song of the same format can follow in it, where the
+/// numbers of the frames start from 0 again. Symphonia's reader can't go on there.
+struct FlacPlace {
+    format: FrameFormat,
+    /// Where the last packet ended.
+    position: u64,
+    /// Where the last frame of the file ends.
+    end: u64,
+}
+
+impl FlacPlace {
+    /// Just past the start of the next frame, in seconds.
+    fn seconds(&self) -> f64 {
+        (self.position as f64 + 0.5) / f64::from(self.format.sample_rate)
+    }
 }
 
 /// What one packet was decoded to. Its samples are in [`Source::decoded`].
@@ -127,7 +148,7 @@ impl Source {
             last_flac_frame,
             metadata_bytes,
         } = start_reading(media, extension)?;
-        let file_bytes = stream.byte_len().unwrap_or(0);
+        let is_seekable = stream.is_seekable();
         let probe = |stream| probe(stream, extension).map_err(|err| read_error.explain(err));
         let format = probe(stream)?;
         let format_id = format.format_info().format;
@@ -135,14 +156,19 @@ impl Source {
         let is_one_flac = |audio_start| {
             last_flac_frame
                 .zip(flac_info)
-                .is_none_or(|(last, info)| info.is_about_all(&last, file_bytes - audio_start))
+                .is_none_or(|(last, info)| info.is_about(&last, audio_start))
         };
+        let flac = flac_info.filter(|_| is_seekable).map(|info| FlacPlace {
+            format: info.format,
+            position: 0,
+            end: last_flac_frame.map_or(info.samples, |last| last.header.end(&info)),
+        });
         let frames = if format_id == FORMAT_ID_MP3 {
             FrameReader::of_mp3(format.into_inner())
         } else if format_id == FORMAT_ID_ADTS {
             FrameReader::of_aac(format.into_inner())
         } else if is_one_flac(metadata_bytes) {
-            return Source::of_track(format);
+            return Source::of_track(format, flac);
         } else {
             // Symphonia's reader is at the first frame, and knows of a tag before the metadata.
             let mut stream = format.into_inner();
@@ -150,7 +176,7 @@ impl Source {
                 stream
                     .seek(SeekFrom::Start(0))
                     .map_err(|err| LoadError::Io(err.kind()))?;
-                return Source::of_track(probe(stream)?);
+                return Source::of_track(probe(stream)?, flac);
             }
             FrameReader::of_flac(stream)
         };
@@ -159,13 +185,14 @@ impl Source {
 
     fn of_frames(frames: FrameReader) -> Result<Source, LoadError> {
         let format = frames.first_format().ok_or(LoadError::NoAudio)?;
+        let duration = frames.seconds().map(Duration::from_secs_f64);
         let stated_seconds = frames.stated_seconds();
         let decoder = FrameDecoder::new(format).map_err(packet_error)?;
         Ok(Source {
             packets: Packets::Frames(Box::new(frames), decoder),
             sample_rate: format.sample_rate,
             channels: Some(format.channels.into()),
-            duration: stated_seconds.map(Duration::from_secs_f64),
+            duration,
             stated_seconds,
             skip_to: None,
             landed: None,
@@ -173,7 +200,10 @@ impl Source {
         })
     }
 
-    fn of_track(format: Box<dyn FormatReader>) -> Result<Source, LoadError> {
+    fn of_track(
+        format: Box<dyn FormatReader>,
+        flac: Option<FlacPlace>,
+    ) -> Result<Source, LoadError> {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(LoadError::NoAudio)?;
@@ -234,6 +264,7 @@ impl Source {
         let track_id = track.id;
         Ok(Source {
             packets: Packets::Track(Track {
+                flac,
                 format,
                 decoder,
                 track_id,
@@ -273,9 +304,12 @@ impl Source {
     /// `None` once `cancelled`, and without any audio. Only a few packets are decoded.
     pub fn count_packets(self, cancelled: impl Fn() -> bool) -> Option<(Duration, u64)> {
         let (seconds, bytes) = match self.packets {
-            Packets::Track(track) => track.count_packets(cancelled),
-            Packets::Frames(frames, decoder) => count_frames(*frames, decoder, cancelled),
-        }?;
+            Packets::Track(track) => track.count_packets(cancelled)?,
+            Packets::Frames(mut frames, decoder) => {
+                let (seconds, bytes) = count_frames(&mut frames, decoder, cancelled)?;
+                (frames.seconds().unwrap_or(seconds), bytes)
+            }
+        };
         (seconds > 0.0).then(|| (Duration::from_secs_f64(seconds), bytes))
     }
 
@@ -314,8 +348,22 @@ impl Source {
         let mut all_unsupported = true;
         loop {
             let next = match &mut self.packets {
-                Packets::Track(track) => track.next(&mut self.decoded),
-                Packets::Frames(frames, decoder) => next_frame(frames, decoder, &mut self.decoded),
+                Packets::Track(track) => {
+                    let next = track.next(&mut self.decoded);
+                    if is_the_end(&next)
+                        && let Some(place) = track.flac.take_if(|place| place.position != place.end)
+                    {
+                        self.read_on_from(&place)?;
+                        continue;
+                    }
+                    next
+                }
+                Packets::Frames(frames, decoder) => {
+                    let next = next_frame(frames, decoder, &mut self.decoded);
+                    self.duration = frames.seconds().map(Duration::from_secs_f64);
+                    self.stated_seconds = frames.stated_seconds();
+                    next
+                }
             };
             match next {
                 Ok(None) => return Ok(None),
@@ -364,6 +412,21 @@ impl Source {
         }
     }
 
+    /// Goes on in a FLAC file with the reader that finds another song behind `place`.
+    fn read_on_from(&mut self, place: &FlacPlace) -> Result<(), SymphoniaError> {
+        let decoder = FrameDecoder::new(place.format)?;
+        // It gets the file once the track let go of that.
+        let nothing = MediaSourceStream::new(Box::new(Cursor::new([])), Default::default());
+        let frames = Box::new(FrameReader::of_unread_flac(nothing));
+        let before = mem::replace(&mut self.packets, Packets::Frames(frames, decoder));
+        if let (Packets::Track(track), Packets::Frames(frames, _)) = (before, &mut self.packets) {
+            **frames = FrameReader::of_unread_flac(track.format.into_inner());
+            let start = self.skip_to.unwrap_or(0.0).max(place.seconds());
+            frames.seek(start, None)?;
+        }
+        Ok(())
+    }
+
     /// How many of the `frames` decoded frames starting at `start` seconds lie before the
     /// position of an exact seek.
     fn frames_to_skip(&mut self, start: f64, sample_rate: u32, frames: usize) -> usize {
@@ -376,6 +439,17 @@ impl Source {
             self.skip_to = None;
         }
         skip
+    }
+}
+
+/// Whether the file ends here, or its last packet isn't whole.
+fn is_the_end(next: &Result<Option<Decoded>, PacketError>) -> bool {
+    match next {
+        Ok(next) => next.is_none(),
+        Err(PacketError::Read(SymphoniaError::IoError(err))) => {
+            err.kind() == io::ErrorKind::UnexpectedEof
+        }
+        Err(_) => false,
     }
 }
 
@@ -405,7 +479,7 @@ fn next_frame(
 /// The seconds that play of `frames`, and their bytes. A frame with the format of the one before it is
 /// played, unless the decoder refused that one: then it can be some bytes that look like it.
 fn count_frames(
-    mut frames: FrameReader,
+    frames: &mut FrameReader,
     mut decoder: FrameDecoder,
     cancelled: impl Fn() -> bool,
 ) -> Option<(f64, u64)> {
@@ -437,19 +511,47 @@ impl Track {
     fn count_packets(mut self, cancelled: impl Fn() -> bool) -> Option<(f64, u64)> {
         let (mut frames, mut bytes) = (0, 0);
         // An error ends the song when it plays, too.
-        while let Ok(Some(packet)) = self.format.next_packet() {
+        while let Ok(Some(packet)) = self.next_packet() {
             if cancelled() {
                 return None;
-            }
-            if packet.track_id != self.track_id {
-                continue;
             }
             let start = packet.pts.get().max(self.audio_start);
             let end = packet.pts.saturating_add(packet.dur).get();
             frames += (end - start).max(0);
             bytes += packet.data.len() as u64;
         }
-        Some((seconds_at(self.time_base, frames), bytes))
+        let seconds = seconds_at(self.time_base, frames);
+        if let Some(place) = self.flac.filter(|place| place.position != place.end) {
+            let mut frames = FrameReader::of_unread_flac(self.format.into_inner());
+            if let Ok(decoder) = FrameDecoder::new(place.format)
+                && let Ok(true) = frames.seek(place.seconds(), None)
+            {
+                let (more_seconds, more_bytes) = count_frames(&mut frames, decoder, cancelled)?;
+                return Some((seconds + more_seconds, bytes + more_bytes));
+            }
+        }
+        Some((seconds, bytes))
+    }
+
+    /// The next packet of the track. In a FLAC file, `None` where another song starts.
+    fn next_packet(&mut self) -> Result<Option<EncodedPacket>, SymphoniaError> {
+        loop {
+            let packet = self.format.next_packet()?;
+            if packet
+                .as_ref()
+                .is_some_and(|packet| packet.track_id != self.track_id)
+            {
+                continue;
+            }
+            if let (Some(place), Some(packet)) = (&mut self.flac, &packet) {
+                let end = packet.pts.saturating_add(packet.dur).get() as u64;
+                if end <= place.position {
+                    return Ok(None);
+                }
+                place.position = end;
+            }
+            return Ok(packet);
+        }
     }
 
     fn seek(&mut self, position: Duration, mode: SeekMode) -> Result<(), SymphoniaError> {
@@ -459,6 +561,11 @@ impl Track {
             SeekMode::Coarse => SymphoniaSeekMode::Coarse,
         };
         self.format.seek(symphonia_mode, seek_to)?;
+        if let Some(place) = &mut self.flac {
+            let samples = position.as_secs_f64() * f64::from(self.sample_rate);
+            // One less, for a position that is rounded down to the end of a frame.
+            place.position = (samples as u64).saturating_sub(1);
+        }
         self.decoder.reset();
         Ok(())
     }
@@ -499,13 +606,10 @@ impl Track {
     /// Decodes the next packet of the track into `samples`.
     fn next(&mut self, samples: &mut Vec<f32>) -> Result<Option<Decoded>, PacketError> {
         loop {
-            let next = self.format.next_packet().map_err(PacketError::Read)?;
+            let next = self.next_packet().map_err(PacketError::Read)?;
             let Some(mut packet) = next else {
                 return Ok(None);
             };
-            if packet.track_id != self.track_id {
-                continue;
-            }
             // A packet without data would make libopus invent audio for a lost packet.
             if self.is_opus && packet.data.is_empty() {
                 continue;
@@ -633,7 +737,7 @@ fn probe(
 struct Opened {
     stream: MediaSourceStream<'static>,
     read_error: ReadError,
-    last_flac_frame: Option<FlacHeader>,
+    last_flac_frame: Option<LastFrame>,
     /// Of a FLAC file, and not always all of them.
     metadata_bytes: u64,
 }

@@ -1,5 +1,5 @@
-//! Reads a file that is a row of frames with a header each: an MP3, a raw AAC file, or a FLAC file of
-//! more than one song.
+//! Reads a file that is a row of frames with a header each: an MP3, a raw AAC file, or a FLAC file that
+//! isn't just one whole song.
 //!
 //! Symphonia's readers go by the first frame. But two songs can be joined into one file, and the
 //! recording of a stream goes on when the stream changes, so the sample rate and the channels can
@@ -24,8 +24,12 @@ const AAC_LEAD: u32 = adts::PACKET_SAMPLES;
 /// A place is kept about this often, in seconds, so a seek back doesn't read the file from its start.
 const PLACE_INTERVAL: f64 = 10.0;
 
-/// How many bytes an MP3 can have after the song of its first tag without being more than that song.
+/// An MP3 with this many bytes or less behind the song of its tag ends with that song.
 const LARGEST_REST: u64 = 8 * 1024;
+
+/// Up to this many are searched for another song when the file is opened. Behind more of them, there can
+/// be one until the file was read to its end.
+const SEARCHED_REST: u64 = 1024 * 1024;
 
 /// How much of a FLAC file is looked through at once for the end of a frame.
 const FLAC_BLOCK_BYTES: usize = 4 * 1024;
@@ -89,8 +93,14 @@ struct PartLength {
     audio: i64,
     /// With what the encoder added at the end.
     with_padding: i64,
-    /// Nothing in the file comes after the part.
-    ends_the_song: bool,
+    /// How many bytes the file has after the part. `None` when the tag doesn't say where that ends.
+    rest: Option<u64>,
+}
+
+impl PartLength {
+    fn ends_the_song(&self) -> bool {
+        self.rest.is_some_and(|rest| rest <= LARGEST_REST)
+    }
 }
 
 /// A place in the file where a frame starts, or the bytes before one.
@@ -122,6 +132,14 @@ impl Place {
         }
     }
 
+    /// Somewhere in the file, where `start` seconds of it were played.
+    fn behind_the_start(offset: u64, start: f64) -> Self {
+        let mut place = Self::start_of_file(offset);
+        place.part.is_first = false;
+        place.part.start = start;
+        place
+    }
+
     /// In seconds, without what an encoder added at the end of the part.
     fn time(&self) -> f64 {
         let Some(format) = self.part.format else {
@@ -151,6 +169,13 @@ pub(crate) struct FrameReader {
     place: Place,
     data: Vec<u8>,
     first_part: Part,
+    /// What the file says that the songs which were found in it last together. `None` when it doesn't say
+    /// it of one of them.
+    stated_seconds: Option<f64>,
+    /// Where the last of those songs starts.
+    last_song: Option<u64>,
+    /// All of the file was looked through.
+    is_all_read: bool,
     /// Some of the places that were passed, in the order they play. The first is the start of the song.
     passed: Vec<Place>,
     /// When the last of them plays, in seconds.
@@ -187,20 +212,40 @@ impl FrameReader {
         Self::new(stream, Codec::Flac, 0)
     }
 
-    fn new(mut stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> io::Result<Self> {
-        go_to(&mut stream, start)?;
+    /// Like [`FrameReader::of_flac`], but it reads nothing yet. It has to seek first.
+    pub fn of_unread_flac(stream: MediaSourceStream<'static>) -> Self {
+        Self::unread(stream, Codec::Flac, 0)
+    }
+
+    fn unread(stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> Self {
         let start = Place::start_of_file(start);
-        let mut reader = Self {
+        Self {
             stream,
             codec,
             place: start,
             data: Vec::new(),
             first_part: start.part,
+            stated_seconds: Some(0.0),
+            last_song: None,
+            is_all_read: false,
             passed: vec![start],
             last_passed: 0.0,
-        };
+        }
+    }
+
+    fn new(stream: MediaSourceStream<'static>, codec: Codec, start: u64) -> io::Result<Self> {
+        let mut reader = Self::unread(stream, codec, start);
+        let start = reader.place;
+        reader.return_to(start)?;
         reader.next()?;
         reader.first_part = reader.place.part;
+        let rest = reader.first_part.length.and_then(|length| length.rest);
+        if let Some(rest) = rest.filter(|rest| (LARGEST_REST + 1..=SEARCHED_REST).contains(rest))
+            && let Some(end) = reader.stream.byte_len()
+        {
+            reader.return_to(Place::behind_the_start(end - rest, 0.0))?;
+            reader.next()?;
+        }
         reader.return_to(start)?;
         Ok(reader)
     }
@@ -210,13 +255,29 @@ impl FrameReader {
         self.first_part.format
     }
 
-    /// The seconds of the song. `None` when the file doesn't say it, or says it only about a part.
+    /// What the file says that the songs which were found in it last, in seconds.
     pub fn stated_seconds(&self) -> Option<f64> {
-        let length = self
-            .first_part
-            .length
-            .filter(|length| length.ends_the_song)?;
-        Some(length.audio as f64 / f64::from(self.first_format()?.sample_rate))
+        self.stated_seconds
+    }
+
+    /// The seconds of all the file. `None` as long as another song can follow, or when it doesn't say it.
+    pub fn seconds(&self) -> Option<f64> {
+        let length = self.first_part.length;
+        let is_known = self.is_all_read || length.is_some_and(|length| length.ends_the_song());
+        self.stated_seconds.filter(|_| is_known)
+    }
+
+    /// Adds the song that starts at the place, of which the file says this length. A seek can bring the
+    /// reader back to one that it knows.
+    fn add_song(&mut self, seconds: Option<f64>) {
+        let start = self.place.offset;
+        if !self.place.is_near && self.last_song.is_none_or(|last| last < start) {
+            self.last_song = Some(start);
+            self.stated_seconds = self
+                .stated_seconds
+                .zip(seconds)
+                .map(|(before, seconds)| before + seconds);
+        }
     }
 
     /// The bytes of the last frame that [`FrameReader::next`] gave, as its decoder wants them.
@@ -241,7 +302,10 @@ impl FrameReader {
         };
         let samples = match samples {
             // No such file says where it ends, so it ends where no more of it can be read.
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                self.is_all_read |= !self.place.is_near;
+                return Ok(None);
+            }
             samples => samples?,
         };
         let Some(format) = self.place.part.format else {
@@ -313,7 +377,7 @@ impl FrameReader {
             let length = part.length;
             let is_after_the_part =
                 length.is_some_and(|length| self.place.samples >= length.with_padding);
-            if is_after_the_part && length.is_some_and(|length| length.ends_the_song) {
+            if is_after_the_part && length.is_some_and(|length| length.ends_the_song()) {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             if !is_after_the_part && part.format == Some(header.format) {
@@ -321,6 +385,7 @@ impl FrameReader {
             }
             // Other bytes can look like a frame, but hardly like two in a row.
             if self.is_followed_by_mp3(header.format)? {
+                self.add_song(None);
                 self.place.start_part(header.format);
                 return Ok(header.samples);
             }
@@ -368,20 +433,24 @@ impl FrameReader {
         let tag_at = self.place.offset;
         self.place.start_part(header.format);
         let Some(length) = tag.length else {
+            self.add_song(None);
             return;
         };
         let samples = i64::from(length.frames) * i64::from(header.samples);
         let with_padding = samples - i64::from(length.delay);
-        let ends_the_song = match (self.stream.byte_len(), tag.bytes) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(end), Some(bytes)) => end <= tag_at + u64::from(bytes) + LARGEST_REST,
+        let rest = match self.stream.byte_len() {
+            Some(end) => tag
+                .bytes
+                .map(|bytes| end.saturating_sub(tag_at + u64::from(bytes))),
+            None => Some(0),
         };
+        let audio = (with_padding - i64::from(length.padding)).max(0);
+        self.add_song(Some(audio as f64 / f64::from(header.format.sample_rate)));
         self.place.samples = -i64::from(length.delay);
         self.place.part.length = Some(PartLength {
-            audio: (with_padding - i64::from(length.padding)).max(0),
+            audio,
             with_padding,
-            ends_the_song,
+            rest,
         });
     }
 
@@ -405,6 +474,7 @@ impl FrameReader {
                 return Ok(adts::PACKET_SAMPLES);
             }
             if format.is_none() || self.is_followed_by_adts(header.format)? {
+                self.add_song(None);
                 self.place.start_part(header.format);
                 return Ok(adts::PACKET_SAMPLES);
             }
@@ -502,6 +572,7 @@ impl FrameReader {
                     let mut bytes = [0; flac_frame::STREAM_INFO_BYTES];
                     self.stream.read_exact(&mut bytes)?;
                     self.place.stream_info = StreamInfo::parse(&bytes);
+                    self.add_song(self.place.stream_info.and_then(|info| info.seconds()));
                 } else {
                     self.stream.ignore_bytes(length.into())?;
                 }
@@ -664,7 +735,7 @@ impl FrameReader {
             Some(passed) if self.place.is_near || passed.time() > self.place.time() => *passed,
             _ => self.place,
         };
-        let bytes_per_second = match (self.stated_seconds(), self.stream.byte_len()) {
+        let bytes_per_second = match (self.seconds(), self.stream.byte_len()) {
             (Some(seconds), Some(length)) => (length - start) as f64 / seconds,
             _ => (furthest.offset - start) as f64 / furthest.time(),
         };
@@ -673,15 +744,8 @@ impl FrameReader {
             return self.seek(position, None);
         }
         self.return_to(Place {
-            part: Part {
-                is_first: false,
-                format: None,
-                start: position,
-                length: None,
-            },
-            samples: 0,
             is_near: true,
-            ..Place::start_of_file(offset)
+            ..Place::behind_the_start(offset, position)
         })?;
         let place = self.place;
         if self.read(false)?.is_none() {

@@ -13,14 +13,20 @@ vi.mock('./lib/bindings', () => ({
 	}
 }));
 
-function launchWithSystemLanguages(languages: string[]) {
+let unmountApp: () => Promise<void>;
+
+async function launchWithSystemLanguages(languages: string[]) {
 	vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages);
 	document.body.innerHTML = '<div id="app"></div>';
-	return import('./main');
+	const { default: app } = await import('./main');
+	// Every test has its own Svelte, as the modules are reset after each.
+	const { unmount } = await import('svelte');
+	unmountApp = () => unmount(app);
 }
 
 describe('main', () => {
-	afterEach(() => {
+	afterEach(async () => {
+		await unmountApp();
 		clearMocks();
 		history.replaceState(null, '', '/');
 		delete window.popOut;

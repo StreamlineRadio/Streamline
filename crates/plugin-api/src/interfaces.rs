@@ -19,13 +19,16 @@ pub const LIBRARY_INSTANCE: &str = "library";
 pub const MASTER: &str = "streamline:master@1";
 /// The one instance of [`MASTER`].
 pub const MASTER_INSTANCE: &str = "master";
+/// Records what someone says for the listeners.
+pub const MICROPHONE: &str = "streamline:microphone@1";
 
-pub fn all() -> [(InterfaceId, InterfaceSchema); 4] {
+pub fn all() -> [(InterfaceId, InterfaceSchema); 5] {
     [
         (DECK, deck()),
         (NOW_PLAYING_SOURCE, now_playing_source()),
         (LIBRARY, library()),
         (MASTER, master()),
+        (MICROPHONE, microphone()),
     ]
     .map(|(name, schema)| {
         (
@@ -99,4 +102,19 @@ pub fn library() -> InterfaceSchema {
 
 pub fn master() -> InterfaceSchema {
     InterfaceSchema::new().live_field("level", FieldType::Json)
+}
+
+pub fn microphone() -> InterfaceSchema {
+    InterfaceSchema::new()
+        .command("pttDown")
+        .command("pttUp")
+        .command("lock")
+        .field("isLive", FieldType::Bool)
+        .field("isLocked", FieldType::Bool)
+        .field("status", FieldType::String)
+        .field("inputDevice", FieldType::Json)
+        .field("channel", FieldType::Json)
+        .field("channelCount", FieldType::Number)
+        .field("bufferFrames", FieldType::Number)
+        .live_field("level", FieldType::Json)
 }

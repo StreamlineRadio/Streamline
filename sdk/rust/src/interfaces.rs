@@ -249,3 +249,64 @@ pub mod master {
         pub rms: (f64, f64),
     }
 }
+
+pub mod microphone {
+    use serde::{Deserialize, Serialize};
+
+    pub const INTERFACE: &str = "streamline:microphone@1";
+
+    /// Every field is there from the start.
+    ///
+    /// A field that isn't there is `None`, `false`, 0 or empty.
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    #[non_exhaustive]
+    pub struct State {
+        /// The microphone is on air: its button is held, or it is locked. It goes off air by itself when
+        /// its device is gone for a second, and never comes back on air by itself.
+        pub is_live: bool,
+        /// It stays on air without anyone who holds a button.
+        pub is_locked: bool,
+        /// `opening`, `open`, `missing`, or `denied` when the system keeps the microphone from the app.
+        /// More can come. It only records while this is `open`.
+        pub status: String,
+        /// The device that is open, or the one that is missing.
+        pub input_device: InputDevice,
+        pub channel: ChannelPick,
+        /// How many channels the device has. Nothing while none is open.
+        pub channel_count: Option<u32>,
+        /// The buffer of the device. Nothing while none is open, or when the device doesn't tell.
+        pub buffer_frames: Option<u32>,
+        /// Live. After the gain of the microphone, whether it is on air or not.
+        pub level: Level,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    #[non_exhaustive]
+    pub struct InputDevice {
+        /// Nothing when the microphone uses the default device and there is none.
+        pub id: Option<String>,
+        /// Nothing until the app has seen the device once.
+        pub name: Option<String>,
+    }
+
+    /// The channels of the device that are heard on the left and on the right. They count from 0. One
+    /// channel on both sides has the same number twice.
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    #[non_exhaustive]
+    pub struct ChannelPick {
+        pub left: u32,
+        pub right: u32,
+    }
+
+    /// Of the left and the right channel, linear. 1 is 0 dBFS.
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    #[non_exhaustive]
+    pub struct Level {
+        pub peak: (f64, f64),
+        pub rms: (f64, f64),
+    }
+}

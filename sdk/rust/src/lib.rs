@@ -2,9 +2,9 @@
 //!
 //! A plugin is a type that implements [`Module`], which [`module!`] makes the logic of the crate.
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
-//! [`library`], [`master`] and [`now_playing_source`]. [`generate!`] is for the commands of its own.
-//! For itself it has [`log`], [`settings`], [`timers`], [`messages`], its [`instance_id`], and
-//! [`text`] in the [`language`] of the user.
+//! [`library`], [`master`], [`microphone`] and [`now_playing_source`]. [`generate!`] is for the
+//! commands of its own. For itself it has [`log`], [`settings`], [`timers`], [`messages`], its
+//! [`instance_id`], and [`text`] in the [`language`] of the user.
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.
@@ -17,6 +17,7 @@ pub mod bindings {
             "../../crates/plugin-api/wit",
             "../../crates/plugin-api/wit/interfaces/deck.wit",
             "../../crates/plugin-api/wit/interfaces/library.wit",
+            "../../crates/plugin-api/wit/interfaces/microphone.wit",
         ],
         inline: "
             package streamline:sdk;
@@ -30,6 +31,7 @@ pub mod bindings {
                 import streamline:host/messages@1.0.0;
                 import streamline:deck/client@1.0.0;
                 import streamline:library/client@1.0.0;
+                import streamline:microphone/client@1.0.0;
                 export streamline:host/subscriber@1.0.0;
                 export streamline:host/settings-listener@1.0.0;
                 export streamline:host/timer-listener@1.0.0;
@@ -48,6 +50,7 @@ pub mod library;
 pub mod log;
 pub mod master;
 pub mod messages;
+pub mod microphone;
 mod module;
 pub mod now_playing_source;
 pub mod settings;

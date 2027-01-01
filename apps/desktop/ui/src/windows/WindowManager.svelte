@@ -26,9 +26,10 @@
 	import { WindowModel } from './window-model.svelte';
 	import WindowDialogs from './WindowDialogs.svelte';
 	import {
+		allSaved,
 		shownSettings,
 		type PageSettings,
-		type SettingValue,
+		type SettingChanges,
 		type WindowSaves,
 		type WindowSetting
 	} from './window-settings';
@@ -110,20 +111,25 @@
 		settingsOpenIn.add(instanceId);
 	}
 
-	function saveSetting(
-		moduleWindow: ModuleInstance,
+	/** In one save for each place, so the logic of a plugin doesn't hear of every setting apart. */
+	function saveChanges(
+		{ id, moduleId }: ModuleInstance,
 		declared: WindowSetting[],
-		key: string,
-		value: SettingValue
+		changes: SettingChanges
 	) {
-		switch (declared.find((setting) => setting.key === key)?.shared) {
-			case 'app':
-				return model.saveSingletonSetting(key as SettingKey, value as boolean);
-			case 'module':
-				return model.saveDefaults(moduleWindow.moduleId, { [key]: value });
-			default:
-				return model.saveSettings([moduleWindow.id], { [key]: value });
-		}
+		const changesIn = (place: WindowSetting['shared']) =>
+			Object.entries(changes).filter(
+				([key]) => declared.find((setting) => setting.key === key)?.shared === place
+			);
+		const ofModule = changesIn('module');
+		const ofWindow = changesIn(undefined);
+		return allSaved([
+			...changesIn('app').map(([key, value]) =>
+				model.saveSingletonSetting(key as SettingKey, value as boolean)
+			),
+			...(ofModule.length > 0 ? [model.saveDefaults(moduleId, Object.fromEntries(ofModule))] : []),
+			...(ofWindow.length > 0 ? [model.saveSettings([id], Object.fromEntries(ofWindow))] : [])
+		]);
 	}
 
 	function savesOf(moduleWindow: ModuleInstance): WindowSaves {
@@ -436,10 +442,9 @@
 						windowTitle={title}
 						settings={shownIn(moduleWindow, declared)}
 						page={pageHeight ? { height: pageHeight, content: pageContent } : undefined}
-						onchange={(key, value) => saveSetting(moduleWindow, declared, key, value)}
-						onreset={(key) => model.saveSettings([moduleWindow.id], { [key]: undefined })}
-						onmakedefault={() => model.makeDefault(moduleWindow.id, ofWindow(declared), false)}
-						onuseforall={() => model.makeDefault(moduleWindow.id, ofWindow(declared), true)}
+						onsave={(changes) => saveChanges(moduleWindow, declared, changes)}
+						onmakedefault={(everyWindow) =>
+							model.makeDefault(moduleWindow.id, ofWindow(declared), everyWindow)}
 						onclose={() => settingsOpenIn.delete(moduleWindow.id)}
 					/>
 				{/if}

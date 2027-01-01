@@ -76,7 +76,11 @@
 		if (run === null || ownId === null) return;
 		connection = untrack(() => {
 			const host = { windowId, instanceId: ownId, store, frame: () => frame };
-			if (settings) return new ModuleConnection({ ...host, settings });
+			if (settings) {
+				const ofSettings = new ModuleConnection({ ...host, settings });
+				settings.beforeSave(() => ofSettings.finish());
+				return ofSettings;
+			}
 			if (dialog) return new ModuleConnection({ ...host, dialog });
 			return new ModuleConnection({ ...host, showToast, meterCanvas, dialogs: dialogs! });
 		});

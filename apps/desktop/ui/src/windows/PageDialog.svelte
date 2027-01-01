@@ -16,7 +16,8 @@
 
 	/**
 	 * A dialog of the app with a page of a module in it. The page gets one part, of the same height
-	 * from start to end, and the rest is of the app. It asks before it closes on something unsaved.
+	 * from start to end, and the rest is of the app. It asks before it closes on something unsaved on
+	 * the page, unless it has a Cancel that drops it (`dropsUnsaved`).
 	 */
 	let {
 		title,
@@ -27,7 +28,7 @@
 		page,
 		above,
 		inPlaceOfPage,
-		below,
+		dropsUnsaved = false,
 		onclose
 	}: Pick<ComponentProps<typeof Modal>, 'title' | 'eyebrow' | 'width' | 'actions'> & {
 		windowTitle: string;
@@ -35,7 +36,7 @@
 		above?: Snippet;
 		/** Below the message on why the page is missing. */
 		inPlaceOfPage?: Snippet;
-		below?: Snippet;
+		dropsUnsaved?: boolean;
 		onclose: () => void;
 	} = $props();
 
@@ -145,7 +146,7 @@
 	}
 
 	function close() {
-		if (!hasUnsaved) onclose();
+		if (!hasUnsaved || dropsUnsaved) onclose();
 		// A page can ask this while another dialog covers its own, and the question would come on that.
 		else if (!pageArea?.closest('[data-modal] [inert]')) asksToClose = true;
 	}
@@ -166,7 +167,7 @@
 				tabindex="-1"
 				class={[
 					'relative box-content overflow-hidden focus:outline-none',
-					(above || below) && 'rounded border border-primary-800'
+					(above || actions) && 'rounded border border-primary-800'
 				]}
 				style:height="{page.height}px"
 				onpointerenter={() => (pointerIsOnPage = true)}
@@ -204,7 +205,6 @@
 			<span bind:this={afterPage} tabindex="0" onfocus={passPage}></span>
 		</div>
 	{/if}
-	{@render below?.()}
 </Modal>
 
 {#if asksToClose}

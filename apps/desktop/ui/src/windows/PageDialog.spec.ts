@@ -59,6 +59,45 @@ describe('PageDialog', () => {
 		expect(onclose).toHaveBeenCalledOnce();
 	});
 
+	it('closes on something unsaved once the user says so, and a second Escape answers no', async () => {
+		const question = () => screen.queryByRole('dialog', { name: 'Not everything is saved' });
+		inDialog.setUnsaved(true);
+
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		expect(question()).toHaveTextContent('Jingles: Rename');
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		expect(question()).not.toBeInTheDocument();
+		expect(onclose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Close anyway' }));
+		expect(onclose).toHaveBeenCalledOnce();
+	});
+
+	it('gives the focus back to that question when the page takes it', async () => {
+		inDialog.setUnsaved(true);
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		const keepEditing = screen.getByRole('button', { name: 'Keep editing' });
+		expect(keepEditing).toHaveFocus();
+
+		page().focus();
+		await settled();
+
+		expect(keepEditing).toHaveFocus();
+	});
+
+	it('goes round with Tab, as the page is its end', async () => {
+		const close = screen.getByRole('button', { name: 'Close' });
+		const afterPage = screen.getByRole('group').nextElementSibling!;
+
+		await fireEvent.focus(afterPage);
+		expect(close).toHaveFocus();
+
+		// Only the browser can go back to the last control in the page, and it goes from the focus.
+		expect(await fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })).toBe(true);
+		expect(afterPage).toHaveFocus();
+	});
+
 	it('puts no question over a dialog that covers it, when its page asks to close then', async () => {
 		render(Modal, {
 			title: 'Quit',

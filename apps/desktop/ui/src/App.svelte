@@ -291,7 +291,7 @@
 				shared: '{}'
 			})}
 			page={pageHeight ? { height: pageHeight, content: pageContent } : undefined}
-			onchange={async (key, value) => windowManager?.saveDefaults(moduleId, { [key]: value })}
+			onsave={async (changes) => windowManager?.saveDefaults(moduleId, changes)}
 			onclose={() => (openModuleId = undefined)}
 		/>
 	{/key}

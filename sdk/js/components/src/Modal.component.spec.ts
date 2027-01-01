@@ -45,6 +45,24 @@ describe('Modal', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('stays open for an Escape that something in it had a use for, such as a menu', async () => {
+		const onClose = vi.fn();
+		const { getByRole } = render(Modal, {
+			title: 'T',
+			onClose,
+			children: childrenSnippet,
+			actions: actionsSnippet
+		});
+		const button = getByRole('button', { name: 'OK' });
+		button.addEventListener('keydown', (event) => event.preventDefault(), { once: true });
+
+		await fireEvent.keyDown(button, { key: 'Escape' });
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(button, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('stays open for a held Escape and for the rest of a double-click, which were for the one before it', async () => {
 		const onClose = vi.fn();
 		const { getByTitle } = render(Modal, { title: 'T', onClose, children: childrenSnippet });

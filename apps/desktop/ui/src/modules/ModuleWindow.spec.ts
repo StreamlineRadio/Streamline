@@ -135,7 +135,8 @@ describe('ModuleWindow', () => {
 	])('has its own room for "%s" in the settings dialog, above the form', async (stopReason) => {
 		const settings = {
 			values: {},
-			save: async () => null,
+			save: () => {},
+			beforeSave: () => {},
 			setUnsaved: () => {},
 			setMissing: () => {},
 			focusPage: () => {},
@@ -152,7 +153,8 @@ describe('ModuleWindow', () => {
 		const setMissing = vi.fn();
 		const settings = {
 			values: {},
-			save: async () => null,
+			save: () => {},
+			beforeSave: () => {},
 			setUnsaved: () => {},
 			setMissing,
 			focusPage: () => {},

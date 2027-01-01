@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
-import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
+import {
+	dialogsArePlaced,
+	dialogsOf,
+	FOR_ALL_WINDOWS,
+	FOR_NEW_WINDOWS,
+	pressButtonIn,
+	useAsDefault
+} from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { loadWithSettings } from './load-module.ts';
 import { packBackgroundModule, SETTINGS_OF_EVERY_KIND } from './module-package.ts';
@@ -136,18 +144,9 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await waitUntil('the dialog to close', async () => !(await hasDialog()));
 	};
 
-	/** A click of the mouse, which takes the focus from a field first, as for a user. */
-	const clickButton = async (name: string) => {
-		const at = await run<{ x: number; y: number }>(
-			`const button = [...document.querySelectorAll(arguments[0] + ' button')]
-				.find((button) => button.textContent.trim() === arguments[1]);
-			button.scrollIntoView({ block: 'nearest' });
-			const { x, y, width, height } = button.getBoundingClientRect();
-			return { x: x + width / 2, y: y + height / 2 };`,
-			DIALOG,
-			name
-		);
-		await app.ui.clickAt(at);
+	const save = async () => {
+		await pressButtonIn(app.ui, DIALOG, 'Save');
+		await waitUntil('the dialog to close', async () => !(await hasDialog()));
 	};
 
 	const resizeApp = async ({ width, height }: { width: number; height: number }) => {
@@ -267,7 +266,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		});
 	}
 
-	it('saves a number on Enter and a text when Tab leaves the field, for this window alone', async () => {
+	it('takes a number on Enter and a text when Tab leaves the field, and saves them for this window alone', async () => {
 		await openDialog();
 		await focus('A number');
 		await app.ui.typeOver('12,5');
@@ -275,8 +274,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 
 		await app.ui.press(KEYS.enter);
 
-		await waitForSetting('settings-a', 'number', 12.5);
-		assert.equal((await control('A number')).value, '12.5');
+		await waitUntil('the short form', async () => (await control('A number')).value === '12.5');
 		const after = await measureDialog();
 		for (const [part, place] of Object.entries(before)) {
 			assert.deepEqual(after[part], place, `${part} moved`);
@@ -285,50 +283,70 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await focus('A text');
 		await app.ui.typeOver('Hi there');
 		await app.ui.press(KEYS.tab);
-		await waitForSetting('settings-a', 'text', 'Hi there');
-
 		await app.ui.click(`${DIALOG} option[value="second"]`);
-		await waitForSetting('settings-a', 'choice', 'second');
+		await sleep(300);
+		assert.deepEqual(await settingsOfWindows(), { 'settings-a': {}, 'settings-b': {} });
+		assert.equal((await readIn('settings-a')).number, 10, 'the logic hears of it with "Save"');
+		await save();
 
-		await waitUntil('the values on disk', async () => {
-			const saved = (await settingsOfWindows())['settings-a'];
-			return saved.number === 12.5 && saved.text === 'Hi there' && saved.choice === 'second';
+		await waitForSetting('settings-a', 'number', 12.5);
+		await waitForSetting('settings-a', 'text', 'Hi there');
+		await waitForSetting('settings-a', 'choice', 'second');
+		assert.deepEqual(await settingsOfWindows(), {
+			'settings-a': { number: 12.5, text: 'Hi there', choice: 'second' },
+			'settings-b': {}
 		});
-		assert.deepEqual((await settingsOfWindows())['settings-b'], {});
 		assert.equal((await readIn('settings-b')).number, 10);
 	});
 
-	it('saves what was typed when Escape closes the dialog on the field', async () => {
+	it('drops what was typed when Escape closes the dialog on the field', async () => {
 		await openDialog();
 		await focus('A text');
 		await app.ui.typeOver('Bye');
 
 		await closeDialog();
 
-		await waitForSetting('settings-a', 'text', 'Bye');
-		await waitUntil(
-			'the text on disk',
-			async () => (await settingsOfWindows())['settings-a'].text === 'Bye'
-		);
+		await sleep(300);
+		assert.equal((await readIn('settings-a')).text, 'Hi there');
+		assert.equal((await settingsOfWindows())['settings-a'].text, 'Hi there');
 	});
 
-	it('does nothing with a button while a field is wrong, and goes back to that field', async () => {
+	it('saves what was just typed with a press on "Save"', async () => {
 		await openDialog();
-		const saved = await settingsOfWindows();
-		await focus('A number');
-		await app.ui.typeOver('99');
+		await focus('A text');
+		await app.ui.typeOver('Bye');
 
-		await clickButton('Use for all windows');
+		await save();
 
-		await waitUntil('the focus back on the field', async () => (await control('A number')).focused);
-		assert.deepEqual(await control('A number'), {
-			value: '99',
-			focused: true,
-			invalid: true,
-			description: `seconds ${NUMBER_ERROR}`
-		});
-		assert.deepEqual(await settingsOfWindows(), saved);
+		await waitForSetting('settings-a', 'text', 'Bye');
 	});
+
+	for (const [name, press] of [
+		['"Save"', () => pressButtonIn(app.ui, DIALOG, 'Save')],
+		[`"${FOR_NEW_WINDOWS}"`, () => useAsDefault(app.ui, DIALOG, FOR_NEW_WINDOWS)],
+		[`"${FOR_ALL_WINDOWS}"`, () => useAsDefault(app.ui, DIALOG, FOR_ALL_WINDOWS)]
+	] as const) {
+		it(`does nothing with ${name} while a field is wrong, and goes back to that field`, async () => {
+			await openDialog();
+			const saved = await settingsOfWindows();
+			await focus('A number');
+			await app.ui.typeOver('99');
+
+			await press();
+
+			await waitUntil(
+				'the focus back on the field',
+				async () => (await control('A number')).focused
+			);
+			assert.deepEqual(await control('A number'), {
+				value: '99',
+				focused: true,
+				invalid: true,
+				description: `seconds ${NUMBER_ERROR}`
+			});
+			assert.deepEqual(await settingsOfWindows(), saved);
+		});
+	}
 
 	/** WebKit sends no change event for a text that is back to what the last one had. */
 	it('checks an entry typed back to the same text before a button goes ahead', async () => {
@@ -349,19 +367,19 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 			description: 'seconds'
 		});
 
-		await clickButton('Use for all windows');
+		await pressButtonIn(app.ui, DIALOG, 'Save');
 
 		await waitUntil('the focus back on the field', async () => (await control('A number')).focused);
 		assert.equal((await control('A number')).invalid, true);
 		assert.deepEqual(await settingsOfWindows(), saved);
 	});
 
-	it('gives every window what was just typed, with "Use for all windows"', async () => {
+	it('gives every window what was just typed, with "For new and all open windows"', async () => {
 		await openDialog();
 		await focus('A number');
 		await app.ui.typeOver('30');
 
-		await clickButton('Use for all windows');
+		await useAsDefault(app.ui, DIALOG, FOR_ALL_WINDOWS);
 
 		await waitForSetting('settings-b', 'number', 30);
 		await waitForSetting('settings-b', 'choice', 'second');
@@ -374,7 +392,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		assert.deepEqual(await settingsOfWindows(), { 'settings-a': {}, 'settings-b': {} });
 	});
 
-	it('leaves a window with a value of its own alone, with "Make this the default"', async () => {
+	it('leaves a window with a value of its own alone, with "For new windows"', async () => {
 		await rpc('layout_update_instance', {
 			instanceId: 'settings-b',
 			patch: { settingsJson: '{"number":5}' }
@@ -386,7 +404,7 @@ describe('the numbers, choices and texts of the settings dialog, in the real app
 		await focus('A text');
 		await app.ui.typeOver('Default');
 
-		await clickButton('Make this the default');
+		await useAsDefault(app.ui, DIALOG, FOR_NEW_WINDOWS);
 
 		await waitUntil('the new default', async () => {
 			const { [TEST_MODULE]: saved } = await rpc<Record<string, string>>('window_defaults');

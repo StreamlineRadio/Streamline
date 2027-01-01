@@ -29,11 +29,16 @@
 		/** Where the menu opens, in pixels of the window. It moves up or left to stay in view. */
 		x: number;
 		y: number;
+		/**
+		 * Where the menu ends when it has no room below `y`, such as the top of the button that opens
+		 * it. The menu doesn't cover that button then.
+		 */
+		yAbove?: number;
 		/** The user chose an item or left the menu. */
 		onClose: () => void;
 	}
 
-	const { items, label, x, y, onClose }: Props = $props();
+	const { items, label, x, y, yAbove, onClose }: Props = $props();
 
 	let root = $state<HTMLElement>();
 	const opener = document.activeElement;
@@ -61,5 +66,5 @@
 <svelte:window onpointerdown={closeOnPressOutside} onblur={onClose} onresize={onClose} />
 
 <div bind:this={root} class="contents" onfocusout={closeWhenFocusLeaves}>
-	<MenuList {items} {label} {x} {y} {onClose} focusFirst />
+	<MenuList {items} {label} {x} {y} {yAbove} {onClose} focusFirst />
 </div>

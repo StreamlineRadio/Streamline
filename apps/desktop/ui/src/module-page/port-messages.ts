@@ -51,7 +51,9 @@ export type PageQuestion =
 	/** The last two are of both. */
 	| { kind: 'setUnsaved'; unsaved: boolean }
 	/** The user pressed Escape there, and the module had no use for it. */
-	| { kind: 'escape' };
+	| { kind: 'escape' }
+	/** Of the page in the settings dialog: the answer to `saving`. */
+	| { kind: 'readyToSave' };
 
 /** Where a meter is in the page. */
 export interface MeterPlace {
@@ -79,7 +81,9 @@ export type HostMessage =
 	| { kind: 'updated'; id: number; update: StoreUpdate }
 	/** For a page that takes songs. */
 	| { kind: 'songsDragged'; drag: SongDrag }
-	| { kind: 'settingsChanged'; values: SettingValues };
+	| { kind: 'settingsChanged'; values: SettingValues }
+	/** The user pressed Save. `readyToSave` comes after what the page still has to save. */
+	| { kind: 'saving' };
 
 /** 1 MiB for a payload, as in the host (`MAX_PAYLOAD_BYTES`), and room for the rest. */
 const LONGEST_REQUEST = (1 << 20) + 4096;
@@ -217,6 +221,7 @@ function isPageRequest(data: unknown): data is PageRequest {
 		case 'hideMeter':
 		case 'closeDialog':
 		case 'escape':
+		case 'readyToSave':
 			return true;
 		default:
 			return false;

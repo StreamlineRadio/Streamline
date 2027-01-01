@@ -11,6 +11,7 @@
 		/** Where a menu opens. A submenu opens beside the item it belongs to instead. */
 		x?: number;
 		y?: number;
+		yAbove?: number;
 		anchor?: DOMRect;
 		/** Closes the whole menu. */
 		onClose: () => void;
@@ -25,6 +26,7 @@
 		label,
 		x = 0,
 		y = 0,
+		yAbove,
 		anchor,
 		onClose,
 		onBack,
@@ -57,7 +59,7 @@
 					: Math.max(MARGIN, window.innerWidth - width - MARGIN);
 		}
 		if (top + height > window.innerHeight - MARGIN) {
-			top = Math.max(MARGIN, window.innerHeight - height - MARGIN);
+			top = Math.max(MARGIN, (yAbove ?? window.innerHeight - MARGIN) - height);
 		}
 		if (focusFirst) usableButtons()[0]?.focus();
 	}

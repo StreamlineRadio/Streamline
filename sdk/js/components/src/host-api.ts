@@ -52,18 +52,19 @@ export interface SettingsHostApi extends EveryHostApi {
 	readonly settings: {
 		/**
 		 * Follows the values of the settings in the manifest: at once, and after every change, also one
-		 * in the form. Returns the function that stops it.
+		 * in the form or one that isn't saved yet. Returns the function that stops it.
 		 */
 		follow(listener: (values: SettingValues) => void): () => void;
 		/**
-		 * Saves the value of a setting in the manifest, as the form does: for this window, or for all of
-		 * them when the setting is shared. Rejects with a `HostError`, of the kind `wrongPayload` when the
-		 * manifest doesn't allow the value.
+		 * Gives the dialog a new value for a setting in the manifest, as the form does, and `follow` tells
+		 * it at once. Your window and your logic get it once the user presses Save, for this window or for
+		 * all of them when the setting is shared. Cancel drops it. Rejects with a `HostError`, of the kind
+		 * `wrongPayload` when the manifest doesn't allow the value.
 		 */
 		save(key: string, value: SettingValue): Promise<void>;
 		/**
-		 * Says whether the page has something that isn't saved, such as a wrong entry. Until it says
-		 * otherwise, Streamline asks the user before it closes the dialog.
+		 * Says whether the page has something that it can't give to `save` yet, such as a wrong entry.
+		 * Until it says otherwise, Save saves nothing and gives your page the focus. Cancel drops it.
 		 */
 		setUnsaved(unsaved: boolean): void;
 	};

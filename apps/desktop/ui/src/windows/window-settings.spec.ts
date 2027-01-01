@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { mergeSettings, shownSettings, takes, type WindowSetting } from './window-settings';
+import {
+	mergeSettings,
+	shownSettings,
+	takes,
+	withChanges,
+	type SettingChanges,
+	type WindowSetting
+} from './window-settings';
 
 const askBeforeRemoving: WindowSetting = {
 	key: 'askBeforeRemoving',
@@ -57,8 +64,8 @@ describe('mergeSettings', () => {
 describe('shownSettings', () => {
 	it('shows the standard value of the module for a window that has no value of its own and no default', () => {
 		expect(shownSettings([askBeforeRemoving, showTips], saved())).toEqual([
-			{ ...askBeforeRemoving, own: false },
-			{ ...showTips, own: false }
+			{ ...askBeforeRemoving, own: false, fallback: true },
+			{ ...showTips, own: false, fallback: false }
 		]);
 	});
 
@@ -86,6 +93,21 @@ describe('shownSettings', () => {
 		expect(shown.map(({ value, own }) => ({ value, own }))).toEqual([
 			{ value: true, own: true },
 			{ value: true, own: true }
+		]);
+	});
+
+	it('says what the window would show without a value of its own', () => {
+		const shown = shownSettings(
+			[askBeforeRemoving, showTips],
+			saved({
+				window: '{"askBeforeRemoving":false,"showTips":false}',
+				defaults: '{"showTips":true}'
+			})
+		);
+
+		expect(shown.map(({ value, fallback }) => ({ value, fallback }))).toEqual([
+			{ value: false, fallback: true },
+			{ value: false, fallback: true }
 		]);
 	});
 
@@ -125,8 +147,8 @@ describe('shownSettings', () => {
 			saved({ shared: '{"ui.snapWindows":true}', window: '{"ui.snapWindows":false}' })
 		);
 
-		expect(fromModule).toEqual({ ...snapWindows, own: false });
-		expect(chosen).toEqual({ ...snapWindows, value: true, own: false });
+		expect(fromModule).toEqual({ ...snapWindows, own: false, fallback: false });
+		expect(chosen).toEqual({ ...snapWindows, value: true, own: false, fallback: true });
 	});
 
 	it('does not give a shared setting the default of its module', () => {
@@ -141,14 +163,44 @@ describe('shownSettings', () => {
 		const [standard] = shownSettings([sorted], saved({ window: '{"showTips":true}' }));
 		const [chosen] = shownSettings([sorted], saved({ defaults: '{"showTips":true}' }));
 
-		expect(standard).toEqual({ ...sorted, value: false, own: false });
-		expect(chosen).toEqual({ ...sorted, value: true, own: false });
+		expect(standard).toEqual({ ...sorted, value: false, own: false, fallback: false });
+		expect(chosen).toEqual({ ...sorted, value: true, own: false, fallback: true });
 	});
 
 	it('keeps the order of the module, shared and window settings together', () => {
 		const shown = shownSettings([snapWindows, askBeforeRemoving], saved());
 
 		expect(shown.map(({ key }) => key)).toEqual(['ui.snapWindows', 'askBeforeRemoving']);
+	});
+});
+
+describe('withChanges', () => {
+	const shownWith = (changes: SettingChanges, window = '{}') =>
+		withChanges(
+			shownSettings(
+				[snapWindows, askBeforeRemoving, showTips],
+				saved({ window, defaults: '{"showTips":true}' })
+			),
+			changes
+		).map(({ value, own }) => ({ value, own }));
+
+	it('shows what the user changed, and everything else as it is saved', () => {
+		expect(shownWith({ askBeforeRemoving: false })).toEqual([
+			{ value: false, own: false },
+			{ value: false, own: true },
+			{ value: true, own: false }
+		]);
+	});
+
+	it('shows the default for a setting that goes back to it', () => {
+		expect(shownWith({ showTips: undefined }, '{"showTips":false}')[2]).toEqual({
+			value: true,
+			own: false
+		});
+	});
+
+	it('never shows a shared setting as the own value of the window', () => {
+		expect(shownWith({ 'ui.snapWindows': true })[0]).toEqual({ value: true, own: false });
 	});
 });
 

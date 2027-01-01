@@ -200,9 +200,10 @@ describe('the keys the app captures', () => {
 
 			await takesEnter(SWITCH);
 			await app.ui.typeInFocused(KEYS.enter);
-			await isSaved('{"switch":true}');
+			await clickButton('Save');
 
-			await closeDialog(SWITCH);
+			await isSaved('{"switch":true}');
+			await waitUntil('the dialog to close', async () => !(await isThere(SWITCH)));
 		});
 
 		it('ticks and clears a checkbox with Enter', async () => {

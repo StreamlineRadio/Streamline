@@ -180,6 +180,12 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 		});
 	}
 
+	/** A field tells its change once the user leaves it, and the module may take a moment for it. */
+	function finishEntry() {
+		if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+		setTimeout(() => send(++lastId, { kind: 'readyToSave' }));
+	}
+
 	/** WebKitGTK takes the focus off a control once another page gets it, and this one gets it back. */
 	function askInDialog(request: PageQuestion) {
 		const opener = document.activeElement;
@@ -255,6 +261,9 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 				case 'settingsChanged':
 					settingValues = data.values;
 					settingsListeners.forEach(tellOfSettings);
+					break;
+				case 'saving':
+					finishEntry();
 			}
 		};
 	});

@@ -9,6 +9,7 @@ import { METER_CANVAS, MeterCanvas } from '../meters/meter-canvas';
 import { ARE_YOU_THERE, type PageMessage } from '../module-page/page-message';
 import type { HostMessage } from '../module-page/port-messages';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { PageSettings } from '../windows/window-settings';
 import { modulePageStates, MOST_UNANSWERED } from './module-pages';
 import ModuleFrame from './ModuleFrame.svelte';
 
@@ -309,7 +310,8 @@ describe('ModuleFrame', () => {
 				get values() {
 					return Object.fromEntries(values);
 				},
-				save: vi.fn(async () => null),
+				save: vi.fn(),
+				beforeSave: vi.fn<PageSettings['beforeSave']>(),
 				setUnsaved: vi.fn(),
 				setMissing: vi.fn(),
 				focusPage: vi.fn(),
@@ -348,6 +350,21 @@ describe('ModuleFrame', () => {
 
 			await vi.waitFor(() => expect(received).toHaveLength(2));
 			expect(received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
+		});
+
+		it('lets the dialog ask the page of the last run for what is still being typed', async () => {
+			const { pageSettings, rerender } = await renderInSettings();
+			await rerender({ run: 2 });
+			await hostKnows();
+			const { port, received } = await opensWithPort(
+				screen.getByTitle<HTMLIFrameElement>(`${MODULE_ID}: Settings`)
+			);
+
+			const finished = pageSettings.beforeSave.mock.lastCall![0]();
+
+			await vi.waitFor(() => expect(received.at(-1)).toEqual({ kind: 'saving' }));
+			port.postMessage(JSON.stringify({ id: 1, kind: 'readyToSave' }));
+			await finished;
 		});
 
 		it('says that the page is missing when it does not load, or is gone, and when it is back', async () => {

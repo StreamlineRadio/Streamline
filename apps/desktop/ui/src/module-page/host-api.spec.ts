@@ -514,6 +514,24 @@ describe('hostApi in the settings dialog', () => {
 		await expect(refused).rejects.toMatchObject({ kind: 'wrongPayload', message: 'too much' });
 	});
 
+	it('leaves the field that the user types in before the dialog saves, so that comes along', async () => {
+		document.body.innerHTML = '<input />';
+		const input = document.querySelector('input')!;
+		// As a page with components does it: a bit later, but before anything else happens.
+		input.addEventListener('blur', async () => {
+			await Promise.resolve();
+			void settingsApi.settings.save('fade', 5);
+		});
+		input.focus();
+
+		tell({ kind: 'saving' });
+
+		const [save, ready] = await asked(2);
+		expect(save).toMatchObject({ kind: 'saveSetting', key: 'fade', value: 5 });
+		expect(ready).toMatchObject({ kind: 'readyToSave' });
+		document.body.innerHTML = '';
+	});
+
 	it('passes Escape on, unless the module has a use for it', async () => {
 		document.body.innerHTML = '<input id="menu" /><input id="list" /><input id="plain" />';
 		const place = (id: string) => document.querySelector(`#${id}`)!;

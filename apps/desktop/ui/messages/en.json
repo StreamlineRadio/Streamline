@@ -239,9 +239,22 @@
 	"window_settings": "Settings",
 	"window_settings_own_value": "This window has its own value",
 	"window_settings_reset": "Reset to default: {setting}",
-	"window_settings_make_default": "Make this the default",
-	"window_settings_use_for_all": "Use for all windows",
-	"window_settings_save_failed": "Couldn't save the setting. Try again.",
+	"window_settings_use_as_default": "Use as default",
+	"window_settings_for_new_windows": "For new windows",
+	"window_settings_for_all_windows": "For new and all open windows",
+	"window_settings_used_for": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Used for {count} window",
+				"countPlural=*": "Used for {count} windows"
+			}
+		}
+	],
+	"window_settings_cancel": "Cancel",
+	"window_settings_save": "Save",
+	"window_settings_save_failed": "Couldn't save the settings. Try again.",
 	"window_settings_page_closed": "This part is closed, because the module kept taking the keyboard.",
 	"window_settings_unsaved_title": "Not everything is saved",
 	"window_settings_unsaved_message": "Some of what you entered in this dialog isn't saved yet. If you close it, you lose that.",

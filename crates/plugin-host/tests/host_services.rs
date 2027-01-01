@@ -730,6 +730,9 @@ fn a_module_without_a_window_shows_messages() {
     let shown = rig
         .entry(&rig.module_id, MODULE_MESSAGES_INTERFACE)
         .unwrap();
+    // The app numbers all messages together, also those of the other tests here.
+    let [first_id, second_id] = [0, 1].map(|index| shown["open"][index]["id"].as_u64().unwrap());
+    assert!(first_id < second_id);
     assert_eq!(
         Value::Object(shown),
         json!({
@@ -737,14 +740,14 @@ fn a_module_without_a_window_shows_messages() {
             "name": { "en": "Background", "nl": "Achtergrond" },
             "open": [
                 {
-                    "id": 0,
+                    "id": first_id,
                     "kind": "info",
                     "text": "The jingles are ready.",
                     "countdownMs": 8_000,
                     "repeats": 1,
                 },
                 {
-                    "id": 1,
+                    "id": second_id,
                     "kind": "warning",
                     "text": "é".repeat(1_000),
                     "countdownMs": 15_000,
@@ -754,7 +757,8 @@ fn a_module_without_a_window_shows_messages() {
         })
     );
 
-    rig.modules.close_message(&rig.module_id, 0);
+    rig.modules
+        .close_message(&rig.module_id, u32::try_from(first_id).unwrap());
     assert_eq!(rig.messages(), [("é".repeat(1_000), 0)]);
 
     rig.lifecycle.set_enabled(&rig.module_id, false).unwrap();

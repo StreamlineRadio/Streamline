@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent, screen } from '@testing-library/svelte';
-import { tick } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import Toast from './Toast.svelte';
 
 describe('Toast', () => {
@@ -514,21 +514,6 @@ describe('Toast', () => {
 			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
 		});
 
-		it('has its buttons at the bottom in a stack that grows upward, where they keep their place', async () => {
-			layOut(4, 2);
-			render(Toast, {
-				message: longText,
-				type: 'info',
-				onClose: vi.fn(),
-				compact: true,
-				growsUpward: true
-			});
-			await tick();
-
-			expect(arrow()).toHaveClass('self-end');
-			expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveClass('self-end');
-		});
-
 		it('looks again when the toast gets wider or narrower', async () => {
 			layOut(2, 2);
 			renderCompact();
@@ -592,6 +577,95 @@ describe('Toast', () => {
 			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg', 'border', 'pl-4');
 			expect(stripe()).toHaveClass('w-1');
 		});
+	});
+
+	describe('with a place for the whole message when it opens', () => {
+		const message = () => screen.getByText('A long message').closest('[id]')!;
+		const arrow = () => screen.getByRole('button', { name: 'Show the whole message' });
+		/** jsdom has no layout. Calls back on every observe, as a ResizeObserver does once it starts. */
+		const observed: (() => void)[] = [];
+		class ResizeObserverStub {
+			#callback: () => void;
+			constructor(callback: () => void) {
+				this.#callback = callback;
+			}
+			observe() {
+				observed.push(this.#callback);
+				this.#callback();
+			}
+			disconnect() {}
+		}
+
+		const renderLong = async (roomToOpen: number, type: 'info' | 'error' = 'error') => {
+			vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(200);
+			vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(40);
+			render(Toast, {
+				message: 'A long message',
+				type,
+				onClose: vi.fn(),
+				roomToOpen: () => roomToOpen
+			});
+			await tick();
+		};
+
+		beforeEach(() => {
+			observed.length = 0;
+			vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllGlobals();
+		});
+
+		it('shows 2 lines and an arrow, in the look of a toast of the app', async () => {
+			await renderLong(100);
+
+			expect(message()).toHaveClass('line-clamp-2', 'leading-5', 'select-text');
+			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
+			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg', 'border', 'pl-4');
+		});
+
+		it('opens no further than that place, and scrolls in it with the keyboard too', async () => {
+			await renderLong(60);
+			expect(message()).not.toHaveAttribute('tabindex');
+
+			await fireEvent.click(arrow());
+
+			expect(message()).not.toHaveClass('line-clamp-2');
+			expect(message()).toHaveClass('overflow-y-auto');
+			expect(message()).toHaveStyle({ maxHeight: '100px' });
+			expect(message()).toHaveAttribute('tabindex', '0');
+
+			await fireEvent.click(arrow());
+			expect(message()).toHaveClass('line-clamp-2');
+			expect((message() as HTMLElement).style.maxHeight).toBe('');
+			expect(message()).not.toHaveAttribute('tabindex');
+		});
+
+		it('has no tab stop when all of it fits in that place', async () => {
+			await renderLong(160);
+
+			await fireEvent.click(arrow());
+
+			expect(message()).toHaveStyle({ maxHeight: '200px' });
+			expect(message()).not.toHaveAttribute('tabindex');
+		});
+
+		it('keeps its 2 lines when there is no place at all', async () => {
+			await renderLong(-20);
+
+			await fireEvent.click(arrow());
+
+			expect(message()).toHaveStyle({ maxHeight: '40px' });
+		});
+	});
+
+	it('has who it is from in front of its message', () => {
+		const sender = createRawSnippet(() => ({ render: () => '<b>Logger: </b>' }));
+		render(Toast, { message: 'The disk is full.', type: 'error', onClose: vi.fn(), sender });
+
+		expect(screen.getByRole('alert')).toHaveTextContent(/^Logger: The disk is full\.$/);
 	});
 
 	describe('the action', () => {

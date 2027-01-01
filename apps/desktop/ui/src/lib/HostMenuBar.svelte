@@ -12,8 +12,10 @@
 		dmabufRenderer,
 		version,
 		modules,
+		backgroundModules,
 		onbringwindowsintoview,
 		onopenplugins,
+		onopensettings,
 		onaddmodule
 	}: {
 		audioHost: AudioHost;
@@ -23,8 +25,11 @@
 		version: string;
 		/** The modules the user can add a window of. */
 		modules: AddableModule[];
+		/** The modules without a window that have settings. */
+		backgroundModules: { moduleId: string; name: string }[];
 		onbringwindowsintoview: () => void;
 		onopenplugins: () => void;
+		onopensettings: (moduleId: string) => void;
 		onaddmodule: (module: AddableModule) => void;
 	} = $props();
 
@@ -94,7 +99,8 @@
 	}
 
 	// Until the Settings window has an Audio section, and a page for the plugins (#314). Where there is
-	// no host to pick, the entry stays, greyed out, so nothing changes when the list of hosts arrives.
+	// nothing to pick, the entry stays, greyed out, so nothing changes when the list of hosts arrives, or
+	// when a module is loaded.
 	const menus = $derived<Menu[]>([
 		{
 			id: 'settings',
@@ -102,6 +108,16 @@
 			entries: [
 				{ id: 'plugins', label: m.plugins_menu(), onchoose: onopenplugins },
 				{ id: 'install-plugin', label: m.plugin_install_menu(), onchoose: installPlugin },
+				{
+					id: 'background-modules',
+					label: m.settings_background_modules(),
+					disabled: backgroundModules.length === 0,
+					entries: backgroundModules.map(({ moduleId, name }) => ({
+						id: moduleId,
+						label: name,
+						onchoose: () => onopensettings(moduleId)
+					}))
+				},
 				// Graphics has one entry, on the line of its own, so the pointer goes straight into its
 				// submenu. Audio host comes last: an entry under it would close its submenu when the pointer
 				// goes diagonally from Audio host into the submenu.

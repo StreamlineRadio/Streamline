@@ -9,7 +9,7 @@
 		type AudioHost,
 		type ListedModule_Serialize as ListedModule,
 		type ModuleInstance,
-		type ModuleMessages as MessagesOfModule,
+		type ModuleMessages,
 		type ModuleState,
 		type OpenDialog,
 		type OpenInstall_Serialize as OpenInstall,
@@ -28,7 +28,6 @@
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import { LocalOutputWindows } from './modules/local-output-windows.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
-	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { pluginSettings } from './modules/plugin-settings';
 	import { windowTitle } from './modules/window-title';
@@ -63,7 +62,7 @@
 		(store.state('host', 'streamline:plugin-install@1')?.open ?? null) as OpenInstall | null
 	);
 	const moduleMessages = $derived(
-		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
+		store.instances('streamline:module-messages@1') as unknown as ModuleMessages[]
 	);
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
@@ -93,6 +92,13 @@
 	const settingsOfPlugins = $derived(
 		new Map(Object.entries(settingsForms).map(([id, form]) => [id, pluginSettings(form)]))
 	);
+	/** Those without a window, which have no gear for their settings. */
+	const backgroundModules = $derived(
+		Object.entries(settingsForms)
+			.filter(([, { isHeadless }]) => isHeadless)
+			.map(([moduleId, { name }]) => ({ moduleId, name: inLanguageOfApp(name) }))
+			.sort((first, second) => first.name.localeCompare(second.name))
+	);
 	/** The list of plugins while it is open. */
 	let pluginList = $state.raw<PluginList>();
 
@@ -100,7 +106,7 @@
 		const name = listedModules?.[moduleId]?.name;
 		return name ? inLanguageOfApp(name) : moduleId;
 	};
-	/** A plugin without a window, whose settings are open from the list. */
+	/** The plugin without a window whose settings are open, from the list or from the menu. */
 	let openModuleId = $state<string>();
 	const openForm = $derived(openModuleId === undefined ? undefined : settingsForms[openModuleId]);
 
@@ -208,8 +214,10 @@
 		{dmabufRenderer}
 		{version}
 		{modules}
+		{backgroundModules}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 		onopenplugins={() => (pluginList = new PluginList())}
+		onopensettings={(moduleId) => (openModuleId = moduleId)}
 		onaddmodule={(module) => windowManager?.addWindow(module)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
@@ -262,7 +270,6 @@
 {#snippet pageInSettings(windowId: string, moduleId: string, settings: PageSettings)}
 	<ModuleWindow {windowId} {moduleId} {store} {settings} />
 {/snippet}
-<ModuleMessages messagesByModule={moduleMessages} />
 <!-- The dialogs lie on each other in this order, and only the top one can be used. -->
 {#if pluginList && listedModules}
 	<PluginsDialog
@@ -320,4 +327,4 @@
 	{/key}
 {/if}
 <DialogHost dialogs={openDialogs} />
-<ToastHost toasts={openToasts} />
+<ToastHost toasts={openToasts} messagesByModule={moduleMessages} />

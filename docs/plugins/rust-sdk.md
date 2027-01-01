@@ -248,13 +248,13 @@ You choose the id. `timers::once` rings once and `timers::cancel` stops one. Set
 
 ## Messages to the user
 
-A plugin without a window can show a message in the main window, with the name and the id of the plugin above it:
+A plugin without a window can show a message in the main window. It comes among the messages of Streamline, with the name of the plugin in front. Pointing at the name shows the id:
 
 ```rust
 messages::show(Kind::Warning, "The playlist is empty.")?;
 ```
 
-`Info` and `Success` close after 8 seconds, `Warning` and `Error` after 15. The same text again is one message, which starts its time again. The user sees the 3 newest ones of your plugin, and the others wait behind a "+N".
+`Info` and `Success` close after 8 seconds, `Warning` and `Error` after 15. The same text again is one message, which starts its time again. The user sees at most the 3 newest ones of your plugin, and the others wait behind a "+N". In a small window fewer fit, because the messages of Streamline itself come first. Of a long text the user sees 2 lines, with an arrow that opens the rest.
 
 - A text over 1000 characters is cut off.
 - You can show 10 at once, and one more every second after that. Then `show` fails with `Busy`.

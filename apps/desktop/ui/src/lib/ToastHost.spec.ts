@@ -1,11 +1,15 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OpenToast, ToastKind } from './bindings';
+import { overwriteGetLocale } from '../paraglide/runtime.js';
+import type { ModuleMessage, ModuleMessages, OpenToast, ToastKind } from './bindings';
 import ToastHost from './ToastHost.svelte';
 
-const { toastClose } = vi.hoisted(() => ({ toastClose: vi.fn() }));
+const { moduleMessageClose, toastClose } = vi.hoisted(() => ({
+	moduleMessageClose: vi.fn(async () => null),
+	toastClose: vi.fn()
+}));
 
-vi.mock('./bindings', () => ({ commands: { toastClose } }));
+vi.mock('./bindings', () => ({ commands: { moduleMessageClose, toastClose } }));
 
 const toast = (overrides: Partial<OpenToast> = {}): OpenToast => ({
 	id: 1,
@@ -111,9 +115,7 @@ describe('ToastHost', () => {
 			'second',
 			'first'
 		]);
-		expect(screen.getByText('second').closest('[role=alert]')!.parentElement).toHaveClass(
-			'invisible'
-		);
+		expect(screen.getByText('second').closest('[data-toast-id]')).toHaveClass('invisible');
 	});
 
 	it('leaves no gap for a toast closed with its X while the pointer is over the stack', async () => {
@@ -296,6 +298,170 @@ describe('ToastHost', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
 
 			expect(toastClose).toHaveBeenCalledExactlyOnceWith(9, true);
+		});
+	});
+
+	describe('the messages of plugins without a window', () => {
+		const LOGGER = 'com.alice.logger';
+		const own = (id: number) => toast({ id, messageKey: `own ${id}`, params: {} });
+		const message = (id: number, overrides: Partial<ModuleMessage> = {}): ModuleMessage => ({
+			id,
+			kind: 'info',
+			text: `message ${id}`,
+			countdownMs: 8_000,
+			repeats: 0,
+			...overrides
+		});
+		const from = (name: string, ...open: ModuleMessage[]): ModuleMessages => ({
+			moduleId: `com.alice.${name.toLowerCase()}`,
+			name: { en: name },
+			open
+		});
+		const logger = (...ids: number[]) => from('Logger', ...ids.map((id) => message(id)));
+		const shownTexts = () =>
+			screen
+				.queryAllByRole('alert')
+				.map((alert) => alert.textContent?.replace(/\s+/g, ' ').trim().replaceAll('message ', ''));
+		const waitingCount = () => screen.queryByText(/^\+\d+$/);
+		const dismissOf = (text: string) => {
+			const alert = screen.getByText(text).closest<HTMLElement>('[role=alert]')!;
+			return within(alert).getByRole('button', { name: 'Dismiss' });
+		};
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			moduleMessageClose.mockClear();
+		});
+
+		afterEach(() => {
+			overwriteGetLocale(() => 'en');
+			vi.unstubAllGlobals();
+		});
+
+		it('show among those of the app, in the order they came, with the name in front', () => {
+			render(ToastHost, {
+				toasts: [own(1), own(4)],
+				messagesByModule: [from('Wall', message(3)), logger(2, 5)]
+			});
+
+			expect(shownTexts()).toEqual(['Logger: 5', 'own 4', 'Wall: 3', 'Logger: 2', 'own 1']);
+		});
+
+		it('have the name in the language of the user', () => {
+			overwriteGetLocale(() => 'nl');
+			const name = { en: 'Jingles', nl: 'Deuntjes' };
+			render(ToastHost, { toasts: [], messagesByModule: [{ ...logger(1), name }] });
+
+			expect(shownTexts()).toEqual(['Deuntjes: 1']);
+		});
+
+		it('say the id of the plugin at its name, which the keyboard reaches', () => {
+			render(ToastHost, { toasts: [], messagesByModule: [logger(1)] });
+
+			const name = screen.getByRole('button', { name: 'Logger' });
+			expect(name).toHaveAccessibleDescription(LOGGER);
+			expect(screen.getByRole('tooltip', { hidden: true })).toHaveTextContent(LOGGER);
+			expect(name.tabIndex).toBe(0);
+		});
+
+		it('show their text as it is, never as HTML', () => {
+			const text = '<img src="x" onerror="alert(1)"> <b>bold</b>';
+			render(ToastHost, {
+				toasts: [],
+				messagesByModule: [from('Logger', message(1, { text }))]
+			});
+
+			const alert = screen.getByRole('alert');
+			expect(alert).toHaveTextContent(text);
+			expect(alert.querySelector('img, b')).toBeNull();
+		});
+
+		it('are the 3 newest of each plugin, with a count of the others', async () => {
+			const { rerender } = render(ToastHost, {
+				toasts: [own(1)],
+				messagesByModule: [logger(2, 3, 4, 5, 6), from('Wall', message(7))]
+			});
+			expect(shownTexts()).toEqual(['Wall: 7', 'Logger: 6', 'Logger: 5', 'Logger: 4', 'own 1']);
+			expect(waitingCount()).toHaveTextContent('+2');
+
+			await rerender({ messagesByModule: [logger(2, 3, 4, 6), from('Wall', message(7))] });
+
+			expect(shownTexts()).toEqual(['Wall: 7', 'Logger: 6', 'Logger: 4', 'Logger: 3', 'own 1']);
+			expect(waitingCount()).toHaveTextContent('+1');
+		});
+
+		it('wait while there is no room for them, and never take that of the app', async () => {
+			// For three messages of 2 lines.
+			vi.stubGlobal('innerHeight', 340);
+			const messagesByModule = [logger(3, 5, 6), from('Wall', message(7))];
+			const { rerender } = render(ToastHost, { toasts: [own(1)], messagesByModule });
+			expect(shownTexts()).toEqual(['Wall: 7', 'Logger: 6', 'own 1']);
+			expect(waitingCount()).toHaveTextContent('+2');
+
+			await rerender({ toasts: [own(1), own(8)] });
+			expect(shownTexts()).toEqual(['own 8', 'Wall: 7', 'own 1']);
+
+			await rerender({ toasts: [own(1), own(8), own(9), own(10)] });
+			expect(shownTexts()).toEqual(['own 10', 'own 9', 'own 8', 'own 1']);
+			expect(waitingCount()).toHaveTextContent('+4');
+		});
+
+		it('keep the one with the keyboard focus, whatever the plugin sends after it', async () => {
+			const { rerender } = render(ToastHost, { toasts: [], messagesByModule: [logger(1, 2)] });
+			dismissOf('message 1').focus();
+
+			await rerender({ messagesByModule: [logger(1, 2, 3, 4, 5)] });
+
+			expect(shownTexts()).toEqual(['Logger: 5', 'Logger: 4', 'Logger: 1']);
+			expect(dismissOf('message 1')).toHaveFocus();
+		});
+
+		it('close when the user or the countdown says so, and not as one of the app', async () => {
+			render(ToastHost, {
+				toasts: [],
+				messagesByModule: [from('Logger', message(1), message(2, { countdownMs: 15_000 }))]
+			});
+
+			vi.advanceTimersByTime(7_999);
+			expect(moduleMessageClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(moduleMessageClose.mock.calls).toEqual([[LOGGER, 1]]);
+
+			await fireEvent.click(dismissOf('message 2'));
+			expect(moduleMessageClose).toHaveBeenLastCalledWith(LOGGER, 2);
+			expect(toastClose).not.toHaveBeenCalled();
+		});
+
+		it('start their time again when the plugin says the same, also under the pointer', async () => {
+			const { container, rerender } = render(ToastHost, {
+				toasts: [own(1)],
+				messagesByModule: [logger(2)]
+			});
+			await fireEvent.pointerOver(container.firstElementChild!);
+
+			vi.advanceTimersByTime(7_000);
+			await rerender({ messagesByModule: [from('Logger', message(2, { repeats: 1 }))] });
+			vi.advanceTimersByTime(7_999);
+			expect(moduleMessageClose).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(moduleMessageClose).toHaveBeenCalledOnce();
+		});
+
+		it('go when the plugin stops, and leave the others where they are under the pointer', async () => {
+			const { container, rerender } = render(ToastHost, {
+				toasts: [own(1)],
+				messagesByModule: [logger(2, 4), from('Wall', message(3))]
+			});
+			await fireEvent.pointerOver(container.firstElementChild!);
+
+			await rerender({ messagesByModule: [from('Wall', message(3))] });
+			expect(shownTexts()).toEqual(['Logger: 4', 'Wall: 3', 'Logger: 2', 'own 1']);
+			for (const text of ['message 4', 'message 2']) {
+				expect(screen.getByText(text).closest('[data-toast-id]')).toHaveClass('invisible');
+			}
+
+			await fireEvent.pointerLeave(container.firstElementChild!);
+			expect(shownTexts()).toEqual(['Wall: 3', 'own 1']);
 		});
 	});
 });

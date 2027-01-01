@@ -125,7 +125,7 @@ A user updates a plugin by installing a file of a newer version, and goes back b
 
 To try a new build of your own plugin you don't need a new version: Streamline also asks to replace a plugin with another file of the same version.
 
-The user removes a plugin in the list of plugins, under **Plugins…** in the Settings menu, or with the button in a window of a plugin that doesn't run. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that.
+The user removes a plugin in the list of plugins, under **Plugins…** in the Settings menu, or with the button in a window of a plugin that doesn't run. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that. They are kept under the id, with the name of the maker. When a plugin of another maker is installed under that id later, the install window names both makers, and the new plugin gets what was kept.
 
 ## The list of plugins
 

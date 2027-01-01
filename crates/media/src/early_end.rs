@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
 
-use crate::ogg_comments::{MAX_PAGE_BYTES, ends_with_a_page};
+use crate::hidden_tags::InnerStream;
+use crate::ogg_comments::{MAX_PAGE_BYTES, WithoutComments};
 use crate::source::{Packet, Source};
 
 /// How much shorter than its file says a song can play. All that is missing from a file that is fine
@@ -27,6 +28,10 @@ const LARGEST_REST: f64 = 0.1;
 /// A length of this many bytes and up can be made up. A program that writes a WAV file to a pipe can't
 /// go back to fill in the real one, and gives it 2 or 4 GiB, or a bit less.
 const MADE_UP_BYTES: f64 = 2e9;
+
+/// How far before the place where an Ogg file has been read its last page is looked for. Two streams
+/// read up to 32 KB ahead, with a page in between, and the page before that has to be whole.
+const OGG_PAGES_BACK: u64 = 4;
 
 /// How far a file has been read. Symphonia reads up to 32 KB ahead.
 #[derive(Clone, Default)]
@@ -100,30 +105,54 @@ impl Decoded {
         if matches!(error, Some(SymphoniaError::ResetRequired)) {
             return false;
         }
+        if source.is_ogg() {
+            return self.is_cut_off_ogg(source.into_stream());
+        }
         let bytes_per_second = self.bytes as f64 / self.seconds;
         let stated = source.stated_seconds();
         if let Some(stated) = stated.filter(|stated| stated * bytes_per_second < MADE_UP_BYTES) {
             return stated - self.seconds > MARGIN_SECONDS;
         }
-        let is_ogg = source.is_ogg();
         let mut stream = source.into_stream();
         let Some(length) = stream.byte_len() else {
             return false;
         };
         let rest = length.saturating_sub(self.read_to);
-        rest as f64 > length as f64 * LARGEST_REST || is_ogg && is_cut_off_ogg(&mut stream, length)
+        rest as f64 > length as f64 * LARGEST_REST && !holds_a_tag(&mut stream)
+    }
+
+    /// Whether an Ogg file ends in the middle of a page. A recording of a stream has no page that
+    /// says it is the last, but all of its pages are whole. The length of the song is no proof: it is
+    /// the time in the last page, and that jumps where a stream has a gap.
+    fn is_cut_off_ogg(&self, mut stream: MediaSourceStream<'_>) -> bool {
+        let start = self
+            .read_to
+            .saturating_sub(OGG_PAGES_BACK * MAX_PAGE_BYTES as u64);
+        // A failed read is noted further out.
+        stream.seek(SeekFrom::Start(start)).is_ok()
+            && WithoutComments::new(InnerStream(stream))
+                .ends_in_a_broken_page()
+                .unwrap_or(false)
     }
 }
 
-/// Whether an Ogg file without a last page ends in the middle of another one. A recording of a stream
-/// has no last page either, but all of its pages are whole. A failed read is noted further out.
-fn is_cut_off_ogg(stream: &mut MediaSourceStream<'_>, length: u64) -> bool {
-    let mut tail = Vec::new();
-    let start = length.saturating_sub(MAX_PAGE_BYTES as u64);
-    let read = stream
-        .seek(SeekFrom::Start(start))
-        .and_then(|_| stream.read_to_end(&mut tail));
-    read.is_ok() && !ends_with_a_page(&tail)
+/// Whether a tag starts in the file, other than at its very start. One at the end that says a wrong
+/// size is still there, and then a large rest can be its cover.
+fn holds_a_tag(stream: &mut MediaSourceStream<'_>) -> bool {
+    if stream.seek(SeekFrom::Start(1)).is_err() {
+        return false;
+    }
+    let mut last_bytes = 0_u64;
+    while let Ok(byte) = stream.read_u8() {
+        last_bytes = last_bytes << 8 | u64::from(byte);
+        if matches!(
+            &last_bytes.to_be_bytes(),
+            b"APETAGEX" | [b'I', b'D', b'3', 2..=4, 0, ..]
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -133,6 +162,7 @@ mod tests {
     use std::path::Path;
 
     use crate::analysis::analyze_media;
+    use crate::ogg_comments::{CHECKSUM, checksum};
     use crate::{Analysis, AnalysisError, LoadError};
 
     /// 3 s each, or a bit more, and the file says so.
@@ -323,25 +353,121 @@ mod tests {
         }
     }
 
+    fn id3v1() -> Vec<u8> {
+        [b"TAG".as_slice(), &[b' '; 125]].concat()
+    }
+
+    /// An APE tag with a header, and with a cover of `cover_bytes`.
+    fn ape(cover_bytes: usize) -> Vec<u8> {
+        let header_or_footer = |flags: u32| {
+            let size = (8 + 18 + cover_bytes + 32) as u32;
+            let fields = [2_000, size, 1, 1 << 31 | flags, 0, 0].map(u32::to_le_bytes);
+            [b"APETAGEX".as_slice(), &fields.concat()].concat()
+        };
+        [
+            &header_or_footer(1 << 29),
+            (cover_bytes as u32).to_le_bytes().as_slice(),
+            &[2, 0, 0, 0],
+            b"Cover Art (Front)\0",
+            &noise(cover_bytes),
+            &header_or_footer(0),
+        ]
+        .concat()
+    }
+
+    /// An ID3v2.4 tag with a cover of `cover_bytes`, and with a footer that says it is `size` long.
+    fn id3v2(cover_bytes: usize, size: impl Fn(usize) -> usize) -> Vec<u8> {
+        let header_or_footer = |name: &[u8], size: usize| {
+            let size = [21, 14, 7, 0].map(|shift| (size >> shift & 0x7F) as u8);
+            [name, &[4, 0, 0x10], &size].concat()
+        };
+        [
+            header_or_footer(b"ID3", cover_bytes),
+            noise(cover_bytes),
+            header_or_footer(b"3DI", size(cover_bytes)),
+        ]
+        .concat()
+    }
+
+    /// A recording of a stream: it ends after a whole page, and has no last one.
+    fn recorded(name: &str) -> Vec<u8> {
+        let mut file = fixture(name);
+        file.truncate(last_page(&file));
+        file
+    }
+
     /// As players and taggers leave them, and as a file system fills up its last block.
     #[test]
     fn other_bytes_after_the_song_do_not_make_it_stop_early() {
+        // Far more than a tenth of each song, and less than what Symphonia refuses after an Ogg.
+        const COVER: usize = 20_000;
+        let without_footer = || id3v2(COVER, |size| size)[..10 + COVER].to_vec();
         for (name, file) in WITH_A_LENGTH
             .map(|name| (name, fixture(name)))
             .into_iter()
             .chain([
                 ("song.mp3", mp3_without_length()),
                 ("song.aac", fixture("silence/gap.aac")),
+                ("song.ogg", recorded("vorbis.ogg")),
+                ("song.opus", recorded("opus.opus")),
             ])
         {
             for (what, rest) in [
-                ("a tag", [b"TAG".as_slice(), &[b' '; 125]].concat()),
+                ("ID3v1", id3v1()),
                 ("zeros", vec![0; 4_096]),
                 ("a text", web_page(1_000)),
+                ("APE", ape(COVER)),
+                ("ID3v2", id3v2(COVER, |size| size)),
+                ("ID3v2 without a footer", without_footer()),
+                ("ID3v2 that says 0", id3v2(COVER, |_| 0)),
+                ("ID3v2 that is too short", id3v2(COVER, |size| size - 500)),
+                ("ID3v2 that is too long", id3v2(COVER, |size| size + 500)),
+                ("ID3v2 longer than the file", id3v2(COVER, |_| 200_000_000)),
+                (
+                    "ID3v2 and ID3v1",
+                    [id3v2(COVER, |size| size), id3v1()].concat(),
+                ),
+                (
+                    "ID3v2 with a wrong size and ID3v1",
+                    [id3v2(COVER, |_| 7), id3v1()].concat(),
+                ),
+                (
+                    "ID3v2, APE and ID3v1",
+                    [id3v2(COVER, |size| size), ape(COVER), id3v1()].concat(),
+                ),
+                (
+                    "APE and ID3v2",
+                    [ape(COVER), id3v2(COVER, |size| size)].concat(),
+                ),
+                (
+                    "APE and ID3v2 with a wrong size",
+                    [ape(COVER), id3v2(COVER, |_| 7)].concat(),
+                ),
             ] {
                 let file = [file.clone(), rest].concat();
 
                 assert!(!stops_early(what, name, file), "{name}, {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_without_a_length_stops_early_also_with_a_large_tag() {
+        for (name, file) in [
+            ("song.mp3", mp3_without_length()),
+            ("song.aac", fixture("silence/gap.aac").repeat(4)),
+        ] {
+            let tag = || id3v2(5_000, |size| size);
+            for (what, damaged) in replaced_from(&file, file.len() / 2) {
+                for (place, file) in [
+                    ("at the end", [damaged.clone(), tag()].concat()),
+                    ("at the start", [tag(), damaged].concat()),
+                ] {
+                    assert!(
+                        stops_early(what, name, file),
+                        "{name}, {what}, a tag {place}"
+                    );
+                }
             }
         }
     }
@@ -424,16 +550,53 @@ mod tests {
         file.windows(4).rposition(|bytes| bytes == b"OggS").unwrap()
     }
 
+    /// Where each page of an Ogg file starts.
+    fn page_starts(file: &[u8]) -> Vec<usize> {
+        let starts = file.windows(4).enumerate();
+        starts
+            .filter(|(_, bytes)| bytes == b"OggS")
+            .map(|(at, _)| at)
+            .collect()
+    }
+
     /// Each page of an Ogg file is whole or it isn't, and a recording has no flag on its last one.
     #[test]
     fn an_ogg_file_that_ends_after_a_whole_page_does_not_stop_early() {
         for name in ["vorbis.ogg", "opus.opus"] {
-            let file = fixture(name);
-            let recorded = file[..last_page(&file)].to_vec();
+            assert!(!stops_early("a recording", name, recorded(name)), "{name}");
 
-            assert!(!stops_early("a recording", name, recorded), "{name}");
-            let cut_off = file[..file.len() - 50].to_vec();
-            assert!(stops_early("cut off", name, cut_off), "{name}");
+            let file = fixture(name);
+            let cut_off = &file[..file.len() - 50];
+            assert!(stops_early("cut off", name, cut_off.to_vec()), "{name}");
+            for (what, rest) in [("a tag", id3v1()), ("zeros", vec![0; 4_096])] {
+                let file = [cut_off, &rest].concat();
+                assert!(stops_early(what, name, file), "{name}, {what}");
+            }
+        }
+    }
+
+    /// Pages that got lost in a recording, or an Opus stream that sends nothing in a silence.
+    #[test]
+    fn an_ogg_file_with_a_gap_in_the_middle_does_not_stop_early() {
+        for name in ["vorbis.ogg", "opus.opus"] {
+            let file = fixture(name);
+            let pages = page_starts(&file);
+            let last = last_page(&file);
+            let without_pages = [&file[..pages[3]], &file[last..]].concat();
+            assert!(!stops_early("lost pages", name, without_pages), "{name}");
+
+            let mut with_a_jump = file.clone();
+            for (number, start) in pages.iter().enumerate().skip(3) {
+                let end = pages.get(number + 1).copied().unwrap_or(file.len());
+                let page = &mut with_a_jump[*start..end];
+                let position = u64::from_le_bytes(page[6..14].try_into().unwrap());
+                page[6..14].copy_from_slice(&(position + 10 * 48_000).to_le_bytes());
+                let checksum = checksum(page);
+                page[CHECKSUM].copy_from_slice(&checksum);
+            }
+            let cut_off = with_a_jump[..file.len() - 50].to_vec();
+            assert!(!stops_early("a jump", name, with_a_jump), "{name}");
+            assert!(stops_early("a jump, cut off", name, cut_off), "{name}");
         }
     }
 }

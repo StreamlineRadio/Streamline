@@ -214,8 +214,10 @@ const LISTS_OF_ITSELF: [(&str, &str, &str, &str); 1] = [(
 
 /// Fields that are newer than their interface, by the type in TypeScript that they are in. An older
 /// app sends no such field, and a window gets what the app sends as it is.
-const CAME_LATER: [(&str, &str); 2] =
-    [("LibrarySong", "unplayable"), ("LibrarySong", "stops-early")];
+const CAME_LATER: [(&str, &str); 2] = [
+    ("LibrarySong", "unplayable"),
+    ("LibrarySong", "stops-early"),
+];
 
 /// The name and the documentation of those fields in one record.
 fn lists_of_itself(

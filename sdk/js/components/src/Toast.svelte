@@ -30,6 +30,9 @@
 		hold?: boolean;
 		/** Changes when the owner says the same thing again: the countdown starts over from the full time. */
 		renewed?: number;
+		/** Other texts that the message can change to while it is open. It takes the height of the
+		 * longest, so nothing under it moves. Not for a compact one. */
+		roomFor?: string[];
 	}
 	const {
 		message,
@@ -42,7 +45,8 @@
 		growsUpward = false,
 		closeLabel,
 		hold = false,
-		renewed = 0
+		renewed = 0,
+		roomFor = []
 	}: Props = $props();
 
 	const styles = {
@@ -85,6 +89,9 @@
 	// the text than above it. The button stays in the middle of that one line.
 	const buttonMargin = $derived(compact ? '-mt-[1.5px] -mb-[3.5px]' : '-mb-1');
 	const selectable = $derived((type === 'error' || type === 'warning') && 'select-text');
+	// In a very low window a long text scrolls, and the X beside it stays on the screen.
+	const tallest = 'max-h-[calc(100dvh-7rem)]';
+	const scrollBox = `${tallest} overflow-y-auto rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none`;
 
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
 	// pointer events: replaced between a press and its release, it would lose the click.
@@ -133,6 +140,19 @@
 	const messageId = $props.id();
 	let opened = $state(false);
 	let cutOff = $state(false);
+	let scrolls = $state(false);
+	// WebKitGTK gives a box that scrolls no tab stop of its own, so the keyboard couldn't scroll it.
+	const keyboardScroll = $derived(
+		scrolls ? { tabindex: 0, role: 'group', 'aria-labelledby': messageId } : {}
+	);
+
+	function watchScrolling(box: HTMLElement) {
+		const observer = new ResizeObserver(() => (scrolls = box.scrollHeight > box.clientHeight));
+		// A new text in a box that is as tall as it gets doesn't change its size, so look again.
+		void message;
+		observer.observe(box);
+		return () => observer.disconnect();
+	}
 
 	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it, so
 	// only the 2 lines tell whether there is more.
@@ -196,8 +216,30 @@
 			>
 				{message}
 			</span>
+		{:else if roomFor.length > 0}
+			<span class={['grid leading-5', scrollBox]} {...keyboardScroll} {@attach watchScrolling}>
+				<span id={messageId} class={['[grid-area:1/1]', selectable]}>{message}</span>
+				<!-- As pseudo-element content, so that the text of the toast is only its message. -->
+				{#each roomFor as text, index (index)}
+					<span
+						class={[
+							'invisible overflow-hidden [grid-area:1/1] before:content-[attr(data-room)]',
+							tallest
+						]}
+						aria-hidden="true"
+						data-room={text}
+					></span>
+				{/each}
+			</span>
 		{:else}
-			<span class={['leading-5', selectable]}>{message}</span>
+			<span
+				id={messageId}
+				class={['leading-5', scrollBox, selectable]}
+				{...keyboardScroll}
+				{@attach watchScrolling}
+			>
+				{message}
+			</span>
 		{/if}
 		{#if actionLabel}
 			<button

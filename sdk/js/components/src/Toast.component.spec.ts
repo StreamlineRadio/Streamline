@@ -20,6 +20,106 @@ describe('Toast', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('keeps room for the other texts it can change to, without saying them', () => {
+		const { container, getByRole } = render(Toast, {
+			message: 'Short.',
+			roomFor: ['A much longer text.'],
+			type: 'error',
+			onClose: vi.fn()
+		});
+
+		expect(getByRole('alert').textContent.trim()).toBe('Short.');
+		const room = container.querySelector('[data-room="A much longer text."]')!;
+		expect(room).toHaveClass('invisible');
+		expect(room).toHaveAttribute('aria-hidden', 'true');
+	});
+
+	it('scrolls a message that is taller than the window, beside its X (class check only)', () => {
+		const { getByText, getByRole } = render(Toast, {
+			message: 'Very long',
+			type: 'error',
+			onClose: vi.fn()
+		});
+
+		const scrolls = getByText('Very long');
+		expect(scrolls).toHaveClass('max-h-[calc(100dvh-7rem)]', 'overflow-y-auto');
+		expect(scrolls).not.toContainElement(getByRole('button'));
+	});
+
+	describe('a message by keyboard', () => {
+		let textHeight = 100;
+		/** Calls back on every observe, as a ResizeObserver does once it starts. */
+		class ResizeObserverStub {
+			#callback: () => void;
+			constructor(callback: () => void) {
+				this.#callback = callback;
+			}
+			observe() {
+				this.#callback();
+			}
+			disconnect() {}
+		}
+
+		// jsdom has no layout: the box shows 100 pixels of a text that is as high as the test says.
+		beforeEach(() => {
+			vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(100);
+			vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => textHeight);
+			vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllGlobals();
+		});
+
+		const renderWith = async (height: number, roomFor: string[] = []) => {
+			textHeight = height;
+			const toast = render(Toast, { message: 'Long', type: 'error', onClose: vi.fn(), roomFor });
+			await tick();
+			return toast;
+		};
+
+		it('has a tab stop while it scrolls, with a focus ring and its text as its name', async () => {
+			await renderWith(300);
+
+			const box = screen.getByRole('group', { name: 'Long' });
+			expect(box).toHaveAttribute('tabindex', '0');
+			expect(box).toHaveClass('overflow-y-auto', 'focus-visible:ring-2');
+		});
+
+		it('has no tab stop while it fits', async () => {
+			await renderWith(100);
+
+			expect(screen.queryByRole('group')).toBeNull();
+			expect(screen.getByText('Long')).not.toHaveAttribute('tabindex');
+		});
+
+		it('looks again when the text changes, as the box may keep its size', async () => {
+			const { rerender } = await renderWith(100);
+
+			textHeight = 300;
+			await rerender({ message: 'Longer' });
+			await tick();
+			expect(screen.getByRole('group', { name: 'Longer' })).toHaveAttribute('tabindex', '0');
+
+			textHeight = 100;
+			await rerender({ message: 'Short' });
+			await tick();
+			expect(screen.queryByRole('group')).toBeNull();
+		});
+
+		it('is named after the text it shows, and does not scroll to a longer one', async () => {
+			await renderWith(300, ['Another, longer text.']);
+
+			const box = screen.getByRole('group', { name: 'Long' });
+			expect(box).toHaveAttribute('tabindex', '0');
+			expect(box.querySelector('[data-room]')).toHaveClass(
+				'max-h-[calc(100dvh-7rem)]',
+				'overflow-hidden'
+			);
+		});
+	});
+
 	it('applies danger surface for error type', () => {
 		const { container } = render(Toast, { message: 'Err', type: 'error', onClose: vi.fn() });
 		expect(container.querySelector('.bg-danger-950')).toBeTruthy();

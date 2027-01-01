@@ -155,38 +155,136 @@ describe('ToastHost', () => {
 	describe('the message of an encoder with a problem', () => {
 		afterEach(() => overwriteGetLocale(() => 'en'));
 
+		const name = '\u2068Main\u2069';
+		const said = () => screen.getByRole('alert').textContent.trim();
+
 		it.each([
 			[
 				'en',
 				'encoder_keeps_failing',
-				"The encoder \u2068Main\u2069 isn't live because of a problem. It keeps trying. The Encoders window says why."
+				{ failure: 'network', afterOutage: false },
+				`The encoder ${name} isn't live. Can't reach the server. It keeps trying.`
 			],
 			[
 				'nl',
 				'encoder_keeps_failing',
-				'De encoder \u2068Main\u2069 is niet live door een probleem. Hij blijft het proberen. In het venster Encoders staat waarom.'
+				{ failure: 'network', afterOutage: false },
+				`De encoder ${name} is niet live. De server is niet bereikbaar. Hij blijft het proberen.`
+			],
+			[
+				'en',
+				'encoder_keeps_failing',
+				{ failure: 'mountInUse', afterOutage: true },
+				`The encoder ${name} isn't live. The server still holds the old connection. It keeps trying.`
+			],
+			[
+				'en',
+				'encoder_keeps_failing_no_reason',
+				{},
+				`The encoder ${name} isn't live. It keeps trying.`
+			],
+			[
+				'nl',
+				'encoder_keeps_failing_no_reason',
+				{},
+				`De encoder ${name} is niet live. Hij blijft het proberen.`
 			],
 			[
 				'en',
 				'encoder_stopped',
-				'The encoder \u2068Main\u2069 stopped because of a problem. The Encoders window says why.'
+				{ failure: 'auth' },
+				`The encoder ${name} stopped. The server refused the user name or password.`
 			],
 			[
 				'nl',
 				'encoder_stopped',
-				'De encoder \u2068Main\u2069 is gestopt door een probleem. In het venster Encoders staat waarom.'
+				{ failure: 'auth' },
+				`De encoder ${name} is gestopt. De server weigert de gebruikersnaam of het wachtwoord.`
+			],
+			[
+				'en',
+				'recording_stopped',
+				{ failure: 'fileMissing', file: '/music/show.mp3' },
+				`The recording ${name} stopped. The folder or the file of the recording isn't there. File: /music/show.mp3`
+			],
+			[
+				'en',
+				'recording_stopped_no_room',
+				{ failure: 'diskFull', file: '/music/show.mp3' },
+				`The recording ${name} stopped. The disk of the recording is full. There was no room for /music/show.mp3.`
+			],
+			[
+				'en',
+				'recording_stopped_with_audio',
+				{ failure: 'diskFull', file: '/music/show.mp3' },
+				`The recording ${name} stopped. The disk of the recording is full. /music/show.mp3 has everything up to then.`
+			],
+			[
+				'nl',
+				'recording_stopped_with_audio',
+				{ failure: 'fileTooLarge', file: '/music/show.mp3' },
+				`De opname ${name} is gestopt. De schijf van de opname kan geen grotere bestanden aan. Alles tot dat moment staat in /music/show.mp3.`
 			]
-		] as const)('names it (%s, %s)', (locale, messageKey, text) => {
+		] as const)('names it and says why (%s, %s)', (locale, messageKey, params, text) => {
 			overwriteGetLocale(() => locale);
 
-			render(ToastHost, { toasts: [toast({ messageKey, params: { name: '\u2068Main\u2069' } })] });
+			render(ToastHost, { toasts: [toast({ messageKey, params: { name, ...params } })] });
 
-			expect(screen.getByRole('alert').textContent.trim()).toBe(text);
+			expect(said()).toBe(text);
+		});
+
+		const trying = (failure: string) =>
+			toast({
+				id: 3,
+				messageKey: 'encoder_keeps_failing',
+				params: { name, failure, afterOutage: false }
+			});
+
+		it('changes its text in place when the reason changes', async () => {
+			const { rerender } = render(ToastHost, { toasts: [trying('network')] });
+			const alert = screen.getByRole('alert');
+
+			await rerender({ toasts: [trying('serverFull')] });
+
+			expect(screen.getByRole('alert')).toBe(alert);
+			expect(said()).toBe(
+				`The encoder ${name} isn't live. The server has no room for another source. It keeps trying.`
+			);
+		});
+
+		it('gives a screen reader nothing new while the reason stays the same', async () => {
+			const { rerender } = render(ToastHost, { toasts: [trying('network')] });
+			const changes: MutationRecord[] = [];
+			const observer = new MutationObserver((records) => changes.push(...records));
+			observer.observe(screen.getByRole('alert'), {
+				subtree: true,
+				childList: true,
+				characterData: true,
+				attributes: true
+			});
+
+			await rerender({ toasts: [trying('network')] });
+
+			changes.push(...observer.takeRecords());
+			observer.disconnect();
+			expect(changes).toEqual([]);
+		});
+
+		it('keeps room for every reason it can change to', () => {
+			const { container } = render(ToastHost, { toasts: [trying('network')] });
+
+			const room = [...container.querySelectorAll('[data-room]')].map((element) =>
+				element.getAttribute('data-room')
+			);
+
+			expect(room).toContain(
+				`The encoder ${name} isn't live. The server answered in a way Streamline doesn't understand. It keeps trying.`
+			);
 		});
 
 		it('stays until the user closes it', async () => {
 			vi.useFakeTimers();
-			const params = { name: '\u2068Main\u2069' };
+			const params = { name, failure: 'auth' };
 			render(ToastHost, { toasts: [toast({ id: 3, messageKey: 'encoder_stopped', params })] });
 
 			vi.advanceTimersByTime(24 * 60 * 60 * 1000);

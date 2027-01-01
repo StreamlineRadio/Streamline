@@ -1,9 +1,31 @@
 <script lang="ts">
 	import { Toast, ToastStack } from '@streamline/components/internal';
+	import {
+		failureReason,
+		reasonsWhileTrying,
+		type EncoderFailure
+	} from '@streamline/module-encoders';
+	import { getLocale } from '../paraglide/runtime.js';
 	import { commands, type OpenToast } from './bindings';
 	import { translate } from './messages';
 
 	let { toasts }: { toasts: OpenToast[] } = $props();
+
+	// A message about an encoder has the kind of its problem, and the Encoders module has the words.
+	function textOf({ messageKey, params }: OpenToast) {
+		const { failure, afterOutage } = params;
+		if (typeof failure !== 'string') return translate(messageKey, params);
+		const reason = failureReason(failure as EncoderFailure, afterOutage === true, getLocale());
+		return translate(messageKey, { ...params, reason });
+	}
+
+	// One that keeps trying can get another reason while it is open.
+	function otherTexts({ messageKey, params }: OpenToast) {
+		if (!messageKey.startsWith('encoder_keeps_failing')) return undefined;
+		return reasonsWhileTrying(getLocale()).map((reason) =>
+			translate('encoder_keeps_failing', { ...params, reason })
+		);
+	}
 
 	function close(toast: OpenToast, actionClicked: boolean) {
 		commands
@@ -19,7 +41,8 @@
 >
 	{#snippet toast(openToast)}
 		<Toast
-			message={translate(openToast.messageKey, openToast.params)}
+			message={textOf(openToast)}
+			roomFor={otherTexts(openToast)}
 			type={openToast.kind}
 			durationMs={openToast.countdownMs ?? null}
 			actionLabel={openToast.actionKey ? translate(openToast.actionKey) : undefined}

@@ -1,14 +1,16 @@
 //! The message at the top of the app for an encoder that has a problem. One problem gives one
 //! message, however often the encoder tries. It stays until the encoder is live again or stopped, or
-//! until the user closes it.
+//! until the user closes it. It has the kind of the failure, which the webview puts in words, and
+//! follows it when that changes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use streamline_core::toasts::{Toast, ToastId, Toasts};
 
-use super::{EncoderRunState, lock};
+use super::{EncoderFailure, EncoderRunState, EncoderStatusView, lock};
 
 /// An encoder that isn't live for this long keeps failing. A shorter hiccup gives no message. The
 /// time that it waits for the user, who has to unlock the keychain, doesn't count.
@@ -35,8 +37,8 @@ struct Problem {
     since: Instant,
     /// While it is live, but not for long enough yet.
     live_since: Option<Instant>,
-    /// Its message, which the user may have closed.
-    toast: Option<ToastId>,
+    /// Its message, which the user may have closed, and what that says.
+    message: Option<(ToastId, Toast)>,
     has_stopped: bool,
 }
 
@@ -45,7 +47,7 @@ impl Problem {
         Self {
             since: now,
             live_since: None,
-            toast: None,
+            message: None,
             has_stopped: false,
         }
     }
@@ -69,14 +71,14 @@ impl Problems {
         self.close_message(replaced.and_then(|replaced| replaced.problem));
     }
 
-    /// The encoder is in this state at `now`. It has to say so often, also when nothing changed, as
+    /// The encoder shows this status at `now`. It has to say so often, also when nothing changed, as
     /// that is when its message comes and goes. `why_stopped` is the message of an encoder that
     /// failed, when there is a better one than the general message. `waited_for_user` tells that until
     /// `now` it couldn't try.
     pub(super) fn see(
         &self,
         encoder_id: &str,
-        state: EncoderRunState,
+        status: &EncoderStatusView,
         why_stopped: Option<&Toast>,
         waited_for_user: bool,
         now: Instant,
@@ -85,7 +87,7 @@ impl Problems {
         let Some(Watched { name, problem }) = watched.get_mut(encoder_id) else {
             return;
         };
-        if state == EncoderRunState::Live {
+        if status.state == EncoderRunState::Live {
             let is_over = problem.as_mut().is_some_and(|problem| {
                 let live_since = *problem.live_since.get_or_insert(now);
                 now.duration_since(live_since) >= LIVE_AGAIN_AFTER
@@ -100,20 +102,44 @@ impl Problems {
         if waited_for_user {
             problem.since = now;
         }
-        if state == EncoderRunState::Failed {
+        if status.state == EncoderRunState::Failed {
             if !problem.has_stopped {
                 problem.has_stopped = true;
-                let general = || Toast::error("encoder_stopped").param("name", shown_name(name));
+                let general = || stopped(name, status.last_error);
                 let message = why_stopped.cloned().unwrap_or_else(general);
-                if let Some(toast_id) = problem.toast.replace(self.toasts.raise_lasting(message)) {
-                    self.toasts.close(toast_id, false);
+                let toast_id = self.toasts.raise_lasting(message.clone());
+                if let Some((replaced, _)) = problem.message.replace((toast_id, message)) {
+                    self.toasts.close(replaced, false);
                 }
             }
-        } else if problem.toast.is_none()
-            && now.duration_since(problem.since) >= KEEPS_FAILING_AFTER
-        {
-            let message = Toast::error("encoder_keeps_failing").param("name", shown_name(name));
-            problem.toast = Some(self.toasts.raise_lasting(message));
+        } else if let Some((toast_id, says)) = &mut problem.message {
+            // Between two tries there can be no reason, and then the last one holds.
+            if status.last_error.is_some() {
+                let message = keeps_failing(name, status);
+                if message != *says {
+                    self.toasts.reword(*toast_id, message.clone());
+                    *says = message;
+                }
+            }
+        } else if now.duration_since(problem.since) >= KEEPS_FAILING_AFTER {
+            let message = keeps_failing(name, status);
+            problem.message = Some((self.toasts.raise_lasting(message.clone()), message));
+        }
+    }
+
+    /// The user saved the encoder under this name. An open message gets it in place.
+    pub(super) fn rename(&self, encoder_id: &str, new_name: &str) {
+        let mut watched = lock(&self.watched);
+        let Some(Watched { name, problem }) = watched.get_mut(encoder_id) else {
+            return;
+        };
+        new_name.clone_into(name);
+        let message = problem
+            .as_mut()
+            .and_then(|problem| problem.message.as_mut());
+        if let Some((toast_id, says)) = message {
+            *says = says.clone().param("name", shown_name(new_name));
+            self.toasts.reword(*toast_id, says.clone());
         }
     }
 
@@ -131,10 +157,28 @@ impl Problems {
     }
 
     fn close_message(&self, problem: Option<Problem>) {
-        if let Some(toast_id) = problem.and_then(|problem| problem.toast) {
+        if let Some((toast_id, _)) = problem.and_then(|problem| problem.message) {
             self.toasts.close(toast_id, false);
         }
     }
+}
+
+fn keeps_failing(name: &str, status: &EncoderStatusView) -> Toast {
+    let toast = match status.last_error {
+        // A server that answers "mount in use" to a stream that was live is worded another way.
+        Some(failure) => Toast::error("encoder_keeps_failing")
+            .param("failure", json!(failure))
+            .param("afterOutage", status.has_been_live),
+        None => Toast::error("encoder_keeps_failing_no_reason"),
+    };
+    toast.param("name", shown_name(name))
+}
+
+/// A failed encoder always has a failure.
+fn stopped(name: &str, failure: Option<EncoderFailure>) -> Toast {
+    Toast::error("encoder_stopped")
+        .param("name", shown_name(name))
+        .param("failure", json!(failure.unwrap_or(EncoderFailure::Codec)))
 }
 
 /// The name of an encoder as it goes in a message. It is the user's own, so it can be very long, or
@@ -160,7 +204,7 @@ mod tests {
     use std::thread;
 
     use serde_json::{Value, json};
-    use streamline_core::store::Store;
+    use streamline_core::store::{QUEUE_CAPACITY, Store};
     use streamline_encode::AacProgram;
     use streamline_test_ffmpeg::Fake;
 
@@ -203,10 +247,34 @@ mod tests {
 
         /// The encoder is in this state for so many seconds, and says so twice a second.
         fn is(&mut self, encoder_id: &str, state: EncoderRunState, seconds: u32) {
+            self.shows(encoder_id, &in_state(state), seconds);
+        }
+
+        /// Like `is`, with the reason that the Encoders window shows.
+        fn is_because(
+            &mut self,
+            encoder_id: &str,
+            state: EncoderRunState,
+            failure: EncoderFailure,
+            seconds: u32,
+        ) {
+            let status = EncoderStatusView {
+                last_error: Some(failure),
+                ..in_state(state)
+            };
+            self.shows(encoder_id, &status, seconds);
+        }
+
+        fn shows(&mut self, encoder_id: &str, status: &EncoderStatusView, seconds: u32) {
             for _ in 0..=2 * seconds {
-                self.problems.see(encoder_id, state, None, false, self.now);
+                self.problems.see(encoder_id, status, None, false, self.now);
                 self.now += Duration::from_millis(500);
             }
+        }
+
+        /// The id, the key and the params besides the name of every open message.
+        fn reasons(&self) -> Vec<(u64, String, Value)> {
+            reasons(&self.store)
         }
 
         /// The key and the encoder of every open message.
@@ -221,6 +289,44 @@ mod tests {
             let toast_id = open[0]["id"].as_u64().unwrap();
             assert!(self.toasts.close(toast_id as ToastId, false));
         }
+    }
+
+    /// As a stream shows it: a retry and a failure have a reason, the first try has none.
+    fn in_state(state: EncoderRunState) -> EncoderStatusView {
+        let last_error = match state {
+            Reconnecting => Some(EncoderFailure::Network),
+            Failed => Some(EncoderFailure::Auth),
+            _ => None,
+        };
+        EncoderStatusView {
+            state,
+            last_error,
+            ..EncoderStatusView::starting(128)
+        }
+    }
+
+    /// The id, the key and the params besides the name of every open message.
+    fn reasons(store: &Store) -> Vec<(u64, String, Value)> {
+        let open = open_toasts(store);
+        open.as_array()
+            .unwrap()
+            .iter()
+            .map(|toast| {
+                let mut params = toast["params"].clone();
+                params.as_object_mut().unwrap().remove("name");
+                let key = toast["messageKey"].as_str().unwrap().to_owned();
+                (toast["id"].as_u64().unwrap(), key, params)
+            })
+            .collect()
+    }
+
+    fn reason(toast_id: u64, key: &str, params: Value) -> (u64, String, Value) {
+        (toast_id, key.to_owned(), params)
+    }
+
+    fn trying(toast_id: u64, failure: &str, after_outage: bool) -> (u64, String, Value) {
+        let params = json!({"failure": failure, "afterOutage": after_outage});
+        reason(toast_id, "encoder_keeps_failing", params)
     }
 
     fn messages(store: &Store) -> Vec<(String, String)> {
@@ -300,16 +406,16 @@ mod tests {
     #[test]
     fn a_message_of_the_encoder_itself_goes_in_place_of_the_general_one() {
         let rig = Rig::new();
-        let disk_full = Toast::error("recording_stopped_disk_full").param("name", "Show");
+        let disk_full = Toast::error("recording_stopped_with_audio").param("name", "Show");
 
         for _ in 0..3 {
             rig.problems
-                .see("main", Failed, Some(&disk_full), false, rig.now);
+                .see("main", &in_state(Failed), Some(&disk_full), false, rig.now);
         }
 
         let open = open_toasts(&rig.store);
         assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
-        assert_eq!(open[0]["messageKey"], "recording_stopped_disk_full");
+        assert_eq!(open[0]["messageKey"], "recording_stopped_with_audio");
         assert_eq!(open[0]["countdownMs"], json!(null));
     }
 
@@ -332,6 +438,50 @@ mod tests {
         rig.is("main", Failed, 0);
 
         assert_eq!(rig.messages(), [stopped("main")]);
+    }
+
+    #[test]
+    fn the_message_of_an_encoder_that_stopped_gets_its_new_name_in_place() {
+        let mut rig = Rig::new();
+        rig.is("main", Failed, 0);
+        rig.is("backup", Failed, 0);
+        let before = rig.reasons();
+
+        rig.problems.rename("main", "Evening show");
+
+        assert_eq!(rig.reasons(), before);
+        let renamed = ("encoder_stopped".to_owned(), shown_name("Evening show"));
+        assert_eq!(rig.messages(), [renamed, stopped("backup")]);
+    }
+
+    #[test]
+    fn a_message_that_the_user_closed_does_not_come_back_for_a_new_name() {
+        let mut rig = Rig::new();
+        rig.is("main", Failed, 0);
+        rig.close_message();
+
+        rig.problems.rename("main", "Evening show");
+        rig.is("main", Failed, 60);
+
+        assert_eq!(rig.messages(), []);
+    }
+
+    #[test]
+    fn a_new_name_holds_for_what_the_message_says_later() {
+        let mut rig = Rig::new();
+        rig.is("main", Reconnecting, 30);
+
+        rig.problems.rename("main", "Evening show");
+        rig.is_because("main", Reconnecting, EncoderFailure::ServerFull, 0);
+        let keeps_failing = (
+            "encoder_keeps_failing".to_owned(),
+            shown_name("Evening show"),
+        );
+        assert_eq!(rig.messages(), [keeps_failing]);
+
+        rig.is("main", Failed, 0);
+        let stopped = ("encoder_stopped".to_owned(), shown_name("Evening show"));
+        assert_eq!(rig.messages(), [stopped]);
     }
 
     #[test]
@@ -394,6 +544,105 @@ mod tests {
         rig.is("main", Failed, 0);
         rig.close_message();
         rig.is("main", Failed, 60);
+        assert_eq!(rig.messages(), []);
+    }
+
+    #[test]
+    fn a_message_gives_the_reason_of_the_problem_as_its_kind() {
+        use EncoderFailure::*;
+        for (failure, kind) in [
+            (Auth, "auth"),
+            (Forbidden, "forbidden"),
+            (MountNotFound, "mountNotFound"),
+            (MountInUse, "mountInUse"),
+            (ServerFull, "serverFull"),
+            (Network, "network"),
+            (Certificate, "certificate"),
+            (Tls, "tls"),
+            (Protocol, "protocol"),
+            (Codec, "codec"),
+            (AacMissing, "aacMissing"),
+            (AacBlocked, "aacBlocked"),
+            (AacFailed, "aacFailed"),
+        ] {
+            let mut rig = Rig::new();
+
+            rig.is_because("main", Reconnecting, failure, 30);
+            assert_eq!(rig.reasons(), [trying(0, kind, false)]);
+
+            rig.is_because("backup", Failed, failure, 0);
+            let stopped = reason(1, "encoder_stopped", json!({"failure": kind}));
+            assert_eq!(rig.reasons()[1], stopped);
+        }
+    }
+
+    #[test]
+    fn the_message_says_whether_the_stream_was_live_before() {
+        let mut rig = Rig::new();
+        let after_outage = EncoderStatusView {
+            last_error: Some(EncoderFailure::MountInUse),
+            has_been_live: true,
+            ..in_state(Reconnecting)
+        };
+
+        rig.shows("main", &after_outage, 30);
+
+        assert_eq!(rig.reasons(), [trying(0, "mountInUse", true)]);
+    }
+
+    #[test]
+    fn a_new_reason_changes_the_message_that_is_there_in_its_place() {
+        let mut rig = Rig::new();
+        rig.is_because("main", Reconnecting, EncoderFailure::Network, 30);
+        rig.is("backup", Failed, 0);
+
+        rig.is_because("main", Reconnecting, EncoderFailure::ServerFull, 0);
+
+        assert_eq!(rig.reasons()[0], trying(0, "serverFull", false));
+        assert_eq!(rig.messages(), [keeps_failing("main"), stopped("backup")]);
+    }
+
+    #[test]
+    fn a_reason_that_stays_the_same_changes_nothing() {
+        let mut rig = Rig::new();
+        rig.is_because("main", Reconnecting, EncoderFailure::Network, 30);
+        let subscription = rig.store.subscribe(QUEUE_CAPACITY);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(subscription.messages());
+
+        rig.is_because("main", Reconnecting, EncoderFailure::Network, 600);
+        // A last message, which ends the wait below.
+        rig.is("backup", Failed, 0);
+
+        let patches = runtime.block_on(subscription.messages());
+        assert_eq!(patches.len(), 1, "{patches:?}");
+    }
+
+    #[test]
+    fn a_message_without_a_reason_gets_one_once_there_is_one() {
+        let mut rig = Rig::new();
+        rig.is("main", Connecting, 30);
+        let without = reason(0, "encoder_keeps_failing_no_reason", json!({}));
+        assert_eq!(rig.reasons(), [without]);
+
+        rig.is_because("main", Reconnecting, EncoderFailure::Network, 0);
+        assert_eq!(rig.reasons(), [trying(0, "network", false)]);
+
+        // Between two tries there can be no reason, and the last one holds.
+        rig.is("main", Connecting, 0);
+        assert_eq!(rig.reasons(), [trying(0, "network", false)]);
+    }
+
+    #[test]
+    fn a_new_reason_does_not_bring_back_a_message_that_the_user_closed() {
+        let mut rig = Rig::new();
+        rig.is_because("main", Reconnecting, EncoderFailure::Network, 30);
+        rig.close_message();
+
+        rig.is_because("main", Reconnecting, EncoderFailure::ServerFull, 600);
+
         assert_eq!(rig.messages(), []);
     }
 
@@ -480,9 +729,14 @@ mod tests {
             include_str!("../../../../apps/desktop/ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
-            for key in ["encoder_keeps_failing", "encoder_stopped"] {
+            for (key, says_why) in [
+                ("encoder_keeps_failing", true),
+                ("encoder_keeps_failing_no_reason", false),
+                ("encoder_stopped", true),
+            ] {
                 let message = messages[key].as_str().unwrap();
                 assert!(message.contains("{name}"), "{message}");
+                assert_eq!(message.contains("{reason}"), says_why, "{message}");
             }
         }
     }
@@ -561,6 +815,7 @@ mod tests {
         wait_until("the encoder to stop", || !host.encoders.is_running("main"));
         assert_eq!(status(&host.store, "main")["lastError"], "auth");
         assert_eq!(messages(&host.store), [stopped("main")]);
+        assert_eq!(reasons(&host.store)[0].2, json!({"failure": "auth"}));
 
         host.store_password(host.port, "hackme");
         host.start(main_stream(host.port)).unwrap();
@@ -604,6 +859,85 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_is_not_there_is_the_reason_until_one_answers_otherwise() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let host = host();
+        host.store_password(port, "hackme");
+        host.start(main_stream(port)).unwrap();
+        wait_for_state(&host, "reconnecting");
+        host.let_time_pass(KEEPS_FAILING_AFTER);
+        wait_until("the message", || !messages(&host.store).is_empty());
+        let shown = reasons(&host.store);
+        assert_eq!(shown[0].1, "encoder_keeps_failing");
+        assert_eq!(shown[0].2["failure"], "network");
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(take_source(
+                    connection.unwrap(),
+                    "HTTP/1.1 503 Service Unavailable",
+                ));
+            }
+        });
+
+        wait_until("the new reason", || {
+            reasons(&host.store)[0].2["failure"] == "serverFull"
+        });
+        let changed = reasons(&host.store);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(changed[0].0, shown[0].0, "the same message");
+        host.encoders.stop_all();
+    }
+
+    #[test]
+    fn a_message_has_no_password_and_no_address_of_the_stream() {
+        let (port, _sources) = fake_icecast("HTTP/1.1 401 Unauthorized");
+        let host = host();
+        host.store_password(port, "sup3r-source-password");
+        let stream = StreamConfig {
+            url: Some("https://dj:sup3r-web-password@example.test/station".to_owned()),
+            ..main_stream(port)
+        };
+
+        host.start(stream).unwrap();
+        wait_until("the message", || !messages(&host.store).is_empty());
+
+        let open = open_toasts(&host.store).to_string();
+        for secret in ["sup3r", "dj:", "example.test", "127.0.0.1", "/live"] {
+            assert!(!open.contains(secret), "{secret} is in {open}");
+        }
+        let params: Vec<_> = open_toasts(&host.store)[0]["params"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(params, ["failure", "name"]);
+    }
+
+    #[test]
+    fn a_missing_program_for_aac_is_the_reason() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = host_with_aac(AacProgram::at(folder.path().join("ffmpeg")));
+        host.store_password(host.port, "hackme");
+        let aac = StreamConfig {
+            format: StreamFormat::Aac,
+            ..main_stream(host.port)
+        };
+
+        host.start(aac).unwrap();
+
+        wait_until("the message", || !messages(&host.store).is_empty());
+        assert_eq!(messages(&host.store), [stopped("main")]);
+        assert_eq!(reasons(&host.store)[0].2, json!({"failure": "aacMissing"}));
+    }
+
+    #[test]
     fn a_program_for_aac_that_keeps_crashing_gives_a_message_although_the_server_is_fine() {
         let ffmpeg = Fake::new(&["crash-after 0"]);
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
@@ -622,6 +956,7 @@ mod tests {
 
         wait_until("the message", || !messages(&host.store).is_empty());
         assert_eq!(messages(&host.store), [keeps_failing("main")]);
+        assert_eq!(reasons(&host.store)[0].2["failure"], "aacFailed");
     }
 
     #[test]

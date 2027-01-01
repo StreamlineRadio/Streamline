@@ -16,11 +16,14 @@ const fourth = item(4, 'fourth');
 
 /** Draws each toast as its text and an X, and notes which toasts were drawn, in the order they were. */
 const drawn: string[] = [];
+/** What each drawn toast gets now, as the text it was drawn with stays. */
+const given = new Map<number, () => Item>();
 const toast = createRawSnippet((shown: () => Item) => ({
 	render: () =>
 		`<p role="alert">${shown().text}<button data-toast-dismiss aria-label="Dismiss ${shown().text}"><svg></svg></button></p>`,
 	setup: () => {
 		drawn.push(shown().text);
+		given.set(shown().id, shown);
 	}
 }));
 
@@ -73,6 +76,15 @@ describe('ToastStack', () => {
 			const stays = screen.getByText('first').parentElement!;
 			expect(stays).not.toHaveClass('invisible');
 			expect(stays).toHaveProperty('inert', false);
+		});
+
+		it('gives a toast that changes in its place what it says now', async () => {
+			const { container, rerender } = renderStack([first, second]);
+			await fireEvent.pointerOver(container.firstElementChild!);
+
+			await rerender({ toasts: [item(1, 'changed'), second] });
+
+			expect(given.get(1)!().text).toBe('changed');
 		});
 
 		it('closes the stack up when the pointer leaves', async () => {

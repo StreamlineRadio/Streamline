@@ -955,7 +955,7 @@ impl Encoders {
         let why_stopped = current.why_stopped.as_ref();
         self.problems.see(
             encoder_id,
-            shown.state,
+            &shown,
             why_stopped,
             waited_for_user,
             (self.clock)(),

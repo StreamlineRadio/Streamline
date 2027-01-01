@@ -179,6 +179,20 @@ impl Toasts {
         (toast_id, outcome)
     }
 
+    /// Says something else in an open toast. It keeps its place in the list, its countdown and its
+    /// action. Returns false when it is closed, and it stays closed then.
+    pub fn reword(&self, toast_id: ToastId, toast: Toast) -> bool {
+        let mut inner = self.lock();
+        let Some(open) = inner.open.iter_mut().find(|open| open.id == toast_id) else {
+            return false;
+        };
+        open.kind = toast.kind;
+        open.message_key = toast.message_key;
+        open.params = toast.params;
+        self.publish(&inner);
+        true
+    }
+
     /// The webview closed the toast. Returns false when no toast with this id is open.
     pub fn close(&self, toast_id: ToastId, action_clicked: bool) -> bool {
         let mut inner = self.lock();
@@ -367,6 +381,35 @@ mod tests {
         assert_eq!(open[0].countdown_ms, None);
         assert_eq!(open[0].action_key, None);
         assert!(toasts.close(toast_id, false));
+        assert_eq!(open_in(&subscription, &mut mirror), []);
+    }
+
+    #[test]
+    fn a_reworded_toast_says_something_else_in_its_place() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+        let first = toasts.raise_lasting(Toast::error("stopped").param("failure", "network"));
+        let second = toasts.raise(Toast::info("other"));
+
+        let reworded = Toast::error("stopped").param("failure", "auth");
+        assert!(toasts.reword(first, reworded));
+
+        let open = open_in(&subscription, &mut mirror);
+        let ids: Vec<_> = open.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids, [first, second]);
+        assert_eq!(open[0].params["failure"], "auth");
+        assert_eq!(open[0].countdown_ms, None);
+    }
+
+    #[test]
+    fn a_closed_toast_does_not_come_back_when_it_is_reworded() {
+        let (store, toasts) = toasts();
+        let (subscription, mut mirror) = mirrored(&store);
+        let toast_id = toasts.raise_lasting(Toast::error("stopped"));
+        toasts.close(toast_id, false);
+
+        assert!(!toasts.reword(toast_id, Toast::error("keeps_failing")));
+
         assert_eq!(open_in(&subscription, &mut mirror), []);
     }
 

@@ -41,9 +41,11 @@
 	const isOpen = (item: Item) => toasts.some((open) => open.id === item.id);
 	const activeHold = $derived(held?.some(isOpen) ? held : null);
 	let heldByOwner = $state.raw<Item[] | null>(null);
+	// A held toast keeps its place, and says what it says now.
+	const latest = (item: Item) => toasts.find((open) => open.id === item.id) ?? item;
 	const shown = $derived(
-		heldByOwner?.map((item) => toasts.find((open) => open.id === item.id) ?? item) ??
-			(activeHold ? withoutClosedAtTheEnd(activeHold) : newestFirst.slice(0, max))
+		heldByOwner?.map(latest) ??
+			(activeHold ? withoutClosedAtTheEnd(activeHold).map(latest) : newestFirst.slice(0, max))
 	);
 	$effect.pre(() => {
 		heldByOwner = hold ? untrack(() => shown) : null;

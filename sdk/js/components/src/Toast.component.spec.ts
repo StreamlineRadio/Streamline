@@ -20,6 +20,32 @@ describe('Toast', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
+	it('keeps room for the other texts it can change to, without saying them', () => {
+		const { container, getByRole } = render(Toast, {
+			message: 'Short.',
+			roomFor: ['A much longer text.'],
+			type: 'error',
+			onClose: vi.fn()
+		});
+
+		expect(getByRole('alert').textContent.trim()).toBe('Short.');
+		const room = container.querySelector('[data-room="A much longer text."]')!;
+		expect(room).toHaveClass('invisible');
+		expect(room).toHaveAttribute('aria-hidden', 'true');
+	});
+
+	it('scrolls a message that is taller than the window, beside its X (class check only)', () => {
+		const { getByText, getByRole } = render(Toast, {
+			message: 'Very long',
+			type: 'error',
+			onClose: vi.fn()
+		});
+
+		const scrolls = getByText('Very long');
+		expect(scrolls).toHaveClass('max-h-[calc(100dvh-7rem)]', 'overflow-y-auto');
+		expect(scrolls).not.toContainElement(getByRole('button'));
+	});
+
 	it('applies danger surface for error type', () => {
 		const { container } = render(Toast, { message: 'Err', type: 'error', onClose: vi.fn() });
 		expect(container.querySelector('.bg-danger-950')).toBeTruthy();

@@ -441,7 +441,9 @@ await describeWithIcecast('the encoders window in the real app', (icecast) => {
 					proxy.cutApp();
 					await waitUntil(
 						'its message',
-						async () => (await detailText(held.id)) === text('failure_old_connection_held'),
+						async () =>
+							(await detailText(held.id)) ===
+							`${text('failure_old_connection_held')} ${text('failure_trying_again')}`,
 						ANSWER_TIMEOUT_MS
 					);
 					assert.equal(await cardState(held.id), 'reconnecting');

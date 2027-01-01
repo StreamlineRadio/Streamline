@@ -1,4 +1,5 @@
 import { m } from './paraglide/messages.js';
+import type { Locale } from './paraglide/runtime.js';
 import type { EncoderError, EncoderFailure, EncoderRunState, FieldError } from './types';
 
 export function stateText(state: EncoderRunState | undefined): string {
@@ -18,50 +19,88 @@ export function stateText(state: EncoderRunState | undefined): string {
 	}
 }
 
-/** `afterOutage`: the stream was live before this. A server that answers "mount in use" then still holds our old connection. */
-export function failureText(failure: EncoderFailure, afterOutage = false): string {
+/**
+ * Why the encoder isn't live. The messages at the top of the app say it in these words too, so there
+ * is nothing in it about what comes next.
+ *
+ * `afterOutage`: the stream was live before this. A server that answers "mount in use" then still
+ * holds our old connection.
+ */
+export function failureReason(
+	failure: EncoderFailure,
+	afterOutage = false,
+	locale?: Locale
+): string {
+	const options = { locale };
 	switch (failure) {
 		case 'auth':
-			return m.encoders_failure_auth();
+			return m.encoders_failure_auth({}, options);
 		case 'forbidden':
-			return m.encoders_failure_forbidden();
+			return m.encoders_failure_forbidden({}, options);
 		case 'mountNotFound':
-			return m.encoders_failure_mount_not_found();
+			return m.encoders_failure_mount_not_found({}, options);
 		case 'mountInUse':
 			return afterOutage
-				? m.encoders_failure_old_connection_held()
-				: m.encoders_failure_mount_in_use();
+				? m.encoders_failure_old_connection_held({}, options)
+				: m.encoders_failure_mount_in_use({}, options);
 		case 'serverFull':
-			return m.encoders_failure_server_full();
+			return m.encoders_failure_server_full({}, options);
 		case 'network':
-			return m.encoders_failure_network();
+			return m.encoders_failure_network({}, options);
 		case 'certificate':
-			return m.encoders_failure_certificate();
+			return m.encoders_failure_certificate({}, options);
 		case 'tls':
-			return m.encoders_failure_tls();
+			return m.encoders_failure_tls({}, options);
 		case 'protocol':
-			return m.encoders_failure_protocol();
+			return m.encoders_failure_protocol({}, options);
 		case 'noPassword':
-			return m.encoders_failure_no_password();
+			return m.encoders_failure_no_password({}, options);
 		case 'codec':
-			return m.encoders_failure_codec();
+			return m.encoders_failure_codec({}, options);
 		case 'aacMissing':
-			return m.encoders_failure_aac_missing();
+			return m.encoders_failure_aac_missing({}, options);
 		case 'aacBlocked':
-			return m.encoders_failure_aac_blocked();
+			return m.encoders_failure_aac_blocked({}, options);
 		case 'aacFailed':
-			return m.encoders_failure_aac_failed();
+			return m.encoders_failure_aac_failed({}, options);
 		case 'fileMissing':
-			return m.encoders_failure_file_missing();
+			return m.encoders_failure_file_missing({}, options);
 		case 'fileNotWritable':
-			return m.encoders_failure_file_not_writable();
+			return m.encoders_failure_file_not_writable({}, options);
 		case 'diskFull':
-			return m.encoders_failure_disk_full();
+			return m.encoders_failure_disk_full({}, options);
 		case 'fileTooLarge':
-			return m.encoders_failure_file_too_large();
+			return m.encoders_failure_file_too_large({}, options);
 		case 'fileFailed':
-			return m.encoders_failure_file_failed();
+			return m.encoders_failure_file_failed({}, options);
 	}
+}
+
+/** Every reason that an encoder which keeps trying can have. The other failures stop it. */
+export function reasonsWhileTrying(locale?: Locale): string[] {
+	const failures = [
+		'forbidden',
+		'mountInUse',
+		'serverFull',
+		'network',
+		'tls',
+		'protocol',
+		'aacFailed'
+	] as const;
+	return [
+		...failures.map((failure) => failureReason(failure, false, locale)),
+		failureReason('mountInUse', true, locale)
+	];
+}
+
+/** What the window says: the reason, and for some what comes next. */
+export function failureText(failure: EncoderFailure, afterOutage = false): string {
+	const reason = failureReason(failure, afterOutage);
+	if (failure === 'certificate') return `${reason} ${m.encoders_failure_encoder_stopped()}`;
+	if (failure === 'aacFailed' || (failure === 'mountInUse' && afterOutage)) {
+		return `${reason} ${m.encoders_failure_trying_again()}`;
+	}
+	return reason;
 }
 
 export function startErrorText(error: EncoderError): string {

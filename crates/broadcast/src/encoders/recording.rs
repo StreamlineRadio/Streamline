@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::json;
 use streamline_core::toasts::Toast;
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
@@ -257,15 +258,14 @@ impl Encoders {
                 let path = path.display().to_string();
                 tracing::error!(encoder_id, path, %error, "the recording stopped");
                 let message_key = match &error {
-                    FileError::Missing => "recording_stopped_missing",
-                    FileError::NotWritable => "recording_stopped_not_writable",
-                    FileError::DiskFull if has_output => "recording_stopped_disk_full",
+                    FileError::DiskFull if has_output => "recording_stopped_with_audio",
                     FileError::DiskFull => "recording_stopped_no_room",
-                    FileError::TooLarge => "recording_stopped_too_large",
-                    FileError::Failed(_) => "recording_stopped_failed",
+                    FileError::TooLarge => "recording_stopped_with_audio",
+                    _ => "recording_stopped",
                 };
                 let why_stopped = Toast::error(message_key)
                     .param("name", shown_name(name))
+                    .param("failure", json!(EncoderFailure::from(&error)))
                     .param("file", path);
                 let is_current = self.report(encoder_id, run, |current| {
                     current.status.fail((&error).into());
@@ -577,7 +577,7 @@ mod tests {
         assert_eq!(open[0]["messageKey"], message_key);
         assert_eq!(
             open[0]["params"],
-            json!({ "name": shown_name("Recording"), "file": file })
+            json!({ "name": shown_name("Recording"), "failure": failure, "file": file })
         );
         assert_eq!(open[0]["countdownMs"], Value::Null);
         for messages in [
@@ -587,6 +587,7 @@ mod tests {
             let messages: Value = serde_json::from_str(messages).unwrap();
             let message = messages[message_key].as_str().unwrap();
             assert!(message.contains("{name}"), "{message}");
+            assert!(message.contains("{reason}"), "{message}");
             assert!(message.contains("{file}"), "{message}");
         }
     }
@@ -604,7 +605,7 @@ mod tests {
         assert_stopped(
             &host,
             "fileMissing",
-            "recording_stopped_missing",
+            "recording_stopped",
             &missing.join("show.mp3"),
         );
     }
@@ -615,7 +616,7 @@ mod tests {
             (
                 ErrorKind::PermissionDenied,
                 "fileNotWritable",
-                "recording_stopped_not_writable",
+                "recording_stopped",
             ),
             (
                 ErrorKind::StorageFull,
@@ -625,9 +626,9 @@ mod tests {
             (
                 ErrorKind::FileTooLarge,
                 "fileTooLarge",
-                "recording_stopped_too_large",
+                "recording_stopped_with_audio",
             ),
-            (ErrorKind::Other, "fileFailed", "recording_stopped_failed"),
+            (ErrorKind::Other, "fileFailed", "recording_stopped"),
         ] {
             let host = host();
             let folder = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
@@ -657,7 +658,7 @@ mod tests {
         assert_eq!(status(&host.store, "recording")["state"], "stopped");
         let open = open_toasts(&host.store);
         assert_eq!(
-            open[0]["messageKey"], "recording_stopped_disk_full",
+            open[0]["messageKey"], "recording_stopped_with_audio",
             "{open}"
         );
         assert_eq!(open[0]["params"]["name"], shown_name("Recording"));

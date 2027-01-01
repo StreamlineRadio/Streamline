@@ -30,6 +30,7 @@ const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
 const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
 const AUDIO_HOST_ITEM = '[data-testid="menu-settings-audio-host"]';
+const LOUDNESS_TARGET_ITEM = '[data-testid="menu-settings-loudness-target"]';
 const LOGO = '[data-testid="background-logo"]';
 
 const SMALL_WINDOW = { width: 320, height: 240 };
@@ -344,6 +345,61 @@ describe('the menu bar of the real app', () => {
 			await app.inspect.call('rpc', {
 				command: 'settings_set',
 				args: { key: 'audio.host', value: 'auto' }
+			});
+		});
+	});
+
+	describe('the Loudness target submenu of Settings', LINUX_ONLY, () => {
+		const target = (lufs: number) => `[data-testid="menu-settings-loudness-target-${lufs}"]`;
+
+		const openSettings = async () => {
+			await app.ui.click(TITLE.settings);
+			await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
+			await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
+		};
+
+		const stored = async (equals: number) => {
+			await app.inspect.call('wait_for', {
+				instance: 'host',
+				interface: 'streamline:settings@1',
+				field: 'ui.loudnessTarget',
+				equals,
+				timeoutMs: STORE_TIMEOUT_MS
+			});
+			await waitUntil('the menus to close', noMenuIsOpen);
+		};
+
+		it('is the last entry, and stores the target that the keys choose', async () => {
+			await openSettings();
+			await app.ui.typeInFocused(KEYS.end);
+			await waitUntil('Loudness target to have the focus', () => hasFocus(LOUDNESS_TARGET_ITEM));
+
+			await app.ui.typeInFocused(KEYS.right);
+			await waitUntil('Off to have the focus', () => hasFocus(target(0)));
+			await app.ui.typeInFocused(KEYS.down);
+			await app.ui.typeInFocused(KEYS.down);
+			await waitUntil('-16 to have the focus', () => hasFocus(target(-16)));
+			await app.ui.typeInFocused(KEYS.enter);
+
+			await stored(-16);
+		});
+
+		it('stays open on the way to a target with the pointer, and leaves everything in place', async () => {
+			const parts = [BAR, TITLE.settings, TITLE.view, TITLE.help, 'main'];
+			const placesBefore = await places(...parts);
+			await openSettings();
+
+			await app.ui.movePointer(await centre(LOUDNESS_TARGET_ITEM));
+			await waitUntil('the submenu', () => menuIsOpen('Loudness target'));
+			await app.ui.movePointer(await centre(target(-23)));
+			assert.equal(await menuIsOpen('Loudness target'), true, 'closed on the way to -23');
+			await app.ui.click(target(-23));
+
+			await stored(-23);
+			assert.deepEqual(await places(...parts), placesBefore);
+			await app.inspect.call('rpc', {
+				command: 'settings_set',
+				args: { key: 'ui.loudnessTarget', value: 0 }
 			});
 		});
 	});
@@ -784,11 +840,12 @@ describe('the menu bar of the real app', () => {
 			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
 		});
 
-		for (const name of ['Graphics', 'Audio host']) {
+		for (const name of ['Graphics', 'Audio host', 'Loudness target']) {
 			it(`of ${name} stays inside the window, with its entries within reach`, async () => {
 				await app.ui.click(TITLE.settings);
 				await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
 				if (name === 'Audio host') await moveToAudioHost();
+				else if (name === 'Loudness target') await app.ui.typeInFocused(KEYS.end);
 				else await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
 				await app.ui.typeInFocused(KEYS.right);
 				await waitUntil('the submenu', () => menuIsOpen(name));

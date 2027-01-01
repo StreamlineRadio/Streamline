@@ -363,6 +363,29 @@ describe('HostStatusBar', () => {
 			expect(screen.getByRole('tooltip')).toHaveTextContent('-16.5 LUFS');
 		});
 
+		it('compares the loudness with the target that is stored, and not without one', async () => {
+			await showStatusBar();
+			const loudness = { truePeak: [0.5, 0.5], momentaryLufs: -30, shortTermLufs: -13.9 };
+			const settings = 'streamline:settings@1';
+			await hostSends([
+				snapshot([
+					{ instance: 'master', interface: 'streamline:master@1', state: { loudness } },
+					{ instance: 'host', interface: settings, state: { 'ui.loudnessTarget': 0 } }
+				])
+			]);
+			screen.getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
+			expect(screen.getByRole('tooltip')).not.toHaveTextContent('target');
+
+			await hostSends([patch('host', settings, { 'ui.loudnessTarget': -16 })]);
+			await waitFor(() =>
+				expect(screen.getByRole('tooltip')).toHaveTextContent('2.1 LU above the target of -16 LUFS')
+			);
+
+			await hostSends([patch('host', settings, { 'ui.loudnessTarget': 0 })]);
+			await waitFor(() => expect(screen.getByRole('tooltip')).not.toHaveTextContent('target'));
+		});
+
 		it('ignores the meter of another node', async () => {
 			await showStatusBar();
 

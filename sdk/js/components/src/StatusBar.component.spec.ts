@@ -387,4 +387,110 @@ describe('StatusBar', () => {
 			expect(rows(getByRole('tooltip'))[2]).toBe('-20.0 dBTP');
 		});
 	});
+
+	describe('the loudness of the master against a target', () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		const loudness = (shortTermLufs: number | null) => ({
+			truePeak: [0.5, 0.25] as [number, number],
+			momentaryLufs: -30,
+			shortTermLufs
+		});
+		const show = async (shortTermLufs: number | null, loudnessTarget = -16) => {
+			const statusBar = render(StatusBar, {
+				version: '',
+				masterLoudness: loudness(shortTermLufs),
+				loudnessTarget
+			});
+			statusBar.getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
+			return statusBar;
+		};
+		const comparison = (tooltip: HTMLElement) => within(tooltip).getByTestId('loudness-comparison');
+		const comparisonText = (tooltip: HTMLElement) => comparison(tooltip).textContent?.trim();
+
+		it('has no line for it without a target', async () => {
+			const { getByRole } = render(StatusBar, { version: '', masterLoudness: loudness(-14) });
+			getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
+
+			expect(within(getByRole('tooltip')).queryByTestId('loudness-comparison')).toBeNull();
+			expect(getByRole('tooltip')).not.toHaveTextContent('target');
+		});
+
+		it.each([
+			[-13.9, -16, '2.1 LU above the target of -16 LUFS'],
+			[-19.46, -16, '3.5 LU below the target of -16 LUFS'],
+			[-14.9, -16, '1.1 LU above the target of -16 LUFS'],
+			[-17.06, -16, '1.1 LU below the target of -16 LUFS'],
+			[-6.7, -23, '16.3 LU above the target of -23 LUFS'],
+			[-12, -14.5, '2.5 LU above the target of -14.5 LUFS']
+		])('says that %f LUFS against %f is "%s"', async (shortTermLufs, target, expected) => {
+			const { getByRole } = await show(shortTermLufs, target);
+
+			expect(comparisonText(getByRole('tooltip'))).toBe(expected);
+		});
+
+		it.each([-16, -15, -17, -14.96, -17.04])(
+			'says "On target" for %f LUFS, which is 1 LU or less from -16',
+			async (shortTermLufs) => {
+				const { getByRole } = await show(shortTermLufs);
+
+				expect(comparisonText(getByRole('tooltip'))).toBe('On target');
+			}
+		);
+
+		it('has a dash in silence, and before there is a reading', async () => {
+			const { getByRole, rerender } = render(StatusBar, { version: '', loudnessTarget: -16 });
+			getByRole('button', { name: 'Master loudness' }).focus();
+			await tick();
+			expect(comparisonText(getByRole('tooltip'))).toBe('–');
+
+			await rerender({ masterLoudness: loudness(null) });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(comparisonText(getByRole('tooltip'))).toBe('–');
+		});
+
+		it('follows the short-term loudness, at most 5 times a second', async () => {
+			const { getByRole, rerender } = await show(-14);
+
+			await rerender({ masterLoudness: loudness(-20) });
+			await vi.advanceTimersByTimeAsync(190);
+			expect(comparisonText(getByRole('tooltip'))).toBe('2.0 LU above the target of -16 LUFS');
+			await vi.advanceTimersByTimeAsync(10);
+			expect(comparisonText(getByRole('tooltip'))).toBe('4.0 LU below the target of -16 LUFS');
+		});
+
+		it('keeps room for the widest line, whatever the line says', async () => {
+			const { getByRole, rerender } = await show(-14);
+			const widest = '88.8 LU above the target of -16 LUFS\n88.8 LU below the target of -16 LUFS';
+
+			expect(comparison(getByRole('tooltip'))).toHaveAttribute('data-widest', widest);
+			await rerender({ masterLoudness: loudness(null) });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(comparison(getByRole('tooltip'))).toHaveAttribute('data-widest', widest);
+		});
+
+		it('speaks Dutch on a Dutch system', async () => {
+			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			const { getByRole, rerender } = render(StatusBar, {
+				version: '',
+				masterLoudness: loudness(-13.9),
+				loudnessTarget: -16
+			});
+			getByRole('button', { name: 'Luidheid van de master' }).focus();
+			await tick();
+			expect(comparisonText(getByRole('tooltip'))).toBe('2,1 LU boven het doel van -16 LUFS');
+
+			await rerender({ masterLoudness: loudness(-19.46) });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(comparisonText(getByRole('tooltip'))).toBe('3,5 LU onder het doel van -16 LUFS');
+
+			await rerender({ masterLoudness: loudness(-16) });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(comparisonText(getByRole('tooltip'))).toBe('Op het doel');
+		});
+	});
 });

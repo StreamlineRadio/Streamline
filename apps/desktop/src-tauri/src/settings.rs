@@ -230,6 +230,28 @@ mod tests {
     }
 
     #[test]
+    fn the_webview_sets_a_loudness_target_as_any_number_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, _audio_engine) = main_window(&dir);
+        let set = |value: Value| {
+            invoke(
+                &window,
+                "settings_set",
+                json!({"key": "ui.loudnessTarget", "value": value}),
+            )
+        };
+        let get = || invoke(&window, "settings_get", json!({"key": "ui.loudnessTarget"}));
+
+        assert_eq!(get(), json!(0));
+        assert_eq!(set(json!(-23)), Value::Null);
+        assert_eq!(get(), json!(-23));
+        assert_eq!(set(json!(-15.5)), Value::Null);
+        assert_eq!(get(), json!(-15.5));
+        assert_eq!(set(json!(-80))["kind"], "invalid");
+        assert_eq!(get(), json!(-15.5));
+    }
+
+    #[test]
     fn a_host_picked_while_the_app_runs_without_an_engine_is_stored_and_a_toast_says_when_it_applies()
      {
         let dir = tempfile::tempdir().unwrap();

@@ -40,6 +40,9 @@
 	"status_bar_lufs": "{value} LUFS",
 	"status_bar_dbtp": "{value} dBTP",
 	"status_bar_no_loudness": "–",
+	"status_bar_above_target": "{difference} LU boven het doel van {target} LUFS",
+	"status_bar_below_target": "{difference} LU onder het doel van {target} LUFS",
+	"status_bar_on_target": "Op het doel",
 	"status_bar_render_load": "Belasting: {percent}%",
 	"status_bar_warning": "Er ging iets mis in de afgelopen 60 seconden",
 	"status_bar_problem_late_blocks": [

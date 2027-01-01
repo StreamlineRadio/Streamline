@@ -40,6 +40,8 @@
 		/** Linear level per channel, `[left, right]`. */
 		masterLevel?: readonly [number, number];
 		masterLoudness?: MasterLoudness;
+		/** In LUFS. Nothing while no target is set. */
+		loudnessTarget?: number;
 		encoderStatuses?: EncoderStatus[];
 		onAir?: boolean;
 		/** Something went wrong in the last 60 seconds. */
@@ -53,6 +55,7 @@
 		renderLoad,
 		masterLevel = [0, 0],
 		masterLoudness,
+		loudnessTarget,
 		encoderStatuses = [],
 		onAir = false,
 		warning = false,
@@ -161,7 +164,7 @@
 				onblur={() => (hasKeyboardFocus = false)}
 			></button>
 			{#if showsLoudness}
-				<LoudnessTooltip id={loudnessId} loudness={masterLoudness} />
+				<LoudnessTooltip id={loudnessId} loudness={masterLoudness} target={loudnessTarget} />
 			{/if}
 		</span>
 		{@render fixedWidth('cpu', cpuText, m.status_bar_cpu_usage({ percent: MAX_PERCENT }))}

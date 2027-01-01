@@ -60,6 +60,9 @@
 	const moduleMessages = $derived(
 		store.instances('streamline:module-messages@1') as unknown as MessagesOfModule[]
 	);
+	const loudnessTarget = $derived(
+		(store.state('host', 'streamline:settings@1')?.['ui.loudnessTarget'] ?? 0) as number
+	);
 	const snapWindows = $derived(
 		store.state('host', 'streamline:settings@1')?.['ui.snapWindows'] !== false
 	);
@@ -154,6 +157,7 @@
 	<h1 class="sr-only" translate="no">Streamline</h1>
 	<HostMenuBar
 		{audioHost}
+		{loudnessTarget}
 		{snapWindows}
 		{askBeforeClosing}
 		{dmabufRenderer}

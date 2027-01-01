@@ -15,7 +15,7 @@ import { PAGE_SIZE, type ItemPages } from './item-pages.svelte';
 import type { KeyMoves } from './key-moves';
 import { m } from './paraglide/messages.js';
 import type { Questions } from './questions.svelte';
-import type { RowDragHandlers } from './reorder-drag';
+import type { DragKeys, RowDragHandlers } from './reorder-drag';
 import type { Selection } from './selection.svelte';
 import {
 	addSongDropTarget,
@@ -28,6 +28,7 @@ import {
 	type DragOver,
 	type Dropped,
 	type LibraryHost,
+	type LibraryItem,
 	type OutgoingSongs,
 	type Position
 } from './types';
@@ -59,6 +60,12 @@ interface SongsDragged {
 	isFromSearch: boolean;
 }
 
+/** A drag that waits for the songs of its Shift range, with what the pointer did meanwhile. */
+interface AwaitedDrag {
+	moved?: [Position, DragKeys];
+	dropped?: { at: Position; keys: DragKeys; landing: Landing | null };
+}
+
 /** What the drags use of the Library. */
 interface DragsContext {
 	readonly host: LibraryHost;
@@ -83,6 +90,12 @@ interface DragsContext {
 	questions: Pick<Questions, 'add'>;
 	folderActions: Pick<FolderActions, 'moveFolder'>;
 	keyMoves: Pick<KeyMoves, 'dropWaitingKeyMoves'>;
+	/** Selects what a click on the row selects with these keys. False when it could not. */
+	select(
+		index: number,
+		item: LibraryItem,
+		keys: { range: boolean; additive: boolean }
+	): Promise<boolean>;
 	transfer(
 		fromFolderId: string,
 		entryIds: number[],
@@ -120,6 +133,16 @@ export function createDrags(library: DragsContext) {
 	let folderDragging = $state<{ folderId: string; at: Position }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
+	/** The song that was pressed with Shift, Ctrl or Cmd to drag it. Its row takes no drop. */
+	let heldEntryId: number | undefined;
+	/** A selected song pressed with Ctrl or Cmd: let go on its row, it leaves the selection, as on a click. */
+	let takenOutOnItsRow: number | undefined;
+	/**
+	 * The row that songs of this list were pressed on, until the pointer leaves it. The list does
+	 * not scroll before, or a click that moves a little near an edge would move them.
+	 */
+	let unleftRow = $state<number>();
+	let awaited: AwaitedDrag | undefined;
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
 	const pointer = $derived(
@@ -131,6 +154,10 @@ export function createDrags(library: DragsContext) {
 		void library.scrollTop;
 		return pointer ? targetAt(pointer, songsFrom) : null;
 	});
+	/** `target` as the window shows it: no line on the row that was pressed, where nothing would move. */
+	const shownTarget = $derived(
+		dragging && target?.kind === 'line' && isOnHeldRow(dragging.at) ? null : target
+	);
 	/** Where the folder dragged in the tree would go: into a folder, or to the top level for `null`. */
 	const folderTarget = $derived(
 		folderDragging ? folderTargetAt(folderDragging.at, folderDragging.folderId) : undefined
@@ -156,6 +183,7 @@ export function createDrags(library: DragsContext) {
 	});
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !library.listElement || target === null) return 0;
+		if (dragging && unleftRow !== undefined) return 0;
 		const rect = library.listElement.getBoundingClientRect();
 		return isInside(pointer, rect) ? edgeSpeed(pointer.y, rect.top, rect.bottom) : 0;
 	});
@@ -305,6 +333,11 @@ export function createDrags(library: DragsContext) {
 		folderDragging = undefined;
 		hoveredWindow?.hover(null, '');
 		hoveredWindow = undefined;
+		skipClick();
+	}
+
+	/** Takes the click that comes right now for the end of a drag. */
+	function skipClick() {
 		ignoreClick = true;
 		setTimeout(() => (ignoreClick = false), 0);
 	}
@@ -335,25 +368,95 @@ export function createDrags(library: DragsContext) {
 		}
 	}
 
+	/** The row of the list at `y`, which can also be below the last song. */
+	const rowAt = (list: HTMLElement, y: number) =>
+		Math.floor((y - list.getBoundingClientRect().top + list.scrollTop) / library.rowHeight);
+
+	/** Takes hold of the selected songs. */
+	function take(at: Position) {
+		const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
+		dragging = { at, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
+		outgoing = library.host.dragSongs(fromFolderId, entryIds);
+	}
+
+	/** Takes hold once the range is selected, which the host may have to say first. */
+	function takeAfter(selected: Promise<boolean>, origin: Position) {
+		const drag: AwaitedDrag = {};
+		awaited = drag;
+		void selected.then((isSelected) => {
+			if (awaited !== drag) return;
+			awaited = undefined;
+			if (!isSelected) return;
+			take(origin);
+			if (drag.dropped) letGo(drag.dropped.at, drag.dropped.keys, drag.dropped.landing);
+			else if (drag.moved) rowDrag.move(...drag.moved);
+		});
+	}
+
+	/** Whether `at` is on the row of the song that was pressed with Shift, Ctrl or Cmd. */
+	function isOnHeldRow(at: Position) {
+		const list = library.listElement;
+		if (heldEntryId === undefined || !list?.contains(elementUnderToasts(at.x, at.y))) return false;
+		return pages.itemAt(rowAt(list, at.y))?.entryId === heldEntryId;
+	}
+
+	/** Where songs let go at `at` land. The row that was pressed with Shift, Ctrl or Cmd takes none. */
+	function dropSpot(at: Position, fromFolderId: string) {
+		const spot = targetAt(at, fromFolderId);
+		return spot?.kind === 'line' && isOnHeldRow(at) ? null : spot;
+	}
+
+	/** The same, also in another Library window that the drag has not followed the pointer to. */
+	function landingAt(at: Position, fromFolderId: string) {
+		const other = songDropTargetAt(at, asDropTarget);
+		if (!other) return landingOf(dropSpot(at, fromFolderId));
+		const landing = other.hover(at, fromFolderId);
+		other.hover(null, fromFolderId);
+		return landing;
+	}
+
+	/** Ends the drag of the songs that were let go at `at`, and drops them at `landing`. */
+	function letGo(at: Position, { shift, add }: DragKeys, landing: Landing | null) {
+		if (!dragging) return;
+		const { fromFolderId, entryIds, isFromSearch } = dragging;
+		outgoing?.drop({ ...at, shift, copy: add }).catch((err) => {
+			console.warn('cannot drop the songs', err);
+			say([failure(m.library_drag_failed())]);
+		});
+		endDrag();
+		if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
+	}
+
 	const rowDrag: RowDragHandlers = {
-		begin(origin) {
+		begin(origin, press) {
 			if (!library.listElement) return false;
-			const index = Math.floor(
-				(origin.y -
-					library.listElement.getBoundingClientRect().top +
-					library.listElement.scrollTop) /
-					library.rowHeight
-			);
+			const index = rowAt(library.listElement, origin.y);
 			const item = pages.itemAt(index);
 			if (!item) return false;
+			// A drag that still waited for its range is over.
+			awaited = undefined;
+			unleftRow = index;
+			heldEntryId = press.shift || press.additive ? item.entryId : undefined;
+			takenOutOnItsRow =
+				press.additive && !press.shift && selection.has(item.entryId) ? item.entryId : undefined;
+			if (press.shift && selection.anchor !== null) {
+				takeAfter(library.select(index, item, { range: true, additive: press.additive }), origin);
+				return true;
+			}
 			library.lastSongId = item.entryId;
-			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
-			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
-			outgoing = library.host.dragSongs(fromFolderId, entryIds);
+			if (!selection.has(item.entryId)) {
+				if (press.additive) selection.toggle(item.entryId);
+				else selection.only(item.entryId);
+			}
+			take(origin);
 			return true;
 		},
 		move(at, { shift, add }) {
+			const list = library.listElement;
+			const isOnPressedRow =
+				list && isInside(at, list.getBoundingClientRect()) && rowAt(list, at.y) === unleftRow;
+			if (!isOnPressedRow) unleftRow = undefined;
+			if (awaited) awaited.moved = [at, { shift, add }];
 			if (!dragging) return;
 			outgoing?.move({ ...at, shift, copy: add });
 			const { fromFolderId, isFromSearch } = dragging;
@@ -364,20 +467,44 @@ export function createDrags(library: DragsContext) {
 			hoveredWindow = other;
 			other?.hover(at, fromFolderId);
 		},
-		drop(at, { shift, add }) {
+		drop(at, keys) {
+			if (awaited) {
+				// The list can scroll or change before the songs are here, so the landing is settled now.
+				awaited.dropped = { at, keys, landing: landingAt(at, library.shownFolderId) };
+				// The click that follows is not meant for a row.
+				endDrag();
+				return;
+			}
 			if (!dragging) return;
-			const { fromFolderId, entryIds, isFromSearch } = dragging;
+			const { fromFolderId } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
-				: landingOf(targetAt(at, fromFolderId));
-			outgoing?.drop({ ...at, shift, copy: add }).catch((err) => {
-				console.warn('cannot drop the songs', err);
-				say([failure(m.library_drag_failed())]);
-			});
-			endDrag();
-			if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
+				: landingOf(dropSpot(at, fromFolderId));
+			letGo(at, keys, landing);
+			if (takenOutOnItsRow !== undefined && isOnHeldRow(at)) selection.toggle(takenOutOnItsRow);
 		},
-		cancel: endDrag
+		cancel() {
+			awaited = undefined;
+			endDrag();
+		},
+		escaped() {
+			if (heldEntryId === undefined) return;
+			const release = new AbortController();
+			const listening = { capture: true, signal: release.signal };
+			// The click of the release would take the song that Ctrl added out of the selection again.
+			window.addEventListener(
+				'pointerup',
+				() => {
+					release.abort();
+					skipClick();
+				},
+				listening
+			);
+			// A release that never comes leaves the next click a click of its own.
+			for (const type of ['pointercancel', 'pointerdown']) {
+				window.addEventListener(type, () => release.abort(), listening);
+			}
+		}
 	};
 
 	const folderDrag: RowDragHandlers = {
@@ -419,7 +546,7 @@ export function createDrags(library: DragsContext) {
 			return ignoreClick;
 		},
 		get target() {
-			return target;
+			return shownTarget;
 		},
 		get songsFrom() {
 			return songsFrom;

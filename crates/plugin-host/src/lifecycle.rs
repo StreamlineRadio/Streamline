@@ -545,6 +545,8 @@ impl ModuleLifecycle {
     /// is loaded, and is back at once when the new one doesn't start in all its windows. The
     /// database comes last, so a crash on the way leaves the old one. Its switches stay, and it
     /// counts as installed last: when its interfaces clash with those of another, that one runs on.
+    /// Its name and its ports are only remembered once it is recorded, so a refused one leaves
+    /// nothing behind.
     ///
     /// Blocks for as long as all that takes, so it can't be called on a thread of the runtime.
     pub(crate) fn replace(
@@ -552,20 +554,9 @@ impl ModuleLifecycle {
         plugin: Plugin,
         package: InstalledPackage,
     ) -> Result<(), UpdateError> {
-        let module_id = plugin.module_id.clone();
-        let (name, ports) = {
-            let state = self.lock();
-            let name = state.names.get(&module_id).cloned();
-            (name, state.ports.get(&module_id).cloned())
-        };
-        let outcome = self
-            .parts
+        self.parts
             .tasks
-            .block_on(self.try_to_replace(plugin, package));
-        if outcome.is_err() {
-            self.remember(&module_id, name.as_ref(), ports);
-        }
-        outcome
+            .block_on(self.try_to_replace(plugin, package))
     }
 
     async fn try_to_replace(
@@ -576,8 +567,14 @@ impl ModuleLifecycle {
         let module_id = plugin.module_id.clone();
         let run = self.lock().next_run();
         let place = self.compile_line.place(run);
+        let read = self
+            .reader
+            .read(package.clone())
+            .await
+            .map_err(UpdateError::DoesNotRun)?;
+        let manifest = read.manifest.clone();
         let loaded = self
-            .read_and_compile(package.clone(), place, true)
+            .compile(read, place, true)
             .await
             .map_err(UpdateError::DoesNotRun)?;
         let old = {
@@ -599,9 +596,11 @@ impl ModuleLifecycle {
             Ok(()) => self.record(plugin).await.map_err(UpdateError::Database),
             Err(reason) => Err(UpdateError::DoesNotRun(reason)),
         };
-        if outcome.is_err()
-            && let Some(old) = old
-        {
+        if outcome.is_ok() {
+            self.remember(&manifest);
+            // Its windows say its name.
+            self.publish(&mut self.lock());
+        } else if let Some(old) = old {
             let mut state = self.lock();
             self.take_out(&mut state, &module_id);
             self.put_in(&mut state, old);
@@ -1253,7 +1252,13 @@ impl ModuleLifecycle {
         is_asked_for: bool,
     ) {
         let module_id = package.id.to_string();
-        let loaded = self.read_and_compile(package, place, is_asked_for).await;
+        let loaded = match self.reader.read(package).await {
+            Ok(read) => {
+                self.remember(&read.manifest);
+                self.compile(read, place, is_asked_for).await
+            }
+            Err(reason) => Err(reason),
+        };
         let mut state = self.lock();
         match state.loads.get(&module_id) {
             Some(Load::Busy(task)) if task.run == run => {}
@@ -1268,25 +1273,20 @@ impl ModuleLifecycle {
         self.update(&mut state);
     }
 
-    async fn read_and_compile(
+    async fn compile(
         &self,
-        package: InstalledPackage,
+        read: ReadPackage,
         place: Place,
         is_asked_for: bool,
     ) -> Result<Loaded, StopReason> {
-        let module_id = package.id.clone();
         let ReadPackage {
             manifest,
             descriptions,
             logic,
             ui_files,
             texts,
-        } = self.reader.read(package).await?;
-        self.remember(
-            module_id.as_str(),
-            Some(manifest.name.by_language()),
-            Some(PluginPorts::from(&manifest)),
-        );
+        } = read;
+        let module_id = manifest.id.clone();
         let host_functions = Arc::clone(&self.parts.host_functions);
         // On a busy computer a module can take too long that is fine at another moment. Nothing
         // shows that one without a window isn't there, so nobody would ask for it.
@@ -1336,18 +1336,17 @@ impl ModuleLifecycle {
     }
 
     /// Keeps the name and the ports for when the module is off or gone.
-    fn remember(&self, module_id: &str, name: Option<&Name>, ports: Option<PluginPorts>) {
+    fn remember(&self, manifest: &Manifest) {
+        let module_id = manifest.id.as_str();
+        let name = manifest.name.by_language();
+        let ports = PluginPorts::from(manifest);
         let mut state = self.lock();
-        if let Some(name) = name
-            && state.names.get(module_id) != Some(name)
-        {
+        if state.names.get(module_id) != Some(name) {
             state.names.insert(module_id.to_owned(), name.clone());
             self.publish_switches(&mut state);
             names::save(&self.parts.db_writer, module_id, name);
         }
-        if let Some(ports) = ports
-            && state.ports.get(module_id) != Some(&ports)
-        {
+        if state.ports.get(module_id) != Some(&ports) {
             ports::save(&self.parts.db_writer, module_id, &ports);
             state.ports.insert(module_id.to_owned(), ports);
             self.tell_known_plugins(&state);

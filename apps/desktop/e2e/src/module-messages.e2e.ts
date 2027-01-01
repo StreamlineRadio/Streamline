@@ -18,6 +18,8 @@ const TOASTS = 'streamline:toasts@1';
 const MODULES = ['one', 'two'];
 const SMALLEST_WINDOW = { width: 320, height: 240 };
 const NORMAL_WINDOW = { width: 1280, height: 800 };
+/** For the pointer: above the messages, which are as wide as the smallest window. */
+const AWAY = { x: 100, y: 20 };
 const SERVER = { host: '127.0.0.1', port: 18_000, tls: false };
 /** What the app says itself when it is asked to. */
 const OWN = "Streamline couldn't store the password.";
@@ -120,7 +122,17 @@ describe('the messages of modules without a window', () => {
 		);
 	const button = (text: string, label: string) => placeIn(text, `[aria-label="${label}"]`);
 	const middle = ({ x, y, width, height }: Place) => ({ x: x + width / 2, y: y + height / 2 });
-	const pointAway = () => app.ui.movePointer({ x: 100, y: 200 });
+	const pointAway = () => app.ui.movePointer(AWAY);
+
+	/** The label of the button that has the focus, when that is in the message with this text. */
+	const focusIn = (text: string) =>
+		run<string | null>(
+			`const toast = document.activeElement.closest('[data-toast-id]');
+			return toast?.textContent.includes(arguments[0])
+				? document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent.trim()
+				: null;`,
+			text
+		);
 
 	const resize = async ({ width, height }: { width: number; height: number }) => {
 		await app.ui.resizeWindow(width, height);
@@ -198,6 +210,24 @@ describe('the messages of modules without a window', () => {
 		assert.deepEqual(await surroundings(), around);
 	});
 
+	it('move nothing around them in the smallest window either, where some wait', async (test) => {
+		await resize(SMALLEST_WINDOW);
+		test.after(() => resize(NORMAL_WINDOW));
+		const around = await surroundings();
+
+		await warn('one', TWO_LINES);
+		await shows('Module one:');
+		assert.deepEqual(await surroundings(), around, 'one shows');
+		await warn('two', TWO_LINES);
+		await shows('Module two:');
+		assert.equal(await waiting(), 1);
+		assert.deepEqual(await surroundings(), around, 'one waits');
+
+		await closeAll();
+		await shows();
+		assert.deepEqual(await surroundings(), around, 'they are gone');
+	});
+
 	it('show the id of the module at its name, by pointer and by keyboard, in the smallest window too', async (test) => {
 		const tooltip = () =>
 			run<{ text: string; place: Place } | null>(
@@ -263,6 +293,73 @@ describe('the messages of modules without a window', () => {
 		await shows(OWN, 'Module two: A later one.', 'Module one: The one below.');
 	});
 
+	it('close under the pointer, also when the module says more and then the same again', async () => {
+		for (const text of ['The one below.', 'Another.', 'And another.']) await warn('one', text);
+		await shows('Module one: And', 'Module one: Another.', 'Module one: The one below.');
+		const cross = await button('The one below.', 'Dismiss');
+
+		await app.ui.withPointerAt(middle(cross), async () => {
+			await warn('one', 'A later one.');
+			await waitUntil('that one to wait', async () => (await waiting()) === 1);
+			await warn('one', 'The one below.');
+			await act('one', 'instance id', '');
+			assert.deepEqual(await button('The one below.', 'Dismiss'), cross);
+
+			await app.ui.clickAt(middle(cross));
+			await waitUntil('it to close', async () =>
+				(await shown()).every(({ text }) => !text.includes('The one below.'))
+			);
+		});
+
+		await pointAway();
+		await shows('Module one: A later', 'Module one: And', 'Module one: Another.');
+	});
+
+	it('stay as they are while the module says one of them again and again', async (test) => {
+		await resize({ width: 1000, height: 480 });
+		test.after(() => resize(NORMAL_WINDOW));
+		for (const number of [1, 2, 3]) for (const module of MODULES) await warn(module, `${number}.`);
+		await shows(...[3, 2, 1].flatMap((n) => [`Module two: ${n}.`, `Module one: ${n}.`]));
+		await run(
+			`window.cameOrWent = [];
+			new MutationObserver((changes) => {
+				for (const { addedNodes, removedNodes } of changes)
+					for (const node of [...addedNodes, ...removedNodes])
+						if (node.dataset?.toastId) cameOrWent.push(node.textContent.replace(/\\s+/g, ' ').trim());
+			}).observe(document.querySelector('[data-toast-id]').parentElement, { childList: true });
+			return null;`
+		);
+
+		for (let time = 0; time < 3; time++) await warn('two', '3.');
+		await warn('two', 'The last one.');
+
+		await shows(
+			...['Module two: The last one.', 'Module two: 3.', 'Module one: 3.'],
+			...['Module two: 2.', 'Module one: 2.', 'Module one: 1.']
+		);
+		const cameOrWent = await run<string[]>('return window.cameOrWent;');
+		assert.equal(cameOrWent.length, 2, `${cameOrWent}`);
+		for (const start of ['Module two: 1.', 'Module two: The last one.'])
+			assert.ok(
+				cameOrWent.some((text) => text.startsWith(start)),
+				`${cameOrWent}`
+			);
+	});
+
+	it('keep the focus while it goes from button to button and the module says more', async () => {
+		await warn('one', LONG);
+		await shows('Module one:');
+		await run(`document.querySelector('[data-toast-id] [aria-describedby]').focus(); return null;`);
+		assert.equal(await focusIn(LONG), 'Module one');
+		for (const number of [1, 2, 3, 4]) await warn('one', `Number ${number}.`);
+		await shows('Module one: Number 4.', 'Module one: Number 3.', 'Module one: This text');
+
+		await app.ui.press(KEYS.tab);
+		assert.equal(await focusIn(LONG), WHOLE);
+		await app.ui.press(KEYS.tab);
+		assert.equal(await focusIn(LONG), 'Dismiss');
+	});
+
 	it('leave those of the app in view, and are in view themselves, in any window', async (test) => {
 		test.after(() => resize(NORMAL_WINDOW));
 		for (const module of MODULES)
@@ -318,6 +415,52 @@ describe('the messages of modules without a window', () => {
 				return scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 1;`
 			)
 		);
+	});
+
+	it('get smaller when they are open and something else needs the room', async (test) => {
+		await resize({ width: 800, height: 460 });
+		test.after(() => resize(NORMAL_WINDOW));
+		await warn('one', LONG);
+		await shows('Module one:');
+		const closed = (await shown())[0].place.height;
+		await app.ui.clickAt(middle(await button(LONG, WHOLE)));
+		await pointAway();
+		await run(`document.querySelector('[data-toast-id] [aria-expanded]').focus(); return null;`);
+		const heights = [(await shown())[0].place.height];
+		const isOpenInView = async () => {
+			await toastsAreInPlace(app.ui);
+			const all = await shown();
+			const { place } = all.at(-1)!;
+			heights.push(place.height);
+			assert.equal(await focusIn(LONG), WHOLE);
+			assert.equal(
+				await run<string>(`return document.activeElement.getAttribute('aria-expanded');`),
+				'true'
+			);
+			const bottom = await bottomOfWindow();
+			assert.ok(place.y + place.height <= bottom, `${JSON.stringify(place)} ends above ${bottom}`);
+		};
+
+		await sayOwn();
+		await shows(OWN, 'Module one:');
+		await isOpenInView();
+		await warn('two', TWO_LINES);
+		await shows('Module two:', OWN, 'Module one:');
+		await isOpenInView();
+		await sayOwn();
+		await shows(OWN, 'Module two:', OWN, 'Module one:');
+		await isOpenInView();
+
+		assert.ok(
+			heights.every((height, i) => i === 0 || height < heights[i - 1]),
+			`${heights}`
+		);
+		assert.ok(heights.at(-1)! >= closed, `${heights.at(-1)} is the ${closed} of 2 lines or more`);
+
+		await app.ui.withPointerAt(AWAY, async () => {
+			await resize(SMALLEST_WINDOW);
+			await shows(OWN, OWN);
+		});
 	});
 
 	it('still come when there have been many', async () => {

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { Toast, ToastStack } from '@streamline/components/internal';
 	import { commands, type ModuleMessage, type ModuleMessages, type OpenToast } from './bindings';
@@ -12,47 +13,71 @@
 	}
 	let { toasts, messagesByModule = [] }: Props = $props();
 
-	interface OfPlugin {
+	interface Item {
 		id: number;
+		lastSaid: number;
+		place: number;
+	}
+	interface OfPlugin extends Item {
 		moduleId: string;
 		name: string;
 		message: ModuleMessage;
 	}
-	type Shown = { id: number; toast: OpenToast } | OfPlugin;
+	type Shown = (Item & { toast: OpenToast }) | OfPlugin;
 
 	/** How many messages of one plugin show at once. */
 	const SHOWN_OF_PLUGIN = 3;
 	/** What the stack leaves free of the window, in px: its own top, and the count of what waits with
-	 * the status bar under it. */
+	 * the status bar under it. Its class has the same, for when a message is open. */
 	const MARGIN = 72 + 48;
 	const GAP = 8;
-	/** A message of 2 lines, in px. */
-	const MESSAGE_HEIGHT = 66;
+	/** How high a message is, in px. One that opens has more lines, and gives them up again when
+	 * something else needs the room. */
+	const ONE_LINE = 46;
+	const TWO_LINES = 66;
 
 	const tooltipId = $props.id();
+
+	/** Of everything that is drawn. A message that is said again keeps the place that it has. */
+	const places = new SvelteMap<number, number>();
 
 	// The host numbers the messages of plugins and those of the app together.
 	const all = $derived(
 		[
-			...toasts.map((toast): Shown => ({ id: toast.id, toast })),
+			...toasts.map((toast): Shown => ({
+				id: toast.id,
+				lastSaid: toast.id,
+				place: toast.id,
+				toast
+			})),
 			...messagesByModule.flatMap(({ moduleId, name, open }) =>
 				open.map((message): Shown => ({
 					id: message.id,
+					lastSaid: message.lastSaid,
+					place: places.get(message.id) ?? message.lastSaid,
 					moduleId,
 					name: inLanguageOfApp(name),
 					message
 				}))
 			)
-		].sort((first, second) => first.id - second.id)
+		].sort((first, second) => first.lastSaid - second.lastSaid)
 	);
 
 	let windowHeight = $state(0);
 	let focusedId = $state<number>();
+	/** Also of those that were drawn and wait now. */
 	const heights = new SvelteMap<number, number>();
 	const room = $derived(windowHeight - MARGIN + GAP);
-	const heightOf = ({ id }: Shown) => (heights.get(id) ?? MESSAGE_HEIGHT) + GAP;
+	// Too low for a new one of 2 lines, until it is measured. Too high would make the oldest go and
+	// come straight back.
+	const heightOf = ({ id }: Shown) => (heights.get(id) ?? ONE_LINE) + GAP;
+	const heightUnopened = (item: OfPlugin) => Math.min(heightOf(item), TWO_LINES + GAP);
 
-	/** All of the app's own, and the newest of the plugins that fit in what those leave. */
+	$effect(() => {
+		for (const id of heights.keys()) if (!all.some((item) => item.id === id)) heights.delete(id);
+	});
+
+	/** All of the app's own, and what the plugins said last that fits in what those leave. */
 	function pick(newestFirst: Shown[]) {
 		const ofPlugins = newestFirst.filter((item) => 'message' in item);
 		const picked: OfPlugin[] = [];
@@ -66,26 +91,27 @@
 		]) {
 			const samePlugin = picked.filter(({ moduleId }) => moduleId === item.moduleId);
 			if (samePlugin.length === SHOWN_OF_PLUGIN) continue;
-			if (used > 0 && used + heightOf(item) > room) break;
-			used += heightOf(item);
+			if (used > 0 && used + heightUnopened(item) > room) break;
+			used += heightUnopened(item);
 			picked.push(item);
 		}
 		return newestFirst.filter((item) => 'toast' in item || picked.includes(item));
 	}
 
-	function roomToOpen() {
-		const used = [...heights.values()].reduce((sum, height) => sum + height + GAP, 0);
-		return room - used;
-	}
-
-	const measure = (id: number) => (element: HTMLElement) => {
+	const draw = (id: number, placeNow: () => number) => (element: HTMLElement) => {
+		places.set(id, untrack(placeNow));
 		const observer = new ResizeObserver(() => heights.set(id, element.offsetHeight));
 		observer.observe(element);
 		return () => {
 			observer.disconnect();
-			heights.delete(id);
+			places.delete(id);
 		};
 	};
+
+	function onfocusout({ currentTarget, relatedTarget }: FocusEvent & { currentTarget: Element }) {
+		// The page is redrawn before the focus is on the next button, also when that is in the same one.
+		if (!currentTarget.contains(relatedTarget as Node | null)) focusedId = undefined;
+	}
 
 	function close(toast: OpenToast, actionClicked: boolean) {
 		commands
@@ -106,15 +132,17 @@
 <ToastStack
 	toasts={all}
 	{pick}
-	class="fixed top-[4.5rem] right-4 z-50 flex max-w-sm flex-col gap-2 text-primary-100"
+	class="fixed top-[4.5rem] right-4 z-50 flex max-w-sm flex-col gap-2 text-primary-100 has-aria-expanded:max-h-[calc(100vh-7.5rem)] *:has-aria-expanded:flex *:has-aria-expanded:min-h-[66px] *:has-aria-expanded:flex-col"
 >
 	{#snippet toast(item)}
+		<!-- An item is a new object each time, and its id is what stays. -->
+		{@const itemId = item.id}
 		<div
 			role="presentation"
-			class="group relative"
-			onfocusin={() => (focusedId = item.id)}
-			onfocusout={() => (focusedId = undefined)}
-			{@attach measure(item.id)}
+			class="group relative flex min-h-0 flex-col"
+			onfocusin={() => (focusedId = itemId)}
+			{onfocusout}
+			{@attach draw(itemId, () => item.place)}
 		>
 			{#if 'message' in item}
 				{@render ofPlugin(item)}
@@ -141,8 +169,8 @@
 		message={item.message.text}
 		type={item.message.kind}
 		durationMs={item.message.countdownMs}
-		renewed={item.message.repeats}
-		{roomToOpen}
+		renewed={item.message.lastSaid}
+		clamped
 		onClose={() => closeMessage(item)}
 	>
 		{#snippet sender()}

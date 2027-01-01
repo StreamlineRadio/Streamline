@@ -579,7 +579,7 @@ describe('Toast', () => {
 		});
 	});
 
-	describe('with a place for the whole message when it opens', () => {
+	describe('clamped, in a box that gives it a part of the height', () => {
 		const message = () => screen.getByText('A long message').closest('[id]')!;
 		const arrow = () => screen.getByRole('button', { name: 'Show the whole message' });
 		/** jsdom has no layout. Calls back on every observe, as a ResizeObserver does once it starts. */
@@ -593,24 +593,31 @@ describe('Toast', () => {
 				observed.push(this.#callback);
 				this.#callback();
 			}
-			disconnect() {}
+			disconnect() {
+				observed.splice(observed.indexOf(this.#callback), 1);
+			}
 		}
 
-		const renderLong = async (roomToOpen: number, type: 'info' | 'error' = 'error') => {
-			vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(200);
-			vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(40);
-			render(Toast, {
-				message: 'A long message',
-				type,
-				onClose: vi.fn(),
-				roomToOpen: () => roomToOpen
-			});
+		let heightOfBox: number;
+		const resize = async (height: number) => {
+			heightOfBox = height;
+			observed.forEach((resized) => resized());
+			await tick();
+		};
+		const open = async (height: number) => {
+			heightOfBox = height;
+			await fireEvent.click(arrow());
 			await tick();
 		};
 
-		beforeEach(() => {
+		beforeEach(async () => {
 			observed.length = 0;
 			vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+			heightOfBox = 40;
+			vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(200);
+			vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(() => heightOfBox);
+			render(Toast, { message: 'A long message', type: 'error', onClose: vi.fn(), clamped: true });
+			await tick();
 		});
 
 		afterEach(() => {
@@ -618,46 +625,37 @@ describe('Toast', () => {
 			vi.unstubAllGlobals();
 		});
 
-		it('shows 2 lines and an arrow, in the look of a toast of the app', async () => {
-			await renderLong(100);
-
+		it('shows 2 lines and an arrow, in the look of a toast of the app', () => {
 			expect(message()).toHaveClass('line-clamp-2', 'leading-5', 'select-text');
+			expect(message()).not.toHaveAttribute('tabindex');
 			expect(arrow()).toHaveAttribute('aria-expanded', 'false');
 			expect(screen.getByRole('alert')).toHaveClass('text-sm', 'rounded-lg', 'border', 'pl-4');
 		});
 
-		it('opens no further than that place, and scrolls in it with the keyboard too', async () => {
-			await renderLong(60);
-			expect(message()).not.toHaveAttribute('tabindex');
-
-			await fireEvent.click(arrow());
+		it('scrolls in its box when it opens, with the keyboard too', async () => {
+			await open(100);
 
 			expect(message()).not.toHaveClass('line-clamp-2');
 			expect(message()).toHaveClass('overflow-y-auto');
-			expect(message()).toHaveStyle({ maxHeight: '100px' });
 			expect(message()).toHaveAttribute('tabindex', '0');
 
-			await fireEvent.click(arrow());
+			await open(40);
 			expect(message()).toHaveClass('line-clamp-2');
-			expect((message() as HTMLElement).style.maxHeight).toBe('');
 			expect(message()).not.toHaveAttribute('tabindex');
 		});
 
-		it('has no tab stop when all of it fits in that place', async () => {
-			await renderLong(160);
+		it('has that tab stop too when there is no more place than for 2 lines', async () => {
+			await open(40);
 
-			await fireEvent.click(arrow());
-
-			expect(message()).toHaveStyle({ maxHeight: '200px' });
-			expect(message()).not.toHaveAttribute('tabindex');
+			expect(message()).toHaveAttribute('tabindex', '0');
 		});
 
-		it('keeps its 2 lines when there is no place at all', async () => {
-			await renderLong(-20);
+		it('has no tab stop until its box gets too small for all of it', async () => {
+			await open(200);
+			expect(message()).not.toHaveAttribute('tabindex');
 
-			await fireEvent.click(arrow());
-
-			expect(message()).toHaveStyle({ maxHeight: '40px' });
+			await resize(160);
+			expect(message()).toHaveAttribute('tabindex', '0');
 		});
 	});
 

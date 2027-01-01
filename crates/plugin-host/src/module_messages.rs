@@ -28,9 +28,7 @@ const MESSAGES: &str = "streamline:host/messages@1.0.0";
 
 /// How many a module can show before it has to wait.
 pub(crate) const AT_ONCE: u32 = 10;
-/// How many the webview shows of a module. The others wait behind a "+N".
-const SHOWN: usize = 3;
-/// One more closes the oldest.
+/// One more closes the one that was said longest ago.
 const MAX_OPEN: usize = 20;
 
 pub(crate) fn link(
@@ -53,20 +51,21 @@ pub struct ModuleMessages {
     pub module_id: String,
     /// The name of the module by language.
     pub name: Name,
-    /// The oldest first.
+    /// The one that was said longest ago first.
     pub open: Vec<ModuleMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleMessage {
-    /// Higher than those of the messages and toasts before it.
+    /// Stays the same when the module says it again.
     pub id: ToastId,
+    /// Higher than those of all that was said before it. Saying it again gives it a new one, and its
+    /// countdown starts over.
+    pub last_said: ToastId,
     pub kind: ToastKind,
     pub text: String,
     pub countdown_ms: u32,
-    /// How often the module showed the same again. Its countdown starts over each time.
-    pub repeats: u32,
 }
 
 impl From<Kind> for ToastKind {
@@ -133,28 +132,26 @@ impl OpenMessages {
                 open: Vec::new(),
             });
         let shown = &mut messages.open;
+        let last_said = next_toast_id();
         let same = shown
             .iter()
             .position(|message| message.kind == kind && message.text == text);
-        if let Some(index) = same {
-            shown[index].repeats = shown[index].repeats.wrapping_add(1);
-            // One that waits comes to the front, or this would show nothing.
-            if index + SHOWN < shown.len() {
-                let message = shown.remove(index);
-                let id = next_toast_id();
-                shown.push(ModuleMessage { id, ..message });
-            }
-        } else {
-            shown.push(ModuleMessage {
-                id: next_toast_id(),
+        let message = match same {
+            Some(index) => ModuleMessage {
+                last_said,
+                ..shown.remove(index)
+            },
+            None => ModuleMessage {
+                id: last_said,
+                last_said,
                 kind,
                 text: text.to_owned(),
                 countdown_ms: kind.countdown_ms(),
-                repeats: 0,
-            });
-            if shown.len() > MAX_OPEN {
-                shown.remove(0);
-            }
+            },
+        };
+        shown.push(message);
+        if shown.len() > MAX_OPEN {
+            shown.remove(0);
         }
         publish(store, messages);
     }
@@ -251,33 +248,36 @@ mod tests {
         rig.show("two");
         rig.show("one");
 
-        let open = rig.open();
-        assert_eq!(rig.texts(), ["one", "two"], "it keeps its place");
-        assert_eq!([open[0].repeats, open[1].repeats], [1, 0]);
+        assert_eq!(rig.texts(), ["two", "one"]);
 
         let name = Name::new();
         let error = ToastKind::Error;
         rig.messages.show(&rig.store, JINGLES, &name, error, "one");
         assert_eq!(
             rig.texts(),
-            ["one", "two", "one"],
+            ["two", "one", "one"],
             "an error is another one"
         );
     }
 
     #[test]
-    fn a_message_that_waits_comes_to_the_front_when_it_is_said_again() {
+    fn a_message_that_is_said_again_keeps_its_id_and_gets_a_higher_number() {
         let rig = Rig::new();
         for text in ["one", "two", "three", "four"] {
             rig.show(text);
         }
+        let before = rig.open();
+        assert!(before.iter().all(|message| message.last_said == message.id));
 
-        rig.show("two");
-        assert_eq!(rig.texts(), ["one", "two", "three", "four"]);
-        let newest = rig.open()[3].id;
-        rig.show("one");
-        assert_eq!(rig.texts(), ["two", "three", "four", "one"]);
-        assert!(rig.open()[3].id > newest, "the webview shows them by id");
+        for text in ["one", "four"] {
+            rig.show(text);
+        }
+
+        let open = rig.open();
+        assert_eq!(rig.texts(), ["two", "three", "one", "four"]);
+        assert_eq!(open[..2], before[1..3], "nothing changes for the others");
+        assert_eq!([open[2].id, open[3].id], [before[0].id, before[3].id]);
+        assert!(before[3].id < open[2].last_said && open[2].last_said < open[3].last_said);
     }
 
     #[test]
@@ -304,6 +304,12 @@ mod tests {
         let texts = rig.texts();
         assert_eq!(texts.len(), MAX_OPEN);
         assert_eq!(texts[0], "1");
+
+        rig.show("1");
+        rig.show("one more");
+        let texts = rig.texts();
+        assert!(texts.contains(&"1".to_owned()), "it was just said");
+        assert!(!texts.contains(&"2".to_owned()));
     }
 
     #[test]

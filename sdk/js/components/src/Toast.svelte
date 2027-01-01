@@ -23,9 +23,9 @@
 		onAction?: () => void;
 		/** Small text over the full width, at most 2 lines, with an arrow that opens the rest. */
 		compact?: boolean;
-		/** Shows at most 2 lines too, in the normal form. The whole message gets this much more room, in
-		 * px, when it opens, and scrolls in it. */
-		roomToOpen?: () => number;
+		/** Shows at most 2 lines too, in the normal form. The whole message gets as high as the box
+		 * around the toast lets it, and scrolls in that. */
+		clamped?: boolean;
 		/** What the close button is called, for a toast whose X does something other than dismiss. */
 		closeLabel?: string;
 		/** The owner holds the countdown, as the pointer does. It starts over from the full time when it lets go. */
@@ -42,7 +42,7 @@
 		actionLabel,
 		onAction,
 		compact = false,
-		roomToOpen,
+		clamped = false,
 		closeLabel,
 		hold = false,
 		renewed = 0
@@ -135,26 +135,19 @@
 	});
 
 	const messageId = $props.id();
-	let messageElement = $state<HTMLElement>();
 	let opened = $state(false);
-	let openBox = $state.raw<{ height: number; scrolls: boolean }>();
 	let cutOff = $state(false);
-	const isCut = $derived(compact || roomToOpen !== undefined);
+	let scrolls = $state(false);
 
-	function toggle() {
-		opened = !opened;
-		openBox = undefined;
-		if (!opened || !roomToOpen) return;
-		const { clientHeight, scrollHeight } = messageElement!;
-		const height = clientHeight + Math.max(0, roomToOpen());
-		openBox = { height, scrolls: scrollHeight > height };
-	}
-
-	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it, so
-	// only the 2 lines tell whether there is more.
-	function watchCutOff(element: HTMLElement) {
+	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it or
+	// scrolls, so only the 2 lines tell whether there is more. Reads `opened` here and not in the
+	// observer, which starts anew then: the box can keep its size when the message opens.
+	function watchOverflow(element: HTMLElement) {
+		const isOpened = opened;
 		const observer = new ResizeObserver(() => {
-			if (!opened) cutOff = element.scrollHeight > element.clientHeight;
+			const overflows = element.scrollHeight > element.clientHeight;
+			if (isOpened) scrolls = overflows;
+			else cutOff = overflows;
 		});
 		observer.observe(element);
 		return () => observer.disconnect();
@@ -200,11 +193,10 @@
 	>
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
-	<div class="flex min-w-0 flex-1 flex-col items-start gap-2 wrap-anywhere">
-		{#if isCut}
+	<div class="flex min-w-0 flex-1 flex-col items-start gap-2 self-stretch wrap-anywhere">
+		{#if compact || clamped}
 			<!-- WebKitGTK gives a box that scrolls no tab stop of its own. -->
 			<span
-				bind:this={messageElement}
 				id={messageId}
 				class={[
 					opened ? 'overflow-y-auto' : 'line-clamp-2',
@@ -212,9 +204,10 @@
 					'rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none',
 					selectable
 				]}
-				style:max-height={openBox && `${openBox.height}px`}
-				{...openBox?.scrolls ? { tabindex: 0, role: 'group', 'aria-labelledby': messageId } : {}}
-				{@attach watchCutOff}
+				{...clamped && opened && scrolls
+					? { tabindex: 0, role: 'group', 'aria-labelledby': messageId }
+					: {}}
+				{@attach watchOverflow}
 			>
 				{@render sender?.()}{message}
 			</span>
@@ -232,10 +225,10 @@
 			</button>
 		{/if}
 	</div>
-	{#if isCut && (cutOff || opened)}
+	{#if (compact || clamped) && (cutOff || opened)}
 		<button
 			type="button"
-			onclick={toggle}
+			onclick={() => (opened = !opened)}
 			title={m.toast_whole_message()}
 			aria-label={m.toast_whole_message()}
 			aria-expanded={opened}

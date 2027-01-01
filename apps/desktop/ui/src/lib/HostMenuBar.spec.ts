@@ -69,11 +69,16 @@ describe('HostMenuBar', () => {
 	describe('the modules without a window', () => {
 		const entry = () => screen.getByRole('menuitem', { name: 'Modules without a window' });
 
-		it('are greyed out while there are none with settings', async () => {
+		it.each([
+			['en-GB', 'Settings', 'Modules without a window'],
+			['nl-NL', 'Instellingen', 'Modules zonder venster']
+		])('are greyed out while there are none with settings, in %s', async (language, menu, name) => {
+			vi.spyOn(navigator, 'languages', 'get').mockReturnValue([language]);
 			render(HostMenuBar, props());
-			await openMenu('Settings');
 
-			expect(entry()).toBeDisabled();
+			await fireEvent.click(title(menu));
+
+			expect(screen.getByRole('menuitem', { name })).toBeDisabled();
 		});
 
 		it('open their settings', async () => {

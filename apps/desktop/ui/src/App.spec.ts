@@ -1284,7 +1284,7 @@ describe('App', () => {
 						state: {
 							moduleId: 'com.alice.jingles',
 							name: { en: 'Jingles' },
-							open: [{ id: 2, kind: 'info', text: 'Ready.', countdownMs: 8000, repeats: 0 }]
+							open: [{ id: 2, lastSaid: 2, kind: 'info', text: 'Ready.', countdownMs: 8000 }]
 						}
 					},
 					{

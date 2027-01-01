@@ -1332,13 +1332,16 @@ export type ModuleInstance = {
 };
 
 export type ModuleMessage = {
-	/**  Higher than those of the messages and toasts before it. */
+	/**  Stays the same when the module says it again. */
 	id: number,
+	/**
+	 *  Higher than those of all that was said before it. Saying it again gives it a new one, and its
+	 *  countdown starts over.
+	 */
+	lastSaid: number,
 	kind: ToastKind,
 	text: string,
 	countdownMs: number,
-	/**  How often the module showed the same again. Its countdown starts over each time. */
-	repeats: number,
 };
 
 /**  What a module shows now. */
@@ -1346,7 +1349,7 @@ export type ModuleMessages = {
 	moduleId: string,
 	/**  The name of the module by language. */
 	name: { [key in string]: string },
-	/**  The oldest first. */
+	/**  The one that was said longest ago first. */
 	open: ModuleMessage[],
 };
 

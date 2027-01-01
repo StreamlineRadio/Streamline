@@ -1,4 +1,4 @@
-<script lang="ts" generics="Item extends { id: number }">
+<script lang="ts" generics="Item extends { id: number; place?: number }">
 	import type { Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -7,7 +7,8 @@
 	import { m } from './paraglide/messages.js';
 
 	interface Props {
-		/** The open toasts, oldest first. */
+		/** The open toasts, oldest first. They show in that order, or by their `place` when they have
+		 * one: the highest on top. */
 		toasts: Item[];
 		/** How many show at once. The older ones wait, undrawn, until there is room. */
 		max?: number;
@@ -48,7 +49,9 @@
 	// A held toast keeps its place, and says what it says now.
 	const latest = (item: Item) => toasts.find((open) => open.id === item.id) ?? item;
 	const shown = $derived(
-		activeHold ? withoutClosedAtTheEnd(activeHold).map(latest) : pick(newestFirst)
+		activeHold
+			? withoutClosedAtTheEnd(activeHold).map(latest)
+			: [...pick(newestFirst)].sort((first, second) => (second.place ?? 0) - (first.place ?? 0))
 	);
 	const waiting = $derived(
 		toasts.filter((open) => !shown.some((item) => item.id === open.id)).length

@@ -305,9 +305,11 @@ A module that needs more than the form gets a second page in that dialog (`[sett
 
 Nothing changes before Save (#962). What the user changes, in the form and on the page, is in one list in the dialog (`WindowSettings.svelte`). The dialog and the page show the saved values with that list on top. Save sends the list to the host, and Cancel throws it away with the dialog. So the window, the logic and the host never get a value that isn't saved, and a maker can't forget to undo one. We could also have left this to the page, with an event for Save and one for Cancel. Then each maker writes that again, and a page that hangs keeps what the user changed.
 
-The page tells of a change over its port, and a field in it only has one once the user leaves it. A press on Save takes the focus out of the page, but the message can come after the press. So at Save the app first asks the page for what it still has (`saving`). The script of the host takes the focus off the field and answers once the module had its turn (`readyToSave`). The app waits for a second at most, as the page can hang, and then saves what it has.
+The page tells of a change over its port, and a field in it only has one once the user leaves it. A press on Save takes the focus out of the page, but the message can come after the press. So at Save the app first asks the page for what it still has (`saving`). The script of the host takes the focus off the field. It answers (`readyToSave`) once the page has the answer to every save that it sent, and the module had its turn after that. A page that calls `setUnsaved(false)` after its save is then ready at the first press. The app waits for a second at most, as the page can hang, and then saves what it has.
 
 "Use as default" saves the window in the same way, then makes its values the default and leaves the dialog open. When another window changes the default meanwhile, the settings that the user didn't touch show the new value.
+
+An update of the module can change the settings while the dialog is open. A change that no longer fits then shows as a wrong entry, which stops Save. The change of a setting that is gone is dropped, and so is one that no longer fits and that only the page shows, as the form has no place to show it.
 
 The app doesn't hear Tab in a frame either. An empty stop after the page gives the focus to the next button of the dialog. Without that it goes to what is behind the dialog.
 

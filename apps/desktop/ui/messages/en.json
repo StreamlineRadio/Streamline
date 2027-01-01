@@ -260,6 +260,7 @@
 	"window_settings_unsaved_message": "Some of what you entered in this dialog isn't saved yet. If you close it, you lose that.",
 	"window_settings_keep_editing": "Keep editing",
 	"window_settings_close_anyway": "Close anyway",
+	"window_settings_choice_gone": "Pick another one",
 	"window_settings_number_grouped": "Type the number without a thousands sign: 1000, not 1,000.",
 	"window_settings_number_invalid": "Enter a number from {minimum} to {maximum}, in steps of {step}.",
 	"window_settings_text_too_long": [

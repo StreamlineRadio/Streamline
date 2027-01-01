@@ -60,6 +60,9 @@
 		close
 	};
 
+	/** Whether the page says that it has something unsaved. */
+	export const pageIsUnsaved = () => hasUnsaved;
+
 	/** Gives the focus to the page when something isn't saved there. Returns whether it did. */
 	export function focusUnsaved(): boolean {
 		const frame = hasUnsaved ? pageArea?.querySelector('iframe') : undefined;

@@ -260,6 +260,7 @@
 	"window_settings_unsaved_message": "Een deel van wat je in dit venster hebt ingevuld, is nog niet opgeslagen. Als je het sluit, ben je dat kwijt.",
 	"window_settings_keep_editing": "Verder bewerken",
 	"window_settings_close_anyway": "Toch sluiten",
+	"window_settings_choice_gone": "Kies een andere",
 	"window_settings_number_grouped": "Typ het getal zonder duizendtalteken: 1000, niet 1.000.",
 	"window_settings_number_invalid": "Vul een getal van {minimum} tot en met {maximum} in, in stappen van {step}.",
 	"window_settings_text_too_long": [

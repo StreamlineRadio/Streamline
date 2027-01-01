@@ -388,7 +388,7 @@ The dialog has the Save and Cancel buttons, so your part needs none. Call `setti
 
 - "Use as default" saves the settings too, and the dialog stays open.
 - While you have something unsaved, Save and "Use as default" save nothing and your part gets the focus. Cancel still closes the dialog.
-- On Save your part loses the focus first, so a field that the user is still in gets its `change` event. What you give to `settings.save` right then comes along. If you need longer, such as for a check on the internet, call `setUnsaved(true)` until you have the value.
+- On Save your part loses the focus first, so a field that the user is still in gets its `change` event. What you give to `settings.save` right then comes along, and Streamline waits until you have the answer. So you can call `setUnsaved(false)` after it. If you need longer, such as for a check on the internet, call `setUnsaved(true)` until you have the value.
 
 `hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` here, as in your window. It has no messages, covers, songs or meters. Say what is wrong in the page itself.
 

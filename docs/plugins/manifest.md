@@ -174,7 +174,7 @@ For a number, `minimum` and `maximum` are from -1000000000 to 1000000000 and `st
 
 A module has 50 settings at most.
 
-When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default.
+When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default. What the user has changed in the dialog but not saved yet shows as a wrong entry when it no longer fits.
 
 The logic of your module reads the values with `list` of `streamline:host/settings`, and hears of a save when it exports `streamline:host/settings-listener`. The Rust SDK has [`settings::read`](./rust-sdk.md#settings) for it. The logic always gets values that fit the manifest.
 

@@ -225,6 +225,86 @@ describe('WindowSettings', () => {
 		});
 	});
 
+	describe('what the user changes while a save is under way', () => {
+		/** The disk is slow. Gives what ends each save. */
+		const slowSaves = () => {
+			const saves: { finish: () => void; fail: (reason: Error) => void }[] = [];
+			onsave.mockImplementation(
+				() => new Promise((finish, fail) => saves.push({ finish: () => finish(), fail }))
+			);
+			return saves;
+		};
+		const own = (setting: (typeof settings)[number], value: boolean) => ({
+			...setting,
+			value,
+			own: true
+		});
+
+		it('keeps the dialog open with that change, for the next Save', async () => {
+			const saves = slowSaves();
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+
+			await fireEvent.click(switchOf('Ask before removing'));
+			await rerender({ settings: [settings[0], own(settings[1], true)] });
+			saves[0].finish();
+			await settled();
+
+			expect(onclose).not.toHaveBeenCalled();
+			expect(switchOf('Ask before removing')).not.toBeChecked();
+			await save();
+			expect(onsave).toHaveBeenLastCalledWith({ askBeforeRemoving: false });
+			saves[1].finish();
+			await settled();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('keeps it open when that is the same switch again, back to what it was', async () => {
+			const saves = slowSaves();
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+
+			await fireEvent.click(switchOf('Show tips'));
+			saves[0].finish();
+			await rerender({ settings: [settings[0], own(settings[1], true)] });
+			await settled();
+
+			expect(onclose).not.toHaveBeenCalled();
+			expect(switchOf('Show tips')).not.toBeChecked();
+			await save();
+			expect(onsave).toHaveBeenLastCalledWith({ showTips: false });
+		});
+
+		it('closes when a switch is back to what is being saved, and keeps that when the save fails', async () => {
+			noIpc();
+			const saves = slowSaves();
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+			const flipTwice = async () => {
+				await rerender({ settings: [settings[0], own(settings[1], true)] });
+				await fireEvent.click(switchOf('Show tips'));
+				await fireEvent.click(switchOf('Show tips'));
+			};
+
+			await flipTwice();
+			await rerender({ settings });
+			saves[0].fail(new Error('disk full'));
+			await settled();
+			expect(saveFailureText()).toBe(FAILED);
+			expect(switchOf('Show tips')).toBeChecked();
+
+			await save();
+			await flipTwice();
+			saves[1].finish();
+			await settled();
+			expect(onsave.mock.calls).toEqual([[{ showTips: true }], [{ showTips: true }]]);
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+	});
+
 	describe('a default that changes while the dialog is open', () => {
 		const withDefault = (askBeforeRemoving: boolean, showTips: boolean) => ({
 			settings: [
@@ -634,6 +714,23 @@ describe('WindowSettings', () => {
 				expect(frame()).toHaveFocus();
 			}
 		);
+
+		it('stays open when the page gets something unsaved while a save is under way', async () => {
+			let finish = () => {};
+			onsave.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+			open({ page });
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+
+			onPage.setUnsaved(true);
+			finish();
+			await settled();
+
+			expect(onclose).not.toHaveBeenCalled();
+			onPage.setUnsaved(false);
+			await save();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
 
 		it('hears what the page still has to tell before it saves', async () => {
 			open({ page, settings: [...settings, color] });
@@ -1313,6 +1410,169 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		expect(field('Gain')).toHaveValue('0');
 		await expectSaved({ gain: undefined });
+	});
+
+	it('stays open with what the user types while a save is under way', async () => {
+		let finish = () => {};
+		onsave.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+		open({ settings: fields });
+		await enter(field('Gain'), '3');
+		await save();
+
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hi' } });
+		finish();
+		await settled();
+
+		expect(onclose).not.toHaveBeenCalled();
+		expect(field('Greeting')).toHaveValue('Hi');
+		await fireEvent.change(field('Greeting'));
+		await save();
+		expect(onsave).toHaveBeenLastCalledWith({ greeting: 'Hi' });
+		expect(onclose).toHaveBeenCalledOnce();
+	});
+
+	describe('when an update of the module changes its settings meanwhile', () => {
+		const quieter: ShownSetting = { ...gain, maximum: 6 };
+		const shorter: ShownSetting = { ...greeting, maxLength: 5 };
+		const withoutArtist: ShownSetting = {
+			...order,
+			choices: [
+				{ value: 'title', label: 'Title' },
+				{ value: 'album', label: 'Album' }
+			]
+		};
+
+		it.each([
+			['Save', save],
+			[FOR_NEW, () => useAsDefault(FOR_NEW)]
+		])(
+			'has a number that no longer fits as a wrong entry, which stops "%s"',
+			async (_name, press) => {
+				const { rerender } = open({ settings: fields });
+				await enter(field('Gain'), '9');
+
+				await rerender({ settings: [quieter, order, greeting] });
+				expect(field('Gain')).toHaveValue('9');
+				expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
+				expect(errorOf(field('Gain'))).toBe('Enter a number from -12 to 6, in steps of 0.5.');
+				field('Greeting').focus();
+				await press();
+				expect(onsave).not.toHaveBeenCalled();
+				expect(onmakedefault).not.toHaveBeenCalled();
+				expect(onclose).not.toHaveBeenCalled();
+				expect(field('Gain')).toHaveFocus();
+
+				await enter(field('Gain'), '6');
+				expect(errorOf(field('Gain'))).toBe('');
+				await expectSaved({ gain: 6 });
+			}
+		);
+
+		it('has a text that is too long by now as a wrong entry, which the reset button takes away', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Greeting'), 'Goodbye');
+
+			await rerender({ settings: [gain, order, shorter] });
+			expect(field('Greeting')).toHaveValue('Goodbye');
+			expect(errorOf(field('Greeting'))).toBe('Use at most 5 characters.');
+
+			await fireEvent.click(button('Reset to default: Greeting'));
+			expect(field('Greeting')).toHaveValue('Hello');
+			expect(errorOf(field('Greeting'))).toBe('');
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('asks in the list itself for another choice when the one of the user is gone', async () => {
+			const { rerender } = open({ settings: fields });
+			await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+
+			await rerender({ settings: [gain, withoutArtist, greeting] });
+			await settled();
+			expect(list('Order')).toHaveDisplayValue('Pick another one');
+			expect(list('Order')).toHaveAttribute('aria-invalid', 'true');
+			await save();
+			expect(onsave).not.toHaveBeenCalled();
+			expect(list('Order')).toHaveFocus();
+
+			await fireEvent.change(list('Order'), { target: { value: 'album' } });
+			expect(list('Order')).not.toHaveAttribute('aria-invalid');
+			expect(within(list('Order')).getAllByRole('option')).toHaveLength(2);
+			await expectSaved({ order: 'album' });
+		});
+
+		it('drops the change of a setting that is gone, and of one of another kind by now', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '9');
+			await enter(field('Greeting'), 'Hi');
+			await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+			const asSwitch: ShownSetting = {
+				key: 'greeting',
+				label: 'Greeting',
+				value: false,
+				own: false,
+				fallback: false
+			};
+
+			await rerender({ settings: [order, asSwitch] });
+
+			expect(switchOf('Greeting')).not.toBeChecked();
+			await expectSaved({ order: 'artist' });
+		});
+
+		it('leaves the value of all windows alone after a reset of what every window had for itself', async () => {
+			const { rerender } = open({ settings: [{ ...gain, value: 5, own: true }, order] });
+			await fireEvent.click(button('Reset to default: Gain'));
+
+			await rerender({ settings: [{ ...gain, shared: 'module', value: 5, fallback: 5 }, order] });
+
+			expect(field('Gain')).toHaveValue('5');
+			await expectSaved();
+		});
+
+		it('forgets a wrong entry in a field that is a list by now', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '99');
+
+			await rerender({ settings: [{ ...order, key: 'gain', label: 'Gain' }, greeting] });
+
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('closes with Save when nothing is left of what the user changed', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '9');
+
+			await rerender({ settings: [order, greeting] });
+
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('only gives the page of the module values that fit, and drops one that only the page shows', async () => {
+			let onPage: PageSettings;
+			const content = createRawSnippet<[PageSettings]>((pageSettings) => ({
+				render: () => {
+					onPage = pageSettings();
+					return '<iframe title="page"></iframe>';
+				}
+			}));
+			const onPageOnly = { ...greeting, onPage: true };
+			const { rerender } = open({
+				settings: [gain, onPageOnly],
+				page: { height: 80, content }
+			});
+			await enter(field('Gain'), '9');
+			onPage!.save('greeting', 'Goodbye');
+			expect(onPage!.values).toEqual({ gain: 9, greeting: 'Goodbye' });
+
+			await rerender({ settings: [quieter, { ...onPageOnly, maxLength: 5 }] });
+
+			expect(onPage!.values).toEqual({ gain: 0, greeting: 'Hello' });
+			await enter(field('Gain'), '6');
+			await expectSaved({ gain: 6 });
+		});
 	});
 
 	it('shows what the page of the module saves over a wrong entry, as that came last', async () => {

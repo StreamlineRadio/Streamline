@@ -33,6 +33,7 @@ const JUMPER = 'com.example.jumper';
 const GREEDY = 'com.example.greedy';
 const TAKER = 'com.example.taker';
 const LATE = 'com.example.late';
+const UNSAVED = 'com.example.unsaved';
 const WAITING = 'com.example.waiting';
 const SLOW = 'com.example.slow';
 const LONG_NAME = 'test.long-name';
@@ -47,6 +48,17 @@ const PAGE_WITH_FIELD = `export const mount = (element, { settings }) => {
 	input.addEventListener('change', async () => {
 		await Promise.resolve();
 		settings.save('greeting', input.value);
+	});
+};`;
+/** The same, and it says that the field has something unsaved until the save of that is done. */
+const PAGE_THAT_SAYS_UNSAVED = `export const mount = (element, { settings }) => {
+	element.innerHTML = '<input aria-label="Greeting" />';
+	const input = element.querySelector('input');
+	settings.follow(({ greeting }) => (input.value = greeting));
+	input.addEventListener('input', () => settings.setUnsaved(true));
+	input.addEventListener('change', async () => {
+		await settings.save('greeting', input.value);
+		settings.setUnsaved(false);
 	});
 };`;
 /** The app waits 10 seconds for such a page. */
@@ -144,7 +156,8 @@ const WINDOWS = [
 	moduleWindow('waiting', WAITING, 420, 510),
 	moduleWindow('slow', SLOW, 830, 510),
 	// Below the title bar of the one behind it.
-	moduleWindow('late', LATE, 420, 550)
+	moduleWindow('late', LATE, 420, 550),
+	moduleWindow('unsaved', UNSAVED, 10, 550)
 ];
 
 describe('the settings of modules, in the real app', () => {
@@ -406,14 +419,13 @@ describe('the settings of modules, in the real app', () => {
 					{ settings: TAKER_SETTINGS }
 				)
 			);
-			await load(
-				LATE,
-				packModule(
-					LATE,
-					{ 'index.js': EMPTY_PAGE, 'settings.js': PAGE_WITH_FIELD },
-					{ settings: LATE_SETTINGS }
-				)
-			);
+			for (const [moduleId, settingsPage] of [
+				[LATE, PAGE_WITH_FIELD],
+				[UNSAVED, PAGE_THAT_SAYS_UNSAVED]
+			]) {
+				const files = { 'index.js': EMPTY_PAGE, 'settings.js': settingsPage };
+				await load(moduleId, packModule(moduleId, files, { settings: LATE_SETTINGS }));
+			}
 			await load(
 				WAITING,
 				packModule(
@@ -582,31 +594,36 @@ describe('the settings of modules, in the real app', () => {
 			assert.deepEqual(await defaultsOf(PAINTER), { titles: false, color: 'blue' });
 		});
 
-		it('saves the change of a field that the user is still in, with a press on "Save" right after it', async () => {
-			for (const value of ['7', '8', '9']) {
-				await openSettings('late');
-				await pageIsThere();
-				await inFrame(PAGE, async () => {
-					await app.ui.click('input');
-					await app.ui.typeOver(value);
+		for (const [windowId, what] of [
+			['late', ''],
+			['unsaved', ', also when the page calls that unsaved until it is saved']
+		]) {
+			it(`saves the change of a field that the user is still in, with a press on "Save" right after it${what}`, async () => {
+				for (const value of ['7', '8', '9', '10', '11', '12']) {
+					await openSettings(windowId);
+					await pageIsThere();
+					await inFrame(PAGE, async () => {
+						await app.ui.click('input');
+						await app.ui.typeOver(value);
+					});
+
+					// Quicker than a mouse, so the page has no time of its own for it.
+					await run(
+						`[...document.querySelectorAll(arguments[0] + ' button')]
+							.find((button) => button.textContent.trim() === 'Save').click();
+						return null;`,
+						DIALOG
+					);
+
+					await dialogIsGone();
+					assert.deepEqual(await ownSettings(), { [windowId]: `{"greeting":"${value}"}` });
+				}
+				await rpc('layout_update_instance', {
+					instanceId: windowId,
+					patch: { settingsJson: '{}' }
 				});
-
-				// Quicker than a mouse, so the page has no time of its own for it.
-				await run(
-					`[...document.querySelectorAll(arguments[0] + ' button')]
-						.find((button) => button.textContent.trim() === 'Save').click();
-					return null;`,
-					DIALOG
-				);
-
-				await dialogIsGone();
-				assert.deepEqual(await ownSettings(), { late: `{"greeting":"${value}"}` });
-			}
-			await rpc('layout_update_instance', {
-				instanceId: 'late',
-				patch: { settingsJson: '{}' }
 			});
-		});
+		}
 
 		it('is saved also when the dialog closes while the disk is slow', async () => {
 			await openLogger();

@@ -66,11 +66,18 @@
 	const text = $derived(entry?.text ?? format(setting.value));
 	let isTyped = false;
 
+	/** An update of the module can change what the setting takes while the dialog is open. */
+	const fits = $derived(takes(setting, setting.value));
+	const error = $derived(entry?.error ?? (fits ? '' : invalid));
+
 	/** The field shows the value of the setting again. */
 	export function dropEntry() {
 		isTyped = false;
 		entry = undefined;
 	}
+
+	/** Whether the field has something that `onchange` didn't get. */
+	export const hasEntry = () => setting.kind !== 'choice' && entry !== undefined;
 
 	function type(typed: string) {
 		isTyped = true;
@@ -100,7 +107,7 @@
 
 	/** What a screen reader says after the label: the unit, and what is wrong with the entry. */
 	const describedBy = $derived(
-		[unit && unitId, entry?.error && errorId].filter(Boolean).join(' ') || undefined
+		[unit && unitId, error && errorId].filter(Boolean).join(' ') || undefined
 	);
 </script>
 
@@ -109,7 +116,8 @@
 	{#if setting.kind === 'choice'}
 		<select
 			id={controlId}
-			class="form-input"
+			class="form-input aria-invalid:border-danger-400"
+			aria-invalid={fits ? undefined : true}
 			value={setting.value}
 			onchange={(event) => onchange(event.currentTarget.value)}
 			{@attach focusOnShow}
@@ -117,6 +125,9 @@
 			{#each setting.choices as choice (choice.value)}
 				<option value={choice.value}>{choice.label}</option>
 			{/each}
+			{#if !fits}
+				<option value={setting.value} disabled hidden>{m.window_settings_choice_gone()}</option>
+			{/if}
 		</select>
 	{:else}
 		<div class="flex items-center gap-2">
@@ -134,7 +145,7 @@
 					// No change event comes for a text that is back to what the last one had.
 					if (isTyped) commit(event.currentTarget.value);
 				}}
-				aria-invalid={entry?.error ? true : undefined}
+				aria-invalid={error ? true : undefined}
 				aria-describedby={describedBy}
 				{@attach focusOnShow}
 				{@attach commitWhenGone}
@@ -151,7 +162,7 @@
 				<span class="invisible [grid-area:1/1]" aria-hidden="true">{grouped}</span>
 			{/if}
 			<span id={errorId} class="text-danger-300 select-text [grid-area:1/1]" role="alert">
-				{entry?.error}
+				{error}
 			</span>
 		</div>
 	{/if}

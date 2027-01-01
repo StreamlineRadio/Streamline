@@ -11,6 +11,8 @@
 	import PageDialog from './PageDialog.svelte';
 	import SettingField from './SettingField.svelte';
 	import {
+		changesOf,
+		isOnPage,
 		takes,
 		withChanges,
 		type PageSettings,
@@ -42,7 +44,10 @@
 	} = $props();
 
 	/** What the user changed here, also on the page of the module. Only Save takes it further. */
-	let changes = $state.raw<SettingChanges>({});
+	let allChanges = $state.raw<SettingChanges>({});
+	const changes = $derived(changesOf(settings, allChanges));
+	/** What the save that is under way has. */
+	let saving: SettingChanges = {};
 	let isBusy = $state(false);
 	let saveFailed = $state(false);
 	/** For how many windows the values were just made the default. */
@@ -55,14 +60,21 @@
 	let beforeSave: (() => Promise<unknown>) | undefined;
 
 	const changed = $derived(withChanges(settings, changes));
-	const isOnPage = (setting: ShownSetting) => setting.shared !== 'app' && setting.onPage === true;
 	const shownInForm = $derived(changed.filter((setting) => !isOnPage(setting)));
 	const shownOnPage = $derived(changed.filter(isOnPage));
 	// Rows keep a place for the mark and the reset button whether or not they show, so one that
 	// comes or goes moves nothing. A dialog of shared settings only has no use for them.
 	const hasWindowSettings = $derived(settings.some((setting) => !setting.shared));
 
-	const values = $derived(Object.fromEntries(changed.map(({ key, value }) => [key, value])));
+	/** For the page of the module, which only knows values that the manifest allows. */
+	const values = $derived(
+		Object.fromEntries(
+			changed.map((setting, index) => [
+				setting.key,
+				takes(setting, setting.value) ? setting.value : settings[index].value
+			])
+		)
+	);
 
 	const withSettings = (inDialog: PageInDialog): PageSettings => ({
 		...inDialog,
@@ -80,7 +92,10 @@
 		beforeSave: (work) => (beforeSave = work)
 	});
 
-	/** `undefined` goes back to the default. What is as it was saved is no change any more. */
+	/**
+	 * `undefined` goes back to the default. What is as it was saved is no change any more, unless the
+	 * save of it is still under way: that can fail.
+	 */
 	function change(key: string, value: SettingValue | undefined) {
 		fields[key]?.dropEntry();
 		const shown = changed.find((setting) => setting.key === key);
@@ -90,8 +105,9 @@
 		usedFor = undefined;
 		const saved = settings.find((setting) => setting.key === key);
 		const isAsSaved = value === undefined ? !saved?.own : value === saved?.value;
+		const isNoChange = isAsSaved && !Object.hasOwn(saving, key);
 		const others = Object.entries(changes).filter(([other]) => other !== key);
-		changes = Object.fromEntries(isAsSaved ? others : [...others, [key, value]]);
+		allChanges = Object.fromEntries(isNoChange ? others : [...others, [key, value]]);
 	}
 
 	// The reset button goes with the own value, so the focus moves to the control of its row first.
@@ -112,15 +128,24 @@
 	}
 
 	async function saveChanges() {
-		const saving = changes;
-		if (Object.keys(saving).length > 0) await onsave(saving);
-		// The user may have changed more by now.
-		changes = Object.fromEntries(
+		const saved = (saving = changes);
+		try {
+			if (Object.keys(saved).length > 0) await onsave(saved);
+		} finally {
+			saving = {};
+		}
+		allChanges = Object.fromEntries(
 			Object.entries(changes).filter(
-				([key, value]) => !Object.hasOwn(saving, key) || saving[key] !== value
+				([key, value]) => !Object.hasOwn(saved, key) || saved[key] !== value
 			)
 		);
 	}
+
+	/** What the user did while the save was under way isn't in it. */
+	const hasMoreToSave = () =>
+		Object.keys(changes).length > 0 ||
+		Object.values(fields).some((field) => field?.hasEntry()) ||
+		dialog?.pageIsUnsaved();
 
 	/** One at a time, and not on a wrong entry. Returns whether it is done. */
 	async function attempt(work: () => Promise<unknown>) {
@@ -143,7 +168,7 @@
 	}
 
 	async function save() {
-		if (await attempt(saveChanges)) onclose();
+		if ((await attempt(saveChanges)) && !hasMoreToSave()) onclose();
 	}
 
 	const useAsDefault = (everyWindow: boolean) =>

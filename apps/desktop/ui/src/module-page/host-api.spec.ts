@@ -526,10 +526,39 @@ describe('hostApi in the settings dialog', () => {
 
 		tell({ kind: 'saving' });
 
-		const [save, ready] = await asked(2);
+		const [save] = await asked(1);
 		expect(save).toMatchObject({ kind: 'saveSetting', key: 'fade', value: 5 });
+		tell({ kind: 'answered', id: save.id, value: null });
+		const [, ready] = await asked(2);
 		expect(ready).toMatchObject({ kind: 'readyToSave' });
 		document.body.innerHTML = '';
+	});
+
+	it('is ready for the save of the dialog once the module had the answers to its own saves', async () => {
+		const { settings } = settingsApi;
+		const saveAll = async () => {
+			settings.setUnsaved(true);
+			await settings.save('fade', 5);
+			await settings.save('fade', 500).catch(() => {});
+			settings.setUnsaved(false);
+		};
+		void saveAll();
+
+		tell({ kind: 'saving' });
+		await settled();
+		const [, first] = await asked(2);
+		tell({ kind: 'answered', id: first.id, value: null });
+		await settled();
+		const [, , second] = await asked(3);
+		tell({ kind: 'refused', id: second.id, error: { kind: 'wrongPayload', problem: 'too much' } });
+
+		expect((await asked(5)).map(({ kind }) => kind)).toEqual([
+			'setUnsaved',
+			'saveSetting',
+			'saveSetting',
+			'setUnsaved',
+			'readyToSave'
+		]);
 	});
 
 	it('passes Escape on, unless the module has a use for it', async () => {

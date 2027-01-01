@@ -145,6 +145,25 @@ export function shownSettings(
 	});
 }
 
+/** The page of the module shows it, and the form doesn't. */
+export const isOnPage = (setting: WindowSetting) =>
+	setting.shared !== 'app' && setting.onPage === true;
+
+/**
+ * The changes that are still about one of the settings, which an update of the module can take away
+ * or change. A value that no longer fits stays when the form can show it as a wrong entry.
+ */
+export function changesOf(settings: ShownSetting[], changes: SettingChanges): SettingChanges {
+	return Object.fromEntries(
+		Object.entries(changes).filter(([key, value]) => {
+			const setting = settings.find((candidate) => candidate.key === key);
+			if (!setting) return false;
+			if (value === undefined) return !setting.shared;
+			return takes(setting, value) || (!isOnPage(setting) && typeof value === typeof setting.value);
+		})
+	);
+}
+
 /** The settings as they will be once the changes are saved. */
 export function withChanges(settings: ShownSetting[], changes: SettingChanges): ShownSetting[] {
 	return settings.map((setting) => {

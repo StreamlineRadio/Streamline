@@ -315,6 +315,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_name_goes_into_the_open_message_of_an_encoder_that_stopped() {
+        let host = host();
+        let (port, _server) = fake_icecast("HTTP/1.1 401 Unauthorized");
+        save_encoder(&host, json!({ "port": port }));
+        host.store_password(port, "hackme");
+        start(&host).unwrap();
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        while open_toasts(&host.store) == json!([]) {
+            assert!(Instant::now() < deadline, "it never said that it stopped");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        save_encoder(&host, json!({ "port": port, "name": "Evening show" }));
+
+        let open = open_toasts(&host.store);
+        assert_eq!(open[0]["messageKey"], "encoder_stopped");
+        assert_eq!(open[0]["params"]["name"], "\u{2068}Evening show\u{2069}");
+    }
+
+    #[test]
     fn a_password_is_only_kept_for_an_encoder_that_is_saved() {
         let host = host();
         let args =

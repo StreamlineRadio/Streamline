@@ -806,6 +806,12 @@ impl Encoders {
         }
     }
 
+    /// The encoder was saved under this name. A restart takes the name along by itself, so this is
+    /// for the message of one that isn't restarted, as it failed.
+    pub fn rename(&self, encoder_id: &str, name: &str) {
+        self.problems.rename(encoder_id, name);
+    }
+
     /// At quit: stops every encoder, and refuses to start another. It waits for the files of the
     /// recordings together, once everything is stopped, so a disk that hangs holds up no stream.
     pub fn stop_all(&self) {

@@ -8,11 +8,14 @@ import { describeWithIcecast } from './icecast.ts';
 import { startStream, uniqueMount } from './stream.ts';
 import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const MOUNT = uniqueMount('encoder-problem');
 const LIVE_TIMEOUT_MS = 20_000;
 const MESSAGES = '[data-toast-id] [role="alert"]';
+/** 58 of the 60 characters that a message shows of a name. */
+const LONG_NAME = 'Streamline-Radio-Saturday-Night-Live-From-The-Harbour-2027';
 
 /** More than the 30 seconds that an encoder may be down, and than the longest wait for a retry. */
 const KEEPS_FAILING_TIMEOUT_MS = 45_000;
@@ -110,6 +113,23 @@ await describeWithIcecast(
 		/** A server with this password refuses it, and an encoder doesn't try that again. */
 		const startRefused = (encoderId: string) =>
 			startStream(app.inspect, icecast, MOUNT, `not-${icecast.sourcePassword}`, encoderId);
+
+		/** Saves the encoder under another name, as its dialog does. */
+		const rename = async (encoderId: string, name: string) => {
+			const saved = await app.inspect.call<{ encoderId: string }[]>('rpc', {
+				command: 'encoder_list',
+				args: {}
+			});
+			const encoder = { ...saved.find((one) => one.encoderId === encoderId), name };
+			await app.inspect.call('rpc', { command: 'encoder_save', args: { encoder } });
+		};
+
+		/** Whether a message has a text that scrolls, which is then a stop for Tab. */
+		const hasTabStop = () =>
+			run<boolean>(
+				`return document.querySelector(arguments[0] + ' [tabindex="0"]') !== null;`,
+				MESSAGES
+			);
 
 		const reload = async () => {
 			await app.ui.reload();
@@ -241,11 +261,9 @@ await describeWithIcecast(
 		);
 
 		it('fits a message with a long name in a window of 320 by 240, with its X', async () => {
-			const name = 'Streamline-Radio-Saturday-Night-Live-From-The-Harbour-2027';
+			await startRefused(LONG_NAME);
 
-			await startRefused(name);
-
-			await waitForMessages([stopped(name)]);
+			await waitForMessages([stopped(LONG_NAME)]);
 			await toastsAreInPlace(app.ui);
 			const [width, height, ...outside] = await run<[number, number, ...string[]]>(
 				`const inside = ({ left, top, right, bottom }) =>
@@ -261,6 +279,66 @@ await describeWithIcecast(
 			);
 			assert.deepEqual([width, height], [320, 240]);
 			assert.deepEqual(outside, []);
+		});
+
+		it('lets the keyboard scroll a text that is too long for a very low window', async () => {
+			assert.equal(await hasTabStop(), false);
+
+			await app.ui.resizeWindow(320, 180);
+			await waitUntil('the tab stop', hasTabStop);
+			await toastsAreInPlace(app.ui);
+			const messagesBefore = await placesOfTheMessages();
+			await run(
+				`document.querySelector(arguments[0] + ' [data-toast-dismiss]').focus();`,
+				MESSAGES
+			);
+			await app.ui.press(KEYS.shift, KEYS.tab);
+
+			const inFocus = () =>
+				run<{ name?: string; top: number; end: number }>(
+					`const box = document.activeElement;
+					return {
+						name: document.getElementById(box.getAttribute('aria-labelledby'))?.textContent.trim(),
+						top: Math.round(box.scrollTop),
+						end: box.scrollHeight - box.clientHeight
+					};`
+				);
+			const { name, top, end } = await inFocus();
+			assert.equal(name, stopped(LONG_NAME));
+			assert.ok(top === 0 && end > 0, `at ${top} of ${end}`);
+
+			const scrollsTo = (key: string, isThere: (top: number) => boolean) =>
+				app.ui
+					.press(key)
+					.then(() => waitUntil('the text to scroll', async () => isThere((await inFocus()).top)));
+			await scrollsTo(KEYS.down, (at) => at > 0);
+			await scrollsTo(KEYS.end, (at) => at >= end - 1);
+			await scrollsTo(KEYS.home, (at) => at === 0);
+			await scrollsTo(KEYS.pageDown, (at) => at > 0);
+			assert.deepEqual(await placesOfTheMessages(), messagesBefore);
+
+			await app.ui.press(KEYS.tab);
+			assert.equal(
+				await run(`return document.activeElement.matches('[data-toast-dismiss]');`),
+				true
+			);
+
+			await app.ui.resizeWindow(1280, 800);
+			await waitUntil('no tab stop', async () => !(await hasTabStop()));
+		});
+
+		it('gives the message of an encoder that stopped its new name, in place', async () => {
+			await run(`document.querySelector(arguments[0]).dataset.same = 'yes';`, MESSAGES);
+
+			// The user closed the message of this one, so it stays gone.
+			await rename('backup', 'Night show');
+			await rename(LONG_NAME, 'Evening show');
+
+			await waitForMessages([stopped('Evening show')]);
+			assert.equal(
+				await run(`return document.querySelector(arguments[0]).dataset.same;`, MESSAGES),
+				'yes'
+			);
 		});
 	}
 );

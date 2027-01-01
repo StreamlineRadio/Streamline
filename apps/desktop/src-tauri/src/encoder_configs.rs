@@ -54,10 +54,18 @@ pub async fn encoder_list(
 #[tauri::command]
 pub async fn encoder_save(
     secrets: State<'_, Arc<Secrets>>,
+    encoders: State<'_, Arc<Encoders>>,
     encoder: SavedEncoder,
 ) -> Result<(), EncoderError> {
     let secrets = Arc::clone(&secrets);
-    blocking(move || save(&secrets, encoder)).await
+    let encoders = Arc::clone(&encoders);
+    blocking(move || {
+        let (encoder_id, name) = (encoder.config.encoder_id.clone(), encoder.name.clone());
+        save(&secrets, encoder)?;
+        encoders.rename(&encoder_id, &name);
+        Ok(())
+    })
+    .await
 }
 
 fn save(secrets: &Secrets, encoder: SavedEncoder) -> Result<(), EncoderError> {

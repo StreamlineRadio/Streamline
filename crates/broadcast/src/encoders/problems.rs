@@ -127,6 +127,22 @@ impl Problems {
         }
     }
 
+    /// The user saved the encoder under this name. An open message gets it in place.
+    pub(super) fn rename(&self, encoder_id: &str, new_name: &str) {
+        let mut watched = lock(&self.watched);
+        let Some(Watched { name, problem }) = watched.get_mut(encoder_id) else {
+            return;
+        };
+        new_name.clone_into(name);
+        let message = problem
+            .as_mut()
+            .and_then(|problem| problem.message.as_mut());
+        if let Some((toast_id, says)) = message {
+            *says = says.clone().param("name", shown_name(new_name));
+            self.toasts.reword(*toast_id, says.clone());
+        }
+    }
+
     /// The encoder was stopped.
     pub(super) fn forget(&self, encoder_id: &str) {
         let stopped = lock(&self.watched).remove(encoder_id);
@@ -422,6 +438,50 @@ mod tests {
         rig.is("main", Failed, 0);
 
         assert_eq!(rig.messages(), [stopped("main")]);
+    }
+
+    #[test]
+    fn the_message_of_an_encoder_that_stopped_gets_its_new_name_in_place() {
+        let mut rig = Rig::new();
+        rig.is("main", Failed, 0);
+        rig.is("backup", Failed, 0);
+        let before = rig.reasons();
+
+        rig.problems.rename("main", "Evening show");
+
+        assert_eq!(rig.reasons(), before);
+        let renamed = ("encoder_stopped".to_owned(), shown_name("Evening show"));
+        assert_eq!(rig.messages(), [renamed, stopped("backup")]);
+    }
+
+    #[test]
+    fn a_message_that_the_user_closed_does_not_come_back_for_a_new_name() {
+        let mut rig = Rig::new();
+        rig.is("main", Failed, 0);
+        rig.close_message();
+
+        rig.problems.rename("main", "Evening show");
+        rig.is("main", Failed, 60);
+
+        assert_eq!(rig.messages(), []);
+    }
+
+    #[test]
+    fn a_new_name_holds_for_what_the_message_says_later() {
+        let mut rig = Rig::new();
+        rig.is("main", Reconnecting, 30);
+
+        rig.problems.rename("main", "Evening show");
+        rig.is_because("main", Reconnecting, EncoderFailure::ServerFull, 0);
+        let keeps_failing = (
+            "encoder_keeps_failing".to_owned(),
+            shown_name("Evening show"),
+        );
+        assert_eq!(rig.messages(), [keeps_failing]);
+
+        rig.is("main", Failed, 0);
+        let stopped = ("encoder_stopped".to_owned(), shown_name("Evening show"));
+        assert_eq!(rig.messages(), [stopped]);
     }
 
     #[test]

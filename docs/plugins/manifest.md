@@ -103,7 +103,7 @@ An interface is written as `maker:name@major`, such as `com.alice:playlist@1`, h
 Each `[[requires]]` table names one interface of the app or of another plugin that yours uses, as in the example above.
 
 - `interface`: its name with the major version, such as `streamline:deck@1`.
-- `access`: `read` gives its state and events. `control` gives those and its commands.
+- `access`: `read` gives its state and events, and of the Library also `readList` and `findSongs`, which change nothing. `control` gives its state, its events and every command.
 
 Name each interface once. Your plugin doesn't run when neither the app nor an installed plugin has the interface. `validate` refuses a `streamline:` interface that your version of Streamline doesn't have.
 

@@ -170,10 +170,16 @@ impl Described {
         }
     }
 
-    fn schema(&self) -> InterfaceSchema {
+    /// The WIT file doesn't say which commands only read, so that is as `app` has it.
+    fn schema(&self, app: &InterfaceSchema) -> InterfaceSchema {
         let mut schema = InterfaceSchema::new();
         for command in self.commands() {
-            schema = schema.command(camel_case(&command.name));
+            let name = camel_case(&command.name);
+            schema = if app.only_reads(&name) {
+                schema.read_command(name)
+            } else {
+                schema.command(name)
+            };
         }
         for field in self.fields("fields") {
             schema = schema.field(camel_case(&field.name), self.field_type(field.ty));
@@ -682,9 +688,14 @@ fn export_interface_types_for_rust() {
 
 #[test]
 fn the_host_checks_what_the_wit_files_describe() {
-    let described = Described::all().map(|it| (it.name.parse().unwrap(), it.schema()));
+    let app = interfaces::all();
+    let described: Vec<_> = Described::all()
+        .iter()
+        .zip(&app)
+        .map(|(it, (_, schema))| (it.name.parse().unwrap(), it.schema(schema)))
+        .collect();
 
-    assert_eq!(described, interfaces::all());
+    assert_eq!(described, app);
 }
 
 /// An interface with a command that takes a record and one that gives a record.

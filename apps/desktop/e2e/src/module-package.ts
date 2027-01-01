@@ -52,15 +52,17 @@ default = "Hello"
 
 /**
  * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
- * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
- * and with their description, which can't have commands because the logic has none. With
- * `isSingleton` one instance is behind all its windows. `settings` goes into the manifest as it is.
+ * control the instances of the interfaces in `controls`, and read those in `reads`. It brings those
+ * in `brings`, by their name and with their description, which can't have commands because the logic
+ * has none. With `isSingleton` one instance is behind all its windows. `settings` goes into the
+ * manifest as it is.
  */
 export const packModule = (
 	moduleId: string,
 	ui: Record<string, string>,
 	{
 		controls = [],
+		reads = [],
 		brings = {},
 		isSingleton = false,
 		settings = '',
@@ -68,6 +70,7 @@ export const packModule = (
 		version = '1.0.0'
 	}: {
 		controls?: string[];
+		reads?: string[];
 		brings?: Record<string, string>;
 		isSingleton?: boolean;
 		settings?: string;
@@ -75,13 +78,15 @@ export const packModule = (
 		version?: string;
 	} = {}
 ): Buffer => {
-	const requires = controls.map(
-		(name) => `
+	const requiring = (interfaces: string[], access: 'control' | 'read') =>
+		interfaces.map(
+			(name) => `
 [[requires]]
 interface = "${name}"
-access = "control"
+access = "${access}"
 `
-	);
+		);
+	const requires = [...requiring(controls, 'control'), ...requiring(reads, 'read')];
 	const manifest = `id = "${moduleId}"
 name = "${name}"
 version = "${version}"

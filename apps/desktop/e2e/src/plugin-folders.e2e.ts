@@ -5,7 +5,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { dialogsArePlaced } from './dialogs.ts';
-import { COMPILE_TIMEOUT_MS } from './load-module.ts';
+import { COMPILE_TIMEOUT_MS, loadPackage } from './load-module.ts';
 import { moduleScript, packModule } from './module-package.ts';
 import { taggedSilentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -13,6 +13,7 @@ import { waitUntil } from './wait.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 const SONG_SECONDS = 1;
 const MODULE = 'com.example.folders';
+const READER = 'com.example.reader';
 const LIBRARY = '[data-window-id="library-a"]';
 const TREE = `${LIBRARY} nav[aria-label="Folders"]`;
 const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;
@@ -87,6 +88,27 @@ describe('a plugin that reads and changes the folders of the library', () => {
 			return rows.length === titles.length && rows.every((row, i) => row.startsWith(titles[i]));
 		});
 
+	/** Loads the plugin of `folders.ts`, and opens its window next to the Library. */
+	const openBeside = async (moduleId: string, windowId: string, packed: Buffer) => {
+		await loadPackage(app, moduleId, packed);
+		const instances = [
+			moduleWindow('library-a', 'streamline.library', 16, 1),
+			moduleWindow(windowId, moduleId, 450, 2)
+		];
+		await inApp('layout_save', {
+			layout: { id: 'e2e', name: 'E2E', isActive: true, createdAt: 0, updatedAt: 0, instances }
+		});
+		await app.ui.reload();
+		await run(
+			`window.shown = null;
+			window.addEventListener('message', ({ data }) => {
+				if (data?.shown) window.shown = data.shown;
+			});
+			return null;`
+		);
+		await waitUntil('the plugin', () => run('return window.shown;'), COMPILE_TIMEOUT_MS);
+	};
+
 	/** Clicks the middle of a button in the Library window, by its text or its label. */
 	const click = async (name: string) => {
 		await dialogsArePlaced(app.ui);
@@ -119,9 +141,6 @@ describe('a plugin that reads and changes the folders of the library', () => {
 				const title = path.basename(file, '.wav');
 				await writeFile(file, taggedSilentWav(SONG_SECONDS, title, 'The Artist'));
 			}
-			const packageFile = path.join(dataDir, 'folders.slplugin');
-			const ui = { 'index.js': moduleScript('folders') };
-			await writeFile(packageFile, packModule(MODULE, ui, { controls: ['streamline:library@1'] }));
 			app = await startApp({
 				dataDir,
 				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
@@ -131,23 +150,9 @@ describe('a plugin that reads and changes the folders of the library', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
-			await app.inspect.call('load_module', { path: packageFile });
-			const instances = [
-				moduleWindow('library-a', 'streamline.library', 16, 1),
-				moduleWindow('folders-1', MODULE, 450, 2)
-			];
-			await inApp('layout_save', {
-				layout: { id: 'e2e', name: 'E2E', isActive: true, createdAt: 0, updatedAt: 0, instances }
-			});
-			await app.ui.reload();
-			await run(
-				`window.shown = null;
-				window.addEventListener('message', ({ data }) => {
-					if (data?.shown) window.shown = data.shown;
-				});
-				return null;`
-			);
-			await waitUntil('the plugin', () => run('return window.shown;'), COMPILE_TIMEOUT_MS);
+			const ui = { 'index.js': moduleScript('folders') };
+			const packed = packModule(MODULE, ui, { controls: ['streamline:library@1'] });
+			await openBeside(MODULE, 'folders-1', packed);
 			await plugin('addFiles', { request: { paths, folderId: 'all-media' } });
 			songIds = await waitUntil('the songs', async () => {
 				const songs = paths.map((file) => ({ path: file }));
@@ -285,5 +290,26 @@ describe('a plugin that reads and changes the folders of the library', () => {
 		await waitUntil('all songs', async () => (await texts(SONGS)).length === songIds.length);
 		const query = { folderId: intro, offset: 0 };
 		assert.deepEqual(await plugin('readList', { query }), { refused: 'folderGone' });
+	});
+
+	it('lets a plugin that may only read the library see the songs, and change nothing', async () => {
+		const ui = { 'index.js': moduleScript('folders') };
+		const packed = packModule(READER, ui, { reads: ['streamline:library@1'] });
+		await openBeside(READER, 'reader-1', packed);
+		// Its page reads the songs of each folder with `readList`.
+		await waitForPlugin('Traffic: one, three');
+
+		const query = { folderId: 'all-media', text: 'thr', offset: 0 };
+		const page = await plugin<{ entries: { song: { title: string } }[] }>('readList', { query });
+		const titles = page.entries.map(({ song }) => song.title);
+		assert.deepEqual(titles, ['three']);
+		const songs = [{ id: songIds[1] }];
+		const [found] = await plugin<{ title: string }[]>('findSongs', { songs });
+		assert.equal(found.title, 'two');
+
+		const denied = { refused: 'denied' };
+		assert.deepEqual(await plugin('createFolder', { name: 'Not this one' }), denied);
+		assert.deepEqual(await plugin('removeSongs', { songs: songIds }), denied);
+		await waitForTree('Traffic');
 	});
 });

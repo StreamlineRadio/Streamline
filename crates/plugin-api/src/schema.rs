@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InterfaceSchema {
     commands: BTreeSet<String>,
+    /// Those of `commands` that change nothing.
+    read_commands: BTreeSet<String>,
     fields: BTreeMap<String, Field>,
     events: BTreeSet<String>,
 }
@@ -35,9 +37,17 @@ impl InterfaceSchema {
         Self::default()
     }
 
+    /// A command that takes `control` over the interface.
     pub fn command(mut self, name: impl Into<String>) -> Self {
         self.commands.insert(name.into());
         self
+    }
+
+    /// A command that changes nothing, so `read` is enough for it.
+    pub fn read_command(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.read_commands.insert(name.clone());
+        self.command(name)
     }
 
     pub fn field(self, name: impl Into<String>, field_type: FieldType) -> Self {
@@ -64,6 +74,11 @@ impl InterfaceSchema {
 
     pub fn has_command(&self, name: &str) -> bool {
         self.commands.contains(name)
+    }
+
+    /// Whether the command changes nothing.
+    pub fn only_reads(&self, name: &str) -> bool {
+        self.read_commands.contains(name)
     }
 
     pub fn field_named(&self, name: &str) -> Option<Field> {

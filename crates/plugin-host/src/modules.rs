@@ -74,8 +74,8 @@ pub(crate) struct Contract {
     /// Of an interface that comes with a plugin, which may not be there now.
     reads: HashSet<String>,
     controls: HashSet<String>,
-    /// Those of `controls`, by the interface as the logic of the module names it.
-    in_wit: HashMap<InterfaceId, String>,
+    /// Those of which its logic may send commands, by the interface as the logic names it.
+    clients: HashMap<InterfaceId, String>,
 }
 
 pub(crate) struct Running {
@@ -265,6 +265,14 @@ impl Modules {
                 .filter(move |requirement| requirement.access.includes(access))
                 .map(|requirement| &requirement.interface)
         };
+        // Only an interface of the app can have commands that `read` is enough for.
+        let has_commands_to_read = |interface: &InterfaceId| {
+            let schema = self.interfaces.get(interface);
+            schema.is_some_and(|schema| schema.commands().any(|it| schema.only_reads(it)))
+        };
+        let clients = manifest.requires.iter().filter(|requirement| {
+            requirement.access == Access::Control || has_commands_to_read(&requirement.interface)
+        });
         Contract {
             module_id: manifest.id.to_string(),
             name: manifest.name.by_language().clone(),
@@ -272,8 +280,8 @@ impl Modules {
             implements: names(manifest.implements.iter().filter(known)),
             reads: names(required(Access::Read).filter(known)),
             controls: names(required(Access::Control)),
-            in_wit: required(Access::Control)
-                .map(|interface| (interface.in_wit(), interface.to_string()))
+            clients: clients
+                .map(|it| (it.interface.in_wit(), it.interface.to_string()))
                 .collect(),
         }
     }
@@ -421,6 +429,14 @@ impl Interface<'_> {
         }
     }
 
+    /// Whether the command changes nothing. A plugin can't say that of one of its own.
+    pub(crate) fn only_reads(&self, command: &str) -> bool {
+        match self {
+            Interface::OfTheApp(schema) => schema.only_reads(command),
+            Interface::OfAPlugin(_) => false,
+        }
+    }
+
     /// The store checks the names of the fields and the events, and the types of the app.
     pub(crate) fn check_field(&self, field: &str, value: &Value) -> Result<(), PayloadError> {
         match self {
@@ -473,14 +489,15 @@ impl Contract {
         self.reads.contains(interface)
     }
 
-    /// Whether it may send others the commands of this interface.
-    pub(crate) fn controls(&self, interface: &str) -> bool {
-        self.controls.contains(interface)
+    /// Whether it may send others this command of the interface, which is `known`.
+    pub(crate) fn may_send(&self, interface: &str, known: &Interface<'_>, command: &str) -> bool {
+        self.controls.contains(interface) || (self.reads(interface) && known.only_reads(command))
     }
 
-    /// The same for an interface as the logic of the module names it, with its real name.
-    pub(crate) fn controlled_in_wit(&self, interface: &InterfaceId) -> Option<&str> {
-        self.in_wit.get(interface).map(String::as_str)
+    /// The real name of an interface of which its logic may send commands, from the one that the
+    /// logic has for it.
+    pub(crate) fn client_in_wit(&self, interface: &InterfaceId) -> Option<&str> {
+        self.clients.get(interface).map(String::as_str)
     }
 
     /// Whether the instance `own_id`, which has this contract, may read what `instance_id` shows.

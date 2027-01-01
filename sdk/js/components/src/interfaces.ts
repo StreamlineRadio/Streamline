@@ -161,6 +161,9 @@ export interface NowPlayingSourceSong {
  * The songs of the user, in lists. There is one library, and it always runs. The id of its instance
  * is `library`. Its state and events are in `docs/plugins/interfaces.md`.
  *
+ * `readList` and `findSongs` change nothing, so `read` in the manifest is enough for them. Every
+ * other command needs `control`, and is `denied` without it.
+ *
  * A module can have 16 reads and 16 changes waiting. Any more are `busy`, and so is a change while
  * the database has no room. The changes of a module are done in the order in which it sends them.
  * The reads too, but they don't wait for its changes. Changes and adds that wait are dropped when

@@ -115,7 +115,7 @@ let page = library::read_list(library::INSTANCE, &query)?;
 let jingles = library::create_folder(library::INSTANCE, "Jingles", None)?;
 ```
 
-The manifest needs `access = "control"` for that. A plugin only asks for the interfaces whose functions it uses, so the rest of the SDK doesn't have to be in your manifest.
+The manifest needs `access = "control"` for that. `library::read_list` and `library::find_songs` change nothing, so `access = "read"` is enough for them. A plugin only asks for the interfaces whose functions it uses, so the rest of the SDK doesn't have to be in your manifest.
 
 ## Commands and state of your own
 
@@ -273,7 +273,7 @@ A command gives a `CallError`:
 | `Unavailable`    | The instance isn't there, or it was stopped.                                            |
 | `Busy`           | Too many calls wait for it. Try again later.                                            |
 | `Circular`       | The other instance waits for yours.                                                     |
-| `Denied`         | Your manifest doesn't have `control` over the interface.                                |
+| `Denied`         | Your manifest doesn't give the access that the command needs.                           |
 | `Unsupported`    | This version of the app, or of the other plugin, doesn't have the command.              |
 | `TooLarge`       | The arguments or the result are over 1 MiB.                                             |
 | `Failed(reason)` | The other side refused. The reasons of the app are in [interfaces.md](./interfaces.md). |

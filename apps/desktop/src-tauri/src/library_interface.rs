@@ -711,7 +711,9 @@ mod tests {
     use streamline_db::{Error, Writer, folder_entries, pending_imports, song_id};
     use streamline_library::{LIBRARY_INTERFACE, ReadGate, SortDirection, SortField};
     use streamline_plugin_api::{InterfaceSchema, Manifest};
-    use streamline_plugin_host::{Limits, LoadError, ModuleRuntime, test_hooks};
+    use streamline_plugin_host::{
+        CompileCache, CompileProgram, Limits, LoadError, ModuleRuntime, test_hooks,
+    };
     use streamline_sdk::{library, state};
     use streamline_test_module::{BACKGROUND_WASM, LIBRARIAN_WASM};
     use tempfile::TempDir;
@@ -725,6 +727,9 @@ mod tests {
     /// The instances of two plugins of different makers.
     const PLUGIN: &str = "librarian-1";
     const OTHER_PLUGIN: &str = "other-1";
+    /// The commands that `read` is enough for. Every other one of the library, also one that comes
+    /// later, needs `control`.
+    const ONLY_READS: [&str; 2] = ["readList", "findSongs"];
 
     /// The library with the decks, in a folder of its own, and two plugins that require it.
     struct Shop {
@@ -829,12 +834,24 @@ mod tests {
         }
 
         fn start_plugin(&self, module_id: &str, instance_id: &str) {
-            let requires = "implements = [\"test:librarian@1\"]
+            self.start_librarian(module_id, instance_id, "control")
+                .unwrap();
+        }
+
+        /// A plugin with logic that has every command of the library in it.
+        fn start_librarian(
+            &self,
+            module_id: &str,
+            instance_id: &str,
+            access: &str,
+        ) -> Result<(), LoadError> {
+            let requires = format!(
+                "implements = [\"{LIBRARIAN}\"]
                 [[requires]]
                 interface = \"streamline:library@1\"
-                access = \"control\"";
-            self.try_to_start(module_id, instance_id, LIBRARIAN_WASM, requires)
-                .unwrap();
+                access = \"{access}\""
+            );
+            self.try_to_start(module_id, instance_id, LIBRARIAN_WASM, &requires)
         }
 
         /// `requires` is what the manifest says of interfaces.
@@ -871,9 +888,18 @@ mod tests {
 
         /// Has the logic of the plugin do something.
         fn logic(&self, command: &str, payload: Value) -> Result<Value, CommandError> {
+            self.logic_of(PLUGIN, command, payload)
+        }
+
+        fn logic_of(
+            &self,
+            plugin: &str,
+            command: &str,
+            payload: Value,
+        ) -> Result<Value, CommandError> {
             let sent = self
                 .modules
-                .send(PLUGIN, PLUGIN, LIBRARIAN, command, &payload);
+                .send(plugin, plugin, LIBRARIAN, command, &payload);
             self.within_time(sent)
         }
 
@@ -1954,6 +1980,30 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_that_may_only_read_reads_searches_and_looks_up_songs() {
+        let shop = Shop::new();
+        let song_ids = shop.seed(["Blue Moon", "Moon River"].map(str::to_owned));
+        shop.start_librarian("com.example.reader", "reader", "read")
+            .unwrap();
+        let ask = |command: &str, payload: Value| {
+            let from_window = shop.within_time(shop.send("reader", command, &payload));
+            assert_eq!(shop.logic_of("reader", command, payload), from_window);
+            from_window.unwrap()
+        };
+
+        let page = json!({"folderId": ALL_MEDIA, "offset": 1, "limit": 1});
+        let second = ask("readList", json!({"query": page}));
+        assert_eq!(titles(&second), ["Moon River"]);
+        assert_eq!(second["total"], 2);
+        let search = ask("readList", query(ALL_MEDIA, "blue", 0));
+        assert_eq!(titles(&search), ["Blue Moon"]);
+        let songs = json!({"songs": [{"id": song_ids[1]}, {"id": "none"}]});
+        let found = ask("findSongs", songs);
+        assert_eq!(found[0]["title"], "Moon River");
+        assert_eq!(found[1], Value::Null);
+    }
+
+    #[test]
     fn a_plugin_without_control_changes_nothing() {
         let shop = Shop::new();
         let song_ids = shop.seed(["Kept".to_owned()]);
@@ -1995,28 +2045,60 @@ mod tests {
         ];
         let all: Vec<_> = commands.iter().map(|(command, _)| *command).collect();
         assert!(interfaces::library().commands().all(|it| all.contains(&it)));
-        let read = "[[requires]]
-            interface = \"streamline:library@1\"
-            access = \"read\"";
         let before = shop.state();
 
-        for (plugin, requires) in [("reader", read), ("stranger", "")] {
-            let module_id = format!("com.example.{plugin}");
-            shop.try_to_start(&module_id, plugin, BACKGROUND_WASM, requires)
-                .unwrap();
-            for (command, payload) in &commands {
-                let refused = shop.within_time(shop.send(plugin, command, payload));
-                assert_eq!(refused, Err(CommandError::Denied), "{command}");
+        shop.start_librarian("com.example.reader", "reader", "read")
+            .unwrap();
+        shop.try_to_start("com.example.stranger", "stranger", BACKGROUND_WASM, "")
+            .unwrap();
+        for (command, payload) in &commands {
+            let refused = shop.within_time(shop.send("stranger", command, payload));
+            assert_eq!(refused, Err(CommandError::Denied), "{command}");
+            if !ONLY_READS.contains(command) {
+                let refused = shop.within_time(shop.send("reader", command, payload));
+                assert_eq!(refused, Err(CommandError::Denied), "{command} of a window");
+                let refused = shop.logic_of("reader", command, payload.clone());
+                assert_eq!(refused, Err(CommandError::Denied), "{command} of logic");
             }
-            // Logic that has one of the commands in it doesn't even start.
-            let refused = shop.try_to_start("com.example.sly", "sly", LIBRARIAN_WASM, requires);
-            let Err(LoadError::Unsatisfied(problem)) = refused else {
-                panic!("it is loaded");
-            };
-            assert!(problem.contains("doesn't require control"), "{problem}");
         }
+        // Without the requirement, logic that has one of the commands in it doesn't even start.
+        let refused = shop.try_to_start("com.example.sly", "sly", LIBRARIAN_WASM, "");
+        let Err(LoadError::Unsatisfied(problem)) = refused else {
+            panic!("it is loaded");
+        };
+        assert!(problem.contains("doesn't require control"), "{problem}");
 
         assert_eq!(shop.state(), before);
+    }
+
+    /// The code that is kept for a plugin says nothing about what it may do: that is decided again
+    /// at every load, also for a plugin that was built before.
+    #[test]
+    fn a_plugin_from_the_cache_of_compiled_ones_may_do_what_its_manifest_says() {
+        let mut shop = Shop::new();
+        let song_ids = shop.seed(["Kept".to_owned()]);
+        let cache = shop.dir.path().join("compiled");
+        let with_cache = |program| {
+            let cache = Some(Arc::new(CompileCache::new(&cache)));
+            ModuleRuntime::start(Limits::default(), program, cache)
+        };
+        shop.module_runtime = with_cache(test_hooks::compile_program());
+        shop.start_librarian("com.example.kept", "first", "control")
+            .unwrap();
+        // Only the cache can have the code now.
+        shop.module_runtime = with_cache(CompileProgram::app_at("/no/such/program"));
+
+        for access in ["read", "control"] {
+            shop.start_librarian("com.example.kept", access, access)
+                .unwrap();
+            let songs = json!({"songs": [{"id": song_ids[0]}]});
+            let found = shop.logic_of(access, "findSongs", songs).unwrap();
+            assert_eq!(found[0]["title"], "Kept");
+        }
+        let folder = json!({"name": "New"});
+        let refused = shop.logic_of("read", "createFolder", folder.clone());
+        assert_eq!(refused, Err(CommandError::Denied));
+        shop.logic_of("control", "createFolder", folder).unwrap();
     }
 
     /// A delete that runs, with its file gone and the song still in the library because the writer

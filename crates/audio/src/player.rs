@@ -671,6 +671,7 @@ mod tests {
     };
     use crate::xruns::XrunCounters;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use streamline_media::{Deck, DeckEvent, DeckFeed, ReadGate, SeekMode};
 
@@ -934,7 +935,11 @@ mod tests {
     fn buffering(directory: &Path) -> (Deck, PlayerHandle, Graph, Arc<AtomicBool>) {
         let stalled = Arc::new(AtomicBool::new(false));
         let stalls = Arc::clone(&stalled);
+        let (at_the_stall, reached_the_stall) = mpsc::channel();
         let clock = move || {
+            if stalls.load(Ordering::Relaxed) {
+                let _ = at_the_stall.send(());
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             while stalls.load(Ordering::Relaxed) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
@@ -948,9 +953,13 @@ mod tests {
         deck.load(ramp_song(directory, 30 * 48_000));
         render_until_loaded(&deck, &mut graph);
 
-        // A deck looks at its clock before it does anything for a load.
+        // A deck looks at its clock before it does anything for a load. Until then it can still
+        // queue the read that it was at.
         stalled.store(true, Ordering::Relaxed);
         deck.load(directory.join("missing.wav"));
+        reached_the_stall
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
         player.play();
         let mut blocks = 0;
         while player.underruns() < 2 {

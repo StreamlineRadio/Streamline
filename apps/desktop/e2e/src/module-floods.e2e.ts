@@ -561,7 +561,8 @@ describe(
 		});
 
 		// WebKit goes on to lose every script of the app then, though nothing computes any more. In
-		// the main window the clock of the status bar ends that.
+		// the main window the clock of the status bar ends that. Here the app opens the page again,
+		// unless something in the page still runs, such as the drawing of its new window.
 		it('is stopped the same way after one loop in a window where nothing else happens', async () => {
 			await rig.markThePage();
 			await rig.app.inspect.call('pop_out_module', {
@@ -575,7 +576,7 @@ describe(
 			await rig.flood('main', 'a loop, and nothing after it');
 			await rig.stops('flooding-1', 'hung');
 
-			assert.equal(await comesBack(rig, 'main'), HUNG);
+			assert.equal(await rig.messageIn('main'), HUNG);
 			rig.workIn('main');
 			assert.equal(await rig.isTheSamePage(), true);
 			await rig.isAlive(CALM_WINDOW);

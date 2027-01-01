@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use streamline_stream::{IcecastClient, IcecastConfig, StreamError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
@@ -352,16 +352,18 @@ async fn a_closed_port_refuses_at_once_and_not_after_a_timeout() {
     );
 }
 
-/// A port that was only bound and dropped turns up again within a few thousand binds to port 0, so
-/// with this many the test fails every time the port is not held.
+/// Whoever asks the system for any port gets one that is not taken.
 #[tokio::test]
 async fn a_closed_port_is_never_given_to_a_server_that_starts_meanwhile() {
     let closed_port = ClosedPort::new().await;
+    let server = TcpSocket::new_v4().unwrap();
 
-    for _ in 0..50_000 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        assert_ne!(listener.local_addr().unwrap().port(), closed_port.port);
-    }
+    let bound = server.bind(([127, 0, 0, 1], closed_port.port).into());
+
+    assert_eq!(
+        bound.err().map(|err| err.kind()),
+        Some(ErrorKind::AddrInUse)
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -618,15 +618,22 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        /// The window once it shows this step of this file.
+        /// The window once it shows this step of this file. That can take as long as the app gives
+        /// a plugin to compile, which it does at the lowest priority.
         pub fn until(&self, file: &str, step: &str) -> Value {
-            let deadline = Instant::now() + WAIT;
+            let compiling = streamline_plugin_host::CompileLimits::default().time;
+            let deadline = Instant::now() + compiling + WAIT;
             loop {
                 let shown = self.field(INTERFACE);
-                if shown["file"] == file && shown["step"]["kind"] == step {
+                let kind = &shown["step"]["kind"];
+                if shown["file"] == file && kind == step {
                     return shown;
                 }
-                assert!(Instant::now() < deadline, "{shown} is not {step} of {file}");
+                let is_busy = shown["file"] != file || kind == "checking" || kind == "installing";
+                assert!(
+                    is_busy && Instant::now() < deadline,
+                    "{shown} is not {step} of {file}"
+                );
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -647,6 +654,7 @@ pub(crate) mod tests {
                 if shown["step"]["isStarting"] == false {
                     return shown;
                 }
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }

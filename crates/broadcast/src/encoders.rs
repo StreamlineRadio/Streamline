@@ -1621,10 +1621,19 @@ mod tests {
         assert_eq!(host.next_source().read(2), [0xFF, 0xF1]);
     }
 
-    /// The program would start again 4 seconds after that.
-    fn wait_for_the_fourth_crash(ffmpeg: &Fake) {
-        wait_until("4 tries", || ffmpeg.starts().len() == 4);
+    /// Gives a moment before the next try, which comes 4 seconds after that crash.
+    fn wait_for_the_fourth_crash(ffmpeg: &Fake) -> Instant {
+        let mut before_the_crash = Instant::now();
+        wait_until("4 tries", || {
+            let now = Instant::now();
+            let has_started = ffmpeg.starts().len() == 4;
+            if !has_started {
+                before_the_crash = now;
+            }
+            has_started
+        });
         wait_until("the crash", || !ffmpeg.starts()[3].is_running());
+        before_the_crash + Duration::from_secs(4)
     }
 
     #[test]
@@ -1639,9 +1648,8 @@ mod tests {
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
         host.store_password(host.port, "hackme");
         host.start(aac(host.port)).unwrap();
-        wait_for_the_fourth_crash(&ffmpeg);
+        let next_try = wait_for_the_fourth_crash(&ffmpeg);
 
-        let restarting = Instant::now();
         host.start(StreamConfig {
             bitrate_kbps: 96,
             ..aac(host.port)
@@ -1651,35 +1659,34 @@ mod tests {
             status(&host.store, "main")["state"] == "live"
                 && status(&host.store, "main")["bytes"].as_u64() > Some(0)
         });
-        assert!(restarting.elapsed() < Duration::from_secs(3));
+        assert!(Instant::now() < next_try);
         assert!(ffmpeg.starts()[4].arguments.contains("-b:a 96k"));
     }
 
     #[test]
     fn a_stop_and_a_quit_do_not_wait_for_the_next_try_of_the_aac_program() {
-        let crashing = || {
-            let ffmpeg = Fake::new(&["crash-after 0"]);
-            let host = host_with_aac(AacProgram::at(ffmpeg.path()));
-            host.store_password(host.port, "hackme");
-            host.start(aac(host.port)).unwrap();
-            (ffmpeg, host)
-        };
-        let (stopped, quit) = (crashing(), crashing());
-        for (what, (ffmpeg, host)) in [("a stop", &stopped), ("a quit", &quit)] {
-            wait_for_the_fourth_crash(ffmpeg);
-            let stopping = Instant::now();
-            if what == "a stop" {
-                host.encoders.stop("main");
-            } else {
-                host.encoders.stop_all();
+        thread::scope(|scope| {
+            for what in ["a stop", "a quit"] {
+                scope.spawn(move || {
+                    let ffmpeg = Fake::new(&["crash-after 0"]);
+                    let host = host_with_aac(AacProgram::at(ffmpeg.path()));
+                    host.store_password(host.port, "hackme");
+                    host.start(aac(host.port)).unwrap();
+                    let next_try = wait_for_the_fourth_crash(&ffmpeg);
+
+                    if what == "a stop" {
+                        host.encoders.stop("main");
+                    } else {
+                        host.encoders.stop_all();
+                    }
+
+                    assert!(Instant::now() < next_try, "{what}");
+                    assert_eq!(status(&host.store, "main")["state"], "stopped", "{what}");
+                    thread::sleep(Duration::from_secs(4));
+                    assert_eq!(ffmpeg.starts().len(), 4, "{what}");
+                });
             }
-            assert!(stopping.elapsed() < Duration::from_secs(1), "{what}");
-            assert_eq!(status(&host.store, "main")["state"], "stopped", "{what}");
-        }
-        thread::sleep(Duration::from_secs(4));
-        for (ffmpeg, _) in [stopped, quit] {
-            assert_eq!(ffmpeg.starts().len(), 4);
-        }
+        });
     }
 
     #[test]

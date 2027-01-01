@@ -260,9 +260,16 @@ pub(crate) mod tests {
     /// Less than it takes to compile the slow component.
     const SOON: Duration = Duration::from_secs(20);
 
+    /// A process with this mark never has an answer.
+    pub(crate) const NEVER_READY: &str = "--never-ready";
+
     /// Compiles in a process of its own, for the tests of this crate that load a module.
     #[test]
     fn compiles_for_the_other_tests() {
+        if env::args().any(|argument| argument.ends_with(NEVER_READY)) {
+            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+            std::process::exit(1);
+        }
         test_hooks::compile_if_asked();
     }
 

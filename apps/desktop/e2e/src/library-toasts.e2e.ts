@@ -15,7 +15,8 @@ import { KEYS } from './webdriver.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 const ALL_MEDIA = 'all-media';
-const SONG_SECONDS = 30;
+/** The deck plays one of the songs through all the tests: only a deck that plays refuses a song. */
+const SONG_SECONDS = 300;
 const STALL_MS = 20_000;
 const LIBRARY = '[data-window-id="library-a"]';
 const SONGS = `${LIBRARY} ul[aria-label="Songs"] li`;

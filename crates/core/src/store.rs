@@ -270,6 +270,13 @@ impl Store {
         Ok(())
     }
 
+    /// Publishes all that one instance has as that of another.
+    pub fn copy(&self, from: &str, to: &str, interface: &str) -> Result<(), PublishError> {
+        let key = (from.to_owned(), interface.to_owned());
+        let state = self.lock().entries.get(&key).cloned();
+        self.publish(to, interface, state.unwrap_or_default())
+    }
+
     /// Goes to the subscribers connected right now, once. Snapshots never hold events.
     pub fn emit(
         &self,
@@ -987,6 +994,29 @@ mod tests {
             .map(|update| (update.messages.len(), update.live.len()))
             .collect();
         assert_eq!(counts, [(1, 0), (0, 1)], "{taken:?}");
+    }
+
+    #[test]
+    fn a_copy_has_all_that_the_other_instance_has_also_the_live_values() {
+        let store = deck_store();
+        let state = changes(json!({"volume": 0.5, "isPlaying": true, "position": 12.5}));
+        store.publish("deck-a", DECK, state.clone()).unwrap();
+        let subscription = store.subscribe(QUEUE_CAPACITY);
+        let mut mirror = StoreMirror::default();
+
+        store.copy("deck-a", "deck-b", DECK).unwrap();
+        store.remove("deck-a", DECK);
+
+        let live = next_live(&subscription);
+        let messages = drain(&store.subscribe(QUEUE_CAPACITY));
+        mirror.apply(&messages[0]).unwrap();
+        assert_eq!(mirror.state("deck-b", DECK), Some(&state));
+        assert_eq!(mirror.state("deck-a", DECK), None);
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            (live[0].instance.as_str(), &live[0].value),
+            ("deck-b", &json!(12.5))
+        );
     }
 
     #[test]

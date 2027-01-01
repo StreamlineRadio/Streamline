@@ -268,32 +268,10 @@ impl Layout {
     /// Fills in what the app decides of a layout: the letters of the decks, and the connections
     /// that the user didn't make by hand. Gives the ports of those. A second time changes nothing.
     fn settle(&mut self, around: &Surroundings) -> Vec<AutomaticPort> {
-        self.letter_decks();
+        letter_decks(&mut self.instances);
         let (plugins, encoder_inputs) = (&around.plugins, &around.encoder_inputs);
         self.routing
             .settle(&self.instances, plugins, encoder_inputs)
-    }
-
-    /// Gives every Deck window without a title the first letter that no other Deck window of the
-    /// layout has as its title, in the order of the layout.
-    fn letter_decks(&mut self) {
-        let is_deck = |instance: &ModuleInstance| instance.module_id == DECK_MODULE_ID;
-        let deck_titles: HashSet<String> = self
-            .instances
-            .iter()
-            .filter(|instance| is_deck(instance))
-            .map(|deck| deck.title.clone())
-            .collect();
-        let mut free_letters = (1..)
-            .map(deck_letter)
-            .filter(|letter| !deck_titles.contains(letter));
-        for deck in self
-            .instances
-            .iter_mut()
-            .filter(|instance| is_deck(instance) && instance.title.is_empty())
-        {
-            deck.title = free_letters.next().expect("the letters never run out");
-        }
     }
 
     fn instance_mut(&mut self, instance_id: &str) -> Option<&mut ModuleInstance> {
@@ -537,17 +515,28 @@ impl Layouts {
 
     /// The settings of every window of a module, in all layouts, also what isn't saved yet.
     pub fn settings_of(&self, module_id: &str) -> Result<Vec<String>, LayoutError> {
+        let windows = self.windows_of(module_id)?.into_iter();
+        Ok(windows.map(|(_, window)| window.settings_json).collect())
+    }
+
+    /// Every window of a module with the id of its layout, in all layouts, also what isn't saved yet.
+    /// Those of one layout come after each other, in its order.
+    pub fn windows_of(
+        &self,
+        module_id: &str,
+    ) -> Result<Vec<(String, ModuleInstance)>, LayoutError> {
         // Before the ones in memory: a layout that is saved right now is in one of the two.
         let stored =
-            streamline_db::module_instances::settings_of(&lock(&self.inner.db_reader), module_id)?;
+            streamline_db::module_instances::of_module(&lock(&self.inner.db_reader), module_id)?;
         let state = lock(&self.inner.state);
-        let in_memory = state.layouts.values().flat_map(|it| &it.layout.instances);
-        let in_memory = in_memory.filter(|instance| instance.module_id == module_id);
-        let mut settings: Vec<_> = in_memory.map(|it| it.settings_json.clone()).collect();
+        let in_memory = state.layouts.iter().flat_map(|(layout_id, it)| {
+            let windows = it.layout.instances.iter();
+            windows.map(|window| (layout_id.clone(), window.clone()))
+        });
+        let in_memory = in_memory.filter(|(_, window)| window.module_id == module_id);
         let others = stored.into_iter();
         let others = others.filter(|(layout_id, _)| !state.layouts.contains_key(layout_id));
-        settings.extend(others.map(|(_, settings_json)| settings_json));
-        Ok(settings)
+        Ok(in_memory.chain(others).collect())
     }
 
     /// The active layout, with the ports that the app connects in it.
@@ -746,7 +735,7 @@ impl Layouts {
     pub fn rename_instance(&self, instance_id: &str, title: &str) -> Option<String> {
         self.change(&mut lock(&self.inner.state), |layout| {
             layout.instance_mut(instance_id)?.title = clean_title(title);
-            layout.letter_decks();
+            letter_decks(&mut layout.instances);
             Some(layout.instance_mut(instance_id)?.title.clone())
         })
     }
@@ -958,6 +947,23 @@ fn clean_title(title: &str) -> String {
         })
         .collect();
     cut.trim_end().to_owned()
+}
+
+/// Gives every Deck window without a title the first letter that no other Deck window among these
+/// windows of a layout has as its title, in their order. A save does that too.
+pub fn letter_decks(instances: &mut [ModuleInstance]) {
+    let is_deck = |instance: &ModuleInstance| instance.module_id == DECK_MODULE_ID;
+    let decks = instances.iter().filter(|instance| is_deck(instance));
+    let deck_titles: HashSet<String> = decks.map(|deck| deck.title.clone()).collect();
+    let mut free_letters = (1..)
+        .map(deck_letter)
+        .filter(|letter| !deck_titles.contains(letter));
+    for deck in instances
+        .iter_mut()
+        .filter(|instance| is_deck(instance) && instance.title.is_empty())
+    {
+        deck.title = free_letters.next().expect("the letters never run out");
+    }
 }
 
 /// The title of the `number`th Deck window of a layout that has no titles: A to Z, then AA, AB and
@@ -3352,6 +3358,12 @@ mod tests {
 
         let settings = layouts.settings_of(DECK_MODULE_ID).unwrap();
         assert_eq!(settings, [r#"{"gain":1}"#, "{}"]);
+        let windows = layouts.windows_of(DECK_MODULE_ID).unwrap();
+        let ids = windows
+            .iter()
+            .map(|(layout_id, window)| [layout_id, &window.id]);
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(ids, [["main", "main-deck"], ["other", "other-deck"]]);
         assert!(layouts.settings_of(MIXER).unwrap().is_empty());
     }
 

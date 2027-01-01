@@ -23,6 +23,25 @@ import {
 	type WindowSetting
 } from './window-settings';
 
+/** How long the windows of another layout may wait until they are ready. */
+const READY_WITHIN_MS = 1_000;
+
+/** Waits until `condition`, which reads state, is true, or until the time is over. */
+async function waitUntil(condition: () => boolean, timeoutMs: number) {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let stop: (() => void) | undefined;
+	await new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs);
+		stop = $effect.root(() => {
+			$effect(() => {
+				if (condition()) resolve();
+			});
+		});
+	});
+	clearTimeout(timer);
+	stop?.();
+}
+
 export class WindowModel {
 	windows = $state<ModuleInstance[]>([]);
 	/** All layouts, in the order in which they were made. */
@@ -35,6 +54,7 @@ export class WindowModel {
 	// the snapped position instead would never let the window go again.
 	#pointer?: { instanceId: string; rect: Rect };
 	#isShown: (moduleWindow: ModuleInstance) => boolean;
+	#isReady: (moduleWindow: ModuleInstance) => boolean;
 	/** What the next window to add waits for: the layout that loads, and the window before it. */
 	#arriving: Promise<unknown> = Promise.resolve();
 	#settingsSaves = new SvelteMap<string, SettingsSaves>();
@@ -57,8 +77,13 @@ export class WindowModel {
 		)?.id
 	);
 
-	constructor(isShown: (moduleWindow: ModuleInstance) => boolean = () => true) {
+	/** `isReady` says whether all is there that a window shows in its first frame. */
+	constructor(
+		isShown: (moduleWindow: ModuleInstance) => boolean = () => true,
+		isReady: (moduleWindow: ModuleInstance) => boolean = () => true
+	) {
 		this.#isShown = isShown;
+		this.#isReady = isReady;
 	}
 
 	load() {
@@ -66,8 +91,8 @@ export class WindowModel {
 	}
 
 	/**
-	 * Shows the windows of another layout once it has taken over. The ones there are stay until what
-	 * plays has faded out, and for good when the user says no.
+	 * Shows the windows of another layout once it has taken over and they are ready. The ones there are
+	 * stay until then, and for good when the user says no.
 	 */
 	switchLayout(layoutId: string) {
 		return this.#inTurn(async () => {
@@ -76,7 +101,12 @@ export class WindowModel {
 				// Either one can be open now.
 				return true;
 			});
-			if (switched) await this.#load();
+			if (!switched) return;
+			await this.#load((windows) => {
+				const areReady = () =>
+					windows.every((candidate) => !this.#isShown(candidate) || this.#isReady(candidate));
+				return waitUntil(areReady, READY_WITHIN_MS);
+			});
 		});
 	}
 
@@ -138,7 +168,7 @@ export class WindowModel {
 	}
 
 	// The windows wait for the defaults, so none shows a standard value that then changes.
-	async #load() {
+	async #load(untilReady?: (windows: ModuleInstance[]) => Promise<void>) {
 		const [layout, layouts, defaults] = await Promise.all([
 			commands.layoutActive(),
 			commands.layoutList().catch((err) => {
@@ -150,11 +180,13 @@ export class WindowModel {
 				return {};
 			})
 		]);
+		const windows = layout?.instances ?? [];
+		await untilReady?.(windows);
 		// The window that is dragged goes away, and nothing else ends that then.
 		if (this.#pointer) this.endGesture(this.#pointer.instanceId);
 		this.windowDefaults = defaults;
 		this.layouts = layouts;
-		this.windows = layout?.instances ?? [];
+		this.windows = windows;
 		this.#renumber(this.#stackingOrder());
 	}
 

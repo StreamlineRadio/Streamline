@@ -45,6 +45,7 @@
 		isTitleKnown = () => true,
 		closingNote,
 		isShown = () => true,
+		isReady = () => true,
 		modules = [],
 		snapWindows = true,
 		askBeforeClosing = true
@@ -67,6 +68,8 @@
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
 		isShown?: (moduleWindow: ModuleInstance) => boolean;
+		/** Whether a window can show all of its module. Those of another layout wait for it a moment. */
+		isReady?: (moduleWindow: ModuleInstance) => boolean;
 		/** The modules the user can add a window of. */
 		modules?: AddableModule[];
 		snapWindows?: boolean;
@@ -74,7 +77,10 @@
 		askBeforeClosing?: boolean;
 	} = $props();
 
-	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
+	const model = new WindowModel(
+		(moduleWindow) => isShown(moduleWindow),
+		(moduleWindow) => isReady(moduleWindow)
+	);
 	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
 	let meterHoles = $state.raw<MeterHoles>();

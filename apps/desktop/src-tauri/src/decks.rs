@@ -1,5 +1,9 @@
 //! The decks of the active layout: one for every Deck window in it. They follow the layout, so a
 //! window that comes gets a new, empty deck, and the deck of a window that leaves stops.
+//!
+//! A deck goes along to another layout, with its song and all else that is in it, when that has the same
+//! deck: a Deck window with the same title, which is its letter unless the user gave it a name. Of two
+//! with one title, the first is the same deck as the first there.
 
 use std::io;
 use std::mem;
@@ -8,7 +12,7 @@ use std::time::Duration;
 
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
-use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
+use streamline_core::layouts::{DECK_MODULE_ID, Layouts, ModuleInstance, deck_letter};
 use streamline_core::{autoconnect, routing};
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
@@ -51,16 +55,24 @@ struct Following {
 }
 
 struct OpenDeck {
-    window_id: String,
-    title: String,
+    window: DeckWindow,
     control: Arc<DeckControl>,
     player: EnginePlayer,
 }
 
-/// A Deck window of the active layout: its id and its title.
+/// A Deck window of a layout: its id and its title.
+#[derive(Clone)]
 struct DeckWindow {
     id: String,
     title: String,
+    /// How many Deck windows before it in the layout have the same title.
+    namesakes: usize,
+}
+
+impl DeckWindow {
+    fn is_same_deck(&self, other: &DeckWindow) -> bool {
+        (&self.title, self.namesakes) == (&other.title, other.namesakes)
+    }
 }
 
 impl Decks {
@@ -103,7 +115,7 @@ impl Decks {
     pub fn deck(&self, deck_id: &str) -> Result<Arc<DeckControl>, DeckError> {
         lock(&self.open)
             .iter()
-            .find(|deck| deck.window_id == deck_id)
+            .find(|deck| deck.window.id == deck_id)
             .map(|deck| Arc::clone(&deck.control))
             .ok_or(DeckError::NoDeck)
     }
@@ -139,7 +151,8 @@ impl Decks {
     /// Gives every Deck window of the active layout a deck, connected as the routing of the layout
     /// says: the decks of the windows that stay play on, a window that comes gets a new, empty one,
     /// and the deck of one that left stops with a ramp of 5 ms, so it doesn't click. When another
-    /// layout took over, what plays fades out first, over `LAYOUT_FADE`, in the wiring that it is in.
+    /// layout took over, the decks that it has too go along and play on. Before that, what plays in the
+    /// others fades out, over `LAYOUT_FADE`, in the wiring that it is in.
     /// Blocks for a block or two, longer for that fade and when the engine stalls or a device opens,
     /// so it runs off the async threads. A deck that can't start says so in its window, and gets
     /// another try at the next change of the layout. The store has the routing from then on.
@@ -161,7 +174,10 @@ impl Decks {
             .as_ref()
             .map(|layout| layout.routing.clone())
             .unwrap_or_default();
-        let windows = deck_windows(layout.filter(|_| !following.turned_off));
+        let is_same_layout = left_layout == layout_id;
+        let layout = layout.filter(|_| !following.turned_off);
+        let windows = layout.map(|layout| deck_windows(&layout.instances));
+        let windows = windows.unwrap_or_default();
         following.not_started.retain(|window_id| {
             let stays = windows.iter().any(|window| window.id == *window_id);
             if !stays {
@@ -169,38 +185,53 @@ impl Decks {
             }
             stays
         });
-        // New commands for a deck that leaves find no deck from here on.
-        let (leaving, missing) = {
-            let mut open = lock(&self.open);
-            let (mut staying, leaving): (Vec<OpenDeck>, Vec<OpenDeck>) = mem::take(&mut *open)
-                .into_iter()
-                .partition(|deck| windows.iter().any(|window| window.id == deck.window_id));
-            for deck in &mut staying {
-                if let Some(window) = windows.iter().find(|window| window.id == deck.window_id)
-                    && window.title != deck.title
-                {
-                    deck.title.clone_from(&window.title);
-                    deck.control.set_title(&window.title);
-                }
-            }
-            let missing: Vec<&DeckWindow> = windows
-                .iter()
-                .filter(|window| !staying.iter().any(|deck| deck.window_id == window.id))
-                .collect();
-            sort_for_library(&mut staying, &windows);
-            *open = staying;
-            (leaving, missing)
+        let window_of = |deck: &OpenDeck| {
+            windows.iter().find(|window| match is_same_layout {
+                true => window.id == deck.window.id,
+                false => window.is_same_deck(&deck.window),
+            })
         };
-        if left_layout != layout_id {
+        // New commands for a deck that leaves find no deck from here on.
+        let leaving: Vec<OpenDeck> = {
+            let mut open = lock(&self.open);
+            let (staying, leaving) = mem::take(&mut *open)
+                .into_iter()
+                .partition(|deck| window_of(deck).is_some());
+            *open = staying;
+            leaving
+        };
+        if !is_same_layout {
             let players: Vec<EnginePlayer> =
                 leaving.iter().map(|deck| deck.player.clone()).collect();
             self.audio_engine.fade_out(&players, following.layout_fade);
         }
+        let elsewhere = self.windows_elsewhere(layout_id.as_deref());
+        let mut left_windows = Vec::new();
+        let missing: Vec<&DeckWindow> = {
+            let mut open = lock(&self.open);
+            for deck in open.iter_mut() {
+                let window = window_of(deck).expect("only the decks with a window stayed");
+                if window.title != deck.window.title {
+                    deck.control.set_title(&window.title);
+                }
+                if window.id != deck.window.id {
+                    deck.control.go_to(&window.id);
+                    left_windows.push(deck.window.id.clone());
+                }
+                deck.go_to(window, &elsewhere);
+            }
+            sort_for_library(&mut open, &windows);
+            let is_open = |window: &&DeckWindow| open.iter().any(|it| it.window.id == window.id);
+            windows.iter().filter(|window| !is_open(window)).collect()
+        };
         let mut added = Vec::new();
         for window in missing {
             following.not_started.retain(|id| *id != window.id);
             match self.open_deck(window) {
-                Ok(deck) => added.push(deck),
+                Ok(mut deck) => {
+                    deck.go_to(window, &elsewhere);
+                    added.push(deck);
+                }
                 Err(err) => {
                     tracing::error!(?err, deck = window.title, "the deck did not start");
                     deck::publish_start_failed(&self.shared.store, &window.id);
@@ -223,9 +254,24 @@ impl Decks {
             open.extend(added);
             sort_for_library(&mut open, &windows);
         }
+        for window_id in &left_windows {
+            deck::remove_state(&self.shared.store, window_id);
+        }
         for deck in leaving {
             deck.control.remove();
         }
+    }
+
+    /// The Deck windows of the layouts that aren't open.
+    fn windows_elsewhere(&self, open_layout: Option<&str>) -> Vec<DeckWindow> {
+        let stored = self.layouts.windows_of(DECK_MODULE_ID);
+        let stored = stored.inspect_err(|err| tracing::warn!(%err, "can't read the other decks"));
+        let stored = stored.unwrap_or_default();
+        let layouts = stored.chunk_by(|(one, _), (other, _)| one == other);
+        let elsewhere = layouts.filter(|windows| open_layout != Some(windows[0].0.as_str()));
+        elsewhere
+            .flat_map(|windows| deck_windows(windows.iter().map(|(_, window)| window)))
+            .collect()
     }
 
     /// Runs `switch`, in which another layout takes over and the decks follow it. An encoder that starts
@@ -248,6 +294,16 @@ impl Decks {
             .any(|deck| deck.control.is_playing())
     }
 
+    /// Whether a song plays that fades out when a layout with these windows takes over, as that doesn't
+    /// have its deck.
+    pub fn would_stop(&self, windows: &[ModuleInstance]) -> bool {
+        let there = deck_windows(windows);
+        let goes_along = |deck: &OpenDeck| there.iter().any(|it| it.is_same_deck(&deck.window));
+        lock(&self.open)
+            .iter()
+            .any(|deck| deck.control.is_playing() && !goes_along(deck))
+    }
+
     /// Stops every deck, at quit. No deck starts after it.
     pub fn stop(&self) {
         let mut following = lock(&self.following);
@@ -267,25 +323,38 @@ impl Decks {
         ));
         let player = self.audio_engine.new_player(&window.id, control.player());
         Ok(OpenDeck {
-            window_id: window.id.clone(),
-            title: window.title.clone(),
+            window: window.clone(),
             control,
             player,
         })
     }
 }
 
-fn deck_windows(layout: Option<Layout>) -> Vec<DeckWindow> {
-    layout
-        .map(|layout| layout.instances)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|instance| instance.module_id == DECK_MODULE_ID)
-        .map(|instance| DeckWindow {
-            id: instance.id,
-            title: instance.title,
-        })
-        .collect()
+impl OpenDeck {
+    /// The engine has it in this window from the next `set_players` on. An encoder whose input is the
+    /// same deck in another layout, of these windows, hears it.
+    fn go_to(&mut self, window: &DeckWindow, elsewhere: &[DeckWindow]) {
+        let same = elsewhere.iter().filter(|other| other.is_same_deck(window));
+        let other_windows = same.map(|other| other.id.clone()).collect();
+        self.player.go_to(&window.id, other_windows);
+        self.window = window.clone();
+    }
+}
+
+/// The Deck windows among the windows of a layout.
+fn deck_windows<'a>(instances: impl IntoIterator<Item = &'a ModuleInstance>) -> Vec<DeckWindow> {
+    let mut windows: Vec<DeckWindow> = Vec::new();
+    for deck in instances {
+        if deck.module_id == DECK_MODULE_ID {
+            let namesakes = windows.iter().filter(|other| other.title == deck.title);
+            windows.push(DeckWindow {
+                id: deck.id.clone(),
+                title: deck.title.clone(),
+                namesakes: namesakes.count(),
+            });
+        }
+    }
+    windows
 }
 
 /// The letters first, in the order A to Z, then AA. The other titles after them, in the order of
@@ -295,10 +364,12 @@ fn deck_windows(layout: Option<Layout>) -> Vec<DeckWindow> {
 fn sort_for_library(decks: &mut [OpenDeck], windows: &[DeckWindow]) {
     let letters: Vec<String> = (1..=windows.len().max(ALPHABET)).map(deck_letter).collect();
     decks.sort_by_cached_key(|deck| {
-        let letter_order = letters.iter().position(|letter| *letter == deck.title);
+        let letter_order = letters
+            .iter()
+            .position(|letter| *letter == deck.window.title);
         let layout_order = windows
             .iter()
-            .position(|window| window.id == deck.window_id);
+            .position(|window| window.id == deck.window.id);
         (letter_order.unwrap_or(letters.len()), layout_order)
     });
 }
@@ -324,7 +395,7 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     use streamline_broadcast::test_devices::TestDevices;
     use streamline_broadcast::test_host::null_engine;
-    use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
+    use streamline_core::layouts::{LIBRARY_MODULE_ID, Layout, LayoutError, SAVE_DEBOUNCE};
     use streamline_core::lifecycle::Lifecycle;
     use streamline_core::onair::OnAir;
     use streamline_core::routing::{Endpoint, NodeId, OUT, Routing};
@@ -908,7 +979,7 @@ pub(crate) mod tests {
         play_loud(&rig, "deck-a");
         let mut encoder = rig.engine.add_master_tap(1).unwrap();
         rig.layouts
-            .save(layout("other", &[("deck-c", "A")]))
+            .save(layout("other", &[("deck-c", "C")]))
             .unwrap();
         let mut heard = Vec::new();
 
@@ -959,8 +1030,8 @@ pub(crate) mod tests {
         rig.play_long_song("deck-b", "leaves");
         fade_for_too_long(&rig);
 
-        for (layout_id, deck) in [("main", "deck-a"), ("other", "deck-c")] {
-            rig.layouts.save(layout(layout_id, &[(deck, "A")])).unwrap();
+        for (layout_id, deck) in [("main", ("deck-a", "A")), ("other", ("deck-c", "C"))] {
+            rig.layouts.save(layout(layout_id, &[deck])).unwrap();
             thread::scope(|scope| {
                 let following = scope.spawn(|| rig.decks.follow());
                 wait_until("follows without a fade", || following.is_finished());
@@ -968,27 +1039,6 @@ pub(crate) mod tests {
         }
 
         assert!(rig.decks.deck("deck-c").is_ok());
-    }
-
-    #[test]
-    fn after_two_quick_switches_the_decks_are_those_of_the_last_layout() {
-        let rig = Rig::new();
-        rig.save(&[("deck-a", "A")]).unwrap();
-        play_loud(&rig, "deck-a");
-
-        thread::scope(|scope| {
-            for (id, deck) in [("second", "deck-b"), ("third", "deck-c")] {
-                rig.layouts.save(layout(id, &[(deck, "A")])).unwrap();
-                scope.spawn(|| rig.decks.follow());
-                thread::sleep(LAYOUT_FADE / 4);
-            }
-        });
-
-        for left in ["deck-a", "deck-b"] {
-            assert!(rig.state(left).is_empty());
-            assert_eq!(rig.decks.deck(left).err(), Some(DeckError::NoDeck));
-        }
-        rig.play_long_song("deck-c", "next");
     }
 
     #[test]
@@ -1018,7 +1068,7 @@ pub(crate) mod tests {
         play_loud(&rig, "deck-a");
         fade_for_too_long(&rig);
         rig.layouts
-            .save(layout("other", &[("deck-c", "A")]))
+            .save(layout("other", &[("deck-c", "C")]))
             .unwrap();
 
         thread::scope(|scope| {
@@ -1186,6 +1236,278 @@ pub(crate) mod tests {
         assert!(rig.state("deck-b").is_empty(), "{:?}", rig.state("deck-b"));
     }
 
+    /// The layouts here have the same decks, in windows of their own.
+    mod songs_that_go_along {
+        use super::*;
+
+        /// Every block that the encoder on this tap gets while `switch` runs, and for a while after it.
+        fn heard_over(rig: &Rig, switch: impl FnOnce() + Send) -> Vec<Block> {
+            let mut encoder = rig.engine.add_master_tap(1).unwrap();
+            let mut heard = Vec::new();
+            thread::scope(|scope| {
+                let switching = scope.spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    switch();
+                    thread::sleep(Duration::from_millis(50));
+                });
+                while !switching.is_finished() {
+                    heard.extend(encoder.pop());
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            assert_eq!(encoder.dropped_blocks(), 0);
+            rig.engine.remove_tap(1);
+            heard
+        }
+
+        fn switch_to(rig: &Rig, id: &str, deck_windows: &[(&str, &str)]) {
+            rig.layouts.save(layout(id, deck_windows)).unwrap();
+            rig.decks.follow();
+        }
+
+        fn has_no_deck(rig: &Rig, instance: &str) -> bool {
+            rig.state(instance).is_empty()
+                && rig.decks.deck(instance).err() == Some(DeckError::NoDeck)
+        }
+
+        /// A rig that counts the decks that it starts.
+        fn counting_rig() -> (Rig, Arc<AtomicU32>) {
+            let read_gate = Arc::new(ReadGate::new());
+            let starts = Arc::new(AtomicU32::new(0));
+            let counted = Arc::clone(&starts);
+            let rig = Rig::with_new_deck(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Deck::new(Arc::clone(&read_gate))
+            });
+            (rig, starts)
+        }
+
+        #[test]
+        fn a_song_plays_on_in_the_deck_with_the_same_letter() {
+            let (rig, starts) = counting_rig();
+            rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+            play_loud(&rig, "deck-b");
+            rig.decks.deck("deck-b").unwrap().set_volume(0.5);
+            let before = rig.wait_for("deck-b", "the volume", |state| state["volume"] == 0.5);
+            let count = starts.load(Ordering::Relaxed);
+
+            let heard = heard_over(&rig, || {
+                switch_to(&rig, "evening", &[("evening-b", "B"), ("evening-c", "C")]);
+            });
+
+            let after = rig.state("evening-b");
+            for field in [
+                "currentSong",
+                "duration",
+                "isPlaying",
+                "volume",
+                "lastStartedAt",
+                "loadId",
+                "meter",
+            ] {
+                assert_eq!(after[field], before[field], "{field}");
+            }
+            assert!(after["position"].as_f64() > before["position"].as_f64());
+            rig.wait_for("evening-b", "it to play on", |state| {
+                state["position"].as_f64() > after["position"].as_f64()
+            });
+            assert!(has_no_deck(&rig, "deck-a") && has_no_deck(&rig, "deck-b"));
+            assert_eq!(rig.state("evening-c")["currentSong"], Value::Null);
+            // Only the one that wasn't there yet, and no file was read again.
+            assert_eq!(starts.load(Ordering::Relaxed), count + 1);
+            assert!(rig.events_within(Duration::from_millis(50)).is_empty());
+            let silent = heard.iter().filter(|block| **block == SILENCE).count();
+            // The engine of a test can be late for a block, and that is silence too.
+            assert!(silent < 5, "{silent} of {} blocks", heard.len());
+        }
+
+        #[test]
+        fn the_first_that_the_webview_gets_of_the_other_deck_has_the_song_and_where_it_is() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            rig.play_long_song("deck-a", "plays");
+            let webview = rig.store.subscribe(QUEUE_CAPACITY);
+            rig.runtime.block_on(webview.messages());
+
+            switch_to(&rig, "evening", &[("evening-a", "A")]);
+
+            let update = rig.runtime.block_on(webview.next(Instant::now()));
+            let first = update.messages.iter().find_map(|message| match message {
+                StoreMessage::Patch {
+                    instance, changes, ..
+                } if instance == "evening-a" => Some(changes),
+                _ => None,
+            });
+            let first = first.expect("the deck comes");
+            assert_eq!(first["currentSong"]["title"], "plays");
+            assert_eq!(first["isPlaying"], true);
+            let has_position = |live: &streamline_core::store::LiveValue| {
+                live.instance == "evening-a" && live.field == "position"
+            };
+            assert!(update.live.iter().any(has_position), "{:?}", update.live);
+        }
+
+        #[test]
+        fn a_song_that_is_paused_goes_along_and_stays_where_it_is() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            rig.play_long_song("deck-a", "waits");
+            let deck = rig.decks.deck("deck-a").unwrap();
+            deck.pause();
+            deck.seek(Duration::from_secs(20));
+            rig.wait_for("deck-a", "the seek", |state| state["position"] == 20.0);
+
+            switch_to(&rig, "evening", &[("evening-a", "A")]);
+
+            let state = rig.state("evening-a");
+            assert_eq!(state["currentSong"]["title"], "waits");
+            assert_eq!(
+                (&state["isPlaying"], &state["position"]),
+                (&json!(false), &json!(20.0))
+            );
+            assert_eq!(state["level"]["peak"], json!([0.0, 0.0]));
+            rig.decks.deck("evening-a").unwrap().play();
+            let state = rig.wait_for("evening-a", "play", |state| {
+                state["position"].as_f64() > Some(20.0)
+            });
+            assert!(state["position"].as_f64() < Some(21.0), "{state:?}");
+        }
+
+        #[test]
+        fn a_song_goes_along_next_to_one_that_fades_out_and_listens_to_its_window_meanwhile() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+            rig.play_long_song("deck-b", "leaves");
+            play_loud(&rig, "deck-a");
+            rig.layouts
+                .save(layout("evening", &[("evening-a", "A")]))
+                .unwrap();
+
+            let heard = heard_over(&rig, || {
+                thread::scope(|scope| {
+                    scope.spawn(|| rig.decks.follow());
+                    wait_until("switches", || rig.decks.deck("deck-b").is_err());
+                    rig.decks.deck("deck-a").unwrap().set_volume(0.5);
+                });
+            });
+
+            let state = rig.state("evening-a");
+            assert_eq!(
+                (&state["isPlaying"], &state["volume"]),
+                (&json!(true), &json!(0.5))
+            );
+            assert!(has_no_deck(&rig, "deck-a") && has_no_deck(&rig, "deck-b"));
+            assert!(heard.len() as f32 > LAYOUT_FADE.as_secs_f32() * 48_000.0 / 256.0);
+            let silent = heard.iter().filter(|block| **block == SILENCE).count();
+            assert!(silent < 5, "{silent} of {} blocks", heard.len());
+        }
+
+        #[test]
+        fn a_song_is_on_the_right_deck_after_quick_switches_and_back() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+            rig.play_long_song("deck-a", "first");
+            rig.play_long_song("deck-b", "second");
+
+            for (id, windows) in [
+                ("evening", [("evening-b", "B"), ("evening-a", "A")]),
+                ("night", [("night-a", "A"), ("night-b", "B")]),
+                ("main", [("deck-a", "A"), ("deck-b", "B")]),
+                ("evening", [("evening-b", "B"), ("evening-a", "A")]),
+            ] {
+                switch_to(&rig, id, &windows);
+            }
+
+            for (instance, title) in [("evening-a", "first"), ("evening-b", "second")] {
+                let state = rig.state(instance);
+                assert_eq!(state["currentSong"]["title"], title);
+                assert_eq!(state["isPlaying"], true);
+            }
+            thread::sleep(Duration::from_millis(50));
+            for left in ["deck-a", "deck-b", "night-a", "night-b"] {
+                assert!(has_no_deck(&rig, left), "{left}");
+            }
+            let song = rig.add_song(&fixture("wav.wav"), "Song");
+            assert_eq!(rig.load_from_library(&song), Err(DeckError::Playing));
+        }
+
+        #[test]
+        fn a_song_that_loads_goes_along_and_plays_there() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            let song = rig.long_library_song("on its way");
+            let request = rig.decks.deck("deck-a").unwrap().ask(true).unwrap();
+
+            switch_to(&rig, "evening", &[("evening-a", "A")]);
+            request.load_song(&song).unwrap();
+
+            let state = rig.wait_for("evening-a", "play", |state| state["isPlaying"] == true);
+            assert_eq!(state["currentSong"]["title"], "on its way");
+        }
+
+        #[test]
+        fn a_song_that_fades_out_already_goes_on_with_that() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            rig.play_long_song("deck-a", "fades");
+            let fade = Duration::from_millis(300);
+            rig.decks.deck("deck-a").unwrap().fade_out(fade);
+
+            switch_to(&rig, "evening", &[("evening-a", "A")]);
+
+            assert_eq!(rig.state("evening-a")["isPlaying"], true);
+            assert_eq!(rig.wait_for_event("ended").0, "evening-a");
+            let state = rig.wait_for("evening-a", "the end", |state| state["isPlaying"] == false);
+            assert_eq!(state["currentSong"], Value::Null);
+        }
+
+        #[test]
+        fn a_deck_with_a_name_of_its_own_is_the_one_with_that_name() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A"), ("one", "Jingles"), ("two", "Jingles")])
+                .unwrap();
+            for (instance, name) in [("deck-a", "a"), ("one", "first"), ("two", "second")] {
+                rig.drop_file(instance, &long_song(rig.directory.path(), name), false)
+                    .unwrap();
+                rig.wait_until_loaded(instance, name);
+            }
+            rig.layouts.rename_instance("deck-a", "B");
+            rig.decks.follow();
+
+            switch_to(
+                &rig,
+                "evening",
+                &[
+                    ("evening-one", "Jingles"),
+                    ("evening-a", "A"),
+                    ("evening-b", "B"),
+                    ("evening-two", "Jingles"),
+                ],
+            );
+
+            let titles = ["evening-a", "evening-b", "evening-one", "evening-two"]
+                .map(|instance| rig.state(instance)["currentSong"]["title"].clone());
+            assert_eq!(
+                titles,
+                [Value::Null, json!("a"), json!("first"), json!("second")]
+            );
+        }
+
+        #[test]
+        fn nothing_goes_along_while_the_deck_is_off() {
+            let rig = Rig::new();
+            rig.save(&[("deck-a", "A")]).unwrap();
+            rig.play_long_song("deck-a", "stops");
+            rig.decks.set_enabled(false);
+
+            switch_to(&rig, "evening", &[("evening-a", "A")]);
+            assert!(has_no_deck(&rig, "evening-a"));
+            rig.decks.set_enabled(true);
+
+            assert_eq!(rig.state("evening-a")["currentSong"], Value::Null);
+        }
+    }
+
     mod the_library {
         use super::*;
 
@@ -1340,7 +1662,7 @@ pub(crate) mod tests {
 
             let picked_from: Vec<String> = lock(&rig.decks.open)
                 .iter()
-                .map(|deck| deck.title.clone())
+                .map(|deck| deck.window.title.clone())
                 .collect();
             assert_eq!([&picked_from[0], &picked_from[25]], ["A", "Z"]);
             assert_eq!(picked_from[26..], ["AA", "FX"]);
@@ -1561,6 +1883,26 @@ pub(crate) mod tests {
 
             let open = hanging.rig.open_toasts();
             assert_eq!(open[0]["params"], json!({"deck": "Jingles"}), "{open}");
+        }
+
+        #[test]
+        fn a_song_of_which_the_file_hangs_goes_along_and_comes_once_the_file_answers() {
+            let hanging = HangingRig::new();
+            let rig = &hanging.rig;
+            rig.play_long_song("deck-a", "plays");
+            rig.drop_file("deck-b", &hanging.hung, true).unwrap();
+            rig.wait_for("deck-b", "the load", |state| {
+                state["loadingFile"] == "hung.wav"
+            });
+
+            let evening = [("evening-a", "A"), ("evening-b", "B")];
+            rig.layouts.save(layout("evening", &evening)).unwrap();
+            rig.decks.follow();
+
+            assert_eq!(rig.state("evening-a")["isPlaying"], true);
+            assert_eq!(rig.state("evening-b")["loadingFile"], "hung.wav");
+            drop(hanging.release);
+            rig.wait_until_loaded("evening-b", "hung");
         }
 
         #[test]

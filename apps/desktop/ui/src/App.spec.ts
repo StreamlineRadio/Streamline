@@ -79,7 +79,7 @@ const {
 	deckSeek: vi.fn(),
 	deckLoadFile: vi.fn(async () => null),
 	outputTryDelay: vi.fn(async () => null),
-	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
+	subscriptions: [] as Array<{ onmessage: (messages: unknown[], live?: unknown[]) => void }[]>
 }));
 
 vi.mock('./lib/bindings', () => ({
@@ -175,8 +175,8 @@ describe('App', () => {
 		windowDefaultsMerge.mockClear();
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
-			const onmessage = (messages: unknown[]) =>
-				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live: [] });
+			const onmessage = (messages: unknown[], live: unknown[] = []) =>
+				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live });
 			subscriptions.push([{ onmessage }]);
 			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries: [] }]);
 		});
@@ -699,7 +699,12 @@ describe('App', () => {
 			layoutActive.mockResolvedValue(evening);
 			endTheSwitch(true);
 
-			const encodersWindow = await screen.findByRole('region', { name: 'Encoders' });
+			// They wait a second for it, and no longer.
+			const encodersWindow = await screen.findByRole(
+				'region',
+				{ name: 'Encoders' },
+				{ timeout: 3_000 }
+			);
 			expect(screen.getByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
 			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
 			expect(within(encodersWindow).queryByText('No encoders yet')).not.toBeInTheDocument();
@@ -708,6 +713,54 @@ describe('App', () => {
 			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
 			answerTheList([]);
 			expect(await within(encodersWindow).findByText('No encoders yet')).toBeInTheDocument();
+		});
+
+		it('shows the song of a deck that goes along all the time, where it is', async () => {
+			const { id, name, isActive, createdAt, updatedAt } = deckLayout;
+			const summary = { id, name, isActive, createdAt, updatedAt };
+			const other = { ...summary, id: 'evening', name: 'Evening', isActive: false };
+			layoutList.mockResolvedValue([summary, other]);
+			const currentSong = { id: null, title: 'The song', artist: null, album: null };
+			const playing = { ...emptyDeck, currentSong, duration: 60, isReady: true, isPlaying: true };
+			await open(deckLayout, [
+				{ instance: 'deck-a', interface: DECK, state: { ...playing, position: 12.5 } }
+			]);
+			const texts = recordTexts();
+			const positions = new Set<string>();
+			const observer = new MutationObserver(() => {
+				const shown = document.querySelector('[data-testid="deck-position"]');
+				if (shown) positions.add(shown.textContent!.trim());
+			});
+			observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+			onTestFinished(() => observer.disconnect());
+			layoutActive.mockResolvedValue({
+				...evening,
+				instances: [{ ...deck, id: 'deck-b' }]
+			});
+			const windowIds = () =>
+				[...document.querySelectorAll<HTMLElement>('[data-window-id]')].map(
+					(element) => element.dataset.windowId
+				);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
+			await fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Evening' }));
+			await hostSends({
+				kind: 'removed',
+				epoch: 1,
+				seq: ++seq,
+				instance: 'deck-a',
+				interface: DECK
+			});
+			await hostSends(patch('deck-b', DECK, playing));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(windowIds()).toEqual(['deck-a']);
+			const position = { instance: 'deck-b', interface: DECK, field: 'position', value: 12.5 };
+			subscriptions[0][0].onmessage([], [position]);
+
+			await vi.waitFor(() => expect(windowIds()).toEqual(['deck-b']));
+			expect(texts.deck).toEqual(new Set(['The song']));
+			expect(positions).toEqual(new Set(['0:12.5']));
 		});
 
 		it('says nothing of it in a Deck that the user adds', async () => {

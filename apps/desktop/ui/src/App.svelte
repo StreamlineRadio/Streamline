@@ -154,6 +154,13 @@
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
 	}
 
+	/** A deck can come with a song from another layout, and its position comes after all else of it. */
+	function isReady({ id, moduleId }: ModuleInstance) {
+		if (moduleId !== DECK_MODULE_ID || !hasAudioEngine(store)) return true;
+		const deck = store.state(id, DECK_INTERFACE);
+		return deck?.position !== undefined || deck?.startFailed === true;
+	}
+
 	/**
 	 * What a window is called after the name of its module: the name that the user or the app gave it,
 	 * and otherwise the device of a Local Output. `undefined` while that device isn't known yet.
@@ -281,6 +288,7 @@
 			isTitleKnown={(moduleWindow) => ownTitleOf(moduleWindow) !== undefined}
 			{closingNote}
 			{isShown}
+			{isReady}
 			{modules}
 			{snapWindows}
 			{askBeforeClosing}

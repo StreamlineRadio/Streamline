@@ -30,9 +30,15 @@
 	/** What the deck said in its window, each with the load that was in the deck when it came up. */
 	let messages: { close: () => void; loadId: number | null }[] = [];
 
-	const readDeck = () => readDeckState(store.state(deckId, DECK_INTERFACE));
-	const deck = $derived(readDeck());
-	const meterInstance = $derived(store.state(deckId, DECK_INTERFACE)?.meter);
+	const readState = () => store.state(deckId, DECK_INTERFACE);
+	let lastState: ReturnType<typeof readState>;
+	/**
+	 * The deck goes before its window does when another layout takes over, with its song or without it.
+	 * The window then shows what it had, and not an empty deck in between.
+	 */
+	const deckState = $derived.by(() => (lastState = readState() ?? lastState));
+	const deck = $derived(readDeckState(deckState));
+	const meterInstance = $derived(deckState?.meter);
 	const deckMeter = $derived(
 		typeof meterInstance === 'string'
 			? store.state(meterInstance, 'streamline:meters@1')
@@ -67,7 +73,7 @@
 
 	function showMessage(toast: ModuleToast) {
 		// Read anew: `deck` only follows once the store has taken in all of its messages.
-		messages.push({ close: showToast(toast), loadId: readDeck()?.loadId ?? null });
+		messages.push({ close: showToast(toast), loadId: readDeckState(readState())?.loadId ?? null });
 	}
 
 	onMount(() =>

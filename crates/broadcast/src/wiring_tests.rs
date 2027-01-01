@@ -79,6 +79,12 @@ impl TestDeck {
     fn play(&self) {
         self.player.player.play();
     }
+
+    /// Goes along to the layout that has it in `window`.
+    fn go_to(&mut self, window: &str) {
+        let left = self.player.instance.clone();
+        self.player.go_to(window, vec![left]);
+    }
 }
 
 fn new_timeline() -> Timeline {
@@ -158,6 +164,7 @@ impl Studio {
         let player = EnginePlayer {
             node,
             instance: window.to_owned(),
+            other_windows: Vec::new(),
             player: Arc::new(PlayerHandle::new(output)),
         };
         let mut builder = GraphBuilder::new();
@@ -2395,5 +2402,238 @@ fn a_switch_to_another_layout_fades_out_and_in_again_and_no_encoder_misses_a_fra
         assert_eq!(both.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
         let silent = samples(&both, 0).iter().filter(|it| **it == 0.0).count();
         assert!(silent < 2 * BLOCKS * BLOCK_FRAMES, "{silent}");
+    }
+}
+
+/// Layouts that have the same decks in windows of their own, and a song goes along from the one to the
+/// other.
+mod songs_that_go_along {
+    use super::*;
+
+    /// A song of which every frame is another one, for a few seconds.
+    fn counting(studio: &Studio, step: u32) -> PathBuf {
+        song(studio.directory.path(), &format!("{step}.wav"), |frame| {
+            let count = (frame * step % 8_192 + 1) as i16;
+            [count, -count]
+        })
+    }
+
+    /// A studio in which these decks play the counting songs, on the stream and on the speakers.
+    fn playing(windows: &[&str]) -> (Studio, Vec<TestDeck>) {
+        let mut studio = Studio::new();
+        let decks: Vec<TestDeck> = windows
+            .iter()
+            .zip([1, 3])
+            .map(|(window, step)| studio.deck(window, &counting(&studio, step)))
+            .collect();
+        decks.iter().for_each(TestDeck::play);
+        let routing = deck_routing(windows.iter().copied());
+        studio.change(&decks.iter().collect::<Vec<_>>(), &routing);
+        (studio, decks)
+    }
+
+    fn go_along(decks: &mut [TestDeck], windows: &[&str]) -> Routing {
+        for (deck, window) in decks.iter_mut().zip(windows) {
+            deck.go_to(window);
+        }
+        deck_routing(windows.iter().copied())
+    }
+
+    /// Renders on until there are this many blocks since the recordings started over.
+    fn play_until(studio: &mut Studio, blocks: usize) {
+        while studio.playback.stream.len() < blocks {
+            studio.playback.play_block();
+        }
+    }
+
+    #[track_caller]
+    fn assert_same(heard: &[Block], expected: &[Block]) {
+        assert_eq!(heard.len(), expected.len());
+        for channel in 0..2 {
+            let heard = samples(heard, channel).into_iter();
+            for (frame, (sample, same)) in heard.zip(samples(expected, channel)).enumerate() {
+                assert_eq!(sample, same, "channel {channel}, frame {frame}");
+            }
+        }
+    }
+
+    /// Every sample of a switch is the one that would be there without it.
+    fn assert_plays_on(windows: &[&str], windows_there: &[&str]) {
+        let (mut studio, mut decks) = playing(windows);
+        let (mut without, _decks) = playing(windows);
+        let routing = go_along(&mut decks, windows_there);
+
+        studio.change(&decks.iter().collect::<Vec<_>>(), &routing);
+
+        assert_eq!(studio.playback.graphs, 0, "the graph is the same one");
+        play_until(&mut studio, 40);
+        without.playback.start_over();
+        play_until(&mut without, 40);
+        assert_ne!(without.playback.stream[39], SILENCE);
+        assert_same(&studio.playback.stream, &without.playback.stream);
+        assert_same(&studio.playback.outputs, &without.playback.outputs);
+    }
+
+    #[test]
+    fn a_song_plays_on_without_a_sample_missing() {
+        assert_plays_on(&["a"], &["evening-a"]);
+    }
+
+    #[test]
+    fn two_songs_play_on_without_a_sample_missing() {
+        assert_plays_on(&["a", "b"], &["evening-a", "evening-b"]);
+    }
+
+    #[test]
+    fn a_song_plays_on_next_to_one_that_fades_out_as_its_deck_is_not_there() {
+        const FADE_BLOCKS: usize = 50;
+        let mut studio = Studio::new();
+        let mut stays = studio.playing_deck("a");
+        let leaves = studio.playing_deck("b");
+        studio.change(&[&stays, &leaves], &deck_routing(["a", "b"]));
+        let fade_frames = FADE_BLOCKS * BLOCK_FRAMES;
+        let fade = Duration::from_secs_f64(fade_frames as f64 / f64::from(SAMPLE_RATE));
+
+        studio.playback.start_over();
+        leaves.player.player.close_over(fade);
+        play_until(&mut studio, FADE_BLOCKS);
+        for (frame, sample) in samples(&studio.playback.stream, 0).into_iter().enumerate() {
+            let played = (frame + 1).saturating_sub(LOOKAHEAD_FRAMES);
+            let left = fade_frames.saturating_sub(played) as f32 / fade_frames as f32;
+            let expected = LEVEL + LEVEL * left * left;
+            assert!((sample - expected).abs() < 1e-5, "frame {frame}: {sample}");
+        }
+        stays.go_to("evening-a");
+        studio.change(&[&stays], &deck_routing(["evening-a"]));
+
+        let heard = samples(&studio.playback.stream[1..], 0);
+        assert!(heard.iter().all(|sample| *sample == LEVEL));
+        assert!(leaves.player.player.is_closed());
+    }
+
+    #[test]
+    fn after_two_quick_switches_and_back_every_sample_is_there() {
+        let (mut studio, mut decks) = playing(&["a", "b"]);
+        let (mut without, _decks) = playing(&["a", "b"]);
+        studio.playback.start_over();
+        let players = |decks: &[TestDeck]| -> Vec<EnginePlayer> {
+            decks.iter().map(|deck| deck.player.clone()).collect()
+        };
+
+        for windows in [
+            ["evening-a", "evening-b"],
+            ["night-a", "night-b"],
+            ["a", "b"],
+        ] {
+            let mut routing = go_along(&mut decks, &windows);
+            routing.edges.push(edge("host:monitor", SPEAKERS));
+            let players = players(&decks);
+            let change = studio.wiring.change(
+                &players,
+                &[],
+                &routing,
+                || panic!("nothing new comes"),
+                |_| panic!("there is a new graph"),
+            );
+            assert!(change.is_none(), "something leaves");
+            studio.playback.play_block();
+        }
+
+        play_until(&mut studio, 40);
+        without.playback.start_over();
+        play_until(&mut without, 40);
+        assert_same(&studio.playback.stream, &without.playback.stream);
+        assert_same(&studio.playback.outputs, &without.playback.outputs);
+    }
+
+    #[test]
+    fn a_song_that_goes_to_a_bus_in_the_other_layout_gets_there_without_a_dip() {
+        let mut studio = Studio::new();
+        let mut deck = studio.playing_deck("a");
+        studio.change(&[&deck], &deck_routing(["a"]));
+        deck.go_to("evening-a");
+        let mut on_a_bus = routing(
+            vec![],
+            &[("evening-a", "bus:music"), ("bus:music", "host:master")],
+        );
+        on_a_bus.buses.push("music".parse().unwrap());
+
+        studio.change(&[&deck], &on_a_bus);
+
+        // Two limiters at most are in between, so the sound can be a little late but never goes away.
+        let heard = samples(&studio.playback.stream, 0);
+        let lowest = heard.iter().copied().fold(f32::MAX, f32::min);
+        let highest = heard.iter().copied().fold(0.0, f32::max);
+        assert!(lowest >= LEVEL - 1e-4, "{lowest}");
+        assert!(highest <= LEVEL + 1e-4, "{highest}");
+    }
+
+    #[test]
+    fn an_encoder_keeps_every_sample_of_the_deck_that_the_user_chose() {
+        let (mut studio, mut decks) = playing(&["a", "b"]);
+        let mut encoder = studio.encoder(1, "b");
+        studio.listen();
+        let before = samples(&encoder.blocks(), 0);
+        encoder.assert_hears("b");
+
+        let routing = go_along(&mut decks, &["evening-a", "evening-b"]);
+        studio.change(&decks.iter().collect::<Vec<_>>(), &routing);
+
+        encoder.assert_hears("b");
+        let heard = [before, samples(&encoder.blocks(), 0)].concat();
+        // The limiter of the encoder starts with silence.
+        let heard = &heard[LOOKAHEAD_FRAMES..];
+        assert_eq!(heard.len(), 2 * BLOCKS * BLOCK_FRAMES - LOOKAHEAD_FRAMES);
+        let count = |sample: f32| (sample * 32_768.0) as u32 - 1;
+        for pair in heard.windows(2) {
+            assert_eq!(count(pair[1]), (count(pair[0]) + 3) % 8_192);
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_starts_after_the_switch_hears_the_deck_that_the_user_chose() {
+        let mut studio = Studio::new();
+        let [mut deck, mut other] = ["a", "b"].map(|window| studio.playing_deck(window));
+        other.player.player.pause();
+        studio.change(&[&deck, &other], &deck_routing(["a", "b"]));
+        deck.go_to("evening-a");
+        other.go_to("evening-b");
+        studio.change(&[&deck, &other], &deck_routing(["evening-a", "evening-b"]));
+
+        let mut silent = studio.encoder(1, "b");
+        let mut loud = studio.encoder(2, "a");
+        let mut by_its_window = studio.encoder(3, "evening-a");
+        studio.listen();
+
+        silent.assert_hears("b");
+        loud.assert_hears("a");
+        by_its_window.assert_hears("evening-a");
+        let level = [[LEVEL; BLOCK_FRAMES]; 2];
+        assert_eq!(silent.blocks().last(), Some(&SILENCE));
+        assert_eq!(loud.blocks().last(), Some(&level));
+        assert_eq!(by_its_window.blocks().last(), Some(&level));
+    }
+
+    #[test]
+    fn a_device_that_plays_the_deck_itself_plays_on() {
+        let (mut studio, mut decks) = playing(&["a"]);
+        let (mut without, others) = playing(&["a"]);
+        let directly = |window: &str, output: &str| {
+            let mut routing = deck_routing([window]);
+            routing.edges.push(edge(window, output));
+            routing
+        };
+        studio.change(&[&decks[0]], &directly("a", SPEAKERS));
+        without.change(&[&others[0]], &directly("a", SPEAKERS));
+        decks[0].go_to("evening-a");
+
+        studio.change(&[&decks[0]], &directly("evening-a", "evening-speakers"));
+        studio.go_on_with(vec![device(0, &[("evening-speakers", 1.0)])]);
+
+        play_until(&mut studio, 40);
+        without.playback.start_over();
+        play_until(&mut without, 40);
+        assert_ne!(without.playback.outputs[39], SILENCE);
+        assert_same(&studio.playback.outputs, &without.playback.outputs);
     }
 }

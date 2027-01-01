@@ -145,13 +145,17 @@ fn decode(
         return Err(AnalysisError::Failed(reason));
     }
     let played = Duration::from_secs_f64(frames as f64 / f64::from(source.sample_rate));
+    let stated = source.duration;
+    let stops_early = decoded
+        .stops_early(source, error.as_ref(), cancelled)
+        .ok_or(AnalysisError::Cancelled)?;
     Ok(Analysis {
-        duration: source.duration.unwrap_or(played),
+        duration: stated.unwrap_or(played),
         peaks: peaks.finish(),
         loudness: loudness.finish(),
-        cue_points: cue_points.finish(source.duration),
+        cue_points: cue_points.finish(stated),
         seek_points: seek_points.finish(),
-        stops_early: decoded.stops_early(source, error.as_ref()),
+        stops_early,
     })
 }
 
@@ -555,6 +559,34 @@ mod tests {
 
         assert_eq!(result, Err(AnalysisError::Cancelled));
         assert!(bytes_read.load(Ordering::SeqCst) < length / 10);
+    }
+
+    /// The part after the song is looked through for tags. A read that doesn't ask whether it is
+    /// cancelled counts as one that hangs.
+    #[test]
+    fn a_pass_asks_whether_it_is_cancelled_in_its_second_read_too() {
+        let song = fs::read(fixture("mp3-vbr-notoc.mp3")).unwrap();
+        let mp3 = [&song[20..], &vec![0; 2_000_000]].concat();
+        let length = mp3.len() as u64;
+        let (media, bytes_read) = counting(mp3.clone());
+        let analysis = analyze_media(media, Some("mp3"), || false).unwrap();
+        assert!(analysis.stops_early);
+        let all = bytes_read.load(Ordering::SeqCst);
+        // The probe reads the start of the file twice.
+        let second_read = length + 128 * 1024;
+        assert!(all > second_read + length / 2, "{all} bytes of {length}");
+
+        for cancel_at in (second_read..all - 64 * 1024).step_by(200_000) {
+            let (media, bytes_read) = counting(mp3.clone());
+
+            let result = analyze_media(media, Some("mp3"), || {
+                bytes_read.load(Ordering::SeqCst) >= cancel_at
+            });
+
+            assert!(result == Err(AnalysisError::Cancelled), "at {cancel_at}");
+            let read = bytes_read.load(Ordering::SeqCst);
+            assert!(read < cancel_at + 64 * 1024, "{read} after {cancel_at}");
+        }
     }
 
     #[test]

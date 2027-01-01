@@ -29,6 +29,9 @@ const LARGEST_REST: f64 = 0.1;
 /// go back to fill in the real one, and gives it 2 or 4 GiB, or a bit less.
 const MADE_UP_BYTES: f64 = 2e9;
 
+/// How much is read before the next look at whether the pass is cancelled.
+const BLOCK_BYTES: u64 = 32 * 1024;
+
 /// How far before the place where an Ogg file has been read its last page is looked for. Two streams
 /// read up to 32 KB ahead, with a page in between, and the page before that has to be whole.
 const OGG_PAGES_BACK: u64 = 4;
@@ -99,60 +102,79 @@ impl Decoded {
     }
 
     /// Whether these are only a part of the song in `source`, once it gives no more of them. `error`
-    /// is the one that it ended with.
-    pub fn stops_early(&self, source: Source, error: Option<&SymphoniaError>) -> bool {
+    /// is the one that it ended with. This can read the whole file again. `None` once `cancelled`.
+    pub fn stops_early(
+        &self,
+        source: Source,
+        error: Option<&SymphoniaError>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<bool> {
         // Another song starts in the file, and a deck plays only the first.
         if matches!(error, Some(SymphoniaError::ResetRequired)) {
-            return false;
+            return Some(false);
         }
         if source.is_ogg() {
-            return self.is_cut_off_ogg(source.into_stream());
+            return self.is_cut_off_ogg(source.into_stream(), cancelled);
         }
         let bytes_per_second = self.bytes as f64 / self.seconds;
         let stated = source.stated_seconds();
         if let Some(stated) = stated.filter(|stated| stated * bytes_per_second < MADE_UP_BYTES) {
-            return stated - self.seconds > MARGIN_SECONDS;
+            return Some(stated - self.seconds > MARGIN_SECONDS);
         }
         let mut stream = source.into_stream();
         let Some(length) = stream.byte_len() else {
-            return false;
+            return Some(false);
         };
         let rest = length.saturating_sub(self.read_to);
-        rest as f64 > length as f64 * LARGEST_REST && !holds_a_tag(&mut stream)
+        if rest as f64 <= length as f64 * LARGEST_REST {
+            return Some(false);
+        }
+        holds_a_tag(&mut stream, cancelled).map(|holds_a_tag| !holds_a_tag)
     }
 
     /// Whether an Ogg file ends in the middle of a page. A recording of a stream has no page that
     /// says it is the last, but all of its pages are whole. The length of the song is no proof: it is
-    /// the time in the last page, and that jumps where a stream has a gap.
-    fn is_cut_off_ogg(&self, mut stream: MediaSourceStream<'_>) -> bool {
+    /// the time in the last page, and that jumps where a stream has a gap. `None` once `cancelled`.
+    fn is_cut_off_ogg(
+        &self,
+        mut stream: MediaSourceStream<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<bool> {
         let start = self
             .read_to
             .saturating_sub(OGG_PAGES_BACK * MAX_PAGE_BYTES as u64);
         // A failed read is noted further out.
-        stream.seek(SeekFrom::Start(start)).is_ok()
-            && WithoutComments::new(InnerStream(stream))
-                .ends_in_a_broken_page()
-                .unwrap_or(false)
+        if stream.seek(SeekFrom::Start(start)).is_err() {
+            return Some(false);
+        }
+        WithoutComments::new(InnerStream(stream))
+            .ends_in_a_broken_page(cancelled)
+            .unwrap_or(Some(false))
     }
 }
 
 /// Whether a tag starts in the file, other than at its very start. One at the end that says a wrong
-/// size is still there, and then a large rest can be its cover.
-fn holds_a_tag(stream: &mut MediaSourceStream<'_>) -> bool {
+/// size is still there, and then a large rest can be its cover. `None` once `cancelled`.
+fn holds_a_tag(stream: &mut MediaSourceStream<'_>, cancelled: impl Fn() -> bool) -> Option<bool> {
     if stream.seek(SeekFrom::Start(1)).is_err() {
-        return false;
+        return Some(false);
     }
     let mut last_bytes = 0_u64;
-    while let Ok(byte) = stream.read_u8() {
-        last_bytes = last_bytes << 8 | u64::from(byte);
-        if matches!(
-            &last_bytes.to_be_bytes(),
-            b"APETAGEX" | [b'I', b'D', b'3', 2..=4, 0, ..]
-        ) {
-            return true;
+    while !cancelled() {
+        for _ in 0..BLOCK_BYTES {
+            let Ok(byte) = stream.read_u8() else {
+                return Some(false);
+            };
+            last_bytes = last_bytes << 8 | u64::from(byte);
+            if matches!(
+                &last_bytes.to_be_bytes(),
+                b"APETAGEX" | [b'I', b'D', b'3', 2..=4, 0, ..]
+            ) {
+                return Some(true);
+            }
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]

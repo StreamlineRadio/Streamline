@@ -55,18 +55,22 @@ impl<'s> WithoutComments<'s> {
     }
 
     /// Whether the song ends in a page that is damaged or cut off, from here on in the file. Other
-    /// bytes after its last whole page, such as a tag, are no part of it.
-    pub(crate) fn ends_in_a_broken_page(mut self) -> io::Result<bool> {
+    /// bytes after its last whole page, such as a tag, are no part of it. `None` once `cancelled`.
+    pub(crate) fn ends_in_a_broken_page(
+        mut self,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Option<bool>> {
         let mut is_broken = false;
-        loop {
+        while !cancelled() {
             match self.read_part()? {
-                Part::Page if self.part[5] & LAST_PAGE != 0 => return Ok(false),
+                Part::Page if self.part[5] & LAST_PAGE != 0 => return Ok(Some(false)),
                 Part::Page => is_broken = false,
                 Part::BrokenPage => is_broken = true,
-                Part::Other if self.part.is_empty() => return Ok(is_broken),
+                Part::Other if self.part.is_empty() => return Ok(Some(is_broken)),
                 Part::Other => {}
             }
         }
+        Ok(None)
     }
 
     fn read_part(&mut self) -> io::Result<Part> {
@@ -248,6 +252,7 @@ impl MediaSource for WithoutComments<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Cursor;
     use std::path::Path;
     use std::{fs, iter};
@@ -405,7 +410,37 @@ mod tests {
             let parts: Vec<usize> = song.iter().map(Vec::len).collect();
             let song = without_comments(Cursor::new(song.concat()));
 
-            assert_eq!(song.ends_in_a_broken_page().unwrap(), expected, "{parts:?}");
+            let found = song.ends_in_a_broken_page(|| false).unwrap();
+
+            assert_eq!(found, Some(expected), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn the_look_for_a_broken_page_asks_at_every_page_whether_it_is_cancelled() {
+        let cut_off = |rest: &[u8]| {
+            let page = page(0, 1, &[&[7; 300]]);
+            let song = [&page.repeat(50), &page[..200], rest].concat();
+            without_comments(Cursor::new(song))
+        };
+        // The other bytes are read in parts of 4 KB.
+        for (rest, parts) in [(vec![], 50), (vec![0xFF; 200_000], 90)] {
+            let asked = Cell::new(0);
+            let cancelled_at = |limit: usize| {
+                asked.set(0);
+                cut_off(&rest)
+                    .ends_in_a_broken_page(|| {
+                        asked.set(asked.get() + 1);
+                        asked.get() > limit
+                    })
+                    .unwrap()
+            };
+
+            assert_eq!(cancelled_at(usize::MAX), Some(true));
+            assert!(asked.get() > parts, "{} of {parts}", asked.get());
+            for limit in [0, 1, parts] {
+                assert_eq!(cancelled_at(limit), None, "after {limit}");
+            }
         }
     }
 

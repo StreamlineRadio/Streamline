@@ -6,9 +6,9 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use symphonia::core::checksum::Crc16Ansi;
-use symphonia::core::io::{MediaSource, Monitor};
+use symphonia::core::io::MediaSource;
 
+use crate::flac_frame::{FoundFrame, last_frame};
 use crate::id3v2::{FOOTER_START, HEADER_BYTES, synchsafe};
 
 const ID3V1_BYTES: usize = 128;
@@ -17,6 +17,10 @@ const APE_FOOTER_BYTES: usize = 32;
 /// How much of the end of a file is read at once, to see which tag it ends with. That takes the length
 /// of an ID3v1 tag, and the rest saves a read when there is a small tag.
 const TAIL_BYTES: u64 = 512;
+/// The same for a FLAC file, whose last frame is looked for too. A common one fits in this.
+const FLAC_TAIL_BYTES: u64 = 32 * 1024;
+/// This holds the longest frame that FLAC has.
+const LONGEST_FRAME_BYTES: u64 = 2 * 1024 * 1024 + 1024;
 /// No tag is shorter than lyrics without any text.
 const TAG_START_BYTES: u64 = 15;
 /// Some programs add a tag without looking for the one that is there. More than this in a row are
@@ -25,26 +29,54 @@ const MAX_TAGS: usize = 20;
 /// Lyrics can be before an ID3v1 tag. They end with their size, in digits, and this.
 const LYRICS3_END: &[u8] = b"LYRICS200";
 const LYRICS3_SIZE_DIGITS: usize = 6;
-/// How far before a tag the start of the frame before it is looked for. A common frame is found in
-/// the first, and the second holds the longest that FLAC has.
-const FRAME_WINDOWS: [u64; 2] = [32 * 1024, 2 * 1024 * 1024 + 1024];
-/// The audio of a frame can hold its sync code by chance, about once in 32 KB. This many are tried,
-/// so a file full of them doesn't take long.
-const SYNC_CODES_TRIED: usize = 16;
-
-/// `media`, a FLAC, MP3 or raw AAC file, ending where the tags at its end start, when it has some. A
-/// file that fails to read while they are looked for is used as it is, so it plays as far as it can
-/// be read. Only a failure to go back to its start fails this.
+/// `media`, an MP3 or a raw AAC file, ending where the tags at its end start, when it has some. A file
+/// that fails to read while they are looked for is used as it is, so it plays as far as it can be read.
+/// Only a failure to go back to its start fails this.
 pub(crate) fn without_end_tags(
     mut media: Box<dyn MediaSource>,
-    is_flac: bool,
 ) -> io::Result<Box<dyn MediaSource>> {
-    let Some(length) = media.byte_len().filter(|_| media.is_seekable()) else {
-        return Ok(media);
+    let audio_end = audio_end(media.as_mut(), TAIL_BYTES).unwrap_or(None);
+    ending_at(media, audio_end.map(|(end, _)| end))
+}
+
+/// Like [`without_end_tags`], of a FLAC file, and with its last whole frame.
+pub(crate) fn without_flac_end_tags(
+    mut media: Box<dyn MediaSource>,
+) -> io::Result<(Box<dyn MediaSource>, Option<FoundFrame>)> {
+    let (last_frame, end) = match last_flac_frame(media.as_mut()) {
+        Ok(Some((last_frame, end))) => (Some(last_frame), end),
+        _ => (None, None),
     };
-    let audio_end = audio_end(media.as_mut(), length, is_flac).unwrap_or(None);
-    media.seek(SeekFrom::Start(0))?;
-    Ok(match audio_end {
+    Ok((ending_at(media, end)?, last_frame))
+}
+
+/// The last whole frame, and where it ends when only tags come after it. The audio can hold the bytes a
+/// tag starts with by chance, and a file can be cut short before its tag.
+fn last_flac_frame(media: &mut dyn MediaSource) -> io::Result<Option<(FoundFrame, Option<u64>)>> {
+    let Some((end, mut tail)) = audio_end(media, FLAC_TAIL_BYTES)? else {
+        return Ok(None);
+    };
+    let mut last = last_frame(&tail);
+    // Without a tag there can be nothing but zeros at the end, in a copy that was cut off.
+    if last.is_none() && media.byte_len() != Some(end) {
+        tail = read_before(media, end, LONGEST_FRAME_BYTES)?;
+        last = last_frame(&tail);
+    }
+    Ok(last.map(|mut last| {
+        last.start += end - tail.len() as u64;
+        (last, last.is_at_the_end.then_some(end))
+    }))
+}
+
+/// `media` from its start, up to `end` when there is one.
+fn ending_at(
+    mut media: Box<dyn MediaSource>,
+    end: Option<u64>,
+) -> io::Result<Box<dyn MediaSource>> {
+    if media.is_seekable() {
+        media.seek(SeekFrom::Start(0))?;
+    }
+    Ok(match end.filter(|end| media.byte_len() != Some(*end)) {
         Some(end) => Box::new(EndingAt {
             media,
             end,
@@ -54,10 +86,13 @@ pub(crate) fn without_end_tags(
     })
 }
 
-/// Where the audio ends, in a file with tags after it.
-fn audio_end(media: &mut dyn MediaSource, length: u64, is_flac: bool) -> io::Result<Option<u64>> {
-    let mut end = length;
-    let mut tail = read_before(media, end, TAIL_BYTES)?;
+/// Where the tags at the end of a file start, or else the file ends, and about `tail_bytes` before that.
+/// `None` when that can't be told.
+fn audio_end(media: &mut dyn MediaSource, tail_bytes: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let Some(mut end) = media.byte_len().filter(|_| media.is_seekable()) else {
+        return Ok(None);
+    };
+    let mut tail = read_before(media, end, tail_bytes)?;
     for _ in 0..MAX_TAGS {
         let Some(tag) = last_tag_length(media, &tail, end)? else {
             break;
@@ -65,30 +100,18 @@ fn audio_end(media: &mut dyn MediaSource, length: u64, is_flac: bool) -> io::Res
         end -= tag;
         match tail.len().checked_sub(tag as usize) {
             Some(left) if left >= ID3V1_BYTES => tail.truncate(left),
-            _ => tail = read_before(media, end, TAIL_BYTES)?,
+            _ => tail = read_before(media, end, tail_bytes)?,
         }
     }
-    if end == length {
-        return Ok(None);
-    }
-    if !is_flac {
-        return Ok(Some(end));
-    }
-    // The audio can hold the bytes a tag starts with by chance, and a file can be cut short before
-    // its tag. Only what follows a whole frame is left out.
-    for window in FRAME_WINDOWS {
-        if ends_with_a_frame(&read_before(media, end, window)?) {
-            return Ok(Some(end));
-        }
-        if window >= end {
-            break;
-        }
-    }
-    Ok(None)
+    Ok(Some((end, tail)))
 }
 
 /// The `count` bytes before `end`, or all of them when there are fewer.
-fn read_before(media: &mut dyn MediaSource, end: u64, count: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_before(
+    media: &mut dyn MediaSource,
+    end: u64,
+    count: u64,
+) -> io::Result<Vec<u8>> {
     let start = end.saturating_sub(count);
     media.seek(SeekFrom::Start(start))?;
     let mut bytes = vec![0; (end - start) as usize];
@@ -169,25 +192,6 @@ fn ape_length(footer: &[u8; APE_FOOTER_BYTES], available: u64) -> u64 {
     } else {
         footer_length
     }
-}
-
-/// Whether `bytes` end with a whole FLAC frame: the last two are the checksum of what runs from a
-/// frame's sync code up to them. A frame and its checksum leave the checksum at 0, so the start of
-/// any earlier frame says the same, and one real start among those tried is enough.
-fn ends_with_a_frame(bytes: &[u8]) -> bool {
-    let Some((frame, checksum)) = bytes.split_last_chunk::<2>() else {
-        return false;
-    };
-    (0..frame.len().saturating_sub(1))
-        .rev()
-        // The sync code, and the bit that says whether the blocks of the file vary in length.
-        .filter(|&start| frame[start] == 0xFF && frame[start + 1] & 0xFE == 0xF8)
-        .take(SYNC_CODES_TRIED)
-        .any(|start| {
-            let mut frame_checksum = Crc16Ansi::new(0);
-            frame_checksum.process_buf_bytes(&frame[start..]);
-            frame_checksum.crc() == u16::from_be_bytes(*checksum)
-        })
 }
 
 /// The first `end` bytes of a file, as a file of their own.
@@ -588,11 +592,10 @@ mod tests {
         let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false).unwrap();
         let position = Duration::from_millis(2_500);
         let samples_after_the_seek = |file: Vec<u8>| {
-            let media = || Box::new(Cursor::new(file.clone()));
-            let mut source = Source::open(media(), Some("mp3")).unwrap();
-            let point = source.seek_point_before(&analysis.seek_points, position);
+            let media = Box::new(Cursor::new(file));
+            let mut source = Source::open(media, Some("mp3")).unwrap();
             source
-                .seek_from_point(position, point.unwrap(), media())
+                .seek(position, SeekMode::Exact, Some(&analysis.seek_points))
                 .unwrap();
             let mut samples = 0;
             while let Some(packet) = source.next_packet().unwrap() {
@@ -717,15 +720,15 @@ mod tests {
     }
 
     #[test]
-    fn the_check_for_a_tag_takes_one_read_and_a_tag_one_more() {
+    fn the_check_for_a_tag_takes_one_read() {
         let (reads, seeks) = calls_until_the_first_audio(flac(), None);
 
         let untagged = calls_until_the_first_audio(flac(), Some("flac"));
         let tagged = calls_until_the_first_audio([flac(), id3v1()].concat(), Some("flac"));
 
-        // There and back, and for a tag also to the frames before it.
+        // There and back. The frames before the tag come with it.
         assert_eq!(untagged, (reads + 1, seeks + 2));
-        assert_eq!(tagged, (reads + 2, seeks + 3));
+        assert_eq!(tagged, (reads + 1, seeks + 2));
     }
 
     /// The fixture with a tag, on a drive that can't read 1,000 bytes starting `before_the_tag`

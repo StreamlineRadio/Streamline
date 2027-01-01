@@ -832,7 +832,13 @@ fn assert_seek_time(read_gate: &Arc<ReadGate>) {
                 for seconds in [2.5, 0.5, 1.5, 0.2, 2.8] {
                     let started = Instant::now();
                     deck.seek(Duration::from_secs_f64(seconds), mode);
-                    let event = wait_for_event(&deck);
+                    let event = loop {
+                        match wait_for_event(&deck) {
+                            // The length of a song that doesn't say it can be found between the seeks.
+                            DeckEvent::LengthFound { .. } => {}
+                            event => break event,
+                        }
+                    };
                     assert!(
                         matches!(event, DeckEvent::Seeked { .. }),
                         "{name}: {event:?}"
@@ -859,9 +865,10 @@ fn seek_time_meets_the_spk_06_target_during_a_scan() {
     during_a_scan(assert_seek_time);
 }
 
-/// Exact seek times in one-hour MP3s, where Symphonia parses every frame header from the start of
-/// the file (backward) or from the read-ahead (forward). ADR 0001 measured 78 to 145 ms cold on an
-/// SSD. Each file is also seeked with the seek points of its analysis pass. Make the files with `fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>` and run:
+/// Exact seek times in one-hour MP3s, where a seek reads every frame header from the last known place
+/// before its position. ADR 0001 measured 78 to 145 ms cold on an SSD. Each file is also seeked with
+/// the seek points of its analysis pass. Make the files with
+/// `fixtures/audio/generate.sh --duration 3600 --mp3-only <dir>` and run:
 ///
 /// `STREAMLINE_LONG_MP3_DIR=<dir> cargo test -p streamline-media --release --test deck -- --ignored --nocapture long_mp3`
 ///

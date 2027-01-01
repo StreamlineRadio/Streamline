@@ -16,7 +16,7 @@ const POINT_BYTES: usize = 8 + 8 + 4;
 /// An MP3 frame: where it starts in the file and when it plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeekPoint {
-    /// In frames at the sample rate, as Symphonia numbers the packets of the file.
+    /// In samples per channel, from the first one that plays.
     pub timestamp: i64,
     pub byte_offset: u64,
     /// The four header bytes of the frame. A seek only uses the point when they are still there.
@@ -103,16 +103,12 @@ impl SeekPointsBuilder {
         }
     }
 
-    pub fn observe(&mut self, timestamp: i64, byte_offset: u64, header: [u8; 4]) {
-        if timestamp < self.next_at {
+    pub fn observe(&mut self, frame: SeekPoint) {
+        if frame.timestamp < self.next_at {
             return;
         }
-        self.points.push(SeekPoint {
-            timestamp,
-            byte_offset,
-            header,
-        });
-        self.next_at = timestamp - timestamp % self.interval + self.interval;
+        self.points.push(frame);
+        self.next_at = frame.timestamp - frame.timestamp % self.interval + self.interval;
     }
 
     pub fn finish(self) -> SeekPoints {
@@ -190,7 +186,11 @@ mod tests {
         // 1,152-sample frames; the first plays 1,105 samples before the start, like a LAME delay.
         for frame in 0..140 {
             let timestamp = frame * 1_152 - 1_105;
-            builder.observe(timestamp, frame as u64 * 417, [0xFF, 0xFB, 0x90, 0x00]);
+            builder.observe(SeekPoint {
+                timestamp,
+                byte_offset: frame as u64 * 417,
+                header: [0xFF, 0xFB, 0x90, 0x00],
+            });
         }
 
         let timestamps: Vec<i64> = builder

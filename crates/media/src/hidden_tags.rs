@@ -258,7 +258,7 @@ fn hide_mp4_tags(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::io::{Cursor, Read};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -268,39 +268,9 @@ mod tests {
     use super::*;
     use crate::analysis::analyze_media;
     use crate::source::Source;
-    use crate::test_files::{picture, song_with_pictures};
+    use crate::test_files::{CountingFile, picture, song_with_pictures};
 
     const PICTURE_BYTES: usize = 12 * 1024 * 1024;
-
-    /// A file that counts the bytes read from it.
-    struct CountingFile {
-        file: Cursor<Vec<u8>>,
-        bytes_read: Arc<AtomicU64>,
-    }
-
-    impl Read for CountingFile {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let read = self.file.read(buffer)?;
-            self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
-            Ok(read)
-        }
-    }
-
-    impl Seek for CountingFile {
-        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-            self.file.seek(to)
-        }
-    }
-
-    impl MediaSource for CountingFile {
-        fn is_seekable(&self) -> bool {
-            true
-        }
-
-        fn byte_len(&self) -> Option<u64> {
-            Some(self.file.get_ref().len() as u64)
-        }
-    }
 
     fn fixture(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

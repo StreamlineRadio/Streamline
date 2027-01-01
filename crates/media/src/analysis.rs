@@ -27,6 +27,7 @@ use crate::loudness::LoudnessMeter;
 use crate::peaks::{PEAK_LEVELS, PeaksBuilder};
 use crate::seek_points::{SeekPointsBuilder, seek_points_path};
 use crate::source::{ReadError, Source, packet_error};
+use crate::stoppable_file::StoppableFile;
 use crate::{CuePoints, LoadError, Loudness, Peaks, ReadGate, SeekPoints};
 
 /// What one pass learned about a song.
@@ -55,12 +56,12 @@ impl From<io::Error> for AnalysisError {
     }
 }
 
-/// Analyses the file at `path`. `cancelled` is asked between packets, and the pass returns
-/// [`AnalysisError::Cancelled`] as soon as it says yes.
+/// Analyses the file at `path`. `cancelled` is asked before every read and between packets, and the pass
+/// returns [`AnalysisError::Cancelled`] as soon as it says yes.
 pub fn analyze(
     path: &Path,
     read_gate: &Arc<ReadGate>,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Analysis, AnalysisError> {
     let media = GatedFile::open(path, read_gate)?;
     analyze_media(Box::new(media), extension_of(path), cancelled)
@@ -74,7 +75,7 @@ pub fn analyze_broken_file(
     broken_after: u64,
     panics: bool,
     read_gate: &Arc<ReadGate>,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Analysis, AnalysisError> {
     let media = BrokenFile::new(GatedFile::open(path, read_gate)?, broken_after, panics);
     analyze_media(Box::new(media), extension_of(path), cancelled)
@@ -89,15 +90,16 @@ fn extension_of(path: &Path) -> Option<&str> {
 pub(crate) fn analyze_media(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Analysis, AnalysisError> {
     let read_error = ReadError::default();
-    let media = read_error.watch(media);
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, cancelled)))
+    let media = read_error.watch(Box::new(StoppableFile::new(media, cancelled.clone())));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| decode(media, extension, &cancelled)))
         .unwrap_or(Err(AnalysisError::Failed(LoadError::Corrupt)));
     // A reader can take a read that fails for the end of the audio, or for damage in it, so
     // what it made of the file then says nothing about the file.
     match read_error.first() {
+        Some(_) if cancelled() => Err(AnalysisError::Cancelled),
         Some(kind) if outcome != Err(AnalysisError::Cancelled) => {
             Err(AnalysisError::Failed(LoadError::Io(kind)))
         }
@@ -111,13 +113,15 @@ fn decode(
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
     let position = ReadPosition::default();
-    let mut source = Source::open_with_offsets(position.follow(media), extension)
-        .map_err(AnalysisError::Failed)?;
+    let mut source =
+        Source::open(position.follow(media), extension).map_err(AnalysisError::Failed)?;
     let mut peaks = PeaksBuilder::new(source.sample_rate);
     let mut loudness = LoudnessMeter::new(source.sample_rate);
     let mut cue_points = CueFinder::new(source.sample_rate);
     let mut seek_points = SeekPointsBuilder::new(source.sample_rate);
+    let mut sample_rate = source.sample_rate;
     let mut frames = 0;
+    let mut seconds_before = 0.0;
     let mut decoded = Decoded::default();
     let mut stereo = Vec::new();
     let error = loop {
@@ -129,6 +133,14 @@ fn decode(
             Ok(None) => break None,
             Err(err) => break Some(err),
         };
+        if packet.sample_rate != sample_rate {
+            seconds_before += frames as f64 / f64::from(sample_rate);
+            frames = 0;
+            sample_rate = packet.sample_rate;
+            peaks.set_rate(sample_rate);
+            loudness.set_rate(sample_rate);
+            cue_points.set_rate(sample_rate);
+        }
         frames += (packet.samples.len() / packet.channels) as u64;
         decoded.push(&packet, &position);
         stereo.clear();
@@ -136,15 +148,16 @@ fn decode(
         peaks.push(&stereo);
         loudness.push(&stereo);
         cue_points.push(&stereo);
-        if let Some((offset, header)) = packet.location {
-            seek_points.observe(packet.timestamp, offset, header);
+        if let Some(frame) = packet.seek_point {
+            seek_points.observe(frame);
         }
     };
+    // A packet without samples never gets here.
     if frames == 0 {
         let reason = error.map_or(LoadError::NoAudio, packet_error);
         return Err(AnalysisError::Failed(reason));
     }
-    let played = Duration::from_secs_f64(frames as f64 / f64::from(source.sample_rate));
+    let played = Duration::from_secs_f64(seconds_before + frames as f64 / f64::from(sample_rate));
     let stated = source.duration;
     let stops_early = decoded
         .stops_early(source, error.as_ref(), cancelled)
@@ -551,9 +564,9 @@ mod tests {
         let mp3 = long_mp3(100);
         let length = mp3.len() as u64;
         let (media, bytes_read) = counting(mp3);
-        let polls = AtomicUsize::new(0);
+        let polls = Arc::new(AtomicUsize::new(0));
 
-        let result = analyze_media(media, Some("mp3"), || {
+        let result = analyze_media(media, Some("mp3"), move || {
             polls.fetch_add(1, Ordering::SeqCst) > 50
         });
 
@@ -578,14 +591,61 @@ mod tests {
 
         for cancel_at in (second_read..all - 64 * 1024).step_by(200_000) {
             let (media, bytes_read) = counting(mp3.clone());
+            let read = Arc::clone(&bytes_read);
 
-            let result = analyze_media(media, Some("mp3"), || {
-                bytes_read.load(Ordering::SeqCst) >= cancel_at
+            let result = analyze_media(media, Some("mp3"), move || {
+                read.load(Ordering::SeqCst) >= cancel_at
             });
 
             assert!(result == Err(AnalysisError::Cancelled), "at {cancel_at}");
             let read = bytes_read.load(Ordering::SeqCst);
             assert!(read < cancel_at + 64 * 1024, "{read} after {cancel_at}");
+        }
+    }
+
+    /// The next packet can come after a long damaged part.
+    #[test]
+    fn a_pass_asks_whether_it_is_cancelled_inside_a_damaged_part_too() {
+        const DAMAGED: usize = 2_000_000;
+        const MOST_IN_ONE_READ: u64 = 64 * 1024;
+        for name in [
+            "mp3-vbr-notoc.mp3",
+            "silence/gap.aac",
+            "flac.flac",
+            "opus.opus",
+        ] {
+            let song = fs::read(fixture(name)).unwrap();
+            let extension = extension_of(Path::new(name));
+            let (start, end) = song.split_at(song.len() / 2);
+            let file = [start, &vec![0x41; DAMAGED], end].concat();
+            let (media, bytes_read) = counting(file.clone());
+            let longest = Arc::new(AtomicU64::new(0));
+            let note_longest = {
+                let longest = Arc::clone(&longest);
+                let asked_at = Arc::new(AtomicU64::new(0));
+                move || {
+                    let read = bytes_read.load(Ordering::SeqCst);
+                    let before = asked_at.swap(read, Ordering::SeqCst);
+                    longest.fetch_max(read - before, Ordering::SeqCst);
+                    false
+                }
+            };
+
+            analyze_media(media, extension, note_longest).unwrap();
+
+            let longest = longest.load(Ordering::SeqCst);
+            assert!(longest <= MOST_IN_ONE_READ, "{name}: {longest} bytes");
+
+            let cancel_at = (start.len() + DAMAGED / 2) as u64;
+            let (media, bytes_read) = counting(file);
+            let read = Arc::clone(&bytes_read);
+            let result = analyze_media(media, extension, move || {
+                read.load(Ordering::SeqCst) >= cancel_at
+            });
+
+            assert!(result == Err(AnalysisError::Cancelled), "{name}");
+            let read = bytes_read.load(Ordering::SeqCst);
+            assert!(read < cancel_at + MOST_IN_ONE_READ, "{name}: {read} bytes");
         }
     }
 

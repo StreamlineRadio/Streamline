@@ -40,12 +40,19 @@
 
 	const ROLES = { action: 'menuitem', radio: 'menuitemradio', check: 'menuitemcheckbox' } as const;
 
+	/**
+	 * How long the pointer rests on another entry before that closes the submenu that is open. On its
+	 * way into the submenu it goes over the entries under its parent.
+	 */
+	const SUBMENU_REST_MS = 200;
+
 	/** Pointers that point from afar: a touch has no hover, and the tap that follows does the opening. */
 	const POINTERS_WITHOUT_HOVER = ['touch', 'pen'];
 
 	let barElement = $state<HTMLElement>();
 	let openId = $state<string>();
 	let openSubmenuId = $state<string>();
+	let restTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastFocusedId = $state<string>();
 	let dialogOpen = $state(hasDialog());
 	let viewport = $state(measureViewport());
@@ -221,19 +228,38 @@
 		if (openId !== undefined && openId !== menuId) open(menuId, 'title');
 	}
 
+	/** Runs `follow` at once, or once the pointer rests when a submenu is open. */
+	function followPointer(follow: () => void) {
+		clearTimeout(restTimer);
+		if (openSubmenuId === undefined) follow();
+		else restTimer = setTimeout(follow, SUBMENU_REST_MS);
+	}
+
+	const stayInSubmenu = () => clearTimeout(restTimer);
+
+	// The submenu can close another way before the pointer has rested.
+	$effect(() => {
+		void openSubmenuId;
+		return stayInSubmenu;
+	});
+
 	function hoverSubmenuParent(event: PointerEvent, entry: MenuEntry) {
 		if (POINTERS_WITHOUT_HOVER.includes(event.pointerType) || entry.disabled) return;
-		// Without this the focus would go with the other submenu, and the menu would get no more keys.
-		if (openSubmenuId !== entry.id && openSubmenuElement()?.contains(document.activeElement)) {
-			submenuParentOf(entry.id)?.focus();
-		}
-		openSubmenu(entry.id, false);
+		followPointer(() => {
+			// Without this the focus would go with the other submenu, and the menu would get no more keys.
+			if (openSubmenuId !== entry.id && openSubmenuElement()?.contains(document.activeElement)) {
+				submenuParentOf(entry.id)?.focus();
+			}
+			openSubmenu(entry.id, false);
+		});
 	}
 
 	/** Leaving the entry of a submenu for the submenu doesn't close it. Only another entry of the menu does. */
 	function hoverEntryWithoutSubmenu(event: PointerEvent) {
 		if (POINTERS_WITHOUT_HOVER.includes(event.pointerType)) return;
-		closeSubmenu(openSubmenuElement()?.contains(document.activeElement) ?? false);
+		followPointer(() =>
+			closeSubmenu(openSubmenuElement()?.contains(document.activeElement) ?? false)
+		);
 	}
 
 	/** A menu that reaches past the right edge of a small window moves left, and never grows past it. */
@@ -398,6 +424,7 @@
 							aria-label={entry.label}
 							data-level="sub"
 							class="absolute {MENU_CLASS}"
+							onpointerenter={stayInSubmenu}
 							{@attach placeSubmenu(entry.id)}
 						>
 							<div role="group" aria-label={entry.label}>

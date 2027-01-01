@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MenuBar, { type Menu } from './MenuBar.svelte';
 
@@ -890,7 +891,7 @@ describe('MenuBar', () => {
 			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
 		});
 
-		it('closes when the pointer moves onto another entry of the menu', async () => {
+		it('closes once the pointer rests on another entry of the menu', async () => {
 			render(MenuBar, { menus: settings() });
 			await openSettings();
 			await fireEvent.pointerEnter(parent());
@@ -898,7 +899,44 @@ describe('MenuBar', () => {
 
 			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Plain' }));
 
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+			await waitFor(() =>
+				expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument()
+			);
+		});
+
+		it('stays open when the pointer goes over another entry on the way to it', async () => {
+			render(MenuBar, { menus: settings() });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+			vi.useFakeTimers();
+
+			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Plain' }));
+			vi.advanceTimersByTime(100);
+			await fireEvent.pointerEnter(screen.getByRole('menu', { name: 'Host' }));
+			vi.advanceTimersByTime(1000);
+			await tick();
+
+			expect(screen.getByRole('menu', { name: 'Host' })).toBeInTheDocument();
+		});
+
+		it('stays closed when it was closed with a key while the pointer rested on another entry', async () => {
+			const twoSubmenus = settings();
+			twoSubmenus[0].entries.push({ id: 'other', label: 'Other', entries: [] });
+			render(MenuBar, { menus: twoSubmenus });
+			await openSettings();
+			await fireEvent.pointerEnter(parent());
+			await submenu();
+			vi.useFakeTimers();
+
+			await fireEvent.pointerEnter(screen.getByRole('menuitem', { name: 'Other' }));
+			await key(parent(), 'Escape');
+			vi.advanceTimersByTime(1000);
+			await tick();
+
 			expect(screen.queryByRole('menu', { name: 'Host' })).not.toBeInTheDocument();
+			expect(screen.queryByRole('menu', { name: 'Other' })).not.toBeInTheDocument();
 		});
 
 		it('runs the entry that is chosen and closes everything, with the focus on the title', async () => {

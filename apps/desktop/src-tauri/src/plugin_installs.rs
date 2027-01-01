@@ -539,14 +539,7 @@ pub(crate) mod tests {
     use crate::module_switches::tests::lifecycle;
     use crate::ui_messages::MESSAGE_FILES;
 
-    include!("../../../../qa17_probe.rs"); // QA17
-
-    #[test]
-    fn a_qa17_probe() {
-        qa17::start();
-    }
-
-    const WAIT: Duration = Duration::from_secs(60); // QA17
+    const WAIT: Duration = Duration::from_secs(20);
     pub(crate) const JINGLES: &str = "com.alice.jingles";
     /// A component with nothing in it, which starts and runs.
     const EMPTY_LOGIC: &[u8] = b"\0asm\x0d\0\x01\0";
@@ -568,8 +561,6 @@ pub(crate) mod tests {
 
     impl Rig {
         pub fn new() -> Self {
-            qa17::start(); // QA17
-            let started = Instant::now(); // QA17
             let folder = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::new(1));
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
@@ -587,9 +578,6 @@ pub(crate) mod tests {
                 Arc::clone(&toasts),
                 tauri::async_runtime::handle().inner().clone(),
             );
-            if started.elapsed() > Duration::from_secs(1) {
-                qa17::say(&format!("Rig::new {:?}", started.elapsed()));
-            } // QA17
             Rig {
                 folder,
                 store,
@@ -636,11 +624,6 @@ pub(crate) mod tests {
             loop {
                 let shown = self.field(INTERFACE);
                 if shown["file"] == file && shown["step"]["kind"] == step {
-                    let took =
-                        WAIT.saturating_sub(deadline.saturating_duration_since(Instant::now())); // QA17
-                    if took > Duration::from_secs(1) {
-                        qa17::say(&format!("until {step} of {file} {took:?}"));
-                    } // QA17
                     return shown;
                 }
                 assert!(Instant::now() < deadline, "{shown} is not {step} of {file}");

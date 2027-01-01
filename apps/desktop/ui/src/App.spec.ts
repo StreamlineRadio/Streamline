@@ -989,6 +989,30 @@ describe('App', () => {
 			expect(field()).toHaveValue('25');
 		});
 
+		it('of one without a window open from the Settings menu too, without the list of plugins', async () => {
+			const headless = (name: string) => form({ name: { en: name }, isHeadless: true }, true);
+			await openWith({
+				[NOTES]: form(),
+				[LOGGER]: headless('Logger'),
+				'com.alice.archive': headless('Archive')
+			});
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Modules without a window' }));
+
+			const submenu = await screen.findByRole('menu', { name: 'Modules without a window' });
+			const names = within(submenu).getAllByRole('menuitem');
+			expect(names.map((entry) => entry.textContent?.trim())).toEqual(['Archive', 'Logger']);
+			await fireEvent.click(names[1]);
+
+			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			expect(screen.getAllByRole('dialog')).toEqual([dialog]);
+			expect(dialog).toHaveTextContent('Logger');
+			await enter('25');
+			await saveSettings();
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, '{"number":25}');
+			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		});
+
 		it('go when it is turned off, and stay closed when it is back', async () => {
 			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
 			await openWith({ [LOGGER]: logger });
@@ -1245,7 +1269,7 @@ describe('App', () => {
 		subscriptions[0][0].onmessage(messages);
 	};
 
-	it('shows what a module without a window says, apart from the toasts', async () => {
+	it('shows what a module without a window says among the toasts', async () => {
 		render(App);
 
 		await hostSends([
@@ -1260,16 +1284,30 @@ describe('App', () => {
 						state: {
 							moduleId: 'com.alice.jingles',
 							name: { en: 'Jingles' },
-							open: [{ id: 1, kind: 'info', text: 'Ready.', countdownMs: 8000, repeats: 0 }]
+							open: [{ id: 2, lastSaid: 2, kind: 'info', text: 'Ready.', countdownMs: 8000 }]
+						}
+					},
+					{
+						instance: 'host',
+						interface: 'streamline:toasts@1',
+						state: {
+							open: [1, 3].map((id) => ({
+								id,
+								kind: 'info',
+								messageKey: `own ${id}`,
+								params: {},
+								countdownMs: null,
+								actionKey: null
+							}))
 						}
 					}
 				]
 			}
 		]);
 
-		const messages = await screen.findByRole('group', { name: 'Message from Jingles' });
-		expect(within(messages).getByRole('alert')).toHaveTextContent('Ready.');
-		expect(screen.getAllByText('Ready.')).toHaveLength(1);
+		await screen.findByText('Ready.');
+		const texts = screen.getAllByRole('alert').map((alert) => alert.textContent?.trim());
+		expect(texts).toEqual(['own 3', 'Jingles:\u00a0Ready.', 'own 1']);
 	});
 
 	describe('the toasts', () => {

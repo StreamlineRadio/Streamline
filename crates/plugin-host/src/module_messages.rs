@@ -1,6 +1,6 @@
-//! Messages to the user of a module without a window, `streamline:host/messages`. The open ones are
-//! state in the store, apart from the toasts of the app: the main window shows them with the name of
-//! the module, and whatever a module says can't push out what the app says.
+//! Messages to the user of a module without a window, `streamline:host/messages`. The main window
+//! shows them between the toasts of the app, with the name of the module. In the store they are apart
+//! from those, so whatever a module says can't push out what the app says.
 //!
 //! They follow the rules of the messages in the window of a module. The webview closes one when its
 //! countdown ends or when the user closes it.
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_core::toasts::ToastKind;
+use streamline_core::toasts::{ToastId, ToastKind, next_toast_id};
 use wasmtime::component::Linker;
 
 use crate::host_api::streamline::host::messages::{Kind, ShowError};
@@ -28,9 +28,7 @@ const MESSAGES: &str = "streamline:host/messages@1.0.0";
 
 /// How many a module can show before it has to wait.
 pub(crate) const AT_ONCE: u32 = 10;
-/// How many the webview shows of a module. The others wait behind a "+N".
-const SHOWN: usize = 3;
-/// One more closes the oldest.
+/// One more closes the one that was said longest ago.
 const MAX_OPEN: usize = 20;
 
 pub(crate) fn link(
@@ -53,19 +51,21 @@ pub struct ModuleMessages {
     pub module_id: String,
     /// The name of the module by language.
     pub name: Name,
-    /// The oldest first.
+    /// The one that was said longest ago first.
     pub open: Vec<ModuleMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleMessage {
-    pub id: u32,
+    /// Stays the same when the module says it again.
+    pub id: ToastId,
+    /// Higher than those of all that was said before it. Saying it again gives it a new one, and its
+    /// countdown starts over.
+    pub last_said: ToastId,
     pub kind: ToastKind,
     pub text: String,
     pub countdown_ms: u32,
-    /// How often the module showed the same again. Its countdown starts over each time.
-    pub repeats: u32,
 }
 
 impl From<Kind> for ToastKind {
@@ -83,12 +83,8 @@ impl From<Kind> for ToastKind {
 #[derive(Default)]
 pub(crate) struct OpenMessages(Mutex<Open>);
 
-#[derive(Default)]
-struct Open {
-    /// Of those that have any.
-    by_module: HashMap<String, ModuleMessages>,
-    next_id: u32,
-}
+/// By module id, of those that have any.
+type Open = HashMap<String, ModuleMessages>;
 
 impl Modules {
     fn show_message(
@@ -128,9 +124,7 @@ impl OpenMessages {
 
     fn show(&self, store: &Store, module_id: &str, name: &Name, kind: ToastKind, text: &str) {
         let mut open = self.lock();
-        let next_id = open.next_id;
         let messages = open
-            .by_module
             .entry(module_id.to_owned())
             .or_insert_with(|| ModuleMessages {
                 module_id: module_id.to_owned(),
@@ -138,40 +132,38 @@ impl OpenMessages {
                 open: Vec::new(),
             });
         let shown = &mut messages.open;
+        let last_said = next_toast_id();
         let same = shown
             .iter()
             .position(|message| message.kind == kind && message.text == text);
-        if let Some(index) = same {
-            shown[index].repeats = shown[index].repeats.wrapping_add(1);
-            // One that waits comes to the front, or this would show nothing.
-            if index + SHOWN < shown.len() {
-                let message = shown.remove(index);
-                shown.push(message);
-            }
-        } else {
-            shown.push(ModuleMessage {
-                id: next_id,
+        let message = match same {
+            Some(index) => ModuleMessage {
+                last_said,
+                ..shown.remove(index)
+            },
+            None => ModuleMessage {
+                id: last_said,
+                last_said,
                 kind,
                 text: text.to_owned(),
                 countdown_ms: kind.countdown_ms(),
-                repeats: 0,
-            });
-            if shown.len() > MAX_OPEN {
-                shown.remove(0);
-            }
+            },
+        };
+        shown.push(message);
+        if shown.len() > MAX_OPEN {
+            shown.remove(0);
         }
         publish(store, messages);
-        open.next_id = next_id.wrapping_add(u32::from(same.is_none()));
     }
 
     fn close(&self, store: &Store, module_id: &str, message_id: u32) {
         let mut open = self.lock();
-        let Some(messages) = open.by_module.get_mut(module_id) else {
+        let Some(messages) = open.get_mut(module_id) else {
             return;
         };
         messages.open.retain(|message| message.id != message_id);
         if messages.open.is_empty() {
-            open.by_module.remove(module_id);
+            open.remove(module_id);
             store.remove(module_id, MODULE_MESSAGES_INTERFACE);
         } else {
             publish(store, messages);
@@ -181,7 +173,7 @@ impl OpenMessages {
     /// The instance stopped, and its messages go with it.
     pub(crate) fn close_all_of(&self, store: &Store, instance_id: &str) {
         let mut open = self.lock();
-        if open.by_module.remove(instance_id).is_some() {
+        if open.remove(instance_id).is_some() {
             store.remove(instance_id, MODULE_MESSAGES_INTERFACE);
         }
     }
@@ -230,7 +222,7 @@ mod tests {
 
         fn open(&self) -> Vec<ModuleMessage> {
             let open = self.messages.lock();
-            let messages = open.by_module.get(JINGLES);
+            let messages = open.get(JINGLES);
             messages.map_or_else(Vec::new, |messages| messages.open.clone())
         }
 
@@ -256,31 +248,50 @@ mod tests {
         rig.show("two");
         rig.show("one");
 
-        let open = rig.open();
-        assert_eq!(rig.texts(), ["one", "two"], "it keeps its place");
-        assert_eq!([open[0].repeats, open[1].repeats], [1, 0]);
+        assert_eq!(rig.texts(), ["two", "one"]);
 
         let name = Name::new();
         let error = ToastKind::Error;
         rig.messages.show(&rig.store, JINGLES, &name, error, "one");
         assert_eq!(
             rig.texts(),
-            ["one", "two", "one"],
+            ["two", "one", "one"],
             "an error is another one"
         );
     }
 
     #[test]
-    fn a_message_that_waits_comes_to_the_front_when_it_is_said_again() {
+    fn a_message_that_is_said_again_keeps_its_id_and_gets_a_higher_number() {
         let rig = Rig::new();
         for text in ["one", "two", "three", "four"] {
             rig.show(text);
         }
+        let before = rig.open();
+        assert!(before.iter().all(|message| message.last_said == message.id));
 
-        rig.show("two");
-        assert_eq!(rig.texts(), ["one", "two", "three", "four"]);
+        for text in ["one", "four"] {
+            rig.show(text);
+        }
+
+        let open = rig.open();
+        assert_eq!(rig.texts(), ["two", "three", "one", "four"]);
+        assert_eq!(open[..2], before[1..3], "nothing changes for the others");
+        assert_eq!([open[2].id, open[3].id], [before[0].id, before[3].id]);
+        assert!(before[3].id < open[2].last_said && open[2].last_said < open[3].last_said);
+    }
+
+    #[test]
+    fn messages_and_toasts_are_numbered_together() {
+        let rig = Rig::new();
+        let before = next_toast_id();
         rig.show("one");
-        assert_eq!(rig.texts(), ["two", "three", "four", "one"]);
+        let between = next_toast_id();
+        rig.show("two");
+
+        let [one, two] = &rig.open()[..] else {
+            panic!("there are two");
+        };
+        assert!(before < one.id && one.id < between && between < two.id);
     }
 
     #[test]
@@ -293,6 +304,12 @@ mod tests {
         let texts = rig.texts();
         assert_eq!(texts.len(), MAX_OPEN);
         assert_eq!(texts[0], "1");
+
+        rig.show("1");
+        rig.show("one more");
+        let texts = rig.texts();
+        assert!(texts.contains(&"1".to_owned()), "it was just said");
+        assert!(!texts.contains(&"2".to_owned()));
     }
 
     #[test]

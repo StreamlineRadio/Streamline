@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { onMount, untrack, type Snippet } from 'svelte';
 	import { m } from './paraglide/messages.js';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import {
@@ -13,6 +13,8 @@
 
 	interface Props {
 		message: string;
+		/** Comes before the message on its first line, such as the name of who says it. */
+		sender?: Snippet;
 		type: 'error' | 'warning' | 'success' | 'info';
 		onClose: () => void;
 		/** How long the toast stays open. `null` keeps it open until the user closes it. */
@@ -21,9 +23,9 @@
 		onAction?: () => void;
 		/** Small text over the full width, at most 2 lines, with an arrow that opens the rest. */
 		compact?: boolean;
-		/** The toast is in a stack that grows upward. Its buttons are then at the bottom, where they keep
-		 * their place when the whole message opens. */
-		growsUpward?: boolean;
+		/** Shows at most 2 lines too, in the normal form. The whole message gets as high as the box
+		 * around the toast lets it, and scrolls in that. */
+		clamped?: boolean;
 		/** What the close button is called, for a toast whose X does something other than dismiss. */
 		closeLabel?: string;
 		/** The owner holds the countdown, as the pointer does. It starts over from the full time when it lets go. */
@@ -33,13 +35,14 @@
 	}
 	const {
 		message,
+		sender,
 		type,
 		onClose,
 		durationMs = 8000,
 		actionLabel,
 		onAction,
 		compact = false,
-		growsUpward = false,
+		clamped = false,
 		closeLabel,
 		hold = false,
 		renewed = 0
@@ -84,6 +87,7 @@
 	// of one line is as high as its text and not as high as its buttons, which left more space under
 	// the text than above it. The button stays in the middle of that one line.
 	const buttonMargin = $derived(compact ? '-mt-[1.5px] -mb-[3.5px]' : '-mb-1');
+	const buttonSize = $derived(compact ? 'h-5 w-5' : 'h-6 w-6');
 	const selectable = $derived((type === 'error' || type === 'warning') && 'select-text');
 
 	// `cycle` re-keys the countdown ring so its CSS animation restarts from full. The ring takes no
@@ -133,14 +137,20 @@
 	const messageId = $props.id();
 	let opened = $state(false);
 	let cutOff = $state(false);
+	let scrolls = $state(false);
 
-	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it, so
-	// only the 2 lines tell whether there is more.
-	function watchCutOff(messageElement: HTMLElement) {
+	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it or
+	// scrolls, so only the 2 lines tell whether there is more. Reads `opened` here and not in the
+	// observer, which starts anew then: the box can keep its size when the message opens.
+	// Once it scrolled it counts as such until it closes, as the tab stop may have the focus by then.
+	function watchOverflow(element: HTMLElement) {
+		const isOpened = opened;
 		const observer = new ResizeObserver(() => {
-			if (!opened) cutOff = messageElement.scrollHeight > messageElement.clientHeight;
+			const overflows = element.scrollHeight > element.clientHeight;
+			if (!isOpened) cutOff = overflows;
+			scrolls = isOpened && (scrolls || overflows);
 		});
-		observer.observe(messageElement);
+		observer.observe(element);
 		return () => observer.disconnect();
 	}
 </script>
@@ -184,20 +194,26 @@
 	>
 		<FontAwesomeIcon icon={style.icon} />
 	</span>
-	<div class="flex min-w-0 flex-1 flex-col items-start gap-2 wrap-anywhere">
-		{#if compact}
+	<div class="flex min-w-0 flex-1 flex-col items-start gap-2 self-stretch wrap-anywhere">
+		{#if compact || clamped}
+			<!-- WebKitGTK gives a box that scrolls no tab stop of its own. -->
 			<span
 				id={messageId}
 				class={[
-					opened ? 'max-h-[calc(100cqh-0.5rem-1px)] overflow-y-auto' : 'line-clamp-2',
+					opened ? 'overflow-y-auto' : 'line-clamp-2',
+					compact ? opened && 'max-h-[calc(100cqh-0.5rem-1px)]' : 'leading-5',
+					'rounded-sm focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none',
 					selectable
 				]}
-				{@attach watchCutOff}
+				{...clamped && opened && scrolls
+					? { tabindex: 0, role: 'group', 'aria-labelledby': messageId }
+					: {}}
+				{@attach watchOverflow}
 			>
-				{message}
+				{@render sender?.()}{message}
 			</span>
 		{:else}
-			<span class={['leading-5', selectable]}>{message}</span>
+			<span class={['leading-5', selectable]}>{@render sender?.()}{message}</span>
 		{/if}
 		{#if actionLabel}
 			<button
@@ -210,7 +226,7 @@
 			</button>
 		{/if}
 	</div>
-	{#if compact && (cutOff || opened)}
+	{#if (compact || clamped) && (cutOff || opened)}
 		<button
 			type="button"
 			onclick={() => (opened = !opened)}
@@ -218,12 +234,7 @@
 			aria-label={m.toast_whole_message()}
 			aria-expanded={opened}
 			aria-controls={messageId}
-			class={[
-				'flex h-5 w-5 shrink-0 items-center justify-center',
-				{ 'self-end': growsUpward },
-				buttonMargin,
-				style.close
-			]}
+			class={['flex shrink-0 items-center justify-center', buttonSize, buttonMargin, style.close]}
 		>
 			<span class={['flex', { 'rotate-180': opened }]}>
 				<FontAwesomeIcon icon={faChevronDown} />
@@ -236,8 +247,7 @@
 		data-toast-dismiss
 		class={[
 			'relative flex shrink-0 items-center justify-center',
-			compact ? 'h-5 w-5' : 'h-6 w-6',
-			{ 'self-end': growsUpward },
+			buttonSize,
 			buttonMargin,
 			style.close
 		]}

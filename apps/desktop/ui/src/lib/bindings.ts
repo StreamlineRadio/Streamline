@@ -1332,12 +1332,16 @@ export type ModuleInstance = {
 };
 
 export type ModuleMessage = {
+	/**  Stays the same when the module says it again. */
 	id: number,
+	/**
+	 *  Higher than those of all that was said before it. Saying it again gives it a new one, and its
+	 *  countdown starts over.
+	 */
+	lastSaid: number,
 	kind: ToastKind,
 	text: string,
 	countdownMs: number,
-	/**  How often the module showed the same again. Its countdown starts over each time. */
-	repeats: number,
 };
 
 /**  What a module shows now. */
@@ -1345,7 +1349,7 @@ export type ModuleMessages = {
 	moduleId: string,
 	/**  The name of the module by language. */
 	name: { [key in string]: string },
-	/**  The oldest first. */
+	/**  The one that was said longest ago first. */
 	open: ModuleMessage[],
 };
 
@@ -1469,6 +1473,8 @@ export type OpenInstall_Deserialize = {
 	plugin?: PluginDetails_Deserialize | null,
 	/**  What changes for the plugin when it is installed already. */
 	update?: PluginUpdate_Deserialize | null,
+	/**  Who made the removed plugin whose kept data this one gets, when that was another maker. */
+	keptFrom?: string | null,
 	step: InstallStep_Deserialize,
 };
 
@@ -1481,6 +1487,8 @@ export type OpenInstall_Serialize = {
 	plugin: PluginDetails_Serialize | null,
 	/**  What changes for the plugin when it is installed already. */
 	update: PluginUpdate_Serialize | null,
+	/**  Who made the removed plugin whose kept data this one gets, when that was another maker. */
+	keptFrom: string | null,
 	step: InstallStep_Serialize,
 };
 

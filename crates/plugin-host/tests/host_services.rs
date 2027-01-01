@@ -229,20 +229,6 @@ impl Rig {
         wait_until("it runs", || self.status(instance) == "running");
     }
 
-    /// The texts of its open messages, with how often each was repeated.
-    fn messages(&self) -> Vec<(String, u64)> {
-        let shown = self.entry(&self.module_id, MODULE_MESSAGES_INTERFACE);
-        let Some(Value::Array(open)) = shown.map(|shown| shown["open"].clone()) else {
-            return Vec::new();
-        };
-        open.iter()
-            .map(|message| {
-                let text = message["text"].as_str().unwrap().to_owned();
-                (text, message["repeats"].as_u64().unwrap())
-            })
-            .collect()
-    }
-
     /// The lines that the log has about the module.
     fn log(&self) -> Vec<String> {
         let log = String::from_utf8(log().0.lock().unwrap().clone()).unwrap();
@@ -730,32 +716,41 @@ fn a_module_without_a_window_shows_messages() {
     let shown = rig
         .entry(&rig.module_id, MODULE_MESSAGES_INTERFACE)
         .unwrap();
+    // The app numbers all messages together, also those of the other tests here.
+    let number = |index: usize, field| shown["open"][index][field].as_u64().unwrap();
+    let (warning_id, ready_id) = (number(0, "id"), number(1, "id"));
+    let said_again = number(1, "lastSaid");
+    assert!(ready_id < warning_id && warning_id < said_again);
     assert_eq!(
-        Value::Object(shown),
+        json!(shown),
         json!({
             "moduleId": "com.alice.shows",
             "name": { "en": "Background", "nl": "Achtergrond" },
             "open": [
                 {
-                    "id": 0,
-                    "kind": "info",
-                    "text": "The jingles are ready.",
-                    "countdownMs": 8_000,
-                    "repeats": 1,
-                },
-                {
-                    "id": 1,
+                    "id": warning_id,
+                    "lastSaid": warning_id,
                     "kind": "warning",
                     "text": "é".repeat(1_000),
                     "countdownMs": 15_000,
-                    "repeats": 0,
+                },
+                {
+                    "id": ready_id,
+                    "lastSaid": said_again,
+                    "kind": "info",
+                    "text": "The jingles are ready.",
+                    "countdownMs": 8_000,
                 },
             ]
         })
     );
 
-    rig.modules.close_message(&rig.module_id, 0);
-    assert_eq!(rig.messages(), [("é".repeat(1_000), 0)]);
+    rig.modules
+        .close_message(&rig.module_id, u32::try_from(ready_id).unwrap());
+    let left = rig
+        .entry(&rig.module_id, MODULE_MESSAGES_INTERFACE)
+        .unwrap();
+    assert_eq!(left["open"], json!([shown["open"][0]]));
 
     rig.lifecycle.set_enabled(&rig.module_id, false).unwrap();
     assert_eq!(rig.entry(&rig.module_id, MODULE_MESSAGES_INTERFACE), None);

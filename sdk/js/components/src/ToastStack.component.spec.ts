@@ -16,11 +16,14 @@ const fourth = item(4, 'fourth');
 
 /** Draws each toast as its text and an X, and notes which toasts were drawn, in the order they were. */
 const drawn: string[] = [];
+/** What each drawn toast gets now, as the text it was drawn with stays. */
+const given = new Map<number, () => Item>();
 const toast = createRawSnippet((shown: () => Item) => ({
 	render: () =>
 		`<p role="alert">${shown().text}<button data-toast-dismiss aria-label="Dismiss ${shown().text}"><svg></svg></button></p>`,
 	setup: () => {
 		drawn.push(shown().text);
+		given.set(shown().id, shown);
 	}
 }));
 
@@ -73,6 +76,15 @@ describe('ToastStack', () => {
 			const stays = screen.getByText('first').parentElement!;
 			expect(stays).not.toHaveClass('invisible');
 			expect(stays).toHaveProperty('inert', false);
+		});
+
+		it('gives a toast that changes in its place what it says now', async () => {
+			const { container, rerender } = renderStack([first, second]);
+			await fireEvent.pointerOver(container.firstElementChild!);
+
+			await rerender({ toasts: [item(1, 'changed'), second] });
+
+			expect(given.get(1)!().text).toBe('changed');
 		});
 
 		it('closes the stack up when the pointer leaves', async () => {
@@ -291,51 +303,33 @@ describe('ToastStack', () => {
 		});
 	});
 
-	describe('while its owner holds it', () => {
-		const gapOf = (text: string) => screen.getByText(text).parentElement!;
+	describe('whose owner picks what shows', () => {
+		/** All but the ones that say `no`, and two at most. */
+		const pick = (newestFirst: Item[]) =>
+			newestFirst.filter(({ text }) => !text.startsWith('no')).slice(0, 2);
+		const not = item(5, 'not this one');
+		const waitingCount = () => screen.queryByText(/^\+\d+$/);
 
-		it('keeps every toast in its place, also when one closes and another opens', async () => {
-			const { rerender } = renderStack([first, second]);
-			await rerender({ hold: true });
+		it('shows those, and counts the others as waiting', () => {
+			render(ToastStack<Item>, { toasts: [first, second, third, not], pick, toast });
 
-			await rerender({ toasts: [second, third] });
-
-			expect(shownTexts()).toEqual(['second', 'first']);
-			expect(gapOf('first')).toHaveClass('invisible');
-			expect(gapOf('first')).toHaveProperty('inert', true);
-			expect(gapOf('second')).not.toHaveClass('invisible');
-			expect(screen.getByText('+1')).toBeInTheDocument();
+			expect(shownTexts()).toEqual(['third', 'second']);
+			expect(waitingCount()).toHaveTextContent('+2');
 		});
 
-		it('leaves a gap for a toast closed with its X too', async () => {
-			const { container, rerender } = renderStack([first, second, third], 2);
-			await rerender({ hold: true });
+		it('asks again when one is closed with its X under the pointer', async () => {
+			const { container, rerender } = render(ToastStack<Item>, {
+				toasts: [first, not, second, third],
+				pick,
+				toast
+			});
 			await fireEvent.pointerOver(container.firstElementChild!);
 
 			await pressX('third');
-			await rerender({ toasts: [first, second] });
-
-			expect(shownTexts()).toEqual(['third', 'second']);
-			expect(gapOf('third')).toHaveClass('invisible');
-		});
-
-		it('keeps the gaps once every toast has closed', async () => {
-			const { rerender } = renderStack([first, second]);
-			await rerender({ hold: true });
-
-			await rerender({ toasts: [] });
+			await rerender({ toasts: [first, not, second] });
 
 			expect(shownTexts()).toEqual(['second', 'first']);
-		});
-
-		it('closes up when its owner lets go', async () => {
-			const { rerender } = renderStack([first, second]);
-			await rerender({ hold: true });
-			await rerender({ toasts: [second, third] });
-
-			await rerender({ hold: false });
-
-			expect(shownTexts()).toEqual(['third', 'second']);
+			expect(waitingCount()).toHaveTextContent('+1');
 		});
 	});
 

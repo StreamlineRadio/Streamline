@@ -8,6 +8,7 @@
 //! resolves the key in the user's language, and so does the action label's key.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
@@ -33,6 +34,13 @@ const SHORT_COUNTDOWN_MS: u32 = 8_000;
 const LONG_COUNTDOWN_MS: u32 = 15_000;
 
 pub type ToastId = u32;
+
+/// The id of the next toast. The messages of modules take theirs here too, so the webview can show
+/// both in the order they came.
+pub fn next_toast_id() -> ToastId {
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How a toast with an action ended. The receiver only errors when the host shuts down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +139,6 @@ pub struct Toasts {
 
 #[derive(Default)]
 struct ToastsInner {
-    next_id: ToastId,
     open: VecDeque<OpenToast>,
     actions: HashMap<ToastId, oneshot::Sender<ToastOutcome>>,
 }
@@ -194,8 +201,7 @@ impl Toasts {
         outcome: Option<oneshot::Sender<ToastOutcome>>,
     ) -> ToastId {
         let mut inner = self.lock();
-        let toast_id = inner.next_id;
-        inner.next_id = inner.next_id.wrapping_add(1);
+        let toast_id = next_toast_id();
         inner.open.push_back(OpenToast {
             id: toast_id,
             kind: toast.kind,
@@ -359,7 +365,7 @@ mod tests {
     fn the_webview_sees_camel_case_fields() {
         let (store, toasts) = toasts();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        toasts.raise(Toast::success("saved").param("count", 2));
+        let toast_id = toasts.raise(Toast::success("saved").param("count", 2));
 
         let messages = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -370,7 +376,7 @@ mod tests {
         };
         assert_eq!(
             changes[FIELD],
-            json!([{"id": 0, "kind": "success", "messageKey": "saved", "params": {"count": 2}, "countdownMs": 8000, "actionKey": null}])
+            json!([{"id": toast_id, "kind": "success", "messageKey": "saved", "params": {"count": 2}, "countdownMs": 8000, "actionKey": null}])
         );
     }
 
@@ -382,6 +388,17 @@ mod tests {
         let (subscription, mut mirror) = mirrored(&store);
 
         assert_eq!(open_in(&subscription, &mut mirror).len(), 1);
+    }
+
+    #[test]
+    fn a_toast_has_a_higher_id_than_whatever_took_one_before_it() {
+        let (_store, toasts) = toasts();
+
+        let first = toasts.raise(Toast::info("one"));
+        let of_a_module = next_toast_id();
+        let second = toasts.raise(Toast::info("two"));
+
+        assert!(first < of_a_module && of_a_module < second);
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub struct OpenInstall {
     pub plugin: Option<PluginDetails>,
     /// What changes for the plugin when it is installed already.
     pub update: Option<PluginUpdate>,
+    /// Who made the removed plugin whose kept data this one gets, when that was another maker.
+    pub kept_from: Option<String>,
     pub step: InstallStep,
 }
 
@@ -250,6 +252,7 @@ impl PluginInstalls {
         shown.step = InstallStep::Checking;
         shown.plugin = None;
         shown.update = None;
+        shown.kept_from = None;
         let install_id = shown.id;
         let package = current.package.take();
         let path = current.file.path.clone();
@@ -285,6 +288,7 @@ impl PluginInstalls {
                 file: one_line(name.to_string_lossy()),
                 plugin: None,
                 update: None,
+                kept_from: None,
                 step: InstallStep::Checking,
             };
             Current {
@@ -299,16 +303,19 @@ impl PluginInstalls {
     fn check(&self, install_id: InstallId, read: Result<Package, PackageError>) {
         let read = read.map_err(InstallError::from).map(|package| {
             let checked = self.installer.check(&package);
-            (package, checked)
+            let kept_from = self.installer.kept_from(&package);
+            (package, checked, kept_from)
         });
         self.update(install_id, |current| {
             current.shown.step = match read {
                 Err(err) => refused(&err),
-                Ok((package, checked)) => {
+                Ok((package, checked, kept_from)) => {
                     current.shown.plugin = Some(details(package.manifest()));
                     match checked {
                         Err(err) => refused(&err),
                         Ok(update) => {
+                            // An update names the maker of the installed version itself.
+                            current.shown.kept_from = kept_from.filter(|_| update.is_none());
                             current.shown.update = update;
                             current.package = Some(package);
                             InstallStep::Asking
@@ -725,9 +732,13 @@ pub(crate) mod tests {
     }
 
     fn write_package_with(path: &Path, id: &str, version: &str, logic: &[u8]) {
+        write_package_by("Alice", path, id, version, logic);
+    }
+
+    fn write_package_by(author: &str, path: &Path, id: &str, version: &str, logic: &[u8]) {
         let manifest = format!(
             "id = \"{id}\"\nname = {{ en = \"Jingles\", nl = \"Deuntjes\" }}\n\
-             version = \"{version}\"\nauthor = \"Alice\"\nhomepage = \"https://example.com/\"\n\
+             version = \"{version}\"\nauthor = \"{author}\"\nhomepage = \"https://example.com/\"\n\
              hostApi = \"^1.0.0\"\nkind = \"window\"\n\
              ui = {{ defaultSize = {{ width = 400, height = 300 }} }}\n"
         );
@@ -930,6 +941,38 @@ pub(crate) mod tests {
             assert_eq!(rig.installed()[0].version, version);
             rig.installs.close(id_of(&done));
         }
+    }
+
+    #[test]
+    fn the_question_names_the_maker_whose_data_was_kept_when_the_file_is_from_another() {
+        let rig = Rig::new();
+        let asked_about = |author: &str| {
+            let name = format!("{author}.slplugin");
+            let file = rig.folder.path().join(&name);
+            write_package_by(author, &file, JINGLES, "2.0.0", EMPTY_LOGIC);
+            rig.installs.open(file, PluginSource::File);
+            rig.until(&name, "asking")
+        };
+        rig.install("1.0.0");
+        let about_bob = asked_about("Bob");
+        assert_eq!(about_bob["update"]["installedAuthor"], "Alice");
+        assert_eq!(about_bob["keptFrom"], Value::Null, "the update says it");
+
+        // That asks again.
+        rig.installs.remove(JINGLES, true).unwrap();
+        let about_bob = rig.until("Bob.slplugin", "asking");
+        assert_eq!(about_bob["update"], Value::Null);
+        assert_eq!(about_bob["plugin"]["author"], "Bob");
+        assert_eq!(about_bob["keptFrom"], "Alice");
+        rig.installs.close(id_of(&about_bob));
+
+        let about_alice = asked_about("Alice");
+        assert_eq!(about_alice["keptFrom"], Value::Null);
+        rig.installs.close(id_of(&about_alice));
+
+        rig.install("1.0.0");
+        rig.installs.remove(JINGLES, false).unwrap();
+        assert_eq!(asked_about("Bob")["keptFrom"], Value::Null);
     }
 
     #[test]

@@ -109,6 +109,15 @@
 				})
 			: null
 	);
+	/** For a new install that gets what a removed plugin of another maker left. */
+	const keptFrom = $derived(
+		plugin && install.keptFrom
+			? m.plugin_install_kept_from({
+					maker: isolated(plugin.author.trim()),
+					kept: isolated(install.keptFrom)
+				})
+			: null
+	);
 	/** The one refusal of an update that comes without a question. */
 	const breaksInterface = $derived(step.kind === 'refused' && step.reason === 'breaksInterface');
 	const title = $derived(
@@ -239,6 +248,9 @@
 				<p>{m.plugin_install_own_risk()} {m.plugin_install_trust()}</p>
 			{:else if step.kind === 'asking'}
 				<p class="text-base font-semibold text-warning-300">{m.plugin_install_own_risk()}</p>
+				{#if keptFrom}
+					<p class="wrap-anywhere text-warning-300">{keptFrom}</p>
+				{/if}
 				<p>{m.plugin_install_not_checked()}</p>
 				<p>{m.plugin_install_access()}</p>
 				<p>{m.plugin_install_trust()}</p>

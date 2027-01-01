@@ -125,6 +125,14 @@ impl Installer {
         Ok(self.compare(package)?.map(|(_, update)| update))
     }
 
+    /// Who made the plugin whose data a new install of this package gets, when the package names
+    /// another maker.
+    pub fn kept_from(&self, package: &Package) -> Option<String> {
+        let manifest = package.manifest();
+        let author = self.lifecycle.author_of(manifest.id.as_str())?;
+        (manifest.author.trim() != author).then_some(author)
+    }
+
     fn compare(&self, package: &Package) -> Result<Option<(Plugin, PluginUpdate)>, InstallError> {
         let manifest = package.manifest();
         if manifest.id.is_reserved() {
@@ -1031,6 +1039,54 @@ mod tests {
             assert_eq!(stored(LOGGER), kept);
             assert_eq!(stored("com.alice.other"), (1, true));
         }
+    }
+
+    #[test]
+    fn a_plugin_that_gets_kept_data_of_another_maker_says_whose_that_is() {
+        let rig = Rig::new();
+        let [by_alice, by_bob] = ["Alice", "Bob"].map(|author| read(&made_by(author, "2.0.0")));
+        assert_eq!(rig.installer.kept_from(&by_bob), None, "it was never here");
+        rig.install(made_by(" Alice ", "1.0.0")).unwrap();
+        rig.can_run(LOGGER).unwrap();
+
+        rig.installer.remove(LOGGER, true).unwrap();
+        assert_eq!(rig.installer.kept_from(&by_bob).as_deref(), Some("Alice"));
+        assert_eq!(rig.installer.kept_from(&by_alice), None, "the same maker");
+
+        let rig = rig.restart();
+        assert_eq!(rig.installer.kept_from(&by_bob).as_deref(), Some("Alice"));
+        assert_eq!(rig.installer.kept_from(&by_alice), None);
+
+        rig.install(made_by("Bob", "2.0.0")).unwrap();
+        rig.can_run(LOGGER).unwrap();
+        rig.installer.remove(LOGGER, true).unwrap();
+        assert_eq!(rig.installer.kept_from(&by_alice).as_deref(), Some("Bob"));
+    }
+
+    #[test]
+    fn a_removal_that_keeps_nothing_forgets_the_maker_too() {
+        let rig = Rig::new();
+        let by_bob = read(&made_by("Bob", "2.0.0"));
+        rig.install(made_by("Alice", "1.0.0")).unwrap();
+        rig.can_run(LOGGER).unwrap();
+
+        rig.installer.remove(LOGGER, false).unwrap();
+
+        assert_eq!(rig.installer.kept_from(&by_bob), None);
+        assert_eq!(rig.restart().installer.kept_from(&by_bob), None);
+    }
+
+    #[test]
+    fn a_plugin_that_is_read_after_its_removal_stays_forgotten() {
+        let rig = Rig::new();
+        let by_bob = read(&made_by("Bob", "2.0.0"));
+        for _ in 0..20 {
+            rig.install(made_by("Alice", "1.0.0")).unwrap();
+            rig.installer.remove(LOGGER, false).unwrap();
+        }
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(rig.installer.kept_from(&by_bob), None);
     }
 
     #[test]

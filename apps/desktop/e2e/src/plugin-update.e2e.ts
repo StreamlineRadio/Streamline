@@ -171,6 +171,7 @@ describe('updating and removing a plugin', () => {
 			};
 			await writeFile(file('jingles-1.slplugin'), pack('1.0.0'));
 			await writeFile(file('jingles-2.slplugin'), pack('2.0.0'));
+			await writeFile(file('jingles-of-carol.slplugin'), pack('2.0.0', { author: 'Carol' }));
 			await writeFile(
 				file('jingles-3.slplugin'),
 				pack('3.0.0', { controls: ['com.example.nobody:notes@1'] })
@@ -378,6 +379,29 @@ describe('updating and removing a plugin', () => {
 		assert.equal(await settingsJson(), '{"text":"Mine"}');
 	});
 
+	it('says whose settings a plugin of another maker gets, also after a restart', async () => {
+		await chooseToRemove(JINGLES);
+		await press('Remove');
+		await closeList();
+		await app.stop();
+		await start();
+
+		await drop('jingles-of-carol.slplugin');
+		const asked = await dialogSays('at your own risk');
+		assert.match(asked, /That one was from \u2068E2E\u2069\. This one is from \u2068Carol\u2069,/);
+		await press('Cancel');
+		await dialogIsGone();
+
+		await drop('jingles-2.slplugin');
+		assert.doesNotMatch(await dialogSays('at your own risk'), /still has the settings/);
+		await confirm('Install');
+		await dialogSays('The plugin is installed.', COMPILE_TIMEOUT_MS);
+		await press('Close');
+		await dialogIsGone();
+		await pageIsOf('2.0.0');
+		assert.equal(await settingsJson(), '{"text":"Mine"}');
+	});
+
 	it('forgets the settings when the user wants that, also after a restart', async () => {
 		await chooseToRemove(JINGLES);
 		await app.ui.click(`${DIALOG} input[type="checkbox"]`);
@@ -392,6 +416,10 @@ describe('updating and removing a plugin', () => {
 		assert.match(await textOf(WINDOW), /Jingles/);
 		await sleep(1500);
 		assert.ok(!(await textOf('body')).includes('There is a new file in the plugin folder'));
+		await drop('jingles-of-carol.slplugin');
+		assert.doesNotMatch(await dialogSays('at your own risk'), /still has the settings/);
+		await press('Cancel');
+		await dialogIsGone();
 	});
 
 	it('removes a plugin without a window', async () => {

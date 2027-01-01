@@ -1,5 +1,5 @@
-<script lang="ts" generics="Item extends { id: number }">
-	import { untrack, type Snippet } from 'svelte';
+<script lang="ts" generics="Item extends { id: number; place?: number }">
+	import type { Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { ClassValue } from 'svelte/elements';
@@ -7,20 +7,26 @@
 	import { m } from './paraglide/messages.js';
 
 	interface Props {
-		/** The open toasts, oldest first. */
+		/** The open toasts, oldest first. They show in that order, or by their `place` when they have
+		 * one: the highest on top. */
 		toasts: Item[];
 		/** How many show at once. The older ones wait, undrawn, until there is room. */
 		max?: number;
+		/** Picks the ones that show, where a number doesn't say it. The others wait in the same way. */
+		pick?: (newestFirst: Item[]) => Item[];
 		/** The place and look of the stack. The count of waiting toasts goes under the nearest box
 		 * with a position: the stack's own, or one around it when the stack scrolls. */
 		class?: ClassValue;
-		/** The owner holds the stack, so nothing in it moves: a toast that closes leaves a gap, also after
-		 * its X, and one that opens waits. */
-		hold?: boolean;
 		toast: Snippet<[Item]>;
 	}
 
-	let { toasts, max = Infinity, class: stackClass, hold = false, toast }: Props = $props();
+	let {
+		toasts,
+		max = Infinity,
+		pick = (newestFirst) => newestFirst.slice(0, max),
+		class: stackClass,
+		toast
+	}: Props = $props();
 
 	const newestFirst = $derived([...toasts].reverse());
 
@@ -40,14 +46,13 @@
 	let stack = $state<HTMLElement>();
 	const isOpen = (item: Item) => toasts.some((open) => open.id === item.id);
 	const activeHold = $derived(held?.some(isOpen) ? held : null);
-	let heldByOwner = $state.raw<Item[] | null>(null);
+	// A held toast keeps its place, and says what it says now.
+	const latest = (item: Item) => toasts.find((open) => open.id === item.id) ?? item;
 	const shown = $derived(
-		heldByOwner?.map((item) => toasts.find((open) => open.id === item.id) ?? item) ??
-			(activeHold ? withoutClosedAtTheEnd(activeHold) : newestFirst.slice(0, max))
+		activeHold
+			? withoutClosedAtTheEnd(activeHold).map(latest)
+			: [...pick(newestFirst)].sort((first, second) => (second.place ?? 0) - (first.place ?? 0))
 	);
-	$effect.pre(() => {
-		heldByOwner = hold ? untrack(() => shown) : null;
-	});
 	const waiting = $derived(
 		toasts.filter((open) => !shown.some((item) => item.id === open.id)).length
 	);
@@ -56,7 +61,7 @@
 	$effect.pre(() => {
 		if (held?.some((item) => dismissed.has(item.id) && !isOpen(item))) {
 			const unheld = newestFirst.filter((open) => !held!.some((item) => item.id === open.id));
-			held = [...held.filter(isOpen), ...unheld].slice(0, max);
+			held = pick([...held.filter(isOpen), ...unheld]);
 		}
 		// A toast that comes back was not pressed this time, so it keeps its place when it closes.
 		for (const toastId of dismissed)

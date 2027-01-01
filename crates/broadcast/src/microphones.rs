@@ -23,23 +23,20 @@ use streamline_audio::device_watch::SeenDevices;
 use streamline_audio::graph::GraphBuilder;
 use streamline_audio::input::{DeviceInput, FoundInput};
 use streamline_audio::input_port::{InputPort, Inputs};
-use streamline_audio::meters::meter_instance;
+use streamline_audio::meters::microphone_level_publisher;
 use streamline_core::device_names::{DeviceNames, Direction};
 use streamline_core::settings::AudioHost;
-use streamline_core::store::{FieldType, InterfaceSchema, Store};
+use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
+use streamline_plugin_api::interfaces::{self, MICROPHONE};
 
 pub use crate::microphone::MicrophoneSettings;
 
+use crate::audio::{Publishers, lock_publishers};
 use crate::microphone::EngineMicrophone;
 use crate::outputs::Lane;
 use crate::retry::Retry;
 use crate::window_toasts::{WindowToast, WindowToasts};
-
-/// What the engine does for each microphone window, under the id of the window: `deviceId`,
-/// `deviceName`, `status`, `channelCount`, `bufferFrames`, `isTalking` and `meter`, its instance in
-/// `streamline:meters@1`.
-pub const INTERFACE: &str = "streamline:microphone-input@1";
 
 /// How long a device may stand still before it is opened again. Until then it goes on where it was, on
 /// air or not.
@@ -59,6 +56,10 @@ pub enum TalkError {
     NoDevice,
 }
 
+/// Who has a microphone on air, until someone else takes over. See [`Microphones::end_turn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn(u64);
+
 /// Finds the device with this id, or the default one of the host for `None`. It can take for ever.
 pub(crate) type FindInput =
     Box<dyn Fn(AudioHost, Option<&str>) -> Result<FoundInput, DeviceError> + Send + Sync>;
@@ -69,6 +70,8 @@ pub(crate) struct EngineInputs {
     pub(crate) find: FindInput,
     pub(crate) next_stable_id: Box<dyn Fn() -> u32 + Send + Sync>,
     pub(crate) device_names: Arc<DeviceNames>,
+    /// What publishes the level of each microphone, by the stable id of its meter.
+    pub(crate) levels: Publishers,
 }
 
 pub struct Microphones {
@@ -92,6 +95,7 @@ struct Desk {
     /// The lanes that have a thread.
     lanes_at_work: Vec<Lane>,
     search_count: u64,
+    turn_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,12 +120,20 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talk {
+    OffAir,
+    /// For as long as the button is down.
+    Held(Turn),
+    Locked(Turn),
+}
+
 struct Microphone {
     id: String,
     settings: MicrophoneSettings,
     engine: Arc<EngineMicrophone>,
     port: InputPort,
-    is_talking: bool,
+    talk: Talk,
     status: Status,
     /// Of the device that is open, or the last one known of the device that is missing.
     device_name: Option<String>,
@@ -133,7 +145,8 @@ struct Microphone {
     /// Says why the microphone is silent, until a device records.
     toast: Option<Arc<WindowToast>>,
     store: Arc<Store>,
-    /// What the store has.
+    levels: Publishers,
+    /// What the store has, without the level.
     published: Map<String, Value>,
 }
 
@@ -165,22 +178,10 @@ enum Job {
 
 impl Drop for Microphone {
     fn drop(&mut self) {
-        self.store.remove(&self.id, INTERFACE);
+        // First, or the next level would bring it back in the store.
+        lock_publishers(&self.levels).retain(|(node, _)| *node != self.engine.meter);
+        self.store.remove(&self.id, MICROPHONE);
     }
-}
-
-fn register_interface(store: &Store) {
-    store.register_interface(
-        INTERFACE,
-        InterfaceSchema::new()
-            .field("deviceId", FieldType::String)
-            .field("deviceName", FieldType::String)
-            .field("status", FieldType::String)
-            .field("channelCount", FieldType::Number)
-            .field("bufferFrames", FieldType::Number)
-            .field("isTalking", FieldType::Bool)
-            .field("meter", FieldType::String),
-    );
 }
 
 /// The toast when the device doesn't open.
@@ -205,7 +206,7 @@ impl Microphones {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Arc<Self> {
-        register_interface(store);
+        store.register_interface(MICROPHONE, interfaces::microphone());
         Arc::new(Self {
             backend,
             engine,
@@ -218,6 +219,7 @@ impl Microphones {
                 closing: Vec::new(),
                 lanes_at_work: Vec::new(),
                 search_count: 0,
+                turn_count: 0,
             }),
             lane_ended: Condvar::new(),
         })
@@ -256,12 +258,14 @@ impl Microphones {
         let source = port.source();
         let add_input = Box::new(move |builder: &mut GraphBuilder| builder.add(source.node()));
         let meter = (self.engine.next_stable_id)();
+        let level = microphone_level_publisher(Arc::clone(&self.store), id.clone(), meter);
+        lock_publishers(&self.engine.levels).push((meter, Box::new(level)));
         Microphone {
             engine: Arc::new(EngineMicrophone::new(id.clone(), meter, add_input)),
             id,
             settings: MicrophoneSettings::default(),
             port,
-            is_talking: false,
+            talk: Talk::OffAir,
             status: Status::Missing,
             device_name: None,
             stalled_since: None,
@@ -269,6 +273,7 @@ impl Microphones {
             retry: None,
             toast: None,
             store: Arc::clone(&self.store),
+            levels: Arc::clone(&self.engine.levels),
             published: Map::new(),
         }
     }
@@ -286,19 +291,71 @@ impl Microphones {
         desk.look_for_device(microphone);
     }
 
-    /// Push-to-talk. Only a gain moves, over 10 ms: this waits for nothing. While the device has yet to
-    /// open, the microphone goes on air with it.
-    pub fn set_talking(&self, window_id: &str, is_talking: bool) -> Result<(), TalkError> {
-        let mut desk = self.lock();
-        let mut microphones = desk.microphones.iter_mut();
-        let microphone = microphones.find(|microphone| microphone.id == window_id);
-        let microphone = microphone.ok_or(TalkError::NoMicrophone)?;
-        let has_device = matches!(microphone.status, Status::Opening | Status::Open);
-        if is_talking && !has_device {
+    /// The talk button goes down: the microphone is on air until `ptt_up`, and no longer locked. Only a
+    /// gain moves, over 10 ms, so this waits for nothing. While the device has yet to open, the
+    /// microphone goes on air with it.
+    pub fn ptt_down(&self, window_id: &str) -> Result<Turn, TalkError> {
+        self.go_on_air(window_id, Talk::Held)
+    }
+
+    /// The talk button goes up. A microphone that is locked stays on air.
+    pub fn ptt_up(&self, window_id: &str) -> Result<(), TalkError> {
+        self.go_off_air(window_id, |talk| matches!(talk, Talk::Held(_)))
+    }
+
+    /// Keeps the microphone on air without a button that is held.
+    pub fn lock_on_air(&self, window_id: &str) -> Result<Turn, TalkError> {
+        self.go_on_air(window_id, Talk::Locked)
+    }
+
+    /// Takes a microphone that is locked off air.
+    pub fn unlock(&self, window_id: &str) -> Result<(), TalkError> {
+        self.go_off_air(window_id, |talk| matches!(talk, Talk::Locked(_)))
+    }
+
+    /// Who began this turn is gone, and can't end it any more. Nothing changes when someone else has the
+    /// microphone on air by now.
+    pub fn end_turn(&self, window_id: &str, turn: Turn) {
+        let is_this_one = |talk| matches!(talk, Talk::Held(of) | Talk::Locked(of) if of == turn);
+        // It can't be on air when its window is gone.
+        let _ = self.go_off_air(window_id, is_this_one);
+    }
+
+    /// Takes every microphone off air.
+    pub fn end_all_turns(&self) {
+        for microphone in &mut self.lock().microphones {
+            microphone.talk(Talk::OffAir);
+            microphone.publish();
+        }
+    }
+
+    /// The windows of the microphones that are on air, in the order of the layout.
+    pub fn on_air(&self) -> Vec<String> {
+        let desk = self.lock();
+        let on_air = desk.microphones.iter().filter(|it| it.is_on_air());
+        on_air.map(|microphone| microphone.id.clone()).collect()
+    }
+
+    fn go_on_air(&self, window_id: &str, talk: fn(Turn) -> Talk) -> Result<Turn, TalkError> {
+        let desk = &mut *self.lock();
+        desk.turn_count += 1;
+        let turn = Turn(desk.turn_count);
+        let microphone = desk.microphone(window_id)?;
+        if !matches!(microphone.status, Status::Opening | Status::Open) {
             return Err(TalkError::NoDevice);
         }
-        microphone.talk(is_talking);
+        microphone.talk(talk(turn));
         microphone.publish();
+        Ok(turn)
+    }
+
+    fn go_off_air(&self, window_id: &str, ends: impl Fn(Talk) -> bool) -> Result<(), TalkError> {
+        let mut desk = self.lock();
+        let microphone = desk.microphone(window_id)?;
+        if ends(microphone.talk) {
+            microphone.talk(Talk::OffAir);
+            microphone.publish();
+        }
         Ok(())
     }
 
@@ -344,7 +401,7 @@ impl Microphones {
                     microphone.misses_its_device(&self.toasts);
                     if is_gone || now.duration_since(since) >= STALL_LIMIT {
                         desk.close(&mut microphone);
-                        microphone.talk(false);
+                        microphone.talk(Talk::OffAir);
                         microphone.look_later(now);
                     }
                 }
@@ -521,6 +578,12 @@ impl Microphones {
 }
 
 impl Desk {
+    fn microphone(&mut self, window_id: &str) -> Result<&mut Microphone, TalkError> {
+        let mut microphones = self.microphones.iter_mut();
+        let microphone = microphones.find(|microphone| microphone.id == window_id);
+        microphone.ok_or(TalkError::NoMicrophone)
+    }
+
     /// Stops the device, if there is one. Its lane closes it. What the microphone still searched for
     /// doesn't count any more.
     fn close(&mut self, microphone: &mut Microphone) {
@@ -606,14 +669,17 @@ impl Microphone {
             || before.buffer_frames != self.settings.buffer_frames
     }
 
-    /// Also while the button is off. With `&& self.is_talking` it is only while on air.
-    fn is_heard_by_its_dj(&self) -> bool {
-        self.settings.self_monitor
+    fn is_on_air(&self) -> bool {
+        self.talk != Talk::OffAir
     }
 
-    fn talk(&mut self, is_talking: bool) {
-        self.is_talking = is_talking;
-        self.engine.set_talking(is_talking);
+    fn is_heard_by_its_dj(&self) -> bool {
+        self.settings.self_monitor && (self.is_on_air() || !self.settings.self_monitor_only_on_air)
+    }
+
+    fn talk(&mut self, talk: Talk) {
+        self.talk = talk;
+        self.engine.set_talking(self.is_on_air());
         self.engine.set_self_monitor(self.is_heard_by_its_dj());
     }
 
@@ -673,7 +739,7 @@ impl Microphone {
     /// The device didn't open. The toast that says that it is gone stays, if there is one.
     fn failed(&mut self, err: &DeviceError, toasts: &WindowToasts) {
         self.search = None;
-        self.talk(false);
+        self.talk(Talk::OffAir);
         let status = match err {
             DeviceError::PermissionDenied => Status::Denied,
             _ => Status::Missing,
@@ -718,14 +784,15 @@ impl Microphone {
 
     fn publish(&mut self) {
         let device = self.port.device();
+        let channels = self.settings.input_channels();
         let state = json!({
-            "deviceId": self.device_id(),
-            "deviceName": self.device_name,
+            "isLive": self.is_on_air(),
+            "isLocked": matches!(self.talk, Talk::Locked(_)),
             "status": self.status.as_str(),
+            "inputDevice": {"id": self.device_id(), "name": self.device_name},
+            "channel": {"left": channels.left, "right": channels.right},
             "channelCount": device.map(DeviceInput::channels),
             "bufferFrames": device.and_then(DeviceInput::buffer_frames),
-            "isTalking": self.is_talking,
-            "meter": meter_instance(self.engine.meter),
         });
         let Value::Object(fields) = state else {
             unreachable!("a JSON object")
@@ -735,7 +802,7 @@ impl Microphone {
         }
         self.published.clone_from(&fields);
         self.store
-            .publish(&self.id, INTERFACE, fields)
+            .publish(&self.id, MICROPHONE, fields)
             .expect("the interface is registered with every field");
     }
 }
@@ -832,12 +899,12 @@ mod tests {
         }
 
         fn state(&self, window_id: &str) -> Value {
-            snapshot_entry(&self.store, window_id, INTERFACE)
+            snapshot_entry(&self.store, window_id, MICROPHONE)
         }
 
         fn device(&self, window_id: &str) -> Option<&'static str> {
             let state = self.state(window_id);
-            self.devices.name(state["deviceId"].as_str()?)
+            self.devices.name(state["inputDevice"]["id"].as_str()?)
         }
 
         fn toasts(&self) -> Vec<String> {
@@ -884,8 +951,20 @@ mod tests {
             });
         }
 
+        /// Holds the talk button, or lets go of it.
         fn talk(&self, is_talking: bool) -> Result<(), TalkError> {
-            self.microphones().set_talking("mic", is_talking)
+            if is_talking {
+                self.microphones().ptt_down("mic").map(drop)
+            } else {
+                self.microphones().ptt_up("mic")
+            }
+        }
+
+        /// Whether it is on air, and whether it is locked.
+        fn is_live_and_locked(&self) -> (bool, bool) {
+            let state = self.state("mic");
+            let is = |field: &str| state[field].as_bool().unwrap();
+            (is("isLive"), is("isLocked"))
         }
 
         /// Until the stream has nothing but this on both sides for a block.
@@ -932,7 +1011,7 @@ mod tests {
     fn the_settings_of_a_window_are_those_of_its_microphone() {
         let settings = MicrophoneSettings::from_json(
             r#"{"deviceId":"alsa:hw:1","channels":[2,3],"bufferFrames":64,"gainDb":null,
-                "selfMonitor":true,"other":1}"#,
+                "selfMonitor":true,"selfMonitorOnlyOnAir":true,"other":1}"#,
         );
         assert_eq!(
             settings,
@@ -942,6 +1021,7 @@ mod tests {
                 buffer_frames: 64,
                 gain_db: None,
                 self_monitor: true,
+                self_monitor_only_on_air: true,
             }
         );
         assert_eq!(
@@ -962,19 +1042,157 @@ mod tests {
 
         let state = studio.state("mic");
         assert_eq!(studio.device("mic"), Some("desk"));
-        assert!(state["deviceName"].as_str().unwrap().starts_with("desk"));
+        assert!(
+            state["inputDevice"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("desk")
+        );
         assert_eq!(state["channelCount"], 2);
         assert_eq!(state["bufferFrames"], 256);
-        assert_eq!(state["isTalking"], false);
+        assert_eq!(state["isLive"], false);
         assert!(studio.is_silent());
 
         studio.talk(true).unwrap();
-        assert_eq!(studio.state("mic")["isTalking"], true);
+        assert_eq!(studio.state("mic")["isLive"], true);
         studio.wait_to_hear(microphone_sample(0));
         studio.talk(false).unwrap();
-        assert_eq!(studio.state("mic")["isTalking"], false);
+        assert_eq!(studio.state("mic")["isLive"], false);
         studio.wait_for_silence();
         assert!(studio.is_silent());
+    }
+
+    #[test]
+    fn a_locked_microphone_stays_on_air_when_its_button_goes_up() {
+        let mut studio = studio();
+        studio.open(on(None));
+        let microphones = Arc::clone(studio.microphones());
+
+        // Also when the button is held already.
+        for is_held in [false, true] {
+            studio.talk(is_held).unwrap();
+            microphones.lock_on_air("mic").unwrap();
+            assert_eq!(studio.is_live_and_locked(), (true, true));
+            studio.talk(false).unwrap();
+            assert_eq!(studio.is_live_and_locked(), (true, true));
+            studio.wait_to_hear(microphone_sample(0));
+
+            microphones.unlock("mic").unwrap();
+            assert_eq!(studio.is_live_and_locked(), (false, false));
+            studio.wait_for_silence();
+        }
+        // Nothing is locked now, so this changes nothing.
+        microphones.unlock("mic").unwrap();
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+        studio.talk(true).unwrap();
+        microphones.unlock("mic").unwrap();
+        assert_eq!(studio.is_live_and_locked(), (true, false));
+    }
+
+    #[test]
+    fn the_button_ends_a_lock_when_it_goes_down_and_up() {
+        let studio = studio();
+        studio.open(on(None));
+        studio.microphones().lock_on_air("mic").unwrap();
+
+        studio.talk(true).unwrap();
+        assert_eq!(studio.is_live_and_locked(), (true, false));
+        studio.talk(false).unwrap();
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+    }
+
+    #[test]
+    fn a_turn_ends_what_it_began_and_nothing_that_came_after_it() {
+        let studio = studio();
+        studio.open(on(None));
+        let microphones = studio.microphones();
+
+        let held = microphones.ptt_down("mic").unwrap();
+        microphones.end_turn("mic", held);
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+        let locked = microphones.lock_on_air("mic").unwrap();
+        microphones.end_turn("mic", locked);
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+
+        // Someone else took over.
+        let held = microphones.ptt_down("mic").unwrap();
+        let taken_over = microphones.lock_on_air("mic").unwrap();
+        microphones.end_turn("mic", held);
+        assert_eq!(studio.is_live_and_locked(), (true, true));
+        microphones.unlock("mic").unwrap();
+        microphones.ptt_down("mic").unwrap();
+        microphones.end_turn("mic", taken_over);
+        assert_eq!(studio.is_live_and_locked(), (true, false));
+        // Its window is gone.
+        microphones.end_turn("other", held);
+    }
+
+    #[test]
+    fn all_microphones_go_off_air_at_once_and_stay_off() {
+        let mut studio = studio();
+        studio.follow(&[("mic", on(None)), ("other", studio.picked("headset"))]);
+        studio.wait_until("mic", "open");
+        studio.wait_until("other", "open");
+        studio.microphones().lock_on_air("mic").unwrap();
+        studio.microphones().ptt_down("other").unwrap();
+        assert_eq!(studio.microphones().on_air(), ["mic", "other"]);
+
+        studio.microphones().end_all_turns();
+
+        assert_eq!(studio.microphones().on_air(), [""; 0]);
+        for window_id in ["mic", "other"] {
+            assert_eq!(studio.state(window_id)["isLive"], false);
+            assert_eq!(studio.state(window_id)["isLocked"], false);
+        }
+        studio.wait_for_silence();
+        // The release of a button that was held comes late.
+        studio.microphones().ptt_up("other").unwrap();
+        assert!(studio.is_silent());
+    }
+
+    #[test]
+    fn its_level_is_in_its_state_and_goes_with_its_window() {
+        let studio = studio();
+        studio.open(on(None));
+        let level = || studio.state("mic")["level"]["peak"][0].as_f64();
+        studio.wait_for("a level off air", || {
+            level().is_some_and(|peak| (peak - f64::from(microphone_sample(0))).abs() < 1e-3)
+        });
+
+        // The levels come from another thread, 30 times a second.
+        for _ in 0..20 {
+            studio.follow(&[]);
+            assert_eq!(studio.state("mic"), Value::Null);
+            thread::sleep(Duration::from_millis(5));
+            assert_eq!(studio.state("mic"), Value::Null);
+            studio.follow(&[("mic", on(None))]);
+        }
+    }
+
+    #[test]
+    fn a_dj_hears_himself_all_the_time_or_only_on_air() {
+        let heard = |only_on_air: bool| {
+            let studio = studio();
+            let settings = MicrophoneSettings {
+                self_monitor: true,
+                self_monitor_only_on_air: only_on_air,
+                ..on(None)
+            };
+            studio.open(settings);
+            let is_heard = || {
+                let desk = studio.microphones().lock();
+                desk.microphones[0].is_heard_by_its_dj()
+            };
+            let off_air = is_heard();
+            studio.talk(true).unwrap();
+            let on_air = is_heard();
+            studio.talk(false).unwrap();
+            assert_eq!(is_heard(), off_air);
+            (off_air, on_air)
+        };
+
+        assert_eq!(heard(false), (true, true));
+        assert_eq!(heard(true), (false, true));
     }
 
     #[test]
@@ -989,6 +1207,10 @@ mod tests {
         settings.gain_db = Some(6.0);
         studio.follow(&[("mic", settings.clone())]);
         assert_eq!(studio.state("mic")["status"], "open");
+        assert_eq!(
+            studio.state("mic")["channel"],
+            json!({"left": 1, "right": 1})
+        );
         studio.wait_to_hear(microphone_sample(1) * 10.0_f32.powf(6.0 / 20.0));
 
         // It stays on air.
@@ -998,7 +1220,7 @@ mod tests {
         assert_eq!(studio.state("mic")["status"], "opening");
         studio.wait_until("mic", "open");
         assert_eq!(studio.state("mic")["bufferFrames"], 64);
-        assert_eq!(studio.state("mic")["isTalking"], true);
+        assert_eq!(studio.state("mic")["isLive"], true);
         studio.wait_to_hear(microphone_sample(1));
 
         settings.device_id = None;
@@ -1032,7 +1254,7 @@ mod tests {
             .devices
             .change("headset", |device| device.is_there = false);
         studio.check(2 * SECOND);
-        assert_eq!(studio.state("mic")["isTalking"], false);
+        assert_eq!(studio.state("mic")["isLive"], false);
         assert_eq!(studio.talk(true), Err(TalkError::NoDevice));
         // The gain needs 10 ms to close.
         assert!(studio.is_silent());
@@ -1055,6 +1277,31 @@ mod tests {
         assert!(studio.is_silent());
         studio.talk(true).unwrap();
         studio.wait_to_hear(microphone_sample(0));
+    }
+
+    #[test]
+    fn a_locked_microphone_that_loses_its_device_is_off_air_and_no_longer_locked() {
+        let mut studio = studio();
+        studio.open(studio.picked("headset"));
+        studio.microphones().lock_on_air("mic").unwrap();
+        studio
+            .devices
+            .change("headset", |device| device.is_there = false);
+        studio.devices.stand_still("headset", true);
+        studio.wait_until("mic", "missing");
+        studio.check(2 * SECOND);
+
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+        studio.wait_for_silence();
+
+        studio.devices.stand_still("headset", false);
+        studio
+            .devices
+            .change("headset", |device| device.is_there = true);
+        studio.check(20 * SECOND);
+        studio.wait_until("mic", "open");
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+        assert!(studio.is_silent());
     }
 
     #[test]
@@ -1098,7 +1345,7 @@ mod tests {
 
             assert_eq!(before_the_list_has_it, Vec::<String>::new());
             assert_eq!(studio.device("mic"), Some("desk"));
-            assert_eq!(studio.state("mic")["isTalking"], false, "{is_picked}");
+            assert_eq!(studio.state("mic")["isLive"], false, "{is_picked}");
             assert!(studio.is_silent());
         }
     }
@@ -1107,7 +1354,7 @@ mod tests {
     fn a_microphone_that_is_missing_after_a_start_has_the_name_from_when_it_was_last_open() {
         let studio = studio();
         studio.open(studio.picked("headset"));
-        let name = studio.state("mic")["deviceName"].clone();
+        let name = studio.state("mic")["inputDevice"]["name"].clone();
         studio.follow(&[]);
         for microphone in ["headset", "desk"] {
             studio
@@ -1124,9 +1371,9 @@ mod tests {
         assert!(name.is_string());
         assert_eq!(studio.state("mic")["status"], "missing");
         assert_eq!(studio.device("mic"), Some("headset"));
-        assert_eq!(studio.state("mic")["deviceName"], name);
+        assert_eq!(studio.state("mic")["inputDevice"]["name"], name);
         assert_eq!(studio.state("other")["status"], "missing");
-        assert_eq!(studio.state("other")["deviceName"], Value::Null);
+        assert_eq!(studio.state("other")["inputDevice"]["name"], Value::Null);
     }
 
     #[test]
@@ -1138,13 +1385,13 @@ mod tests {
         device_names.list(Direction::Input, listed, None);
 
         studio.open(studio.picked("headset"));
-        let while_it_records = studio.state("mic")["deviceName"].clone();
+        let while_it_records = studio.state("mic")["inputDevice"]["name"].clone();
         studio.devices.stand_still("headset", true);
         studio.wait_until("mic", "missing");
         studio.devices.stand_still("headset", false);
 
         assert_eq!(while_it_records, "USB Audio (2)");
-        assert_eq!(studio.state("mic")["deviceName"], "USB Audio (2)");
+        assert_eq!(studio.state("mic")["inputDevice"]["name"], "USB Audio (2)");
         let toasts = open_toasts(&studio.store);
         assert_eq!(toasts[0]["params"], json!({"device": "USB Audio (2)"}));
     }
@@ -1162,7 +1409,7 @@ mod tests {
 
         studio.wait_until("mic", "open");
         assert_eq!(studio.toasts(), [""; 0]);
-        assert_eq!(studio.state("mic")["isTalking"], true);
+        assert_eq!(studio.state("mic")["isLive"], true);
         studio.wait_to_hear(microphone_sample(0));
     }
 
@@ -1176,7 +1423,7 @@ mod tests {
         studio.devices.hang(AudioHost::PipeWire, false);
         studio.wait_until("mic", "denied");
         assert_eq!(studio.toasts(), ["audio_input_denied"]);
-        assert_eq!(studio.state("mic")["isTalking"], false);
+        assert_eq!(studio.state("mic")["isLive"], false);
 
         // The user allows it, but the device is gone by then.
         studio.is_denied.store(false, Ordering::Relaxed);
@@ -1264,7 +1511,7 @@ mod tests {
 
         // The same window comes back, as after the module was off.
         studio.open(on(None));
-        assert_eq!(studio.state("mic")["isTalking"], false);
+        assert_eq!(studio.state("mic")["isLive"], false);
         assert!(studio.is_silent());
     }
 
@@ -1284,7 +1531,7 @@ mod tests {
         studio.microphones().set_host(AudioHost::Auto);
         assert!(started.elapsed() < 2 * SECOND);
         studio.wait_until("other", "open");
-        let on_air = studio.microphones().set_talking("other", true);
+        let on_air = studio.microphones().ptt_down("other").map(drop);
         on_air.unwrap();
         studio.wait_to_hear(microphone_sample(0));
         other.gain_db = None;
@@ -1368,11 +1615,12 @@ mod tests {
         engine.microphones().check(&SeenDevices::default(), later);
 
         assert_eq!(
-            snapshot_entry(&store, "mic", INTERFACE)["status"],
+            snapshot_entry(&store, "mic", MICROPHONE)["status"],
             "missing"
         );
         assert_eq!(open_toasts(&store), json!([]));
-        let talk = engine.microphones().set_talking("mic", true);
-        assert_eq!(talk, Err(TalkError::NoDevice));
+        let microphones = engine.microphones();
+        assert_eq!(microphones.ptt_down("mic"), Err(TalkError::NoDevice));
+        assert_eq!(microphones.lock_on_air("mic"), Err(TalkError::NoDevice));
     }
 }

@@ -1,14 +1,14 @@
 //! Meters v1. The fan-out thread keeps the last 300 ms of the block levels of the output node
 //! and of every metered node, and publishes the per-channel peak and true RMS of that window as
 //! live fields of the store, which reach the webview at most 30 times a second. A deck shows those
-//! of its player as its `level` too, and so does the master those of the output node.
+//! of its player as its `level` too, and so do a microphone and the master.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, json};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_plugin_api::interfaces::{self, MASTER, MASTER_INSTANCE};
+use streamline_plugin_api::interfaces::{self, MASTER, MASTER_INSTANCE, MICROPHONE};
 
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
 use crate::playhead::DECK_INTERFACE;
@@ -179,6 +179,15 @@ pub fn deck_level_publisher(
     node: u32,
 ) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     level_publisher(store, DECK_INTERFACE, instance.into(), node)
+}
+
+/// The same for the node of the microphone `instance`, on `MICROPHONE`.
+pub fn microphone_level_publisher(
+    store: Arc<Store>,
+    instance: impl Into<String>,
+    node: u32,
+) -> impl FnMut(&[LevelEntry]) + Send + 'static {
+    level_publisher(store, MICROPHONE, instance.into(), node)
 }
 
 /// The same for the output node, as the one instance of `MASTER`. That is there from the start, and

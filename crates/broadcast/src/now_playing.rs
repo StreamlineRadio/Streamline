@@ -9,13 +9,10 @@ use streamline_core::layouts::Layouts;
 use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
 use streamline_encode::StreamTags;
-use streamline_plugin_api::interfaces::NOW_PLAYING_SOURCE;
+use streamline_plugin_api::interfaces::{MICROPHONE, NOW_PLAYING_SOURCE};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-
-/// No module has it yet. While one with this interface says `isLive`, the title stays as it is.
-const MICROPHONE: &str = "streamline:microphone@1";
 
 /// Something that has a title for the listeners.
 #[derive(Debug, Clone, Default, PartialEq)]

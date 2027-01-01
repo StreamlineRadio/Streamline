@@ -24,6 +24,8 @@ pub struct MicrophoneSettings {
     pub gain_db: Option<f32>,
     /// Whether the DJ hears it.
     pub self_monitor: bool,
+    /// He hears it while it is on air, and not before.
+    pub self_monitor_only_on_air: bool,
 }
 
 impl Default for MicrophoneSettings {
@@ -34,6 +36,7 @@ impl Default for MicrophoneSettings {
             buffer_frames: 256,
             gain_db: Some(0.0),
             self_monitor: false,
+            self_monitor_only_on_air: false,
         }
     }
 }

@@ -1,0 +1,57 @@
+
+## sleep
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 132.8µs, worst 588.7µs
+stop: Ok(())
+the work is gone after: 298.08µs
+a command after it: Ok(201)
+what else happened: []
+
+## read
+start: Some(Ok(()))
+it began: true
+it is connected: true
+commands meanwhile: 200 times, median 144.2µs, worst 582.7µs
+stop: Ok(())
+the work is gone after: 206.51µs
+the connection is closed after: 260.91µs
+a command after it: Ok(201)
+what else happened: []
+
+## wait for the app
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 130.1µs, worst 479.1µs
+stop: Ok(())
+the work is gone after: 241.59µs
+a command after it: Ok(201)
+what else happened: []
+
+## play, at most half a core
+start: Some(Ok(()))
+it began: true
+rounds of 100 ms in the first second, without commands: 9
+commands meanwhile: 200 times, median 125.3µs, worst 2.7ms
+stop: Ok(())
+the work is gone after: 265.15µs
+a command after it: Ok(201)
+what else happened: []
+
+## compute, at most half a core
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 1.6ms, worst 8.8ms
+stop: Ok(())
+the work is gone after: 7.96ms
+a command after it: Ok(201)
+what else happened: []
+
+## compute
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 4.0ms, worst 6.0ms
+stop: Ok(())
+the work is gone after: 4.04ms
+a command after it: Ok(201)
+what else happened: []

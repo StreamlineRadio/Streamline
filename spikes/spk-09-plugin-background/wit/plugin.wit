@@ -1,0 +1,67 @@
+package spike:background;
+
+/// What the app asks of the plugin. These come from its mailbox, one at a time.
+interface commands {
+	/// Starts work in the background. The JSON says which, and the address of a server that never sends
+	/// anything.
+	start: func(job: string) -> result<_, string>;
+	/// Drops all that `background::start` gave.
+	stop: func();
+	/// Both in one call: drops all and starts this.
+	replace: func(job: string) -> result<_, string>;
+	/// The cheapest command there is.
+	ping: func() -> u32;
+	/// Keeps this much memory. False when it doesn't get it.
+	keep: func(mebibytes: u32) -> bool;
+	/// What the background work told the plugin so far.
+	heard: func() -> list<string>;
+}
+
+/// So that the host sees when something happens in the plugin.
+interface probe {
+	mark: func(what: string);
+	/// Waits for something that never comes, like a command to a module that doesn't answer.
+	wait: func();
+}
+
+/// The same for a host that runs the threads of a plugin. There every function that can wait has to be
+/// `async`, or it holds up all threads.
+interface probe-for-threads {
+	wait: async func();
+}
+
+/// Only for the second copy. With real threads this is all in the plugin.
+interface background {
+	/// Dropping it stops the work.
+	resource work {}
+	/// Runs a function of this same plugin in a second copy. Both numbers are places in the table of
+	/// functions, which is the same in every copy.
+	start: func(entry: u32, function: u32, value: list<u8>) -> result<work, string>;
+	/// From the copy to the plugin.
+	send: func(value: list<u8>);
+}
+
+/// What the host calls in the second copy.
+interface background-work {
+	run: func(entry: u32, function: u32, value: list<u8>) -> result<_, string>;
+}
+
+/// What the host calls in the plugin itself.
+interface background-listener {
+	sent: func(value: list<u8>);
+	ended: func(error: option<string>);
+}
+
+world with-copy {
+	import probe;
+	import background;
+	export commands;
+	export background-work;
+	export background-listener;
+}
+
+world with-threads {
+	import probe;
+	import probe-for-threads;
+	export commands;
+}

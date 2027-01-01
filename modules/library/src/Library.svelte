@@ -505,10 +505,15 @@
 	$effect(() => {
 		if (revision === shownRevision) return;
 		shownRevision = revision;
-		untrack(() => {
-			pages.refresh();
-			if (onlyMarked && selection.size > 0) void deselectUnshown();
-		});
+		untrack(() => pages.refresh());
+	});
+
+	// A new page may no longer have a selected song. This waits for it, as the rows of before stay,
+	// and can be clicked, until it is there. An open menu or question keeps the songs it was opened
+	// for, so it also waits for those to close.
+	$effect(() => {
+		if (!pages.answers || !onlyMarked || menu || questions.asking) return;
+		untrack(() => void deselectUnshown());
 	});
 
 	// Another list shows, such as another folder: its rows are not those of the list before.
@@ -602,12 +607,15 @@
 	 * selection with it, so that what the user then removes or deletes is what shows.
 	 */
 	async function deselectUnshown() {
-		const selected = selection.ids;
+		if (selection.size === 0) return;
+		const { answers } = pages;
 		try {
 			const shown = new Set(
 				await host.entryIds(shownFolderId, searchText, 0, EVERY_ENTRY, onlyMarked)
 			);
-			selection.drop(selected.filter((entryId) => !shown.has(entryId)));
+			// After a newer page, or with a menu or question opened since, a later run does this.
+			if (!onlyMarked || answers !== pages.answers || menu || questions.asking) return;
+			selection.drop(selection.ids.filter((entryId) => !shown.has(entryId)));
 		} catch (err) {
 			console.warn('cannot see which of the selected songs still show', err);
 		}
@@ -715,9 +723,11 @@
 		if (range && selection.anchor !== null) {
 			const change = selection.expectChange();
 			const input = inputCount;
+			const askedRevision = revision;
 			const found = await rangeTo(index, item, previousSongId);
 			if (found && selection.version === change && input === inputCount) {
 				selection.range(found.entryIds, additive, found.anchorId);
+				if (onlyMarked && revision !== askedRevision) void deselectUnshown();
 			}
 		} else if (additive) {
 			selection.toggle(item.entryId);
@@ -773,9 +783,11 @@
 		if (total === 0) return;
 		const change = selection.expectChange();
 		const input = inputCount;
+		const askedRevision = revision;
 		const entryIds = await entryIdsBetween(0, total - 1);
 		if (entryIds && selection.version === change && input === inputCount) {
 			selection.selectAll(entryIds);
+			if (onlyMarked && revision !== askedRevision) void deselectUnshown();
 		}
 	}
 
@@ -1271,6 +1283,7 @@
 	</div>
 
 	<div data-library-status class="flex h-6 shrink-0 items-center gap-1.5 text-xs text-primary-300">
+		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>
 		{#if onlyMarked}
 			<IconButton
 				icon={faFilterCircleXmark}
@@ -1280,7 +1293,6 @@
 				onclick={toggleOnlyMarked}
 			/>
 		{/if}
-		<p class="min-w-0 flex-1 truncate" title={statusText}>{statusText}</p>
 		<div class="flex h-6 w-16 shrink-0 items-center justify-end">
 			{#if importShown}
 				<button

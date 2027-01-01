@@ -17,6 +17,8 @@ export class ItemPages {
 	total = $state<number | undefined>(undefined);
 	/** The last request failed. The next `show` asks again. */
 	failed = $state(false);
+	/** Counts the answers that were taken in, each of which may change the rows. */
+	answers = $state(0);
 	#pages = $state.raw<{ page: number; items: LibraryItem[] }[]>([]);
 	#fetchPage: (text: string, offset: number) => Promise<ItemPage>;
 	#text = '';
@@ -133,6 +135,7 @@ export class ItemPages {
 		const others = this.#replaceAll ? [] : this.#pages.filter((kept) => kept.page !== page);
 		this.#replaceAll = false;
 		this.total = answer.total;
+		this.answers++;
 		this.#fresh.push(page);
 		const nearest = this.#wanted[0] ?? page;
 		this.#pages = [...others, { page, items: answer.items }]

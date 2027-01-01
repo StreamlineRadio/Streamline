@@ -3,6 +3,7 @@ import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
+import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
 
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
@@ -195,19 +196,25 @@ describe('songs that Streamline cannot play, in the app', () => {
 			windowId
 		);
 
-	/** Where the parts of the Library are that must not move: all but what the line under the list says. */
+	/**
+	 * Where the parts of the Library are that must not move. Of the text of the line under the list
+	 * that is where it starts: its room ends sooner while the button that shows all songs is there.
+	 */
 	const partPlaces = () =>
-		app.ui.executeScript<Place[][]>(
-			`return arguments[0].map((windowId) => [
-				...document.querySelector('[data-window-id="' + windowId + '"]').querySelectorAll(
+		app.ui.executeScript<Partial<Place>[][]>(
+			`const place = (element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return { x, y, width, height };
+			};
+			return arguments[0].map((windowId) => {
+				const window = document.querySelector('[data-window-id="' + windowId + '"]');
+				const { x, y, height } = place(window.querySelector('[data-library-status] p'));
+				return [{ x, y, height }, ...[...window.querySelectorAll(
 					'input[type="search"], select, button[title="Add files"], button[title="Add a folder"], ' +
 					'button[title="Menu"], nav, [data-library-list], [data-library-status], ' +
 					'[data-library-status] > :nth-last-child(-n + 2)'
-				)
-			].map((element) => {
-				const { x, y, width, height } = element.getBoundingClientRect();
-				return { x, y, width, height };
-			}));`,
+				)].map(place)];
+			});`,
 			WINDOWS.map(({ id }) => id)
 		);
 
@@ -467,3 +474,139 @@ describe('songs that Streamline cannot play, in the app', () => {
 		assert.equal((await texts(windowA)).status, '3 songs');
 	});
 });
+
+/** Long enough to turn the filter on and off while it lasts. */
+const STALL_MS = 8_000;
+
+for (const { language, locale } of [
+	{ language: 'en', locale: 'en_US.UTF-8' },
+	{ language: 'nl', locale: 'nl_NL.UTF-8' }
+]) {
+	describe(`the line under the list of the smallest Library, in ${language}`, () => {
+		const LIBRARY = '[data-window-id="library"]';
+		let app: RunningApp;
+		let bulk: string;
+
+		const add = async (folder: string) => {
+			await app.inspect.call('drop_files', { paths: [folder] });
+			await app.inspect.call('rpc', {
+				command: 'library_add',
+				args: {
+					request: {
+						paths: [folder],
+						folderId: ALL_MEDIA,
+						beforeEntryId: null,
+						keepSubfolders: false,
+						asFolders: false,
+						choices: []
+					}
+				}
+			});
+		};
+
+		/** Where the text of the line starts, and where the other parts of the line and the list are. */
+		const places = () =>
+			app.ui.executeScript<Partial<Place>[]>(
+				`const place = (element) => {
+					const { x, y, width, height } = element.getBoundingClientRect();
+					return { x, y, width, height };
+				};
+				const library = document.querySelector(arguments[0]);
+				const { x, y, height } = place(library.querySelector('[data-library-status] p'));
+				return [{ x, y, height }, ...[...library.querySelectorAll(
+					'[data-library-list], [data-library-status], [data-library-status] > div'
+				)].map(place)];`,
+				LIBRARY
+			);
+
+		const line = () =>
+			app.ui.executeScript<{ text: string; isFiltered: boolean; canStop: boolean }>(
+				`const status = document.querySelector(arguments[0] + ' [data-library-status]');
+				return {
+					text: status.querySelector('p').textContent.trim(),
+					isFiltered: status.querySelector(':scope > button') !== null,
+					canStop: status.querySelector(':scope > div button') !== null
+				};`,
+				LIBRARY
+			);
+
+		const toggle = async () => {
+			const { isFiltered } = await line();
+			await app.ui.click(`${LIBRARY} button[title="Menu"]`);
+			await app.ui.click(`${LIBRARY} [role="menuitemcheckbox"]`);
+			await waitUntil('the filter to turn', async () => (await line()).isFiltered !== isFiltered);
+		};
+
+		before(
+			async () => {
+				app = await startApp({
+					environment: { ...ENVIRONMENT, LANGUAGE: language, LC_ALL: locale }
+				});
+				await app.inspect.call('rpc', {
+					command: 'layout_save',
+					args: {
+						layout: {
+							id: 'main',
+							name: 'Main',
+							isActive: true,
+							createdAt: 0,
+							updatedAt: 0,
+							instances: [
+								{
+									id: 'library',
+									moduleId: 'streamline.library',
+									title: 'Library',
+									x: 20,
+									y: 20,
+									width: 200,
+									height: 150,
+									zIndex: 1,
+									minimized: false,
+									settingsJson: '{}'
+								}
+							]
+						}
+					}
+				});
+				await app.ui.reload();
+				const few = path.join(app.dataDir, 'few');
+				bulk = path.join(app.dataDir, 'bulk');
+				const song = silentWav(0.1);
+				for (const [folder, count] of [
+					[few, 3],
+					[bulk, 500]
+				] as const) {
+					await mkdir(folder);
+					for (let index = 0; index < count; index++) {
+						await writeFile(path.join(folder, `${count}-${index}.wav`), song);
+					}
+				}
+				await add(few);
+				await waitUntil('the three songs', async () => (await line()).text.startsWith('3 '));
+			},
+			{ timeout: 120_000 }
+		);
+
+		after(async () => {
+			await app?.stop();
+		});
+
+		it('keeps its text and buttons in place with the filter on, also while songs are added', async () => {
+			const idle = await places();
+			await toggle();
+			assert.deepEqual(await places(), idle);
+			await toggle();
+			assert.deepEqual(await places(), idle);
+
+			await add(bulk);
+			await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+			await waitUntil('the add', async () => (await line()).canStop);
+			assert.deepEqual(await places(), idle);
+			await toggle();
+			assert.equal((await line()).canStop, true);
+			assert.deepEqual(await places(), idle);
+			await toggle();
+			assert.deepEqual(await places(), idle);
+		});
+	});
+}

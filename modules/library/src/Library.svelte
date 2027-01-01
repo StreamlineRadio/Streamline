@@ -113,6 +113,7 @@
 	const FOLDER_ARROWS = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'];
 	/** The keys that scroll the list, go through the folder tree or press a row, which do nothing while songs are dragged. */
 	const KEYS_PAUSED_BY_DRAG = [...FOLDER_ARROWS, 'PageUp', 'PageDown', 'Home', 'End', ' '];
+	const MODIFIER_KEYS = ['Shift', 'Control', 'Alt', 'Meta'];
 
 	/** The fields "Sort all" sorts by, in the order of the menu, that every list has. */
 	const SORT_FIELDS: { field: SortField; label: () => string }[] = [
@@ -1013,7 +1014,9 @@
 		return (await entryIdsBetween(0, total - 1))?.indexOf(entryId);
 	}
 
-	function noteInput() {
+	function noteInput(event: Event) {
+		// Ctrl or Shift alone is no input: on Windows a held key repeats its keydown.
+		if (event instanceof KeyboardEvent && MODIFIER_KEYS.includes(event.key)) return;
 		// The click that ends a drag is no new input: a Shift range the drag waits for still counts.
 		if (!drags.ignoreClick) inputCount++;
 	}

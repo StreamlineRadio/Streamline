@@ -162,10 +162,23 @@ describe('dragging songs in the Library with Ctrl or Shift held at the press, in
 
 		await app.ui.drag(await row('Echo'), await lowerOnRow('Echo'), {
 			modifiers: ['ctrl'],
-			beforeLettingGo: () => waitUntil('the drag', isDragging)
+			async beforeLettingGo() {
+				await waitUntil('the drag', isDragging);
+				assert.equal(await run(`return document.querySelector('[data-drop-line]');`), null);
+			}
 		});
 
 		await waitForSelected('Bravo', 'Echo');
+		assert.deepEqual(await order(), ['Bravo', 'Delta', 'Echo', 'Alpha', 'Charlie', 'Foxtrot']);
+	});
+
+	it('takes a selected song out when a Ctrl press on it ends on its row', async () => {
+		await app.ui.drag(await row('Echo'), await lowerOnRow('Echo'), {
+			modifiers: ['ctrl'],
+			beforeLettingGo: () => waitUntil('the drag', isDragging)
+		});
+
+		await waitForSelected('Bravo');
 		assert.deepEqual(await order(), ['Bravo', 'Delta', 'Echo', 'Alpha', 'Charlie', 'Foxtrot']);
 	});
 

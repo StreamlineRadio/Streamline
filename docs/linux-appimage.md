@@ -66,11 +66,11 @@ A development build never writes them.
 To remove them, delete the AppImage and then run:
 
 ```bash
-cd ~/.local/share
-rm applications/com.streamlineradio.Streamline.desktop mime/packages/com.streamlineradio.Streamline.xml \
-  icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png \
-  icons/hicolor/*/mimetypes/application-x-streamline-plugin.png
-touch icons/hicolor
+cd "${XDG_DATA_HOME:-$HOME/.local/share}"
+rm -f applications/com.streamlineradio.Streamline.desktop mime/packages/com.streamlineradio.Streamline.xml \
+  icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png
+rm -f icons/hicolor/{16x16,22x22,24x24,32x32,48x48,64x64,96x96,128x128,256x256,512x512}/mimetypes/application-x-streamline-plugin.png
+touch -c icons/hicolor
 update-mime-database mime
 update-desktop-database applications
 ```

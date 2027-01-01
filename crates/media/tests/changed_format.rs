@@ -448,20 +448,24 @@ fn the_waveform_and_the_length_are_those_of_the_parts_in_an_mp3() {
     assert_waveform_and_length("mp3");
 }
 
-/// The tag of each song is still there when two files are joined.
-#[test]
-fn a_tag_between_the_songs_is_no_sound() {
-    let parts = [part(44_100, 2, 2.0), part(48_000, 1, 2.0)];
-    // A picture can have the bytes of a frame in it.
+/// An ID3v2 tag with a picture that has the bytes of a frame in it.
+fn id3v2_tag() -> Vec<u8> {
     let content = [0xFF, 0xFB, 0x90, 0x00, 0xFF, 0xF8, 0xC9, 0x08].repeat(2_000);
     let length = content.len();
-    let at_the_start = [
+    [
         b"ID3\x03\0\0\0",
         &[(length >> 14) as u8, (length >> 7 & 0x7F) as u8][..],
         &[(length & 0x7F) as u8],
         &content,
     ]
-    .concat();
+    .concat()
+}
+
+/// The tag of each song is still there when two files are joined.
+#[test]
+fn a_tag_between_the_songs_is_no_sound() {
+    let parts = [part(44_100, 2, 2.0), part(48_000, 1, 2.0)];
+    let at_the_start = id3v2_tag();
     let mut at_the_end = b"TAG".to_vec();
     at_the_end.resize(128, b' ');
     for extension in ["flac", "mp3"] {
@@ -976,6 +980,23 @@ fn a_song_behind_other_bytes_plays_too() {
             assert_whole_or_marked(extension, &what, &found, 3.9..4.001);
         }
     }
+}
+
+/// Frames after the song of a tag can be of that song, when there are other bytes in it or the tag is wrong.
+#[test]
+fn a_second_mp3_at_the_same_rate_plays_when_a_tag_says_that_it_is_one() {
+    let part = part(44_100, 2, 2.0);
+    let samples = samples(part, 0.0);
+    let first = mp3(part, &samples, true);
+    let alone = mp3(part, &samples, false);
+
+    let with_a_tag = [&first[..], &id3v2_tag(), &alone].concat();
+    assert!(analysis("mp3", &with_a_tag).duration.as_secs_f64() > 4.0);
+    let without_a_tag = [first, alone].concat();
+    assert_eq!(
+        analysis("mp3", &without_a_tag).duration,
+        Duration::from_secs(2)
+    );
 }
 
 #[test]

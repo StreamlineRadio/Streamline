@@ -1110,6 +1110,7 @@ mod tests {
         use flac_codec::encode::{FlacSampleWriter, Options};
 
         use super::*;
+        use crate::analysis::analyze_media;
         use crate::broken_file::BadSpot;
         use crate::test_files::CountingFile;
 
@@ -1240,31 +1241,102 @@ mod tests {
             }
         }
 
-        #[test]
-        fn a_coarse_seek_in_an_mp3_without_a_length_does_not_read_up_to_there() {
-            // Frames alone, 60 s of them.
-            let song = mp3()[2_000..].repeat(20);
-            let (mut source, bytes_read) = counted(song, "mp3");
-            assert_eq!(source.duration, None);
-            bytes_read();
+        /// Where the number of frames is in the tag of the song. After it comes the number of bytes.
+        fn counts_in_the_tag(song: &[u8]) -> usize {
+            song.windows(4).position(|name| name == b"Info").unwrap() + 8
+        }
 
-            for seconds in [50, 30] {
+        #[test]
+        fn an_mp3_with_other_bytes_in_it_or_a_wrong_tag_is_still_one_song() {
+            let song = mp3();
+            let whole = counted(song.clone(), "mp3").0.duration.unwrap();
+            let middle = song.len() / 2;
+            let bytes = counts_in_the_tag(&song) + 4;
+            let with_bytes = |count: u32| {
+                let mut file = song.clone();
+                file[bytes..bytes + 4].copy_from_slice(&count.to_be_bytes());
+                file
+            };
+            let junk = vec![0x55; 200_000];
+            let noise: Vec<u8> = flac()[100_000..164_000].to_vec();
+            let inserted = |other: &[u8]| [&song[..middle], other, &song[middle..]].concat();
+            for (what, file) in [
+                ("zeros in it", inserted(&[0; 9_000])),
+                ("noise in it", inserted(&noise)),
+                ("a part of itself in it", inserted(&song[3_000..23_000])),
+                ("fewer bytes in its tag", with_bytes(middle as u32)),
+                (
+                    "fewer bytes in its tag, and others behind it",
+                    [with_bytes(middle as u32), junk.clone()].concat(),
+                ),
+                ("more bytes in its tag", with_bytes(1_000_000)),
+                ("no bytes in its tag", [with_bytes(0), junk].concat()),
+            ] {
+                let (source, _) = counted(file.clone(), "mp3");
+                assert_eq!(source.duration, Some(whole), "{what}");
+
+                let media = Box::new(Cursor::new(file));
+                let analysis = analyze_media(media, Some("mp3"), || false).unwrap();
+                let analysed = analysis.duration.as_secs_f64();
+                assert!(
+                    (analysed - whole.as_secs_f64()).abs() < 0.001,
+                    "{what}: {analysed} s"
+                );
+                assert!(!analysis.stops_early, "{what}");
+            }
+        }
+
+        #[test]
+        fn an_mp3_whose_tag_says_that_it_has_no_frames_plays() {
+            let mut song = mp3();
+            let frames = counts_in_the_tag(&song);
+            song[frames..frames + 4].fill(0);
+
+            let (source, _) = counted(song, "mp3");
+
+            assert_eq!(source.duration, None);
+            let (length, _) = source.count_packets(|| false).unwrap();
+            assert!(length > Duration::from_secs(3), "{length:?}");
+        }
+
+        #[test]
+        fn a_coarse_seek_in_an_mp3_does_not_end_the_song() {
+            let song = mp3();
+            let frames = &song[2_000..];
+            let louder = fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/audio/mp3-vbr-notoc.mp3"),
+            )
+            .unwrap();
+            for (what, file, seconds) in [
+                (
+                    "a louder start and no length",
+                    [&frames.repeat(4)[..], &louder[2_000..].repeat(20)].concat(),
+                    60,
+                ),
+                (
+                    "other bytes behind it",
+                    [&song[..], &[0x55; 100_000]].concat(),
+                    2,
+                ),
+            ] {
+                let (mut source, _) = counted(file, "mp3");
+                for _ in 0..60 {
+                    source.next_packet().unwrap().unwrap();
+                }
                 let position = Duration::from_secs(seconds);
                 source.seek(position, SeekMode::Coarse, None).unwrap();
-                assert!(source.next_packet().unwrap().is_some());
 
-                let bytes_read = bytes_read();
-                assert!(bytes_read < 200_000, "{bytes_read} bytes to {seconds} s");
+                assert!(source.next_packet().unwrap().is_some(), "{what}");
             }
         }
 
         #[test]
         fn a_coarse_seek_in_an_mp3_whose_tag_says_no_length_does_not_panic() {
             let mut song = mp3();
-            let tag = song.windows(4).position(|name| name == b"Info").unwrap();
-            // After the name and the flags: how many frames there are. The bytes come after that.
-            song[tag + 8..tag + 12].copy_from_slice(&1_u32.to_be_bytes());
-            song[tag + 12..tag + 16].copy_from_slice(&2_000_u32.to_be_bytes());
+            let counts = counts_in_the_tag(&song);
+            song[counts..counts + 4].copy_from_slice(&1_u32.to_be_bytes());
+            song[counts + 4..counts + 8].copy_from_slice(&2_000_u32.to_be_bytes());
             for rest in [0, 9 * 1_024, 100 * 1_024] {
                 let file = [&song[..2_000], &vec![0; rest]].concat();
                 let (mut source, _) = counted(file, "mp3");

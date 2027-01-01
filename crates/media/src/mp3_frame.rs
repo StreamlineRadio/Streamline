@@ -140,7 +140,7 @@ impl Mp3Header {
             rest = rest.get(4..)?;
         }
         let lame_at = frame.len() - rest.len();
-        let length = frames.and_then(|frames| {
+        let length = frames.filter(|frames| *frames > 0).and_then(|frames| {
             let (delay, padding) = self.lame_padding(frame, lame_at)?;
             Some(Mp3Length {
                 frames,

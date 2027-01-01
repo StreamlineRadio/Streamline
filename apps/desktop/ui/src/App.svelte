@@ -154,11 +154,21 @@
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
 	}
 
-	/** A deck can come with a song from another layout, and its position comes after all else of it. */
+	/**
+	 * A deck can come with a song from another layout, and its position comes after all else of it. A
+	 * Local Output says which device it has once that is open.
+	 */
 	function isReady({ id, moduleId }: ModuleInstance) {
-		if (moduleId !== DECK_MODULE_ID || !hasAudioEngine(store)) return true;
-		const deck = store.state(id, DECK_INTERFACE);
-		return deck?.position !== undefined || deck?.startFailed === true;
+		if (!hasAudioEngine(store)) return true;
+		if (moduleId === DECK_MODULE_ID) {
+			const deck = store.state(id, DECK_INTERFACE);
+			return deck?.position !== undefined || deck?.startFailed === true;
+		}
+		if (moduleId === LOCAL_OUTPUT_MODULE_ID) {
+			const output = readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE));
+			return output !== undefined && output.status !== 'opening';
+		}
+		return true;
 	}
 
 	/**
@@ -170,13 +180,21 @@
 		return outputTitle(readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE)));
 	}
 
+	const pluginState = (windowId: string) =>
+		store.state(windowId, 'streamline:module@1') as ModuleState | undefined;
+
 	/** A plugin that isn't installed any more still says its name in its window. */
 	function titleOf(moduleWindow: ModuleInstance) {
 		const { id, moduleId } = moduleWindow;
 		const title = ownTitleOf(moduleWindow) ?? '';
-		const missing = store.state(id, 'streamline:module@1') as ModuleState | undefined;
-		const name = moduleSwitches?.[moduleId]?.name ?? missing?.name;
+		const name = moduleSwitches?.[moduleId]?.name ?? pluginState(id)?.name;
 		return windowTitle({ moduleId, title }, name);
+	}
+
+	function isTitleKnown(moduleWindow: ModuleInstance) {
+		const { id, moduleId } = moduleWindow;
+		const nameFrom = moduleSwitches?.[moduleId] ?? pluginState(id);
+		return nameFrom !== undefined && ownTitleOf(moduleWindow) !== undefined;
 	}
 
 	/** The device of an output closes with the last window that plays on it. */
@@ -285,7 +303,7 @@
 		<WindowManager
 			bind:this={windowManager}
 			{titleOf}
-			isTitleKnown={(moduleWindow) => ownTitleOf(moduleWindow) !== undefined}
+			{isTitleKnown}
 			{closingNote}
 			{isShown}
 			{isReady}

@@ -11,6 +11,7 @@
 	} from '@streamline/module-local-output';
 	import { onDestroy } from 'svelte';
 	import { commands, LONGEST_OUTPUT_DELAY_MS } from '../lib/bindings';
+	import { orLast } from '../lib/last-state';
 	import type { HostStore } from '../lib/store.svelte';
 	import type { PageSettings } from '../windows/window-settings';
 
@@ -20,7 +21,9 @@
 		settings
 	}: { windowId: string; store: HostStore; settings: PageSettings } = $props();
 
-	const output = $derived(readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)));
+	const output = $derived.by(
+		orLast(() => readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)))
+	);
 
 	/** The host may run two commands at once, and then the older delay could stay. So each one waits. */
 	let sent: Promise<unknown> = Promise.resolve();

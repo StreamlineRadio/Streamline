@@ -105,6 +105,18 @@ describe('LocalOutputSettings', () => {
 		warn.mockRestore();
 	});
 
+	it('keeps the delay that the user tries when the output goes, as the dialog is there a little longer', async () => {
+		await openSettings();
+		await slideTo('20');
+
+		const removed = { kind: 'removed', epoch: 1, seq: 2, instance: 'output-a' };
+		const messages = [{ ...removed, interface: 'streamline:local-output@1' }];
+		channels.at(-1)?.onmessage({ messages, live: [] });
+		await settled();
+
+		expect(slider().value).toBe('20');
+	});
+
 	it('sends one delay at a time, so an older one never comes last', async () => {
 		const answers: (() => void)[] = [];
 		commands.outputTryDelay.mockImplementation(

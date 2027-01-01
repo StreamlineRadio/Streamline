@@ -10,6 +10,7 @@ import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { readStats } from './health.ts';
 import { describeWithIcecast, mountIsLive } from './icecast.ts';
+import { canRunSoundServer, OUTPUT_NAME, SoundServer } from './sound-server.ts';
 import { moved, placements } from './status-bar.ts';
 import {
 	BYTES_PER_SECOND,
@@ -88,6 +89,15 @@ interface ShownDeck {
 	seconds: number;
 }
 
+/** What a Local Output shows. A title that the app hides, because it doesn't know all of it, is empty. */
+interface ShownOutput {
+	windowId: string;
+	title: string;
+	device: string;
+	status: string;
+	hasVolume: boolean;
+}
+
 /** What the windows of `evening` show, in every state of the page that they were in. */
 interface Shown {
 	texts: string[];
@@ -116,7 +126,6 @@ class Page {
 		names = { main: 'Main', evening: 'Evening' },
 		deckNames = OTHER_DECKS
 	): Promise<void> {
-		const { inspect, ui } = this.app;
 		const evening = [
 			instance('deck-b', 'streamline.deck', 480, 208, deckNames.evening),
 			instance('output-b', 'streamline.local-output', 20, 168)
@@ -125,10 +134,19 @@ class Page {
 			instance('deck-a', 'streamline.deck', 20, 208, deckNames.main),
 			instance('encoders-a', 'streamline.encoders', 480, 260)
 		];
+		await this.saveLayouts(main, evening, names);
+	}
+
+	async saveLayouts(
+		main: ReturnType<typeof instance>[],
+		evening: ReturnType<typeof instance>[],
+		names = { main: 'Main', evening: 'Evening' }
+	): Promise<void> {
+		const { inspect, ui } = this.app;
 		await rpc(inspect, 'layout_save', { layout: layout('evening', names.evening, false, evening) });
 		await rpc(inspect, 'layout_save', { layout: layout('main', names.main, true, main) });
 		await ui.reload();
-		await waitUntil('the windows of main', () => this.shows('deck-a'), SHELL_TIMEOUT_MS);
+		await waitUntil('the windows of main', () => this.shows(main[0].id), SHELL_TIMEOUT_MS);
 		await ignoreFocusLossOfTheSystem(this.app);
 	}
 
@@ -172,6 +190,14 @@ class Page {
 	async waitForDeck(deckId: string, isPlaying: boolean): Promise<void> {
 		const field = { instance: deckId, interface: 'streamline:deck@1', field: 'isPlaying' };
 		await this.app.inspect.call('wait_for', { ...field, equals: isPlaying, timeoutMs: 10_000 });
+	}
+
+	/** Until the page has its title too. */
+	async waitForOutput(windowId: string, status: string): Promise<void> {
+		const field = { instance: windowId, interface: 'streamline:local-output@1', field: 'status' };
+		await this.app.inspect.call('wait_for', { ...field, equals: status, timeoutMs: 10_000 });
+		const isShown = `[data-window-id="${windowId}"] [data-title-text]:not([data-title-pending])`;
+		await waitUntil(`the title of ${windowId}`, () => this.isThere(isShown));
 	}
 
 	async openLayouts(): Promise<void> {
@@ -254,6 +280,38 @@ class Page {
 
 	shownDecks(): Promise<ShownDeck[]> {
 		return this.run(`return window.shownDecks.splice(0);`);
+	}
+
+	/** From here on, every other thing that the Local Outputs show, one after the other. */
+	recordOutputs(): Promise<null> {
+		return this.run(
+			`const shown = [];
+			const record = () => {
+				for (const moduleWindow of document.querySelectorAll('[data-window-id^="output-"]')) {
+					const find = (selector) => moduleWindow.querySelector(selector);
+					const title = find('[data-title-text]');
+					const isPending = title.dataset.titlePending !== undefined;
+					const output = {
+						windowId: moduleWindow.dataset.windowId,
+						title: isPending ? '' : title.textContent.trim(),
+						device: find('select').selectedOptions[0]?.textContent.trim() ?? '',
+						status: find('[data-testid="local-output-status"]').textContent.trim(),
+						hasVolume: !find('input[type="range"]').disabled
+					};
+					if (JSON.stringify(output) !== JSON.stringify(shown.at(-1))) shown.push(output);
+				}
+			};
+			record();
+			new MutationObserver(record).observe(document.body, {
+				attributes: true, childList: true, characterData: true, subtree: true
+			});
+			window.shownOutputs = shown;
+			return null;`
+		);
+	}
+
+	shownOutputs(): Promise<ShownOutput[]> {
+		return this.run(`return window.shownOutputs;`);
 	}
 
 	shownInEvening(): Promise<Shown> {
@@ -705,6 +763,95 @@ describe('another layout off air', () => {
 		for (const text of after.texts) assert.doesNotMatch(text, /No audio engine/);
 		assert.ok(after.texts.length > before.texts.length, 'the output is known now');
 		assert.equal(after.places.length, 1, after.places.join('\n'));
+	});
+});
+
+/** Without a name of its own, so its title says on which device it plays. */
+const unnamedOutput = (id: string, deviceId?: string) => ({
+	...instance(id, 'streamline.local-output', 20, 168, ''),
+	settingsJson: JSON.stringify({ deviceId })
+});
+
+const hasSoundServer = await canRunSoundServer();
+
+describe('the Local Output of another layout', () => {
+	/** All that the outputs showed from before the switch until after it. */
+	const shownOver = async (
+		environment: Record<string, string>,
+		status: string,
+		deviceOfEvening?: string
+	) => {
+		const page = await startWithLayouts(environment);
+		try {
+			await page.saveLayouts(
+				[unnamedOutput('output-a')],
+				[unnamedOutput('output-b', deviceOfEvening)]
+			);
+			await page.waitForOutput('output-a', status);
+			await page.recordOutputs();
+
+			await page.pick('evening');
+			await waitUntil('the windows of evening', () => page.shows('output-b'));
+			await page.waitForOutput('output-b', status);
+
+			return await page.shownOutputs();
+		} finally {
+			await page.app.stop();
+		}
+	};
+
+	it('says that it has no device from the start, and the one before it does until it goes', async () => {
+		const withoutDevice = {
+			title: 'Local Output: no device',
+			device: 'No output device',
+			status: 'No output device. The stream keeps going.',
+			hasVolume: true
+		};
+		assert.deepEqual(await shownOver({}, 'none'), [
+			{ windowId: 'output-a', ...withoutDevice },
+			{ windowId: 'output-b', ...withoutDevice }
+		]);
+	});
+
+	describe('on a device', { skip: !hasSoundServer }, () => {
+		const HEADPHONES = 'streamline-e2e-headphones';
+		let soundServer: SoundServer;
+
+		before(async () => {
+			soundServer = await SoundServer.start();
+			await soundServer.addOutput(HEADPHONES);
+		});
+
+		after(async () => {
+			await soundServer?.stop();
+		});
+
+		const speakers = {
+			title: `Local Output: ${OUTPUT_NAME}`,
+			device: `${OUTPUT_NAME} (default)`,
+			status: '',
+			hasVolume: true
+		};
+		const headphones = {
+			...speakers,
+			title: `Local Output: ${HEADPHONES}`,
+			device: HEADPHONES
+		};
+
+		it('shows the same one all the time when both play on it', async () => {
+			assert.deepEqual(await shownOver(soundServer.appEnvironment, 'open'), [
+				{ windowId: 'output-a', ...speakers },
+				{ windowId: 'output-b', ...speakers }
+			]);
+		});
+
+		it('shows its own one from the start when that opens for it', async () => {
+			const shown = await shownOver(soundServer.appEnvironment, 'open', `pipewire:${HEADPHONES}`);
+			assert.deepEqual(shown, [
+				{ windowId: 'output-a', ...speakers },
+				{ windowId: 'output-b', ...headphones }
+			]);
+		});
 	});
 });
 

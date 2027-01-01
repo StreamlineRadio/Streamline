@@ -92,11 +92,25 @@
 	/** The windows that ask whether to close. */
 	const askingIn = new SvelteSet<string>();
 
+	/** By the id of the window. What a title goes by can be gone before the window is. */
+	const lastTitles: Record<string, string> = {};
+
+	function knownTitleOf(moduleWindow: ModuleInstance): string | undefined {
+		if (isTitleKnown(moduleWindow)) lastTitles[moduleWindow.id] = titleOf(moduleWindow);
+		return lastTitles[moduleWindow.id];
+	}
+
+	function rename(windowId: string, name: string) {
+		delete lastTitles[windowId];
+		model.rename(windowId, name);
+	}
+
 	/** The toasts and the dialogs of a window go with it, and so does the focus. */
 	const forgetWhenGone = (windowId: string) => () => () => {
 		windowToasts.forget(windowId);
 		settingsOpenIn.delete(windowId);
 		askingIn.delete(windowId);
+		delete lastTitles[windowId];
 		if (focusedId === windowId) focusedId = undefined;
 	};
 
@@ -333,7 +347,8 @@
 	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
-		{@const title = titleOf(moduleWindow)}
+		{@const knownTitle = knownTitleOf(moduleWindow)}
+		{@const title = knownTitle ?? titleOf(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
 		{@const ownMeterHoles = meterHoles?.get(moduleWindow.id)}
 		{@const { minimized } = moduleWindow}
@@ -381,11 +396,11 @@
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
 					<WindowTitle
 						{title}
-						isKnown={isTitleKnown(moduleWindow)}
+						isKnown={knownTitle !== undefined}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
 						windowRect={rect}
-						onrename={(name) => model.rename(moduleWindow.id, name)}
+						onrename={(name) => rename(moduleWindow.id, name)}
 					/>
 					{#if hiddenProblems > 0}
 						<div class="shrink-0 pr-1">

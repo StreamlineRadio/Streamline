@@ -22,8 +22,8 @@
 	},
 	"devDependencies": {
 		"@streamline/components": "workspace:*",
-		"@types/node": "^26.6.11",
-		"eslint": "^10.16.0",
+		"@types/node": "^26.6.12",
+		"eslint": "^10.17.0",
 		"mpg123-decoder": "^1.0.3",
 		"typescript": "^6.0.3"
 	}

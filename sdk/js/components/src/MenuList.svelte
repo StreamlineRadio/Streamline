@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { faChevronRight } from '@fortawesome/free-solid-svg-icons';
+	import { faCheck, faChevronRight } from '@fortawesome/free-solid-svg-icons';
 	import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
 	import type { MenuItem } from './ContextMenu.svelte';
 	import MenuList from './MenuList.svelte';
@@ -154,7 +154,8 @@
 		<li role="none">
 			<button
 				type="button"
-				role="menuitem"
+				role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+				aria-checked={item.checked}
 				tabindex="-1"
 				disabled={item.disabled}
 				aria-haspopup={item.items ? 'menu' : undefined}
@@ -175,6 +176,11 @@
 				{#if item.items}
 					<span class="shrink-0 text-xs text-primary-300">
 						<FontAwesomeIcon icon={faChevronRight} />
+					</span>
+				{:else if item.checked !== undefined}
+					<!-- Also takes its room when it is off, so the menu is as wide either way. -->
+					<span class={['shrink-0 text-xs text-secondary-300', !item.checked && 'invisible']}>
+						<FontAwesomeIcon icon={faCheck} />
 					</span>
 				{/if}
 			</button>

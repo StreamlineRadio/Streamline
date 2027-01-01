@@ -52,7 +52,7 @@ describe('Library', () => {
 
 			const helpRow = await row(/Help!/);
 
-			expect(host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+			expect(host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, false);
 			expect(helpRow).toHaveTextContent('The Beatles · Help!');
 			expect(helpRow).toHaveTextContent('2:21');
 			expect(helpRow).toHaveAttribute('title', '/music/0.mp3');
@@ -184,7 +184,7 @@ describe('Library', () => {
 			await vi.waitFor(() =>
 				expect(screen.queryByRole('button', { name: /Help!/ })).not.toBeInTheDocument()
 			);
-			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0);
+			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0, false);
 			expect(list().scrollTop).toBe(0);
 			expect(screen.getByText('1 song')).toBeInTheDocument();
 			expect(await row(/So What/)).toBeInTheDocument();
@@ -208,7 +208,7 @@ describe('Library', () => {
 			expect(page).toHaveBeenCalledTimes(2);
 			answers[0]();
 			await vi.waitFor(() => expect(page).toHaveBeenCalledTimes(3));
-			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0);
+			expect(page).toHaveBeenLastCalledWith('all-media', 'miles', 0, false);
 		});
 
 		it('says that nothing matches', async () => {
@@ -1352,7 +1352,7 @@ describe('Library', () => {
 			await fireEvent.click(last, { shiftKey: true });
 
 			await vi.waitFor(() => expect(last).toHaveAttribute('aria-pressed', 'true'));
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000, false);
 		});
 
 		it('selects the whole list with Ctrl+A, also the rows that are not in view', async () => {
@@ -1364,7 +1364,7 @@ describe('Library', () => {
 			});
 
 			await vi.waitFor(() => expect(screen.getByText(/^1,000 selected/)).toBeInTheDocument());
-			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000);
+			expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, 1_000, false);
 			expect(await screen.findByRole('button', { name: /Song 0/ })).toHaveAttribute(
 				'aria-pressed',
 				'true'
@@ -1412,7 +1412,7 @@ describe('Library', () => {
 			});
 
 			await vi.waitFor(() =>
-				expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', 'song', 0, 1_000)
+				expect(host.entryIds).toHaveBeenCalledExactlyOnceWith('all-media', 'song', 0, 1_000, false)
 			);
 		});
 
@@ -2701,7 +2701,7 @@ describe('Library', () => {
 
 				await vi.waitFor(() => expect(selectedTitles()).toEqual(['Song 200']));
 				await vi.waitFor(async () => expect(await songRow(200)).toHaveFocus());
-				expect(host.page).toHaveBeenCalledWith('all-media', '', 200);
+				expect(host.page).toHaveBeenCalledWith('all-media', '', 200, false);
 				expect(list().scrollTop).toBeGreaterThan(0);
 				expect(allowed).toBe(false);
 			});
@@ -2992,21 +2992,21 @@ describe('Library', () => {
 			const { host } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
 			await row(/Help!/);
 
-			expect(host.page).toHaveBeenCalledExactlyOnceWith('pop', '', 0);
+			expect(host.page).toHaveBeenCalledExactlyOnceWith('pop', '', 0, false);
 			expect(button('Pop')).toHaveAttribute('aria-current', 'true');
 		});
 
 		it('opens All media when the folder it had is gone, and when its folder is deleted', async () => {
 			const first = renderLibrary({ folders: folderTree, startFolderId: 'gone' });
 			await row(/Help!/);
-			expect(first.host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+			expect(first.host.page).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, false);
 			first.unmount();
 
 			const { host, rerender } = renderLibrary({ folders: folderTree, startFolderId: 'pop' });
 			await row(/Help!/);
 			await rerender({ folders: [folderTree[0]] });
 
-			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0));
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0, false));
 			expect(button('All media')).toHaveAttribute('aria-current', 'true');
 			expect(host.saveOpenFolder).not.toHaveBeenCalled();
 		});
@@ -3017,7 +3017,7 @@ describe('Library', () => {
 
 			await fireEvent.click(button('Pop'));
 
-			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', '', 0));
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', '', 0, false));
 			expect(host.saveOpenFolder).toHaveBeenCalledExactlyOnceWith('pop');
 			expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
 		});
@@ -3062,7 +3062,7 @@ describe('Library', () => {
 					'show',
 					'all-media'
 				]);
-				expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0);
+				expect(host.page).toHaveBeenLastCalledWith('all-media', '', 0, false);
 			});
 
 			it('skips the subfolders of a folded folder, and folds or unfolds none', async () => {
@@ -3132,7 +3132,7 @@ describe('Library', () => {
 
 				await press('ArrowDown');
 
-				await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('show', '', 0));
+				await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('show', '', 0, false));
 				expect(await row(/So What/)).toHaveAttribute('aria-pressed', 'false');
 				expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0);
 				expect(host.move).not.toHaveBeenCalled();
@@ -3242,14 +3242,14 @@ describe('Library', () => {
 
 				it('keeps the folder open that goes out of sight when its folder is folded', async () => {
 					const { host } = await renderDeep('short');
-					await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('short', '', 0));
+					await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('short', '', 0, false));
 					button('Show').focus();
 
 					await press('ArrowLeft');
 
 					expect(treeNames()).toEqual(['All media', 'Show', 'Pop']);
 					expect(button('Show')).toHaveFocus();
-					expect(host.page).toHaveBeenLastCalledWith('short', '', 0);
+					expect(host.page).toHaveBeenLastCalledWith('short', '', 0, false);
 					expect(host.saveOpenFolder).not.toHaveBeenCalled();
 				});
 
@@ -3443,9 +3443,11 @@ describe('Library', () => {
 			expect(scope).toHaveValue('list');
 
 			await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'miles' } });
-			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', 'miles', 0));
+			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('pop', 'miles', 0, false));
 			await fireEvent.change(scope, { target: { value: 'library' } });
-			await vi.waitFor(() => expect(host.page).toHaveBeenLastCalledWith('all-media', 'miles', 0));
+			await vi.waitFor(() =>
+				expect(host.page).toHaveBeenLastCalledWith('all-media', 'miles', 0, false)
+			);
 
 			await fireEvent.click(button('All media'));
 			expect(place).toHaveClass('invisible');

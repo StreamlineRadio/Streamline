@@ -758,6 +758,7 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
+                only_marked: false,
             })
             .unwrap();
         let listed: Vec<(&str, bool)> = page
@@ -1057,6 +1058,7 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
+                only_marked: false,
             })
             .unwrap();
 

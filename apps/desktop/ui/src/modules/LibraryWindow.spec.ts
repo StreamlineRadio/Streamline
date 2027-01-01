@@ -204,7 +204,21 @@ describe('LibraryWindow', () => {
 
 		expect(await screen.findByRole('button', { name: /So What/ })).toHaveTextContent('Miles Davis');
 
-		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+		expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, false);
+	});
+
+	it("asks the host for only the songs that can't play once that is chosen in the menu", async () => {
+		renderWindow((await connectedStore()).store);
+		await screen.findByRole('button', { name: /So What/ });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+		await fireEvent.click(
+			screen.getByRole('menuitemcheckbox', { name: "Show only songs that can't play" })
+		);
+
+		await vi.waitFor(() =>
+			expect(commands.libraryPage).toHaveBeenLastCalledWith('all-media', '', 0, true)
+		);
 	});
 
 	it('draws rows of 44 px with two lines, and rows of 24 px with one line when the window has the compact view', async () => {
@@ -725,11 +739,13 @@ describe('LibraryWindow', () => {
 		it('opens on the folder the window had, and keeps the one the user opens', async () => {
 			const saves = renderWindow((await connectedStore({ folders })).store, '{"folderId":"pop"}');
 			await screen.findByRole('button', { name: /So What/ });
-			expect(commands.libraryPage).toHaveBeenCalledWith('pop', '', 0);
+			expect(commands.libraryPage).toHaveBeenCalledWith('pop', '', 0, false);
 
 			await fireEvent.click(screen.getByRole('button', { name: 'Show' }));
 
-			await vi.waitFor(() => expect(commands.libraryPage).toHaveBeenLastCalledWith('show', '', 0));
+			await vi.waitFor(() =>
+				expect(commands.libraryPage).toHaveBeenLastCalledWith('show', '', 0, false)
+			);
 			expect(saves.saveSettings).toHaveBeenCalledExactlyOnceWith({ folderId: 'show' });
 		});
 
@@ -737,7 +753,7 @@ describe('LibraryWindow', () => {
 			renderWindow((await connectedStore({ folders })).store, '{"folderId":"gone"}');
 			await screen.findByRole('button', { name: /So What/ });
 
-			expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0);
+			expect(commands.libraryPage).toHaveBeenCalledExactlyOnceWith('all-media', '', 0, false);
 		});
 
 		it('creates, renames, moves and deletes folders in the host', async () => {

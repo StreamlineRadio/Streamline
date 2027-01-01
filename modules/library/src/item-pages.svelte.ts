@@ -13,7 +13,7 @@ const KEPT_PAGES = 5;
  * requests and an old answer never replaces a newer one.
  */
 export class ItemPages {
-	/** `undefined` until the first answer. */
+	/** `undefined` until the first answer, and again when the Library forgets the count. */
 	total = $state<number | undefined>(undefined);
 	/** The last request failed. The next `show` asks again. */
 	failed = $state(false);
@@ -77,9 +77,9 @@ export class ItemPages {
 	}
 
 	/**
-	 * Another list shows, such as another folder: lists it from the top. Its items are not those of
-	 * the list before, so none of those show meanwhile. The count stays until the answer, so the
-	 * list keeps its size.
+	 * Another list shows, such as another folder, or only a part of it: lists it from the top. Its
+	 * items are not those of the list before, so none of those show meanwhile. The count stays until
+	 * the answer, so the list keeps its size.
 	 */
 	reopen() {
 		this.#pages = [];

@@ -58,6 +58,7 @@ fn query(text: &str, offset: u32) -> SearchQuery {
         text: text.to_owned(),
         offset,
         limit: PAGE_SIZE,
+        only_marked: false,
     }
 }
 
@@ -131,7 +132,11 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
 
     let folder = |name: &str| library.create_folder(None, name).unwrap();
     let (pop, rock) = (folder("Pop"), folder("Rock"));
-    let order = |folder_id: &str| library.entry_ids(folder_id, "", 0, u32::MAX).unwrap();
+    let order = |folder_id: &str| {
+        library
+            .entry_ids(folder_id, "", false, 0, u32::MAX)
+            .unwrap()
+    };
     // Moving items writes the place of about every item, as a sort does, so it has the same limit.
     let change_and_undo = |what: &str, change: &dyn Fn()| {
         let before = [ALL_MEDIA, &pop, &rock].map(order);
@@ -232,6 +237,65 @@ fn a_library_of_100_000_items_stays_within_its_time_limits() {
     let below = library.page(&query("", 200)).unwrap();
     assert_eq!(below.total, left + 200);
     assert_eq!(below.items[0].entry_id, top);
+}
+
+/// "Show only songs that can't play", with 1 song in 100 marked, and with every song marked, as when
+/// the drive with the music is gone.
+#[test]
+#[ignore = "measures speed; run it by hand in a release build"]
+fn only_the_marked_songs_of_100_000_items_stay_within_their_time_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let seeded = streamline_db::open(&path).unwrap();
+    seeded.execute_batch(SEED).unwrap();
+    seeded
+        .execute_batch(
+            "UPDATE songs SET missing = 1 WHERE CAST(substr(id, 2) AS INTEGER) % 200 = 0;
+             UPDATE songs SET analysis_failed_key = id
+             WHERE CAST(substr(id, 2) AS INTEGER) % 200 = 100;",
+        )
+        .unwrap();
+    let writer = Arc::new(Writer::spawn(seeded));
+    let library = Library::new(
+        streamline_db::open(&path).unwrap(),
+        Arc::clone(&writer),
+        Arc::new(Store::new(1)),
+        BackgroundPool::new(),
+        Arc::new(ReadGate::new()),
+    );
+    library.publish().unwrap();
+    let limit = Duration::from_millis(300);
+    let marked = |text: &str, offset| SearchQuery {
+        only_marked: true,
+        ..query(text, offset)
+    };
+
+    let measure = |what: &str, total: u32| {
+        for (place, offset) in [("first", 0), ("last", total - PAGE_SIZE.min(total))] {
+            let name = format!("{what}: count and {place} page of the marked");
+            let page = timed(&name, limit, || library.page(&marked("", offset)).unwrap());
+            assert_eq!(page.total, total);
+        }
+        let name = format!("{what}: a search in the marked");
+        timed(&name, limit, || library.page(&marked("4200", 0)).unwrap());
+        let name = format!("{what}: every entry id of the marked");
+        let entry_ids = timed(&name, limit, || {
+            library.entry_ids(ALL_MEDIA, "", true, 0, u32::MAX).unwrap()
+        });
+        assert_eq!(entry_ids.len() as u32, total);
+    };
+    measure("1,000 marked", SIZE / 100);
+
+    writer
+        .write(|conn| {
+            conn.execute("UPDATE songs SET missing = 1", [])?;
+            Ok(())
+        })
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    measure("all marked", SIZE);
 }
 
 /// What a module does with one command, at its limits: 1,000 entries of a folder that has every song,

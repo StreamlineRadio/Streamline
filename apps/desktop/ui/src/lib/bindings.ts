@@ -158,9 +158,10 @@ export const commands = {
 	/**
 	 * A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
 	 * `offset` on. With search text, the items that have every word of it in their title, artist,
-	 * album or path, in the order of the list.
+	 * album or path, in the order of the list. With `only_marked`, which is off when left out, only
+	 * the items whose file is missing, or that a deck can't play, or not to its end.
 	 */
-	libraryPage: (folderId: string, text: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { folderId, text, offset }, options),
+	libraryPage: (folderId: string, text: string, offset: number, onlyMarked: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<LibraryPage_Serialize>("library_page", { folderId, text, offset, onlyMarked }, options),
 	/**
 	 * Adds the songs of the files and folders of the request, in path order. The add runs on the
 	 * background pool, and its progress is in the store. A path that can't be read is left out and
@@ -172,10 +173,10 @@ export const commands = {
 	libraryStopImport: (importId: LibraryId, options?: InvokeOptions) => __TAURI_INVOKE<null>("library_stop_import", { importId }, options),
 	/**
 	 * The ids of the entries at the positions `offset` to `offset + count` of the items of the list
-	 * `folder_id` that match the text, in the order of the list. This is how the webview selects a
-	 * whole range, or all of the list, without having every page.
+	 * `folder_id` that [`library_page`] finds for `text` and `only_marked`, in the order of the list.
+	 * This is how the webview selects a whole range, or all of the list, without having every page.
 	 */
-	libraryEntryIds: (folderId: string, text: string, offset: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<LibraryId[]>("library_entry_ids", { folderId, text, offset, count }, options),
+	libraryEntryIds: (folderId: string, text: string, offset: number, count: number, onlyMarked: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<LibraryId[]>("library_entry_ids", { folderId, text, offset, count, onlyMarked }, options),
 	/**
 	 * Moves the entries of the list `from_folder_id` to the list `to_folder_id`: to a line, where 0
 	 * is above the first item and the number of items is below the last, as the list was when the

@@ -161,6 +161,73 @@ describe('songs that Streamline cannot play, in the app', () => {
 	const placesIn = (shown: Record<string, Row>[], ...names: string[]) =>
 		shown.map((songs) => names.map((name) => songs[name].places));
 
+	const inWindow = (windowId: string, selector: string) =>
+		`[data-window-id="${windowId}"] ${selector}`;
+
+	/** Turns "Show only songs that can't play" on or off from the menu with the three dots. */
+	const chooseOnlyMarked = async (windowId: string) => {
+		await app.ui.click(inWindow(windowId, 'button[title="Menu"]'));
+		await app.ui.click(inWindow(windowId, '[role="menuitemcheckbox"]'));
+	};
+
+	/** The names of the files of the rows of a window, from the top. Not from `rows`: its keys come in any order. */
+	const namesIn = (windowIndex: number) =>
+		app.ui.executeScript<string[]>(
+			`return [...document.querySelectorAll('[data-window-id="' + arguments[0] + '"] li button[data-song-row]')]
+				.map((row) => row.title.split('/').at(-1).split('.')[0]);`,
+			WINDOWS[windowIndex].id
+		);
+
+	const waitForNames = (windowIndex: number, names: string[]) =>
+		waitUntil(`the songs ${names.join(', ')}`, async () => {
+			const shown = await namesIn(windowIndex);
+			return shown.join() === names.join();
+		});
+
+	/** The texts of the line under the list, and of what an empty list says. */
+	const texts = (windowId: string) =>
+		app.ui.executeScript<{ status: string; empty: string | null }>(
+			`const window = document.querySelector('[data-window-id="' + arguments[0] + '"]');
+			return {
+				status: window.querySelector('[data-library-status] p').textContent.trim(),
+				empty: window.querySelector('[data-library-list] > div p')?.textContent.trim() ?? null
+			};`,
+			windowId
+		);
+
+	/** Where the parts of the Library are that must not move: all but what the line under the list says. */
+	const partPlaces = () =>
+		app.ui.executeScript<Place[][]>(
+			`return arguments[0].map((windowId) => [
+				...document.querySelector('[data-window-id="' + windowId + '"]').querySelectorAll(
+					'input[type="search"], select, button[title="Add files"], button[title="Add a folder"], ' +
+					'button[title="Menu"], nav, [data-library-list], [data-library-status], ' +
+					'[data-library-status] > :nth-last-child(-n + 2)'
+				)
+			].map((element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return { x, y, width, height };
+			}));`,
+			WINDOWS.map(({ id }) => id)
+		);
+
+	const clickInPage = (windowId: string, selector: string, text: string, type = 'click') =>
+		app.ui.executeScript(
+			`const [windowId, selector, text, type] = arguments;
+			const found = [...document.querySelectorAll('[data-window-id="' + windowId + '"] ' + selector)]
+				.find((element) => element.textContent.trim().startsWith(text));
+			const { x, y, width, height } = found.getBoundingClientRect();
+			found.dispatchEvent(new MouseEvent(type, {
+				bubbles: true, cancelable: true, view: window, button: type === 'click' ? 0 : 2,
+				clientX: x + width / 2, clientY: y + height / 2
+			}));
+			return null;`,
+			windowId,
+			selector,
+			text,
+			type
+		);
+
 	before(
 		async () => {
 			app = await startApp({ environment: ENVIRONMENT });
@@ -310,5 +377,93 @@ describe('songs that Streamline cannot play, in the app', () => {
 			assert.equal(songs[name].mark, mark);
 			assertIcons([songs]);
 		}
+	});
+
+	const MARKED = ['cut off', 'fixture', 'gone', 'zeros'];
+	/** The names of every song, in the order of the list. */
+	let order: string[];
+	/** Those of these songs, in the order of the list. */
+	const inOrder = (names: string[]) => order.filter((name) => names.includes(name));
+
+	it("shows only the songs that can't play from the menu, in each window by itself, and nothing moves", async () => {
+		const [windowA, windowB] = WINDOWS.map(({ id }) => id);
+		await search('');
+		order = await waitUntil('every song', async () => {
+			const shown = await namesIn(0);
+			return shown.length === 7 && shown;
+		});
+		const places = await partPlaces();
+
+		await chooseOnlyMarked(windowA);
+
+		await waitForNames(0, inOrder(MARKED));
+		assert.equal((await texts(windowA)).status, "4 songs that can't play");
+		assert.equal((await texts(windowB)).status, '7 songs');
+		assert.deepEqual(await partPlaces(), places);
+
+		await chooseOnlyMarked(windowB);
+
+		await waitForNames(1, inOrder(MARKED));
+		assert.deepEqual(await partPlaces(), places);
+		const isButtonInItsWindow = await app.ui.executeScript<boolean[]>(
+			`return arguments[0].map((windowId) => {
+				const window = document.querySelector('[data-window-id="' + windowId + '"]');
+				const button = window.querySelector('button[title="Show all songs"]').getBoundingClientRect();
+				const frame = window.getBoundingClientRect();
+				return button.width > 0 && button.left >= frame.left && button.right <= frame.right &&
+					button.top >= frame.top && button.bottom <= frame.bottom;
+			});`,
+			[windowA, windowB]
+		);
+		assert.deepEqual(isButtonInItsWindow, [true, true]);
+	});
+
+	it('takes a song in as it gets a mark, and out as it loses it', async () => {
+		await rename(file('plays'), file('plays elsewhere'));
+		await check();
+
+		await waitForNames(0, inOrder([...MARKED, 'plays']));
+
+		await rename(file('plays elsewhere'), file('plays'));
+		await check();
+
+		await waitForNames(0, inOrder(MARKED));
+	});
+
+	it('searches in those songs, removes them as usual, and then says that every song can play', async () => {
+		const [windowA] = WINDOWS.map(({ id }) => id);
+		await search('zeros');
+		await waitForNames(0, ['zeros']);
+		await search('plays');
+		await waitUntil('no match', async () => {
+			const { empty } = await texts(windowA);
+			return empty === "No song that can't play matches this search.";
+		});
+		await search('');
+		await waitForNames(0, inOrder(MARKED));
+
+		await app.ui.click(inWindow(windowA, 'button[title="Menu"]'));
+		await clickInPage(windowA, '[role="menuitem"]', 'Select all');
+		await waitUntil('four selected songs', async () =>
+			(await texts(windowA)).status.startsWith('4 selected')
+		);
+		await clickInPage(windowA, 'li button[data-song-row]', 'fixture', 'contextmenu');
+		await clickInPage(windowA, '[role="menuitem"]', 'Remove from the library');
+		await waitUntil('the question', () =>
+			app.ui.executeScript<boolean>('return document.querySelector(\'[role="dialog"]\') !== null;')
+		);
+		await app.ui.executeScript(
+			`[...document.querySelectorAll('[role="dialog"] button')]
+				.find((button) => button.textContent.trim() === 'Remove from the library').click();
+			return null;`
+		);
+
+		await waitUntil('no song with a mark', async () => {
+			const { status, empty } = await texts(windowA);
+			return status === "0 songs that can't play" && empty === 'Every song here can play.';
+		});
+		await app.ui.click(inWindow(windowA, 'button[title="Show all songs"]'));
+		await waitForNames(0, inOrder(['damaged', 'plays', 'worsens']));
+		assert.equal((await texts(windowA)).status, '3 songs');
 	});
 });

@@ -81,6 +81,22 @@ describe('ContextMenu', () => {
 		expect(entry('Library').querySelector('svg')).toBeNull();
 	});
 
+	it('says of an item that turns something on and off whether it is on, and checks it then', () => {
+		renderMenu([
+			{ label: 'Grid', checked: true },
+			{ label: 'Snap', checked: false },
+			{ label: 'Remove' }
+		]);
+
+		const [grid, snap] = within(menu()).getAllByRole('menuitemcheckbox');
+		expect(grid).toBeChecked();
+		expect(snap).not.toBeChecked();
+		expect(grid.querySelector('svg')!.parentElement).not.toHaveClass('invisible');
+		// It keeps the room of the check, so the menu is as wide either way.
+		expect(snap.querySelector('svg')!.parentElement).toHaveClass('invisible');
+		expect(entry('Remove').querySelector('svg')).toBeNull();
+	});
+
 	it('draws a line above an item that asks for one', () => {
 		renderMenu([{ label: 'Remove' }, { label: 'Select all', separator: true }]);
 

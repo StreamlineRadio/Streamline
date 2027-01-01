@@ -67,8 +67,8 @@ fn assert_finds_what_reading_every_song_finds(
     let expected = found_by_reading_every_song(conn, folder_id, text);
     let expected_range: Vec<i64> = expected.iter().copied().skip(1).take(3).collect();
 
-    let all = entry_ids(conn, folder_id, text, 0, u32::MAX).unwrap();
-    let range = entry_ids(conn, folder_id, text, 1, 3).unwrap();
+    let all = entry_ids(conn, folder_id, text, false, 0, u32::MAX).unwrap();
+    let range = entry_ids(conn, folder_id, text, false, 1, 3).unwrap();
     let page = search(
         conn,
         &SearchQuery {
@@ -76,6 +76,7 @@ fn assert_finds_what_reading_every_song_finds(
             text: text.to_owned(),
             offset: 1,
             limit: 3,
+            only_marked: false,
         },
     )
     .unwrap();
@@ -131,6 +132,7 @@ fn found_paths(conn: &Connection, text: &str) -> Vec<String> {
         text: text.to_owned(),
         offset: 0,
         limit: PAGE_SIZE,
+        only_marked: false,
     };
     let items = search(conn, &query).unwrap().items.into_iter();
     items.map(|item| item.song.path).collect()
@@ -229,7 +231,7 @@ fn steps_to_find(conn: &mut Connection, text: &str) -> u32 {
         false
     };
     conn.progress_handler(1, Some(count)).unwrap();
-    entry_ids(conn, ALL_MEDIA, text, 0, u32::MAX).unwrap();
+    entry_ids(conn, ALL_MEDIA, text, false, 0, u32::MAX).unwrap();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     steps.load(Ordering::Relaxed)
 }

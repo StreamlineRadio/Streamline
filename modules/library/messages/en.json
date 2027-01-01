@@ -18,6 +18,20 @@
 	"library_empty_title": "No songs yet",
 	"library_empty_hint": "Add files or a folder with music to fill the library, or drop them here.",
 	"library_no_matches": "No songs match this search.",
+	"library_only_cant_play": "Show only songs that can't play",
+	"library_show_all": "Show all songs",
+	"library_cant_play_count": [
+		{
+			"declarations": ["input count", "input total", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{total} song that can't play",
+				"countPlural=*": "{total} songs that can't play"
+			}
+		}
+	],
+	"library_all_can_play": "Every song here can play.",
+	"library_no_cant_play_matches": "No song that can't play matches this search.",
 	"library_list_failed": "The songs didn't load. Scroll or change the search to try again.",
 	"library_missing": "This file can't be found or read.",
 	"library_unplayable": "Streamline can't play this file.",

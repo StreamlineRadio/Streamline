@@ -98,6 +98,10 @@ impl Song {
     }
 }
 
+/// The condition, in SQL, of a song that has a mark in the lists: its file is missing, or a deck
+/// can't play it, or not to its end. It is `missing || is_unplayable()` of [`Song`].
+pub(crate) const HAS_MARK: &str = "(songs.missing OR songs.analysis_failed_key = songs.id)";
+
 /// What the analysis pass found out about a song's file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SongAnalysis {

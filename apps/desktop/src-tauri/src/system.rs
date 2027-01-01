@@ -144,7 +144,13 @@ pub async fn plugin_own_folder_open(
 ) -> Result<(), String> {
     let opened = {
         let (lifecycle, module_id) = (Arc::clone(&lifecycle), module_id.clone());
-        blocking(move || open_own_folder(&lifecycle, &module_id, open_folder)).await?
+        blocking(move || {
+            open_own_folder(&lifecycle, &module_id, |folder| {
+                let is_macos = cfg!(target_os = "macos");
+                show_own_folder(folder, is_macos, open_folder, reveal_folder)
+            })
+        })
+        .await?
     };
     let failed = Toast::warning("plugin_own_folder_open_failed")
         .param("name", name_of(&lifecycle, &module_id));
@@ -166,6 +172,27 @@ fn open_own_folder(
             folder.display()
         )
     })
+}
+
+/// A plugin id can end the way the name of an app does, such as `com.alice.app`. A folder name that
+/// macOS takes for an app is shown in Finder, so on macOS every folder of a plugin is.
+fn show_own_folder(
+    folder: &Path,
+    is_macos: bool,
+    open: impl FnOnce(&Path) -> Result<(), String>,
+    reveal: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if is_macos {
+        reveal(folder)
+    } else {
+        open(folder)
+    }
+}
+
+/// Shows a folder selected in the system file manager. On macOS only a folder that isn't there is an
+/// error, because Finder gives no answer.
+fn reveal_folder(path: &Path) -> Result<(), String> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|err| err.to_string())
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -531,6 +558,44 @@ mod tests {
         assert_eq!(rig.messages(), ["plugin_own_folder_open_failed"]);
         let message = &rig.field(toasts::INTERFACE)[0];
         assert_eq!(message["params"]["name"], "\u{2068}Jingles\u{2069}");
+    }
+
+    #[test]
+    fn macos_shows_the_folder_of_a_plugin_in_finder_and_never_opens_it() {
+        let own = Path::new("/data/plugin-data/com.alice.app");
+        let mut shown = Vec::new();
+
+        let done = show_own_folder(
+            own,
+            true,
+            |folder| panic!("{} opened", folder.display()),
+            |folder| {
+                shown.push(folder.to_owned());
+                Err("no Finder".to_owned())
+            },
+        );
+
+        assert_eq!(done, Err("no Finder".to_owned()));
+        assert_eq!(shown, [own]);
+    }
+
+    #[test]
+    fn other_systems_open_the_folder_of_a_plugin() {
+        let own = Path::new("/data/plugin-data/com.alice.app");
+        let mut opened = Vec::new();
+
+        let done = show_own_folder(
+            own,
+            false,
+            |folder| {
+                opened.push(folder.to_owned());
+                Ok(())
+            },
+            |folder| panic!("{} revealed", folder.display()),
+        );
+
+        assert_eq!(done, Ok(()));
+        assert_eq!(opened, [own]);
     }
 
     #[test]

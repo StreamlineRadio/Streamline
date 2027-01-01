@@ -1,6 +1,6 @@
-//! Messages to the user of a module without a window, `streamline:host/messages`. The open ones are
-//! state in the store, apart from the toasts of the app: the main window shows them with the name of
-//! the module, and whatever a module says can't push out what the app says.
+//! Messages to the user of a module without a window, `streamline:host/messages`. The main window
+//! shows them between the toasts of the app, with the name of the module. In the store they are apart
+//! from those, so whatever a module says can't push out what the app says.
 //!
 //! They follow the rules of the messages in the window of a module. The webview closes one when its
 //! countdown ends or when the user closes it.
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
-use streamline_core::toasts::ToastKind;
+use streamline_core::toasts::{ToastId, ToastKind, next_toast_id};
 use wasmtime::component::Linker;
 
 use crate::host_api::streamline::host::messages::{Kind, ShowError};
@@ -60,7 +60,8 @@ pub struct ModuleMessages {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleMessage {
-    pub id: u32,
+    /// Higher than those of the messages and toasts before it.
+    pub id: ToastId,
     pub kind: ToastKind,
     pub text: String,
     pub countdown_ms: u32,
@@ -83,12 +84,8 @@ impl From<Kind> for ToastKind {
 #[derive(Default)]
 pub(crate) struct OpenMessages(Mutex<Open>);
 
-#[derive(Default)]
-struct Open {
-    /// Of those that have any.
-    by_module: HashMap<String, ModuleMessages>,
-    next_id: u32,
-}
+/// By module id, of those that have any.
+type Open = HashMap<String, ModuleMessages>;
 
 impl Modules {
     fn show_message(
@@ -128,9 +125,7 @@ impl OpenMessages {
 
     fn show(&self, store: &Store, module_id: &str, name: &Name, kind: ToastKind, text: &str) {
         let mut open = self.lock();
-        let next_id = open.next_id;
         let messages = open
-            .by_module
             .entry(module_id.to_owned())
             .or_insert_with(|| ModuleMessages {
                 module_id: module_id.to_owned(),
@@ -146,11 +141,12 @@ impl OpenMessages {
             // One that waits comes to the front, or this would show nothing.
             if index + SHOWN < shown.len() {
                 let message = shown.remove(index);
-                shown.push(message);
+                let id = next_toast_id();
+                shown.push(ModuleMessage { id, ..message });
             }
         } else {
             shown.push(ModuleMessage {
-                id: next_id,
+                id: next_toast_id(),
                 kind,
                 text: text.to_owned(),
                 countdown_ms: kind.countdown_ms(),
@@ -161,17 +157,16 @@ impl OpenMessages {
             }
         }
         publish(store, messages);
-        open.next_id = next_id.wrapping_add(u32::from(same.is_none()));
     }
 
     fn close(&self, store: &Store, module_id: &str, message_id: u32) {
         let mut open = self.lock();
-        let Some(messages) = open.by_module.get_mut(module_id) else {
+        let Some(messages) = open.get_mut(module_id) else {
             return;
         };
         messages.open.retain(|message| message.id != message_id);
         if messages.open.is_empty() {
-            open.by_module.remove(module_id);
+            open.remove(module_id);
             store.remove(module_id, MODULE_MESSAGES_INTERFACE);
         } else {
             publish(store, messages);
@@ -181,7 +176,7 @@ impl OpenMessages {
     /// The instance stopped, and its messages go with it.
     pub(crate) fn close_all_of(&self, store: &Store, instance_id: &str) {
         let mut open = self.lock();
-        if open.by_module.remove(instance_id).is_some() {
+        if open.remove(instance_id).is_some() {
             store.remove(instance_id, MODULE_MESSAGES_INTERFACE);
         }
     }
@@ -230,7 +225,7 @@ mod tests {
 
         fn open(&self) -> Vec<ModuleMessage> {
             let open = self.messages.lock();
-            let messages = open.by_module.get(JINGLES);
+            let messages = open.get(JINGLES);
             messages.map_or_else(Vec::new, |messages| messages.open.clone())
         }
 
@@ -279,8 +274,24 @@ mod tests {
 
         rig.show("two");
         assert_eq!(rig.texts(), ["one", "two", "three", "four"]);
+        let newest = rig.open()[3].id;
         rig.show("one");
         assert_eq!(rig.texts(), ["two", "three", "four", "one"]);
+        assert!(rig.open()[3].id > newest, "the webview shows them by id");
+    }
+
+    #[test]
+    fn messages_and_toasts_are_numbered_together() {
+        let rig = Rig::new();
+        let before = next_toast_id();
+        rig.show("one");
+        let between = next_toast_id();
+        rig.show("two");
+
+        let [one, two] = &rig.open()[..] else {
+            panic!("there are two");
+        };
+        assert!(before < one.id && one.id < between && between < two.id);
     }
 
     #[test]

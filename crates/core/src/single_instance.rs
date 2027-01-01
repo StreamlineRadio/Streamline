@@ -52,7 +52,7 @@ pub const LOCK_FILE: &str = "instance.lock";
 pub const ENDPOINT_FILE: &str = "instance.json";
 
 /// How long a launch waits for the first one: to start answering, or to be gone. The shutdown
-/// stages add up to 22 seconds at most.
+/// stages add up to 23 seconds at most.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);

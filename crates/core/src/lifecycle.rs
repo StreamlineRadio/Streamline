@@ -44,7 +44,7 @@ impl ShutdownStage {
         Duration::from_secs(match self {
             Self::Jobs => 3,
             Self::BackgroundWork => 2,
-            Self::Encoders => 3,
+            Self::Encoders => 4,
             Self::EngineAndDevices => 2,
             Self::Modules => 2,
             Self::Db => 5,

@@ -40,7 +40,7 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 /// The most audio that is on its way through the program. It is 0.1 s when all is well.
 const MAX_IN_FLIGHT: Duration = Duration::from_millis(500);
 /// How long the program may take for its last frames at a stop. They take a few milliseconds. A
-/// quit gives all the encoders 3 seconds.
+/// quit gives all the encoders 4 seconds, and 2 of those are for the files.
 const FINISH_LIMIT: Duration = Duration::from_secs(1);
 
 /// The bitrates that come out as asked, for music within 6%. The encoder of FFmpeg takes others too, but then

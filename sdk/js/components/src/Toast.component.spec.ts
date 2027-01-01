@@ -580,7 +580,7 @@ describe('Toast', () => {
 	});
 
 	describe('clamped, in a box that gives it a part of the height', () => {
-		const message = () => screen.getByText('A long message').closest('[id]')!;
+		const message = () => screen.getByText('A long message').closest<HTMLElement>('[id]')!;
 		const arrow = () => screen.getByRole('button', { name: 'Show the whole message' });
 		/** jsdom has no layout. Calls back on every observe, as a ResizeObserver does once it starts. */
 		const observed: (() => void)[] = [];
@@ -656,6 +656,19 @@ describe('Toast', () => {
 
 			await resize(160);
 			expect(message()).toHaveAttribute('tabindex', '0');
+		});
+
+		it('keeps that tab stop, and so the focus, when all of it fits later, until it closes', async () => {
+			await open(100);
+			message().focus();
+
+			await resize(200);
+			expect(message()).toHaveAttribute('tabindex', '0');
+			expect(message()).toHaveFocus();
+
+			await open(40);
+			await open(200);
+			expect(message()).not.toHaveAttribute('tabindex');
 		});
 	});
 

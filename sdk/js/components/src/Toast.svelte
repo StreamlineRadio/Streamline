@@ -142,12 +142,13 @@
 	// Lines wrap anew when the toast gets wider or narrower. An opened message shows all of it or
 	// scrolls, so only the 2 lines tell whether there is more. Reads `opened` here and not in the
 	// observer, which starts anew then: the box can keep its size when the message opens.
+	// Once it scrolled it counts as such until it closes, as the tab stop may have the focus by then.
 	function watchOverflow(element: HTMLElement) {
 		const isOpened = opened;
 		const observer = new ResizeObserver(() => {
 			const overflows = element.scrollHeight > element.clientHeight;
-			if (isOpened) scrolls = overflows;
-			else cutOff = overflows;
+			if (!isOpened) cutOff = overflows;
+			scrolls = isOpened && (scrolls || overflows);
 		});
 		observer.observe(element);
 		return () => observer.disconnect();

@@ -62,9 +62,9 @@ describe('the messages of modules without a window', () => {
 	const sayOwn = () =>
 		rpc('secret_keep_in_memory', { encoderId: 'main', server: SERVER, password: 'hackme' });
 
-	const closeAll = async () => {
+	const closeAll = async ({ except }: { except?: string } = {}) => {
 		for (const entry of await app.inspect.call<unknown[]>('store_dump')) {
-			if (!isRecord(entry) || !isRecord(entry.state)) continue;
+			if (!isRecord(entry) || !isRecord(entry.state) || entry.instance === except) continue;
 			for (const { id } of (entry.state.open ?? []) as { id: number }[]) {
 				if (entry.interface === MESSAGES)
 					await rpc('module_message_close', { moduleId: entry.instance, messageId: id });
@@ -461,6 +461,38 @@ describe('the messages of modules without a window', () => {
 			await resize(SMALLEST_WINDOW);
 			await shows(OWN, OWN);
 		});
+	});
+
+	it('keep the focus in the text of an open one when the others go and all of it fits', async (test) => {
+		await resize({ width: 800, height: 460 });
+		test.after(() => resize(NORMAL_WINDOW));
+		const text = LONG.slice(0, LONG.length / 3);
+		await warn('one', text);
+		await sayOwn();
+		await sayOwn();
+		await warn('two', TWO_LINES);
+		await shows('Module two:', OWN, OWN, 'Module one:');
+		await app.ui.clickAt(middle(await button(text, WHOLE)));
+		await pointAway();
+		await waitUntil('the text to scroll', () =>
+			run<boolean>(
+				`document.querySelector('[data-toast-id] [tabindex="0"]')?.focus();
+				return document.activeElement.scrollHeight > document.activeElement.clientHeight;`
+			)
+		);
+
+		await closeAll({ except: 'test.one' });
+		await shows('Module one:');
+		await waitUntil('all of the text', () =>
+			run<boolean>(
+				`const box = document.querySelector('[data-toast-id] [aria-expanded=true]').closest('[role="alert"]');
+				return [...box.querySelectorAll('[id]')].every((text) => text.scrollHeight <= text.clientHeight);`
+			)
+		);
+		assert.equal(await run<string>(`return document.activeElement.getAttribute('role');`), 'group');
+
+		for (const number of [1, 2, 3]) await warn('one', `Number ${number}.`);
+		await shows('Module one: Number 3.', 'Module one: Number 2.', 'Module one: This text');
 	});
 
 	it('still come when there have been many', async () => {

@@ -1,0 +1,85 @@
+size	cache	way	what	median	worst	unit	runs
+large	cold	copy	1 piece of work, counted	2496	2496	KiB	25
+large	cold	copy	1 piece of work, memory of the app	1000	1144	KiB	25
+large	cold	copy	8 pieces of work, counted	19968	19968	KiB	25
+large	cold	copy	8 pieces of work, memory of the app	3104	3248	KiB	25
+large	cold	copy	first start of work	147.1	286.3	us	25
+large	cold	copy	later start of work	265.9	410.9	us	25
+large	cold	copy	load	718098.8	852706.5	us	25
+large	cold	copy	plugin, counted	2304	2304	KiB	25
+large	cold	copy	plugin, memory of the app	18132	18264	KiB	25
+large	cold	copy	start of the plugin	503.6	1276.4	us	25
+large	cold	copy	start of work with a value of 1 MiB	3313.5	5023.9	us	25
+large	cold	threads	1 piece of work, counted	2240	2240	KiB	25
+large	cold	threads	1 piece of work, memory of the app	1300	1356	KiB	25
+large	cold	threads	8 pieces of work, counted	16576	16576	KiB	25
+large	cold	threads	8 pieces of work, memory of the app	2284	2340	KiB	25
+large	cold	threads	first start of work	104.5	221.3	us	25
+large	cold	threads	later start of work	206.6	332.9	us	25
+large	cold	threads	load	748967.8	802374.6	us	25
+large	cold	threads	plugin, counted	2304	2304	KiB	25
+large	cold	threads	plugin, memory of the app	20996	21148	KiB	25
+large	cold	threads	start of the plugin	726.1	1074.3	us	25
+large	warm	copy	1 piece of work, counted	2496	2496	KiB	25
+large	warm	copy	1 piece of work, memory of the app	968	1148	KiB	25
+large	warm	copy	8 pieces of work, counted	19968	19968	KiB	25
+large	warm	copy	8 pieces of work, memory of the app	3072	3252	KiB	25
+large	warm	copy	first start of work	167.2	315.0	us	25
+large	warm	copy	later start of work	246.0	380.2	us	25
+large	warm	copy	load	9749.8	11579.8	us	25
+large	warm	copy	plugin, counted	2304	2304	KiB	25
+large	warm	copy	plugin, memory of the app	18096	18200	KiB	25
+large	warm	copy	start of the plugin	496.1	1021.4	us	25
+large	warm	copy	start of work with a value of 1 MiB	3303.5	5472.9	us	25
+large	warm	threads	1 piece of work, counted	2240	2240	KiB	25
+large	warm	threads	1 piece of work, memory of the app	1300	1356	KiB	25
+large	warm	threads	8 pieces of work, counted	16576	16576	KiB	25
+large	warm	threads	8 pieces of work, memory of the app	2284	2340	KiB	25
+large	warm	threads	first start of work	129.1	239.3	us	25
+large	warm	threads	later start of work	190.8	379.4	us	25
+large	warm	threads	load	9129.1	11985.1	us	25
+large	warm	threads	plugin, counted	2304	2304	KiB	25
+large	warm	threads	plugin, memory of the app	21008	21264	KiB	25
+large	warm	threads	start of the plugin	723.9	1229.0	us	25
+small	cold	copy	1 piece of work, counted	1088	1088	KiB	25
+small	cold	copy	1 piece of work, memory of the app	180	304	KiB	25
+small	cold	copy	8 pieces of work, counted	8704	8704	KiB	25
+small	cold	copy	8 pieces of work, memory of the app	528	652	KiB	25
+small	cold	copy	first start of work	141.5	338.7	us	25
+small	cold	copy	later start of work	245.6	432.2	us	25
+small	cold	copy	load	55235.6	61136.5	us	25
+small	cold	copy	plugin, counted	1088	1088	KiB	25
+small	cold	copy	plugin, memory of the app	8028	8172	KiB	25
+small	cold	copy	start of the plugin	294.7	484.0	us	25
+small	cold	copy	start of work with a value of 1 MiB	4173.6	5436.9	us	25
+small	cold	threads	1 piece of work, counted	2048	2048	KiB	25
+small	cold	threads	1 piece of work, memory of the app	428	508	KiB	25
+small	cold	threads	8 pieces of work, counted	16384	16384	KiB	25
+small	cold	threads	8 pieces of work, memory of the app	576	656	KiB	25
+small	cold	threads	first start of work	67.8	178.4	us	25
+small	cold	threads	later start of work	182.3	320.4	us	25
+small	cold	threads	load	66898.4	72481.8	us	25
+small	cold	threads	plugin, counted	1088	1088	KiB	25
+small	cold	threads	plugin, memory of the app	10188	10492	KiB	25
+small	cold	threads	start of the plugin	309.3	362.2	us	25
+small	warm	copy	1 piece of work, counted	1088	1088	KiB	25
+small	warm	copy	1 piece of work, memory of the app	188	304	KiB	25
+small	warm	copy	8 pieces of work, counted	8704	8704	KiB	25
+small	warm	copy	8 pieces of work, memory of the app	536	652	KiB	25
+small	warm	copy	first start of work	126.1	261.9	us	25
+small	warm	copy	later start of work	245.8	394.9	us	25
+small	warm	copy	load	1041.9	1147.9	us	25
+small	warm	copy	plugin, counted	1088	1088	KiB	25
+small	warm	copy	plugin, memory of the app	8032	8124	KiB	25
+small	warm	copy	start of the plugin	266.9	443.4	us	25
+small	warm	copy	start of work with a value of 1 MiB	4448.7	5624.2	us	25
+small	warm	threads	1 piece of work, counted	2048	2048	KiB	25
+small	warm	threads	1 piece of work, memory of the app	436	500	KiB	25
+small	warm	threads	8 pieces of work, counted	16384	16384	KiB	25
+small	warm	threads	8 pieces of work, memory of the app	584	648	KiB	25
+small	warm	threads	first start of work	104.4	184.5	us	25
+small	warm	threads	later start of work	155.5	394.4	us	25
+small	warm	threads	load	1191.9	1315.3	us	25
+small	warm	threads	plugin, counted	1088	1088	KiB	25
+small	warm	threads	plugin, memory of the app	10244	10412	KiB	25
+small	warm	threads	start of the plugin	307.8	370.7	us	25

@@ -1,0 +1,23 @@
+[package]
+name = "host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# Real threads need more of wasmtime than the app has. Without this the host is built like the app.
+threads = ["wasmtime/component-model-async", "wasmtime-wasi/p3"]
+
+[dependencies]
+cpu-time = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# As in crates/plugin-host.
+wasmtime = { version = "52.0.1", default-features = false, features = [
+	"async",
+	"component-model",
+	"cranelift",
+	"parallel-compilation",
+	"runtime",
+	"std",
+] }
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p2"] }

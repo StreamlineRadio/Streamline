@@ -1,0 +1,66 @@
+
+## sleep
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 163.8µs, worst 506.5µs
+stop: Ok(())
+the work is gone after: still there after 2 s
+a command after it: Ok(201)
+what else happened: ["pthread_cancel gave 58"]
+
+## read
+start: Some(Ok(()))
+it began: true
+it is connected: true
+commands meanwhile: 200 times, median 194.8µs, worst 703.7µs
+stop: Ok(())
+the work is gone after: still there after 2 s
+the connection is closed after: still there after 2 s
+a command after it: Ok(201)
+what else happened: ["pthread_cancel gave 58"]
+
+## wait for the app
+start: None
+it began: true
+commands meanwhile: 0 times, median 0.0ns, worst 0.0ns, and then none in 2 s
+stop: Err("no answer")
+the work is gone after: still there after 2 s
+a command after it: Err("no answer")
+what else happened: []
+
+## wait for the app, as async
+start: Some(Ok(()))
+it began: true
+commands meanwhile: 200 times, median 195.1µs, worst 598.2µs
+stop: Ok(())
+the work is gone after: still there after 2 s
+a command after it: Ok(201)
+what else happened: ["pthread_cancel gave 58"]
+
+## play, at most half a core
+start: Some(Ok(()))
+it began: true
+rounds of 100 ms in the first second, without commands: 1
+commands meanwhile: 200 times, median 187.8µs, worst 14.2ms
+stop: Ok(())
+the work is gone after: still there after 2 s
+a command after it: Ok(201)
+what else happened: ["pthread_cancel gave 58"]
+
+## compute, at most half a core
+start: None
+it began: true
+commands meanwhile: 0 times, median 0.0ns, worst 0.0ns, and then none in 2 s
+stop: Err("no answer")
+the work is gone after: still there after 2 s
+a command after it: Err("no answer")
+what else happened: []
+
+## compute
+start: None
+it began: true
+commands meanwhile: 0 times, median 0.0ns, worst 0.0ns, and then none in 2 s
+stop: Err("no answer")
+the work is gone after: still there after 2 s
+a command after it: Err("no answer")
+what else happened: []

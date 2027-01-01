@@ -1,0 +1,53 @@
+## the work ends by itself, or with an error
+start return: Ok(())
+the plugin heard: Some(["ended"])
+start fail: Ok(())
+the plugin heard: Some(["failed: the server said no"])
+start something else: Ok(())
+the plugin heard: Some(["failed: there is no work something else"])
+
+## the work crashes
+start: Ok(())
+
+thread '<unnamed>' (1) panicked at src/lib.rs:136:20:
+a mistake in the work
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+the plugin: Err("its background work crashed: wasm trap: wasm `unreachable` instruction executed")
+
+## one more than fits
+8 run
+number 9: Err("8 pieces of background work run already")
+drop all and start one in the same call: Some(Ok(()))
+
+## the memory is shared
+the plugin keeps 0 MiB: Some(true)
+work that keeps 64 MiB: Ok(()), it has them: true
+the plugin: it still runs
+the plugin keeps 0 MiB: Some(true)
+work that keeps 64 MiB: Ok(()), it has them: true
+memory allocation of 67108864 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+work that keeps 64 MiB: Ok(()), it has them: false
+the plugin: Err("its background work crashed: wasm trap: wasm `unreachable` instruction executed")
+the plugin keeps 100 MiB: Some(true)
+memory allocation of 67108864 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+work that keeps 64 MiB: Ok(()), it has them: false
+the plugin: Err("its background work crashed: wasm trap: wasm `unreachable` instruction executed")
+the plugin keeps 126 MiB: Some(true)
+work that keeps 64 MiB: Ok(()), it has them: false
+the plugin: Err("its background work crashed: memory minimum size of 17 pages exceeds memory limits")
+
+## the plugin is turned off while 8 pieces of work wait for a server
+the last connection is closed after: 172.43µs
+
+## the app quits while 8 pieces of work wait for a server
+the thread of the plugins is gone after: 162.5µs
+the last connection is closed after: 223.88µs
+
+## what another plugin notices
+no work: 200 times, median 260.6µs, worst 630.3µs, all together use 0.02 core
+1 that computes, at most half a core: 200 times, median 3.1ms, worst 9.7ms, all together use 0.47 core
+8 that compute, at most half a core each: 200 times, median 2.0ms, worst 10.1ms, all together use 1.01 core
+1 that computes without a limit: 200 times, median 2.0ms, worst 3.0ms, all together use 1.01 core
+8 that compute without a limit: 200 times, median 2.0ms, worst 10.2ms, all together use 1.01 core

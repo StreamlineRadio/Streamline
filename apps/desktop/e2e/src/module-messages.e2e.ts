@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
@@ -8,20 +7,24 @@ import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { packBackgroundModule } from './module-package.ts';
+import { toastsAreInPlace } from './toasts.ts';
 import { waitUntil } from './wait.ts';
+import { KEYS } from './webdriver.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const MESSAGES = 'streamline:module-messages@1';
-const COLUMN = '[role="region"][aria-label="Messages from modules"]';
+const TOASTS = 'streamline:toasts@1';
 /** No more than the tests need: a debug build takes a core about 5 seconds to compile one. */
-const MODULES = ['one', 'two', 'three'];
-/** Two cards fit in here. */
-const SMALL_WINDOW = { width: 800, height: 560 };
+const MODULES = ['one', 'two'];
+const SMALLEST_WINDOW = { width: 320, height: 240 };
 const NORMAL_WINDOW = { width: 1280, height: 800 };
-const TWO_LINES = 'This text is so long that it takes two lines of the card, and not one more.';
-const LONG = 'This text is so long that the card has an arrow that opens the rest of it. '.repeat(
-	4
-);
+const SERVER = { host: '127.0.0.1', port: 18_000, tls: false };
+/** What the app says itself when it is asked to. */
+const OWN = "Streamline couldn't store the password.";
+const TWO_LINES = 'This text is so long that it takes two lines of the message, and no more.';
+const LONG =
+	'This text is so long that the message has an arrow that opens the rest of it. '.repeat(12);
+const WHOLE = 'Show the whole message';
 
 interface Place {
 	x: number;
@@ -30,9 +33,10 @@ interface Place {
 	height: number;
 }
 
-/** The cards with the messages of modules that have no window. A new one or a closed one moves nothing that the user aims at. */
+/** They are in one stack with what the app says itself, which they never push out of view. */
 describe('the messages of modules without a window', () => {
 	let app: RunningApp;
+	let dataDir: string;
 
 	const run = <T>(script: string, ...args: unknown[]) => app.ui.executeScript<T>(script, ...args);
 	const rpc = <T>(command: string, args: object) => app.inspect.call<T>('rpc', { command, args });
@@ -53,55 +57,45 @@ describe('the messages of modules without a window', () => {
 			return true;
 		});
 
-	/** What the host has open, by the module. A warning stays open for 15 seconds. */
-	const open = async () => {
-		const entries = await app.inspect.call<unknown[]>('store_dump');
-		return entries.flatMap((entry) => {
-			if (!isRecord(entry) || entry.interface !== MESSAGES || !isRecord(entry.state)) return [];
-			const messages = entry.state.open as { id: number; text: string }[];
-			return messages.map(({ id, text }) => ({ module: String(entry.instance), id, text }));
-		});
+	const sayOwn = () =>
+		rpc('secret_keep_in_memory', { encoderId: 'main', server: SERVER, password: 'hackme' });
+
+	const closeAll = async () => {
+		for (const entry of await app.inspect.call<unknown[]>('store_dump')) {
+			if (!isRecord(entry) || !isRecord(entry.state)) continue;
+			for (const { id } of (entry.state.open ?? []) as { id: number }[]) {
+				if (entry.interface === MESSAGES)
+					await rpc('module_message_close', { moduleId: entry.instance, messageId: id });
+				if (entry.interface === TOASTS)
+					await rpc('toast_close', { toastId: id, actionClicked: false });
+			}
+		}
 	};
 
-	const close = async (module: string) => {
-		for (const message of await open())
-			if (message.module === `test.${module}`)
-				await rpc('module_message_close', { moduleId: message.module, messageId: message.id });
-	};
-
-	/** Where the cards that show are, by the name of the module. */
-	const cards = () =>
-		run<Record<string, Place>>(
-			`return Object.fromEntries([...document.querySelectorAll(arguments[0] + ' [role="group"]:not([inert])')].map((card) => {
-				const { x, y, width, height } = card.getBoundingClientRect();
-				return [card.querySelector('[title]').title.replace('test.', ''), { x, y, width, height }];
-			}));`,
-			COLUMN
+	/** What shows, from the top, and where. */
+	const shown = () =>
+		run<{ text: string; place: Place }[]>(
+			`return [...document.querySelectorAll('[data-toast-id]:not([inert]) [role="alert"]')].map((alert) => {
+				const { x, y, width, height } = alert.getBoundingClientRect();
+				return { text: alert.textContent.replace(/\\s+/g, ' ').trim(), place: { x, y, width, height } };
+			});`
+		);
+	const waiting = () =>
+		run<number>(
+			`const count = document.querySelector('[data-toast-id] ~ span > [aria-hidden]');
+			return count ? Number(count.textContent.replace('+', '')) : 0;`
 		);
 
-	/** Shows a message, once it is in its card and nothing slides anymore. */
-	const show = async (module: string, text: string) => {
-		await warn(module, text);
-		await waitUntil(`the message of ${module}`, async () => module in (await cards()));
-		await rest();
+	/** Waits until these show, from the top, by how each one starts. */
+	const shows = async (...starts: string[]) => {
+		await waitUntil(`the messages ${starts.join(', ')}`, async () => {
+			const texts = (await shown()).map(({ text }) => text);
+			return texts.length === starts.length && texts.every((text, i) => text.startsWith(starts[i]));
+		});
+		await toastsAreInPlace(app.ui);
 	};
 
-	const rest = () =>
-		waitUntil('the cards to rest', () =>
-			run<boolean>(
-				`return document.querySelector(arguments[0]).getAnimations({ subtree: true })
-					.every((animation) => String(animation.animationName).includes('toast-countdown'));`,
-				COLUMN
-			)
-		);
-
-	const cardsAre = (what: string, ...modules: string[]) =>
-		waitUntil(what, async () => {
-			const shown = Object.keys(await cards()).sort();
-			return JSON.stringify(shown) === JSON.stringify(modules.sort());
-		});
-
-	/** Everything around the cards: the windows, the menu bar and the parts of the status bar. */
+	/** Everything around the messages: the windows, the menu bar and the status bar. */
 	const surroundings = () =>
 		run<Place[]>(
 			`return [...document.querySelectorAll('[data-window-id], [role="menubar"], [data-slot="status-bar"]')].map((element) => {
@@ -109,25 +103,35 @@ describe('the messages of modules without a window', () => {
 				return { x, y, width, height };
 			});`
 		);
-
-	/** The button in the message of the module that says `text`. */
-	const button = (text: string, label: string) =>
-		run<Place>(
-			`const toast = [...document.querySelectorAll(arguments[0] + ' [role="alert"]')]
-				.find((candidate) => candidate.textContent.includes(arguments[1]));
-			const { x, y, width, height } = toast.querySelector('[aria-label="' + arguments[2] + '"]').getBoundingClientRect();
-			return { x, y, width, height };`,
-			COLUMN,
-			text,
-			label
+	const bottomOfWindow = () =>
+		run<number>(
+			`return document.querySelector('[data-slot="status-bar"]').getBoundingClientRect().top;`
 		);
 
+	/** Where something is in the message that has this text. */
+	const placeIn = (text: string, selector: string) =>
+		run<Place>(
+			`const toast = [...document.querySelectorAll('[data-toast-id]:not([inert])')]
+				.find((candidate) => candidate.textContent.includes(arguments[0]));
+			const { x, y, width, height } = toast.querySelector(arguments[1]).getBoundingClientRect();
+			return { x, y, width, height };`,
+			text,
+			selector
+		);
+	const button = (text: string, label: string) => placeIn(text, `[aria-label="${label}"]`);
 	const middle = ({ x, y, width, height }: Place) => ({ x: x + width / 2, y: y + height / 2 });
-	const pointAway = () => app.ui.movePointer({ x: 300, y: 300 });
+	const pointAway = () => app.ui.movePointer({ x: 100, y: 200 });
+
+	const resize = async ({ width, height }: { width: number; height: number }) => {
+		await app.ui.resizeWindow(width, height);
+		await waitUntil('the size of the window', () =>
+			run<boolean>('return innerWidth === arguments[0];', width)
+		);
+	};
 
 	before(
 		async () => {
-			const dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
+			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			app = await startApp({
 				dataDir,
 				environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: 'en' }
@@ -137,6 +141,23 @@ describe('the messages of modules without a window', () => {
 				async () => (await app.ui.text('[role="menubar"]')).includes('Help'),
 				SHELL_TIMEOUT_MS
 			);
+			await rpc('encoder_save', {
+				encoder: {
+					name: 'Main',
+					encoderId: 'main',
+					bitrateKbps: 128,
+					sampleRate: 48_000,
+					channels: 2,
+					...SERVER,
+					mount: '/live',
+					username: null,
+					publicListing: false,
+					streamName: null,
+					description: null,
+					genre: null,
+					url: null
+				}
+			});
 			for (const module of MODULES) {
 				const file = path.join(dataDir, `${module}.slplugin`);
 				await writeFile(file, packBackgroundModule(`test.${module}`, `Module ${module}`));
@@ -153,142 +174,169 @@ describe('the messages of modules without a window', () => {
 
 	afterEach(async () => {
 		await pointAway();
-		for (const module of MODULES) await close(module);
-		await cardsAre('no cards');
+		await closeAll();
+		await shows();
 	});
 
-	after(() => app?.stop());
+	after(async () => {
+		await app?.stop();
+		if (dataDir) await rm(dataDir, { recursive: true, force: true });
+	});
 
-	it('puts the card of a module that comes later on top, and nothing else moves', async () => {
+	it('are among those of the app, the newest on top, and nothing around them moves', async () => {
 		const around = await surroundings();
-		await show('one', 'The first one.');
-		const alone = await cards();
+		await sayOwn();
+		await warn('one', 'The first one.');
+		await sayOwn();
+		await warn('two', 'The second one.');
 
-		await show('two', TWO_LINES);
+		await shows('Module two: The second one.', OWN, 'Module one: The first one.', OWN);
 
-		const both = await cards();
-		assert.deepEqual(both.one, alone.one);
-		assert.ok(both.two.y + both.two.height < both.one.y, 'it is above the first one');
+		const places = (await shown()).map(({ place }) => place);
+		const lefts = new Set(places.map(({ x, width }) => x + width));
+		assert.equal(lefts.size, 1, 'they end at the same place');
 		assert.deepEqual(await surroundings(), around);
 	});
 
-	it('keeps every button in its place while the pointer is on a card', async () => {
-		await show('one', 'The one below.');
-		await show('two', 'The one that the user closes.');
-		const placed = await cards();
-		const cross = await button('The one that the user closes.', 'Dismiss');
-		await app.ui.withPointerAt(middle(cross), async () => {
-			await close('one');
-			await cardsAre('the card below to close', 'two');
-			await warn('two', TWO_LINES);
-			await show('three', 'Another one on top.');
+	it('show the id of the module at its name, by pointer and by keyboard, in the smallest window too', async (test) => {
+		const tooltip = () =>
+			run<{ text: string; place: Place } | null>(
+				`const tooltip = [...document.querySelectorAll('[data-toast-id] [role="tooltip"]')]
+					.find((candidate) => candidate.checkVisibility({ visibilityProperty: true }));
+				if (!tooltip) return null;
+				const { x, y, width, height } = tooltip.getBoundingClientRect();
+				return { text: tooltip.textContent.trim(), place: { x, y, width, height } };`
+			);
+		await resize(SMALLEST_WINDOW);
+		test.after(() => resize(NORMAL_WINDOW));
+		await warn('one', TWO_LINES);
+		await shows('Module one:');
+		const before = await shown();
+		assert.equal(await tooltip(), null);
 
-			assert.deepEqual((await cards()).two, placed.two);
+		await app.ui.withPointerAt(middle(await placeIn(TWO_LINES, '[aria-describedby]')), async () => {
+			const { text, place } = (await waitUntil('the id', tooltip))!;
+			assert.equal(text, 'test.one');
+			assert.ok(place.x >= 0 && place.y >= 0, `${JSON.stringify(place)} is in the window`);
+			assert.ok(place.y + place.height <= before[0].place.y, 'it covers nothing of the message');
+			assert.deepEqual(await shown(), before);
+		});
+		await pointAway();
+		await waitUntil('the id to go', async () => (await tooltip()) === null);
+
+		await run(`document.querySelector('[data-testid="menu-settings"]').focus(); return null;`);
+		await waitUntil('the name to have the focus', async () => {
+			await app.ui.press(KEYS.tab);
+			return run<boolean>(
+				`return document.activeElement.matches('[data-toast-id] [aria-describedby]');`
+			);
+		});
+		// It only shows while the system gives the window the focus, which it doesn't here.
+		assert.equal(
+			await run<string>(
+				`return document.getElementById(document.activeElement.getAttribute('aria-describedby')).textContent.trim();`
+			),
+			'test.one'
+		);
+	});
+
+	it('keep every button in its place while the pointer is on one', async () => {
+		await warn('one', 'The one below.');
+		await warn('two', 'The one that the user closes.');
+		await shows('Module two:', 'Module one:');
+		const cross = await button('The one that the user closes.', 'Dismiss');
+
+		await app.ui.withPointerAt(middle(cross), async () => {
+			await warn('two', 'A later one.');
+			await sayOwn();
+			await waitUntil('both to wait', async () => (await waiting()) === 2);
 			assert.deepEqual(await button('The one that the user closes.', 'Dismiss'), cross);
 
 			await app.ui.clickAt(middle(cross));
 			await waitUntil('the right message to close', async () => {
-				const texts = (await open()).map(({ text }) => text);
-				return !texts.includes('The one that the user closes.') && texts.includes(TWO_LINES);
+				const texts = (await shown()).map(({ text }) => text);
+				return texts.length === 3 && !texts.some((text) => text.includes('the user closes'));
 			});
-			const held = await cards();
-			assert.deepEqual(held.two, placed.two);
 		});
 
 		await pointAway();
-		await waitUntil('the column to close up', async () => {
-			const { two } = await cards();
-			return two.y + two.height === placed.one.y + placed.one.height;
-		});
-		await button(TWO_LINES, 'Dismiss');
+		await shows(OWN, 'Module two: A later one.', 'Module one: The one below.');
 	});
 
-	it('keeps the arrow of a long message under the pointer when it opens', async () => {
-		await show('one', 'The one below.');
-		await show('two', LONG);
-		const placed = await cards();
-		const arrow = await button(LONG, 'Show the whole message');
+	it('leave those of the app in view, and are in view themselves, in any window', async (test) => {
+		test.after(() => resize(NORMAL_WINDOW));
+		for (const module of MODULES)
+			for (const number of [1, 2, 3, 4]) await warn(module, `${TWO_LINES} ${number}`);
+		await shows(...['two', 'two', 'two', 'one', 'one', 'one'].map((name) => `Module ${name}:`));
+		assert.equal(await waiting(), 2);
+
+		await resize(SMALLEST_WINDOW);
+		await shows('Module two:');
+		assert.equal(await waiting(), 7);
+		await sayOwn();
+		await shows(OWN);
+		assert.equal(await waiting(), 8);
+
+		await resize({ width: 800, height: 480 });
+		await waitUntil('more room', async () => (await shown()).length > 1);
+		await toastsAreInPlace(app.ui);
+		const all = await shown();
+		assert.ok(all[0].text.startsWith(OWN));
+		assert.equal(all.length + (await waiting()), 9);
+		const bottom = await bottomOfWindow();
+		for (const { text, place } of all)
+			assert.ok(place.y + place.height <= bottom, `${text} at ${JSON.stringify(place)}`);
+	});
+
+	it('open a long one in the room that is left, where the keyboard scrolls it', async () => {
+		await sayOwn();
+		await warn('one', LONG);
+		await warn('two', LONG);
+		await shows('Module two:', 'Module one:', OWN);
+		const arrow = await button(LONG, WHOLE);
 
 		await app.ui.clickAt(middle(arrow));
-		await waitUntil(
-			'the whole message',
-			async () => (await cards()).two.height > placed.two.height
+		await waitUntil('the whole message', () =>
+			run<boolean>(`return !!document.querySelector('[data-toast-id] [tabindex="0"]');`)
 		);
+		await toastsAreInPlace(app.ui);
 
-		assert.deepEqual(await button(LONG, 'Show the whole message'), arrow);
-		assert.deepEqual((await cards()).one, placed.one);
+		assert.deepEqual(await button(LONG, WHOLE), arrow, 'the arrow is still under the pointer');
+		const opened = await shown();
+		assert.deepEqual(
+			opened.map(({ text }) => text.slice(0, 10)),
+			['Module two', 'Module one', OWN.slice(0, 10)]
+		);
+		const last = opened[2].place;
+		assert.ok(last.y + last.height <= (await bottomOfWindow()), 'that of the app is in view');
+
+		await run(`document.querySelector('[data-toast-id] [tabindex="0"]').focus(); return null;`);
+		await app.ui.press(KEYS.end);
+		await waitUntil('the end of the text', () =>
+			run<boolean>(
+				`const { scrollTop, scrollHeight, clientHeight } = document.activeElement;
+				return scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 1;`
+			)
+		);
 	});
 
-	it('stays in the window when more modules say something than fit', async (test) => {
-		const { width, height } = SMALL_WINDOW;
-		await app.ui.resizeWindow(width, height);
-		test.after(() => app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height));
-		await waitUntil('the small window', () => run<boolean>(`return innerHeight <= ${height};`));
-		const menuBar = await run<number>(
-			`return document.querySelector('[role="menubar"]').getBoundingClientRect().bottom;`
-		);
-		const waiting = () =>
-			run<{ count: number; top: number } | null>(
-				`const label = [...document.querySelectorAll(arguments[0] + ' p')].find((text) => text.textContent.includes('More modules'));
-				return label ? { count: Number(label.textContent.match(/\\d+/)[0]), top: label.getBoundingClientRect().top } : null;`,
-				COLUMN
-			);
-		for (const module of MODULES)
-			for (const number of [1, 2, 3]) await warn(module, `${TWO_LINES} ${number}`);
-		await waitUntil('the count of the others', async () => (await waiting()) !== null);
-		await rest();
-
-		const shown = await cards();
-		const names = Object.keys(shown);
-		const label = await waiting();
-		assert.equal(names.length + (label?.count ?? 0), MODULES.length);
-		assert.ok(names.length > 1, `only ${names.length} fit`);
-		for (const place of [...Object.values(shown).map(({ y }) => y), label?.top ?? 0])
-			assert.ok(place > menuBar, `${place} is over the menu bar`);
-
-		await close(names[0]);
-		await waitUntil('the next module', async () => {
-			const now = Object.keys(await cards());
-			return now.length === names.length && !now.includes(names[0]);
-		});
-	});
-
-	it('still shows messages when there have been many', async () => {
+	it('still come when there have been many', async () => {
 		for (let number = 0; number < 40; number++) {
-			const module = MODULES[number % MODULES.length];
-			await warn(module, `Number ${number}.`);
-			await close(module);
+			await warn(MODULES[number % MODULES.length], `Number ${number}.`);
+			await closeAll();
 		}
 
-		await show('one', 'The last one.');
+		await warn('one', 'The last one.');
+		await shows('Module one: The last one.');
 	});
 
-	it('is below the warning of the status bar', async () => {
-		await show('one', TWO_LINES);
-		const source = new URL('../../../../sdk/js/components/src/StatusBar.svelte', import.meta.url);
-		const classes = readFileSync(source, 'utf8').match(
-			/role="tooltip"\s+id=\S+\s+class="([^"]+)"/
-		)?.[1];
-		assert.ok(classes, 'the status bar has a tooltip');
+	it('go when the module crashes, which the app then says', async () => {
+		await warn('one', 'Something is wrong.');
+		await warn('two', 'This one stays.');
+		await shows('Module two:', 'Module one:');
 
-		// The app has nothing to warn of here. The pointer goes through the tooltip, which would hide it from elementFromPoint.
-		const top = await run<string>(
-			`const tooltip = document.createElement('div');
-			tooltip.className = arguments[0];
-			tooltip.style.cssText = 'visibility: visible; pointer-events: auto';
-			tooltip.textContent = 'warning '.repeat(60);
-			document.querySelector('[data-slot="warning"]').append(tooltip);
-			const card = document.querySelector(arguments[1] + ' [role="group"]').getBoundingClientRect();
-			const over = tooltip.getBoundingClientRect();
-			const x = (Math.max(card.left, over.left) + Math.min(card.right, over.right)) / 2;
-			const y = (Math.max(card.top, over.top) + Math.min(card.bottom, over.bottom)) / 2;
-			const overlap = x > over.left && x < over.right && y > over.top && y < over.bottom;
-			const isOnTop = document.elementFromPoint(x, y) === tooltip;
-			tooltip.remove();
-			return !overlap ? 'they are apart' : isOnTop ? 'the warning' : 'the card';`,
-			classes,
-			COLUMN
-		);
-		assert.equal(top, 'the warning');
+		await act('one', 'panic', 'as asked').catch(() => {});
+
+		await shows('The plugin', 'Module two: This one stays.');
 	});
 });

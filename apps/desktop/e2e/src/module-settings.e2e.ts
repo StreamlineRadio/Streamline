@@ -292,6 +292,25 @@ describe('the settings of modules, in the real app', () => {
 		await app.ui.click(`[data-control="settings ${moduleId}"] button`);
 		await waitUntil('the dialog', () => isThere(DIALOG));
 	};
+	const openFromMenu = async (moduleId: string) => {
+		const name = `[data-testid="menu-settings-background-modules-${moduleId}"]`;
+		await app.ui.click('[data-testid="menu-settings"]');
+		await app.ui.click('[data-testid="menu-settings-background-modules"]');
+		await waitUntil('its name', () => isThere(name));
+		const outside = await run<string[]>(
+			`const menu = document.querySelector('[data-level="sub"]');
+			const { left, right, top, bottom } = menu.getBoundingClientRect();
+			return [
+				left < 0 && 'left', right > window.innerWidth && 'right',
+				top < 0 && 'top', bottom > window.innerHeight && 'bottom',
+				menu.scrollWidth > menu.clientWidth && 'scrolls sideways'
+			].filter(Boolean);`
+		);
+		assert.deepEqual(outside, [], 'where the names stick out of the window');
+		await app.ui.click(name);
+		await waitUntil('the dialog', () => isThere(DIALOG));
+		await dialogsArePlaced(app.ui);
+	};
 	/** With the focus on the button that opened the settings. */
 	const closeList = async (moduleId: string) => {
 		const opener = `[data-control="settings ${moduleId}"] button`;
@@ -531,6 +550,19 @@ describe('the settings of modules, in the real app', () => {
 		await app.ui.press(KEYS.enter);
 		await waitUntil('the menu', () => isThere('[role="menu"]'));
 		await app.ui.press(KEYS.escape);
+	});
+
+	it('of one without a window open from the Settings menu too, which gets the focus back', async () => {
+		const before = await measureApp();
+		await openFromMenu(LOGGER);
+		await pageIsThere();
+		assert.ok(!(await isThere(LIST)));
+
+		await app.ui.press(KEYS.escape);
+
+		await dialogIsGone();
+		await waitUntil('the title of the menu', async () => (await inFocus()) === 'Settings');
+		assert.deepEqual(await measureApp(), before);
 	});
 
 	describe('with a part that the module draws', () => {
@@ -1016,7 +1048,7 @@ describe('the settings of modules, in the real app', () => {
 			assert.equal((await readIn(LOGGER)).titles, false);
 		});
 
-		it('open from the list in the smallest app, also of a module with the longest name', async () => {
+		it('open from the list and the menu in the smallest app, also of a module with the longest name', async () => {
 			const heightOfHeader = async () =>
 				(await placeOf(`${DIALOG} button[title="Sluiten"]`)).y - (await placeOf(DIALOG)).y;
 			await resizeApp(SMALL_WINDOW);
@@ -1035,6 +1067,12 @@ describe('the settings of modules, in the real app', () => {
 				await app.ui.press(KEYS.escape);
 				await dialogIsGone();
 				await closeList(LONG_NAME);
+
+				for (const moduleId of [LOGGER, LONG_NAME]) {
+					await openFromMenu(moduleId);
+					await app.ui.press(KEYS.escape);
+					await dialogIsGone();
+				}
 			} finally {
 				await resizeApp(NORMAL_WINDOW);
 			}

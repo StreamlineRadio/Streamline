@@ -126,13 +126,10 @@ impl ModuleSwitches {
             ),
             _ => return true,
         };
-        let question = Dialog::new(title_key, message_key, CANCEL);
-        let question = if module_id == LOCAL_OUTPUT_MODULE_ID {
-            question.danger_button(TURN_OFF, "module_off_confirm")
-        } else {
-            question.button(TURN_OFF, "module_off_confirm")
-        };
-        let question = question.button(CANCEL, "module_off_cancel").warning();
+        let question = Dialog::new(title_key, message_key, CANCEL)
+            .danger_button(TURN_OFF, "module_off_confirm")
+            .button(CANCEL, "module_off_cancel")
+            .warning();
         self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(TURN_OFF)
     }
 
@@ -381,10 +378,8 @@ pub(crate) mod tests {
                     assert_eq!(question["cancelChoice"], CANCEL);
                     let buttons = question["buttons"].as_array().unwrap().iter();
                     let red = buttons.filter(|button| button["isDanger"] == true);
-                    assert_eq!(
-                        red.count(),
-                        usize::from(module_id == LOCAL_OUTPUT_MODULE_ID)
-                    );
+                    let red: Vec<_> = red.map(|button| &button["choice"]).collect();
+                    assert_eq!(red, [TURN_OFF]);
                     let dialog_id = question["id"].as_u64().unwrap() as u32;
                     assert!(dialogs.shown(dialog_id));
                     assert!(dialogs.answer(dialog_id, choice.to_owned()));

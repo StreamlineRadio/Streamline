@@ -1209,6 +1209,26 @@ describe('WindowModel', () => {
 			expect(saved('b')).toEqual({});
 		});
 
+		it.each([
+			['and the ones that follow it', false, 3],
+			['and all others, which then follow it too', true, 5]
+		])(
+			'tells how many windows have the default now: the window itself %s',
+			async (_which, everyWindow, windowCount) => {
+				const model = await modelWith(
+					library('a', '{"showTips":true,"askBeforeRemoving":true}'),
+					library('b', '{"folderId":"pop"}'),
+					library('c', '{"showTips":"no"}'),
+					library('d', '{"showTips":false}'),
+					library('e', '{"askBeforeRemoving":false}'),
+					instance('f', { moduleId: 'deck' })
+				);
+				const both = switches('showTips', 'askBeforeRemoving');
+
+				expect(await model.makeDefault('a', both, everyWindow)).toBe(windowCount);
+			}
+		);
+
 		it('shows the new default at once, before Rust has answered', async () => {
 			const model = await modelWith(library('a', '{"showTips":true}'));
 			unansweredDefaults();

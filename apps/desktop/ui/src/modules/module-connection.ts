@@ -52,9 +52,10 @@ const MOST_COVERS = 200;
 const MOST_SUBSCRIPTIONS = 16;
 const MOST_TOASTS = 20;
 const LONGEST_TOAST = 1000;
-const MOST_SETTING_SAVES = 16;
 /** How long a command can still get its answer after answers may have got lost. */
 const LATE_ANSWER_MS = 5000;
+/** How long the page gets to save what the user is still typing in it. */
+const FINISH_MS = 1000;
 
 type RequestOf<Kind extends PageRequest['kind']> = Extract<PageRequest, { kind: Kind }>;
 
@@ -90,14 +91,8 @@ export class ModuleConnection {
 		(request) => this.#sendCommand(request)
 	);
 	readonly #covers = new RequestQueue<RequestOf<'coverArt'>>(MOST_COVERS, () => '', sendCover);
-	readonly #settingSaves = new RequestQueue<RequestOf<'saveSetting'>>(
-		MOST_SETTING_SAVES,
-		() => '',
-		async ({ key, value }) => {
-			await this.#host.settings?.save(key, value);
-			return null;
-		}
-	);
+	/** The page is ready for the save, or gone. */
+	#finished = () => {};
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
@@ -127,10 +122,6 @@ export class ModuleConnection {
 		const sentCommands = this.#commands.sent();
 		if (sentCommands.length > 0) {
 			setTimeout(() => this.#commands.refuse(sentCommands), LATE_ANSWER_MS);
-		}
-		const sentSaves = this.#settingSaves.sent();
-		if (sentSaves.length > 0) {
-			setTimeout(() => this.#settingSaves.refuse(sentSaves), LATE_ANSWER_MS);
 		}
 		this.#covers.refuse(this.#covers.sent());
 		this.#ending.clear();
@@ -162,25 +153,35 @@ export class ModuleConnection {
 		this.#port?.postMessage({ kind: 'settingsChanged', values } satisfies HostMessage);
 	}
 
+	/**
+	 * Lets the page save what the user is still typing in it, before the dialog takes all of that
+	 * further. It is done after a second too, as the page can hang.
+	 */
+	finish(): Promise<void> {
+		if (!this.#port) return Promise.resolve();
+		this.#port.postMessage({ kind: 'saving' } satisfies HostMessage);
+		return new Promise((resolve) => {
+			this.#finished = resolve;
+			setTimeout(resolve, FINISH_MS);
+		});
+	}
+
 	/** The page says that the user presses or lets go in it. */
 	hear(what: 'pressed' | 'letGo') {
 		this.#songDrags?.hear(what);
 	}
 
-	/** What the user set last in the settings dialog may still wait, and nobody would save it later. */
 	close() {
 		for (const stop of this.#stopFollowing) stop();
-		for (const { key, value } of this.#settingSaves.takeWaiting()) {
-			// The dialog says what went wrong, and logs it.
-			this.#host.settings?.save(key, value).catch(() => {});
-		}
 		this.#end();
 	}
 
 	#end() {
 		this.#port?.close();
-		this.#commands.takeWaiting();
-		this.#covers.takeWaiting();
+		this.#port = undefined;
+		this.#finished();
+		this.#commands.forgetWaiting();
+		this.#covers.forgetWaiting();
 		(this.#host.settings ?? this.#host.dialog)?.setUnsaved(false);
 		this.#dialogs?.end();
 		this.#songDrags?.end();
@@ -207,7 +208,8 @@ export class ModuleConnection {
 	}
 
 	#takeInSettings(request: PageRequest, settings: PageSettings, tell: Tell) {
-		if (request.kind === 'saveSetting') this.#settingSaves.add(request, tell);
+		if (request.kind === 'saveSetting') saveInDialog(request, settings, tell);
+		else if (request.kind === 'readyToSave') this.#finished();
 		else takeInAnyDialog(request, settings, tell);
 	}
 
@@ -230,6 +232,7 @@ export class ModuleConnection {
 			case 'closeDialog':
 			case 'setUnsaved':
 			case 'escape':
+			case 'readyToSave':
 				return refuseHere(request, tell);
 			default:
 				return this.#songDrags?.take(request, tell);
@@ -348,11 +351,9 @@ class RequestQueue<Request extends PageRequest> {
 		void this.#sendNext(this.#targetOf(request));
 	}
 
-	/** The requests that are not sent yet, which it forgets. */
-	takeWaiting(): Request[] {
-		const waiting = this.#waiting.filter(({ isSent }) => !isSent);
+	/** The requests that are not sent yet. */
+	forgetWaiting() {
 		this.#waiting = this.#waiting.filter(({ isSent }) => isSent);
-		return waiting.map(({ request }) => request);
 	}
 
 	/** Those that wait for their answer. */
@@ -395,6 +396,20 @@ class RequestQueue<Request extends PageRequest> {
 /** `hostApi` doesn't have it for a page in this place, so only one that goes around that asks. */
 const refuseHere = ({ id }: PageRequest, tell: Tell) =>
 	tell({ kind: 'refused', id, error: { kind: 'unsupported' } });
+
+/** The dialog keeps it until the user saves the settings. */
+function saveInDialog(
+	{ id, key, value }: RequestOf<'saveSetting'>,
+	settings: PageSettings,
+	tell: Tell
+) {
+	try {
+		settings.save(key, value);
+		tell({ kind: 'answered', id, value: null });
+	} catch (err) {
+		tell({ kind: 'refused', id, error: asCommandError(err) });
+	}
+}
 
 function takeInAnyDialog(request: PageRequest, dialog: PageInDialog, tell: Tell) {
 	if (request.kind === 'setUnsaved') dialog.setUnsaved(request.unsaved);

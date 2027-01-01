@@ -169,7 +169,8 @@
 	}
 
 	function handleWindowKeydown(event: KeyboardEvent) {
-		if (!openDialog || !hasKeys(openDialog)) return;
+		// Something in the dialog had a use for the key, such as a menu that closes with Escape.
+		if (event.defaultPrevented || !openDialog || !hasKeys(openDialog)) return;
 		if (event.key === 'Escape') {
 			// In a page of a plugin, Streamline then knows that the key was for this dialog.
 			event.preventDefault();

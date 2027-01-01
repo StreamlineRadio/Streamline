@@ -5,7 +5,13 @@ import path from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
-import { dialogsArePlaced } from './dialogs.ts';
+import {
+	dialogsArePlaced,
+	FOR_ALL_WINDOWS,
+	FOR_NEW_WINDOWS,
+	pressButtonIn,
+	useAsDefault
+} from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { loadWithSettings } from './load-module.ts';
 import {
@@ -26,12 +32,35 @@ const LOGGER = 'test.logger';
 const JUMPER = 'com.example.jumper';
 const GREEDY = 'com.example.greedy';
 const TAKER = 'com.example.taker';
+const LATE = 'com.example.late';
+const UNSAVED = 'com.example.unsaved';
 const WAITING = 'com.example.waiting';
 const SLOW = 'com.example.slow';
 const LONG_NAME = 'test.long-name';
 const PAGE_HEIGHT = 120;
 const EMPTY_PAGE = 'export const mount = () => {};';
 const PAGE_THAT_HANGS = 'export const mount = () => new Promise(() => {});';
+/** It says what the user typed once the field hears of it, as most pages do. */
+const PAGE_WITH_FIELD = `export const mount = (element, { settings }) => {
+	element.innerHTML = '<input aria-label="Greeting" />';
+	const input = element.querySelector('input');
+	settings.follow(({ greeting }) => (input.value = greeting));
+	input.addEventListener('change', async () => {
+		await Promise.resolve();
+		settings.save('greeting', input.value);
+	});
+};`;
+/** The same, and it says that the field has something unsaved until the save of that is done. */
+const PAGE_THAT_SAYS_UNSAVED = `export const mount = (element, { settings }) => {
+	element.innerHTML = '<input aria-label="Greeting" />';
+	const input = element.querySelector('input');
+	settings.follow(({ greeting }) => (input.value = greeting));
+	input.addEventListener('input', () => settings.setUnsaved(true));
+	input.addEventListener('change', async () => {
+		await settings.save('greeting', input.value);
+		settings.setUnsaved(false);
+	});
+};`;
 /** The app waits 10 seconds for such a page. */
 const SLOW_TIMEOUT_MS = 20_000;
 
@@ -54,6 +83,18 @@ label = "Color"
 type = "choice"
 choices = [{ value = "red", label = "Red" }, { value = "blue", label = "Blue" }]
 default = "red"
+form = false
+
+[settingsPage]
+height = ${PAGE_HEIGHT}
+`;
+const LATE_SETTINGS = `
+[[settings]]
+key = "greeting"
+label = "Greeting"
+type = "text"
+maxLength = 20
+default = "Hello"
 form = false
 
 [settingsPage]
@@ -113,7 +154,10 @@ const WINDOWS = [
 	moduleWindow('greedy', GREEDY, 830, 260),
 	moduleWindow('taker', TAKER, 10, 510),
 	moduleWindow('waiting', WAITING, 420, 510),
-	moduleWindow('slow', SLOW, 830, 510)
+	moduleWindow('slow', SLOW, 830, 510),
+	// Below the title bar of the one behind it.
+	moduleWindow('late', LATE, 420, 550),
+	moduleWindow('unsaved', UNSAVED, 10, 550)
 ];
 
 describe('the settings of modules, in the real app', () => {
@@ -220,18 +264,6 @@ describe('the settings of modules, in the real app', () => {
 				.map((button) => button.textContent.trim() || button.title);`,
 			DIALOG
 		);
-	const question = () =>
-		run<boolean>(
-			`return [...document.querySelectorAll(arguments[0])]
-				.some((dialog) => dialog.textContent.includes('Not everything is saved'));`,
-			DIALOG
-		);
-
-	const questionIsThere = async () => {
-		await waitUntil('the question', question);
-		await dialogsArePlaced(app.ui);
-	};
-
 	const placeOf = (selector: string) =>
 		run<Rect>(
 			`const { x, y, width, height } = document.querySelector(arguments[0]).getBoundingClientRect();
@@ -241,17 +273,7 @@ describe('the settings of modules, in the real app', () => {
 	const middle = ({ x, y, width, height }: Rect) => ({ x: x + width / 2, y: y + height / 2 });
 	/** A real press of the mouse there, so whatever covers it gets it. */
 	const press = async (selector: string) => app.ui.clickAt(middle(await placeOf(selector)));
-	const pressButton = async (name: string) => {
-		const place = await run<Rect>(
-			`const button = [...document.querySelectorAll(arguments[0] + ' button')]
-				.find((candidate) => candidate.textContent.trim() === arguments[1]);
-			const { x, y, width, height } = button.getBoundingClientRect();
-			return { x, y, width, height };`,
-			DIALOG,
-			name
-		);
-		await app.ui.clickAt(middle(place));
-	};
+	const pressButton = (name: string) => pressButtonIn(app.ui, DIALOG, name);
 
 	const pageIsThere = () =>
 		waitUntil('the page of the module', () => isThere(`${PAGE}:not(.invisible)`));
@@ -285,6 +307,10 @@ describe('the settings of modules, in the real app', () => {
 		await dialogsArePlaced(app.ui);
 	};
 	const dialogIsGone = () => waitUntil('the dialog to close', async () => !(await isThere(DIALOG)));
+	const save = async () => {
+		await pressButton('Save');
+		await dialogIsGone();
+	};
 
 	/** Does something in the page of a frame, and goes back to that of the app, also when it fails. */
 	const inFrame = async <T>(selector: string, action: () => Promise<T>) => {
@@ -393,6 +419,13 @@ describe('the settings of modules, in the real app', () => {
 					{ settings: TAKER_SETTINGS }
 				)
 			);
+			for (const [moduleId, settingsPage] of [
+				[LATE, PAGE_WITH_FIELD],
+				[UNSAVED, PAGE_THAT_SAYS_UNSAVED]
+			]) {
+				const files = { 'index.js': EMPTY_PAGE, 'settings.js': settingsPage };
+				await load(moduleId, packModule(moduleId, files, { settings: LATE_SETTINGS }));
+			}
 			await load(
 				WAITING,
 				packModule(
@@ -428,19 +461,20 @@ describe('the settings of modules, in the real app', () => {
 		);
 	});
 
-	it('are the same for all windows of a singleton, whose dialog has no buttons for one window', async () => {
+	it('are the same for all windows of a singleton, whose dialog has no "Use as default"', async () => {
 		await openSettings('singleton-a');
-		assert.deepEqual(await buttons(), ['Close']);
+		assert.deepEqual(await buttons(), ['Close', 'Cancel', 'Save']);
 		await app.ui.click(`${DIALOG} input[type="text"]`);
 		await app.ui.typeOver('25');
 		await app.ui.press(KEYS.enter);
+		await sleep(300);
+		assert.equal((await readIn(SINGLETON)).number, 10);
+		await save();
 
 		await waitForSetting(SINGLETON, 'number', 25);
 		assert.equal(await act(SINGLETON, 'settings changes'), '1');
 		assert.deepEqual(await defaultsOf(SINGLETON), { number: 25 });
 		assert.deepEqual(await ownSettings(), {});
-		await app.ui.press(KEYS.escape);
-		await dialogIsGone();
 		await openSettings('singleton-b');
 		assert.equal(
 			await run<string>(
@@ -451,20 +485,27 @@ describe('the settings of modules, in the real app', () => {
 		);
 	});
 
-	it('of one without a window open from the list of plugins, and reach its logic', async () => {
+	it('of one without a window open from the list of plugins, and reach its logic with "Save"', async () => {
 		const before = await measureApp();
 		await openLogger();
 		await pageIsThere();
-		assert.deepEqual(await buttons(), ['Close']);
+		assert.deepEqual(await buttons(), ['Close', 'Cancel', 'Save']);
 
 		await app.ui.press(KEYS.enter);
-		await waitForSetting(LOGGER, 'titles', false);
 		await typeColor('blue');
-		await waitForSetting(LOGGER, 'color', 'blue');
+		await waitUntil('the new values on the page', async () => {
+			const { titles, color } = await pageSays();
+			return titles === false && color === 'blue';
+		});
+		await sleep(300);
+		assert.deepEqual(await readIn(LOGGER), { titles: true, color: 'red' });
+		assert.deepEqual(await defaultsOf(LOGGER), {});
+		await save();
 
+		await waitForSetting(LOGGER, 'titles', false);
+		await waitForSetting(LOGGER, 'color', 'blue');
+		assert.equal(await act(LOGGER, 'settings changes'), '1', 'it hears of both at once');
 		assert.deepEqual(await defaultsOf(LOGGER), { titles: false, color: 'blue' });
-		await press(CLOSE);
-		await dialogIsGone();
 		await closeList(LOGGER);
 		assert.deepEqual(await measureApp(), before);
 	});
@@ -493,47 +534,116 @@ describe('the settings of modules, in the real app', () => {
 	});
 
 	describe('with a part that the module draws', () => {
-		it('has that part in the height it asked for, and saves what the user does there', async () => {
+		it('has that part in the height it asked for, which shows what the user does there, and saves it with "Save"', async () => {
 			await openSettings('painter-a');
 			await pageIsThere();
 			assert.equal((await placeOf(PAGE)).height, PAGE_HEIGHT);
 			assert.deepEqual(await pageSays(), { titles: true, color: 'red' });
 
 			await typeColor('blue');
-
-			await waitForSetting('painter-a', 'color', 'blue');
-			assert.deepEqual(await ownSettings(), { 'painter-a': '{"color":"blue"}' });
-			assert.equal((await readIn('painter-b')).color, 'red');
-
 			await press(`${DIALOG} label`);
 			await waitUntil('the page to follow', async () => (await pageSays()).titles === false);
 
-			await pressButton('Use for all windows');
-			await waitForSetting('painter-b', 'color', 'blue');
-			await waitUntil(
-				'no window to have a value of its own',
-				async () => Object.keys(await ownSettings()).length === 0
-			);
+			assert.equal((await pageSays()).color, 'blue');
+			await sleep(300);
+			assert.deepEqual(await readIn('painter-a'), { titles: true, color: 'red' });
+			assert.deepEqual(await ownSettings(), {});
+			await save();
+
+			await waitForSetting('painter-a', 'color', 'blue');
+			assert.equal(await act('painter-a', 'settings changes'), '1', 'it hears of both at once');
+			assert.deepEqual(await ownSettings(), { 'painter-a': '{"color":"blue","titles":false}' });
+			assert.deepEqual(await readIn('painter-b'), { titles: true, color: 'red' });
 		});
 
-		it('saves what the user did last, also when the dialog closes while the disk is slow', async () => {
+		it('drops what the user did there with "Cancel", with the X and with Escape', async () => {
+			for (const close of [
+				() => pressButton('Cancel'),
+				() => press(CLOSE),
+				() => app.ui.press(KEYS.escape)
+			]) {
+				await openSettings('painter-a');
+				await pageIsThere();
+				assert.equal((await pageSays()).color, 'blue');
+				await typeColor('red');
+				await waitUntil('the new color', async () => (await pageSays()).color === 'red');
+
+				await close();
+
+				await dialogIsGone();
+				await sleep(300);
+				assert.equal((await readIn('painter-a')).color, 'blue');
+			}
+		});
+
+		it('saves it and makes it the default of every window, with the dialog open', async () => {
+			await openSettings('painter-a');
+			await pageIsThere();
+			await typeColor('red');
+			await waitUntil('the new color', async () => (await pageSays()).color === 'red');
+			await typeColor('blue');
+
+			await useAsDefault(app.ui, DIALOG, FOR_ALL_WINDOWS);
+
+			await waitUntil(
+				'the line',
+				async () => (await app.ui.text(DIALOG)).includes('Used for 2 windows') && isThere(PAGE)
+			);
+			await waitForSetting('painter-b', 'color', 'blue');
+			assert.deepEqual(await ownSettings(), {});
+			assert.deepEqual(await defaultsOf(PAINTER), { titles: false, color: 'blue' });
+		});
+
+		for (const [windowId, what] of [
+			['late', ''],
+			['unsaved', ', also when the page calls that unsaved until it is saved']
+		]) {
+			it(`saves the change of a field that the user is still in, with a press on "Save" right after it${what}`, async () => {
+				for (const value of ['7', '8', '9', '10', '11', '12']) {
+					await openSettings(windowId);
+					await pageIsThere();
+					await inFrame(PAGE, async () => {
+						await app.ui.click('input');
+						await app.ui.typeOver(value);
+					});
+
+					// Quicker than a mouse, so the page has no time of its own for it.
+					await run(
+						`[...document.querySelectorAll(arguments[0] + ' button')]
+							.find((button) => button.textContent.trim() === 'Save').click();
+						return null;`,
+						DIALOG
+					);
+
+					await dialogIsGone();
+					assert.deepEqual(await ownSettings(), { [windowId]: `{"greeting":"${value}"}` });
+				}
+				await rpc('layout_update_instance', {
+					instanceId: windowId,
+					patch: { settingsJson: '{}' }
+				});
+			});
+		}
+
+		it('is saved also when the dialog closes while the disk is slow', async () => {
 			await openLogger();
 			await pageIsThere();
 			await app.inspect.call('stall_db_writer', { ms: 1500 });
 
 			await typeColor('red');
 			await typeColor('blue');
-			await press(CLOSE);
-			await dialogIsGone();
+			await typeColor('red');
+			await save();
 			await closeList(LOGGER);
 
+			await waitForSetting(LOGGER, 'color', 'red');
+			assert.deepEqual(await defaultsOf(LOGGER), { titles: false, color: 'red' });
+			await openLogger();
+			await pageIsThere();
+			await typeColor('blue');
+			await save();
+			await closeList(LOGGER);
 			await waitForSetting(LOGGER, 'color', 'blue');
-			await waitUntil('the last color on disk', async () => {
-				const { color } = (await defaultsOf(LOGGER)) as { color: string };
-				return color === 'blue';
-			});
-			await sleep(1500);
-			assert.equal((await readIn(LOGGER)).color, 'blue');
 		});
 
 		it('has a form in its place while the module waits for another one', async () => {
@@ -560,10 +670,8 @@ describe('the settings of modules, in the real app', () => {
 				assert.deepEqual(now[part], was, `${part} moved`);
 			}
 			await app.ui.click(`${DIALOG} option[value="blue"]`);
-			await waitUntil(
-				'the color on disk',
-				async () => (await ownSettings()).slow === '{"color":"blue"}'
-			);
+			await save();
+			assert.equal((await ownSettings()).slow, '{"color":"blue"}');
 		});
 
 		describe('of a module that crashed', () => {
@@ -594,7 +702,7 @@ describe('the settings of modules, in the real app', () => {
 						: inFocus();
 				await waitUntil('the button', async () => (await buttons()).includes('Load again'));
 				await run(`document.querySelector(arguments[0]).focus(); return null;`, `${DIALOG} input`);
-				for (const stop of ['Load again', 'the color', 'Make this the default']) {
+				for (const stop of ['Load again', 'the color', 'Use as default']) {
 					await app.ui.press(KEYS.tab);
 					assert.equal(await nameInFocus(), stop);
 				}
@@ -604,38 +712,36 @@ describe('the settings of modules, in the real app', () => {
 				}
 
 				await app.ui.click(`${DIALOG} option[value="red"]`);
-				await waitUntil(
-					'the color on disk',
-					async () => (await ownSettings())['painter-a'] === '{"color":"red"}'
-				);
 				await pressButton('Load again');
 				await pageIsThere();
 				assert.equal(await isThere(`${DIALOG} select`), false);
-				assert.equal((await pageSays()).color, 'red');
+				assert.equal((await pageSays()).color, 'red', 'the change is still there');
+				await save();
+				assert.equal((await ownSettings())['painter-a'], '{"color":"red"}');
 			});
 		});
 
-		it('asks before it closes with a wrong entry in that part', async () => {
+		it('goes to a wrong entry in that part with "Save" and "Use as default", and drops it with Escape', async () => {
 			await openSettings('painter-a');
 			await pageIsThere();
 			const { color } = await readIn('painter-a');
+			const saved = await ownSettings();
+			const defaults = await defaultsOf(PAINTER);
 			await typeColor('green');
-			const before = await measureApp();
 
-			await pressButton('Make this the default');
-			assert.equal(await inFocus(), 'the page');
-			await app.ui.press(KEYS.escape);
-			await questionIsThere();
-			const withQuestion = await measureApp();
-			for (const [part, place] of Object.entries(before)) {
-				assert.deepEqual(withQuestion[part], place, `${part} moved`);
+			for (const press of [
+				() => pressButton('Save'),
+				() => useAsDefault(app.ui, DIALOG, FOR_NEW_WINDOWS)
+			]) {
+				await press();
+				await waitUntil('the focus on the page', async () => (await inFocus()) === 'the page');
+				assert.equal(await isThere(DIALOG), true);
 			}
+			await sleep(300);
+			assert.deepEqual(await ownSettings(), saved);
+			assert.deepEqual(await defaultsOf(PAINTER), defaults);
 
-			await pressButton('Keep editing');
-			assert.equal(await question(), false);
-			await press(CLOSE);
-			await questionIsThere();
-			await pressButton('Close anyway');
+			await app.ui.press(KEYS.escape);
 			await dialogIsGone();
 			assert.equal((await readIn('painter-a')).color, color);
 		});
@@ -651,21 +757,6 @@ describe('the settings of modules, in the real app', () => {
 		const roleInFocus = () =>
 			run<string | null>(`return document.activeElement.getAttribute('role');`);
 
-		it('goes round with Shift+Tab when that part is the end of the dialog', async () => {
-			await openLogger();
-			await pageIsThere();
-			assert.equal(await roleInFocus(), 'switch');
-			await app.ui.press(KEYS.shift, KEYS.tab);
-			assert.equal(await inFocus(), 'Close');
-
-			await goBackThroughPage();
-
-			assert.equal(await roleInFocus(), 'switch');
-			await press(CLOSE);
-			await dialogIsGone();
-			await closeList(LOGGER);
-		});
-
 		it('passes the keys on: Tab goes through that part, and Escape closes the dialog', async () => {
 			await openSettings('painter-a');
 			await pageIsThere();
@@ -674,7 +765,7 @@ describe('the settings of modules, in the real app', () => {
 			await app.ui.press(KEYS.tab);
 			assert.equal(await stopInPage(), 'BUTTON');
 			await app.ui.press(KEYS.tab);
-			assert.equal(await inFocus(), 'Make this the default');
+			assert.equal(await inFocus(), 'Use as default');
 			await goBackThroughPage();
 			assert.equal(await roleInFocus(), 'switch');
 
@@ -739,7 +830,7 @@ describe('the settings of modules, in the real app', () => {
 			'a value that does not fit': 'wrongPayload',
 			'a setting that it does not have': 'wrongPayload',
 			'a setting of the app': 'wrongPayload',
-			'a flood of saves': 'mostly refused',
+			'a flood of saves': '0 refused',
 			'a toast': 'unsupported',
 			'a cover': 'unsupported',
 			'the songs that are dragged': 'unsupported',
@@ -760,9 +851,8 @@ describe('the settings of modules, in the real app', () => {
 		);
 
 		await press(CLOSE);
-		await dialogsArePlaced(app.ui);
-		if (await isThere(DIALOG)) await pressButton('Close anyway');
 		await dialogIsGone();
+		assert.equal('greedy' in (await ownSettings()), false);
 	});
 
 	describe('with a module that wants the keyboard', () => {
@@ -778,35 +868,30 @@ describe('the settings of modules, in the real app', () => {
 		it('start on none of the buttons, so Enter changes no default', async () => {
 			await openSettings('taker');
 			await pageIsThere();
-			assert.notEqual(await inFocus(), 'Make this the default');
+			assert.notEqual(await inFocus(), 'Use as default');
 
 			await app.ui.press(KEYS.enter);
 			await sleep(200);
-			assert.deepEqual(await defaultsOf(TAKER), {});
+			assert.equal(await isThere('[role="menu"]'), false);
+			assert.equal(await isThere(DIALOG), true);
 
 			await app.ui.press(KEYS.tab);
 			assert.equal(await inFocus(), 'the page');
 		});
 
-		it('leave the keyboard to the question and to the buttons', async () => {
+		it('leave the keyboard to the buttons and their menu', async () => {
 			await openSettings('taker');
 			await pageIsThere();
 			await pressInPage('slowly');
-
-			await press(CLOSE);
-			await questionIsThere();
-			await keepsFocus('Keep editing');
-			await waitUntil('Escape to close the question', async () => {
-				await app.ui.press(KEYS.escape);
-				return !(await question());
-			});
 
 			await press(`${DIALOG} header, ${DIALOG} [data-drag-handle]`);
 			await run(
 				`document.querySelector(arguments[0]).focus(); return null;`,
 				`${DIALOG} [data-scrolls-along] button`
 			);
-			await keepsFocus('Make this the default');
+			await keepsFocus('Use as default');
+			await app.ui.press(KEYS.enter);
+			await keepsFocus(FOR_NEW_WINDOWS);
 		});
 
 		it('close the part of one that goes on, and have its setting in the form', async () => {
@@ -814,26 +899,25 @@ describe('the settings of modules, in the real app', () => {
 			await pageIsThere();
 			await pressInPage('always');
 
-			await press(CLOSE);
+			await press(`${DIALOG} header, ${DIALOG} [data-drag-handle]`);
+			await run(
+				`document.querySelector(arguments[0]).focus(); return null;`,
+				`${DIALOG} [data-scrolls-along] button`
+			);
 
 			await waitUntil('its part to close', async () =>
 				(await app.ui.text(DIALOG)).includes('kept taking the keyboard')
 			);
 			assert.equal(await isThere(PAGE), false);
-			assert.equal(await inFocus(), 'Keep editing');
-			await pressButton('Keep editing');
+			assert.equal(await inFocus(), 'Use as default');
 			// The driver doesn't scroll to what already shows for a part.
 			await run(
 				`document.querySelector(arguments[0]).scrollIntoView(); return null;`,
 				`${DIALOG} label`
 			);
 			await press(`${DIALOG} label`);
-			await waitUntil(
-				'the setting on disk',
-				async () => (await ownSettings()).taker === '{"trap":false}'
-			);
-			await press(CLOSE);
-			await dialogIsGone();
+			await save();
+			assert.equal((await ownSettings()).taker, '{"trap":false}');
 		});
 	});
 
@@ -956,9 +1040,9 @@ describe('the settings of modules, in the real app', () => {
 			}
 		});
 
-		for (const [name, open, unitLines, hasButtons] of [
-			['a window', () => press('[data-window-id="kinds"] button[title="Instellingen"]'), 1, true],
-			['one without a window', openLogger, 0, false]
+		for (const [name, open, unitLines] of [
+			['a window', () => press('[data-window-id="kinds"] button[title="Instellingen"]'), 1],
+			['one without a window', openLogger, 0]
 		] as const) {
 			it(`of ${name} fit in the smallest app, and no word breaks`, async () => {
 				await open();
@@ -967,7 +1051,7 @@ describe('the settings of modules, in the real app', () => {
 				try {
 					const small = await measureSmallDialog();
 					assert.ok(small.room >= 120, `there is ${small.room} px for the settings`);
-					assert.equal(small.scrolls, hasButtons, 'the buttons scroll along');
+					assert.equal(small.scrolls, true, 'the buttons scroll along');
 					assert.deepEqual(
 						{ tooWide: small.tooWide, unitLines: small.unitLines },
 						{ tooWide: false, unitLines }

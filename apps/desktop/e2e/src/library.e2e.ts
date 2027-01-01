@@ -1980,9 +1980,9 @@ describe('the library in the app', () => {
 				false
 			);
 			await clickText(`${DIALOG} label`, 'Ask before removing from a folder');
-			await waitUntil('the setting on', async () => (await askSetting()) === true);
-			await app.ui.press(ESCAPE);
+			await answer('Save');
 			await waitForNoDialog();
+			await waitUntil('the setting on', async () => (await askSetting()) === true);
 
 			await addTo(show, 'Help');
 			await waitForRows(SONGS_B, 'Help');
@@ -2710,7 +2710,7 @@ describe('the library in the app', () => {
 				`the switch to be ${on ? 'on' : 'off'}`,
 				async () => (await compactSwitch()) === on
 			);
-			await app.ui.press(ESCAPE);
+			await clickText(`${DIALOG} button`, 'Save');
 			await waitForNoDialog();
 		};
 

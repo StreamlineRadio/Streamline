@@ -11,8 +11,8 @@
 		focusOnShow
 	}: {
 		setting: Extract<ShownSetting, { kind: 'number' | 'choice' | 'text' }>;
-		/** Resolves to whether the value was saved. */
-		onchange: (value: SettingValue) => Promise<boolean>;
+		/** Only with a value that the setting takes. */
+		onchange: (value: SettingValue) => void;
 		/** For the first setting of the dialog. */
 		focusOnShow?: Attachment<HTMLElement>;
 	} = $props();
@@ -61,52 +61,54 @@
 	);
 	const unit = $derived(setting.kind === 'number' ? setting.unit : undefined);
 
-	// Each on its own, so a change to another setting does not take what is being typed.
-	const value = $derived(setting.value);
-	const own = $derived(setting.own);
-	const saved = $derived({ value, own });
-	/** What the field holds: the saved value, until the user types over it. */
-	let field = $derived({ text: format(saved.value), error: '' });
+	/** What the user is typing, or typed wrong. It stays when the value changes in another window. */
+	let entry = $state<{ text: string; error: string }>();
+	const text = $derived(entry?.text ?? format(setting.value));
 	let isTyped = false;
 
-	function type(text: string) {
-		isTyped = true;
-		field = { text, error: '' };
-	}
+	/** An update of the module can change what the setting takes while the dialog is open. */
+	const fits = $derived(takes(setting, setting.value));
+	const error = $derived(entry?.error ?? (fits ? '' : invalid));
 
-	async function save(entered: SettingValue) {
-		if (entered === setting.value || (await onchange(entered))) return;
-		field = { text: format(setting.value), error: '' };
-	}
-
-	function commit(text: string) {
+	/** The field shows the value of the setting again. */
+	export function dropEntry() {
 		isTyped = false;
-		if (grouped && isGrouped(text)) {
-			field = { text, error: grouped };
-			return;
-		}
-		const entered = setting.kind === 'number' ? parseNumber(text) : text;
-		if (!takes(setting, entered)) {
-			field = { text, error: invalid };
-			return;
-		}
-		field = { text: format(entered), error: '' };
-		void save(entered);
+		entry = undefined;
 	}
 
-	// Closing the dialog leaves the field too, and then no change event comes for it.
-	const saveWhenGone = (input: HTMLInputElement) => () => {
+	/** Whether the field has something that `onchange` didn't get. */
+	export const hasEntry = () => setting.kind !== 'choice' && entry !== undefined;
+
+	function type(typed: string) {
+		isTyped = true;
+		entry = { text: typed, error: '' };
+	}
+
+	function commit(typed: string) {
+		isTyped = false;
+		if (grouped && isGrouped(typed)) {
+			entry = { text: typed, error: grouped };
+			return;
+		}
+		const entered = setting.kind === 'number' ? parseNumber(typed) : typed;
+		if (!takes(setting, entered)) {
+			entry = { text: typed, error: invalid };
+			return;
+		}
+		entry = undefined;
+		onchange(entered);
+	}
+
+	// The form can go while the user types in it, when the page of the module comes after all. No
+	// change event comes for the field then.
+	const commitWhenGone = (input: HTMLInputElement) => () => {
 		if (isTyped) commit(input.value);
 	};
 
 	/** What a screen reader says after the label: the unit, and what is wrong with the entry. */
 	const describedBy = $derived(
-		[unit && unitId, field.error && errorId].filter(Boolean).join(' ') || undefined
+		[unit && unitId, error && errorId].filter(Boolean).join(' ') || undefined
 	);
-
-	async function choose(select: HTMLSelectElement) {
-		if (!(await onchange(select.value))) select.value = String(setting.value);
-	}
 </script>
 
 <div class="flex min-w-0 flex-1 flex-col gap-1">
@@ -114,14 +116,18 @@
 	{#if setting.kind === 'choice'}
 		<select
 			id={controlId}
-			class="form-input"
+			class="form-input aria-invalid:border-danger-400"
+			aria-invalid={fits ? undefined : true}
 			value={setting.value}
-			onchange={(event) => choose(event.currentTarget)}
+			onchange={(event) => onchange(event.currentTarget.value)}
 			{@attach focusOnShow}
 		>
 			{#each setting.choices as choice (choice.value)}
 				<option value={choice.value}>{choice.label}</option>
 			{/each}
+			{#if !fits}
+				<option value={setting.value} disabled hidden>{m.window_settings_choice_gone()}</option>
+			{/if}
 		</select>
 	{:else}
 		<div class="flex items-center gap-2">
@@ -133,16 +139,16 @@
 					'form-input min-w-0 aria-invalid:border-danger-400',
 					setting.kind === 'number' && 'max-w-40'
 				]}
-				bind:value={() => field.text, type}
+				bind:value={() => text, type}
 				onchange={(event) => commit(event.currentTarget.value)}
 				onblur={(event) => {
 					// No change event comes for a text that is back to what the last one had.
 					if (isTyped) commit(event.currentTarget.value);
 				}}
-				aria-invalid={field.error ? true : undefined}
+				aria-invalid={error ? true : undefined}
 				aria-describedby={describedBy}
 				{@attach focusOnShow}
-				{@attach saveWhenGone}
+				{@attach commitWhenGone}
 			/>
 			{#if unit}
 				<!-- The field gives way first, so a word only breaks when it is as wide as this. -->
@@ -156,7 +162,7 @@
 				<span class="invisible [grid-area:1/1]" aria-hidden="true">{grouped}</span>
 			{/if}
 			<span id={errorId} class="text-danger-300 select-text [grid-area:1/1]" role="alert">
-				{field.error}
+				{error}
 			</span>
 		</div>
 	{/if}

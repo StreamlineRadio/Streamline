@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
-import { dialogsArePlaced } from './dialogs.ts';
+import { dialogsArePlaced, dialogsOf } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { silentWav } from './silent-wav.ts';
 import { waitUntil } from './wait.ts';
@@ -18,6 +19,9 @@ const LAYOUT_SAVED_MS = 1_500;
 const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null' };
 
 const DIALOG = '[role="dialog"]';
+const MENU = '[role="menu"]';
+const USED_FOR = `${DIALOG} [role="status"]`;
+const SAVE_FAILED = `${DIALOG} [data-slot="message"] [role="alert"]`;
 const LIBRARY_DEFAULTS = '{"compact":true}';
 const ENCODERS_DEFAULTS = '{"showMeters":false}';
 
@@ -36,12 +40,13 @@ const libraryWindow = (id: string, x: number, settingsJson: string) => ({
 
 type Rect = { x: number; y: number; width: number; height: number };
 
-/** Every part of the dialog by its path in it, and where it is. */
+/** Every part of the dialog by its path in it, and where it is. A message has its place around it. */
 const MEASURE_DIALOG = `
 	const found = {};
 	const walk = (element, path) => {
 		const { x, y, width, height } = element.getBoundingClientRect();
 		found[element.tagName.toLowerCase() + ' ' + path.join('.')] = { x, y, width, height };
+		if (element.dataset.slot === 'message') return;
 		[...element.children].forEach((child, index) => walk(child, [...path, index]));
 	};
 	walk(document.querySelector(arguments[0]), []);
@@ -155,14 +160,26 @@ describe('the defaults of the module windows and the values of their own, in the
 			songs: 'Songs',
 			compactView: 'Compact view',
 			reset: 'Reset to default: Compact view',
-			ownValue: 'This window has its own value'
+			ownValue: 'This window has its own value',
+			save: 'Save',
+			useAsDefault: 'Use as default',
+			forNewWindows: 'For new windows',
+			forAllWindows: 'For new and all open windows',
+			usedForTwo: 'Used for 2 windows',
+			checkAllMedia: 'Check all media when Streamline starts'
 		};
 		const DUTCH = {
 			settings: 'Instellingen',
 			songs: 'Nummers',
 			compactView: 'Compacte weergave',
 			reset: 'Terug naar de standaard: Compacte weergave',
-			ownValue: 'Dit venster heeft een eigen waarde'
+			ownValue: 'Dit venster heeft een eigen waarde',
+			save: 'Opslaan',
+			useAsDefault: 'Gebruik als standaard',
+			forNewWindows: 'Voor nieuwe vensters',
+			forAllWindows: 'Voor nieuwe en alle open vensters',
+			usedForTwo: 'Gebruikt voor 2 vensters',
+			checkAllMedia: 'Alle media controleren als Streamline start'
 		};
 		/** The texts of the language the app runs in. */
 		let words = ENGLISH;
@@ -222,7 +239,28 @@ describe('the defaults of the module windows and the values of their own, in the
 
 		const closeDialog = async () => {
 			await app!.ui.press(KEYS.escape);
-			await waitUntil('the dialog to close', async () => !(await present(DIALOG)));
+			await dialogIsGone();
+		};
+
+		const dialogIsGone = () =>
+			waitUntil('the dialog to close', async () => !(await present(DIALOG)));
+
+		const saveDialog = async () => {
+			await press(`${DIALOG} button`, words.save);
+			await dialogIsGone();
+		};
+
+		const useAsDefault = async (choice: string, usedFor = words.usedForTwo) => {
+			await press(`${DIALOG} button`, words.useAsDefault);
+			await waitUntil('the menu', () => present(MENU));
+			await press(`${MENU} [role="menuitem"]`, choice);
+			await waitUntil(usedFor, async () => (await app!.ui.text(USED_FOR)) === usedFor);
+		};
+
+		/** A change that does come there late is not missed. */
+		const nothingIsSaved = async (expected: Record<string, string>) => {
+			await sleep(300);
+			assert.deepEqual(await libraryWindows(), expected);
 		};
 
 		const rowHeightIn = (windowSelector: string) =>
@@ -328,7 +366,7 @@ describe('the defaults of the module windows and the values of their own, in the
 			if (await present(DIALOG)) await closeDialog();
 		});
 
-		it('offers the settings of all windows and the compact view, with no mark, no reset button, and the buttons for a default', async () => {
+		it('offers the settings of all windows and the compact view, with no mark and no reset button', async () => {
 			await openDialog(LIBRARY_A);
 
 			assert.deepEqual(await switchLabels(), [
@@ -336,11 +374,7 @@ describe('the defaults of the module windows and the values of their own, in the
 				'Check all media when Streamline starts',
 				words.compactView
 			]);
-			assert.deepEqual(await buttonNames(), [
-				'Close',
-				'Make this the default',
-				'Use for all windows'
-			]);
+			assert.deepEqual(await buttonNames(), ['Close', 'Use as default', 'Cancel', 'Save']);
 			assert.equal(await present(ownMark()), false);
 			assert.equal(await compactSwitch(), false);
 			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
@@ -396,11 +430,72 @@ describe('the defaults of the module windows and the values of their own, in the
 						async () => !(await present(ownMark())) && !(await present(reset()))
 					);
 					assert.deepEqual(await measureDialog(), before);
-					await waitForWindowSettings('library-a', '{}');
 				} finally {
 					await resizeApp(NORMAL_WINDOW);
 				}
 			};
+
+		/** The database refuses the one setting that all windows of the Library share. */
+		const withRefusedSave = async (action: () => Promise<void>) => {
+			const database = new DatabaseSync(path.join(dataDir, 'streamline.db'));
+			try {
+				database.exec(
+					`CREATE TRIGGER refuse BEFORE INSERT ON settings
+					WHEN NEW.key = 'library.checkAllMediaAtStart'
+					BEGIN SELECT RAISE(ABORT, 'refused'); END`
+				);
+				await action();
+			} finally {
+				database.exec('DROP TRIGGER refuse');
+				database.close();
+			}
+		};
+
+		const scrollToButtons = async () => {
+			await app!.ui.executeScript<null>(
+				`document.querySelector(arguments[0]).scrollIntoView({ block: 'end' }); return null;`,
+				`${DIALOG} [data-scrolls-along]`
+			);
+			await dialogsArePlaced(app!.ui);
+		};
+
+		const movesNothingWhenAMessageComes = (windowSize: typeof NORMAL_WINDOW) => async () => {
+			await openDialog(LIBRARY_A);
+			await resizeApp(windowSize);
+			try {
+				await scrollToButtons();
+				const before = await measureDialog();
+				await useAsDefault(words.forNewWindows);
+				assert.deepEqual(await measureDialog(), before);
+
+				await press(`${DIALOG} label`, words.checkAllMedia);
+				await scrollToButtons();
+				await withRefusedSave(async () => {
+					await press(`${DIALOG} button`, words.save);
+					await waitUntil('the message', async () => (await app!.ui.text(SAVE_FAILED)) !== '');
+				});
+				assert.equal(await app!.ui.text(USED_FOR), '');
+				assert.deepEqual(await measureDialog(), before);
+				assert.equal(
+					await app!.ui.executeScript<boolean>(
+						`const message = document.querySelector(arguments[0]);
+						return message.scrollHeight <= message.parentElement.clientHeight;`,
+						SAVE_FAILED
+					),
+					true,
+					'the whole message shows'
+				);
+			} finally {
+				await resizeApp(NORMAL_WINDOW);
+			}
+		};
+
+		for (const [size, windowSize] of WINDOW_SIZES) {
+			it(
+				`moves nothing when it says what was made the default, or that a save failed, and ${size}`,
+				movesNothingWhenAMessageComes(windowSize)
+			);
+		}
 
 		for (const [size, windowSize] of WINDOW_SIZES) {
 			it(
@@ -409,15 +504,84 @@ describe('the defaults of the module windows and the values of their own, in the
 			);
 		}
 
+		it('changes nothing in the window before "Save", and never with "Cancel" or Escape', async () => {
+			for (const close of [() => press(`${DIALOG} button`, 'Cancel'), closeDialog]) {
+				await openDialog(LIBRARY_A);
+				await pressCompactView();
+				await waitUntil('the mark', () => present(ownMark()));
+
+				await nothingIsSaved({ 'library-a': '{}', 'library-b': '{}' });
+				assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
+				await close();
+				await dialogIsGone();
+				await nothingIsSaved({ 'library-a': '{}', 'library-b': '{}' });
+				assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
+			}
+		});
+
+		for (const [size, windowSize] of WINDOW_SIZES) {
+			it(`has a menu on "Use as default" that works with the keyboard, and ${size}`, async () => {
+				await openDialog(LIBRARY_A);
+				await resizeApp(windowSize);
+				try {
+					const inFocus = () =>
+						app!.ui.executeScript<string>(`return document.activeElement.textContent.trim();`);
+					await app!.ui.executeScript<null>(
+						`document.querySelector(arguments[0]).focus(); return null;`,
+						`${DIALOG} [aria-haspopup="menu"]`
+					);
+
+					await app!.ui.press(KEYS.enter);
+
+					await waitUntil('the menu', () => present(MENU));
+					await dialogsArePlaced(app!.ui);
+					assert.equal(await inFocus(), ENGLISH.forNewWindows);
+					assert.deepEqual(
+						await app!.ui.executeScript<object>(
+							`const menu = document.querySelector(arguments[0]).getBoundingClientRect();
+							const button = document.querySelector(arguments[1]).getBoundingClientRect();
+							return {
+								isInTheApp: menu.left >= 0 && menu.top >= 0 && menu.right <= innerWidth && menu.bottom <= innerHeight,
+								coversTheButton: menu.top < button.bottom && menu.bottom > button.top
+							};`,
+							MENU,
+							`${DIALOG} [aria-haspopup="menu"]`
+						),
+						{ isInTheApp: true, coversTheButton: false }
+					);
+					await app!.ui.press(KEYS.escape);
+					await waitUntil('the menu to close', async () => !(await present(MENU)));
+					assert.equal(await present(DIALOG), true, 'Escape closes the menu alone');
+					assert.equal(await inFocus(), ENGLISH.useAsDefault);
+
+					await app!.ui.press(KEYS.enter);
+					await waitUntil('the menu', () => present(MENU));
+					await app!.ui.press(KEYS.down);
+					await app!.ui.press(KEYS.enter);
+					await waitUntil(
+						'the line',
+						async () => (await app!.ui.text(USED_FOR)) === ENGLISH.usedForTwo
+					);
+					assert.equal(await inFocus(), ENGLISH.useAsDefault);
+				} finally {
+					await resizeApp(NORMAL_WINDOW);
+				}
+			});
+		}
+
 		it('gives a window its own value, leaves it alone when a new default is made, and has it follow the default again after "Reset"', async () => {
 			await openDialog(LIBRARY_A);
 			await pressCompactView();
+			await saveDialog();
 			await waitForRowHeight(LIBRARY_A, COMPACT_ROW);
 			assert.equal(await rowHeightIn(LIBRARY_B), NORMAL_ROW);
 			await waitForWindowSettings('library-a', '{"compactView":true}');
+			await openDialog(LIBRARY_A);
 			await pressCompactView();
+			await saveDialog();
 			await waitForRowHeight(LIBRARY_A, NORMAL_ROW);
 			await waitForWindowSettings('library-a', '{"compactView":false}');
+			await openDialog(LIBRARY_A);
 			assert.equal(
 				await present(ownMark()),
 				true,
@@ -427,9 +591,10 @@ describe('the defaults of the module windows and the values of their own, in the
 
 			await openDialog(LIBRARY_B);
 			await pressCompactView();
-			await waitForRowHeight(LIBRARY_B, COMPACT_ROW);
-			await press(`${DIALOG} button`, 'Make this the default');
+			assert.equal(await rowHeightIn(LIBRARY_B), NORMAL_ROW);
+			await useAsDefault(words.forNewWindows, 'Used for 1 window');
 			await waitForCompactDefault(true);
+			await waitForRowHeight(LIBRARY_B, COMPACT_ROW);
 			await waitUntil('the mark of the window to go', async () => !(await present(ownMark())));
 			assert.equal(await compactSwitch(), true, 'the window follows the default it made');
 			await closeDialog();
@@ -444,38 +609,63 @@ describe('the defaults of the module windows and the values of their own, in the
 			await openDialog(LIBRARY_A);
 			assert.equal(await present(ownMark()), true);
 			await press(reset());
-			await waitForRowHeight(LIBRARY_A, COMPACT_ROW);
-			assert.equal(await compactSwitch(), true);
+			await waitUntil('the value of the default', compactSwitch);
 			assert.equal(await present(ownMark()), false);
+			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW, 'the reset waits for "Save"');
+			await saveDialog();
+			await waitForRowHeight(LIBRARY_A, COMPACT_ROW);
 			await waitForWindowSettings('library-a', '{}');
 			assert.equal(await compactDefault(), true);
 			assert.equal((await defaults())['streamline.encoders'], ENCODERS_DEFAULTS);
 		});
 
-		it('sets every window to the value of this one with "Use for all windows"', async () => {
+		it('keeps what was changed while another window makes a new default', async () => {
+			const inB = dialogsOf('library-b');
 			await openDialog(LIBRARY_A);
 			await pressCompactView();
-			await waitForRowHeight(LIBRARY_A, NORMAL_ROW);
-			await closeDialog();
-			await openDialog(LIBRARY_B);
-			await pressCompactView();
-			await waitForRowHeight(LIBRARY_B, NORMAL_ROW);
+			assert.equal(await compactSwitch(), false);
 
-			await press(`${DIALOG} button`, 'Use for all windows');
+			await press(`${LIBRARY_B} button[title="Settings"]`);
+			await waitUntil('the other dialog', () => present(inB));
+			await dialogsArePlaced(app!.ui);
+			for (const compact of [false, true]) {
+				await press(`${inB} label`, words.compactView);
+				await press(`${inB} button`, words.useAsDefault);
+				await waitUntil('the menu', () => present(MENU));
+				await press(`${MENU} [role="menuitem"]`, words.forNewWindows);
+				await waitForCompactDefault(compact);
+				await waitForRowHeight(LIBRARY_A, compact ? COMPACT_ROW : NORMAL_ROW);
+				assert.equal(await compactSwitch(), false);
+			}
+			await press(`${inB} button`, 'Cancel');
+			await waitUntil('that dialog to close', async () => !(await present(inB)));
+
+			await saveDialog();
+			await waitForWindowSettings('library-a', '{"compactView":false}');
+			await waitForRowHeight(LIBRARY_A, NORMAL_ROW);
+		});
+
+		it('sets every window to the value of this one with "For new and all open windows"', async () => {
+			await openDialog(LIBRARY_B);
+			assert.equal(await compactSwitch(), true);
+			await pressCompactView();
+
+			await useAsDefault(words.forAllWindows);
 
 			await waitForCompactDefault(false);
 			await waitForWindowSettings('library-a', '{}');
 			await waitForWindowSettings('library-b', '{}');
-			assert.equal(await rowHeightIn(LIBRARY_A), NORMAL_ROW);
-			assert.equal(await rowHeightIn(LIBRARY_B), NORMAL_ROW);
+			await waitForRowHeight(LIBRARY_A, NORMAL_ROW);
+			await waitForRowHeight(LIBRARY_B, NORMAL_ROW);
+			assert.equal(await present(DIALOG), true, 'the dialog stays open');
 		});
 
 		it('keeps the own value of a window and the default of the Library after a restart, and the other window follows that default', async () => {
 			await openDialog(LIBRARY_A);
 			await pressCompactView();
+			await saveDialog();
 			await waitForRowHeight(LIBRARY_A, COMPACT_ROW);
 			await waitForWindowSettings('library-a', '{"compactView":true}');
-			await closeDialog();
 
 			await sleep(LAYOUT_SAVED_MS);
 			await app!.stop({ keepData: true });
@@ -525,6 +715,10 @@ describe('the defaults of the module windows and the values of their own, in the
 			});
 
 			for (const [size, windowSize] of WINDOW_SIZES) {
+				it(
+					`moves nothing when it says what was made the default, or that a save failed, and ${size}`,
+					movesNothingWhenAMessageComes(windowSize)
+				);
 				it(
 					`moves nothing when the mark and the reset button of the own value come and go, and ${size}`,
 					movesNothingWhenTheOwnValueComesAndGoes(windowSize)

@@ -170,7 +170,7 @@ let settings: Settings = settings::read().expect("the struct has what the manife
 
 The values always fit the manifest. A setting that the user didn't touch has its `default`. In a window you get the value of that window, unless all windows share the setting.
 
-When the user changes a setting, the app calls `settings_changed` of your module. Read them again there:
+When the user saves the settings, the app calls `settings_changed` of your module. Read them again there:
 
 ```rust
 fn settings_changed(&mut self) {

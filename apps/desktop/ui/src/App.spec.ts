@@ -135,6 +135,11 @@ const deckLayout = {
 
 /** The names have Unicode isolates around them. */
 const settingsOf = (name: string) => `Settings of \u2068${name}\u2069`;
+/** In the settings dialog that is open, in either language. */
+async function saveSettings() {
+	await fireEvent.click(screen.getByRole('button', { name: /^(Save|Opslaan)$/ }));
+	await new Promise((resolve) => setTimeout(resolve, 0));
+}
 const REMOVE_JINGLES = 'Remove \u2068Jingles\u2069…';
 
 const listing = (modules: Record<string, Partial<ListedModule>>) => ({
@@ -709,13 +714,14 @@ describe('App', () => {
 			name: 'Ask before removing from a folder'
 		});
 		await vi.waitFor(() => expect(setting).not.toBeChecked());
-		expect(screen.queryByRole('button', { name: /Apply/ })).not.toBeInTheDocument();
 		await fireEvent.click(setting);
+		expect(settingsSet).not.toHaveBeenCalledWith('library.askBeforeRemovingFromFolder', true);
+		await saveSettings();
 
 		expect(settingsSet).toHaveBeenLastCalledWith('library.askBeforeRemovingFromFolder', true);
 	});
 
-	it('gives the library windows "Check all media when Streamline starts", off by default, and puts it back when it is not saved', async () => {
+	it('gives the library windows "Check all media when Streamline starts", off by default, and says so when it is not saved', async () => {
 		libraryPage.mockResolvedValue({ items: [], total: 0 });
 		settingsSet.mockRejectedValue({ kind: 'db', message: 'the disk is full' });
 		layoutActive.mockResolvedValue({
@@ -731,10 +737,11 @@ describe('App', () => {
 		});
 		expect(setting).not.toBeChecked();
 		await fireEvent.click(setting);
+		await saveSettings();
 
 		expect(settingsSet).toHaveBeenLastCalledWith('library.checkAllMediaAtStart', true);
-		await vi.waitFor(() => expect(setting).not.toBeChecked());
-		expect(await screen.findByText("Couldn't save the setting. Try again.")).toBeInTheDocument();
+		expect(await screen.findByText("Couldn't save the settings. Try again.")).toBeInTheDocument();
+		expect(setting).toBeChecked();
 	});
 
 	describe('"Compact view" of the library windows', () => {
@@ -804,8 +811,9 @@ describe('App', () => {
 			const setting = await openSettings('Library');
 
 			await fireEvent.click(setting);
+			expect(rowOf('Library')).toHaveStyle({ height: '44px' });
+			await saveSettings();
 
-			await vi.waitFor(() => expect(setting).toBeChecked());
 			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('deck-a', {
 				settingsJson: JSON.stringify({ compactView: true })
 			});
@@ -907,12 +915,15 @@ describe('App', () => {
 			await fireEvent.input(field(), { target: { value } });
 			await fireEvent.change(field());
 		}
-		const applyButtons = () => screen.queryAllByRole('button', { name: /default|all windows/ });
+		const defaultButton = () => screen.queryByRole('button', { name: 'Use as default' });
+		const openFromDialog = async (name: string) => {
+			await fireEvent.click(screen.getByRole('button', { name: settingsOf(name) }));
+			return screen.findByRole('dialog', { name: 'Settings' });
+		};
 		const openFromList = async (name: string) => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Plugins…' }));
-			await fireEvent.click(screen.getByRole('button', { name: settingsOf(name) }));
-			return screen.findByRole('dialog', { name: 'Settings' });
+			return openFromDialog(name);
 		};
 
 		afterEach(() => overwriteGetLocale(() => 'en'));
@@ -929,20 +940,22 @@ describe('App', () => {
 			const input = within(dialog).getByRole('textbox', { name: 'Een getal' });
 			await fireEvent.input(input, { target: { value: '25' } });
 			await fireEvent.change(input);
+			await saveSettings();
 			expect(layoutUpdateInstance).toHaveBeenCalledWith('notes-a', {
 				settingsJson: '{"number":25}'
 			});
 		});
 
-		it('of a singleton are the same in each window, without the buttons for a window of its own', async () => {
+		it('of a singleton are the same in each window, without "Use as default"', async () => {
 			await openWith({ [NOTES]: form({}, true) });
 			await openSettings('A');
-			expect(applyButtons()).toEqual([]);
+			expect(defaultButton()).not.toBeInTheDocument();
 
 			await enter('25');
+			expect(windowDefaultsMerge).not.toHaveBeenCalled();
+			await saveSettings();
 
 			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(NOTES, '{"number":25}');
-			await fireEvent.keyDown(window, { key: 'Escape' });
 			await openSettings('B');
 			expect(field()).toHaveValue('25');
 		});
@@ -959,18 +972,21 @@ describe('App', () => {
 			expect(dialog).not.toHaveAttribute('inert');
 			expect(dialog).toHaveTextContent('Logger');
 			expect(dialog.closest('[data-modal]')).not.toBeNull();
-			expect(applyButtons()).toEqual([]);
+			expect(defaultButton()).not.toBeInTheDocument();
 			await enter('25');
-			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, '{"number":25}');
-			await vi.waitFor(() => expect(field()).toHaveValue('25'));
+			expect(windowDefaultsMerge).not.toHaveBeenCalled();
+			await saveSettings();
 
-			await fireEvent.keyDown(window, { key: 'Escape' });
-			expect(screen.getAllByRole('dialog')).toEqual([list]);
+			expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, '{"number":25}');
+			await vi.waitFor(() => expect(screen.getAllByRole('dialog')).toEqual([list]));
 			expect(list).not.toHaveAttribute('inert');
 			expect(within(list).getByRole('button', { name: settingsOf('Logger') })).toHaveFocus();
 			expect(
 				within(list).queryByRole('button', { name: settingsOf('Notes') })
 			).not.toBeInTheDocument();
+
+			await openFromDialog('Logger');
+			expect(field()).toHaveValue('25');
 		});
 
 		it('go when it is turned off, and stay closed when it is back', async () => {
@@ -1015,10 +1031,8 @@ describe('App', () => {
 			['a window', false],
 			['one without a window', true]
 		])(
-			'are saved as the page of %s has them, also when the dialog closes before that',
+			'wait for Save as the page of %s has them, also what is still being typed there',
 			async (_which, isHeadless) => {
-				const answers: (() => void)[] = [];
-				const slowly = () => new Promise<null>((resolve) => answers.push(() => resolve(null)));
 				const moduleId = isHeadless ? LOGGER : NOTES;
 				const instanceId = isHeadless ? LOGGER : 'notes-a';
 				await openWith({ [moduleId]: form({ pageHeight: 120, isHeadless }, isHeadless) });
@@ -1035,33 +1049,41 @@ describe('App', () => {
 				if (isHeadless) await openFromList('Notes');
 				else await openSettings('A');
 				const page = await screen.findByTitle<HTMLIFrameElement>(`${moduleId}: Settings`);
-				// The places of the windows are saved by now.
-				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
-				for (let time = 0; time < 3; time++) command.mockImplementationOnce(slowly);
 				const { port1, port2 } = new MessageChannel();
-				const data = { moduleId, event: 'opened' };
-				const source = page.contentWindow;
-				window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
-				for (const value of [11, 12, 13]) {
+				const save = (value: number) =>
 					port1.postMessage(
 						JSON.stringify({ id: value, kind: 'saveSetting', key: 'number', value })
 					);
-				}
-				// The page sends it after what it saves, so by then all of that is here.
-				port1.postMessage(JSON.stringify({ id: 1, kind: 'escape' }));
+				const received: { kind: string }[] = [];
+				port1.onmessage = ({ data }) => {
+					received.push(data);
+					if (data.kind !== 'saving') return;
+					save(13);
+					port1.postMessage(JSON.stringify({ id: 1, kind: 'readyToSave' }));
+				};
+				const data = { moduleId, event: 'opened' };
+				const source = page.contentWindow;
+				window.dispatchEvent(new MessageEvent('message', { source, data, ports: [port2] }));
+				// The places of the windows are saved by now.
+				const command = isHeadless ? windowDefaultsMerge : layoutUpdateInstance;
+				command.mockClear();
+
+				save(11);
+				save(12);
+				await vi.waitFor(() => expect(received.at(-1)).toMatchObject({ values: { number: 12 } }));
+				expect(command).not.toHaveBeenCalled();
+				await saveSettings();
+
 				await vi.waitFor(() =>
 					expect(screen.queryByRole('dialog', { name: 'Settings' })).not.toBeInTheDocument()
 				);
-				expect(answers).toHaveLength(1);
-				for (let answered = 0; answered < 3; answered++) {
-					await vi.waitFor(() => expect(answers.length).toBeGreaterThan(answered));
-					answers[answered]();
-				}
-
 				const last = '{"number":13}';
-				if (isHeadless) expect(windowDefaultsMerge).toHaveBeenLastCalledWith(LOGGER, last);
-				else
-					expect(layoutUpdateInstance).toHaveBeenLastCalledWith('notes-a', { settingsJson: last });
+				if (isHeadless) expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(LOGGER, last);
+				else {
+					expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('notes-a', {
+						settingsJson: last
+					});
+				}
 				port1.close();
 			}
 		);

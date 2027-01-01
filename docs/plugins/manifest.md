@@ -111,7 +111,7 @@ In `implements` and in `requires`, two interfaces can't have the same name in WI
 
 ## Settings
 
-Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. A change is saved at once.
+Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. They are saved when the user presses Save, and Cancel drops what changed. Until then your window and your logic have the old values.
 
 The user opens the dialog with the gear in the title bar of your window. For a module without a window it is behind the gear in the list of plugins, under "Plugins…" in the Settings menu.
 
@@ -174,9 +174,9 @@ For a number, `minimum` and `maximum` are from -1000000000 to 1000000000 and `st
 
 A module has 50 settings at most.
 
-When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default.
+When an update of your module changes a setting, a value the user saved may no longer fit. The app then shows the default. What the user has changed in the dialog but not saved yet shows as a wrong entry when it no longer fits.
 
-The logic of your module reads the values with `list` of `streamline:host/settings`, and hears of a change when it exports `streamline:host/settings-listener`. The Rust SDK has [`settings::read`](./rust-sdk.md#settings) for it. The logic always gets values that fit the manifest.
+The logic of your module reads the values with `list` of `streamline:host/settings`, and hears of a save when it exports `streamline:host/settings-listener`. The Rust SDK has [`settings::read`](./rust-sdk.md#settings) for it. The logic always gets values that fit the manifest.
 
 ### Your own part of the dialog
 

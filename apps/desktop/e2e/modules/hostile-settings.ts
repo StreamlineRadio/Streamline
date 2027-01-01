@@ -75,7 +75,7 @@ export async function mount(_element: HTMLElement, { settings }: SettingsHostApi
 		Array.from({ length: SAVES }, (_, index) => settings.save('greed', index % 10))
 	);
 	const refused = saves.filter(({ status }) => status === 'rejected').length;
-	outcomes['a flood of saves'] = refused > SAVES / 2 ? 'mostly refused' : `${refused} refused`;
+	outcomes['a flood of saves'] = `${refused} refused`;
 	await takeTheDialog(settings);
 	await askForWhatAWindowHas();
 	setInterval(() => parent.postMessage({ outcomes }, '*'), 100);

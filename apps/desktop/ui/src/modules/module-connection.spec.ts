@@ -164,13 +164,14 @@ describe('ModuleConnection', () => {
 		});
 
 		beforeEach(async () => {
-			save.mockReset().mockResolvedValue(undefined);
+			save.mockReset();
 			setUnsaved.mockReset();
 			close.mockReset();
 			dialogPage = new Page({
 				settings: {
 					values: { fade: 3 },
 					save,
+					beforeSave: vi.fn(),
 					setUnsaved,
 					setMissing: vi.fn(),
 					focusPage: vi.fn(),
@@ -192,95 +193,64 @@ describe('ModuleConnection', () => {
 			expect(dialogPage.received[1]).toEqual({ kind: 'settingsChanged', values: { fade: 4 } });
 		});
 
-		it('saves one setting at a time, in order, and at most 16 wait', async () => {
-			const answers: (() => void)[] = [];
-			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
-
-			await dialogPage.sends(...Array.from({ length: 17 }, (_, id) => saveSetting(id, id)));
-
-			expect(save.mock.calls).toEqual([['fade', 0]]);
-			expect(dialogPage.about(16)).toEqual([{ kind: 'refused', id: 16, error: { kind: 'busy' } }]);
-			answers[0]();
-			await settled();
-			expect(dialogPage.about(0)).toEqual([{ kind: 'answered', id: 0, value: null }]);
-			expect(save.mock.calls).toEqual([
-				['fade', 0],
-				['fade', 1]
-			]);
-		});
-
-		it('still saves what waits when the dialog closes, once', async () => {
-			const answers: (() => void)[] = [];
-			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
-			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2), saveSetting(3, 3));
-			expect(save.mock.calls).toEqual([['fade', 1]]);
-
-			dialogPage.connection.close();
-			dialogPage.connection.close();
-
-			const all = [
-				['fade', 1],
-				['fade', 2],
-				['fade', 3]
-			];
-			expect(save.mock.calls).toEqual(all);
-			answers.forEach((answer) => answer());
-			await settled();
-			expect(save.mock.calls).toEqual(all);
-		});
-
-		it('leaves a save that fails after the dialog closed to the dialog', async () => {
-			save.mockRejectedValue(new Error('the disk is full'));
-			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
-
-			dialogPage.connection.close();
-			await settled();
-
-			expect(save).toHaveBeenCalledTimes(2);
-		});
-
-		it('still saves what waits when the page opens again, and 16 wait at most', async () => {
-			const answers: (() => void)[] = [];
-			save.mockImplementation(() => new Promise<void>((resolve) => answers.push(resolve)));
-			await dialogPage.sends(...Array.from({ length: 16 }, (_, id) => saveSetting(id, id)));
-
-			dialogPage.open();
-			await dialogPage.sends(saveSetting(50, 50));
-
-			expect(dialogPage.about(50)).toEqual([{ kind: 'refused', id: 50, error: { kind: 'busy' } }]);
-			answers[0]();
-			await settled();
-			expect(save.mock.calls).toEqual([
-				['fade', 0],
-				['fade', 1]
-			]);
-		});
-
-		it('refuses a save without an answer 5 seconds after the page of the app subscribed again', async () => {
-			vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout'] });
-			save.mockImplementationOnce(() => new Promise<void>(() => {}));
-			await dialogPage.sends(saveSetting(1, 1), saveSetting(2, 2));
-
-			dialogPage.storeConnectsAgain();
-			await vi.advanceTimersByTimeAsync(5000);
-			await settled();
-			vi.useRealTimers();
-
-			const error = { kind: 'failed', reason: expect.any(String) };
-			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error }]);
-			expect(dialogPage.about(2)).toEqual([{ kind: 'answered', id: 2, value: null }]);
-		});
-
-		it('says why a setting is not saved', async () => {
+		it('gives the dialog what the page saves, in order, and says why one is not taken', async () => {
 			const wrong = { kind: 'wrongPayload', problem: 'too much' };
-			save.mockRejectedValueOnce(wrong).mockRejectedValueOnce(new Error('the disk is full'));
+			save.mockImplementation((_key, value) => {
+				if (value === 500) throw wrong;
+			});
 
-			await dialogPage.sends(saveSetting(1, 500), saveSetting(2, 5));
+			await dialogPage.sends(saveSetting(1, 4), saveSetting(2, 500), saveSetting(3, 5));
 
-			expect(dialogPage.about(1)).toEqual([{ kind: 'refused', id: 1, error: wrong }]);
-			expect(dialogPage.about(2)).toEqual([
-				{ kind: 'refused', id: 2, error: { kind: 'failed', reason: 'the disk is full' } }
+			expect(save.mock.calls).toEqual([
+				['fade', 4],
+				['fade', 500],
+				['fade', 5]
 			]);
+			expect(dialogPage.received.slice(1)).toEqual([
+				{ kind: 'answered', id: 1, value: null },
+				{ kind: 'refused', id: 2, error: wrong },
+				{ kind: 'answered', id: 3, value: null }
+			]);
+		});
+
+		describe('before the dialog saves', () => {
+			afterEach(() => vi.useRealTimers());
+
+			const isDone = async (work: Promise<unknown>) => {
+				const pending = Symbol('pending');
+				return (await Promise.race([work, settled().then(() => pending)])) !== pending;
+			};
+
+			it('asks the page for what is still being typed, and waits for that', async () => {
+				const finished = dialogPage.connection.finish();
+				expect(await isDone(finished)).toBe(false);
+				expect(dialogPage.received.at(-1)).toEqual({ kind: 'saving' });
+
+				await dialogPage.sends(saveSetting(1, 4), { id: 2, kind: 'readyToSave' });
+
+				expect(await isDone(finished)).toBe(true);
+				expect(save).toHaveBeenCalledExactlyOnceWith('fade', 4);
+			});
+
+			it('waits a second at most, as the page can hang', async () => {
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				const onFinished = vi.fn();
+				void dialogPage.connection.finish().then(onFinished);
+
+				await vi.advanceTimersByTimeAsync(999);
+				expect(onFinished).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(onFinished).toHaveBeenCalledOnce();
+			});
+
+			it('waits for no page that is gone, also when it goes meanwhile', async () => {
+				const finished = dialogPage.connection.finish();
+
+				dialogPage.connection.close();
+
+				expect(await isDone(finished)).toBe(true);
+				expect(await isDone(dialogPage.connection.finish())).toBe(true);
+			});
 		});
 
 		it('has commands and state, and refuses what is for a window', async () => {
@@ -311,10 +281,11 @@ describe('ModuleConnection', () => {
 				saveSetting(1, 5),
 				{ id: 2, kind: 'setUnsaved', unsaved: true },
 				{ id: 3, kind: 'escape' },
-				{ id: 4, kind: 'closeDialog' }
+				{ id: 4, kind: 'closeDialog' },
+				{ id: 5, kind: 'readyToSave' }
 			);
 
-			for (const id of [1, 2, 3, 4]) {
+			for (const id of [1, 2, 3, 4, 5]) {
 				expect(page.about(id)).toEqual([{ kind: 'refused', id, error: { kind: 'unsupported' } }]);
 			}
 			expect(save).not.toHaveBeenCalled();

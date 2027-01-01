@@ -3,7 +3,10 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
 
-function renderMenu(items: MenuItem[], position = { x: 40, y: 60 }) {
+function renderMenu(
+	items: MenuItem[],
+	position: { x: number; y: number; yAbove?: number } = { x: 40, y: 60 }
+) {
 	const onClose = vi.fn();
 	const rendered = render(ContextMenu, { items, label: 'Song menu', onClose, ...position });
 	return { ...rendered, onClose };
@@ -250,25 +253,34 @@ describe('ContextMenu', () => {
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 
-	it('keeps inside the window when it opens near the right or bottom edge', () => {
-		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
-			width: 200,
-			height: 100,
-			top: 0,
-			left: 0,
-			right: 200,
-			bottom: 100,
-			x: 0,
-			y: 0,
-			toJSON: () => ({})
+	describe('near an edge of the window', () => {
+		beforeEach(() => {
+			vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+				new DOMRect(0, 0, 200, 100)
+			);
+			vi.stubGlobal('innerWidth', 300);
+			vi.stubGlobal('innerHeight', 200);
 		});
-		vi.stubGlobal('innerWidth', 300);
-		vi.stubGlobal('innerHeight', 200);
 
-		renderMenu([{ label: 'One' }], { x: 250, y: 190 });
+		afterEach(() => vi.unstubAllGlobals());
 
-		expect(menu()).toHaveStyle({ left: '96px', top: '96px' });
-		vi.unstubAllGlobals();
+		it('keeps inside the window', () => {
+			renderMenu([{ label: 'One' }], { x: 250, y: 190 });
+
+			expect(menu()).toHaveStyle({ left: '96px', top: '96px' });
+		});
+
+		it('opens above the button it is of, which it never covers', () => {
+			renderMenu([{ label: 'One' }], { x: 10, y: 180, yAbove: 150 });
+
+			expect(menu()).toHaveStyle({ left: '10px', top: '50px' });
+		});
+
+		it('opens below that button when there is room', () => {
+			renderMenu([{ label: 'One' }], { x: 10, y: 60, yAbove: 30 });
+
+			expect(menu()).toHaveStyle({ top: '60px' });
+		});
 	});
 
 	describe('with a submenu', () => {

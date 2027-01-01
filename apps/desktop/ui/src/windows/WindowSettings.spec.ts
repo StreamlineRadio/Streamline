@@ -3,36 +3,39 @@ import { createRawSnippet } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import WindowSettings from './WindowSettings.svelte';
-import type { PageSettings, SettingValue, ShownSetting } from './window-settings';
+import type { PageSettings, SettingChanges, ShownSetting } from './window-settings';
 
 const settings = [
-	{ key: 'askBeforeRemoving', label: 'Ask before removing', value: true, own: false },
-	{ key: 'showTips', label: 'Show tips', value: false, own: false }
+	{
+		key: 'askBeforeRemoving',
+		label: 'Ask before removing',
+		value: true,
+		own: false,
+		fallback: true
+	},
+	{ key: 'showTips', label: 'Show tips', value: false, own: false, fallback: false }
 ] satisfies ShownSetting[];
 const sharedSetting: ShownSetting = {
 	shared: 'app',
 	key: 'ui.snapWindows',
 	label: 'Snap windows',
 	value: true,
-	own: false
+	own: false,
+	fallback: true
 };
 const withOwn = (...keys: string[]) =>
 	settings.map((setting) => ({ ...setting, own: keys.includes(setting.key) }));
 
-const onchange = vi.fn<(key: string, value: SettingValue) => Promise<void>>();
-const onreset = vi.fn<(key: string) => Promise<void>>();
-const onmakedefault = vi.fn<() => Promise<void>>();
-const onuseforall = vi.fn<() => Promise<void>>();
+const onsave = vi.fn<(changes: SettingChanges) => Promise<void>>();
+const onmakedefault = vi.fn<(everyWindow: boolean) => Promise<number>>();
 const onclose = vi.fn();
 
 function open(overrides: Partial<Parameters<typeof WindowSettings>[1]> = {}) {
 	return render(WindowSettings, {
 		windowTitle: 'Library: A',
 		settings,
-		onchange,
-		onreset,
+		onsave,
 		onmakedefault,
-		onuseforall,
 		onclose,
 		...overrides
 	});
@@ -48,22 +51,42 @@ const marksIn = (row: HTMLElement) =>
 	within(row).queryAllByRole('img', { name: 'This window has its own value' });
 const resetIn = (row: HTMLElement) =>
 	within(row).queryByRole('button', { name: /^Reset to default/ });
-const saveFailure = () => screen.getByRole('alert');
+const button = (name: string) => screen.getByRole('button', { name });
+/** In the actions of the dialog. Each field has an alert of its own. */
+const saveFailure = () =>
+	screen.getAllByRole('alert').find((alert) => alert.closest('[data-slot="message"]'))!;
 const saveFailureText = () => (saveFailure().textContent ?? '').trim();
+const usedFor = () => screen.getByRole('status').textContent?.trim();
+const FAILED = "Couldn't save the settings. Try again.";
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const save = async () => {
+	await fireEvent.click(screen.getByRole('button', { name: /^(Save|Opslaan)$/ }));
+	await settled();
+};
+const FOR_NEW = 'For new windows';
+const FOR_ALL = 'For new and all open windows';
+/** With the pointer, so the button loses the focus to the menu, and the menu to what comes next. */
+const useAsDefault = async (choice: string) => {
+	await fireEvent.click(button('Use as default'));
+	await fireEvent.click(screen.getByRole('menuitem', { name: choice }));
+	await settled();
+};
+const noIpc = () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	return new Error('no IPC');
+};
+
+beforeEach(() => {
+	onsave.mockReset();
+	onsave.mockResolvedValue(undefined);
+	onmakedefault.mockReset();
+	onmakedefault.mockResolvedValue(1);
+	onclose.mockReset();
+});
+afterEach(() => vi.restoreAllMocks());
 
 describe('WindowSettings', () => {
-	beforeEach(() => {
-		onchange.mockReset();
-		onchange.mockResolvedValue(undefined);
-		onreset.mockReset();
-		onreset.mockResolvedValue(undefined);
-		onmakedefault.mockReset();
-		onmakedefault.mockResolvedValue(undefined);
-		onuseforall.mockReset();
-		onuseforall.mockResolvedValue(undefined);
-		onclose.mockReset();
-	});
-
 	describe('showing the settings', () => {
 		it('is a dialog titled Settings, with the title of the window above it', () => {
 			open();
@@ -94,89 +117,229 @@ describe('WindowSettings', () => {
 		});
 	});
 
-	describe('closing', () => {
-		it('closes with the close button', async () => {
+	describe('closing without a save', () => {
+		it.each([
+			['the close button', () => fireEvent.click(button('Close'))],
+			['Cancel', () => fireEvent.click(button('Cancel'))],
+			['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })]
+		])('drops with %s what was changed, without a question', async (_how, close) => {
+			open({ settings: withOwn('askBeforeRemoving') });
+			await fireEvent.click(switchOf('Show tips'));
+			await fireEvent.click(button('Reset to default: Ask before removing'));
+
+			await close();
+			await settled();
+
+			expect(onclose).toHaveBeenCalledOnce();
+			expect(onsave).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('Save', () => {
+		it('has Cancel before it, and is the last button of the dialog', () => {
 			open();
 
-			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+			expect(
+				screen
+					.getAllByRole('button')
+					.map((each) => each.getAttribute('title') ?? each.textContent?.trim())
+			).toEqual(['Close', 'Use as default', 'Cancel', 'Save']);
+		});
 
+		it('saves nothing before it is pressed', async () => {
+			open();
+
+			await fireEvent.click(switchOf('Show tips'));
+			await settled();
+
+			expect(switchOf('Show tips')).toBeChecked();
+			expect(onsave).not.toHaveBeenCalled();
+			expect(onclose).not.toHaveBeenCalled();
+		});
+
+		it('saves everything that was changed in one go, and closes the dialog', async () => {
+			open({ settings: withOwn('askBeforeRemoving') });
+			await fireEvent.click(switchOf('Show tips'));
+			await fireEvent.click(button('Reset to default: Ask before removing'));
+
+			await save();
+
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({
+				showTips: true,
+				askBeforeRemoving: undefined
+			});
 			expect(onclose).toHaveBeenCalledOnce();
 		});
 
-		it('closes with Escape', async () => {
+		it('only closes the dialog when nothing is changed, or all of it was changed back', async () => {
 			open();
+			await fireEvent.click(switchOf('Show tips'));
+			await fireEvent.click(switchOf('Show tips'));
 
+			await save();
+
+			expect(onsave).not.toHaveBeenCalled();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('leaves the dialog open with what was changed when the save fails, says so, and can save again', async () => {
+			onsave.mockRejectedValueOnce(noIpc());
+			open();
+			await fireEvent.click(switchOf('Show tips'));
+
+			await save();
+
+			expect(onclose).not.toHaveBeenCalled();
+			expect(switchOf('Show tips')).toBeChecked();
+			expect(saveFailure()).toHaveTextContent(FAILED);
+			expect(saveFailure()).toHaveClass('select-text');
+
+			await save();
+
+			expect(saveFailureText()).toBe('');
+			expect(onsave.mock.calls).toEqual([[{ showTips: true }], [{ showTips: true }]]);
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('does not save twice or close while a save is under way, which nobody can undo', async () => {
+			let finish = () => {};
+			onsave.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+			open();
+			await fireEvent.click(switchOf('Show tips'));
+
+			await save();
+			await save();
+			await fireEvent.click(button('Cancel'));
 			await fireEvent.keyDown(window, { key: 'Escape' });
+			await useAsDefault(FOR_ALL);
 
+			expect(onsave).toHaveBeenCalledOnce();
+			expect(onmakedefault).not.toHaveBeenCalled();
+			expect(onclose).not.toHaveBeenCalled();
+			expect(button('Save')).toHaveAttribute('aria-disabled', 'true');
+			expect(button('Cancel')).toHaveAttribute('aria-disabled', 'true');
+
+			finish();
+			await settled();
 			expect(onclose).toHaveBeenCalledOnce();
 		});
 	});
 
-	describe('changing a setting', () => {
-		it('reports the setting and its new value', async () => {
-			open();
-
-			await fireEvent.click(switchOf('Show tips'));
-
-			expect(onchange).toHaveBeenCalledExactlyOnceWith('showTips', true);
-		});
-
-		it('says nothing while the save works', async () => {
-			open();
-
-			await fireEvent.click(switchOf('Show tips'));
-
-			expect(saveFailureText()).toBe('');
-		});
-
-		it('puts the switch back and says the setting could not be saved when the save fails', async () => {
-			onchange.mockRejectedValue(new Error('no IPC'));
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
-			open();
-
-			await fireEvent.click(switchOf('Show tips'));
-
-			await waitFor(() => expect(switchOf('Show tips')).not.toBeChecked());
-			expect(saveFailure()).toHaveTextContent("Couldn't save the setting. Try again.");
-			expect(saveFailure()).toHaveClass('select-text');
-		});
-
-		it('shows what the window says after two saves in a row fail, not what the setting was at a click', async () => {
-			const failures: Array<(error: Error) => void> = [];
-			onchange.mockImplementation(
-				() => new Promise<void>((_resolve, reject) => failures.push(reject))
+	describe('what the user changes while a save is under way', () => {
+		/** The disk is slow. Gives what ends each save. */
+		const slowSaves = () => {
+			const saves: { finish: () => void; fail: (reason: Error) => void }[] = [];
+			onsave.mockImplementation(
+				() => new Promise((finish, fail) => saves.push({ finish: () => finish(), fail }))
 			);
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
-			const showTips = (value: boolean) => ({ settings: [settings[0], { ...settings[1], value }] });
-			const { rerender } = open();
-
-			await fireEvent.click(switchOf('Show tips'));
-			await rerender(showTips(true));
-			await fireEvent.click(switchOf('Show tips'));
-			await rerender(showTips(false));
-			failures[0](new Error('no IPC'));
-			failures[1](new Error('no IPC'));
-			await new Promise((resolve) => setTimeout(resolve, 0));
-
-			expect(switchOf('Show tips')).not.toBeChecked();
-			expect(saveFailureText()).not.toBe('');
+			return saves;
+		};
+		const own = (setting: (typeof settings)[number], value: boolean) => ({
+			...setting,
+			value,
+			own: true
 		});
 
-		it('takes the message away again after a save that works', async () => {
-			onchange.mockRejectedValueOnce(new Error('no IPC'));
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
-			open();
+		it('keeps the dialog open with that change, for the next Save', async () => {
+			const saves = slowSaves();
+			const { rerender } = open();
 			await fireEvent.click(switchOf('Show tips'));
-			await waitFor(() => expect(saveFailureText()).not.toBe(''));
+			await save();
+
+			await fireEvent.click(switchOf('Ask before removing'));
+			await rerender({ settings: [settings[0], own(settings[1], true)] });
+			saves[0].finish();
+			await settled();
+
+			expect(onclose).not.toHaveBeenCalled();
+			expect(switchOf('Ask before removing')).not.toBeChecked();
+			await save();
+			expect(onsave).toHaveBeenLastCalledWith({ askBeforeRemoving: false });
+			saves[1].finish();
+			await settled();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('keeps it open when that is the same switch again, back to what it was', async () => {
+			const saves = slowSaves();
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
 
 			await fireEvent.click(switchOf('Show tips'));
+			saves[0].finish();
+			await rerender({ settings: [settings[0], own(settings[1], true)] });
+			await settled();
 
-			await waitFor(() => expect(saveFailureText()).toBe(''));
+			expect(onclose).not.toHaveBeenCalled();
+			expect(switchOf('Show tips')).not.toBeChecked();
+			await save();
+			expect(onsave).toHaveBeenLastCalledWith({ showTips: false });
+		});
+
+		it('closes when a switch is back to what is being saved, and keeps that when the save fails', async () => {
+			noIpc();
+			const saves = slowSaves();
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+			const flipTwice = async () => {
+				await rerender({ settings: [settings[0], own(settings[1], true)] });
+				await fireEvent.click(switchOf('Show tips'));
+				await fireEvent.click(switchOf('Show tips'));
+			};
+
+			await flipTwice();
+			await rerender({ settings });
+			saves[0].fail(new Error('disk full'));
+			await settled();
+			expect(saveFailureText()).toBe(FAILED);
 			expect(switchOf('Show tips')).toBeChecked();
+
+			await save();
+			await flipTwice();
+			saves[1].finish();
+			await settled();
+			expect(onsave.mock.calls).toEqual([[{ showTips: true }], [{ showTips: true }]]);
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+	});
+
+	describe('a default that changes while the dialog is open', () => {
+		const withDefault = (askBeforeRemoving: boolean, showTips: boolean) => ({
+			settings: [
+				{ ...settings[0], value: askBeforeRemoving, fallback: askBeforeRemoving },
+				{ ...settings[1], value: showTips, fallback: showTips }
+			]
+		});
+
+		it('leaves what the user changed, and shows in the other settings', async () => {
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+
+			await rerender(withDefault(false, false));
+			expect(switchOf('Show tips')).toBeChecked();
+			expect(switchOf('Ask before removing')).not.toBeChecked();
+
+			await save();
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ showTips: true });
+		});
+
+		it('keeps what the user changed as the own value, also when the default is the same by then', async () => {
+			const { rerender } = open();
+			await fireEvent.click(switchOf('Show tips'));
+
+			await rerender(withDefault(true, true));
+			await save();
+
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ showTips: true });
 		});
 	});
 
 	describe('the value of a window of its own', () => {
+		const resetShowTips = () =>
+			fireEvent.click(screen.getByRole('button', { name: 'Reset to default: Show tips' }));
+
 		it('shows no mark and no reset button for a setting that follows the default', () => {
 			open();
 
@@ -206,86 +369,170 @@ describe('WindowSettings', () => {
 			).toBeInTheDocument();
 		});
 
-		it('reports the setting when its reset button is clicked', async () => {
-			open({ settings: withOwn('showTips') });
+		it('shows them for a change too, as it will be after Save, and the reset button undoes it', async () => {
+			open();
+			await fireEvent.click(switchOf('Show tips'));
+			expect(marksIn(rowOf('Show tips'))).toHaveLength(1);
 
-			await fireEvent.click(screen.getByRole('button', { name: 'Reset to default: Show tips' }));
+			await resetShowTips();
 
-			expect(onreset).toHaveBeenCalledExactlyOnceWith('showTips');
-			expect(onchange).not.toHaveBeenCalled();
+			expect(switchOf('Show tips')).not.toBeChecked();
+			expect(marksIn(rowOf('Show tips'))).toHaveLength(0);
+			await save();
+			expect(onsave).not.toHaveBeenCalled();
+		});
+
+		it('goes back to the default with the reset button, which waits for Save', async () => {
+			open({
+				settings: [settings[0], { ...settings[1], value: true, own: true, fallback: false }]
+			});
+
+			await resetShowTips();
+
+			expect(switchOf('Show tips')).not.toBeChecked();
+			expect(onsave).not.toHaveBeenCalled();
+			await save();
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ showTips: undefined });
 		});
 
 		it('keeps the focus in the row after a reset, though the reset button goes', async () => {
-			const { rerender } = open({ settings: withOwn('showTips') });
-			const reset = screen.getByRole('button', { name: 'Reset to default: Show tips' });
-			reset.focus();
+			open({ settings: withOwn('showTips') });
+			screen.getByRole('button', { name: 'Reset to default: Show tips' }).focus();
 
-			await fireEvent.click(reset);
-			await rerender({ settings });
+			await resetShowTips();
 
 			expect(resetIn(rowOf('Show tips'))).not.toBeInTheDocument();
 			expect(switchOf('Show tips')).toHaveFocus();
 		});
-
-		it('says the setting could not be saved when a reset fails', async () => {
-			onreset.mockRejectedValue(new Error('no IPC'));
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
-			open({ settings: withOwn('showTips') });
-
-			await fireEvent.click(screen.getByRole('button', { name: 'Reset to default: Show tips' }));
-
-			await waitFor(() =>
-				expect(saveFailure()).toHaveTextContent("Couldn't save the setting. Try again.")
-			);
-		});
 	});
 
-	describe('making the values of this window the default', () => {
-		it('has two buttons, and no apply buttons', () => {
+	describe('using the values of this window as the default', () => {
+		const opener = () => button('Use as default');
+
+		it('is one button with a menu, which the keyboard opens and closes without closing the dialog', async () => {
 			open();
+			expect(opener()).toHaveAttribute('aria-haspopup', 'menu');
+			expect(opener()).toHaveAttribute('aria-expanded', 'false');
+			opener().focus();
 
-			expect(screen.getByRole('button', { name: 'Make this the default' })).toBeInTheDocument();
-			expect(screen.getByRole('button', { name: 'Use for all windows' })).toBeInTheDocument();
-			expect(screen.queryByRole('button', { name: /apply/i })).not.toBeInTheDocument();
+			await fireEvent.click(opener());
+
+			expect(opener()).toHaveAttribute('aria-expanded', 'true');
+			const menu = screen.getByRole('menu', { name: 'Use as default' });
+			const choices = within(menu).getAllByRole('menuitem');
+			expect(choices.map((choice) => choice.textContent?.trim())).toEqual([FOR_NEW, FOR_ALL]);
+			expect(choices[0]).toHaveFocus();
+			await fireEvent.keyDown(choices[0], { key: 'Escape' });
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(opener()).toHaveFocus();
+			expect(onclose).not.toHaveBeenCalled();
 		});
 
-		it('shows the two buttons also when the window has no value of its own, and with no other window', () => {
-			open({ settings });
+		it('gets the focus back from the menu, also after a press that gives it none', async () => {
+			open();
+			expect(switchOf('Ask before removing')).toHaveFocus();
 
-			expect(screen.getAllByRole('button', { name: /default|all windows/ })).toHaveLength(2);
+			await useAsDefault(FOR_NEW);
+
+			expect(opener()).toHaveFocus();
 		});
 
-		it('makes the default with the first button, and does not use it for all windows', async () => {
+		it('closes the menu with a second press on the button', async () => {
+			open();
+			const press = async () => {
+				await fireEvent.pointerDown(opener());
+				await fireEvent.click(opener());
+			};
+
+			await press();
+			expect(screen.getByRole('menu')).toBeInTheDocument();
+			await press();
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			await press();
+			expect(screen.getByRole('menu')).toBeInTheDocument();
+		});
+
+		it.each([
+			[FOR_NEW, false, 1, 'Used for 1 window'],
+			[FOR_ALL, true, 3, 'Used for 3 windows']
+		])(
+			'"%s" saves what was changed first, then makes it the default, and says for how many windows',
+			async (choice, everyWindow, windowCount, line) => {
+				const order: string[] = [];
+				onsave.mockImplementation(async () => void order.push('save'));
+				onmakedefault.mockImplementation(async () => {
+					order.push('default');
+					return windowCount;
+				});
+				open();
+				await fireEvent.click(switchOf('Show tips'));
+
+				await useAsDefault(choice);
+
+				expect(onsave).toHaveBeenCalledExactlyOnceWith({ showTips: true });
+				expect(onmakedefault).toHaveBeenCalledExactlyOnceWith(everyWindow);
+				expect(order).toEqual(['save', 'default']);
+				expect(usedFor()).toBe(line);
+				expect(onclose).not.toHaveBeenCalled();
+			}
+		);
+
+		it('does not save what the user changed there again, and keeps what came after it', async () => {
+			let finish = () => {};
+			onsave.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+			open();
+			await fireEvent.click(switchOf('Show tips'));
+			await useAsDefault(FOR_NEW);
+			await fireEvent.click(switchOf('Ask before removing'));
+			finish();
+			await settled();
+
+			await save();
+
+			expect(onsave.mock.calls).toEqual([[{ showTips: true }], [{ askBeforeRemoving: false }]]);
+		});
+
+		it('makes the default without a save when nothing is changed', async () => {
 			open({ settings: withOwn('showTips') });
 
-			await fireEvent.click(screen.getByRole('button', { name: 'Make this the default' }));
+			await useAsDefault(FOR_NEW);
 
+			expect(onsave).not.toHaveBeenCalled();
 			expect(onmakedefault).toHaveBeenCalledOnce();
-			expect(onuseforall).not.toHaveBeenCalled();
 		});
 
-		it('uses the values for all windows with the second button', async () => {
-			open({ settings: withOwn('showTips') });
+		it('takes the line away with the next change, as that is not the default yet', async () => {
+			open();
+			await useAsDefault(FOR_ALL);
+			expect(usedFor()).not.toBe('');
 
-			await fireEvent.click(screen.getByRole('button', { name: 'Use for all windows' }));
+			await fireEvent.click(switchOf('Show tips'));
 
-			expect(onuseforall).toHaveBeenCalledOnce();
+			expect(usedFor()).toBe('');
+		});
+
+		it('is not made when the window can not be saved, and the dialog says so', async () => {
+			onsave.mockRejectedValue(noIpc());
+			open();
+			await fireEvent.click(switchOf('Show tips'));
+
+			await useAsDefault(FOR_ALL);
+
 			expect(onmakedefault).not.toHaveBeenCalled();
+			expect(saveFailureText()).toBe(FAILED);
+			expect(usedFor()).toBe('');
+			expect(switchOf('Show tips')).toBeChecked();
 		});
 
-		it.each(['Make this the default', 'Use for all windows'])(
-			'says the setting could not be saved when %s fails, and leaves the switches alone',
-			async (name) => {
-				onmakedefault.mockRejectedValue(new Error('no IPC'));
-				onuseforall.mockRejectedValue(new Error('no IPC'));
-				vi.spyOn(console, 'warn').mockImplementation(() => {});
+		it.each([FOR_NEW, FOR_ALL])(
+			'says it when "%s" can not be saved, and leaves the switches alone',
+			async (choice) => {
+				onmakedefault.mockRejectedValue(noIpc());
 				open();
 
-				await fireEvent.click(screen.getByRole('button', { name }));
+				await useAsDefault(choice);
 
-				await waitFor(() =>
-					expect(saveFailure()).toHaveTextContent("Couldn't save the setting. Try again.")
-				);
+				expect(saveFailureText()).toBe(FAILED);
 				expect(switchOf('Ask before removing')).toBeChecked();
 				expect(switchOf('Show tips')).not.toBeChecked();
 			}
@@ -293,15 +540,12 @@ describe('WindowSettings', () => {
 	});
 
 	describe('shared settings', () => {
-		it('shows no mark, no reset button and neither of the two buttons when every setting is shared', () => {
+		it('shows no mark, no reset button and no "Use as default" when every setting is shared', () => {
 			open({ settings: [sharedSetting] });
 
 			expect(marksIn(rowOf('Snap windows'))).toHaveLength(0);
 			expect(screen.queryByRole('button', { name: /^Reset to default/ })).not.toBeInTheDocument();
-			expect(
-				screen.queryByRole('button', { name: 'Make this the default' })
-			).not.toBeInTheDocument();
-			expect(screen.queryByRole('button', { name: 'Use for all windows' })).not.toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: 'Use as default' })).not.toBeInTheDocument();
 		});
 
 		it('keeps a shared setting out of the marks and the reset buttons next to settings of the window', () => {
@@ -310,15 +554,17 @@ describe('WindowSettings', () => {
 			expect(marksIn(rowOf('Snap windows'))).toHaveLength(0);
 			expect(resetIn(rowOf('Snap windows'))).not.toBeInTheDocument();
 			expect(resetIn(rowOf('Show tips'))).toBeInTheDocument();
-			expect(screen.getByRole('button', { name: 'Make this the default' })).toBeInTheDocument();
+			expect(button('Use as default')).toBeInTheDocument();
 		});
 
 		it('saves a shared setting like any other', async () => {
 			open({ settings: [sharedSetting] });
 
 			await fireEvent.click(switchOf('Snap windows'));
+			expect(onsave).not.toHaveBeenCalled();
+			await save();
 
-			expect(onchange).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ 'ui.snapWindows': false });
 		});
 	});
 
@@ -333,7 +579,8 @@ describe('WindowSettings', () => {
 				{ value: 'blue', label: 'Blue' }
 			],
 			onPage: true,
-			own: false
+			own: false,
+			fallback: 'red'
 		};
 		let onPage: PageSettings;
 		const content = createRawSnippet<[PageSettings]>((pageSettings) => ({
@@ -345,11 +592,8 @@ describe('WindowSettings', () => {
 		const page = { height: 160, content };
 		const frame = () => screen.getByTitle('page');
 		const pageArea = () => screen.getByRole('group', { name: 'Library: A' });
-		const question = () => screen.queryByRole('dialog', { name: 'Not everything is saved' });
-		const button = (name: string) => screen.getByRole('button', { name });
-		const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-		it('has the height that the module asked for, below the settings and above the message', () => {
+		it('has the height that the module asked for, below the settings and above the buttons', () => {
 			open({ page });
 
 			const place = pageArea();
@@ -359,7 +603,7 @@ describe('WindowSettings', () => {
 			const isBefore = (first: Element, second: Element) =>
 				Boolean(compareDocumentPosition.call(first, second) & Node.DOCUMENT_POSITION_FOLLOWING);
 			expect(isBefore(rowOf('Show tips'), frame())).toBe(true);
-			expect(isBefore(frame(), saveFailure())).toBe(true);
+			expect(isBefore(frame(), button('Save'))).toBe(true);
 		});
 
 		it('has every setting with its value now, and the dialog leaves out what the page shows', async () => {
@@ -376,14 +620,47 @@ describe('WindowSettings', () => {
 
 			expect(rowOf('Snap windows').children).toHaveLength(1);
 			expect(container.querySelector('ul')).not.toBeEmptyDOMElement();
-			expect(button('Make this the default')).toBeInTheDocument();
+			expect(button('Use as default')).toBeInTheDocument();
 		});
 
-		it('saves a setting for the page, and refuses what the setting does not take', async () => {
+		it('keeps what the page saves until Save, and the page reads it back', async () => {
 			open({ page, settings: [...settings, color] });
 
-			await onPage.save('color', 'blue');
-			expect(onchange).toHaveBeenCalledExactlyOnceWith('color', 'blue');
+			onPage.save('color', 'blue');
+			onPage.save('showTips', true);
+			await settled();
+
+			expect(onPage.values).toEqual({ askBeforeRemoving: true, showTips: true, color: 'blue' });
+			expect(switchOf('Show tips')).toBeChecked();
+			expect(onsave).not.toHaveBeenCalled();
+			await save();
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ color: 'blue', showTips: true });
+		});
+
+		it('leaves the line and the values as they are when the page saves what it shows', async () => {
+			open({ page, settings: [...settings, color] });
+			onPage.save('color', 'blue');
+			await useAsDefault(FOR_ALL);
+			const { values } = onPage;
+
+			onPage.save('color', onPage.values.color);
+
+			expect(onPage.values).toBe(values);
+			expect(usedFor()).not.toBe('');
+		});
+
+		it('drops what the page saved with Cancel', async () => {
+			open({ page, settings: [...settings, color] });
+			onPage.save('color', 'blue');
+
+			await fireEvent.click(button('Cancel'));
+
+			expect(onclose).toHaveBeenCalledOnce();
+			expect(onsave).not.toHaveBeenCalled();
+		});
+
+		it('refuses from the page what a setting does not take', async () => {
+			open({ page, settings: [...settings, color] });
 
 			for (const [key, value] of [
 				['color', 'green'],
@@ -391,81 +668,82 @@ describe('WindowSettings', () => {
 				['showTips', 'yes'],
 				['constructor', true]
 			] as const) {
-				await expect(onPage.save(key, value)).rejects.toMatchObject({ kind: 'wrongPayload' });
+				expect(() => onPage.save(key, value)).toThrow(
+					expect.objectContaining({ kind: 'wrongPayload' })
+				);
 			}
-			expect(onchange).toHaveBeenCalledOnce();
-		});
+			await save();
 
-		it('says in the dialog too that the setting of the page is not saved', async () => {
-			onchange.mockRejectedValue(new Error('no IPC'));
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
-			open({ page, settings: [...settings, color] });
-
-			await expect(onPage.save('color', 'blue')).rejects.toThrow('not saved');
-
-			await waitFor(() => expect(saveFailureText()).not.toBe(''));
+			expect(onsave).not.toHaveBeenCalled();
 		});
 
 		it.each([
 			['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })],
 			['Escape in the page', () => onPage.close()],
-			['the close button', () => fireEvent.click(button('Close'))]
+			['the close button', () => fireEvent.click(button('Close'))],
+			['Cancel', () => fireEvent.click(button('Cancel'))]
 		])(
-			'asks before it closes with %s while the page has something unsaved',
+			'closes with %s on something unsaved in the page, without a question',
 			async (_how, close) => {
 				open({ page });
 				onPage.setUnsaved(true);
 
 				await close();
 
-				expect(onclose).not.toHaveBeenCalled();
-				expect(question()).toHaveTextContent('Library: A');
-				await waitFor(() => expect(button('Keep editing')).toHaveFocus());
-
-				await fireEvent.click(button('Keep editing'));
-				expect(question()).not.toBeInTheDocument();
-				expect(onclose).not.toHaveBeenCalled();
-
-				await fireEvent.keyDown(window, { key: 'Escape' });
-				await fireEvent.click(button('Close anyway'));
 				expect(onclose).toHaveBeenCalledOnce();
+				expect(screen.getAllByRole('dialog')).toHaveLength(1);
 			}
 		);
 
-		it('keeps the dialog open with a second Escape, which answers the question', async () => {
-			open({ page });
-			onPage.setUnsaved(true);
-
-			await fireEvent.keyDown(window, { key: 'Escape' });
-			await fireEvent.keyDown(window, { key: 'Escape' });
-
-			expect(question()).not.toBeInTheDocument();
-			expect(onclose).not.toHaveBeenCalled();
-		});
-
-		it('closes at once when the page has saved everything', async () => {
-			open({ page });
-			onPage.setUnsaved(true);
-			onPage.setUnsaved(false);
-
-			await fireEvent.keyDown(window, { key: 'Escape' });
-
-			expect(onclose).toHaveBeenCalledOnce();
-		});
-
-		it.each(['Make this the default', 'Use for all windows'])(
+		it.each([
+			['Save', save],
+			[FOR_NEW, () => useAsDefault(FOR_NEW)],
+			[FOR_ALL, () => useAsDefault(FOR_ALL)]
+		])(
 			'goes to the page instead of "%s" while that has something unsaved',
-			async (name) => {
+			async (_name, press) => {
 				open({ page });
+				await fireEvent.click(switchOf('Show tips'));
 				onPage.setUnsaved(true);
 
-				await fireEvent.click(button(name));
+				await press();
 
+				expect(onsave).not.toHaveBeenCalled();
 				expect(onmakedefault).not.toHaveBeenCalled();
-				expect(onuseforall).not.toHaveBeenCalled();
+				expect(onclose).not.toHaveBeenCalled();
 				expect(frame()).toHaveFocus();
 			}
 		);
+
+		it('stays open when the page gets something unsaved while a save is under way', async () => {
+			let finish = () => {};
+			onsave.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+			open({ page });
+			await fireEvent.click(switchOf('Show tips'));
+			await save();
+
+			onPage.setUnsaved(true);
+			finish();
+			await settled();
+
+			expect(onclose).not.toHaveBeenCalled();
+			onPage.setUnsaved(false);
+			await save();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('hears what the page still has to tell before it saves', async () => {
+			open({ page, settings: [...settings, color] });
+			onPage.beforeSave(async () => {
+				await settled();
+				onPage.save('color', 'blue');
+			});
+
+			await save();
+			await settled();
+
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ color: 'blue' });
+		});
 
 		describe('and the keyboard', () => {
 			const shiftTab = { key: 'Tab', shiftKey: true };
@@ -476,15 +754,15 @@ describe('WindowSettings', () => {
 
 				await fireEvent.focus(afterPage());
 
-				expect(button('Make this the default')).toHaveFocus();
+				expect(button('Use as default')).toHaveFocus();
 			});
 
-			it('goes on to the start of the dialog when nothing comes after the page', async () => {
+			it('goes on to Cancel when every setting is shared', async () => {
 				open({ page, settings: [sharedSetting] });
 
 				await fireEvent.focus(afterPage());
 
-				expect(button('Close')).toHaveFocus();
+				expect(button('Cancel')).toHaveFocus();
 			});
 
 			// Only the browser can go back to the last control in the page, and it goes from the focus.
@@ -493,25 +771,16 @@ describe('WindowSettings', () => {
 				['in WebKitGTK, which gives it no name', { ...shiftTab, key: 'Unidentified', code: 'Tab' }]
 			])('goes back from right after the page %s', async (_name, key) => {
 				open({ page });
-				button('Make this the default').focus();
+				button('Use as default').focus();
 
 				expect(await fireEvent.keyDown(document.activeElement!, key)).toBe(true);
 
 				expect(afterPage()).toHaveFocus();
 			});
 
-			it('goes back from right after the page at the start of the dialog when the page is its end', async () => {
-				open({ page, settings: [sharedSetting] });
-				button('Close').focus();
-
-				expect(await fireEvent.keyDown(document.activeElement!, shiftTab)).toBe(true);
-
-				expect(afterPage()).toHaveFocus();
-			});
-
 			it('leaves the other steps back to the browser', async () => {
 				open({ page });
-				for (const control of [button('Use for all windows'), switchOf('Show tips')]) {
+				for (const control of [button('Save'), switchOf('Show tips')]) {
 					control.focus();
 
 					expect(await fireEvent.keyDown(control, shiftTab)).toBe(true);
@@ -544,14 +813,14 @@ describe('WindowSettings', () => {
 				expect(place).toHaveStyle({ height: '160px' });
 				expect(place.firstElementChild).toHaveClass('overflow-y-auto');
 				await fireEvent.change(field()!, { target: { value: 'blue' } });
-				expect(onchange).toHaveBeenCalledExactlyOnceWith('color', 'blue');
 
 				onPage.setMissing(false);
 				await waitFor(() => expect(field()).not.toBeInTheDocument());
 				expect(frame()).toBe(theFrame);
+				expect(onPage.values).toMatchObject({ color: 'blue' });
 			});
 
-			it('saves what is being typed there when the page comes after all', async () => {
+			it('keeps what is being typed there when the page comes after all', async () => {
 				const greeting: ShownSetting = {
 					key: 'greeting',
 					label: 'Greeting',
@@ -559,19 +828,20 @@ describe('WindowSettings', () => {
 					value: 'Hello',
 					maxLength: 20,
 					onPage: true,
-					own: false
+					own: false,
+					fallback: 'Hello'
 				};
 				open({ page, settings: [greeting] });
 				onPage.setMissing(true);
 				const typed = await screen.findByRole('textbox', { name: 'Greeting' });
 				typed.focus();
 				await fireEvent.input(typed, { target: { value: 'Hey' } });
-				expect(onchange).not.toHaveBeenCalled();
 
 				onPage.setMissing(false);
 
 				await waitFor(() => expect(typed).not.toBeInTheDocument());
-				expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+				await save();
+				expect(onsave).toHaveBeenCalledExactlyOnceWith({ greeting: 'Hey' });
 			});
 
 			it('says why at the same place as before, above the form', async () => {
@@ -594,7 +864,8 @@ describe('WindowSettings', () => {
 				onPage.setMissing(true);
 
 				await fireEvent.click(await screen.findByRole('button', { name: /Color/ }));
-				expect(onreset).toHaveBeenCalledExactlyOnceWith('color');
+				await save();
+				expect(onsave).toHaveBeenCalledExactlyOnceWith({ color: undefined });
 			});
 
 			it('leaves the focus where it is', async () => {
@@ -612,9 +883,9 @@ describe('WindowSettings', () => {
 				onPage.setUnsaved(true);
 				onPage.setMissing(true);
 
-				await fireEvent.click(button('Make this the default'));
+				await useAsDefault(FOR_NEW);
 				expect(onmakedefault).toHaveBeenCalledOnce();
-				await fireEvent.keyDown(window, { key: 'Escape' });
+				await save();
 				expect(onclose).toHaveBeenCalledOnce();
 			});
 		});
@@ -624,30 +895,18 @@ describe('WindowSettings', () => {
 
 			it('gives it back to the control that had it', async () => {
 				open({ page });
-				button('Use for all windows').focus();
+				button('Save').focus();
 
 				frame().focus();
 				await settled();
 
-				expect(button('Use for all windows')).toHaveFocus();
+				expect(button('Save')).toHaveFocus();
 				expect(screen.queryByText(CLOSED)).not.toBeInTheDocument();
-			});
-
-			it('gives it back to the question whether to close', async () => {
-				open({ page });
-				onPage.setUnsaved(true);
-				await fireEvent.click(button('Close'));
-				await waitFor(() => expect(button('Keep editing')).toHaveFocus());
-
-				frame().focus();
-				await settled();
-
-				expect(button('Keep editing')).toHaveFocus();
 			});
 
 			it('is closed when it goes on, with its settings in the form', async () => {
 				open({ page, settings: [...settings, color] });
-				button('Use for all windows').focus();
+				button('Save').focus();
 				const theFrame = frame();
 
 				for (let time = 0; time < 6; time++) {
@@ -658,15 +917,15 @@ describe('WindowSettings', () => {
 				expect(screen.getByText(CLOSED)).toBeInTheDocument();
 				expect(screen.queryByTitle('page')).not.toBeInTheDocument();
 				expect(screen.getByRole('combobox', { name: 'Color' })).toBeInTheDocument();
-				expect(button('Use for all windows')).toHaveFocus();
+				expect(button('Save')).toHaveFocus();
 			});
 
 			it('keeps it when a button of the dialog sent the user there', async () => {
 				open({ page });
 				onPage.setUnsaved(true);
-				button('Use for all windows').focus();
+				button('Save').focus();
 
-				await fireEvent.click(button('Use for all windows'));
+				await fireEvent.click(button('Save'));
 				await settled();
 
 				expect(frame()).toHaveFocus();
@@ -692,10 +951,10 @@ describe('WindowSettings', () => {
 				expect(frame()).toHaveFocus();
 
 				await fireEvent.pointerLeave(place);
-				button('Use for all windows').focus();
+				button('Save').focus();
 				frame().focus();
 				await settled();
-				expect(button('Use for all windows')).toHaveFocus();
+				expect(button('Save')).toHaveFocus();
 			});
 
 			describe('for a user who works by touch, which the app hears nothing of in a page', () => {
@@ -743,24 +1002,23 @@ describe('WindowSettings', () => {
 		/** What a row is made of, as the same elements, so a part that comes and goes has a place that stays. */
 		const partsOf = (row: HTMLElement) => Array.from(row.children);
 
-		it('has the place for the message from the start, as one element that only gets its text', async () => {
-			onchange.mockRejectedValue(new Error('no IPC'));
-			vi.spyOn(console, 'warn').mockImplementation(() => {});
+		it('has one place for both messages from the start, which only gets their text', async () => {
+			onsave.mockRejectedValueOnce(noIpc());
 			open();
-			const place = saveFailure();
-			const before = Array.from(place.parentElement?.children ?? []);
+			const place = saveFailure().parentElement!;
+			const before = Array.from(place.children);
+			expect(before).toContain(screen.getByRole('status'));
+			expect(place).toHaveClass('h-8', 'overflow-hidden');
 
 			await fireEvent.click(switchOf('Show tips'));
-			await waitFor(() => expect((place.textContent ?? '').trim()).not.toBe(''));
+			await save();
+			expect(saveFailureText()).not.toBe('');
+			expect(Array.from(place.children)).toEqual(before);
 
-			expect(saveFailure()).toBe(place);
-			expect(Array.from(place.parentElement?.children ?? [])).toEqual(before);
-		});
-
-		it('has room for the message on two lines, so a longer text does not push the buttons', () => {
-			open();
-
-			expect(saveFailure()).toHaveClass('min-h-8');
+			await useAsDefault(FOR_NEW);
+			expect(usedFor()).not.toBe('');
+			expect(saveFailureText()).toBe('');
+			expect(Array.from(place.children)).toEqual(before);
 		});
 
 		it('keeps every part of a row as the same element, in the same order, when the mark and the reset button come and go', async () => {
@@ -819,18 +1077,12 @@ describe('WindowSettings', () => {
 			expect(partsOf(rowOf('Snap windows'))).toHaveLength(1);
 		});
 
-		it('lets the two buttons wrap in a small dialog, whatever the language says, and never grow or shrink with the values', async () => {
-			const { rerender } = open();
-			const buttons = screen.getByRole('button', { name: 'Make this the default' }).parentElement;
+		it('puts Cancel and Save together on a line of their own in a small dialog, whatever the language says', () => {
+			open();
 
-			expect(buttons).toHaveClass('flex-wrap');
-			await rerender({ settings: withOwn('askBeforeRemoving', 'showTips') });
-
-			expect(screen.getByRole('button', { name: 'Make this the default' }).parentElement).toBe(
-				buttons
-			);
-			expect(screen.getByRole('button', { name: 'Make this the default' })).not.toBeDisabled();
-			expect(screen.getByRole('button', { name: 'Use for all windows' })).not.toBeDisabled();
+			const together = button('Save').parentElement!;
+			expect(Array.from(together.children)).toEqual([button('Cancel'), button('Save')]);
+			expect(together.parentElement).toHaveClass('flex-wrap');
 		});
 	});
 });
@@ -845,7 +1097,8 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		maximum: 12,
 		step: 0.5,
 		unit: 'dB',
-		own: false
+		own: false,
+		fallback: 0
 	};
 	const order: ShownSetting = {
 		kind: 'choice',
@@ -856,7 +1109,8 @@ describe('WindowSettings with numbers, choices and texts', () => {
 			{ value: 'title', label: 'Title' },
 			{ value: 'artist', label: 'Artist' }
 		],
-		own: false
+		own: false,
+		fallback: 'title'
 	};
 	const greeting: ShownSetting = {
 		kind: 'text',
@@ -864,7 +1118,8 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		label: 'Greeting',
 		value: 'Hello',
 		maxLength: 8,
-		own: false
+		own: false,
+		fallback: 'Hello'
 	};
 	const fields = [gain, order, greeting];
 	const numberError = 'Enter a number from -12 to 12, in steps of 0.5.';
@@ -881,7 +1136,8 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		minimum: 0,
 		maximum: 100_000,
 		step: 0.001,
-		own: false
+		own: false,
+		fallback: 5
 	};
 
 	const field = (name: string) => screen.getByRole('textbox', { name }) as HTMLInputElement;
@@ -897,17 +1153,14 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		await fireEvent.change(input);
 	}
 
-	beforeEach(() => {
-		overwriteGetLocale(() => 'en');
-		onchange.mockReset();
-		onchange.mockResolvedValue(undefined);
-		onreset.mockReset();
-		onreset.mockResolvedValue(undefined);
-		onmakedefault.mockReset();
-		onmakedefault.mockResolvedValue(undefined);
-		onuseforall.mockReset();
-		onuseforall.mockResolvedValue(undefined);
-	});
+	/** What Save then sends. Without anything to save it sends nothing. */
+	async function expectSaved(...saves: SettingChanges[]) {
+		expect(onsave).not.toHaveBeenCalled();
+		await save();
+		expect(onsave.mock.calls).toEqual(saves.map((changes) => [changes]));
+	}
+
+	beforeEach(() => overwriteGetLocale(() => 'en'));
 	afterEach(() => overwriteGetLocale(() => 'en'));
 
 	it('shows a number with its unit, a choice as a list and a text as one line, each under its label', () => {
@@ -948,11 +1201,11 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		await enter(field('Gain'), text);
 
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('gain', value);
 		expect(errorOf(field('Gain'))).toBe('');
+		await expectSaved({ gain: value });
 	});
 
-	it('writes a saved number back in its short form', async () => {
+	it('writes a number back in its short form', async () => {
 		open({ settings: fields });
 
 		await enter(field('Gain'), '3,50');
@@ -965,12 +1218,12 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		await enter(field('Gain'), '0,0');
 
-		expect(onchange).not.toHaveBeenCalled();
 		expect(field('Gain')).toHaveValue('0');
+		await expectSaved();
 	});
 
 	it.each(['13', '-12.5', '0.25', 'loud', '', '1e1', '1.000,5'])(
-		'says what is wrong with %j at the field, and saves nothing',
+		'says what is wrong with %j at the field, which Save goes to, and saves nothing',
 		async (text) => {
 			open({ settings: fields });
 
@@ -980,7 +1233,9 @@ describe('WindowSettings with numbers, choices and texts', () => {
 			expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
 			expect(field('Gain')).toHaveAccessibleDescription(`dB ${numberError}`);
 			expect(field('Gain')).toHaveValue(text);
-			expect(onchange).not.toHaveBeenCalled();
+			await expectSaved();
+			expect(field('Gain')).toHaveFocus();
+			expect(onclose).not.toHaveBeenCalled();
 		}
 	);
 
@@ -1001,7 +1256,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 			expect(errorOf(field('Delay'))).toBe(groupedError[locale]);
 			expect(field('Delay')).toHaveAttribute('aria-invalid', 'true');
 			expect(field('Delay')).toHaveValue(text);
-			expect(onchange).not.toHaveBeenCalled();
+			await expectSaved();
 		}
 	);
 
@@ -1019,7 +1274,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		await enter(field('Delay'), text);
 
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('delay', value);
+		await expectSaved({ delay: value });
 	});
 
 	it('takes the error away when the user types on', async () => {
@@ -1037,7 +1292,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		await enter(field('Greeting'), '');
 
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', '');
+		await expectSaved({ greeting: '' });
 	});
 
 	it('says that a text is too long, and saves nothing', async () => {
@@ -1048,7 +1303,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		expect(errorOf(field('Greeting'))).toBe(textError);
 		expect(field('Greeting')).toHaveAttribute('aria-invalid', 'true');
 		expect(field('Greeting')).toHaveValue('Good day!');
-		expect(onchange).not.toHaveBeenCalled();
+		await expectSaved();
 	});
 
 	it('does not cut off what is typed or pasted, which would lose it without a word', () => {
@@ -1057,45 +1312,48 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		expect(field('Greeting')).not.toHaveAttribute('maxlength');
 	});
 
-	it('saves a choice at once', async () => {
+	it('saves a choice', async () => {
 		open({ settings: fields });
 
 		await fireEvent.change(list('Order'), { target: { value: 'artist' } });
 
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('order', 'artist');
+		await expectSaved({ order: 'artist' });
 	});
 
-	it('puts a field back and says it could not be saved when the save fails', async () => {
-		onchange.mockRejectedValue(new Error('no IPC'));
-		vi.spyOn(console, 'warn').mockImplementation(() => {});
+	it('keeps every field as it is when the save fails', async () => {
+		onsave.mockRejectedValue(noIpc());
 		open({ settings: fields });
-
 		await enter(field('Gain'), '3');
 		await enter(field('Greeting'), 'Hi');
 		await fireEvent.change(list('Order'), { target: { value: 'artist' } });
 
-		await waitFor(() => expect(field('Gain')).toHaveValue('0'));
-		expect(field('Greeting')).toHaveValue('Hello');
-		expect(list('Order')).toHaveValue('title');
-		expect(screen.getByText("Couldn't save the setting. Try again.")).toBeInTheDocument();
+		await expectSaved({ gain: 3, greeting: 'Hi', order: 'artist' });
+
+		expect(field('Gain')).toHaveValue('3');
+		expect(field('Greeting')).toHaveValue('Hi');
+		expect(list('Order')).toHaveValue('artist');
+		expect(screen.getByText(FAILED)).toBeInTheDocument();
 	});
 
-	it('shows a value that changes while it is open, and drops an error for what was typed before', async () => {
-		const { rerender } = open({ settings: fields });
+	it('shows a default that changes while it is open, but not over a wrong entry or what is being typed', async () => {
+		const { rerender } = open({ settings: [...fields, delay] });
 		await enter(field('Gain'), '13');
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
 
 		await rerender({
 			settings: [
-				{ ...gain, value: 6 },
-				{ ...order, value: 'artist' },
-				{ ...greeting, value: 'Hey' }
+				{ ...gain, value: 6, fallback: 6 },
+				{ ...order, value: 'artist', fallback: 'artist' },
+				{ ...greeting, value: 'Hi', fallback: 'Hi' },
+				{ ...delay, value: 7, fallback: 7 }
 			]
 		});
 
-		expect(field('Gain')).toHaveValue('6');
-		expect(errorOf(field('Gain'))).toBe('');
+		expect(field('Gain')).toHaveValue('13');
+		expect(errorOf(field('Gain'))).toBe(numberError);
 		expect(list('Order')).toHaveValue('artist');
 		expect(field('Greeting')).toHaveValue('Hey');
+		expect(field('Delay')).toHaveValue('7');
 	});
 
 	it('keeps what is being typed when another setting changes', async () => {
@@ -1108,7 +1366,7 @@ describe('WindowSettings with numbers, choices and texts', () => {
 	});
 
 	// The field keeps the focus in the page then, and a browser sends no change event.
-	it('saves what was typed when the user goes to another app', async () => {
+	it('keeps what was typed when the user goes to another app', async () => {
 		open({ settings: fields });
 		field('Greeting').focus();
 		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
@@ -1116,57 +1374,222 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		await fireEvent.blur(field('Greeting'));
 
 		expect(field('Greeting')).toHaveFocus();
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+		await expectSaved({ greeting: 'Hey' });
 	});
 
-	it('saves what was typed when the dialog closes before the field is left', async () => {
+	it('saves nothing of what was being typed when the dialog closes', async () => {
 		const { unmount } = open({ settings: fields });
 		await fireEvent.input(field('Greeting'), { target: { value: 'Hey' } });
 
 		unmount();
+		await settled();
 
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
+		expect(onsave).not.toHaveBeenCalled();
 	});
 
-	it('saves nothing when the dialog closes on an entry that does not fit, or on nothing typed', async () => {
-		const { unmount } = open({ settings: fields });
-		await fireEvent.input(field('Gain'), { target: { value: '99' } });
+	it.each([
+		['a value of its own', '6'],
+		['a wrong entry', '99']
+	])('resets a field with %s, and keeps the focus in its row', async (_what, text) => {
+		open({ settings: [{ ...gain, value: 5, own: true }, order, greeting] });
+		await enter(field('Gain'), text);
 
-		unmount();
+		await fireEvent.click(button('Reset to default: Gain'));
 
-		expect(onchange).not.toHaveBeenCalled();
-	});
-
-	it('saves once when the field is left and the dialog then closes', async () => {
-		const { unmount } = open({ settings: fields });
-		await enter(field('Greeting'), 'Hey');
-		await fireEvent.blur(field('Greeting'));
-
-		unmount();
-
-		expect(onchange).toHaveBeenCalledExactlyOnceWith('greeting', 'Hey');
-	});
-
-	it('resets a field like a switch, shows the default and keeps the focus in its row', async () => {
-		const owned = [{ ...gain, value: 6, own: true }, order, greeting];
-		const { rerender } = open({ settings: owned });
-		const reset = screen.getByRole('button', { name: 'Reset to default: Gain' });
-
-		await fireEvent.click(reset);
-		await rerender({ settings: fields });
-
-		expect(onreset).toHaveBeenCalledExactlyOnceWith('gain');
 		expect(field('Gain')).toHaveValue('0');
 		expect(field('Gain')).toHaveFocus();
+		expect(errorOf(field('Gain'))).toBe('');
+		await expectSaved({ gain: undefined });
 	});
 
-	it('drops what was wrong when a reset makes the window follow an equal default', async () => {
-		const { rerender } = open({ settings: [{ ...gain, own: true }] });
-		await enter(field('Gain'), '99');
+	it('gives a window no value of its own for an entry of what a reset just put there', async () => {
+		open({ settings: [{ ...gain, value: 5, own: true }, order, greeting] });
+		await fireEvent.click(button('Reset to default: Gain'));
 
-		await rerender({ settings: [gain] });
+		await enter(field('Gain'), '+0');
 
 		expect(field('Gain')).toHaveValue('0');
+		await expectSaved({ gain: undefined });
+	});
+
+	it('stays open with what the user types while a save is under way', async () => {
+		let finish = () => {};
+		onsave.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+		open({ settings: fields });
+		await enter(field('Gain'), '3');
+		await save();
+
+		await fireEvent.input(field('Greeting'), { target: { value: 'Hi' } });
+		finish();
+		await settled();
+
+		expect(onclose).not.toHaveBeenCalled();
+		expect(field('Greeting')).toHaveValue('Hi');
+		await fireEvent.change(field('Greeting'));
+		await save();
+		expect(onsave).toHaveBeenLastCalledWith({ greeting: 'Hi' });
+		expect(onclose).toHaveBeenCalledOnce();
+	});
+
+	describe('when an update of the module changes its settings meanwhile', () => {
+		const quieter: ShownSetting = { ...gain, maximum: 6 };
+		const shorter: ShownSetting = { ...greeting, maxLength: 5 };
+		const withoutArtist: ShownSetting = {
+			...order,
+			choices: [
+				{ value: 'title', label: 'Title' },
+				{ value: 'album', label: 'Album' }
+			]
+		};
+
+		it.each([
+			['Save', save],
+			[FOR_NEW, () => useAsDefault(FOR_NEW)]
+		])(
+			'has a number that no longer fits as a wrong entry, which stops "%s"',
+			async (_name, press) => {
+				const { rerender } = open({ settings: fields });
+				await enter(field('Gain'), '9');
+
+				await rerender({ settings: [quieter, order, greeting] });
+				expect(field('Gain')).toHaveValue('9');
+				expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
+				expect(errorOf(field('Gain'))).toBe('Enter a number from -12 to 6, in steps of 0.5.');
+				field('Greeting').focus();
+				await press();
+				expect(onsave).not.toHaveBeenCalled();
+				expect(onmakedefault).not.toHaveBeenCalled();
+				expect(onclose).not.toHaveBeenCalled();
+				expect(field('Gain')).toHaveFocus();
+
+				await enter(field('Gain'), '6');
+				expect(errorOf(field('Gain'))).toBe('');
+				await expectSaved({ gain: 6 });
+			}
+		);
+
+		it('has a text that is too long by now as a wrong entry, which the reset button takes away', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Greeting'), 'Goodbye');
+
+			await rerender({ settings: [gain, order, shorter] });
+			expect(field('Greeting')).toHaveValue('Goodbye');
+			expect(errorOf(field('Greeting'))).toBe('Use at most 5 characters.');
+
+			await fireEvent.click(button('Reset to default: Greeting'));
+			expect(field('Greeting')).toHaveValue('Hello');
+			expect(errorOf(field('Greeting'))).toBe('');
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('asks in the list itself for another choice when the one of the user is gone', async () => {
+			const { rerender } = open({ settings: fields });
+			await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+
+			await rerender({ settings: [gain, withoutArtist, greeting] });
+			await settled();
+			expect(list('Order')).toHaveDisplayValue('Pick another one');
+			expect(list('Order')).toHaveAttribute('aria-invalid', 'true');
+			await save();
+			expect(onsave).not.toHaveBeenCalled();
+			expect(list('Order')).toHaveFocus();
+
+			await fireEvent.change(list('Order'), { target: { value: 'album' } });
+			expect(list('Order')).not.toHaveAttribute('aria-invalid');
+			expect(within(list('Order')).getAllByRole('option')).toHaveLength(2);
+			await expectSaved({ order: 'album' });
+		});
+
+		it('drops the change of a setting that is gone, and of one of another kind by now', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '9');
+			await enter(field('Greeting'), 'Hi');
+			await fireEvent.change(list('Order'), { target: { value: 'artist' } });
+			const asSwitch: ShownSetting = {
+				key: 'greeting',
+				label: 'Greeting',
+				value: false,
+				own: false,
+				fallback: false
+			};
+
+			await rerender({ settings: [order, asSwitch] });
+
+			expect(switchOf('Greeting')).not.toBeChecked();
+			await expectSaved({ order: 'artist' });
+		});
+
+		it('leaves the value of all windows alone after a reset of what every window had for itself', async () => {
+			const { rerender } = open({ settings: [{ ...gain, value: 5, own: true }, order] });
+			await fireEvent.click(button('Reset to default: Gain'));
+
+			await rerender({ settings: [{ ...gain, shared: 'module', value: 5, fallback: 5 }, order] });
+
+			expect(field('Gain')).toHaveValue('5');
+			await expectSaved();
+		});
+
+		it('forgets a wrong entry in a field that is a list by now', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '99');
+
+			await rerender({ settings: [{ ...order, key: 'gain', label: 'Gain' }, greeting] });
+
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('closes with Save when nothing is left of what the user changed', async () => {
+			const { rerender } = open({ settings: fields });
+			await enter(field('Gain'), '9');
+
+			await rerender({ settings: [order, greeting] });
+
+			await expectSaved();
+			expect(onclose).toHaveBeenCalledOnce();
+		});
+
+		it('only gives the page of the module values that fit, and drops one that only the page shows', async () => {
+			let onPage: PageSettings;
+			const content = createRawSnippet<[PageSettings]>((pageSettings) => ({
+				render: () => {
+					onPage = pageSettings();
+					return '<iframe title="page"></iframe>';
+				}
+			}));
+			const onPageOnly = { ...greeting, onPage: true };
+			const { rerender } = open({
+				settings: [gain, onPageOnly],
+				page: { height: 80, content }
+			});
+			await enter(field('Gain'), '9');
+			onPage!.save('greeting', 'Goodbye');
+			expect(onPage!.values).toEqual({ gain: 9, greeting: 'Goodbye' });
+
+			await rerender({ settings: [quieter, { ...onPageOnly, maxLength: 5 }] });
+
+			expect(onPage!.values).toEqual({ gain: 0, greeting: 'Hello' });
+			await enter(field('Gain'), '6');
+			await expectSaved({ gain: 6 });
+		});
+	});
+
+	it('shows what the page of the module saves over a wrong entry, as that came last', async () => {
+		let onPage: PageSettings;
+		const content = createRawSnippet<[PageSettings]>((pageSettings) => ({
+			render: () => {
+				onPage = pageSettings();
+				return '<iframe title="page"></iframe>';
+			}
+		}));
+		open({ settings: fields, page: { height: 80, content } });
+		await enter(field('Gain'), '99');
+
+		onPage!.save('gain', 4);
+		await settled();
+
+		expect(field('Gain')).toHaveValue('4');
 		expect(errorOf(field('Gain'))).toBe('');
 	});
 
@@ -1195,27 +1618,27 @@ describe('WindowSettings with numbers, choices and texts', () => {
 		}
 	});
 
-	// The buttons take what the window has, which is not what a wrong entry shows.
-	it.each([
-		['Make this the default', onmakedefault],
-		['Use for all windows', onuseforall]
-	])('does nothing with "%s" while a field is wrong, and goes to it', async (name, action) => {
-		open({ settings: fields });
-		await enter(field('Greeting'), 'Good day!');
-		field('Gain').focus();
+	it.each([FOR_NEW, FOR_ALL])(
+		'does nothing with "%s" while a field is wrong, and goes to it',
+		async (choice) => {
+			open({ settings: fields });
+			await enter(field('Greeting'), 'Good day!');
 
-		await fireEvent.click(screen.getByRole('button', { name }));
+			await useAsDefault(choice);
 
-		expect(action).not.toHaveBeenCalled();
-		expect(field('Greeting')).toHaveFocus();
-		expect(field('Greeting')).toHaveValue('Good day!');
-		expect(errorOf(field('Greeting'))).toBe(textError);
+			expect(onmakedefault).not.toHaveBeenCalled();
+			expect(onsave).not.toHaveBeenCalled();
+			expect(field('Greeting')).toHaveFocus();
+			expect(field('Greeting')).toHaveValue('Good day!');
+			expect(errorOf(field('Greeting'))).toBe(textError);
 
-		await enter(field('Greeting'), 'Hi');
-		await fireEvent.click(screen.getByRole('button', { name }));
+			await enter(field('Greeting'), 'Hi');
+			await useAsDefault(choice);
 
-		expect(action).toHaveBeenCalledOnce();
-	});
+			expect(onsave).toHaveBeenCalledExactlyOnceWith({ greeting: 'Hi' });
+			expect(onmakedefault).toHaveBeenCalledOnce();
+		}
+	);
 
 	// A browser sends no change event for a text that is back to what the last one had.
 	it('says again what is wrong with an entry typed back to the same text, when the field is left', async () => {
@@ -1228,9 +1651,8 @@ describe('WindowSettings with numbers, choices and texts', () => {
 
 		expect(errorOf(field('Gain'))).toBe(numberError);
 		expect(field('Gain')).toHaveAttribute('aria-invalid', 'true');
-		await fireEvent.click(screen.getByRole('button', { name: 'Use for all windows' }));
-		expect(onuseforall).not.toHaveBeenCalled();
-		expect(onchange).not.toHaveBeenCalled();
+		await expectSaved();
+		expect(onclose).not.toHaveBeenCalled();
 	});
 
 	it('writes numbers the way of the language, in the field and in the error', async () => {

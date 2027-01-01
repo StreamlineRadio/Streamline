@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startApp, type RunningApp } from './app.ts';
+import { dialogsOf, pressButtonIn } from './dialogs.ts';
 import { assertNothingWentWrong, readStats } from './health.ts';
 import { COMPILE_TIMEOUT_MS } from './load-module.ts';
 import { moduleScript, packIdleModule, packModule } from './module-package.ts';
@@ -174,6 +175,8 @@ describe('updating and removing a plugin', () => {
 				file('jingles-3.slplugin'),
 				pack('3.0.0', { controls: ['com.example.nobody:notes@1'] })
 			);
+			const shorter = SETTINGS.replace('maxLength = 20', 'maxLength = 5');
+			await writeFile(file('jingles-4.slplugin'), pack('4.0.0', { settings: shorter }));
 			await writeFile(path.join(dataDir, 'plugins', 'drop-in', 'j.slplugin'), pack('1.0.0'));
 			await writeFile(file('worker.slplugin'), packIdleModule(WORKER, 'Worker'));
 			await writeFile(file('song.wav'), silentWav(120));
@@ -285,6 +288,39 @@ describe('updating and removing a plugin', () => {
 
 		await pageIsOf('1.0.0');
 		assert.equal((await copies()).length, 1);
+	});
+
+	it('updates one whose settings are open, and then does not save a text that is too long by now', async () => {
+		const settingsOfIt = dialogsOf('jingles-1');
+		const settingsSay = (text: string) =>
+			waitUntil(text, async () => (await textOf(settingsOfIt)).includes(text));
+		const field = () =>
+			run<{ value: string; isWrong: boolean }>(
+				`const field = document.querySelector(arguments[0] + ' input');
+				return { value: field.value, isWrong: field.getAttribute('aria-invalid') === 'true' };`,
+				settingsOfIt
+			);
+		await app.ui.click(`${WINDOW} button[title="Settings"]`);
+		await settingsSay('A text');
+		await app.ui.click(`${settingsOfIt} input`);
+		await app.ui.typeOver('Long text');
+
+		await drop('jingles-4.slplugin');
+		await dialogSays('update it to version 4.0.0?');
+		await confirm('Update');
+		await dialogSays('You have version 4.0.0 now.', COMPILE_TIMEOUT_MS);
+		await press('Close');
+		await dialogIsGone();
+
+		await settingsSay('Use at most 5 characters.');
+		assert.deepEqual(await field(), { value: 'Long text', isWrong: true });
+		await pressButtonIn(app.ui, settingsOfIt, 'Save');
+		await sleep(300);
+		assert.deepEqual(await field(), { value: 'Long text', isWrong: true });
+		assert.equal(await settingsJson(), '{"text":"Mine"}');
+		await pressButtonIn(app.ui, settingsOfIt, 'Cancel');
+		await waitUntil('them to close', async () => (await textOf(settingsOfIt)) === '');
+		await update('jingles-1.slplugin', 'Downgrade', '1.0.0');
 	});
 
 	it('updates one that is turned off, says that it still is, and has the new version once it is on', async () => {

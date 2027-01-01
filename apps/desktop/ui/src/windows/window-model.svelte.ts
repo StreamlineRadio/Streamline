@@ -11,6 +11,7 @@ import {
 } from './geometry';
 import { snapMove, snapResize, type Guide, type ResizeEdges, type Snapped } from './snap';
 import {
+	allSaved,
 	parseSettings,
 	savedValue,
 	SettingsSaves,
@@ -223,8 +224,7 @@ export class WindowModel {
 			const moduleWindow = this.#find(instanceId);
 			return moduleWindow ? [this.#saveSettings(moduleWindow, changes)] : [];
 		});
-		const failed = (await Promise.allSettled(saves)).find((save) => save.status === 'rejected');
-		if (failed) throw failed.reason;
+		await allSaved(saves);
 	}
 
 	/**
@@ -258,11 +258,12 @@ export class WindowModel {
 	 * value of `settings` too, and every window also loses a value that its setting no longer takes,
 	 * which a later update of the module could bring back. The default is saved first: when that
 	 * fails, no window is reset. A window that cannot be reset gets its value back, the others stay
-	 * reset, and the first failure is thrown.
+	 * reset, and the first failure is thrown. Gives how many windows of the module then have the
+	 * default for all of `settings`.
 	 */
 	async makeDefault(instanceId: string, settings: WindowSetting[], everyWindow: boolean) {
 		const source = this.#find(instanceId);
-		if (!source) return;
+		if (!source) return 0;
 		const keys = settings.map(({ key }) => key);
 		const before = parseSettings(source.settingsJson);
 		const made: Record<string, SettingValue> = {};
@@ -285,15 +286,18 @@ export class WindowModel {
 				candidate.moduleId === source.moduleId &&
 				keys.some((key) => Object.hasOwn(parseSettings(candidate.settingsJson), key))
 		);
-		const saves = await Promise.allSettled([
+		await allSaved([
 			this.saveSettings(unchanged.length > 0 ? [instanceId] : [], resets(unchanged)),
 			this.saveSettings(
 				others.map(({ id }) => id),
 				resets(keys)
 			)
 		]);
-		const failed = saves.find((save) => save.status === 'rejected');
-		if (failed) throw failed.reason;
+		return this.windows.filter(
+			({ moduleId, settingsJson }) =>
+				moduleId === source.moduleId &&
+				settings.every((setting) => savedValue(settingsJson, setting) === undefined)
+		).length;
 	}
 
 	/** Lets the values of the app show again, as when a dialog opens. A save that waits keeps its own. */

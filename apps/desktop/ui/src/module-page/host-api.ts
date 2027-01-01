@@ -39,6 +39,8 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 	const songTakers = new Set<(drag: SongDrag) => void>();
 	const settingsListeners = new Set<(values: SettingValues) => void>();
 	let settingValues: SettingValues = {};
+	/** Those that the dialog hasn't answered yet. */
+	const openSaves = new Set<Promise<unknown>>();
 
 	function send(id: number, question: PageQuestion) {
 		const request = writeRequest({ id, ...question });
@@ -126,7 +128,11 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 				tellOfSettings(listener);
 				return () => settingsListeners.delete(listener);
 			},
-			save: async (key, value) => void (await ask({ kind: 'saveSetting', key, value })),
+			async save(key, value) {
+				const save = ask({ kind: 'saveSetting', key, value });
+				openSaves.add(save);
+				await save.finally(() => openSaves.delete(save));
+			},
 			setUnsaved
 		}
 	};
@@ -178,6 +184,19 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 				if (!event.defaultPrevented) send(++lastId, { kind: 'escape' });
 			});
 		});
+	}
+
+	/**
+	 * A field tells its change once the user leaves it, and the module may take a moment for it. It
+	 * can do more once it has the answer to a save, such as saying that nothing is unsaved any more.
+	 */
+	async function finishEntry() {
+		if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+		do {
+			await Promise.allSettled(openSaves);
+			await new Promise((resolve) => setTimeout(resolve));
+		} while (openSaves.size > 0);
+		send(++lastId, { kind: 'readyToSave' });
 	}
 
 	/** WebKitGTK takes the focus off a control once another page gets it, and this one gets it back. */
@@ -255,6 +274,9 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 				case 'settingsChanged':
 					settingValues = data.values;
 					settingsListeners.forEach(tellOfSettings);
+					break;
+				case 'saving':
+					void finishEntry();
 			}
 		};
 	});

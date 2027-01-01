@@ -1670,6 +1670,13 @@ describe('WindowManager', () => {
 		const settingsCalls = () =>
 			layoutUpdateInstance.mock.calls.filter(([, patch]) => 'settingsJson' in patch);
 
+		const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+		/** Closes the dialog, unless the save fails. */
+		const saveDialog = async () => {
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+			await settled();
+		};
+
 		describe('the gear', () => {
 			it('shows a gear in the title bar of a window that has settings', async () => {
 				activeLayout(instance('a', { moduleId: 'streamline.library' }));
@@ -1864,7 +1871,11 @@ describe('WindowManager', () => {
 				await openSettingsOf('Window a');
 
 				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+				await settled();
+				expect(settingsCalls()).toHaveLength(0);
+				await saveDialog();
 
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 				expect(savedSettings('a')).toEqual({ showTips: true });
 				expect(settingsCalls()).toHaveLength(1);
 				expect(settingsSet).not.toHaveBeenCalled();
@@ -1878,56 +1889,85 @@ describe('WindowManager', () => {
 				await openSettingsOf('Window a');
 
 				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+				await saveDialog();
 
 				expect(savedSettings('a')).toEqual({ folderId: 'pop', showTips: true });
 			});
 
-			it('ends with the switch, the window and the disk saying the same after two saves in a row fail', async () => {
-				vi.spyOn(console, 'warn').mockImplementation(() => {});
+			it('saves everything of a window in one go, so a plugin hears of it once', async () => {
 				activeLayout(
-					instance('a', {
-						moduleId: 'streamline.library',
-						settingsJson: '{"askBeforeRemoving":false}'
-					})
+					instance('a', { moduleId: 'streamline.library', settingsJson: '{"showTips":true}' })
 				);
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
-				let failFirstSave: () => void = () => {};
-				layoutUpdateInstance.mockImplementationOnce(
-					() =>
-						new Promise<void>(
-							(_resolve, reject) => (failFirstSave = () => reject(new Error('no IPC')))
-						)
-				);
-				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
-				const askSwitch = screen.getByRole('switch', { name: 'Ask before removing' });
 
-				await fireEvent.click(askSwitch);
-				await fireEvent.click(askSwitch);
-				failFirstSave();
-				await waitFor(() => expect(layoutUpdateInstance).toHaveBeenCalledTimes(2));
-				await new Promise((resolve) => setTimeout(resolve, 0));
+				await fireEvent.click(screen.getByRole('switch', { name: 'Ask before removing' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Reset to default: Show tips' }));
+				await saveDialog();
 
-				expect(askSwitch).not.toBeChecked();
-				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
-				expect(JSON.parse(layoutUpdateInstance.mock.calls[1][1].settingsJson)).toEqual({
-					askBeforeRemoving: false
-				});
+				expect(settingsCalls()).toEqual([['a', { settingsJson: '{"askBeforeRemoving":false}' }]]);
 			});
 
-			it('puts the switch back and says so when the save fails', async () => {
+			it('drops what was changed with Cancel, so the next time shows what the window has', async () => {
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
+				render(WindowManager, { windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+
+				await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+				await settled();
+
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(settingsCalls()).toHaveLength(0);
+				await openSettingsOf('Window a');
+				expect(screen.getByRole('switch', { name: 'Show tips' })).not.toBeChecked();
+			});
+
+			it('shows a value that the window itself saves while the dialog is open, next to what was changed', async () => {
+				activeLayout(instance('a', { moduleId: 'streamline.library' }));
+				let saves: WindowSaves | undefined;
+				const content = createRawSnippet(
+					(
+						_moduleWindow: () => ModuleInstance,
+						_inFocus: () => boolean,
+						_showToast: () => ShowToast,
+						windowSaves: () => WindowSaves
+					) => ({
+						render: () => {
+							saves = windowSaves();
+							return '<p>the window</p>';
+						}
+					})
+				);
+				render(WindowManager, { content, windowSettings: settingsOfLibraries });
+				await openSettingsOf('Window a');
+				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+
+				await saves!.saveSettings({ askBeforeRemoving: false });
+				await settled();
+
+				expect(savedSettings('a')).toEqual({ askBeforeRemoving: false });
+				expect(screen.getByRole('switch', { name: 'Ask before removing' })).not.toBeChecked();
+				expect(screen.getByRole('switch', { name: 'Show tips' })).toBeChecked();
+				await saveDialog();
+				expect(savedSettings('a')).toEqual({ askBeforeRemoving: false, showTips: true });
+			});
+
+			it('stays open with what was changed, and says so, when the save fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
 				activeLayout(instance('a', { moduleId: 'streamline.library' }));
 				render(WindowManager, { windowSettings: settingsOfLibraries });
 				await openSettingsOf('Window a');
-				layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
+				layoutUpdateInstance.mockRejectedValueOnce(new Error('no IPC'));
 
 				await fireEvent.click(screen.getByRole('switch', { name: 'Show tips' }));
+				await saveDialog();
 
-				await waitFor(() =>
-					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
-				);
-				expect(screen.getByRole('switch', { name: 'Show tips' })).not.toBeChecked();
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the settings");
+				expect(screen.getByRole('switch', { name: 'Show tips' })).toBeChecked();
+				await saveDialog();
+				expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+				expect(savedSettings('a')).toEqual({ showTips: true });
 			});
 		});
 
@@ -1945,6 +1985,8 @@ describe('WindowManager', () => {
 				await openSettingsOf('Window a');
 
 				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+				expect(settingsSet).not.toHaveBeenCalled();
+				await saveDialog();
 
 				expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
 				expect(settingsCalls()).toHaveLength(0);
@@ -1977,7 +2019,7 @@ describe('WindowManager', () => {
 				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked();
 			});
 
-			it('puts the switch back and says so when the save fails', async () => {
+			it('stays open with what was changed, and says so, when the save fails', async () => {
 				vi.spyOn(console, 'warn').mockImplementation(() => {});
 				settingsSet.mockRejectedValue(new Error('no IPC'));
 				activeLayout(instance('a', { moduleId: 'streamline.library' }));
@@ -1985,96 +2027,10 @@ describe('WindowManager', () => {
 				await openSettingsOf('Window a');
 
 				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
+				await saveDialog();
 
-				await waitFor(() =>
-					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
-				);
-				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
-			});
-
-			it('sends two quick toggles of a setting to Rust one at a time, in the order of the clicks', async () => {
-				activeLayout(instance('a', { moduleId: 'streamline.library' }));
-				render(WindowManager, { windowSettings: () => singletonSettings });
-				await openSettingsOf('Window a');
-				let answerFirstSave: () => void = () => {};
-				settingsSet.mockImplementationOnce(
-					() => new Promise((resolve) => (answerFirstSave = () => resolve(null)))
-				);
-				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
-
-				await fireEvent.click(snapSwitch);
-				await fireEvent.click(snapSwitch);
-
-				expect(settingsSet).toHaveBeenCalledTimes(1);
-				expect(snapSwitch).toBeChecked();
-
-				answerFirstSave();
-				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
-
-				expect(settingsSet.mock.calls).toEqual([
-					['ui.snapWindows', false],
-					['ui.snapWindows', true]
-				]);
-				expect(snapSwitch).toBeChecked();
-			});
-
-			it('shows the last choice while the app still tells the value of an earlier save', async () => {
-				activeLayout(instance('a', { moduleId: 'streamline.library' }));
-				const settingsOf = (value: boolean): WindowSetting[] => [
-					{ shared: 'app', key: 'ui.snapWindows', label: 'Snap windows', value }
-				];
-				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
-				await openSettingsOf('Window a');
-				let answerSecondSave: () => void = () => {};
-				settingsSet.mockResolvedValueOnce(null);
-				settingsSet.mockImplementationOnce(
-					() => new Promise((resolve) => (answerSecondSave = () => resolve(null)))
-				);
-				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
-
-				await fireEvent.click(snapSwitch);
-				await fireEvent.click(snapSwitch);
-				await rerender({ windowSettings: () => settingsOf(false) });
-
-				expect(snapSwitch).toBeChecked();
-
-				answerSecondSave();
-				await rerender({ windowSettings: () => settingsOf(true) });
-				await new Promise((resolve) => setTimeout(resolve, 0));
-
-				expect(snapSwitch).toBeChecked();
-			});
-
-			it('keeps the switch where the last click put it while earlier saves fail, and puts the app value back when the last one fails', async () => {
-				vi.spyOn(console, 'warn').mockImplementation(() => {});
-				activeLayout(instance('a', { moduleId: 'streamline.library' }));
-				render(WindowManager, { windowSettings: () => singletonSettings });
-				await openSettingsOf('Window a');
-				const failures: Array<() => void> = [];
-				for (let heldSave = 0; heldSave < 2; heldSave++) {
-					settingsSet.mockImplementationOnce(
-						() =>
-							new Promise((_resolve, reject) => failures.push(() => reject(new Error('no IPC'))))
-					);
-				}
-				settingsSet.mockRejectedValueOnce(new Error('no IPC'));
-				const snapSwitch = screen.getByRole('switch', { name: 'Snap windows' });
-
-				await fireEvent.click(snapSwitch);
-				await fireEvent.click(snapSwitch);
-				await fireEvent.click(snapSwitch);
-				failures[0]();
-				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(2));
-				await new Promise((resolve) => setTimeout(resolve, 0));
-
-				expect(snapSwitch).not.toBeChecked();
-
-				failures[1]();
-				await waitFor(() => expect(settingsSet).toHaveBeenCalledTimes(3));
-				await new Promise((resolve) => setTimeout(resolve, 0));
-
-				expect(snapSwitch).toBeChecked();
-				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting");
+				expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the settings");
+				expect(screen.getByRole('switch', { name: 'Snap windows' })).not.toBeChecked();
 			});
 
 			it('forgets what was chosen when the dialog is opened again, so a change made elsewhere shows', async () => {
@@ -2085,7 +2041,7 @@ describe('WindowManager', () => {
 				const { rerender } = render(WindowManager, { windowSettings: () => settingsOf(true) });
 				await openSettingsOf('Window a');
 				await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
-				await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+				await saveDialog();
 
 				await rerender({ windowSettings: () => settingsOf(true) });
 				await openSettingsOf('Window a');
@@ -2093,7 +2049,7 @@ describe('WindowManager', () => {
 				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
 			});
 
-			it('shows no mark, no reset button and neither of the two buttons, also with several windows', async () => {
+			it('shows no mark, no reset button and no "Use as default", also with several windows', async () => {
 				activeLayout(
 					instance('a', {
 						moduleId: 'streamline.library',
@@ -2108,9 +2064,7 @@ describe('WindowManager', () => {
 				expect(screen.getByRole('switch', { name: 'Snap windows' })).toBeChecked();
 				expect(screen.queryByRole('img', { name: /own value/ })).not.toBeInTheDocument();
 				expect(screen.queryByRole('button', { name: /^Reset to default/ })).not.toBeInTheDocument();
-				expect(
-					screen.queryByRole('button', { name: /default|all windows|apply/i })
-				).not.toBeInTheDocument();
+				expect(screen.queryByRole('button', { name: /default/i })).not.toBeInTheDocument();
 			});
 		});
 
@@ -2123,10 +2077,14 @@ describe('WindowManager', () => {
 			const marks = () => screen.queryAllByRole('img', { name: 'This window has its own value' });
 			const resetButton = (label: string) =>
 				screen.queryByRole('button', { name: `Reset to default: ${label}` });
-			const makeDefault = () =>
-				fireEvent.click(screen.getByRole('button', { name: 'Make this the default' }));
-			const useForAll = () =>
-				fireEvent.click(screen.getByRole('button', { name: 'Use for all windows' }));
+			const useAsDefault = async (choice: string) => {
+				await fireEvent.click(screen.getByRole('button', { name: 'Use as default' }));
+				await fireEvent.click(screen.getByRole('menuitem', { name: choice }));
+				await settled();
+			};
+			const makeDefault = () => useAsDefault('For new windows');
+			const useForAll = () => useAsDefault('For new and all open windows');
+			const usedFor = () => screen.getByRole('status').textContent?.trim();
 			const closeDialog = () => fireEvent.click(screen.getByRole('button', { name: 'Close' }));
 			const askSwitch = () => screen.getByRole('switch', { name: 'Ask before removing' });
 			const tipsSwitch = () => screen.getByRole('switch', { name: 'Show tips' });
@@ -2215,29 +2173,17 @@ describe('WindowManager', () => {
 					expect(marks()).toHaveLength(0);
 
 					await fireEvent.click(tipsSwitch());
+					await saveDialog();
 
 					expect(savedSettings('a')).toEqual({ showTips: true });
+					expect(windowDefaultsMerge).not.toHaveBeenCalled();
+					await openSettingsOf('Window a');
 					expect(marks()).toHaveLength(1);
 					expect(resetButton('Show tips')).toBeInTheDocument();
-					expect(windowDefaultsMerge).not.toHaveBeenCalled();
 					await closeDialog();
 					await openSettingsOf('Window b');
 					expect(tipsSwitch()).not.toBeChecked();
 					expect(marks()).toHaveLength(0);
-				});
-
-				it("counts a value that equals the default as the window's own", async () => {
-					windowDefaults.mockResolvedValue({ 'streamline.library': '{"showTips":true}' });
-					bothWindows();
-					render(WindowManager, { windowSettings: settingsOfLibraries });
-					await openSettingsOf('Window a');
-
-					await fireEvent.click(tipsSwitch());
-					await fireEvent.click(tipsSwitch());
-
-					expect(tipsSwitch()).toBeChecked();
-					expect(savedSettings('a')).toEqual({ showTips: true });
-					expect(marks()).toHaveLength(1);
 				});
 			});
 
@@ -2249,8 +2195,11 @@ describe('WindowManager', () => {
 					await openSettingsOf('Window a');
 
 					await fireEvent.click(resetButton('Show tips')!);
+					expect(settingsCalls()).toHaveLength(0);
+					await saveDialog();
 
 					expect(savedSettings('a')).toEqual({ folderId: 'pop' });
+					await openSettingsOf('Window a');
 					expect(tipsSwitch()).toBeChecked();
 					expect(marks()).toHaveLength(0);
 					expect(resetButton('Show tips')).not.toBeInTheDocument();
@@ -2273,36 +2222,19 @@ describe('WindowManager', () => {
 					await openSettingsOf('Window a');
 
 					await fireEvent.click(resetButton('Show tips')!);
+					await saveDialog();
 
 					expect(settingsCalls().map(([instanceId]) => instanceId)).toEqual(['a']);
 				});
-
-				it('puts the value back and says so when the save fails', async () => {
-					vi.spyOn(console, 'warn').mockImplementation(() => {});
-					bothWindows('{"showTips":true}');
-					render(WindowManager, { windowSettings: settingsOfLibraries });
-					await openSettingsOf('Window a');
-					layoutUpdateInstance.mockRejectedValue(new Error('no IPC'));
-
-					await fireEvent.click(resetButton('Show tips')!);
-
-					await waitFor(() =>
-						expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
-					);
-					expect(tipsSwitch()).toBeChecked();
-					expect(marks()).toHaveLength(1);
-				});
 			});
 
-			describe('making this the default', () => {
+			describe('"Use as default" for new windows', () => {
 				it('is there for the only window of its module, as it counts for new windows too', async () => {
 					activeLayout(instance('a', { moduleId: 'streamline.library' }));
 					render(WindowManager, { windowSettings: settingsOfLibraries });
 					await openSettingsOf('Window a');
 
-					expect(screen.getByRole('button', { name: 'Make this the default' })).toBeInTheDocument();
-					expect(screen.getByRole('button', { name: 'Use for all windows' })).toBeInTheDocument();
-					expect(screen.queryByRole('button', { name: /apply/i })).not.toBeInTheDocument();
+					expect(screen.getByRole('button', { name: 'Use as default' })).toBeInTheDocument();
 				});
 
 				it('changes the default and leaves the windows that have their own value as they are', async () => {
@@ -2320,7 +2252,8 @@ describe('WindowManager', () => {
 						'streamline.library',
 						'{"showTips":true}'
 					);
-					await waitFor(() => expect(savedSettings('a')).toEqual({}));
+					expect(savedSettings('a')).toEqual({});
+					expect(usedFor()).toBe('Used for 2 windows');
 					expect(settingsCalls().map(([instanceId]) => instanceId)).toEqual(['a']);
 					expect(tipsSwitch()).toBeChecked();
 					expect(marks()).toHaveLength(0);
@@ -2332,6 +2265,27 @@ describe('WindowManager', () => {
 					await openSettingsOf('Window c');
 					expect(tipsSwitch()).toBeChecked();
 					expect(marks()).toHaveLength(0);
+				});
+
+				it('saves what was changed in the window and makes it the default, in one go', async () => {
+					bothWindows('{"askBeforeRemoving":false}');
+					render(WindowManager, { windowSettings: settingsOfLibraries });
+					await openSettingsOf('Window a');
+					await fireEvent.click(tipsSwitch());
+
+					await makeDefault();
+
+					expect(JSON.parse(windowDefaultsMerge.mock.calls[0][1])).toEqual({
+						askBeforeRemoving: false,
+						showTips: true
+					});
+					expect(savedSettings('a')).toEqual({});
+					expect(usedFor()).toBe('Used for 2 windows');
+					expect(marks()).toHaveLength(0);
+					await closeDialog();
+					await openSettingsOf('Window b');
+					expect(tipsSwitch()).toBeChecked();
+					expect(askSwitch()).not.toBeChecked();
 				});
 
 				it('keeps the defaults the module had for other settings', async () => {
@@ -2357,9 +2311,7 @@ describe('WindowManager', () => {
 
 					await makeDefault();
 
-					await waitFor(() =>
-						expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
-					);
+					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the settings");
 					expect(settingsCalls()).toHaveLength(0);
 					expect(marks()).toHaveLength(1);
 					await closeDialog();
@@ -2368,7 +2320,7 @@ describe('WindowManager', () => {
 				});
 			});
 
-			describe('using the values for all windows', () => {
+			describe('"Use as default" for new and all open windows', () => {
 				it('changes the default and resets the windows that have their own value', async () => {
 					activeLayout(
 						instance('a', { moduleId: 'streamline.library', settingsJson: '{"showTips":true}' }),
@@ -2388,8 +2340,9 @@ describe('WindowManager', () => {
 						'streamline.library',
 						'{"showTips":true}'
 					);
-					await waitFor(() => expect(savedSettings('b')).toEqual({}));
+					expect(savedSettings('b')).toEqual({});
 					expect(savedSettings('a')).toEqual({});
+					expect(usedFor()).toBe('Used for 3 windows');
 					expect(
 						settingsCalls()
 							.map(([instanceId]) => instanceId)
@@ -2426,9 +2379,8 @@ describe('WindowManager', () => {
 
 					await useForAll();
 
-					await waitFor(() =>
-						expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the setting")
-					);
+					expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the settings");
+					expect(usedFor()).toBe('');
 					await closeDialog();
 					await openSettingsOf('Window b');
 					expect(tipsSwitch()).not.toBeChecked();
@@ -2439,20 +2391,21 @@ describe('WindowManager', () => {
 			describe('a module whose windows share one state', () => {
 				const shared: WindowSetting[] = [{ ...showTips, shared: 'module' }];
 
-				it('saves a setting once for the module, shows it in every window, and has no buttons', async () => {
+				it('saves a setting once for the module, shows it in every window, and has no "Use as default"', async () => {
 					bothWindows('{"showTips":false}');
 					render(WindowManager, { windowSettings: () => shared });
 					await openSettingsOf('Window a');
 
 					await fireEvent.click(tipsSwitch());
+					expect(screen.queryByRole('button', { name: /default/ })).toBeNull();
+					expect(windowDefaultsMerge).not.toHaveBeenCalled();
+					await saveDialog();
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
 						'streamline.library',
 						'{"showTips":true}'
 					);
 					expect(settingsCalls()).toHaveLength(0);
-					expect(screen.queryByRole('button', { name: /default|all windows/ })).toBeNull();
-					await closeDialog();
 					await openSettingsOf('Window b');
 					expect(tipsSwitch()).toBeChecked();
 				});
@@ -2495,7 +2448,7 @@ describe('WindowManager', () => {
 					showTips
 				];
 
-				it('shows marks, reset buttons and the two buttons for the window settings only', async () => {
+				it('shows marks, reset buttons and "Use as default" for the window settings only', async () => {
 					bothWindows('{"showTips":true}');
 					render(WindowManager, { windowSettings: () => mixed });
 					await openSettingsOf('Window a');
@@ -2506,7 +2459,7 @@ describe('WindowManager', () => {
 							'button'
 						)
 					).not.toBeInTheDocument();
-					expect(screen.getByRole('button', { name: 'Make this the default' })).toBeInTheDocument();
+					expect(screen.getByRole('button', { name: 'Use as default' })).toBeInTheDocument();
 				});
 
 				it('saves a shared setting through the app and a window setting in the window', async () => {
@@ -2516,6 +2469,7 @@ describe('WindowManager', () => {
 
 					await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
 					await fireEvent.click(tipsSwitch());
+					await saveDialog();
 
 					expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
 					expect(savedSettings('a')).toEqual({ showTips: true });
@@ -2528,6 +2482,7 @@ describe('WindowManager', () => {
 					await fireEvent.click(screen.getByRole('switch', { name: 'Snap windows' }));
 
 					await makeDefault();
+					expect(settingsSet).toHaveBeenCalledExactlyOnceWith('ui.snapWindows', false);
 
 					expect(windowDefaultsMerge).toHaveBeenCalledExactlyOnceWith(
 						'streamline.library',
@@ -2676,10 +2631,14 @@ describe('WindowManager', () => {
 
 			await fireEvent.click(within(dialogOf('a')).getByRole('switch', { name: 'Show tips' }));
 
-			const saved = layoutUpdateInstance.mock.calls.filter(([, patch]) => 'settingsJson' in patch);
-			expect(saved).toEqual([['a', { settingsJson: '{"showTips":true}' }]]);
 			expect(within(dialogOf('a')).getByRole('switch')).toBeChecked();
 			expect(within(dialogOf('b')).getByRole('switch')).not.toBeChecked();
+			await fireEvent.click(within(dialogOf('a')).getByRole('button', { name: 'Save' }));
+			await waitFor(() => expect(slotOf('a')).toBeUndefined());
+
+			const saved = layoutUpdateInstance.mock.calls.filter(([, patch]) => 'settingsJson' in patch);
+			expect(saved).toEqual([['a', { settingsJson: '{"showTips":true}' }]]);
+			expect(dialogOf('b')).toBeInTheDocument();
 		});
 
 		it('comes to the front with its window when it is pressed, above every window', async () => {

@@ -40,15 +40,23 @@ export type WindowSetting =
 			onPage?: boolean;
 	  } & Kind);
 
-/** A setting as the dialog shows it. `own` is true when the window has a value of its own. */
-export type ShownSetting = WindowSetting & { own: boolean };
+/**
+ * A setting as the dialog shows it. `own` is true when the window has a value of its own, and
+ * `fallback` is what it shows without one.
+ */
+export type ShownSetting = WindowSetting & { own: boolean; fallback: SettingValue };
+
+/** By the key of the setting. One that goes back to the default has `undefined`. */
+export type SettingChanges = Readonly<Record<string, SettingValue | undefined>>;
 
 /** What the page of a module in its settings dialog works with. */
 export interface PageSettings extends PageInDialog {
-	/** Of all settings of the module, also those that the dialog itself shows. */
+	/** Of all settings of the module, also those that the dialog itself shows, with every change. */
 	readonly values: SettingValues;
-	/** Rejects when there is no such setting, when it doesn't take the value, or when it isn't saved. */
-	save(key: string, value: unknown): Promise<unknown>;
+	/** The dialog keeps it until Save. Throws when there is no such setting, or it doesn't take the value. */
+	save(key: string, value: unknown): void;
+	/** What the dialog waits for after the user pressed Save, before it saves anything. */
+	beforeSave(work: () => Promise<unknown>): void;
 }
 
 /** What the content of a module window can read and save. */
@@ -131,13 +139,45 @@ export function shownSettings(
 ): ShownSetting[] {
 	return declared.map((setting) => {
 		const own = setting.shared ? undefined : savedValue(saved.window, setting);
-		const fallback = savedValue(setting.shared === 'app' ? saved.shared : saved.defaults, setting);
-		return {
-			...setting,
-			value: own ?? fallback ?? setting.value,
-			own: own !== undefined
-		} as ShownSetting;
+		const chosen = savedValue(setting.shared === 'app' ? saved.shared : saved.defaults, setting);
+		const fallback = chosen ?? setting.value;
+		return { ...setting, value: own ?? fallback, own: own !== undefined, fallback } as ShownSetting;
 	});
+}
+
+/** The page of the module shows it, and the form doesn't. */
+export const isOnPage = (setting: WindowSetting) =>
+	setting.shared !== 'app' && setting.onPage === true;
+
+/**
+ * The changes that are still about one of the settings, which an update of the module can take away
+ * or change. A value that no longer fits stays when the form can show it as a wrong entry.
+ */
+export function changesOf(settings: ShownSetting[], changes: SettingChanges): SettingChanges {
+	return Object.fromEntries(
+		Object.entries(changes).filter(([key, value]) => {
+			const setting = settings.find((candidate) => candidate.key === key);
+			if (!setting) return false;
+			if (value === undefined) return !setting.shared;
+			return takes(setting, value) || (!isOnPage(setting) && typeof value === typeof setting.value);
+		})
+	);
+}
+
+/** The settings as they will be once the changes are saved. */
+export function withChanges(settings: ShownSetting[], changes: SettingChanges): ShownSetting[] {
+	return settings.map((setting) => {
+		if (!Object.hasOwn(changes, setting.key)) return setting;
+		const value = changes[setting.key];
+		const own = value !== undefined && !setting.shared;
+		return { ...setting, value: value ?? setting.fallback, own } as ShownSetting;
+	});
+}
+
+/** Waits for all of them, and then throws the first failure. */
+export async function allSaved(saves: Promise<unknown>[]) {
+	const failed = (await Promise.allSettled(saves)).find((save) => save.status === 'rejected');
+	if (failed) throw failed.reason;
 }
 
 /**

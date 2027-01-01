@@ -297,17 +297,25 @@ The app draws the settings from the manifest itself (#639). It also has the fram
 
 A module that needs more than the form gets a second page in that dialog (`[settingsPage]`). It is the same frame in the same sandbox, from the same component (`ModuleFrame.svelte`), and the same goes for a pop-out later on. It gets less than the page in a window:
 
-- It can save a setting of its own manifest, with a value that the manifest allows. The app checks both, and saves it as the form does. The page never says which window it is about.
+- It can change a setting of its own manifest, to a value that the manifest allows. The app checks both, and keeps it until the user presses Save, as it does for the form. The page never says which window it is about.
 - It has no messages, covers, songs or meters. The app refuses those there with `unsupported`, also when the page asks for them without `hostApi`.
 - The height comes from the manifest. The page has no way to ask for another one, so it can't move the dialog or push its buttons away.
-- It can say that something isn't saved. The app then asks before it closes the dialog, and that question is of the app. "Close anyway" always works, so a module can't keep the user in there.
+- It can say that it has something unsaved, such as a wrong entry. Save then saves nothing and gives the page the focus. Cancel, the X and Escape always close the dialog, so a module can't keep the user in there.
 - It can close the dialog, because Escape in a frame has to come from the page. The dialog closes itself then, and no key goes to the rest of the app. A module that lies about it closes its own settings and nothing else.
+
+Nothing changes before Save (#962). What the user changes, in the form and on the page, is in one list in the dialog (`WindowSettings.svelte`). The dialog and the page show the saved values with that list on top. Save sends the list to the host, and Cancel throws it away with the dialog. So the window, the logic and the host never get a value that isn't saved, and a maker can't forget to undo one. We could also have left this to the page, with an event for Save and one for Cancel. Then each maker writes that again, and a page that hangs keeps what the user changed.
+
+The page tells of a change over its port, and a field in it only has one once the user leaves it. A press on Save takes the focus out of the page, but the message can come after the press. So at Save the app first asks the page for what it still has (`saving`). The script of the host takes the focus off the field. It answers (`readyToSave`) once the page has the answer to every save that it sent, and the module had its turn after that. A page that calls `setUnsaved(false)` after its save is then ready at the first press. The app waits for a second at most, as the page can hang, and then saves what it has.
+
+"Use as default" saves the window in the same way, then makes its values the default and leaves the dialog open. When another window changes the default meanwhile, the settings that the user didn't touch show the new value.
+
+An update of the module can change the settings while the dialog is open. A change that no longer fits then shows as a wrong entry, which stops Save. The change of a setting that is gone is dropped, and so is one that no longer fits and that only the page shows, as the form has no place to show it.
 
 The app doesn't hear Tab in a frame either. An empty stop after the page gives the focus to the next button of the dialog. Without that it goes to what is behind the dialog.
 
 In WebKitGTK, after a click in the page, `document.activeElement` of the app can still be what had the focus in the dialog before. So that stop doesn't go by it.
 
-A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at the question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab, has the pointer on the page or used touch last. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
+A page can also take the keyboard. Until the user has clicked in it, WebKitGTK ignores its `focus()`. After one click, a page that calls `window.focus()` and `focus()` on a field of its own gets every key, also while the user is at a button of the dialog or at a question of the app. `inert`, `visibility: hidden`, `display: none` and `pointer-events: none` on the frame don't prevent that. The app does get a `focusout` then, and `document.activeElement` is the frame. So the dialog gives the focus back, unless the user went there with Tab, has the pointer on the page or used touch last. At the question it always does. Measured in WebKitGTK, that takes 8 ms. When it happens more than 5 times in a second, the dialog closes the page.
 
 The app can't always tell a user from a page that takes the focus. #881 settles the keyboard for all windows of modules, and with it these limits:
 
@@ -320,7 +328,7 @@ A page that didn't load, that the dialog closed or whose module crashed leaves i
 
 ### A module opens a dialog of the app, one at a time
 
-A page in a window can ask the app for a dialog over that window (#880): a question with two buttons, or a dialog with a page of the module in it. The page is again the same frame in the same sandbox. Around it is the same dialog as around the page for the settings (`PageDialog.svelte`), so what is above about the focus, Escape and something unsaved goes for both. It gets as little as the page for the settings does. In place of the settings it has the value that the window gave along, and it can give one back.
+A page in a window can ask the app for a dialog over that window (#880): a question with two buttons, or a dialog with a page of the module in it. The page is again the same frame in the same sandbox. Around it is the same dialog as around the page for the settings (`PageDialog.svelte`), so what is above about the focus and Escape goes for both. This one has no Save of the app, so the app asks before it closes on something unsaved. That question is of the app, and "Close anyway" always works. The page gets as little as the one for the settings does. In place of the settings it has the value that the window gave along, and it can give one back.
 
 Such a dialog is in front of all windows and takes the keyboard. This keeps it from getting in the way of the user (`page-dialogs.svelte.ts`):
 

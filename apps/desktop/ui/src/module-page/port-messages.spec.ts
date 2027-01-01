@@ -48,6 +48,7 @@ describe('the requests of a page', () => {
 		{ id: 8, kind: 'saveSetting', key: 'greeting', value: '' },
 		{ id: 9, kind: 'setUnsaved', unsaved: true },
 		{ id: 9, kind: 'escape' },
+		{ id: 9, kind: 'readyToSave' },
 		{ id: 10, kind: 'ask', question: QUESTION },
 		{ id: 10, kind: 'ask', question: { ...QUESTION, title: 'Jingles', destructive: true } },
 		{ id: 11, kind: 'openDialog', dialog: DIALOG },

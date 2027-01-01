@@ -1,6 +1,6 @@
 import { fireEvent, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	ROW_HEIGHT,
 	LIST_HEIGHT,
@@ -725,6 +725,95 @@ describe('Library', () => {
 			expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(1);
 		});
 
+		describe('near an edge of the list', () => {
+			const SCROLLED = 100 * ROW_HEIGHT;
+			/** About the list of a window of 320x240: every row has a part near an edge. */
+			const SMALL_LIST = 100;
+			const inList = (y: number): Position => ({ x: LIST_LEFT + 20, y: LIST_TOP + y });
+
+			beforeEach(() => void vi.useFakeTimers());
+			afterEach(() => void vi.useRealTimers());
+
+			/** A list of this height, scrolled down, of which Song 104 was clicked. */
+			async function scrolledList(height = LIST_HEIGHT) {
+				const rectOf = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+				const other = rectOf.getMockImplementation()!;
+				rectOf.mockImplementation(function (this: HTMLElement) {
+					const rect = other.call(this);
+					return this.hasAttribute('data-library-list')
+						? ({ ...rect, height, bottom: rect.top + height } as DOMRect)
+						: rect;
+				});
+				const view = renderLibrary({ total: 1_000, first: [] });
+				await vi.advanceTimersByTimeAsync(0);
+				await scrollTo(SCROLLED);
+				await fireEvent.click(screen.getByRole('button', { name: 'Song 104' }));
+				return { ...view, pointer: drag() };
+			}
+
+			const presses = [
+				['a plain press', {}],
+				['Ctrl', { ctrlKey: true }],
+				['Shift', { shiftKey: true }]
+			] as const;
+			const places = [
+				['the last visible row', LIST_HEIGHT, LIST_HEIGHT - 16],
+				['the top row of a scrolled list', LIST_HEIGHT, 16],
+				['a row of a small list', SMALL_LIST, 76]
+			] as const;
+
+			it.each(
+				places.flatMap(([place, height, y]) =>
+					presses.map(([press, held]) => [press, place, held, height, y] as const)
+				)
+			)(
+				'does not scroll or move anything for %s that shakes on %s',
+				async (_press, _place, held, height, y) => {
+					const { host, pointer } = await scrolledList(height);
+
+					pointer.start(inList(y), held);
+					await vi.advanceTimersByTimeAsync(0);
+					pointer.move(inList(y + 5));
+					await vi.advanceTimersByTimeAsync(100);
+					expect(list().scrollTop).toBe(SCROLLED);
+					pointer.end(inList(y + 5));
+
+					expect(host.move).not.toHaveBeenCalled();
+				}
+			);
+
+			it.each([
+				['on into the next row', SMALL_LIST, 76, [92], 1],
+				['past the bottom of the list and back', LIST_HEIGHT, 424, [450, 424], 1],
+				['past the top of the list and back', LIST_HEIGHT, 16, [-10, 16], -1],
+				['to another row and back', LIST_HEIGHT, 424, [220, 424], 1]
+			])(
+				'scrolls under a drag from an edge row that goes %s',
+				async (_way, height, pressedAt, path, direction) => {
+					const { pointer } = await scrolledList(height);
+
+					pointer.start(inList(pressedAt));
+					for (const y of path) pointer.move(inList(y));
+					await vi.advanceTimersByTimeAsync(100);
+
+					expect(Math.sign(list().scrollTop - SCROLLED)).toBe(direction);
+					pointer.end({ x: 900, y: 900 });
+				}
+			);
+
+			it('still scrolls under files from the file manager after a click that shook', async () => {
+				const { pointer, rerender } = await scrolledList();
+
+				pointer.start(inList(LIST_HEIGHT - 16));
+				pointer.move(inList(LIST_HEIGHT - 11));
+				pointer.end(inList(LIST_HEIGHT - 11));
+				await rerender({ dragOver: inList(LIST_HEIGHT - 4) });
+				await vi.advanceTimersByTimeAsync(100);
+
+				expect(list().scrollTop).toBeGreaterThan(SCROLLED);
+			});
+		});
+
 		describe('with Ctrl, Cmd or Shift held at the press', () => {
 			const selected = () =>
 				screen
@@ -868,24 +957,6 @@ describe('Library', () => {
 				pointer.end(onRow(3));
 			});
 
-			it('scrolls the list while the pointer is on the pressed row at the bottom edge', async () => {
-				vi.useFakeTimers();
-				try {
-					renderLibrary({ total: 1_000, first: [] });
-					await vi.advanceTimersByTimeAsync(0);
-					const pointer = drag();
-
-					pointer.start(onRow(9), { ctrlKey: true });
-					pointer.move({ x: LIST_LEFT + 20, y: LIST_TOP + LIST_HEIGHT - 4 });
-					await vi.advanceTimersByTimeAsync(100);
-
-					expect(list().scrollTop).toBeGreaterThan(0);
-					pointer.end({ x: 900, y: 900 });
-				} finally {
-					vi.useRealTimers();
-				}
-			});
-
 			it('selects the range with Shift, as a Shift+click does, and drags all of it', async () => {
 				const { host, pointer } = await clickedSong1();
 
@@ -964,6 +1035,22 @@ describe('Library', () => {
 					expect(host.move).toHaveBeenCalledExactlyOnceWith('all-media', range, 605)
 				);
 				expect(host.dragSongs).toHaveBeenCalledExactlyOnceWith('all-media', range);
+			});
+
+			it('scrolls when the pointer left the pressed row and came back before the answer', async () => {
+				let answer: (entryIds: number[]) => void = () => {};
+				const { pointer, scrolled } = await farFromTheClickedSong(
+					() => new Promise((resolve) => (answer = resolve))
+				);
+				const nearTheBottom = { x: LIST_LEFT + 20, y: LIST_TOP + LIST_HEIGHT - 16 };
+
+				pointer.start(nearTheBottom, { shiftKey: true });
+				pointer.move(scrolled(604));
+				pointer.move(nearTheBottom);
+				answer(everyEntry);
+
+				await vi.waitFor(() => expect(list().scrollTop).toBeGreaterThan(600 * ROW_HEIGHT));
+				pointer.end({ x: 900, y: 900 });
 			});
 
 			/** A range of the host, asked for by a Shift press on Song 602 that moved, and not answered yet. */

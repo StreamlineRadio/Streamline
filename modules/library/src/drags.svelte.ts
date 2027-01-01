@@ -137,6 +137,11 @@ export function createDrags(library: DragsContext) {
 	let heldEntryId: number | undefined;
 	/** A selected song pressed with Ctrl or Cmd: let go on its row, it leaves the selection, as on a click. */
 	let takenOutOnItsRow: number | undefined;
+	/**
+	 * The row that songs of this list were pressed on, until the pointer leaves it. The list does
+	 * not scroll before, or a click that moves a little near an edge would move them.
+	 */
+	let unleftRow = $state<number>();
 	let awaited: AwaitedDrag | undefined;
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
@@ -178,6 +183,7 @@ export function createDrags(library: DragsContext) {
 	});
 	const scrollSpeed = $derived.by(() => {
 		if (!pointer || !library.listElement || target === null) return 0;
+		if (dragging && unleftRow !== undefined) return 0;
 		const rect = library.listElement.getBoundingClientRect();
 		return isInside(pointer, rect) ? edgeSpeed(pointer.y, rect.top, rect.bottom) : 0;
 	});
@@ -429,6 +435,7 @@ export function createDrags(library: DragsContext) {
 			if (!item) return false;
 			// A drag that still waited for its range is over.
 			awaited = undefined;
+			unleftRow = index;
 			heldEntryId = press.shift || press.additive ? item.entryId : undefined;
 			takenOutOnItsRow =
 				press.additive && !press.shift && selection.has(item.entryId) ? item.entryId : undefined;
@@ -445,6 +452,10 @@ export function createDrags(library: DragsContext) {
 			return true;
 		},
 		move(at, { shift, add }) {
+			const list = library.listElement;
+			const isOnPressedRow =
+				list && isInside(at, list.getBoundingClientRect()) && rowAt(list, at.y) === unleftRow;
+			if (!isOnPressedRow) unleftRow = undefined;
 			if (awaited) awaited.moved = [at, { shift, add }];
 			if (!dragging) return;
 			outgoing?.move({ ...at, shift, copy: add });

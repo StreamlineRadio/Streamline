@@ -313,7 +313,8 @@ struct State {
     on_trial: Option<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
-    /// Who made each of those, without the spaces around the name.
+    /// Who made each of those, without the spaces around the name. Not of one that was removed with
+    /// what it stored.
     authors: HashMap<String, String>,
     windows: Vec<ModuleWindow>,
     /// What the user chose for all windows of a module, by module id, as a JSON object.
@@ -675,6 +676,7 @@ impl ModuleLifecycle {
                 module_storage::remove_all(conn, &id)?;
                 module_instances::forget_settings(conn, &id)?;
                 window_defaults::forget(conn, &id)?;
+                names::forget_author(conn, &id)?;
             }
             Ok(())
         });
@@ -685,6 +687,9 @@ impl ModuleLifecycle {
             return Err(RemoveError::Db(err.to_string()));
         }
         state.switches.remove(module_id);
+        if !keeps_data {
+            state.authors.remove(module_id);
+        }
         drop(state);
         self.forget_the_code_of_gone_plugins();
         Ok(())
@@ -700,6 +705,13 @@ impl ModuleLifecycle {
     /// The name of a plugin that was ever read here, by language.
     pub fn name_of(&self, module_id: &str) -> Option<Name> {
         self.lock().names.get(module_id).cloned()
+    }
+
+    /// Who made a plugin that is installed, or that was removed with its data kept.
+    pub(crate) fn author_of(&self, module_id: &str) -> Option<String> {
+        let state = self.lock();
+        let author = state.authors.get(module_id);
+        author.filter(|author| !author.is_empty()).cloned()
     }
 
     /// The names of the plugins that run now, and can't without this one.
@@ -1379,6 +1391,10 @@ impl ModuleLifecycle {
     /// Keeps the name and the maker for when the module is gone, or isn't read again.
     fn remember(&self, module_id: &str, name: &Name, author: &str) {
         let mut state = self.lock();
+        // It was removed while it was being read.
+        if state.package(module_id).is_none() {
+            return;
+        }
         let known_author = state.authors.get(module_id).map(String::as_str);
         if state.names.get(module_id) != Some(name) || known_author != Some(author) {
             state.names.insert(module_id.to_owned(), name.clone());

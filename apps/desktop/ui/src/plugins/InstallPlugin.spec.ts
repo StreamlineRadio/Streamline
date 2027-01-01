@@ -30,6 +30,7 @@ const asking: OpenInstall = {
 	file: 'jingles.slplugin',
 	plugin,
 	update: null,
+	keptFrom: null,
 	step: { kind: 'asking' }
 };
 const updating = (change: VersionChange, affected: Record<string, string>[] = []) => ({
@@ -342,6 +343,37 @@ describe('InstallPlugin', () => {
 			expect(button('Cancel')).toHaveFocus();
 		}
 	);
+
+	it.each([
+		[
+			'en',
+			'Streamline still has the settings of a plugin with this id, and what it stored. That one was from \u2068Alice\u2069. This one is from \u2068Bob\u2069, and gets all of that.'
+		],
+		[
+			'nl',
+			'Streamline heeft nog de instellingen en opgeslagen gegevens van een plugin met dit id. Die was van \u2068Alice\u2069. Deze is van \u2068Bob\u2069, en krijgt ze allemaal.'
+		]
+	] as const)(
+		'names the maker whose data the plugin gets, and lets the user install it, in %s',
+		async (language, message) => {
+			overwriteGetLocale(() => language);
+			renderWindow({ ...asking, plugin: { ...plugin, author: ' Bob ' }, keptFrom: 'Alice' });
+
+			expect(status()).toHaveTextContent(message);
+			const [cancel, install] = screen.getAllByRole('button').slice(-2);
+			expect(cancel).toHaveFocus();
+			lookAtIt();
+			await fireEvent.click(install, { detail: 1 });
+
+			expect(pluginInstallConfirm).toHaveBeenCalledExactlyOnceWith(5);
+		}
+	);
+
+	it('says nothing about kept data when there is none of another maker', () => {
+		renderWindow(asking);
+
+		expect(status()).not.toHaveTextContent('still has');
+	});
 
 	it('says nothing about the maker of a version from the same one', () => {
 		renderWindow(updating('newer'));

@@ -142,6 +142,7 @@
 	"plugin_install_checking": "Het bestand wordt gelezen…",
 	"plugin_install_own_risk": "Een plugin installeren doe je op eigen risico.",
 	"plugin_install_not_checked": "Streamline controleert plugins niet, en kan niet zien of deze echt van de genoemde maker komt.",
+	"plugin_install_kept_from": "Streamline heeft nog de instellingen en opgeslagen gegevens van een plugin met dit id. Die was van {kept}. Deze is van {maker}, en krijgt ze allemaal.",
 	"plugin_install_access": "Een plugin kan alles gebruiken wat Streamline aan plugins aanbiedt, en vraagt jou dat niet eerst. De plugin kan je Bibliotheek lezen en wijzigen, zien waar de bestanden op deze computer staan, en die bestanden verwijderen. Ook kan de plugin de decks bedienen, zelfs als er wordt uitgezonden.",
 	"plugin_install_trust": "Installeer alleen een plugin van een maker die je vertrouwt.",
 	"plugin_install_installing": "Bezig met installeren…",

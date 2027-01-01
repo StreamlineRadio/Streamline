@@ -1,6 +1,7 @@
 //! The names of the plugins that were read here, so that a window of one that is gone can still
-//! say which it was, and who made them, for the list of the modules. They are in the `settings`
-//! table, under keys that hold the module id.
+//! say which it was, and who made them. The list of the modules shows the maker, and the maker of a
+//! plugin that is gone stays as long as what it stored. They are in the `settings` table, under keys
+//! that hold the module id.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -52,4 +53,8 @@ pub(crate) fn save(writer: &Writer, module_id: &str, name: &Name, author: &str) 
     if let Err(err) = written {
         tracing::warn!(module = module_id, %err, "the name of a module is not saved");
     }
+}
+
+pub(crate) fn forget_author(conn: &Connection, module_id: &str) -> Result<(), Error> {
+    settings::remove(conn, &format!("{AUTHOR_PREFIX}{module_id}"))
 }

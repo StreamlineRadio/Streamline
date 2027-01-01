@@ -142,6 +142,7 @@
 	"plugin_install_checking": "Reading the file…",
 	"plugin_install_own_risk": "Installing a plugin is at your own risk.",
 	"plugin_install_not_checked": "Streamline doesn't check plugins, and it can't tell whether this one really comes from the maker it names.",
+	"plugin_install_kept_from": "Streamline still has the settings of a plugin with this id, and what it stored. That one was from {kept}. This one is from {maker}, and gets all of that.",
 	"plugin_install_access": "A plugin can use everything that Streamline offers to plugins, and it doesn't ask you first. It can read and change your Library, see where the files are on this computer, and delete those files. It can also control the decks, even when you are on air.",
 	"plugin_install_trust": "Only install a plugin from a maker you trust.",
 	"plugin_install_installing": "Installing…",

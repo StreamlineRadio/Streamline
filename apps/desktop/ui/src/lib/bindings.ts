@@ -1332,6 +1332,7 @@ export type ModuleInstance = {
 };
 
 export type ModuleMessage = {
+	/**  Higher than those of the messages and toasts before it. */
 	id: number,
 	kind: ToastKind,
 	text: string,
@@ -1469,6 +1470,8 @@ export type OpenInstall_Deserialize = {
 	plugin?: PluginDetails_Deserialize | null,
 	/**  What changes for the plugin when it is installed already. */
 	update?: PluginUpdate_Deserialize | null,
+	/**  Who made the removed plugin whose kept data this one gets, when that was another maker. */
+	keptFrom?: string | null,
 	step: InstallStep_Deserialize,
 };
 
@@ -1481,6 +1484,8 @@ export type OpenInstall_Serialize = {
 	plugin: PluginDetails_Serialize | null,
 	/**  What changes for the plugin when it is installed already. */
 	update: PluginUpdate_Serialize | null,
+	/**  Who made the removed plugin whose kept data this one gets, when that was another maker. */
+	keptFrom: string | null,
 	step: InstallStep_Serialize,
 };
 

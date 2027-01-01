@@ -83,6 +83,7 @@ const APP_COMMANDS: &[&str] = &[
     "plugin_folder_files",
     "plugin_folder_install",
     "plugin_folder_open",
+    "plugin_own_folder_open",
     "plugin_install_pick",
     "plugin_install_confirm",
     "plugin_install_close",

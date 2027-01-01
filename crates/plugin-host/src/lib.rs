@@ -71,7 +71,7 @@ pub use discovery::{
     Candidate, Discovery, EXTENSION as PACKAGE_EXTENSION, Installed, Offer, PackageFile, Refusal,
     Relation, discover, is_package_file,
 };
-pub use folders::{Folders, UserFolder};
+pub use folders::{Folders, OwnFolderError, UserFolder};
 pub use install::{InstallError, Installer, PluginUpdate, VersionChange};
 pub use lifecycle::{
     InstalledPackage, LifecycleParts, ListedModule, MODULE_INTERFACE, MODULES_INSTANCE,

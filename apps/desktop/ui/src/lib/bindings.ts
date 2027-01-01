@@ -352,6 +352,8 @@ export const commands = {
 	pluginFolderInstall: (file: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_install", { file }, options),
 	/** Opens the folder that the user puts plugins in. It is made first when it isn't there yet. */
 	pluginFolderOpen: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_open", undefined, options),
+	/** Opens the folder that a plugin has for its own files. It is made first when it isn't there yet. */
+	pluginOwnFolderOpen: (moduleId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_own_folder_open", { moduleId }, options),
 	/**
 	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
 	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).

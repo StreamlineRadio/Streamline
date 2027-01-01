@@ -1,8 +1,9 @@
 //! The folders that a module can ask for, `streamline:host/folders`: those of the user, and the one that
 //! each module has for itself.
 //!
-//! The own folder has the id of the module as its name, and is made when the module asks for it. It goes
-//! when the user removes a plugin with what it stored. The database says so in the same step as the
+//! The own folder has the id of the module as its name, and is made when the module asks for it, or when
+//! the user opens it from the list of plugins. It goes when the user removes a plugin with what it
+//! stored. The database says so in the same step as the
 //! removal. So when the folder can't be deleted yet, or the app crashes before that, the next start of
 //! the app does it.
 
@@ -92,13 +93,13 @@ impl Folders {
     }
 
     /// An id has no `/`, `\` or `..` in it, and no two ids are the same name on any system.
-    fn own(&self, module: &ModuleId) -> PathBuf {
+    pub(crate) fn own(&self, module: &ModuleId) -> PathBuf {
         self.own_folders.join(module.as_str())
     }
 
     /// Makes the own folder when it isn't there. A link in its place goes, and what that points to stays: it
     /// can be anywhere, such as in the folder of another module.
-    fn make_own(&self, module: &ModuleId) -> io::Result<()> {
+    pub(crate) fn make_own(&self, module: &ModuleId) -> io::Result<()> {
         let folder = self.own(module);
         // Another window may replace the link at the same time, and use the folder right after.
         let _one_at_a_time = self.making.lock().unwrap_or_else(PoisonError::into_inner);
@@ -123,6 +124,15 @@ impl Folders {
             .map_err(|_| Error::WriterStopped)??;
         Ok(())
     }
+}
+
+/// Why there is no own folder to show to the user.
+#[derive(Debug, thiserror::Error)]
+pub enum OwnFolderError {
+    #[error("there is no such plugin")]
+    NotInstalled,
+    #[error("its folder can't be made: {0}")]
+    Make(#[from] io::Error),
 }
 
 /// Why the own folder of a removed plugin is still there, or still has to go as far as the database

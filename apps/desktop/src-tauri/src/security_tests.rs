@@ -143,6 +143,15 @@ fn a_pop_out_calls_only_the_commands_of_the_module_host() {
     }
 }
 
+#[test]
+fn main_window_may_open_the_folder_of_a_plugin() {
+    let refused = invoke_from("main", "plugin_own_folder_open").expect_err("no plugin is named");
+    assert!(
+        !refused.to_string().contains("not allowed"),
+        "the main window is not granted plugin_own_folder_open: {refused}"
+    );
+}
+
 const DECK_COMMANDS: [&str; 10] = [
     "deck_load",
     "deck_load_file",

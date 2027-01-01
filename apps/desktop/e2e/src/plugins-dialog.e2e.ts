@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -16,7 +16,20 @@ const DECK = 'streamline.deck';
 const JINGLES = 'com.example.jingles';
 const DROPPED = 'com.example.dropped';
 const WORKER = 'com.example.worker';
-const ENVIRONMENT = { STREAMLINE_AUDIO_BACKEND: 'null', LC_ALL: 'C.UTF-8', LANGUAGE: 'en' };
+// On Linux the app hands a folder to the first launcher that works. Stand-ins first on the PATH
+// write down what they are asked to open, or fail while the `fail` file exists, so no file manager
+// opens.
+const OPENER_ON_LINUX_ONLY = { skip: process.platform !== 'linux' };
+const LAUNCHERS = ['xdg-open', 'gio', 'gnome-open', 'kde-open6', 'kde-open5', 'kde-open'];
+const openerDir = path.join(tmpdir(), `streamline-e2e-opener-${process.pid}`);
+const openedFile = path.join(openerDir, 'opened.txt');
+const failFile = path.join(openerDir, 'fail');
+const ENVIRONMENT = {
+	STREAMLINE_AUDIO_BACKEND: 'null',
+	LC_ALL: 'C.UTF-8',
+	LANGUAGE: 'en',
+	PATH: `${openerDir}${path.delimiter}${process.env.PATH ?? ''}`
+};
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 /** Too long for what is beside the switches. */
@@ -131,6 +144,8 @@ describe('the list of plugins', () => {
 		);
 	const row = (moduleId: string) => `${LIST} li:has([data-control="enabled ${moduleId}"])`;
 	const loadAgain = (moduleId: string) => `${LIST} button[data-control="load ${moduleId}"]`;
+	const opened = async () =>
+		(await readFile(openedFile, 'utf8').catch(() => '')).split('\n').filter(Boolean);
 	const canLoadAgain = (moduleId: string) =>
 		run<boolean>(
 			'return document.querySelector(arguments[0]).checkVisibility({ visibilityProperty: true });',
@@ -206,6 +221,11 @@ describe('the list of plugins', () => {
 			dataDir = await mkdtemp(path.join(tmpdir(), 'streamline-e2e-'));
 			const dropIn = path.join(dataDir, 'plugins', 'drop-in');
 			await mkdir(dropIn, { recursive: true });
+			await mkdir(openerDir);
+			const launcher = `#!/bin/sh\n[ -e '${failFile}' ] && exit 1\nprintf '%s\\n' "$1" >> '${openedFile}'\n`;
+			for (const name of LAUNCHERS) {
+				await writeFile(path.join(openerDir, name), launcher, { mode: 0o755 });
+			}
 			const page = `export const mount = (element) => (element.textContent = 'jingles');`;
 			await writeFile(
 				path.join(dropIn, 'jingles.slplugin'),
@@ -253,6 +273,7 @@ describe('the list of plugins', () => {
 	after(async () => {
 		await app?.stop();
 		if (dataDir) await rm(dataDir, { recursive: true, force: true });
+		await rm(openerDir, { recursive: true, force: true });
 	});
 
 	it('installs what is in the plugin folder, one after the other, and is back each time', async () => {
@@ -459,6 +480,58 @@ describe('the list of plugins', () => {
 		await says(row(WORKER), WORKS_IN_BACKGROUND);
 		await closeList();
 	});
+
+	it(
+		'opens the folder that a plugin has for its files, and makes it first when it is not there',
+		OPENER_ON_LINUX_ONLY,
+		async () => {
+			const own = path.join(dataDir, 'plugin-data', JINGLES);
+			await openList();
+			assert.equal(await isThere(`${control('folder', DECK)} button`), false);
+			// Every row keeps the room for it, so the switches of all rows are under each other.
+			const columns = new Set<number>();
+			for (const moduleId of [DECK, JINGLES, WORKER]) {
+				columns.add((await placesOf(control('enabled', moduleId)))[0].x);
+			}
+			assert.equal(columns.size, 1);
+			await scrollTo(row(JINGLES));
+			const inList = await listPlaces();
+			await assert.rejects(stat(own));
+
+			await press(`${control('folder', JINGLES)} button`);
+
+			await waitUntil('the file manager to get the folder', async () =>
+				(await opened()).includes(own)
+			);
+			assert.ok((await stat(own)).isDirectory());
+			assert.deepEqual(await opened(), [own]);
+			assert.deepEqual(await listPlaces(), inList);
+
+			await writeFile(failFile, '');
+			try {
+				await press(`${control('folder', JINGLES)} button`);
+				await waitUntil('the warning about the folder', () =>
+					run<boolean>(
+						`return [...document.querySelectorAll(arguments[0])].some((message) =>
+							/folder where \\W*Jingles\\W* keeps its files/.test(message.innerText)
+						);`,
+						MESSAGE
+					)
+				);
+				assert.deepEqual(await listPlaces(), inList);
+			} finally {
+				await rm(failFile, { force: true });
+			}
+			// The warning would lie over the list of the next test.
+			await run(
+				`document.querySelectorAll(arguments[0] + ' button').forEach((button) => button.click());
+				return null;`,
+				MESSAGE
+			);
+			await waitUntil('the warning to go', async () => !(await isThere(MESSAGE)));
+			await closeList();
+		}
+	);
 
 	it('is usable in the smallest app, where Tab stays in it and shows where it is', async () => {
 		await app.ui.resizeWindow(SMALL_WINDOW.width, SMALL_WINDOW.height);

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { faGear, faTrash } from '@fortawesome/free-solid-svg-icons';
+	import { faFolderOpen, faGear, faTrash } from '@fortawesome/free-solid-svg-icons';
 	import { IconButton } from '@streamline/components';
 	import type { ListedModule_Serialize as ListedModule } from '../lib/bindings';
 	import Switch from '../lib/Switch.svelte';
@@ -17,6 +17,7 @@
 		isInLayout,
 		list,
 		onopensettings,
+		onopenfolder,
 		onremove
 	}: {
 		moduleId: string;
@@ -29,6 +30,8 @@
 		list: PluginList;
 		/** Only of a plugin that has no window for its settings. */
 		onopensettings?: () => void;
+		/** Only of a plugin, as a module of Streamline has no folder of its own. */
+		onopenfolder?: () => void;
 		/** Only of a plugin. */
 		onremove?: () => void;
 	} = $props();
@@ -101,7 +104,7 @@
 			{/if}
 		</p>
 		<div
-			class="flex items-center gap-x-4 gap-y-1 whitespace-nowrap @max-xs:flex-wrap @md:col-start-2 @md:row-start-1"
+			class="flex items-center gap-x-4 gap-y-1 whitespace-nowrap @max-md:flex-wrap @md:col-start-2 @md:row-start-1"
 		>
 			<span data-control="enabled {moduleId}">
 				<Switch
@@ -123,26 +126,39 @@
 					onchange={({ currentTarget }) => list.change(moduleId, 'hidden', !currentTarget.checked)}
 				/>
 			</span>
-			<span class="size-6" data-control="settings {moduleId}">
-				{#if onopensettings}
-					<IconButton
-						icon={faGear}
-						size="xs"
-						title={m.plugins_settings_of({ name: isolated(name) })}
-						onclick={onopensettings}
-					/>
-				{/if}
-			</span>
-			<span class="-ml-2 size-6" data-control="remove {moduleId}">
-				{#if onremove}
-					<IconButton
-						icon={faTrash}
-						size="xs"
-						destructive
-						title={m.plugins_remove_of({ name: isolated(name) })}
-						onclick={onremove}
-					/>
-				{/if}
+			<!-- Together, so a narrow row never has one of them on a line of its own. -->
+			<span class="flex gap-2">
+				<span class="size-6" data-control="settings {moduleId}">
+					{#if onopensettings}
+						<IconButton
+							icon={faGear}
+							size="xs"
+							title={m.plugins_settings_of({ name: isolated(name) })}
+							onclick={onopensettings}
+						/>
+					{/if}
+				</span>
+				<span class="size-6" data-control="folder {moduleId}">
+					{#if onopenfolder}
+						<IconButton
+							icon={faFolderOpen}
+							size="xs"
+							title={m.plugins_open_folder_of({ name: isolated(name) })}
+							onclick={onopenfolder}
+						/>
+					{/if}
+				</span>
+				<span class="size-6" data-control="remove {moduleId}">
+					{#if onremove}
+						<IconButton
+							icon={faTrash}
+							size="xs"
+							destructive
+							title={m.plugins_remove_of({ name: isolated(name) })}
+							onclick={onremove}
+						/>
+					{/if}
+				</span>
 			</span>
 		</div>
 	</div>

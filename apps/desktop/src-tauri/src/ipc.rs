@@ -115,6 +115,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::plugin_folder::plugin_folder_files,
             crate::plugin_folder::plugin_folder_install,
             crate::system::plugin_folder_open,
+            crate::system::plugin_own_folder_open,
             crate::module_commands::module_opening::<R>,
             crate::plugin_installs::plugin_install_pick::<R>,
             crate::plugin_installs::plugin_install_confirm,

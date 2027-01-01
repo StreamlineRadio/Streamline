@@ -57,6 +57,38 @@
 				"role": "Viewer"
 			}
 		],
+		"linux": {
+			"deb": {
+				"files": {
+					"/usr/share/icons/hicolor/16x16/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/16.png",
+					"/usr/share/icons/hicolor/22x22/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/22.png",
+					"/usr/share/icons/hicolor/24x24/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/24.png",
+					"/usr/share/icons/hicolor/32x32/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/32.png",
+					"/usr/share/icons/hicolor/48x48/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/48.png",
+					"/usr/share/icons/hicolor/64x64/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/64.png",
+					"/usr/share/icons/hicolor/96x96/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/96.png",
+					"/usr/share/icons/hicolor/128x128/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/128.png",
+					"/usr/share/icons/hicolor/256x256/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/256.png",
+					"/usr/share/icons/hicolor/512x512/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/512.png",
+					"/usr/share/mime/packages/com.streamlineradio.Streamline.xml": "linux/com.streamlineradio.Streamline.xml"
+				}
+			},
+			"rpm": {
+				"files": {
+					"/usr/share/icons/hicolor/16x16/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/16.png",
+					"/usr/share/icons/hicolor/22x22/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/22.png",
+					"/usr/share/icons/hicolor/24x24/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/24.png",
+					"/usr/share/icons/hicolor/32x32/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/32.png",
+					"/usr/share/icons/hicolor/48x48/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/48.png",
+					"/usr/share/icons/hicolor/64x64/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/64.png",
+					"/usr/share/icons/hicolor/96x96/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/96.png",
+					"/usr/share/icons/hicolor/128x128/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/128.png",
+					"/usr/share/icons/hicolor/256x256/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/256.png",
+					"/usr/share/icons/hicolor/512x512/mimetypes/application-x-streamline-plugin.png": "icons/plugin-file/512.png",
+					"/usr/share/mime/packages/com.streamlineradio.Streamline.xml": "linux/com.streamlineradio.Streamline.xml"
+				}
+			}
+		},
 		"icon": [
 			"icons/32x32.png",
 			"icons/128x128.png",

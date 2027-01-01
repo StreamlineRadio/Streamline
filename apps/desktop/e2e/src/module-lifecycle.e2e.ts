@@ -115,15 +115,15 @@ describe('the modules in the app', () => {
 	};
 
 	/** Asks to turn the module off, and presses `label` in the question that must come. */
-	const turnOffAndPress = async (
-		moduleId: string,
-		message: string,
-		label: string,
-		redButtons: string[] = []
-	) => {
+	const turnOffAndPress = async (moduleId: string, message: string, label: string) => {
 		const answered = setEnabled(moduleId, false);
 		await waitUntil('the question', () => windowShowsDialog(app.ui));
-		const question = await run<{ message: string; isRed: boolean; redButtons: string[] }>(
+		const question = await run<{
+			message: string;
+			isRed: boolean;
+			redButtons: string[];
+			focused: string;
+		}>(
 			`const message = document.querySelector('[role="dialog"] p');
 			const buttons = [...document.querySelectorAll('[role="dialog"] button')];
 			return {
@@ -131,10 +131,16 @@ describe('the modules in the app', () => {
 				isRed: message.classList.contains('text-danger-300'),
 				redButtons: buttons
 					.filter((button) => button.classList.contains('bg-danger-500'))
-					.map((button) => button.textContent.trim())
+					.map((button) => button.textContent.trim()),
+				focused: document.activeElement.textContent.trim()
 			};`
 		);
-		assert.deepEqual(question, { message, isRed: true, redButtons });
+		assert.deepEqual(question, {
+			message,
+			isRed: true,
+			redButtons: ['Turn off'],
+			focused: 'Cancel'
+		});
 		await run(
 			`[...document.querySelectorAll('[role="dialog"] button')]
 				.find((button) => button.textContent.trim() === arguments[0])
@@ -297,7 +303,7 @@ describe('the modules in the app', () => {
 			place: { x: 16, y: 16, width: 420, height: 240 }
 		});
 
-		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label, ['Turn off']);
+		const press = (label: string) => turnOffAndPress(LOCAL_OUTPUT, message, label);
 
 		assert.equal(await press('Cancel'), false);
 		assert.deepEqual(await places(), before);

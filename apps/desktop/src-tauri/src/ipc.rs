@@ -78,6 +78,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::layouts::window_defaults_merge,
             crate::output_commands::output_select,
             crate::output_commands::output_set_volume,
+            crate::output_commands::output_set_delay,
+            crate::output_commands::output_try_delay,
             crate::library::library_page,
             crate::library::library_add,
             crate::library::library_stop_import,
@@ -150,6 +152,10 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<SettingsForm>()
         .typ::<OpenInstall>()
         .typ::<WaitingPort>()
+        .constant(
+            "LONGEST_OUTPUT_DELAY_MS",
+            streamline_broadcast::outputs::LONGEST_DELAY_MS,
+        )
 }
 
 /// The origin the real webview reports. On Windows the webview serves the app over http.

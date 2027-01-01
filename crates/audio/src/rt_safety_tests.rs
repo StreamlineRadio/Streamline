@@ -31,6 +31,7 @@ use crate::input_port::{InputPort, Inputs};
 use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
+use crate::output_delay::OutputDelayHandle;
 use crate::parameter::{ParameterHandle, parameter};
 use crate::pipe::{OutputFormat, Pipes};
 use crate::player::PlayerHandle;
@@ -482,6 +483,48 @@ fn a_ducker_an_eq_and_a_delay_do_not_allocate_also_when_they_change_and_go_on_in
     );
     assert_eq!(gain_reduction_db.get(), 0.0);
     assert!(current.output()[0][0] > 0.5);
+}
+
+#[test]
+fn an_output_delay_does_not_allocate_also_when_it_gets_longer_or_goes() {
+    let delay = OutputDelayHandle::new(Duration::ZERO);
+    let gain = ParameterHandle::new(1.0);
+    let graph_with = |has_delay: bool| {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.5));
+        let plays = if has_delay {
+            let node = builder.add(delay.node());
+            builder.connect(source, node);
+            node
+        } else {
+            source
+        };
+        builder.send(plays, 0, &gain, true);
+        builder.compile(source).unwrap()
+    };
+    let mut current = Box::new(graph_with(true));
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(graph_with(false));
+    let (_scheduler, mut timeline) = timeline(&XrunCounters::default());
+    let mut heard = SILENCE;
+
+    assert_eq!(
+        allocations_in(|| {
+            for asked in [500, 20, 0] {
+                delay.set(Duration::from_millis(asked));
+                for _ in 0..100 {
+                    timeline.render(&mut current);
+                    current.mix_for(0, &mut heard);
+                }
+            }
+            assert!(delay.is_over());
+            receiver.swap_in(&mut current);
+            timeline.render(&mut current);
+            current.mix_for(0, &mut heard);
+        }),
+        0
+    );
+    assert_eq!(heard, [[0.5; BLOCK_FRAMES]; 2]);
 }
 
 #[test]

@@ -21,6 +21,8 @@ export type LocalOutputState = {
 	status: OutputStatus;
 	/** Linear gain, from 0 to 1. */
 	volume: number;
+	/** The one that is saved, also while the user tries out another one. */
+	delayMs: number;
 };
 
 export type OutputDevice = { id: string; name: string; isDefault: boolean };
@@ -52,7 +54,8 @@ export function readLocalOutputState(state: Fields | undefined): LocalOutputStat
 		deviceId: text(state.deviceId),
 		deviceName: text(state.deviceName),
 		status,
-		volume: typeof state.volume === 'number' ? state.volume : 1
+		volume: typeof state.volume === 'number' ? state.volume : 1,
+		delayMs: typeof state.delayMs === 'number' ? state.delayMs : 0
 	};
 }
 

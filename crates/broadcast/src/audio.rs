@@ -612,9 +612,11 @@ fn outputs_of(
 ) -> EngineOutputs {
     let parts = Arc::clone(parts);
     let play = move |devices| {
-        if let Some(Parts { engine, wiring, .. }) = lock_parts(&parts).as_mut() {
-            wiring.set_devices(devices, |graph| engine.send_graph(graph));
-        }
+        let mut parts = lock_parts(&parts);
+        let Some(Parts { engine, wiring, .. }) = parts.as_mut() else {
+            return false;
+        };
+        wiring.set_devices(devices, |graph| engine.send_graph(graph))
     };
     EngineOutputs {
         sinks,

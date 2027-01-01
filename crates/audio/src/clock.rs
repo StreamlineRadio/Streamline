@@ -172,6 +172,7 @@ pub struct ClockState {
     frames: AtomicU64,
     output_latency_nanos: AtomicU64,
     queued_frames: AtomicU64,
+    output_delay_nanos: AtomicU64,
     /// The frames that the device wanted and that weren't there.
     missed_frames: AtomicU64,
     /// Since `EPOCH`. Set at attach too, for the start grace.
@@ -199,6 +200,7 @@ impl ClockState {
             frames: AtomicU64::new(0),
             output_latency_nanos: AtomicU64::new(0),
             queued_frames: AtomicU64::new(0),
+            output_delay_nanos: AtomicU64::new(0),
             missed_frames: AtomicU64::new(0),
             last_callback_nanos: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
@@ -348,6 +350,22 @@ impl ClockState {
             self.queued_frames.load(Ordering::Relaxed)
         } else {
             0
+        }
+    }
+
+    /// How much later the device plays what the engine renders, because the user asked for that: see
+    /// `OutputDelayHandle`.
+    pub fn set_output_delay(&self, delay: Duration) {
+        let nanos = delay.as_nanos() as u64;
+        self.output_delay_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    /// That delay, or zero while nothing is played on the device.
+    pub fn output_delay(&self) -> Duration {
+        if self.is_played_on() {
+            Duration::from_nanos(self.output_delay_nanos.load(Ordering::Relaxed))
+        } else {
+            Duration::ZERO
         }
     }
 

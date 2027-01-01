@@ -383,7 +383,7 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 			`const title = document.querySelector(arguments[0]);
 			title.matches = (selector) =>
 				selector === ':focus-visible' || Element.prototype.matches.call(title, selector);
-			title.closest('[data-window-id]').querySelector('button[title="Restore"]').focus();
+			title.closest('[data-window-id]').querySelector('button[title="Settings"]').focus();
 			return null;`,
 			focused
 		);

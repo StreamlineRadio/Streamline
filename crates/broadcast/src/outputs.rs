@@ -1,6 +1,6 @@
-//! The Local Outputs. Every Local Output window plays on a device of its own choice, at a volume of its
-//! own. What it plays is what the routing of the layout connects to it (see `wiring`): the monitor,
-//! unless the user chose something else.
+//! The Local Outputs. Every Local Output window plays on a device of its own choice, at a volume and
+//! with a delay of its own. What it plays is what the routing of the layout connects to it (see
+//! `wiring`): the monitor, unless the user chose something else.
 //!
 //! A device is open once. The windows on it share its stream, which plays the sum of them, and it
 //! closes when none of them is left. Opening or closing one device leaves the others and the encoders
@@ -41,6 +41,7 @@ use streamline_audio::device::{
     find_output, has_output_device,
 };
 use streamline_audio::device_watch::{DeviceWatch, SeenDevices};
+use streamline_audio::output_delay;
 use streamline_audio::sink::{ENGINE_LIMIT, OutputSink, OutputSinks, PreparedSink, SinkError};
 use streamline_core::device_names::DeviceNames;
 use streamline_core::settings::{AudioHost, DEFAULT_BUFFER_FRAMES, Settings, SettingsError};
@@ -50,11 +51,13 @@ use streamline_core::toasts::{Toast, Toasts};
 use crate::clock::ClockPicker;
 use crate::local_output::{self, DeviceOfWindow, LocalOutput, OutputError};
 use crate::window_toasts::WindowToasts;
-use crate::wiring::PlayingDevice;
+use crate::wiring::{PlayingDevice, PlayingWindow};
 
 /// The toast when an output doesn't open on a new host, and the old device keeps playing.
 const REOPEN_FAILED: &str = "audio_host_reopen_failed";
 const MAX_DEVICE_ID_LENGTH: usize = 256;
+/// The longest delay that an output can have.
+pub const LONGEST_DELAY_MS: u32 = output_delay::LONGEST_DELAY.as_millis() as u32;
 /// How long the devices of the old layout play on after a switch, while the new one waits to hear
 /// whether the default device is one of them.
 const HANDOVER_LIMIT: Duration = Duration::from_secs(1);
@@ -69,6 +72,8 @@ pub struct OutputSettings {
     pub device_id: Option<String>,
     /// Linear gain, from 0 to 1.
     pub volume: f32,
+    /// How much later the window plays, up to `LONGEST_DELAY_MS`.
+    pub delay_ms: u32,
 }
 
 impl Default for OutputSettings {
@@ -76,6 +81,7 @@ impl Default for OutputSettings {
         Self {
             device_id: None,
             volume: 1.0,
+            delay_ms: 0,
         }
     }
 }
@@ -84,13 +90,16 @@ impl OutputSettings {
     /// The keys in the settings of a window.
     pub const DEVICE_ID: &str = "deviceId";
     pub const VOLUME: &str = "volume";
+    pub const DELAY_MS: &str = "delayMs";
 
     /// The defaults when these are no settings of a Local Output.
     pub fn from_json(settings_json: &str) -> Self {
-        serde_json::from_str(settings_json)
+        let mut settings = serde_json::from_str(settings_json)
             .ok()
             .filter(|settings: &Self| (0.0..=1.0).contains(&settings.volume))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.delay_ms = settings.delay_ms.min(LONGEST_DELAY_MS);
+        settings
     }
 }
 
@@ -144,8 +153,9 @@ impl Devices for Backend {
 /// The part of the engine that plays on devices.
 pub(crate) struct EngineOutputs {
     pub(crate) sinks: OutputSinks,
-    /// Plays these windows on these devices, and nothing on any other. It waits for nothing.
-    pub(crate) play: Box<dyn Fn(Vec<PlayingDevice>) + Send + Sync>,
+    /// Plays these windows on these devices, and nothing on any other. It waits for nothing. Returns
+    /// whether it wants to be called again a bit later, also with the same windows.
+    pub(crate) play: Box<dyn Fn(Vec<PlayingDevice>) -> bool + Send + Sync>,
     pub(crate) device_names: Arc<DeviceNames>,
 }
 
@@ -182,6 +192,8 @@ struct Desk {
     streams: Vec<OutputSink>,
     /// What the engine plays on them.
     playing: Vec<PlayingDevice>,
+    /// Whether the engine wants to hear that again.
+    plays_again: bool,
     /// Until when the devices of the old layout play on. No other device opens before that.
     handover_until: Option<Instant>,
     /// The devices that stopped and have yet to close.
@@ -328,6 +340,7 @@ impl Outputs {
                 windows: Vec::new(),
                 streams: Vec::new(),
                 playing: Vec::new(),
+                plays_again: false,
                 handover_until: None,
                 closing: Vec::new(),
                 reopening: Vec::new(),
@@ -385,6 +398,7 @@ impl Outputs {
             Arc::clone(&self.engine.device_names),
             id.clone(),
             settings.volume,
+            settings.delay_ms,
         );
         Window {
             id,
@@ -540,9 +554,16 @@ impl Outputs {
     /// Has the engine play what is on the devices now, when that is something else than before.
     fn play(&self, desk: &mut Desk) {
         let playing = desk.playing_devices();
-        if playing != desk.playing {
+        if playing != desk.playing || desk.plays_again {
             desk.playing.clone_from(&playing);
-            (self.engine.play)(playing);
+            desk.plays_again = (self.engine.play)(playing);
+        }
+        for stream in &desk.streams {
+            let mut windows = desk.windows.iter();
+            let first = windows.find(|window| Arc::ptr_eq(&window.clock, stream.clock()));
+            if let Some(first) = first {
+                stream.clock().set_output_delay(first.output.delay());
+            }
         }
     }
 
@@ -868,6 +889,45 @@ impl Outputs {
         Ok(())
     }
 
+    /// How much later the window plays than what the encoders get, also when it was trying out another
+    /// delay. `store` keeps it, like the volume.
+    pub fn set_delay(
+        &self,
+        window_id: &str,
+        delay_ms: u32,
+        store: impl FnOnce(),
+    ) -> Result<(), OutputError> {
+        let number = self.change_delay(window_id, delay_ms, |output| output.set_delay(delay_ms))?;
+        self.keep(window_id, OutputSettings::DELAY_MS, number, store);
+        Ok(())
+    }
+
+    /// Plays the window with another delay for now, which nothing keeps. `None` ends that.
+    pub fn try_delay(&self, window_id: &str, delay_ms: Option<u32>) -> Result<(), OutputError> {
+        let tried = delay_ms.unwrap_or_default();
+        self.change_delay(window_id, tried, |output| output.try_delay(delay_ms))?;
+        Ok(())
+    }
+
+    /// Returns the number of the change.
+    fn change_delay(
+        &self,
+        window_id: &str,
+        delay_ms: u32,
+        change: impl FnOnce(&mut LocalOutput),
+    ) -> Result<u64, OutputError> {
+        if delay_ms > LONGEST_DELAY_MS {
+            return Err(OutputError::Invalid {
+                message: format!("a delay is {LONGEST_DELAY_MS} ms at most"),
+            });
+        }
+        let desk = &mut *self.lock();
+        let index = desk.index_of(window_id)?;
+        change(&mut desk.windows[index].output);
+        self.play(desk);
+        Ok(desk.next_number())
+    }
+
     /// Two choices for one setting can get here at the same time, also when the window is gone by now.
     /// The one that the user made last is kept.
     fn keep(&self, window_id: &str, setting: &'static str, number: u64, store: impl FnOnce()) {
@@ -1182,7 +1242,11 @@ impl Desk {
             let device = PlayingDevice {
                 sink: stream.number(),
                 windows: windows
-                    .map(|window| (window.id.clone(), window.output.volume()))
+                    .map(|window| PlayingWindow {
+                        id: window.id.clone(),
+                        volume: window.output.volume(),
+                        delay: window.output.delay(),
+                    })
                     .collect(),
             };
             let mut before = self.playing.iter();
@@ -1509,7 +1573,7 @@ mod tests {
             id: id.to_owned(),
             settings: OutputSettings {
                 device_id: device_id.map(str::to_owned),
-                volume: 1.0,
+                ..OutputSettings::default()
             },
         }
     }
@@ -1540,11 +1604,19 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_of_a_window_give_its_device_and_volume_and_the_defaults_when_they_are_none() {
-        let settings = OutputSettings::from_json(r#"{"deviceId":"alsa:x","volume":0.5}"#);
+    fn the_settings_of_a_window_give_what_it_keeps_and_the_defaults_when_they_are_none() {
+        let settings =
+            OutputSettings::from_json(r#"{"deviceId":"alsa:x","volume":0.5,"delayMs":9}"#);
 
         assert_eq!(settings.device_id.as_deref(), Some("alsa:x"));
         assert_eq!(settings.volume, 0.5);
+        assert_eq!(settings.delay_ms, 9);
+        // One from a version that had longer ones takes nothing else along.
+        let settings = OutputSettings::from_json(r#"{"volume":0.5,"delayMs":9000}"#);
+        assert_eq!(
+            (settings.volume, settings.delay_ms),
+            (0.5, LONGEST_DELAY_MS)
+        );
         for none in ["{}", "", "[]", r#"{"volume":2}"#, r#"{"deviceId":5}"#] {
             let settings = OutputSettings::from_json(none);
             assert_eq!(settings, OutputSettings::default(), "{none}");
@@ -1609,8 +1681,7 @@ mod tests {
         fn windows_come_and_go_with_their_state_and_raise_no_toast() {
             let app = app();
             let outputs = app.audio_engine.outputs();
-            let nothing_plays =
-                json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0});
+            let nothing_plays = json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0, "delayMs": 0});
 
             outputs.follow(
                 layout("main", vec![window("a", None), window("b", Some("alsa:x"))]),
@@ -1683,6 +1754,36 @@ mod tests {
                 );
             }
             assert_eq!(state(&app.store, "b")["volume"], 0.5);
+        }
+
+        #[test]
+        fn a_delay_is_of_one_window_and_is_kept_only_when_it_is_set() {
+            let app = app();
+            let outputs = app.audio_engine.outputs();
+            outputs.follow(
+                layout("main", vec![window("a", None), window("b", None)]),
+                true,
+            );
+
+            outputs.try_delay("b", Some(30)).unwrap();
+            assert_eq!(state(&app.store, "b")["delayMs"], 0);
+            let mut is_kept = false;
+            outputs.set_delay("b", 20, || is_kept = true).unwrap();
+
+            assert!(is_kept);
+            assert_eq!(state(&app.store, "a")["delayMs"], 0);
+            assert_eq!(state(&app.store, "b")["delayMs"], 20);
+            for (window_id, delay_ms) in [("b", LONGEST_DELAY_MS + 1), ("c", 5)] {
+                let set = outputs.set_delay(window_id, delay_ms, || panic!("it was stored"));
+                let tried = outputs.try_delay(window_id, Some(delay_ms));
+                for refused in [set, tried] {
+                    assert!(
+                        matches!(refused, Err(OutputError::Invalid { .. })),
+                        "{window_id} at {delay_ms}: {refused:?}"
+                    );
+                }
+            }
+            assert_eq!(state(&app.store, "b")["delayMs"], 20);
         }
 
         #[test]
@@ -1762,6 +1863,8 @@ mod tests {
     /// On devices without sound, which take what the engine plays.
     #[cfg(debug_assertions)]
     mod with_devices {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
         use std::sync::mpsc::Receiver;
 
         use streamline_audio::engine::{Engine, MAX_OUTPUT_SINKS};
@@ -1789,6 +1892,8 @@ mod tests {
             seen: SeenDevices,
             /// What the engine is asked to play.
             playing: Arc<Mutex<Vec<PlayingDevice>>>,
+            /// How often it still wants to be asked again.
+            wants_more: Arc<AtomicUsize>,
             _fan_out: FanOut,
         }
 
@@ -1815,7 +1920,7 @@ mod tests {
         }
 
         fn volume_on(device: &PlayingDevice) -> f32 {
-            device.windows.iter().map(|(_, volume)| volume).sum()
+            device.windows.iter().map(|window| window.volume).sum()
         }
 
         /// With these devices. The first is the default one, and the first on PipeWire.
@@ -1838,10 +1943,14 @@ mod tests {
             let sinks = engine.output_sinks();
             let playing: Arc<Mutex<Vec<PlayingDevice>>> = Arc::default();
             let on_devices = Arc::clone(&playing);
+            let wants_more = Arc::<AtomicUsize>::default();
+            let asks_again = Arc::clone(&wants_more);
             let engine = Mutex::new(engine);
             let play = move |devices: Vec<PlayingDevice>| {
                 lock(&engine).send_graph(tone_on(&devices, &on_air));
                 *lock(&on_devices) = devices;
+                let one_less = |left: usize| left.checked_sub(1);
+                asks_again.try_update(Relaxed, Relaxed, one_less).is_ok()
             };
             let outputs = Outputs::new(
                 Backend::Device,
@@ -1864,6 +1973,7 @@ mod tests {
                 now: Instant::now(),
                 seen: SeenDevices::default(),
                 playing,
+                wants_more,
                 _fan_out: fan_out,
             }
         }
@@ -1958,6 +2068,13 @@ mod tests {
                 assert_eq!((desk.streams.len(), playing.len()), (1, 1));
                 assert_eq!(playing[0].sink, desk.streams[0].number());
                 volume_on(&playing[0])
+            }
+
+            /// In milliseconds, of every window that plays on a device, by device.
+            fn delays(&self) -> Vec<u128> {
+                let playing = lock(&self.playing);
+                let windows = playing.iter().flat_map(|device| &device.windows);
+                windows.map(|window| window.delay.as_millis()).collect()
             }
 
             fn clock_of(&self, name: &str) -> Arc<ClockState> {
@@ -2729,6 +2846,65 @@ mod tests {
 
             assert!(Arc::ptr_eq(&clock, &studio.clock_of("speakers")));
             assert_eq!(studio.gain(), 0.25);
+        }
+
+        #[test]
+        fn the_engine_is_asked_again_to_play_the_same_for_as_long_as_it_wants() {
+            let mut studio = studio(&["speakers"]);
+            studio.follow(&[("a", None)]);
+            studio.look();
+            studio.wants_more.store(3, Relaxed);
+            studio.look();
+            assert_eq!(studio.wants_more.load(Relaxed), 3, "nothing has changed");
+
+            studio.outputs.set_delay("a", 0, || ()).unwrap();
+            assert_eq!(studio.wants_more.load(Relaxed), 3, "nothing has changed");
+            studio.outputs.set_delay("a", 5, || ()).unwrap();
+            assert_eq!(studio.wants_more.load(Relaxed), 2);
+            studio.look();
+            studio.look();
+            assert_eq!(studio.wants_more.load(Relaxed), 0);
+            studio.look();
+            studio.wants_more.store(3, Relaxed);
+            studio.look();
+            assert_eq!(studio.wants_more.load(Relaxed), 3);
+        }
+
+        #[test]
+        fn the_delay_of_a_window_stays_with_it_on_every_device() {
+            let mut studio = studio(&["speakers", "headphones"]);
+            let mut late = window("a", None);
+            late.settings.delay_ms = 20;
+            studio
+                .outputs
+                .follow(layout("main", vec![late, window("b", None)]), true);
+            studio.rest();
+            assert_eq!(studio.delays(), [20]);
+            let clock = studio.clock_of("speakers");
+
+            // What the user tries out ends with what was there.
+            studio.outputs.try_delay("a", Some(45)).unwrap();
+            assert_eq!(studio.delays(), [45]);
+            studio.outputs.try_delay("a", None).unwrap();
+            assert_eq!(studio.delays(), [20]);
+            studio.outputs.set_delay("a", 30, || ()).unwrap();
+            studio.outputs.try_delay("a", None).unwrap();
+            assert_eq!(studio.delays(), [30]);
+
+            studio.pick("b", "speakers").unwrap();
+            assert_eq!(studio.delays(), [30, 0]);
+            studio.pick("a", "headphones").unwrap();
+            assert_eq!(studio.delays(), [0, 30]);
+            assert!(!Arc::ptr_eq(&clock, &studio.clock_of("headphones")));
+
+            studio.unplug("headphones");
+            studio.look();
+            assert_eq!(studio.status("a"), "missing");
+            assert_eq!(studio.delays(), [0]);
+            studio.plug_in("headphones");
+            studio.wait(2);
+            assert_eq!(studio.status("a"), "open");
+            assert_eq!(studio.delays(), [0, 30]);
         }
 
         #[test]

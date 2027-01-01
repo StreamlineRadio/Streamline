@@ -40,6 +40,8 @@
 		"allow-window-defaults-merge",
 		"allow-output-select",
 		"allow-output-set-volume",
+		"allow-output-set-delay",
+		"allow-output-try-delay",
 		"allow-library-page",
 		"allow-library-add",
 		"allow-library-stop-import",

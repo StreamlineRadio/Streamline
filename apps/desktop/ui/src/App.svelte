@@ -31,6 +31,9 @@
 	import ToastHost from './lib/ToastHost.svelte';
 	import { addableModules } from './modules/addable-modules';
 	import DeckWindow, { DECK_MODULE_ID } from './modules/DeckWindow.svelte';
+	import LocalOutputSettings, {
+		LOCAL_OUTPUT_SETTINGS_HEIGHT
+	} from './modules/LocalOutputSettings.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
 	import ModuleMessages from './modules/ModuleMessages.svelte';
@@ -226,6 +229,11 @@
 		];
 	}
 
+	function settingsPageHeight({ moduleId }: ModuleInstance): number | undefined {
+		if (moduleId === LOCAL_OUTPUT_MODULE_ID) return LOCAL_OUTPUT_SETTINGS_HEIGHT;
+		return settingsForms[moduleId]?.pageHeight ?? undefined;
+	}
+
 	onMount(() => store.stayConnected());
 
 	let version = $state('');
@@ -277,7 +285,7 @@
 			{snapWindows}
 			{askBeforeClosing}
 			{windowSettings}
-			settingsPageHeight={({ moduleId }) => settingsForms[moduleId]?.pageHeight ?? undefined}
+			{settingsPageHeight}
 		>
 			{#snippet content(moduleWindow, inFocus, showToast, saves)}
 				{#if moduleWindow.moduleId === ENCODERS_MODULE_ID}
@@ -300,7 +308,11 @@
 				{/if}
 			{/snippet}
 			{#snippet settingsPage(moduleWindow, settings)}
-				{@render pageInSettings(moduleWindow.id, moduleWindow.moduleId, settings)}
+				{#if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
+					<LocalOutputSettings windowId={moduleWindow.id} {store} {settings} />
+				{:else}
+					{@render pageInSettings(moduleWindow.id, moduleWindow.moduleId, settings)}
+				{/if}
 			{/snippet}
 		</WindowManager>
 	</main>

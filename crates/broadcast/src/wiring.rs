@@ -7,7 +7,8 @@
 //!
 //! A Local Output is no node of the graph. What goes into it goes to the sink of its device, at its
 //! volume. When several Local Outputs on one device play the same, that goes there once, at the sum
-//! of their volumes.
+//! of their volumes. One with a delay has a node for that on the way there, which is only for the
+//! outputs with the same delay on the same device. Without a delay there is no such node.
 //!
 //! An encoder that hears the master has a tap on that. One that hears something else has a node of its
 //! own (see `EncoderInput`), which is the end of a connection like any other. When what the user chose
@@ -26,6 +27,7 @@ use streamline_audio::ducker;
 use streamline_audio::encoder_input::{self, EncoderInputHandle};
 use streamline_audio::fade::{FadeHandle, FadesHandle};
 use streamline_audio::graph::{self, Graph, GraphBuilder};
+use streamline_audio::output_delay::OutputDelayHandle;
 use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::tap::TapHandle;
 use streamline_core::routing::{
@@ -111,15 +113,40 @@ impl Heard {
 pub(crate) struct PlayingDevice {
     /// The number of its `OutputSink`.
     pub(crate) sink: usize,
-    /// Their windows, each with its volume.
-    pub(crate) windows: Vec<(String, f32)>,
+    pub(crate) windows: Vec<PlayingWindow>,
 }
 
-/// What a device plays of one port. One that nothing asks for any more is silent.
+/// The window of a Local Output that plays on a device.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlayingWindow {
+    pub(crate) id: String,
+    pub(crate) volume: f32,
+    pub(crate) delay: Duration,
+}
+
+/// What a device plays of one port, for all its Local Outputs with the same delay. One that nothing
+/// asks for any more is silent.
 struct Send {
     sink: usize,
     from: Endpoint,
     gain: ParameterHandle,
+    delay: Duration,
+    /// It stays until a delay that goes back to zero has got there.
+    delay_node: Option<DelayNode>,
+}
+
+struct DelayNode {
+    handle: OutputDelayHandle,
+    /// Of the connection that goes into it.
+    fade: FadeHandle,
+}
+
+/// A `Send` that there has to be.
+struct WantedSend<'a> {
+    sink: usize,
+    from: &'a Endpoint,
+    gain: f32,
+    delay: Duration,
 }
 
 /// A connection of which both ends are there.
@@ -302,6 +329,50 @@ impl OwnInput {
     }
 }
 
+impl Send {
+    /// One that wasn't there yet. It fades in, and with a delay it is silent for that long first.
+    fn new(wanted: &WantedSend<'_>) -> Self {
+        let delay_node = (!wanted.delay.is_zero()).then(|| DelayNode {
+            handle: OutputDelayHandle::new(wanted.delay),
+            fade: FadeHandle::silent(),
+        });
+        Self {
+            sink: wanted.sink,
+            from: wanted.from.clone(),
+            gain: ParameterHandle::fading_in(wanted.gain),
+            delay: wanted.delay,
+            delay_node,
+        }
+    }
+
+    /// Goes to this gain and delay. Returns whether that takes a new graph.
+    fn go_to(&mut self, gain: f32, delay: Duration) -> bool {
+        self.gain.set(gain);
+        self.delay = delay;
+        if let Some(node) = &self.delay_node {
+            node.handle.set(delay);
+            return false;
+        }
+        if delay.is_zero() {
+            return false;
+        }
+        // It plays on without a delay until there is enough sound in the node.
+        let handle = OutputDelayHandle::new(Duration::ZERO);
+        handle.set(delay);
+        self.delay_node = Some(DelayNode {
+            handle,
+            fade: FadeHandle::full(),
+        });
+        true
+    }
+
+    /// Takes the delay out once the sound goes through it as it is. Returns whether it did.
+    fn drop_delay_that_is_over(&mut self) -> bool {
+        let is_over = |node: &mut DelayNode| node.handle.is_over();
+        self.delay_node.take_if(is_over).is_some()
+    }
+}
+
 impl Connection {
     fn joins_as(&self, edge: &Edge) -> bool {
         self.edge.from == edge.from && self.edge.to == edge.to
@@ -416,8 +487,13 @@ impl Wiring {
     }
 
     /// Plays the Local Outputs on these devices and on no others. `send` gets a graph for it when
-    /// there has to be a new one. It waits for nothing.
-    pub(crate) fn set_devices(&mut self, devices: Vec<PlayingDevice>, send: impl FnOnce(Graph)) {
+    /// there has to be a new one. It waits for nothing. Returns whether a delay is on its way to zero:
+    /// the next call leaves it out, once it is there.
+    pub(crate) fn set_devices(
+        &mut self,
+        devices: Vec<PlayingDevice>,
+        send: impl FnOnce(Graph),
+    ) -> bool {
         self.devices = devices;
         let count = self.sends.len();
         // Nobody hears a device that has closed.
@@ -427,6 +503,8 @@ impl Wiring {
         if self.play_outputs() || has_closed {
             send(self.graph());
         }
+        let mut sends = self.sends.iter();
+        sends.any(|it| it.delay.is_zero() && it.delay_node.is_some())
     }
 
     /// Takes what goes into the Local Outputs from the routing. One that isn't in it keeps what it
@@ -442,7 +520,7 @@ impl Wiring {
         before.retain(|(window, _)| {
             let mut playing = self.devices.iter().flat_map(|device| &device.windows);
             self.outputs.iter().all(|(other, _)| other != window)
-                && playing.any(|(other, _)| other == window)
+                && playing.any(|other| other.id == *window)
         });
         self.outputs.append(&mut before);
     }
@@ -450,41 +528,58 @@ impl Wiring {
     /// Has every device play what goes into its Local Outputs, from the ports that are here and stay.
     /// The rest goes silent. Returns whether there has to be a new graph for it.
     fn play_outputs(&mut self) -> bool {
-        let mut wanted: Vec<(usize, &Endpoint, f32)> = Vec::new();
+        let mut wanted: Vec<WantedSend<'_>> = Vec::new();
         for device in &self.devices {
-            for (window, volume) in &device.windows {
-                let output = self.outputs.iter().find(|(other, _)| other == window);
+            for window in &device.windows {
+                let output = self.outputs.iter().find(|(other, _)| *other == window.id);
                 let from = output.into_iter().flat_map(|(_, from)| from);
                 let stays = |port: &&Endpoint| !self.leaving.contains(&port.node);
                 for port in from.filter(|port| self.has_output(port)).filter(stays) {
                     let mut others = wanted.iter_mut();
-                    match others.find(|(sink, other, _)| (*sink, *other) == (device.sink, port)) {
-                        Some((_, _, sum)) => *sum += volume,
-                        None => wanted.push((device.sink, port, *volume)),
+                    let same = others.find(|other| {
+                        (other.sink, other.from, other.delay) == (device.sink, port, window.delay)
+                    });
+                    match same {
+                        Some(other) => other.gain += window.volume,
+                        None => wanted.push(WantedSend {
+                            sink: device.sink,
+                            from: port,
+                            gain: window.volume,
+                            delay: window.delay,
+                        }),
                     }
                 }
             }
         }
-        for send in &self.sends {
-            let mut wanted = wanted.iter();
-            let gain = wanted.find(|(sink, from, _)| (*sink, *from) == (send.sink, &send.from));
-            send.gain.set(gain.map_or(0.0, |(_, _, gain)| *gain));
+        let mut has_changed = false;
+        let mut others: Vec<&mut Send> = self.sends.iter_mut().collect();
+        // What plays with the right delay already goes first, so that it plays on without a change.
+        for has_same_delay in [true, false] {
+            wanted.retain(|wanted| {
+                let fits = |send: &Send| {
+                    (send.sink, &send.from) == (wanted.sink, wanted.from)
+                        && (send.delay == wanted.delay || !has_same_delay)
+                };
+                let fitting = (0..others.len()).filter(|index| fits(others[*index]));
+                let gain = |index: &usize| others[*index].gain.target();
+                // The others are silent, or about to be.
+                let loudest = fitting.max_by(|one, other| gain(one).total_cmp(&gain(other)));
+                let Some(index) = loudest else { return true };
+                let send = others.swap_remove(index);
+                has_changed |= send.go_to(wanted.gain, wanted.delay);
+                false
+            });
         }
-        wanted.retain(|(sink, from, _)| {
-            let mut sends = self.sends.iter();
-            !sends.any(|send| (send.sink, &send.from) == (*sink, *from))
-        });
-        let added: Vec<Send> = wanted
-            .into_iter()
-            .map(|(sink, from, gain)| Send {
-                sink,
-                from: from.clone(),
-                gain: ParameterHandle::fading_in(gain),
-            })
-            .collect();
-        let is_added = !added.is_empty();
+        for send in others {
+            send.go_to(0.0, Duration::ZERO);
+        }
+        let added: Vec<Send> = wanted.iter().map(Send::new).collect();
+        has_changed |= !added.is_empty();
         self.sends.extend(added);
-        is_added
+        for send in &mut self.sends {
+            has_changed |= send.drop_delay_that_is_over();
+        }
+        has_changed
     }
 
     /// Whether the port is one that sound comes out of here.
@@ -818,7 +913,13 @@ impl Wiring {
             }
         }
         for send in &self.sends {
-            let from = output(&send.from).expect("what a device plays is there");
+            let mut from = output(&send.from).expect("what a device plays is there");
+            if let Some(DelayNode { handle, fade }) = &send.delay_node {
+                let node = builder.add(handle.node());
+                let edge = builder.connect(from, node);
+                builder.fade_in(edge, fade);
+                from = node;
+            }
             let has_limiter = matches!(
                 send.from.node,
                 NodeId::Host(HostNode::Master | HostNode::Monitor)

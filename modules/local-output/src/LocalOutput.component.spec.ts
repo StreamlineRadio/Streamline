@@ -13,7 +13,8 @@ const open: LocalOutputState = {
 	deviceId: 'pipewire:headphones',
 	deviceName: 'Headphones',
 	status: 'open',
-	volume: 1
+	volume: 1,
+	delayMs: 0
 };
 
 function renderOutput(output: LocalOutputState | undefined, extra: Record<string, unknown> = {}) {
@@ -89,7 +90,10 @@ describe('LocalOutput', () => {
 	});
 
 	it('says there is no device, and has nothing to pick without devices', () => {
-		renderOutput({ deviceId: null, deviceName: null, status: 'none', volume: 1 }, { devices: [] });
+		renderOutput(
+			{ deviceId: null, deviceName: null, status: 'none', volume: 1, delayMs: 0 },
+			{ devices: [] }
+		);
 
 		expect(optionLabels()).toEqual(['No output device']);
 		expect(select()).toBeDisabled();
@@ -97,7 +101,7 @@ describe('LocalOutput', () => {
 	});
 
 	it('asks for a device while the window has none', () => {
-		renderOutput({ deviceId: null, deviceName: null, status: 'none', volume: 1 });
+		renderOutput({ deviceId: null, deviceName: null, status: 'none', volume: 1, delayMs: 0 });
 
 		expect(optionLabels()).toEqual(['No output device', 'Speakers (default)', 'Headphones']);
 		expect(select()).toBeEnabled();

@@ -70,7 +70,7 @@
 		bind:this={titleButton}
 		type="button"
 		class="min-w-0 flex-1 cursor-[inherit] truncate rounded-tl-lg px-3 text-left text-xs leading-8 font-medium text-primary-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:ring-inset"
-		title={m.window_rename_hint()}
+		title={`${title}\n${m.window_rename_hint()}`}
 		data-drag-handle
 		ondblclick={() => (isRenaming = true)}
 		onclick={(event) => {

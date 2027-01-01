@@ -751,6 +751,20 @@ describe('WindowManager', () => {
 			vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 		});
 
+		it.each(['A', 'Headphones of the studio on the first floor, next to the window'])(
+			'shows all of the title in its tooltip before how to rename it: %s',
+			async (name) => {
+				activeLayout(instance('a', { title: name }));
+				render(WindowManager);
+
+				const moduleWindow = await windowTitled(name);
+
+				expect(titleOf(moduleWindow).getAttribute('title')).toBe(
+					`Deck: ${name}\nDouble-click or press Enter to rename`
+				);
+			}
+		);
+
 		it('opens a field with the name on a double click on the title, with all of it selected', async () => {
 			render(WindowManager);
 

@@ -185,6 +185,11 @@ impl BackgroundPool {
         self.queue.waiting[lane as usize].load(Ordering::Acquire) < lane.queue_limit()
     }
 
+    /// Whether a job waits for a thread of the lane, or has a place in its queue.
+    pub fn has_waiting(&self, lane: Lane) -> bool {
+        self.queue.waiting[lane as usize].load(Ordering::Acquire) > 0
+    }
+
     /// How many jobs [`QueueFull`] refused since the pool started.
     pub fn refused_jobs(&self) -> u64 {
         self.queue.refused.load(Ordering::Relaxed)
@@ -414,6 +419,7 @@ mod tests {
     fn a_long_job_can_let_a_job_that_waits_run_on_its_thread() {
         let pool = BackgroundPool::new();
         let _release = occupy_threads(&pool, Lane::Bulk, pool.thread_count(Lane::Bulk) - 1);
+        assert!(!pool.has_waiting(Lane::Bulk));
         let (running_sender, running) = mpsc::channel();
         let (ran_sender, ran) = mpsc::channel();
         let long = pool
@@ -433,6 +439,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(block_on(long.join()), Ok(()));
+        assert!(!pool.has_waiting(Lane::Bulk));
     }
 
     #[test]

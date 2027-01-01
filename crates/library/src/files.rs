@@ -2,28 +2,32 @@
 //! deleting files from the device.
 //!
 //! A check opens the file. Checks run one at a time on the background pool, and only the
-//! disk reads happen there: no database reader is held while a file is opened. "Check all" takes
-//! long, so between its pages it lets the jobs that wait for its thread run. Locating and
-//! deleting are what a user waits for, so they run on the caller's thread: call them off the
-//! async runtime.
+//! disk reads happen there: no database reader is held while a file is opened. The files are read
+//! on a thread apart, as for the analysis, so a drive that hangs is left behind. "Check all" takes
+//! long, so between its pages it lets the jobs that wait for its thread run. Locating and deleting
+//! are what a user waits for, so they run on the caller's thread: call them off the async runtime.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Component, Path};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use streamline_core::pool::{self, CancelToken, Lane, QueueFull, QueuePlace};
+use streamline_core::pool::{self, BackgroundPool, CancelToken, Lane, QueueFull, QueuePlace};
 use streamline_db::folders::ALL_MEDIA;
 use streamline_db::songs::{self, FileSet, Song};
-use streamline_db::{Connection, Error, folder_entries};
+use streamline_db::{Error, folder_entries};
 
+use crate::analyzer::HANG_LIMIT;
 use crate::import::{FIRST_RETRY, LAST_RETRY, is_supported, read_song};
-use crate::{Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, Shared, millis, now_millis};
+use crate::song_reads::{Hanging, NoAnswer, read_apart};
+use crate::{
+    Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, millis, now_millis,
+};
 
 /// Items per check, and per write of what a check found.
 const CHECK_BATCH: usize = 200;
@@ -42,8 +46,9 @@ const RUNNER_KEY: &str = "library-checks";
 /// How often a change that may not get lost is tried while the writer queue is full.
 const WRITE_ATTEMPTS: usize = 10;
 
-/// How often "Check all" tells the lists what it found. On a drive that is not connected every
-/// item is gone, and a list that is told of each page would be reading again all the time.
+/// How often "Check all" writes what it found, which tells the lists. On a drive that is not
+/// connected every item is gone, and a list that hears of each one would be reading again all the
+/// time.
 const TELL_PAUSE: Duration = Duration::from_secs(1);
 
 /// The checks that wait.
@@ -60,10 +65,33 @@ pub(crate) struct Checks {
     all_total: u32,
     /// Whether the job that runs the checks is queued or runs.
     runner: bool,
-    /// The items that "Check all" found changed and has not told the lists about.
-    untold: Vec<String>,
-    /// When "Check all" may tell the lists again.
+    /// What "Check all" found and has not written yet.
+    found: Vec<Update>,
+    /// When "Check all" may write again.
     next_tell: Option<Instant>,
+    /// No check reads in these folders while a read in them hangs.
+    hanging: Hanging,
+    reading: Reading,
+}
+
+/// [`open_file`], or what a test has it do.
+type OpenFile = dyn Fn(&str) -> io::Result<(i64, i64)> + Send + Sync;
+
+/// How a check reads a file. Tests make it hang.
+#[derive(Clone)]
+struct Reading {
+    open: Arc<OpenFile>,
+    /// A read that doesn't get on for this long hangs.
+    hang_limit: Duration,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            open: Arc::new(open_file),
+            hang_limit: HANG_LIMIT,
+        }
+    }
 }
 
 enum Work {
@@ -90,12 +118,14 @@ impl Checks {
 }
 
 /// What a check found out about the file of an item.
+#[derive(Clone)]
 struct Update {
     song_id: String,
     path: String,
     change: FileChange,
 }
 
+#[derive(Clone)]
 enum FileChange {
     /// The file can't be opened any more.
     Gone,
@@ -139,8 +169,8 @@ impl Library {
     /// does, but without checking neighbours: every item is checked anyway. Items asked for with
     /// [`Library::check_files`] go first. Does nothing while a "Check all" runs.
     ///
-    /// The store says how far it is, in `fileCheckDone` and `fileCheckTotal`. The lists are told
-    /// what it finds at most once a second, and at its end.
+    /// The store says how far it is, in `fileCheckDone` and `fileCheckTotal`. What it finds is
+    /// written, and told to the lists, at most once a second, and at its end.
     pub fn check_all_files(&self) -> Result<(), QueueFull> {
         let place = self.pool.reserve(Lane::Bulk)?;
         let total = folder_entries::count(&self.shared.reader(), ALL_MEDIA).unwrap_or_else(|err| {
@@ -153,6 +183,8 @@ impl Library {
             checks.all_after = None;
             checks.all_done = 0;
             checks.all_total = u32::try_from(total).unwrap_or(u32::MAX);
+            // It finds again what the last one could not save.
+            checks.found.clear();
             publish(&self.shared, &checks, Map::new());
         }
         self.start_checks(&mut checks, place);
@@ -166,13 +198,16 @@ impl Library {
         }
         checks.runner = true;
         let shared = Arc::clone(&self.shared);
+        let pool = self.pool.clone();
         // Dropping the handle only drops the result: the job runs, and the pool still cancels it.
-        drop(place.submit(RUNNER_KEY, move |cancel| run_checks(&shared, cancel)));
+        drop(place.submit(RUNNER_KEY, move |cancel| {
+            run_checks(&shared, &pool, cancel);
+        }));
     }
 }
 
 /// Runs the checks one at a time until none waits.
-fn run_checks(shared: &Shared, cancel: &CancelToken) {
+fn run_checks(shared: &Shared, pool: &BackgroundPool, cancel: &CancelToken) {
     loop {
         let work = {
             let mut checks = shared.checks();
@@ -198,8 +233,12 @@ fn run_checks(shared: &Shared, cancel: &CancelToken) {
             }
             Work::All { after } => {
                 check_all_page(shared, after.as_deref(), cancel);
-                if !step_aside(shared) {
-                    return;
+                if pool.has_waiting(Lane::Bulk) {
+                    // The job it steps aside for can take long.
+                    tell_all(shared);
+                    if !step_aside(shared) {
+                        return;
+                    }
                 }
             }
         }
@@ -224,8 +263,12 @@ fn check_all_page(shared: &Shared, after: Option<&str>, cancel: &CancelToken) {
     });
     let last = page.last().filter(|_| page.len() == CHECK_BATCH);
     let last = last.map(|song| song.path.clone());
-    let found = apply_untold(shared, check_each(shared, &page, cancel));
-    tell_found(shared, found, last.is_none());
+    check_each(shared, &page, cancel, |update| {
+        shared.checks().found.push(update);
+    });
+    if last.is_none() {
+        tell_all(shared);
+    }
     let mut checks = shared.checks();
     checks.all = last.is_some();
     checks.all_after = last;
@@ -248,26 +291,41 @@ pub(crate) fn publish(shared: &Shared, checks: &Checks, mut fields: Map<String, 
         .expect("the library fields match the library interface");
 }
 
-/// Tells the lists what "Check all" found: at once when it has not done so for [`TELL_PAUSE`], and
-/// always at its end.
-fn tell_found(shared: &Shared, found: Vec<String>, is_end: bool) {
-    let song_ids = {
+/// Writes what "Check all" found and has not written yet, which marks the items and tells the lists
+/// in one, so neither happens without the other. What a full writer queue or a failed batch did not
+/// save is kept.
+fn tell(shared: &Shared) -> Result<(), Error> {
+    let found = {
         let mut checks = shared.checks();
-        checks.untold.extend(found);
-        let now = Instant::now();
-        let is_due = is_end || checks.next_tell.is_none_or(|next_tell| now >= next_tell);
-        if !is_due || checks.untold.is_empty() {
-            return;
+        if checks.found.is_empty() {
+            return Ok(());
         }
-        checks.next_tell = Some(now + TELL_PAUSE);
-        mem::take(&mut checks.untold)
+        checks.next_tell = Some(Instant::now() + TELL_PAUSE);
+        mem::take(&mut checks.found)
     };
-    let told = shared.change(move |conn| {
-        let lists = folder_entries::folders_holding(conn, &song_ids)?;
-        Ok(Changed::details((), lists))
-    });
-    if let Err(err) = told {
-        tracing::warn!(%err, "the lists were not told what a file check found");
+    save(shared, found.clone()).inspect_err(|err| {
+        if matches!(err, Error::WriterFull | Error::Batch(_)) {
+            shared.checks().found.extend(found);
+        }
+    })
+}
+
+/// [`tell`], when it has not done so for [`TELL_PAUSE`].
+fn tell_when_due(shared: &Shared) {
+    let next_tell = shared.checks().next_tell;
+    if next_tell.is_none_or(|next_tell| Instant::now() >= next_tell)
+        && let Err(err) = tell(shared)
+    {
+        tracing::warn!(%err, "what a file check found is not saved yet");
+    }
+}
+
+/// [`tell`] now, and again while the writer queue is full. What is left then goes with the next.
+fn tell_all(shared: &Shared) {
+    let told = until_written(|| tell(shared));
+    // A batch can fail for another write in it, so it gets one more go.
+    if let Err(err) = told.or_else(|_| until_written(|| tell(shared))) {
+        tracing::warn!(%err, "what a file check found is not saved yet");
     }
 }
 
@@ -275,7 +333,7 @@ fn tell_found(shared: &Shared, found: Vec<String>, is_end: bool) {
 /// library in the folders on disk of the songs that changed.
 fn check_songs(shared: &Shared, songs: &[Song], cancel: &CancelToken) {
     let mut checked: HashSet<String> = songs.iter().map(|song| song.id.clone()).collect();
-    let updates = check_each(shared, songs, cancel);
+    let updates = updates_of(shared, songs, cancel);
     let directories: BTreeSet<&Path> = updates
         .iter()
         .filter_map(|update| Path::new(&update.path).parent())
@@ -294,40 +352,108 @@ fn check_songs(shared: &Shared, songs: &[Song], cancel: &CancelToken) {
     others.retain(|song| checked.insert(song.id.clone()));
     apply(shared, updates);
     for chunk in others.chunks(CHECK_BATCH) {
-        apply(shared, check_each(shared, chunk, cancel));
+        apply(shared, updates_of(shared, chunk, cancel));
     }
 }
 
 /// What opening the file of each song found, for the songs where that is not what is saved.
-fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Update> {
+fn updates_of(shared: &Shared, songs: &[Song], cancel: &CancelToken) -> Vec<Update> {
     let mut updates = Vec::new();
-    for song in songs {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let change = match shared.read_gate.read(|| open_file(&song.path)) {
-            Err(_) => (!song.missing).then_some(FileChange::Gone),
-            Ok(file) if file != (song.file_size, song.file_mtime) => {
-                let (size, mtime) = file;
-                let read_gate = &shared.read_gate;
-                let tags = read_song(&song.path, size, mtime, now_millis(), read_gate, || {
-                    cancel.is_cancelled()
-                });
-                // The read for its length can have been cut off.
-                if tags.duration_sec.is_none() && cancel.is_cancelled() {
-                    break;
-                }
-                Some(FileChange::Changed(Box::new(tags)))
-            }
-            Ok(_) => song.missing.then_some(FileChange::Back),
-        };
-        updates.extend(change.map(|change| Update {
-            song_id: song.id.clone(),
-            path: song.path.clone(),
-            change,
-        }));
-    }
+    check_each(shared, songs, cancel, |update| updates.push(update));
     updates
+}
+
+/// How far the thread that looks at files is.
+#[derive(Default)]
+struct Looked {
+    /// The song it is at.
+    at: usize,
+    found: Vec<Update>,
+}
+
+/// Looks at the file of each song, and calls `take` for those where that is not what is saved. A
+/// file that hangs is left behind, and its folder is left alone, so nothing is known of the songs in
+/// it. Writes meanwhile what "Check all" found, when that is due.
+fn check_each(shared: &Shared, songs: &[Song], cancel: &CancelToken, mut take: impl FnMut(Update)) {
+    // One thread looks at all of them, until a file hangs: a thread each is slow for a whole library.
+    let mut left = songs.to_vec();
+    while !cancel.is_cancelled() {
+        let reading = {
+            let mut checks = shared.checks();
+            checks.hanging.let_go();
+            left.retain(|song| !checks.hanging.holds(&song.path));
+            checks.reading.clone()
+        };
+        if left.is_empty() {
+            return;
+        }
+        let songs = Arc::new(mem::take(&mut left));
+        let looked = Arc::new(Mutex::new(Looked::default()));
+        let hang_limit = reading.hang_limit;
+        let look = {
+            let songs = Arc::clone(&songs);
+            let looked = Arc::clone(&looked);
+            let read_gate = Arc::clone(&shared.read_gate);
+            move |can_stop: &dyn Fn() -> bool| {
+                for (at, song) in songs.iter().enumerate() {
+                    if can_stop() {
+                        break;
+                    }
+                    looked.lock().unwrap_or_else(PoisonError::into_inner).at = at;
+                    if let Some(change) = look_at(song, &read_gate, &reading, can_stop) {
+                        let update = Update {
+                            song_id: song.id.clone(),
+                            path: song.path.clone(),
+                            change,
+                        };
+                        let mut looked = looked.lock().unwrap_or_else(PoisonError::into_inner);
+                        looked.found.push(update);
+                    }
+                }
+            }
+        };
+        let mut hand_over = || {
+            let found = mem::take(&mut looked.lock().unwrap_or_else(PoisonError::into_inner).found);
+            found.into_iter().for_each(&mut take);
+            tell_when_due(shared);
+        };
+        let answer = read_apart(Lane::Bulk, cancel, hang_limit, look, &mut hand_over);
+        hand_over();
+        let at = looked.lock().unwrap_or_else(PoisonError::into_inner).at;
+        match answer {
+            Ok(()) | Err(NoAnswer::Cancelled) => return,
+            Err(NoAnswer::NotStarted(kind)) => return tracing::warn!(%kind, "cannot check files"),
+            Err(NoAnswer::Hangs(read)) => {
+                let path = &songs[at].path;
+                tracing::warn!(path, "a file hangs, leaving its folder for now");
+                shared.checks().hanging.add(Path::new(path), read);
+            }
+            Err(NoAnswer::Panicked) => tracing::warn!(path = songs[at].path, "cannot check a file"),
+        }
+        left = songs[at + 1..].to_vec();
+    }
+}
+
+/// What the file of `song` is now, when that is not what is saved.
+fn look_at(
+    song: &Song,
+    read_gate: &Arc<ReadGate>,
+    reading: &Reading,
+    can_stop: &dyn Fn() -> bool,
+) -> Option<FileChange> {
+    match read_gate.read(|| (reading.open)(&song.path)) {
+        Err(_) => (!song.missing).then_some(FileChange::Gone),
+        Ok(file) if file != (song.file_size, song.file_mtime) => {
+            let (size, mtime) = file;
+            let tags = read_song(&song.path, size, mtime, now_millis(), read_gate, can_stop);
+            // The read for its length can have been cut off.
+            if tags.duration_sec.is_none() && can_stop() {
+                return None;
+            }
+            Some(FileChange::Changed(Box::new(tags)))
+        }
+        Ok(_) => song.missing.then_some(FileChange::Back),
+    }
 }
 
 /// Opens the file, and returns its size and modification time. A path that is not a file, such as
@@ -346,55 +472,39 @@ pub(crate) fn open_file(path: &str) -> io::Result<(i64, i64)> {
     Ok((metadata.len() as i64, millis(metadata.modified()?)))
 }
 
-/// Writes what the checks found, and counts it in the revision of the lists that hold the items.
-/// The items and their order stay, so the undo of a sort stays too.
+/// [`save`], and logs it when that fails.
 fn apply(shared: &Shared, updates: Vec<Update>) {
     if updates.is_empty() {
         return;
     }
-    let saved = shared.change(move |conn| {
-        let song_ids = write_found(conn, updates)?;
-        let lists = folder_entries::folders_holding(conn, &song_ids)?;
-        Ok(Changed::details((), lists))
-    });
-    if let Err(err) = saved {
+    if let Err(err) = save(shared, updates) {
         tracing::warn!(%err, "what a file check found was not saved");
     }
 }
 
-/// As [`apply`], but without telling the lists. Returns the items that changed, for
-/// [`tell_found`].
-fn apply_untold(shared: &Shared, updates: Vec<Update>) -> Vec<String> {
-    if updates.is_empty() {
-        return Vec::new();
-    }
-    let saved =
-        shared.change(move |conn| Ok(Changed::details(write_found(conn, updates)?, Vec::new())));
-    saved.unwrap_or_else(|err| {
-        tracing::warn!(%err, "what a file check found was not saved");
-        Vec::new()
-    })
-}
-
-/// Returns the ids of the items that changed.
-fn write_found(conn: &Connection, updates: Vec<Update>) -> Result<Vec<String>, Error> {
-    let mut song_ids = Vec::with_capacity(updates.len());
-    for update in updates {
-        match update.change {
-            FileChange::Gone | FileChange::Back => {
-                let missing = matches!(update.change, FileChange::Gone);
-                if songs::set_missing(conn, &update.song_id, missing)? {
-                    song_ids.push(update.song_id);
+/// Writes what the checks found, and counts it in the revision of the lists that hold the items.
+/// The items and their order stay, so the undo of a sort stays too.
+fn save(shared: &Shared, updates: Vec<Update>) -> Result<(), Error> {
+    shared.change(move |conn| {
+        let mut song_ids = Vec::with_capacity(updates.len());
+        for update in updates {
+            match update.change {
+                FileChange::Gone | FileChange::Back => {
+                    let missing = matches!(update.change, FileChange::Gone);
+                    if songs::set_missing(conn, &update.song_id, missing)? {
+                        song_ids.push(update.song_id);
+                    }
                 }
-            }
-            FileChange::Changed(file) => {
-                if songs::set_file(conn, &update.song_id, &file)? != FileSet::UnknownSong {
-                    song_ids.push(file.id);
+                FileChange::Changed(file) => {
+                    if songs::set_file(conn, &update.song_id, &file)? != FileSet::UnknownSong {
+                        song_ids.push(file.id);
+                    }
                 }
             }
         }
-    }
-    Ok(song_ids)
+        let lists = folder_entries::folders_holding(conn, &song_ids)?;
+        Ok(Changed::details((), lists))
+    })
 }
 
 /// Where the files of deleted items go.
@@ -760,6 +870,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -775,7 +886,7 @@ mod tests {
 
     use super::{
         Checks, DeleteFailure, DeleteMode, DeleteReport, LocateError, Located, Work,
-        delete_failure, is_network_path,
+        delete_failure, is_network_path, open_file,
     };
     use crate::SearchQuery;
     use crate::testing::{TestLibrary, block_on};
@@ -1237,6 +1348,188 @@ mod tests {
         );
         test.wait_until_checks_done();
         drop(release);
+    }
+
+    fn check_all(test: &TestLibrary) {
+        test.library.check_all_files().unwrap();
+        test.wait_until_checks_done();
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "it did not happen");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Has every check call `before` with the path before it looks at the file.
+    fn before_each_check(test: &TestLibrary, before: impl Fn(&str) + Send + Sync + 'static) {
+        test.library.shared.checks().reading.open = Arc::new(move |path| {
+            before(path);
+            open_file(path)
+        });
+    }
+
+    /// Has every look at a file under `folder` hang until the returned sender is dropped, as on a
+    /// drive that is away, and counts those that did.
+    fn hang(test: &TestLibrary, folder: &str) -> (mpsc::Sender<()>, Arc<AtomicUsize>) {
+        let folder = test.path(folder);
+        let (answer, answers) = mpsc::channel::<()>();
+        let answers = Mutex::new(answers);
+        let hangs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hangs);
+        before_each_check(test, move |path| {
+            if Path::new(path).starts_with(&folder) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = answers.lock().unwrap().recv();
+            }
+        });
+        test.library.shared.checks().reading.hang_limit = Duration::from_millis(100);
+        (answer, hangs)
+    }
+
+    #[test]
+    fn a_drive_that_hangs_is_left_behind_and_its_folders_skipped_until_it_answers() {
+        // The drive comes first in the order of the paths.
+        let test = with_files(&[
+            "drive/a/1.mp3",
+            "drive/a/2.mp3",
+            "drive/b/3.mp3",
+            "drive/c/4.mp3",
+            "music/5.mp3",
+            "music/6.mp3",
+        ]);
+        fs::remove_file(test.path("drive/a/2.mp3")).unwrap();
+        fs::remove_file(test.path("music/5.mp3")).unwrap();
+        let (answer, hangs) = hang(&test, "drive");
+
+        check_all(&test);
+
+        assert!(is_missing(&test, "music/5.mp3"));
+        // Nobody knows whether a file on it is gone.
+        assert!(!is_missing(&test, "drive/a/2.mp3"));
+        // One in `drive/a`, and one in `drive/b`, which makes it the whole drive.
+        assert_eq!(hangs.load(Ordering::SeqCst), 2);
+        assert_eq!(progress(&test), (None, None));
+
+        // Files in view are still checked, and asking again leaves no more reads behind.
+        fs::remove_file(test.path("music/6.mp3")).unwrap();
+        check(&test, &["drive/a/2.mp3", "music/6.mp3"]);
+        check_all(&test);
+        assert!(is_missing(&test, "music/6.mp3"));
+        assert_eq!(hangs.load(Ordering::SeqCst), 2);
+
+        drop(answer);
+        wait_until(|| {
+            check_all(&test);
+            is_missing(&test, "drive/a/2.mp3")
+        });
+    }
+
+    #[test]
+    fn what_is_found_is_told_while_a_later_file_is_slow() {
+        let test = with_files(&["a.mp3", "z.mp3"]);
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        before_each_check(&test, move |path| {
+            if path.ends_with("z.mp3") {
+                let _ = released.lock().unwrap().recv();
+            }
+        });
+        // As after a check that told the lists just now.
+        test.library.shared.checks().next_tell = Some(Instant::now() + Duration::from_millis(200));
+        let before = revision(&test);
+
+        test.library.check_all_files().unwrap();
+
+        wait_until(|| revision(&test) == before + 1);
+        assert!(is_missing(&test, "a.mp3"));
+        drop(release);
+        test.wait_until_checks_done();
+    }
+
+    #[test]
+    fn what_is_found_is_told_before_check_all_steps_aside() {
+        let (test, names) = three_pages();
+        fs::remove_file(test.path(&names[0])).unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let (started_sender, started) = mpsc::channel();
+        for _ in 1..test.pool.thread_count(Lane::Bulk) {
+            let released = Arc::clone(&released);
+            let started_sender = started_sender.clone();
+            let _occupy = test
+                .pool
+                .submit(Lane::Bulk, "occupy", move |_| {
+                    started_sender.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                })
+                .unwrap();
+        }
+        for _ in 1..test.pool.thread_count(Lane::Bulk) {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        test.library.shared.checks().next_tell = Some(Instant::now() + Duration::from_secs(60));
+        let before = revision(&test);
+        let deck = test.read_gate.deck_busy();
+        test.library.check_all_files().unwrap();
+        let (end_add, add_ends) = mpsc::channel::<()>();
+        let _add = test
+            .pool
+            .submit(Lane::Bulk, "a long add", move |_| {
+                let _ = add_ends.recv_timeout(Duration::from_secs(20));
+            })
+            .unwrap();
+
+        drop(deck);
+
+        wait_until(|| revision(&test) == before + 1);
+        assert!(is_missing(&test, &names[0]));
+        drop(end_add);
+        test.wait_until_checks_done();
+        drop(release);
+    }
+
+    #[test]
+    fn what_cannot_be_written_while_the_writer_is_full_is_written_and_told_later() {
+        let test = with_files(&["a.mp3", "b.mp3"]);
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        let before = revision(&test);
+        let full = test.fill_writer_queue();
+
+        test.library.check_all_files().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        full.release();
+        test.wait_until_checks_done();
+
+        assert!(is_missing(&test, "a.mp3"));
+        assert_eq!(revision(&test), before + 1);
+    }
+
+    #[test]
+    fn what_a_failed_write_did_not_save_is_written_and_told_later() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let failing = Arc::clone(&fail);
+        let test = TestLibrary::with_writer_connection(move |conn| {
+            conn.commit_hook(Some(move || failing.swap(false, Ordering::SeqCst)))
+                .unwrap();
+        });
+        test.create("a.mp3", b"audio");
+        test.create("b.mp3", b"audio");
+        test.import_music();
+        fs::remove_file(test.path("a.mp3")).unwrap();
+        // The write at the end of the check is then the first.
+        test.library.shared.checks().next_tell = Some(Instant::now() + Duration::from_secs(60));
+        let before = revision(&test);
+        fail.store(true, Ordering::SeqCst);
+
+        check_all(&test);
+
+        assert!(!fail.load(Ordering::SeqCst));
+        assert!(is_missing(&test, "a.mp3"));
+        assert_eq!(revision(&test), before + 1);
     }
 
     #[test]

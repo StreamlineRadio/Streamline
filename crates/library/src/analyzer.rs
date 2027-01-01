@@ -120,16 +120,18 @@ impl Analyzer {
         if !song.needs_analysis() {
             return Ok(None);
         }
-        let read = read_apart(lane, cancel, self.hang_limit, {
+        let read = {
             let analyzer = self.clone();
             let song = song.clone();
-            move |cancelled| analyzer.read(&song, lane, cancelled)
-        })
-        .map_err(|no_answer| match no_answer {
-            NoAnswer::Cancelled => AnalyzeError::Cancelled,
-            NoAnswer::Hangs(read) => AnalyzeError::Hangs(read),
-            NoAnswer::Panicked => AnalyzeError::Panicked,
-            NoAnswer::NotStarted(kind) => AnalyzeError::Unreadable(kind),
+            move |cancelled: &dyn Fn() -> bool| analyzer.read(&song, lane, cancelled)
+        };
+        let read = read_apart(lane, cancel, self.hang_limit, read, || {}).map_err(|no_answer| {
+            match no_answer {
+                NoAnswer::Cancelled => AnalyzeError::Cancelled,
+                NoAnswer::Hangs(read) => AnalyzeError::Hangs(read),
+                NoAnswer::Panicked => AnalyzeError::Panicked,
+                NoAnswer::NotStarted(kind) => AnalyzeError::Unreadable(kind),
+            }
         })?;
         let SongRead {
             analysis,

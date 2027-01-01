@@ -325,23 +325,24 @@ mod tests {
         fs::read(path).unwrap()[22..26] != [0; 4]
     }
 
-    /// Fails or hangs at every write, or fails once everything is written.
+    /// Takes everything at once, fails or hangs at every write, or fails once everything is written.
     #[derive(Clone)]
-    enum BadDisk {
+    enum TestDisk {
+        TakesAll,
         Fails(ErrorKind),
         FailsAtTheEnd(ErrorKind),
         /// Until the sender is gone.
         Hangs(Arc<Mutex<mpsc::Receiver<()>>>),
     }
 
-    impl BadDisk {
+    impl TestDisk {
         fn hanging() -> (mpsc::Sender<()>, Self) {
             let (release, released) = mpsc::channel();
             (release, Self::Hangs(Arc::new(Mutex::new(released))))
         }
     }
 
-    impl Disk for BadDisk {
+    impl Disk for TestDisk {
         fn create_folder(&mut self, _path: &Path) -> io::Result<()> {
             Ok(())
         }
@@ -351,7 +352,7 @@ mod tests {
         }
     }
 
-    impl Write for BadDisk {
+    impl Write for TestDisk {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             match self {
                 Self::Fails(kind) => Err((*kind).into()),
@@ -359,7 +360,7 @@ mod tests {
                     let _ = released.lock().unwrap().recv();
                     Ok(bytes.len())
                 }
-                Self::FailsAtTheEnd(_) => Ok(bytes.len()),
+                Self::TakesAll | Self::FailsAtTheEnd(_) => Ok(bytes.len()),
             }
         }
 
@@ -368,13 +369,13 @@ mod tests {
         }
     }
 
-    impl Seek for BadDisk {
+    impl Seek for TestDisk {
         fn seek(&mut self, _position: SeekFrom) -> io::Result<u64> {
             Ok(0)
         }
     }
 
-    impl OutputFile for BadDisk {
+    impl OutputFile for TestDisk {
         fn is_empty(&self) -> io::Result<bool> {
             Ok(matches!(self, Self::Fails(_)))
         }
@@ -391,11 +392,12 @@ mod tests {
         }
     }
 
-    fn start_on(host: &Host, disk: BadDisk, config: RecordingConfig) -> Result<(), EncoderError> {
+    fn start_on(host: &Host, disk: TestDisk, config: RecordingConfig) -> Result<(), EncoderError> {
+        let extension = config.format.extension();
         let template = config.path_template.clone();
         host.encoders
             .start_recording_with(config, move |reader, on_file| {
-                FileOutput::start_on(disk, template, "flac", reader, on_file)
+                FileOutput::start_on(disk, template, extension, reader, on_file)
             })
     }
 
@@ -513,19 +515,19 @@ mod tests {
         assert_eq!(open_toasts(&host.store), json!([]));
     }
 
-    /// Each of them holds its encoder up for a second.
+    /// Each of them holds its encoder up for a second. The disk takes no time, because a slow one
+    /// gets 2 seconds more.
     #[test]
     fn quitting_does_not_add_up_the_programs_that_go_on() {
         let ffmpeg = Fake::new(&["never-ends"]);
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
         let folder = tempfile::tempdir().unwrap();
         for number in 0..4 {
-            host.encoders
-                .start_recording(RecordingConfig {
-                    encoder_id: format!("recording-{number}"),
-                    ..recording(folder.path(), RecordingFormat::Aac)
-                })
-                .unwrap();
+            let config = RecordingConfig {
+                encoder_id: format!("recording-{number}"),
+                ..recording(folder.path(), RecordingFormat::Aac)
+            };
+            start_on(&host, TestDisk::TakesAll, config).unwrap();
         }
         wait_until("all of them", || ffmpeg.starts().len() == 4);
 
@@ -616,7 +618,7 @@ mod tests {
             let folder = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
 
             let config = recording(&folder, RecordingFormat::Flac);
-            start_on(&host, BadDisk::Fails(kind), config).unwrap();
+            start_on(&host, TestDisk::Fails(kind), config).unwrap();
 
             assert_stopped(&host, failure, message_key, &folder.join("show.flac"));
         }
@@ -629,7 +631,7 @@ mod tests {
         let config = recording(folder.path(), RecordingFormat::Flac);
         start_on(
             &host,
-            BadDisk::FailsAtTheEnd(ErrorKind::StorageFull),
+            TestDisk::FailsAtTheEnd(ErrorKind::StorageFull),
             config,
         )
         .unwrap();
@@ -646,7 +648,7 @@ mod tests {
     }
 
     fn hanging_recording(host: &Host, encoder_id: &str) -> (mpsc::Sender<()>, TempDir) {
-        let (release, disk) = BadDisk::hanging();
+        let (release, disk) = TestDisk::hanging();
         let folder = tempfile::tempdir().unwrap();
         let config = RecordingConfig {
             encoder_id: encoder_id.to_owned(),

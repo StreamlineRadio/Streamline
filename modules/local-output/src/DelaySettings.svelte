@@ -90,7 +90,9 @@
 				aria-invalid={error && isWrong ? true : undefined}
 				class="form-input w-16 shrink-0 [appearance:textfield] tabular-nums aria-invalid:border-danger-400 [&::-webkit-inner-spin-button]:appearance-none"
 			/>
-			<span class="shrink-0 text-primary-400" aria-hidden="true" translate="no">ms</span>
+			<span class="shrink-0 text-primary-400" aria-hidden="true">
+				{m.local_output_delay_unit()}
+			</span>
 		</div>
 	</div>
 	<p class="text-xs text-primary-300">{m.local_output_delay_help()}</p>

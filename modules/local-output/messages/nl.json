@@ -21,6 +21,7 @@
 	"local_output_delay_ms": "Vertraging in milliseconden",
 	"local_output_delay_not_saved": "De vertraging is niet opgeslagen. Probeer het opnieuw.",
 	"local_output_delay_save": "Opslaan",
+	"local_output_delay_unit": "ms",
 	"local_output_delay_value": "{delay} ms",
 	"local_output_volume": "Volume",
 	"local_output_volume_db": "{decibels} dB",

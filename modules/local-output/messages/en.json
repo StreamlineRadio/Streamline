@@ -21,6 +21,7 @@
 	"local_output_delay_ms": "Delay in milliseconds",
 	"local_output_delay_not_saved": "Couldn't save the delay. Try again.",
 	"local_output_delay_save": "Save",
+	"local_output_delay_unit": "ms",
 	"local_output_delay_value": "{delay} ms",
 	"local_output_volume": "Volume",
 	"local_output_volume_db": "{decibels} dB",

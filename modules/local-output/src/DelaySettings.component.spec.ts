@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import DelaySettings from './DelaySettings.svelte';
+import { m } from './paraglide/messages.js';
 
 function renderDelay(extra: Record<string, unknown> = {}) {
 	const actions = {
@@ -30,6 +31,7 @@ describe('DelaySettings', () => {
 			expect([input.min, input.max, input.step]).toEqual(['0', '500', '1']);
 		}
 		expect(slider()).toHaveAttribute('aria-valuetext', '9 ms');
+		expect(screen.getByText(m.local_output_delay_unit())).toBeVisible();
 		expect(onunsaved).toHaveBeenLastCalledWith(false);
 	});
 

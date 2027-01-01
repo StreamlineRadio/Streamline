@@ -60,8 +60,8 @@ impl Ramp {
     }
 }
 
-/// Where the last rendered block left a ramp, once there is one. Only the render thread uses it, so
-/// that the ramp goes on in the next graph.
+/// Where the last rendered block left a ramp, once there is one. The render thread uses it, so that
+/// the ramp goes on in the next graph. The control side only looks whether one has ended.
 #[derive(Default)]
 pub(crate) struct LastRamp {
     has_rendered: AtomicBool,
@@ -73,16 +73,17 @@ pub(crate) struct LastRamp {
 impl LastRamp {
     pub(crate) fn get(&self) -> Option<Ramp> {
         self.has_rendered.load(Ordering::Relaxed).then(|| Ramp {
-            end: f32::from_bits(self.end.load(Ordering::Relaxed)),
+            end: f32::from_bits(self.end.load(Ordering::Acquire)),
             step: f32::from_bits(self.step.load(Ordering::Relaxed)),
             frames_left: self.frames_left.load(Ordering::Relaxed),
         })
     }
 
     pub(crate) fn keep(&self, ramp: Ramp) {
-        self.end.store(ramp.end.to_bits(), Ordering::Relaxed);
+        // The end comes last: whoever sees a new one also sees how far it still is.
         self.step.store(ramp.step.to_bits(), Ordering::Relaxed);
         self.frames_left.store(ramp.frames_left, Ordering::Relaxed);
+        self.end.store(ramp.end.to_bits(), Ordering::Release);
         self.has_rendered.store(true, Ordering::Relaxed);
     }
 }
@@ -152,6 +153,12 @@ impl ParameterHandle {
     /// The value the parameter ramps to: the one set last.
     pub fn target(&self) -> f32 {
         self.shared.target()
+    }
+
+    /// Whether it has got to 0 and stays there. What it is the gain of can then go without a click.
+    pub fn is_silent(&self) -> bool {
+        let last_ramp = self.shared.last_ramp.get();
+        self.target() == 0.0 && last_ramp.is_some_and(|ramp| ramp.end == 0.0 && ramp.is_over())
     }
 }
 
@@ -370,6 +377,26 @@ mod tests {
             assert!((value - expected).abs() < 1e-5, "frame {index}: {value}");
         }
         assert_eq!(values[RAMP_FRAMES - 1], 0.0);
+    }
+
+    #[test]
+    fn it_is_silent_once_a_block_has_ended_on_0_and_not_while_it_goes_there() {
+        let (handle, mut parameter) = parameter(1.0);
+        assert!(!handle.is_silent());
+        handle.set(0.0);
+        assert!(!handle.is_silent(), "nothing has rendered it yet");
+
+        render_blocks(&mut parameter, 1);
+        assert!(!handle.is_silent(), "it is halfway");
+        render_blocks(&mut parameter, 1);
+        assert!(handle.is_silent());
+
+        handle.set(0.5);
+        assert!(!handle.is_silent());
+        assert!(!ParameterHandle::fading_in(0.5).is_silent());
+        let never_heard = ParameterHandle::fading_in(0.5);
+        never_heard.set(0.0);
+        assert!(never_heard.is_silent());
     }
 
     #[test]

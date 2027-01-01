@@ -112,11 +112,15 @@ impl Playback {
 
     fn play(&mut self) {
         for _ in 0..BLOCKS {
-            self.timeline.render(&mut self.current);
-            self.stream.push(*self.current.output());
-            self.outputs.push(heard_on(&mut self.current, 0));
-            self.phones.push(heard_on(&mut self.current, 1));
+            self.play_block();
         }
+    }
+
+    fn play_block(&mut self) {
+        self.timeline.render(&mut self.current);
+        self.stream.push(*self.current.output());
+        self.outputs.push(heard_on(&mut self.current, 0));
+        self.phones.push(heard_on(&mut self.current, 1));
     }
 }
 
@@ -239,6 +243,14 @@ impl Studio {
             .set_devices(devices, |graph| self.playback.take(graph));
         self.playback.play();
         wants_more
+    }
+
+    /// The same for a single block, as when changes come faster than they fade.
+    fn next_block_with(&mut self, devices: Vec<PlayingDevice>) {
+        let playback = &mut self.playback;
+        self.wiring
+            .set_devices(devices, |graph| playback.current = graph);
+        playback.play_block();
     }
 
     /// Plays on. The recordings start over.
@@ -1103,7 +1115,11 @@ fn two_outputs_on_one_device_each_have_their_own_delay() {
     for _ in 0..3 {
         studio.go_on_with(devices([20, 20]));
     }
-    heard_with(&studio.playback, [960, 960], changed_at + 2 * FADE_FRAMES);
+    heard_with(
+        &studio.playback,
+        [960, 960],
+        changed_at + 960 + 3 * FADE_FRAMES,
+    );
     assert_no_click(&studio.playback.outputs);
 }
 
@@ -1202,6 +1218,187 @@ fn a_device_that_two_layouts_share_plays_on_without_a_gap_at_the_same_delay() {
     let (stream, heard) = (samples(&stream, 0), samples(&heard, 0));
     assert!(before * BLOCK_FRAMES > late);
     assert!(heard == stream[before * BLOCK_FRAMES - late..][..heard.len()]);
+}
+
+/// Both on the speakers, each with a delay in milliseconds.
+fn first_and_second(volumes: [f32; 2], delays: [u64; 2]) -> Vec<PlayingDevice> {
+    let windows = [
+        (SPEAKERS, volumes[0], delays[0]),
+        ("phones", volumes[1], delays[1]),
+    ];
+    vec![delayed(0, &windows)]
+}
+
+/// The first output has to play on, and the second one to go from the old delay to the new one in one
+/// fade, once there is enough sound for it. So nothing comes too early, twice or not at all.
+#[track_caller]
+fn assert_second_goes_over(
+    playback: &Playback,
+    volumes: [f32; 2],
+    delays: [[u64; 2]; 2],
+    changed_at: usize,
+    what: &str,
+) {
+    let (heard, stream) = (samples(&playback.outputs, 0), samples(&playback.stream, 0));
+    let plays = |[first, second]: [u64; 2], frame: usize| {
+        let late = |delay_ms: u64| stream[frame - delay_ms as usize * 48];
+        let expected = volumes[0] * late(first) + volumes[1] * late(second);
+        (heard[frame] - expected).abs() < 1e-5
+    };
+    let [old, new] = delays;
+    let goes_at = (changed_at..heard.len()).find(|frame| !plays(old, *frame));
+    let goes_at = goes_at.unwrap_or_else(|| panic!("{what}: it never goes over"));
+    let waited = goes_at - changed_at;
+    let longest = new[1] as usize * 48 + FADE_FRAMES + 2 * BLOCK_FRAMES;
+    assert!(waited <= longest, "{what}: it waited {waited} frames");
+    let after = goes_at + FADE_FRAMES + BLOCK_FRAMES;
+    assert!(after + FADE_FRAMES < heard.len(), "{what}: too short");
+    let other = (after..heard.len()).find(|frame| !plays(new, *frame));
+    assert_eq!(
+        other,
+        None,
+        "{what}: {} frames after the change",
+        goes_at - changed_at
+    );
+    assert_no_click(&playback.outputs);
+}
+
+#[test]
+fn an_output_that_gets_a_delay_of_its_own_plays_on_at_the_old_one_until_then() {
+    // The delays of the two over time. Only the last change is the one to check.
+    for delays in [
+        &[[200, 200], [200, 300]][..],
+        &[[200, 200], [200, 90]],
+        &[[200, 200], [200, 0]],
+        &[[0, 0], [0, 300]],
+        &[[200, 190], [200, 200], [200, 205]],
+        &[[0, 200], [0, 0], [0, 205]],
+    ] {
+        for volumes in [[0.5, 0.25], [0.0, 1.0]] {
+            // With and without the looks in between that take out what is silent.
+            for looks in [0, 3] {
+                let what = format!("{delays:?} at {volumes:?} after {looks} looks");
+                let (mut studio, _deck) = with_a_tone(first_and_second(volumes, delays[0]));
+                for _ in 0..16 {
+                    studio.playback.play();
+                }
+                let (last, before) = delays[1..].split_last().unwrap();
+                for step in before {
+                    for _ in 0..=looks {
+                        studio.go_on_with(first_and_second(volumes, *step));
+                    }
+                }
+                let old = delays[delays.len() - 2];
+                let changed_at = studio.playback.outputs.len() * BLOCK_FRAMES;
+
+                studio.go_on_with(first_and_second(volumes, *last));
+                for _ in 0..20 {
+                    studio.playback.play();
+                }
+
+                let changes = [old, *last];
+                assert_second_goes_over(&studio.playback, volumes, changes, changed_at, &what);
+                studio.go_on_with(first_and_second(volumes, *last));
+                assert!(
+                    !studio.go_on_with(first_and_second(volumes, *last)),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_output_that_shares_and_leaves_again_in_every_block_never_clicks() {
+    let devices = |delay_ms| first_and_second([0.5, 0.25], [0, delay_ms]);
+    let (mut studio, _deck) = with_a_tone(devices(0));
+
+    for step in 0..120 {
+        studio.next_block_with(devices([0, 3, 0, 0, 7, 0, 0, 0, 12][step % 9]));
+    }
+    for _ in 0..4 {
+        studio.go_on_with(devices(0));
+    }
+
+    assert_no_click(&studio.playback.outputs);
+}
+
+/// What comes first in the layout doesn't take the sound of the one that plays.
+#[test]
+fn an_output_plays_on_when_another_one_with_the_same_delay_comes_to_its_device() {
+    let (mut studio, _deck) = with_a_tone(vec![delayed(0, &[("phones", 0.5, 200)])]);
+    for _ in 0..16 {
+        studio.playback.play();
+    }
+    let comes_at = studio.playback.outputs.len() * BLOCK_FRAMES;
+
+    studio.go_on_with(first_and_second([0.25, 0.5], [200, 200]));
+    for _ in 0..16 {
+        studio.playback.play();
+    }
+
+    let shares = [(200, 0.5), (200, 0.25)];
+    assert_second_comes(&studio.playback, shares, comes_at);
+}
+
+#[test]
+fn an_output_that_comes_right_after_another_one_left_plays_nothing_of_that_one() {
+    let first = device(0, &[(SPEAKERS, 0.5)]);
+    let (mut studio, _deck) = with_a_tone(first_and_second([0.5, 0.25], [0, 200]));
+    for _ in 0..16 {
+        studio.playback.play();
+    }
+    studio.next_block_with(vec![first]);
+    let comes_at = (studio.playback.outputs.len() + 2) * BLOCK_FRAMES;
+
+    let next = [(SPEAKERS, 0.5, 0), ("phones", 0.25, 300)];
+    studio.next_block_with(vec![delayed(0, &next)]);
+    for _ in 0..20 {
+        studio.playback.play();
+    }
+
+    assert_second_comes(&studio.playback, [(0, 0.5), (300, 0.25)], comes_at);
+}
+
+/// Checks that the first output plays as before from this frame on, and that the second one is silent
+/// for the length of its delay. Of both, `shares` has the delay and the volume.
+#[track_caller]
+fn assert_second_comes(playback: &Playback, shares: [(usize, f32); 2], comes_at: usize) {
+    let (heard, stream) = (samples(&playback.outputs, 0), samples(&playback.stream, 0));
+    let [(first_late, first_volume), (late, volume)] =
+        shares.map(|(delay_ms, volume)| (delay_ms * 48, volume));
+    for frame in comes_at..heard.len() {
+        let second = match frame - comes_at {
+            since if since + 2 * BLOCK_FRAMES < late => 0.0,
+            since if since < late + FADE_FRAMES + BLOCK_FRAMES => continue,
+            _ => volume * stream[frame - late],
+        };
+        let expected = first_volume * stream[frame - first_late] + second;
+        assert!((heard[frame] - expected).abs() < 1e-5, "frame {frame}");
+    }
+    assert_no_click(&playback.outputs);
+}
+
+#[test]
+fn an_output_that_comes_with_a_delay_is_silent_for_it_also_when_it_was_there_before() {
+    let first = || vec![device(0, &[(SPEAKERS, 0.5)])];
+    let both = |delay_ms| first_and_second([0.5, 0.25], [0, delay_ms]);
+    let (mut studio, _deck) = with_a_tone(both(200));
+    for _ in 0..16 {
+        studio.playback.play();
+    }
+    studio.go_on_with(both(0));
+    for _ in 0..3 {
+        studio.go_on_with(first());
+    }
+    let comes_at = studio.playback.outputs.len() * BLOCK_FRAMES;
+
+    studio.go_on_with(both(205));
+    for _ in 0..16 {
+        studio.playback.play();
+    }
+
+    assert_second_comes(&studio.playback, [(0, 0.5), (205, 0.25)], comes_at);
 }
 
 #[test]

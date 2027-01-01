@@ -17,7 +17,7 @@ use streamline_media::{
 use tokio::sync::oneshot;
 
 use crate::cover_turns::CoverTurns;
-use crate::song_reads::{NoAnswer, ReadLeftBehind, read_apart};
+use crate::song_reads::{CanStop, NoAnswer, ReadLeftBehind, read_apart};
 use crate::{millis, now_millis};
 
 const FIRST_RETRY: Duration = Duration::from_millis(10);
@@ -28,11 +28,8 @@ const LAST_RETRY: Duration = Duration::from_secs(1);
 pub(crate) const HANG_LIMIT: Duration = Duration::from_secs(30);
 
 /// [`streamline_media::analyze`], in whose place the tests put a pass over a file that breaks.
-pub(crate) type AnalyzeFile = Arc<
-    dyn Fn(&Path, &Arc<ReadGate>, &dyn Fn() -> bool) -> Result<Analysis, AnalysisError>
-        + Send
-        + Sync,
->;
+pub(crate) type AnalyzeFile =
+    Arc<dyn Fn(&Path, &Arc<ReadGate>, CanStop) -> Result<Analysis, AnalysisError> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AnalyzeError {
@@ -103,7 +100,7 @@ impl Analyzer {
             cache_lock,
             cover_turns: Arc::default(),
             analyze_file: Arc::new(|path, read_gate, cancelled| {
-                streamline_media::analyze(path, read_gate, cancelled)
+                streamline_media::analyze(path, read_gate, move || cancelled())
             }),
             hang_limit: HANG_LIMIT,
         }
@@ -123,7 +120,7 @@ impl Analyzer {
         let read = {
             let analyzer = self.clone();
             let song = song.clone();
-            move |cancelled: &dyn Fn() -> bool| analyzer.read(&song, lane, cancelled)
+            move |cancelled: CanStop| analyzer.read(&song, lane, &cancelled)
         };
         let read = read_apart(lane, cancel, self.hang_limit, read, || {}).map_err(|no_answer| {
             match no_answer {
@@ -160,17 +157,15 @@ impl Analyzer {
     }
 
     /// Everything that reads the file of the song.
-    fn read(
-        &self,
-        song: &Song,
-        lane: Lane,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<SongRead, AnalyzeError> {
+    fn read(&self, song: &Song, lane: Lane, cancelled: &CanStop) -> Result<SongRead, AnalyzeError> {
         self.read_gate.read(|| check_unchanged(song))?;
-        let analysis = (self.analyze_file)(Path::new(&song.path), &self.read_gate, cancelled)
-            .map_err(|err| match err {
-                AnalysisError::Cancelled => AnalyzeError::Cancelled,
-                AnalysisError::Failed(reason) => AnalyzeError::Decode(reason),
+        let path = Path::new(&song.path);
+        let analysis =
+            (self.analyze_file)(path, &self.read_gate, Arc::clone(cancelled)).map_err(|err| {
+                match err {
+                    AnalysisError::Cancelled => AnalyzeError::Cancelled,
+                    AnalysisError::Failed(reason) => AnalyzeError::Decode(reason),
+                }
             })?;
         let cover_art = self.make_cover_art(song, lane, cancelled)?;
         Ok(SongRead {
@@ -186,14 +181,14 @@ impl Analyzer {
         &self,
         song: &Song,
         lane: Lane,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &CanStop,
     ) -> Result<Option<CoverArt>, AnalyzeError> {
         let cover_art = match read_cover_picture(Path::new(&song.path), &self.read_gate) {
             Ok(None) => return Ok(None),
             Ok(Some(picture)) => {
                 let _turn = self
                     .cover_turns
-                    .take(lane, cancelled)
+                    .take(lane, || cancelled())
                     .ok_or(AnalyzeError::Cancelled)?;
                 picture.to_cover_art()
             }
@@ -542,14 +537,14 @@ mod tests {
         /// Every read of the pass fails or panics once `broken_after` bytes are read.
         fn break_reads(&mut self, broken_after: u64, panics: bool) {
             self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
-                analyze_broken_file(path, broken_after, panics, read_gate, cancelled)
+                analyze_broken_file(path, broken_after, panics, read_gate, move || cancelled())
             });
         }
 
         /// The pass reads the file as it is again.
         fn mend_reads(&mut self) {
             self.analyzer.analyze_file = Arc::new(|path, read_gate, cancelled| {
-                streamline_media::analyze(path, read_gate, cancelled)
+                streamline_media::analyze(path, read_gate, move || cancelled())
             });
         }
 
@@ -562,7 +557,7 @@ mod tests {
             self.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
                 arrived_sender.send(()).unwrap();
                 released.lock().unwrap().recv().unwrap();
-                streamline_media::analyze(path, read_gate, cancelled)
+                streamline_media::analyze(path, read_gate, move || cancelled())
             });
             (arrived, release)
         }
@@ -732,7 +727,7 @@ mod tests {
         let elsewhere = setup.music.join("elsewhere");
         let dropped_to = elsewhere.clone();
         setup.analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
-            let analysis = streamline_media::analyze(path, read_gate, cancelled);
+            let analysis = streamline_media::analyze(path, read_gate, move || cancelled());
             fs::rename(path, &dropped_to).unwrap();
             analysis
         });

@@ -9,18 +9,21 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::{Hint, Probe};
-use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4, FORMAT_ID_OGG};
+use symphonia::core::formats::well_known::{
+    FORMAT_ID_ADTS, FORMAT_ID_FLAC, FORMAT_ID_ISOMP4, FORMAT_ID_MP3, FORMAT_ID_OGG,
+};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::packet::Packet as SymphoniaPacket;
 use symphonia::core::units::{Duration as Frames, Time, TimeBase, Timestamp};
 use symphonia::default::formats::{FlacReader, IsoMp4Reader, OggReader, WavReader};
 
-use crate::adts;
-use crate::end_tags::without_end_tags;
+use crate::end_tags::{without_end_tags, without_flac_end_tags};
+use crate::flac_frame::{self, FlacHeader, StreamInfo};
+use crate::frame_decoder::FrameDecoder;
+use crate::frames::FrameReader;
 use crate::hidden_tags::WithoutTags;
 use crate::opus::{self, FrontPairDecoder};
 use crate::seek_points::{SeekPoint, SeekPoints};
@@ -33,19 +36,7 @@ use crate::{LoadError, SeekMode};
 const MAX_DECODE_ERRORS: usize = 100;
 
 /// The highest that songs have. Above it, the header of the file is broken.
-const MAX_SAMPLE_RATE: u32 = 768_000;
-
-/// An MP3 frame can take part of its audio data from the bit reservoir of up to this many frames
-/// before it.
-const RESERVOIR_FRAMES: u64 = 4;
-
-/// Samples per channel in an MPEG-1 Layer III frame. MPEG-2 frames hold half as many, so for those
-/// a few more frames before the reservoir get decoded.
-const MP3_FRAME_SAMPLES: u64 = 1_152;
-
-/// How far before an exact seek's position the file reader has to start scanning for the frames
-/// that hold the bit reservoir of the frame at the position.
-const RESERVOIR_GUARD: i64 = ((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES) as i64;
+pub(crate) const MAX_SAMPLE_RATE: u32 = 768_000;
 
 /// How far before an exact seek's position an Opus decoder has to start for its state to have
 /// settled at the position: 200 ms at 48 kHz. RFC 7845 asks for 80 ms, but on a steady tone the
@@ -55,162 +46,134 @@ const OPUS_PREROLL: i64 = 9_600;
 
 /// A probed file with a decoder for its first audio track.
 pub(crate) struct Source {
+    packets: Packets,
+    /// Those that the song starts with.
+    pub sample_rate: u32,
+    pub channels: Option<usize>,
+    /// `None` when the file doesn't say it.
+    pub duration: Option<Duration>,
+    /// What the file says that its packets last. An MP4 always says it, also when it has no `duration`
+    /// because its clock doesn't run at the sample rate.
+    pub stated_seconds: Option<f64>,
+    /// After an exact seek: the position in seconds. Decoded audio before it is dropped.
+    skip_to: Option<f64>,
+    /// Where the audio since the last seek starts, once a packet after it is decoded.
+    pub landed: Option<Duration>,
+    decoded: Vec<f32>,
+}
+
+enum Packets {
+    /// Of a file whose sample rate and channels are the same in all of it.
+    Track(Track),
+    Frames(Box<FrameReader>, FrameDecoder),
+}
+
+/// The audio track that one of Symphonia's readers found, and its decoder.
+struct Track {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
-    is_mp3: bool,
+    sample_rate: u32,
     is_opus: bool,
     /// Ogg Vorbis and Opus: the timestamp of the first packet. A file cut from a longer stream
     /// starts above 0. 0 for the other codecs.
     stream_start: i64,
     /// Ogg Vorbis and Opus: the timestamp of the first frame of audio, after the delay at the start
     /// of the stream. Symphonia counts the stream's timestamps and its length from `stream_start`,
-    /// so `next_packet` and `seek` count from here instead. 0 for the other codecs.
+    /// so `next` and `seek` count from here instead. 0 for the other codecs.
     audio_start: i64,
     /// Opus only: what the header's output gain makes of the decoded samples.
     output_gain: f32,
     time_base: TimeBase,
-    pub sample_rate: u32,
-    pub channels: Option<usize>,
-    /// `None` when the file doesn't say it.
-    pub duration: Option<Duration>,
-    /// What the file says that its packets last, in units of `time_base`. An MP4 always says it, also
-    /// when it has no `duration` because its clock doesn't run at the sample rate.
-    stated_length: Option<i64>,
-    /// Where the audio ends, in frames, when the file says so. A reader that starts at a seek
-    /// point doesn't know it, so the end is trimmed here.
-    exact_end: Option<i64>,
-    /// An MP3 without a LAME or Xing tag only has a length guessed from its bitrate, ending at
-    /// this timestamp. Symphonia cuts the audio off at the guess and refuses seeks past it, which
-    /// drops the end of a VBR file, so its end trim is ignored and it has no `duration`.
-    guessed_end: Option<Timestamp>,
-    /// A seek past `guessed_end` lands on the guess. The packets from there to the position are
-    /// read without decoding, up to the bit reservoir.
-    reading_past_guess: bool,
-    /// After an exact seek: the position in seconds. Decoded audio before it is dropped.
-    skip_to: Option<f64>,
-    /// Where the audio since the last seek starts, once a packet after it is decoded.
-    pub landed: Option<Duration>,
-    /// After an exact seek from a seek point: a reader that starts at the point, which the packets
-    /// are read from instead of `format` until the next seek.
-    window: Option<Window>,
-    /// Where the next packet starts in the file. Only followed for an MP3 opened with
-    /// [`Source::open_with_offsets`], until the first seek.
-    next_offset: Option<u64>,
-    decoded: Vec<f32>,
 }
 
-/// A reader that starts in the middle of the file, where the packets are numbered from 0.
-struct Window {
-    format: Box<dyn FormatReader>,
-    /// The timestamp in the whole file of the window's timestamp 0.
-    start: i64,
+/// What one packet was decoded to. Its samples are in [`Source::decoded`].
+struct Decoded {
+    channels: usize,
+    sample_rate: u32,
+    /// When the first sample plays, in seconds.
+    start: f64,
+    /// What the file says that the packet lasts.
+    seconds: f64,
+    bytes: usize,
+    seek_point: Option<SeekPoint>,
 }
 
-/// The file from a seek point on, as a file of its own.
-struct StartingAt {
-    media: Box<dyn MediaSource>,
-    start: u64,
-}
-
-impl StartingAt {
-    /// `InvalidData` when the file has no frame header like the point's at its offset.
-    fn open(mut media: Box<dyn MediaSource>, point: &SeekPoint) -> io::Result<Self> {
-        media.seek(SeekFrom::Start(point.byte_offset))?;
-        let mut header = [0; 4];
-        media.read_exact(&mut header)?;
-        if header != point.header {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        media.seek(SeekFrom::Start(point.byte_offset))?;
-        Ok(Self {
-            media,
-            start: point.byte_offset,
-        })
-    }
-}
-
-impl Read for StartingAt {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.media.read(buffer)
-    }
-}
-
-impl Seek for StartingAt {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let to = match to {
-            SeekFrom::Start(position) => SeekFrom::Start(self.start + position),
-            relative => relative,
-        };
-        let position = self.media.seek(to)?;
-        position
-            .checked_sub(self.start)
-            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
-    }
-}
-
-impl MediaSource for StartingAt {
-    fn is_seekable(&self) -> bool {
-        self.media.is_seekable()
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.media
-            .byte_len()
-            .map(|length| length.saturating_sub(self.start))
-    }
+enum PacketError {
+    /// The file can't be read any further.
+    Read(SymphoniaError),
+    /// The decoder refuses the packet. The next one can be fine.
+    Decode(SymphoniaError),
 }
 
 /// One decoded packet: interleaved samples and the number of channels in them.
 pub(crate) struct Packet<'a> {
     pub samples: &'a [f32],
     pub channels: usize,
-    pub timestamp: i64,
+    pub sample_rate: u32,
     /// What the file says that the packet lasts, in seconds. Its samples can last shorter: the decoder
     /// makes only half of those of an HE-AAC packet.
     pub seconds: f64,
     /// How long the packet is in the file.
     pub bytes: usize,
-    /// Where the packet starts in the file, and its first four bytes.
-    pub location: Option<(u64, [u8; 4])>,
+    pub seek_point: Option<SeekPoint>,
 }
 
 impl Source {
     pub fn open(media: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media, extension)?;
-        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
-        Source::from_format(format)
+        let Opened {
+            stream,
+            read_error,
+            last_flac_frame,
+            metadata_bytes,
+        } = start_reading(media, extension)?;
+        let file_bytes = stream.byte_len().unwrap_or(0);
+        let probe = |stream| probe(stream, extension).map_err(|err| read_error.explain(err));
+        let format = probe(stream)?;
+        let format_id = format.format_info().format;
+        let flac_info = flac_info(format.as_ref());
+        let is_one_flac = |audio_start| {
+            last_flac_frame
+                .zip(flac_info)
+                .is_none_or(|(last, info)| info.is_about_all(&last, file_bytes - audio_start))
+        };
+        let frames = if format_id == FORMAT_ID_MP3 {
+            FrameReader::of_mp3(format.into_inner())
+        } else if format_id == FORMAT_ID_ADTS {
+            FrameReader::of_aac(format.into_inner())
+        } else if is_one_flac(metadata_bytes) {
+            return Source::of_track(format);
+        } else {
+            // Symphonia's reader is at the first frame, and knows of a tag before the metadata.
+            let mut stream = format.into_inner();
+            if is_one_flac(stream.pos()) {
+                stream
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|err| LoadError::Io(err.kind()))?;
+                return Source::of_track(probe(stream)?);
+            }
+            FrameReader::of_flac(stream)
+        };
+        Source::of_frames(frames.map_err(|err| LoadError::Io(err.kind()))?)
     }
 
-    /// Like [`Source::open`], and for an MP3 the packets say where they start in the file. That
-    /// takes a second probe, so it is for the analysis pass only.
-    pub fn open_with_offsets(
-        media: Box<dyn MediaSource>,
-        extension: Option<&str>,
-    ) -> Result<Source, LoadError> {
-        let (stream, read_error) = start_reading(media, extension)?;
-        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
-        let is_mp3 = format
-            .default_track(TrackType::Audio)
-            .and_then(|track| track.codec_params.as_ref())
-            .and_then(|codec_params| codec_params.audio())
-            .is_some_and(|codec_params| codec_params.codec == CODEC_ID_MP3);
-        if !is_mp3 {
-            return Source::from_format(format);
-        }
-        // The probe leaves the stream where the first packet starts, after the tags.
-        let mut stream = format.into_inner();
-        let first_packet = stream.pos();
-        stream
-            .seek(SeekFrom::Start(0))
-            .map_err(|err| LoadError::Io(err.kind()))?;
-        let format = probe(stream, extension).map_err(|err| read_error.explain(err))?;
-        let mut source = Source::from_format(format)?;
-        source.next_offset = Some(first_packet);
-        Ok(source)
+    fn of_frames(frames: FrameReader) -> Result<Source, LoadError> {
+        let format = frames.first_format().ok_or(LoadError::NoAudio)?;
+        let stated_seconds = frames.stated_seconds();
+        let decoder = FrameDecoder::new(format).map_err(packet_error)?;
+        Ok(Source {
+            packets: Packets::Frames(Box::new(frames), decoder),
+            sample_rate: format.sample_rate,
+            channels: Some(format.channels.into()),
+            duration: stated_seconds.map(Duration::from_secs_f64),
+            stated_seconds,
+            skip_to: None,
+            landed: None,
+            decoded: Vec::new(),
+        })
     }
 
-    fn from_format(format: Box<dyn FormatReader>) -> Result<Source, LoadError> {
+    fn of_track(format: Box<dyn FormatReader>) -> Result<Source, LoadError> {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(LoadError::NoAudio)?;
@@ -253,288 +216,94 @@ impl Source {
         let decoder = codecs()
             .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
             .map_err(packet_error)?;
-        let is_mp3 = codec_params.codec == CODEC_ID_MP3;
-        let guessed_mp3_length = is_mp3 && track.padding.is_none();
-        let guessed_end = track
+        // An MP4 with an MP3 in it counts what the encoder added to the song.
+        let duration = track
             .num_frames
-            .filter(|_| guessed_mp3_length)
-            .and_then(|frames| Timestamp::try_from(frames).ok());
-        // Symphonia guesses the length of a raw AAC file from the size of some of its packets.
-        let format_id = format.format_info().format;
-        let is_raw_aac = format_id == FORMAT_ID_ADTS;
-        let exact_frames = track
-            .num_frames
-            .filter(|_| !guessed_mp3_length && !is_raw_aac)
-            .map(|frames| frames.saturating_add_signed(-audio_start));
-        let duration = exact_frames
+            .filter(|_| codec_params.codec != CODEC_ID_MP3)
+            .map(|frames| frames.saturating_add_signed(-audio_start))
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
-        let exact_end = exact_frames.and_then(|frames| i64::try_from(frames).ok());
-        let is_guessed = is_raw_aac || guessed_mp3_length && format_id != FORMAT_ID_ISOMP4;
-        let stated_length = track
-            .duration
-            .filter(|_| !is_guessed)
-            .and_then(|length| i64::try_from(length.get()).ok())
-            .map(|length| length - audio_start)
-            .filter(|length| *length > 0);
-        let track_id = track.id;
         let time_base = track
             .time_base
             .or(TimeBase::try_from_recip(sample_rate))
             .ok_or(LoadError::NoAudio)?;
+        let stated_seconds = track
+            .duration
+            .and_then(|length| i64::try_from(length.get()).ok())
+            .map(|length| seconds_at(time_base, length - audio_start))
+            .filter(|seconds| *seconds > 0.0);
+        let track_id = track.id;
         Ok(Source {
-            format,
-            decoder,
-            track_id,
-            is_mp3,
-            is_opus,
-            stream_start,
-            audio_start,
-            output_gain,
-            time_base,
+            packets: Packets::Track(Track {
+                format,
+                decoder,
+                track_id,
+                sample_rate,
+                is_opus,
+                stream_start,
+                audio_start,
+                output_gain,
+                time_base,
+            }),
             sample_rate,
             channels,
             duration,
-            stated_length,
-            exact_end,
-            guessed_end,
-            reading_past_guess: false,
+            stated_seconds,
             skip_to: None,
             landed: None,
-            window: None,
-            next_offset: None,
             decoded: Vec::new(),
         })
     }
 
-    /// How long the file says that the song is, in seconds. `None` when it doesn't say it.
-    pub fn stated_seconds(&self) -> Option<f64> {
-        self.stated_length
-            .map(|length| self.seconds_at(Timestamp::new(length)))
-    }
-
     pub fn is_ogg(&self) -> bool {
-        self.format.format_info().format == FORMAT_ID_OGG
+        match &self.packets {
+            Packets::Track(track) => track.format.format_info().format == FORMAT_ID_OGG,
+            Packets::Frames(..) => false,
+        }
     }
 
     /// The file itself, for a look at it once the song is decoded. It ends where the audio does.
     pub fn into_stream(self) -> MediaSourceStream<'static> {
-        self.format.into_inner()
+        match self.packets {
+            Packets::Track(track) => track.format.into_inner(),
+            Packets::Frames(frames, _) => frames.into_stream(),
+        }
     }
 
     /// The length of what is played and the bytes of its packets, from here to the end of the file.
-    /// `None` once `cancelled`, and without any audio.
-    ///
-    /// Only a few packets are decoded. A packet with the format of the first one is played, unless it
-    /// comes after one that the decoder refused: then it can be some bytes that look like it. Whether
-    /// the decoder takes any other packet can't be told from its format.
+    /// `None` once `cancelled`, and without any audio. Only a few packets are decoded.
     pub fn count_packets(self, cancelled: impl Fn() -> bool) -> Option<(Duration, u64)> {
-        let Self {
-            mut format,
-            mut decoder,
-            track_id,
-            is_mp3,
-            audio_start,
-            time_base,
-            ..
-        } = self;
-        let mut next_packet: Box<dyn FnMut() -> Option<_>> =
-            if format.format_info().format == FORMAT_ID_ADTS {
-                let mut stream = format.into_inner();
-                Box::new(move || {
-                    let (packet_format, packet) = adts::next_packet(&mut stream)?;
-                    Some((Some(packet_format), packet))
-                })
-            } else {
-                Box::new(move || {
-                    // An error ends the song when it plays, too.
-                    let packet = format.next_packet().ok()??;
-                    let packet_format = is_mp3.then(|| mp3_format(&packet.data));
-                    Some((packet_format, packet))
-                })
-            };
-        let mut song_format = None;
-        let mut frames = 0;
-        let mut bytes = 0;
-        let mut refused = 0;
-        while refused <= MAX_DECODE_ERRORS
-            && let Some((packet_format, packet)) = next_packet()
-        {
-            if cancelled() {
-                return None;
-            }
-            if packet.track_id != track_id {
-                continue;
-            }
-            let is_like_the_first = packet_format.is_none() || packet_format == song_format;
-            if (refused > 0 || !is_like_the_first) && decoder.decode(&packet).is_err() {
-                refused += 1;
-                continue;
-            }
-            refused = 0;
-            song_format = song_format.or(packet_format);
-            let start = packet.pts.get().max(audio_start);
-            let end = packet.pts.saturating_add(packet.dur).get();
-            frames += (end - start).max(0);
-            bytes += packet.data.len() as u64;
-        }
-        let length = time_base.calc_time_saturating(Timestamp::new(frames));
-        let length = length.as_secs_f64();
-        (length > 0.0).then(|| (Duration::from_secs_f64(length), bytes))
+        let (seconds, bytes) = match self.packets {
+            Packets::Track(track) => track.count_packets(cancelled),
+            Packets::Frames(frames, decoder) => count_frames(*frames, decoder, cancelled),
+        }?;
+        (seconds > 0.0).then(|| (Duration::from_secs_f64(seconds), bytes))
     }
 
     /// Moves to `position`. After an exact seek the next packet starts on it, after a coarse one
-    /// near it.
-    pub fn seek(&mut self, position: Duration, mode: SeekMode) -> Result<(), SymphoniaError> {
-        self.landed = None;
-        self.next_offset = None;
-        self.window = None;
-        let seek_to = self.seek_target(position, mode)?;
-        let symphonia_mode = match mode {
-            SeekMode::Exact => SymphoniaSeekMode::Accurate,
-            SeekMode::Coarse => SymphoniaSeekMode::Coarse,
-        };
-        if mode == SeekMode::Exact
-            && self.is_mp3
-            && let Some(timestamp) = self.timestamp_at(position)
-        {
-            self.scan_to_the_reservoir(timestamp)?;
-        }
-        let track_id = self.track_id;
-        let seeked = self.format.seek(symphonia_mode, seek_to);
-        self.reading_past_guess = false;
-        match (seeked, self.guessed_end) {
-            (Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)), Some(ts)) => {
-                self.scan_to_the_reservoir(ts)?;
-                self.format.seek(
-                    SymphoniaSeekMode::Accurate,
-                    SeekTo::Timestamp { ts, track_id },
-                )?;
-                self.reading_past_guess = true;
-            }
-            (seeked, _) => {
-                seeked?;
-            }
-        }
-        self.decoder.reset();
-        self.skip_to =
-            (mode == SeekMode::Exact || self.reading_past_guess).then_some(position.as_secs_f64());
-        Ok(())
-    }
-
-    /// What to ask the file reader for to move to `position`.
-    fn seek_target(&self, position: Duration, mode: SeekMode) -> Result<SeekTo, SymphoniaError> {
-        let out_of_range = || SymphoniaError::SeekError(SeekErrorKind::OutOfRange);
-        if !self.is_opus && self.audio_start == 0 {
-            let time = Time::try_from_secs_f64(position.as_secs_f64()).ok_or_else(out_of_range)?;
-            return Ok(SeekTo::Time {
-                time,
-                track_id: Some(self.track_id),
-            });
-        }
-        // The reader starts at the packet that holds the timestamp. For Opus an exact seek starts
-        // early, so the decoder has settled by the position, and the decoded audio before the
-        // position is dropped.
-        let preroll = if self.is_opus && mode == SeekMode::Exact {
-            OPUS_PREROLL
-        } else {
-            0
-        };
-        let timestamp = self.timestamp_at(position).ok_or_else(out_of_range)?;
-        let start = timestamp
-            .get()
-            .saturating_add(self.audio_start)
-            .saturating_sub(preroll)
-            .max(self.stream_start);
-        Ok(SeekTo::Timestamp {
-            ts: Timestamp::new(start),
-            track_id: self.track_id,
-        })
-    }
-
-    /// Moves the file reader to `RESERVOIR_GUARD` frames before `timestamp`, ahead of an exact MP3
-    /// seek.
-    ///
-    /// Symphonia's exact seek goes on from where the reader is, and only finds the frames that
-    /// hold the bit reservoir of the frame at `timestamp` among the ones it scans. A reader that
-    /// stands closer than the guard, such as one the read-ahead has just moved there, scans too
-    /// few, and the frames at `timestamp` decode as silence. Which ones depends on how far the
-    /// reader had got. This seek sends such a reader back to the start of the file, so the seek
-    /// after it scans the whole guard.
-    fn scan_to_the_reservoir(&mut self, timestamp: Timestamp) -> Result<(), SymphoniaError> {
-        // The seek past a length guess scans no frames: it lands on the guess.
-        if self.guessed_end.is_some_and(|end| timestamp > end) {
-            return Ok(());
-        }
-        self.format.seek(
-            SymphoniaSeekMode::Accurate,
-            SeekTo::Timestamp {
-                ts: Timestamp::new((timestamp.get() - RESERVOIR_GUARD).max(0)),
-                track_id: self.track_id,
-            },
-        )?;
-        Ok(())
-    }
-
-    /// The last of the points that an exact seek to `position` can start from.
-    pub fn seek_point_before<'a>(
-        &self,
-        seek_points: &'a SeekPoints,
-        position: Duration,
-    ) -> Option<&'a SeekPoint> {
-        let timestamp = self.timestamp_at(position)?;
-        // Past a length guess the seek starts decoding further ahead of the position, so it
-        // plays other samples at the start than one from a point would.
-        if self.guessed_end.is_some_and(|end| timestamp > end) {
-            return None;
-        }
-        // The frames before the position hold the bit reservoir that the frame at the position
-        // needs.
-        seek_points.before(timestamp.get(), RESERVOIR_GUARD)
-    }
-
-    /// Like an exact [`Source::seek`] in an MP3, but it reads the file from `point` on instead of
-    /// from the start. `media` is a new stream of the file. Fails without changing anything when
-    /// the file has no frame at the point, and the caller seeks the usual way.
-    pub fn seek_from_point(
+    /// near it. With `seek_points`, those of this file, an exact one reads less of the file.
+    pub fn seek(
         &mut self,
         position: Duration,
-        point: &SeekPoint,
-        media: Box<dyn MediaSource>,
+        mode: SeekMode,
+        seek_points: Option<&SeekPoints>,
     ) -> Result<(), SymphoniaError> {
-        let required = self
-            .timestamp_at(position)
-            .ok_or(SymphoniaError::SeekError(SeekErrorKind::OutOfRange))?;
-        let media = without_end_tags(media, false)?;
-        let starting_at_the_point = StartingAt::open(media, point)?;
-        let stream = MediaSourceStream::new(Box::new(starting_at_the_point), Default::default());
-        let mut format = probe(stream, Some("mp3"))
-            .map_err(|_| SymphoniaError::Unsupported("an MP3 at the seek point"))?;
-        let track_id = format
-            .default_track(TrackType::Audio)
-            .map(|track| track.id)
-            .ok_or(SymphoniaError::Unsupported("an MP3 at the seek point"))?;
-        format.seek(
-            SymphoniaSeekMode::Accurate,
-            SeekTo::Timestamp {
-                ts: Timestamp::new(required.get() - point.timestamp),
-                track_id,
-            },
-        )?;
-        self.decoder.reset();
-        self.window = Some(Window {
-            format,
-            start: point.timestamp,
-        });
         self.landed = None;
-        self.next_offset = None;
-        self.reading_past_guess = false;
-        self.skip_to = Some(position.as_secs_f64());
+        let seconds = position.as_secs_f64();
+        match &mut self.packets {
+            Packets::Track(track) => track.seek(position, mode)?,
+            Packets::Frames(frames, decoder) => {
+                let is_in_the_song = match mode {
+                    SeekMode::Exact => frames.seek(seconds, seek_points)?,
+                    SeekMode::Coarse => frames.seek_near(seconds)?,
+                };
+                if !is_in_the_song {
+                    return Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange));
+                }
+                decoder.reset();
+            }
+        }
+        self.skip_to = (mode == SeekMode::Exact).then_some(seconds);
         Ok(())
-    }
-
-    fn timestamp_at(&self, position: Duration) -> Option<Timestamp> {
-        let time = Time::try_from_secs_f64(position.as_secs_f64())?;
-        self.time_base.calc_timestamp(time)
     }
 
     /// Decodes the next packet of the track, skipping packets that fail to decode. `None` at the
@@ -544,88 +313,41 @@ impl Source {
         let mut decode_errors = 0;
         let mut all_unsupported = true;
         loop {
-            let next = match &mut self.window {
-                Some(window) => window.format.next_packet(),
-                None => self.format.next_packet(),
+            let next = match &mut self.packets {
+                Packets::Track(track) => track.next(&mut self.decoded),
+                Packets::Frames(frames, decoder) => next_frame(frames, decoder, &mut self.decoded),
             };
-            let Some(mut packet) = next? else {
-                return Ok(None);
-            };
-            if let Some(window) = &self.window {
-                packet.pts = Timestamp::new(packet.pts.get() + window.start);
-            }
-            let offset = self.next_offset;
-            if let Some(next) = &mut self.next_offset {
-                *next += packet.data.len() as u64;
-            }
-            if self.guessed_end.is_some() || self.window.is_some() {
-                packet.trim_end = Frames::ZERO;
-            }
-            if packet.track_id != self.track_id {
-                continue;
-            }
-            // A packet without data would make libopus invent audio for a lost packet.
-            if self.is_opus && packet.data.is_empty() {
-                continue;
-            }
-            if self.is_opus {
-                // The pre-skip is in the first packet, and the decoder doesn't drop it.
-                let warm_up =
-                    (self.audio_start - packet.pts.get()).clamp(0, packet.dur.get() as i64);
-                packet.trim_start = Frames::new(warm_up as u64);
-            }
-            packet.pts = Timestamp::new(packet.pts.get().saturating_sub(self.audio_start));
-            if self.reading_past_guess && self.before_the_reservoir(&packet) {
-                continue;
-            }
-            match self.decoder.decode(&packet) {
-                Ok(decoded) => {
-                    let channels = decoded.spec().channels().count();
-                    let mut frames = decoded.frames();
-                    decoded.copy_to_vec_interleaved(&mut self.decoded);
-                    if self.is_opus {
-                        // An MP4 gives its last packet a shorter duration than what it decodes to.
-                        let playable = packet.dur.get().saturating_sub(packet.trim_start.get());
-                        frames = frames.min(playable as usize);
-                        self.decoded.truncate(frames * channels);
-                        if self.output_gain != 1.0 {
-                            for sample in &mut self.decoded {
-                                *sample *= self.output_gain;
-                            }
-                        }
-                    }
-                    if self.window.is_some()
-                        && let Some(end) = self.exact_end
-                    {
-                        let start = packet.pts.saturating_add(packet.trim_start).get();
-                        frames = (end - start).clamp(0, frames as i64) as usize;
-                        self.decoded.truncate(frames * channels);
-                    }
-                    let start = self.seconds_at(packet.pts.saturating_add(packet.trim_start));
-                    let skip = self.frames_to_skip(start, frames);
+            match next {
+                Ok(None) => return Ok(None),
+                Ok(Some(packet)) => {
+                    let frames = self.decoded.len() / packet.channels;
+                    let skip = self.frames_to_skip(packet.start, packet.sample_rate, frames);
                     if skip == frames {
                         continue;
                     }
                     if self.landed.is_none() {
-                        let landed = start + skip as f64 / f64::from(self.sample_rate);
+                        let landed = packet.start + skip as f64 / f64::from(packet.sample_rate);
                         self.landed = Some(Duration::from_secs_f64(landed.max(0.0)));
                     }
-                    let location = offset.zip(packet.data.first_chunk::<4>().copied());
-                    let length = Timestamp::try_from(packet.dur.get()).unwrap_or_default();
                     return Ok(Some(Packet {
-                        samples: &self.decoded[skip * channels..],
-                        channels,
-                        timestamp: packet.pts.get(),
-                        seconds: self.seconds_at(length),
-                        bytes: packet.data.len(),
-                        location,
+                        samples: &self.decoded[skip * packet.channels..],
+                        channels: packet.channels,
+                        sample_rate: packet.sample_rate,
+                        seconds: packet.seconds,
+                        bytes: packet.bytes,
+                        seek_point: packet.seek_point,
                     }));
                 }
                 // The packet is in memory, so whatever the decoder says about it is about its
                 // bits: a damaged AAC packet comes back as a read past its end, or as a syntax
                 // element the decoder doesn't have.
-                Err(err @ SymphoniaError::ResetRequired) => return Err(err),
-                Err(err) => {
+                Err(
+                    PacketError::Read(err)
+                    | PacketError::Decode(err @ SymphoniaError::ResetRequired),
+                ) => {
+                    return Err(err);
+                }
+                Err(PacketError::Decode(err)) => {
                     all_unsupported &= matches!(err, SymphoniaError::Unsupported(_));
                     decode_errors += 1;
                     if decode_errors > MAX_DECODE_ERRORS {
@@ -644,46 +366,195 @@ impl Source {
 
     /// How many of the `frames` decoded frames starting at `start` seconds lie before the
     /// position of an exact seek.
-    fn frames_to_skip(&mut self, start: f64, frames: usize) -> usize {
+    fn frames_to_skip(&mut self, start: f64, sample_rate: u32, frames: usize) -> usize {
         let Some(skip_to) = self.skip_to else {
             return 0;
         };
-        let before = (skip_to - start) * f64::from(self.sample_rate);
+        let before = (skip_to - start) * f64::from(sample_rate);
         let skip = before.round().clamp(0.0, frames as f64) as usize;
         if skip < frames {
             self.skip_to = None;
         }
         skip
     }
+}
 
-    /// Whether the packet lies more than `RESERVOIR_FRAMES` frames before the one that holds the
-    /// position of a seek.
-    fn before_the_reservoir(&self, packet: &SymphoniaPacket) -> bool {
-        // Not `packet.dur`: past the guess all of a packet counts as trimmed, so it can be 0.
-        let frames = Frames::new((RESERVOIR_FRAMES + 1) * MP3_FRAME_SAMPLES);
-        let reservoir_end = self.seconds_at(packet.pts.saturating_add(frames));
-        self.skip_to.is_some_and(|skip_to| reservoir_end < skip_to)
+/// Decodes the next frame into `samples`.
+fn next_frame(
+    frames: &mut FrameReader,
+    decoder: &mut FrameDecoder,
+    samples: &mut Vec<f32>,
+) -> Result<Option<Decoded>, PacketError> {
+    let next = frames.next();
+    let Some(frame) = next.map_err(|err| PacketError::Read(err.into()))? else {
+        return Ok(None);
+    };
+    let channels = decoder
+        .decode(&frame, frames.data(), samples)
+        .map_err(PacketError::Decode)?;
+    Ok(Some(Decoded {
+        channels,
+        sample_rate: frame.format.sample_rate,
+        start: frame.start + f64::from(frame.trim_start) / f64::from(frame.format.sample_rate),
+        seconds: frame.seconds(),
+        bytes: frames.data().len(),
+        seek_point: frame.seek_point,
+    }))
+}
+
+/// The seconds that play of `frames`, and their bytes. A frame with the format of the one before it is
+/// played, unless the decoder refused that one: then it can be some bytes that look like it.
+fn count_frames(
+    mut frames: FrameReader,
+    mut decoder: FrameDecoder,
+    cancelled: impl Fn() -> bool,
+) -> Option<(f64, u64)> {
+    let mut samples = Vec::new();
+    let mut last_format = None;
+    let (mut seconds, mut bytes, mut refused) = (0.0, 0, 0);
+    // An error ends the song when it plays, too.
+    while refused <= MAX_DECODE_ERRORS
+        && let Ok(Some(frame)) = frames.next()
+    {
+        if cancelled() {
+            return None;
+        }
+        let is_like_the_last = refused == 0 && last_format == Some(frame.format);
+        last_format = Some(frame.format);
+        if !is_like_the_last && decoder.decode(&frame, frames.data(), &mut samples).is_err() {
+            refused += 1;
+            continue;
+        }
+        refused = 0;
+        seconds += frame.seconds();
+        bytes += frames.data().len() as u64;
+    }
+    Some((seconds, bytes))
+}
+
+impl Track {
+    /// Like [`Source::count_packets`], in seconds.
+    fn count_packets(mut self, cancelled: impl Fn() -> bool) -> Option<(f64, u64)> {
+        let (mut frames, mut bytes) = (0, 0);
+        // An error ends the song when it plays, too.
+        while let Ok(Some(packet)) = self.format.next_packet() {
+            if cancelled() {
+                return None;
+            }
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            let start = packet.pts.get().max(self.audio_start);
+            let end = packet.pts.saturating_add(packet.dur).get();
+            frames += (end - start).max(0);
+            bytes += packet.data.len() as u64;
+        }
+        Some((seconds_at(self.time_base, frames), bytes))
     }
 
-    fn seconds_at(&self, timestamp: Timestamp) -> f64 {
-        self.time_base.calc_time_saturating(timestamp).as_secs_f64()
+    fn seek(&mut self, position: Duration, mode: SeekMode) -> Result<(), SymphoniaError> {
+        let seek_to = self.seek_target(position, mode)?;
+        let symphonia_mode = match mode {
+            SeekMode::Exact => SymphoniaSeekMode::Accurate,
+            SeekMode::Coarse => SymphoniaSeekMode::Coarse,
+        };
+        self.format.seek(symphonia_mode, seek_to)?;
+        self.decoder.reset();
+        Ok(())
+    }
+
+    /// What to ask the file reader for to move to `position`.
+    fn seek_target(&self, position: Duration, mode: SeekMode) -> Result<SeekTo, SymphoniaError> {
+        let out_of_range = || SymphoniaError::SeekError(SeekErrorKind::OutOfRange);
+        let time = Time::try_from_secs_f64(position.as_secs_f64()).ok_or_else(out_of_range)?;
+        if !self.is_opus && self.audio_start == 0 {
+            return Ok(SeekTo::Time {
+                time,
+                track_id: Some(self.track_id),
+            });
+        }
+        // The reader starts at the packet that holds the timestamp. For Opus an exact seek starts
+        // early, so the decoder has settled by the position, and the decoded audio before the
+        // position is dropped.
+        let preroll = if self.is_opus && mode == SeekMode::Exact {
+            OPUS_PREROLL
+        } else {
+            0
+        };
+        let timestamp = self
+            .time_base
+            .calc_timestamp(time)
+            .ok_or_else(out_of_range)?;
+        let start = timestamp
+            .get()
+            .saturating_add(self.audio_start)
+            .saturating_sub(preroll)
+            .max(self.stream_start);
+        Ok(SeekTo::Timestamp {
+            ts: Timestamp::new(start),
+            track_id: self.track_id,
+        })
+    }
+
+    /// Decodes the next packet of the track into `samples`.
+    fn next(&mut self, samples: &mut Vec<f32>) -> Result<Option<Decoded>, PacketError> {
+        loop {
+            let next = self.format.next_packet().map_err(PacketError::Read)?;
+            let Some(mut packet) = next else {
+                return Ok(None);
+            };
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            // A packet without data would make libopus invent audio for a lost packet.
+            if self.is_opus && packet.data.is_empty() {
+                continue;
+            }
+            if self.is_opus {
+                // The pre-skip is in the first packet, and the decoder doesn't drop it.
+                let warm_up =
+                    (self.audio_start - packet.pts.get()).clamp(0, packet.dur.get() as i64);
+                packet.trim_start = Frames::new(warm_up as u64);
+            }
+            packet.pts = Timestamp::new(packet.pts.get().saturating_sub(self.audio_start));
+            let decoded = self.decoder.decode(&packet).map_err(PacketError::Decode)?;
+            let channels = decoded.spec().channels().count();
+            decoded.copy_to_vec_interleaved(samples);
+            if self.is_opus {
+                // An MP4 gives its last packet a shorter duration than what it decodes to.
+                let playable = packet.dur.get().saturating_sub(packet.trim_start.get());
+                samples.truncate(playable as usize * channels);
+                if self.output_gain != 1.0 {
+                    for sample in samples {
+                        *sample *= self.output_gain;
+                    }
+                }
+            }
+            let start = packet.pts.saturating_add(packet.trim_start);
+            let length = Timestamp::try_from(packet.dur.get()).unwrap_or_default();
+            return Ok(Some(Decoded {
+                channels,
+                sample_rate: self.sample_rate,
+                start: seconds_at(self.time_base, start.get()),
+                seconds: seconds_at(self.time_base, length.get()),
+                bytes: packet.data.len(),
+                seek_point: None,
+            }));
+        }
     }
 }
 
-/// What all packets of an MP3 have in common, or else the decoder refuses them: the MPEG version and
-/// layer, the sample rate, and whether it is mono.
-fn mp3_format(packet: &[u8]) -> [u8; 2] {
-    const VERSION_AND_LAYER: u8 = 0x1E;
-    const SAMPLE_RATE: u8 = 0x0C;
-    const CHANNELS: u8 = 0xC0;
-    const MONO: u8 = 0xC0;
-    match *packet {
-        [_, b1, b2, b3, ..] => [
-            b1 & VERSION_AND_LAYER,
-            b2 & SAMPLE_RATE | u8::from(b3 & CHANNELS == MONO),
-        ],
-        _ => [0; 2],
-    }
+fn seconds_at(time_base: TimeBase, timestamp: i64) -> f64 {
+    let time = time_base.calc_time_saturating(Timestamp::new(timestamp));
+    time.as_secs_f64()
+}
+
+/// What a FLAC file says at its start. `None` for another file.
+fn flac_info(format: &dyn FormatReader) -> Option<StreamInfo> {
+    let track = format.default_track(TrackType::Audio)?;
+    let codec_params = track.codec_params.as_ref()?.audio()?;
+    let is_flac = format.format_info().format == FORMAT_ID_FLAC;
+    StreamInfo::parse(codec_params.extra_data.as_deref().filter(|_| is_flac)?)
 }
 
 /// What decoding needs from the identification header of an Opus stream.
@@ -715,7 +586,7 @@ impl OpusHeader {
 }
 
 /// Symphonia's decoders and one for Opus, which Symphonia lacks.
-fn codecs() -> &'static CodecRegistry {
+pub(crate) fn codecs() -> &'static CodecRegistry {
     static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
         let mut registry = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut registry);
@@ -758,12 +629,21 @@ fn probe(
         .map_err(load_error)
 }
 
+/// A file that is about to be probed.
+struct Opened {
+    stream: MediaSourceStream<'static>,
+    read_error: ReadError,
+    last_flac_frame: Option<FlacHeader>,
+    /// Of a FLAC file, and not always all of them.
+    metadata_bytes: u64,
+}
+
 /// A file's media stream, with a check that it has bytes. A FLAC, MP3 or raw AAC file ends where the
 /// tags at its end start.
 fn start_reading(
     media: Box<dyn MediaSource>,
     extension: Option<&str>,
-) -> Result<(MediaSourceStream<'static>, ReadError), LoadError> {
+) -> Result<Opened, LoadError> {
     if media.byte_len() == Some(0) {
         return Err(LoadError::Empty);
     }
@@ -777,9 +657,12 @@ fn start_reading(
                 .any(|name| extension.eq_ignore_ascii_case(name))
         })
     };
-    let is_flac = is_one_of(&["flac"]);
-    if is_flac || is_one_of(&["mp3", "aac"]) {
-        media = without_end_tags(media, is_flac).map_err(|err| LoadError::Io(err.kind()))?;
+    let read_failed = |err: io::Error| LoadError::Io(err.kind());
+    let mut last_flac_frame = None;
+    if is_one_of(&["flac"]) {
+        (media, last_flac_frame) = without_flac_end_tags(media).map_err(read_failed)?;
+    } else if is_one_of(&["mp3", "aac"]) {
+        media = without_end_tags(media).map_err(read_failed)?;
     }
     let read_error = ReadError::default();
     let mut stream = MediaSourceStream::new(read_error.watch(media), Default::default());
@@ -791,6 +674,7 @@ fn start_reading(
         .take(opus::MAX_HEADER_PAGE_BYTES as u64)
         .read_to_end(&mut start);
     stream.seek_buffered(0);
+    let metadata_bytes = flac_frame::metadata_bytes(&start).min(stream.byte_len().unwrap_or(0));
     if let Some(start) = opus::check_first_page(&start).map_err(packet_error)? {
         let other_start = OtherStart {
             media: Box::new(stream),
@@ -799,7 +683,12 @@ fn start_reading(
         };
         stream = MediaSourceStream::new(Box::new(other_start), Default::default());
     }
-    Ok((stream, read_error))
+    Ok(Opened {
+        stream,
+        read_error,
+        last_flac_frame,
+        metadata_bytes,
+    })
 }
 
 /// A file that starts with `start` instead of with as many bytes of its own.
@@ -1168,7 +1057,7 @@ mod tests {
 
     /// The first 10,000 samples after an exact seek.
     fn heard_after_seeking(source: &mut Source, position: Duration) -> Vec<f32> {
-        source.seek(position, SeekMode::Exact).unwrap();
+        source.seek(position, SeekMode::Exact, None).unwrap();
         let mut heard = Vec::new();
         while heard.len() < 10_000 {
             let Some(packet) = source.next_packet().unwrap() else {
@@ -1191,7 +1080,7 @@ mod tests {
                 for packets_read in 0..120 {
                     let mut source = open_mp3(name);
                     for _ in 0..packets_read {
-                        source.format.next_packet().unwrap();
+                        source.next_packet().unwrap();
                     }
                     assert!(
                         heard_after_seeking(&mut source, position) == from_the_start,

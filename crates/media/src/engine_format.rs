@@ -17,14 +17,28 @@ const LOUDEST_SAMPLE: f32 = 1e6;
 
 /// Turns decoded audio into the engine format: 48 kHz interleaved stereo.
 pub struct ToEngineFormat {
+    /// `None` at the rate of the engine.
     resampler: Option<Resampling>,
+    sample_rate: u32,
+    /// Something went in.
+    started: bool,
+    /// How much longer what went in was than what came out, in frames of the engine, up to the last
+    /// change of the rate. Less than one, so the sound doesn't get behind.
+    owed: f64,
 }
 
 struct Resampling {
     resampler: Fft<f32>,
     source_rate: u32,
-    /// Stereo at the source rate, waiting for a full chunk.
+    /// Stereo at the source rate: the last frames that were handled, and the ones that wait for a full
+    /// chunk.
     input: Vec<f32>,
+    /// How many frames of `input` are handled.
+    handled: usize,
+    /// How many frames before and after a moment the sound at that moment is made of.
+    reach: usize,
+    /// There is sound at another rate before the first frame that goes in.
+    goes_on: bool,
     chunk: Vec<f32>,
     delay_left: usize,
     frames_in: u64,
@@ -44,7 +58,12 @@ impl ToEngineFormat {
     /// A higher rate takes more memory, so the caller has to refuse one that no song has.
     pub fn in_chunks_of(chunk_frames: usize, sample_rate: u32) -> ToEngineFormat {
         if sample_rate == ENGINE_SAMPLE_RATE {
-            return ToEngineFormat { resampler: None };
+            return ToEngineFormat {
+                resampler: None,
+                sample_rate,
+                started: false,
+                owed: 0.0,
+            };
         }
         let blocks = (chunk_frames / BLOCK_FRAMES).max(1);
         let ratio = sample_rate.div_ceil(ENGINE_SAMPLE_RATE) as usize;
@@ -65,16 +84,23 @@ impl ToEngineFormat {
         .expect("both rates are above zero");
         let chunk = vec![0.0; 2 * resampler.output_frames_max()];
         let delay_left = resampler.output_delay();
+        let reach = (delay_left * sample_rate as usize).div_ceil(ENGINE_SAMPLE_RATE as usize);
         ToEngineFormat {
             resampler: Some(Resampling {
                 resampler,
                 source_rate: sample_rate,
                 input: Vec::new(),
+                handled: 0,
+                reach,
+                goes_on: false,
                 chunk,
                 delay_left,
                 frames_in: 0,
                 frames_out: 0,
             }),
+            sample_rate,
+            started: false,
+            owed: 0.0,
         }
     }
 
@@ -82,50 +108,124 @@ impl ToEngineFormat {
     /// that is not a number, or infinite, becomes silence, and one beyond `LOUDEST_SAMPLE` gets that
     /// loudness. So what comes out is always a number.
     pub fn push(&mut self, samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+        self.started |= !samples.is_empty();
         let Some(resampling) = &mut self.resampler else {
             append_playable(samples, channels, out);
             return;
         };
         append_playable(samples, channels, &mut resampling.input);
         resampling.frames_in += (samples.len() / channels) as u64;
-        let chunk_frames = resampling.resampler.input_frames_next();
-        let mut offset = 0;
-        while resampling.input.len() / 2 - offset >= chunk_frames {
-            offset += resampling.process(offset, None, out);
+        if resampling.goes_on && !resampling.input.is_empty() {
+            resampling.goes_on = false;
+            resampling.extend_start();
         }
-        resampling.input.drain(..2 * offset);
+        while resampling.waiting() >= resampling.resampler.input_frames_next() {
+            resampling.process(None, out);
+        }
+        let not_needed = resampling.handled.saturating_sub(resampling.reach);
+        resampling.input.drain(..2 * not_needed);
+        resampling.handled -= not_needed;
     }
 
     /// Appends the rest at the end of the audio, so it comes out as long as it went in. Take a new
     /// one for what comes after that.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
-        let Some(resampling) = &mut self.resampler else {
-            return;
-        };
-        let expected = (resampling.frames_in * u64::from(ENGINE_SAMPLE_RATE))
-            .div_ceil(u64::from(resampling.source_rate));
-        let mut left = resampling.input.len() / 2;
-        while resampling.frames_out < expected {
-            resampling.process(0, Some(left), out);
-            left = 0;
+        if let Some(resampling) = &mut self.resampler {
+            let end = self.owed + resampling.frames_due();
+            resampling.finish(end.ceil() as u64, out);
         }
-        let extra = resampling.frames_out - expected;
-        out.truncate(out.len() - 2 * extra as usize);
-        resampling.frames_out = expected;
-        resampling.input.clear();
+    }
+
+    /// Sets the rate of what goes in next, which goes on where the audio so far ends. At another rate
+    /// than before, the rest of that audio comes out first.
+    pub(crate) fn set_rate(&mut self, sample_rate: u32, out: &mut Vec<f32>) {
+        if sample_rate == self.sample_rate {
+            return;
+        }
+        let mut owed = self.owed;
+        if let Some(resampling) = &mut self.resampler {
+            let end = owed + resampling.frames_due();
+            let frames = end.round().max(0.0);
+            resampling.extend_end();
+            resampling.finish(frames as u64, out);
+            owed = end - frames;
+        }
+        let goes_on = self.started;
+        *self = ToEngineFormat::new(sample_rate);
+        self.owed = owed;
+        if let Some(resampling) = &mut self.resampler {
+            resampling.goes_on = goes_on;
+        }
     }
 }
 
 impl Resampling {
-    /// Resamples one chunk from `offset` frames into the input. Returns the input frames used.
-    fn process(&mut self, offset: usize, partial: Option<usize>, out: &mut Vec<f32>) -> usize {
+    /// How many frames wait for a full chunk.
+    fn waiting(&self) -> usize {
+        self.input.len() / 2 - self.handled
+    }
+
+    /// How many frames of the engine last as long as what went in.
+    fn frames_due(&self) -> f64 {
+        self.frames_in as f64 * f64::from(ENGINE_SAMPLE_RATE) / f64::from(self.source_rate)
+    }
+
+    /// Puts sound before the first frame. Without it, the sound would start from silence, and that is
+    /// a click where it goes on from the sound before it. What it is made of is the mirror image of
+    /// what comes after it, turned around that frame, so there is no bend either.
+    fn extend_start(&mut self) {
+        let (frames, _) = self.input.as_chunks::<2>();
+        // Only a multiple of this takes a whole number of frames out.
+        let step = self.source_rate / greatest_common_divisor(self.source_rate, ENGINE_SAMPLE_RATE);
+        let count = self.reach.next_multiple_of(step as usize);
+        let before = (1..=count).rev().flat_map(|distance| {
+            let mirrored = frames[distance.min(frames.len() - 1)];
+            [0, 1].map(|channel| 2.0 * frames[0][channel] - mirrored[channel])
+        });
+        let extended = before.chain(self.input.iter().copied()).collect();
+        self.input = extended;
+        self.delay_left += count * ENGINE_SAMPLE_RATE as usize / self.source_rate as usize;
+    }
+
+    /// The same after the last frame.
+    fn extend_end(&mut self) {
+        let (frames, _) = self.input.as_chunks::<2>();
+        let Some(last) = frames.len().checked_sub(1) else {
+            return;
+        };
+        let after: Vec<f32> = (1..=self.reach)
+            .flat_map(|distance| {
+                let mirrored = frames[last.saturating_sub(distance)];
+                [0, 1].map(|channel| 2.0 * frames[last][channel] - mirrored[channel])
+            })
+            .collect();
+        self.input.extend(after);
+    }
+
+    /// Appends the rest, so that `expected` frames have come out.
+    fn finish(&mut self, expected: u64, out: &mut Vec<f32>) {
+        while self.frames_out < expected {
+            let waiting = self.waiting();
+            let is_full_chunk = waiting >= self.resampler.input_frames_next();
+            self.process((!is_full_chunk).then_some(waiting), out);
+        }
+        let extra = self.frames_out - expected;
+        out.truncate(out.len() - 2 * extra as usize);
+        self.frames_out = expected;
+        self.input.clear();
+        self.handled = 0;
+    }
+
+    /// Resamples the next chunk, or with `partial` a chunk of that many frames and silence.
+    fn process(&mut self, partial: Option<usize>, out: &mut Vec<f32>) {
+        let waiting = self.waiting();
         let input_frames = self.input.len() / 2;
         let input = InterleavedSlice::new(&self.input, 2, input_frames).expect("stereo input");
         let output_frames = self.chunk.len() / 2;
         let mut output =
             InterleavedSlice::new_mut(&mut self.chunk, 2, output_frames).expect("stereo output");
         let indexing = Indexing {
-            input_offset: offset,
+            input_offset: self.handled,
             partial_len: partial,
             ..Indexing::default()
         };
@@ -133,11 +233,19 @@ impl Resampling {
             .resampler
             .process_into_buffer(&input, &mut output, Some(&indexing))
             .expect("buffers sized for the resampler");
+        self.handled += frames_read.min(waiting);
         let skipped = frames_written.min(self.delay_left);
         self.delay_left -= skipped;
         out.extend_from_slice(&self.chunk[2 * skipped..2 * frames_written]);
         self.frames_out += (frames_written - skipped) as u64;
-        frames_read
+    }
+}
+
+fn greatest_common_divisor(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        greatest_common_divisor(b, a % b)
     }
 }
 
@@ -353,6 +461,69 @@ mod tests {
     #[test]
     fn a_song_of_384_khz_keeps_its_treble() {
         assert_keeps_its_treble(384_000);
+    }
+
+    #[test]
+    fn a_tone_goes_on_without_a_click_when_the_rate_changes() {
+        const TONE: f64 = 440.0;
+        for rates in [
+            [44_100, 48_000, 44_100],
+            [48_000, 22_050, 48_000],
+            [22_050, 96_000, 11_025],
+            [32_000, 44_100, 8_000],
+        ] {
+            let mut converter = ToEngineFormat::new(rates[0]);
+            let mut out = Vec::new();
+            let mut seconds = 0.0;
+            for (sample_rate, frames) in rates.into_iter().zip([10_007, 12_345, 9_001]) {
+                let samples: Vec<f32> = (0..frames)
+                    .map(|frame| {
+                        let at = seconds + f64::from(frame) / f64::from(sample_rate);
+                        (at * TONE * std::f64::consts::TAU).sin() as f32 * 0.5
+                    })
+                    .collect();
+                converter.set_rate(sample_rate, &mut out);
+                for packet in samples.chunks(1_152) {
+                    converter.push(packet, 1, &mut out);
+                }
+                seconds += f64::from(frames) / f64::from(sample_rate);
+            }
+            converter.finish(&mut out);
+
+            let length = seconds * f64::from(ENGINE_SAMPLE_RATE);
+            let heard = out.len() / 2;
+            assert!(
+                (heard as f64 - length).abs() <= 1.0,
+                "{rates:?}: {heard} frames of {length}"
+            );
+            // The sound starts and ends in silence, and the resampler rounds that off.
+            for (frame, [left, _]) in out.as_chunks::<2>().0[..heard - 300].iter().enumerate() {
+                let at = frame as f64 / f64::from(ENGINE_SAMPLE_RATE);
+                let expected = (at * TONE * std::f64::consts::TAU).sin() as f32 * 0.5;
+                assert!(
+                    frame < 300 || (left - expected).abs() < 0.02,
+                    "{rates:?}: {left} at {at} s, not {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_changes_of_the_rate_keep_the_sound_in_its_place() {
+        let mut converter = ToEngineFormat::new(44_100);
+        let mut out = Vec::new();
+        let mut seconds = 0.0;
+        for number in 0..300 {
+            let sample_rate = [44_100, 48_000, 22_050][number % 3];
+            converter.set_rate(sample_rate, &mut out);
+            converter.push(&[0.1; 2 * 1_001], 2, &mut out);
+            seconds += 1_001.0 / f64::from(sample_rate);
+        }
+        converter.finish(&mut out);
+
+        let heard = out.len() as f64 / 2.0;
+        let length = seconds * f64::from(ENGINE_SAMPLE_RATE);
+        assert!((heard - length).abs() <= 1.0, "{heard} frames of {length}");
     }
 
     #[test]

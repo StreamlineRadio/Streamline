@@ -115,11 +115,12 @@ mod tests {
     fn played(file: &[u8], extension: &str) -> f64 {
         let media = Box::new(Cursor::new(file.to_vec()));
         let mut source = Source::open(media, Some(extension)).unwrap();
-        let mut frames = 0;
+        let mut seconds = 0.0;
         while let Ok(Some(packet)) = source.next_packet() {
-            frames += packet.samples.len() / packet.channels;
+            let frames = packet.samples.len() / packet.channels;
+            seconds += frames as f64 / f64::from(packet.sample_rate);
         }
-        frames as f64 / f64::from(source.sample_rate)
+        seconds
     }
 
     fn counted(file: &[u8], extension: &str) -> f64 {
@@ -128,8 +129,7 @@ mod tests {
         length.duration.as_secs_f64()
     }
 
-    /// Two songs in one file can differ in what the decoder can't change halfway. It then refuses
-    /// the packets of the second, and the song ends after too many of those.
+    /// The decoder refuses what is in some of the packets. The song ends after too many of those.
     #[test]
     fn a_joined_file_is_as_long_as_what_is_played() {
         const OTHER_RATE: [u8; 4] = [0xFF, 0xFB, 0x94, 0];
@@ -138,6 +138,8 @@ mod tests {
         let aac = fixture("silence/gap.aac");
         let one = played(&song, "mp3");
         let aac_seconds = played(&aac, "aac");
+        let seconds =
+            |packets: u32, samples: u32, rate: u32| f64::from(packets * samples) / f64::from(rate);
         for (what, extension, file, expected) in [
             (
                 "the same twice",
@@ -149,13 +151,13 @@ mod tests {
                 "48 kHz",
                 "mp3",
                 [song.clone(), other_rate(500)].concat(),
-                one,
+                one + seconds(500, 1_152, 48_000),
             ),
             (
                 "22 kHz",
                 "mp3",
                 [song.clone(), mp3_frames([0xFF, 0xF3, 0x80, 0], 208, 0, 500)].concat(),
-                one,
+                one + seconds(500, 576, 22_050),
             ),
             (
                 "mono",
@@ -165,38 +167,37 @@ mod tests {
                     mp3_frames([0xFF, 0xFB, 0x90, 0xC0], 417, 0, 500),
                 ]
                 .concat(),
-                one,
+                one + seconds(500, 1_152, 44_100),
             ),
             (
                 "a little of 48 kHz in between",
                 "mp3",
                 [song.clone(), other_rate(50), song.clone()].concat(),
-                2.0 * one,
+                2.0 * one + seconds(50, 1_152, 48_000),
             ),
             (
                 "mono and stereo",
                 "aac",
                 [aac.clone(), stereo_aac(500)].concat(),
-                aac_seconds,
+                aac_seconds + seconds(500, 1_024, 44_100),
             ),
             (
-                "22 kHz",
+                "22 kHz that is refused",
                 "aac",
                 [aac.clone(), refused_aac(500)].concat(),
                 aac_seconds,
             ),
             (
-                "a little of 22 kHz in between",
+                "a little that is refused in between",
                 "aac",
                 [aac.clone(), refused_aac(50), aac.clone()].concat(),
                 2.0 * aac_seconds,
             ),
-            // The decoder takes some packets with another rate than the first.
             (
                 "48 kHz",
                 "aac",
                 [aac.clone(), at_48_khz(aac)].concat(),
-                2.0 * aac_seconds,
+                aac_seconds * (1.0 + 44.1 / 48.0),
             ),
         ] {
             let played = played(&file, extension);

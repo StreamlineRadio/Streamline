@@ -24,7 +24,7 @@ use streamline_db::{Connection, Error, folder_entries};
 
 use crate::analyzer::HANG_LIMIT;
 use crate::import::{FIRST_RETRY, LAST_RETRY, is_supported, read_song};
-use crate::song_reads::{Hanging, NoAnswer, read_apart};
+use crate::song_reads::{CanStop, Hanging, NoAnswer, read_apart};
 use crate::{
     Changed, LIBRARY_INSTANCE, LIBRARY_INTERFACE, Library, ReadGate, Shared, millis, now_millis,
 };
@@ -397,13 +397,13 @@ fn check_each(
             let songs = Arc::clone(&songs);
             let looked = Arc::clone(&looked);
             let read_gate = Arc::clone(&shared.read_gate);
-            move |can_stop: &dyn Fn() -> bool| {
+            move |can_stop: CanStop| {
                 for (at, song) in songs.iter().enumerate() {
                     if can_stop() {
                         break;
                     }
                     looked.lock().unwrap_or_else(PoisonError::into_inner).at = at;
-                    if let Some(change) = look_at(song, &read_gate, &reading, can_stop) {
+                    if let Some(change) = look_at(song, &read_gate, &reading, &*can_stop) {
                         let update = Update {
                             song_id: song.id.clone(),
                             path: song.path.clone(),

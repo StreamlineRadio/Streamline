@@ -55,6 +55,18 @@ impl LoudnessMeter {
         }
     }
 
+    /// Sets the rate of the samples from here on. The blocks that were measured still count. At a rate
+    /// that can't be measured at, nothing is known about the song.
+    pub fn set_rate(&mut self, sample_rate: u32) {
+        self.meters = self.meters.take().and_then(|(mut integrated, true_peak)| {
+            if sample_rate < LOWEST_SAMPLE_RATE {
+                return None;
+            }
+            integrated.change_parameters(2, sample_rate).ok()?;
+            Some((integrated, true_peak.at_rate(sample_rate).ok()?))
+        });
+    }
+
     /// Takes interleaved stereo.
     pub fn push(&mut self, stereo: &[f32]) {
         if let Some((integrated, true_peak)) = &mut self.meters {
@@ -108,6 +120,18 @@ impl TruePeakMeter {
             previous_loudest: 0.0,
             seen_previous: true,
             highest: 0.0,
+        })
+    }
+
+    /// For samples at another rate, which go on where the last ones end. So the first block of them
+    /// doesn't come after silence, and only the block after it can be measured.
+    fn at_rate(self, sample_rate: u32) -> Result<Self, Error> {
+        Ok(Self {
+            samples: Vec::new(),
+            previous_loudest: f32::INFINITY,
+            seen_previous: false,
+            highest: self.highest,
+            ..Self::new(sample_rate)?
         })
     }
 
@@ -218,6 +242,30 @@ mod tests {
             meter.push(packet);
         }
         meter.finish()
+    }
+
+    #[test]
+    fn a_tone_is_as_loud_when_its_sample_rate_changes() {
+        for rates in [[44_100, 48_000], [48_000, 22_050], [22_050, 96_000]] {
+            let mut meter = LoudnessMeter::new(rates[0]);
+            for sample_rate in rates {
+                meter.set_rate(sample_rate);
+                meter.push(&steps(sample_rate, &[(5.0, -23.0)]));
+            }
+
+            let loudness = meter.finish();
+
+            let integrated = loudness.integrated_lufs.unwrap();
+            assert!(
+                (integrated + 23.0).abs() < 0.1,
+                "{rates:?}: {integrated} LUFS"
+            );
+            let true_peak = loudness.true_peak_dbtp.unwrap();
+            assert!(
+                (true_peak + 23.0).abs() < 0.2,
+                "{rates:?}: {true_peak} dBTP"
+            );
+        }
     }
 
     /// The signals of EBU Tech 3341 (2023), table 1, that give an integrated loudness and that a

@@ -58,6 +58,12 @@ impl PeaksBuilder {
         }
     }
 
+    /// Sets the rate of the samples from here on.
+    pub fn set_rate(&mut self, sample_rate: u32) {
+        self.progress = self.progress * u64::from(sample_rate) / u64::from(self.sample_rate);
+        self.sample_rate = sample_rate;
+    }
+
     /// Takes interleaved stereo.
     pub fn push(&mut self, stereo: &[f32]) {
         for [left, right] in stereo.as_chunks::<2>().0 {

@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::priority::{lower_to_lowest, raise_above_normal};
-use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::io::MediaSource;
 
 use crate::engine_format::ToEngineFormat;
@@ -687,6 +686,7 @@ impl SongFile {
         }
         match self.source.next_packet() {
             Ok(Some(packet)) => {
+                self.converter.set_rate(packet.sample_rate, out);
                 self.converter.push(packet.samples, packet.channels, out);
                 return true;
             }
@@ -698,24 +698,6 @@ impl SongFile {
         self.converter.finish(out);
         self.decoded_all = true;
         false
-    }
-
-    /// Moves the source to `position`. An exact seek starts from a seek point when one fits.
-    fn seek_source(
-        &mut self,
-        position: Duration,
-        mode: SeekMode,
-        opener: &Opener,
-    ) -> Result<(), SymphoniaError> {
-        if mode == SeekMode::Exact
-            && let Some(seek_points) = &self.seek_points
-            && let Some(point) = self.source.seek_point_before(seek_points, position)
-            && let Ok(media) = opener(&self.path, &self.cancelled)
-            && self.source.seek_from_point(position, point, media).is_ok()
-        {
-            return Ok(());
-        }
-        self.source.seek(position, mode)
     }
 
     /// Moves to `position` and decodes the first 100 ms there. Returns that audio and where it
@@ -736,7 +718,10 @@ impl SongFile {
         }
         self.converter = ToEngineFormat::new(self.source.sample_rate);
         // Past the end, or after a read error, nothing plays from the position on.
-        self.decoded_all = self.seek_source(position, mode, opener).is_err();
+        let seeked = self
+            .source
+            .seek(position, mode, self.seek_points.as_deref());
+        self.decoded_all = seeked.is_err();
         let mut first = Vec::new();
         while first.len() < 2 * READY_FRAMES && self.decode_into(&mut first) {}
         let landed = match mode {

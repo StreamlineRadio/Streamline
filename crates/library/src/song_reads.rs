@@ -22,6 +22,9 @@ const CANCEL_CHECK: Duration = Duration::from_millis(50);
 /// `/mnt/a` and `/media/b` share only `/`, and two drives of Windows share nothing.
 const SHARED_PARTS: usize = 2;
 
+/// What a read has to call every now and then. It says whether the read can stop.
+pub(crate) type CanStop = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Why there is no answer from a read.
 #[derive(Debug)]
 pub(crate) enum NoAnswer {
@@ -116,14 +119,13 @@ impl Hanging {
     }
 }
 
-/// Runs `read` on a thread of its own and waits for its answer. `read` has to call the function it
-/// gets every now and then, which says whether it can stop: a read that doesn't for `hang_limit`
-/// hangs. The caller's thread calls `while_waiting` every now and then meanwhile.
+/// Runs `read` on a thread of its own and waits for its answer. A read that doesn't call its [`CanStop`]
+/// for `hang_limit` hangs. The caller's thread calls `while_waiting` every now and then meanwhile.
 pub(crate) fn read_apart<T: Send + 'static>(
     lane: Lane,
     cancel: &CancelToken,
     hang_limit: Duration,
-    read: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+    read: impl FnOnce(CanStop) -> T + Send + 'static,
     mut while_waiting: impl FnMut(),
 ) -> Result<T, NoAnswer> {
     let steps = Arc::new(AtomicU64::new(0));
@@ -141,10 +143,11 @@ pub(crate) fn read_apart<T: Send + 'static>(
                 if lane == Lane::Bulk {
                     lower_short_thread();
                 }
-                let _ = sender.send(read(&|| {
+                let can_stop = move || {
                     steps.fetch_add(1, Ordering::Relaxed);
                     left_behind.load(Ordering::Relaxed)
-                }));
+                };
+                let _ = sender.send(read(Arc::new(can_stop)));
             }
         })
         .map_err(|err| NoAnswer::NotStarted(err.kind()))?;
@@ -187,7 +190,7 @@ mod tests {
 
     fn read_on_the_pool<T: Send + 'static>(
         pool: &BackgroundPool,
-        read: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+        read: impl FnOnce(CanStop) -> T + Send + 'static,
     ) -> Result<Result<T, NoAnswer>, JobError> {
         let job = pool
             .submit(Lane::Bulk, "read", move |cancel| {
@@ -248,7 +251,7 @@ mod tests {
         let (_release, released) = mpsc::channel::<()>();
         let job = pool
             .submit(Lane::Bulk, "read", move |cancel| {
-                let read = move |_: &dyn Fn() -> bool| {
+                let read = move |_: CanStop| {
                     started.send(()).unwrap();
                     let _ = released.recv();
                 };

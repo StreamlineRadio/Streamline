@@ -1,9 +1,8 @@
 //! Whether a song stops before its end: its file is cut off, or a part of it is overwritten with
 //! something else. A deck then plays the packets that are there, one after the other.
 //!
-//! A mark on a song that is fine is worse than no mark on one that isn't, so this needs proof. The
-//! length that Symphonia guesses for an MP3 or a raw AAC file is none. Whether one without a length
-//! was cut off can't be told.
+//! A mark on a song that is fine is worse than no mark on one that isn't, so this needs proof. Whether a
+//! file that doesn't say its length was cut off can't be told, such as a raw AAC file.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -117,7 +116,7 @@ impl Decoded {
             return self.is_cut_off_ogg(source.into_stream(), cancelled);
         }
         let bytes_per_second = self.bytes as f64 / self.seconds;
-        let stated = source.stated_seconds();
+        let stated = source.stated_seconds;
         if let Some(stated) = stated.filter(|stated| stated * bytes_per_second < MADE_UP_BYTES) {
             return Some(stated - self.seconds > MARGIN_SECONDS);
         }

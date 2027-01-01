@@ -34,6 +34,17 @@ impl CueFinder {
         }
     }
 
+    /// Sets the rate of the samples from here on.
+    pub fn set_rate(&mut self, sample_rate: u32) {
+        let (before, now) = (u64::from(self.sample_rate), u64::from(sample_rate));
+        let at_new_rate = |frames: u64| frames * now / before;
+        self.frames = at_new_rate(self.frames);
+        self.heard = self
+            .heard
+            .map(|(start, end)| (at_new_rate(start), at_new_rate(end)));
+        self.sample_rate = sample_rate;
+    }
+
     /// Takes interleaved stereo.
     pub fn push(&mut self, stereo: &[f32]) {
         let is_heard = |frame: &[f32; 2]| frame.iter().any(|sample| sample.abs() >= SILENCE_BELOW);
@@ -115,6 +126,21 @@ mod tests {
             cue_points(&[(700, 0.0), (2_000, 0.5), (1_300, 0.0)]),
             (700, 2_700)
         );
+    }
+
+    #[test]
+    fn the_sample_rate_can_change_halfway() {
+        let mut finder = CueFinder::new(44_100);
+        finder.push(&vec![0.0; 2 * 22_050]);
+        finder.push(&vec![0.5; 2 * 44_100]);
+        finder.set_rate(48_000);
+        finder.push(&vec![0.5; 2 * 24_000]);
+        finder.set_rate(22_050);
+        finder.push(&vec![0.0; 2 * 22_050]);
+
+        let CuePoints { in_ms, out_ms } = finder.finish(None);
+
+        assert_eq!((in_ms, out_ms), (500, 2_000));
     }
 
     #[test]

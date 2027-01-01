@@ -591,7 +591,7 @@ mod tests {
         move |analyzer| {
             analyzer.analyze_file = Arc::new(move |path, read_gate, cancelled| {
                 before(path)?;
-                streamline_media::analyze(path, read_gate, cancelled)
+                streamline_media::analyze(path, read_gate, move || cancelled())
             });
         }
     }

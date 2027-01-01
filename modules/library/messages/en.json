@@ -30,6 +30,7 @@
 			}
 		}
 	],
+	"library_checking_files": "Checking files: {done} of {total}",
 	"library_all_can_play": "Every song here can play.",
 	"library_no_cant_play_matches": "No song that can't play matches this search.",
 	"library_list_failed": "The songs didn't load. Scroll or change the search to try again.",

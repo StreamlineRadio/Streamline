@@ -1,5 +1,5 @@
 import type { FolderNode } from './folder-tree';
-import type { ImportProgress, ImportState } from './types';
+import type { FileCheck, ImportProgress, ImportState } from './types';
 
 /** The store interface the host publishes the library in. */
 export const LIBRARY_INTERFACE = 'streamline:library@1';
@@ -22,6 +22,8 @@ export type LibraryState = {
 	undoFolders: FolderChange | null;
 	/** The last change to the songs of a list that can be undone. At most one of these three is set. */
 	undoSongs: SongChange | null;
+	/** How far the check of all files is, or `null` while none runs. */
+	fileCheck: FileCheck | null;
 	/** The folder tree without All media. `undefined` until the host has published the library. */
 	folders: FolderNode[] | undefined;
 };
@@ -74,6 +76,10 @@ export function readLibrary(state: Fields | undefined): LibraryState {
 		undoFolders:
 			state?.undoFolders === 'sort' || state?.undoFolders === 'move' ? state.undoFolders : null,
 		undoSongs: SONG_CHANGES.includes(state?.undoSongs) ? (state?.undoSongs as SongChange) : null,
+		fileCheck:
+			typeof state?.fileCheckDone === 'number' && typeof state.fileCheckTotal === 'number'
+				? { done: state.fileCheckDone, total: state.fileCheckTotal }
+				: null,
 		folders: state ? readFolders(state.folders) : undefined,
 		imports: imports.map(readImport).filter((progress) => progress !== undefined)
 	};

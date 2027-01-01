@@ -186,6 +186,9 @@ export interface DragPoint extends Position {
 	copy: boolean;
 }
 
+/** How far a check of all files is: the songs it has been through, of those in the library. */
+export type FileCheck = { done: number; total: number };
+
 /** What the module needs from the host. The promises reject with the command's error. */
 export interface LibraryHost {
 	/** Opens the file picker for songs. Empty when the user cancels. */
@@ -308,6 +311,11 @@ export interface LibraryHost {
 	 * The list changes its revision when a check found something.
 	 */
 	checkFiles(songIds: string[]): Promise<unknown>;
+	/**
+	 * Checks the files of all songs in the background, also of those that were never in view. How far
+	 * that is comes in as a `FileCheck`. Does nothing while such a check runs.
+	 */
+	checkAllFiles(): Promise<unknown>;
 	/** Opens the file picker for one song. Empty when the user cancels. */
 	pickFile(): Promise<string[]>;
 	/**

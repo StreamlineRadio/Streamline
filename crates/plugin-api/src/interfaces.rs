@@ -94,6 +94,8 @@ pub fn library() -> InterfaceSchema {
         .field("undoFolders", FieldType::String)
         .field("undoSongs", FieldType::String)
         .field("imports", FieldType::Json)
+        .field("fileCheckDone", FieldType::Number)
+        .field("fileCheckTotal", FieldType::Number)
         .event("listsChanged")
 }
 

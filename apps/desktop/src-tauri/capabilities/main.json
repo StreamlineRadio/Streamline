@@ -61,6 +61,7 @@
 		"allow-library-undo-folders",
 		"allow-library-delete-folder",
 		"allow-library-check",
+		"allow-library-check-all",
 		"allow-library-locate",
 		"allow-library-delete-from-device",
 		"allow-library-copy",

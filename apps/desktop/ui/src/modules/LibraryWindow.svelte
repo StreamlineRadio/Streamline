@@ -81,6 +81,7 @@
 		dragSongs: (folderId, entryIds) =>
 			new SongDrag(() => commands.librarySongIds(folderId, entryIds)),
 		checkFiles: (songIds) => commands.libraryCheck(songIds),
+		checkAllFiles: () => commands.libraryCheckAll(),
 		locate: (folderId, entryId, path) => commands.libraryLocate(folderId, entryId, path),
 		deleteFromDevice: (items, permanently) => commands.libraryDeleteFromDevice(items, permanently),
 		saveOpenFolder: (folderId) => {
@@ -117,6 +118,7 @@
 <Library
 	revision={library.revision}
 	imports={library.imports}
+	fileCheck={library.fileCheck}
 	undoSortFolderId={library.undoSortFolderId}
 	undoFolders={library.undoFolders}
 	undoSongs={library.undoSongs}

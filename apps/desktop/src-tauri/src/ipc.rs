@@ -100,6 +100,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::library::library_undo_folders,
             crate::library::library_delete_folder,
             crate::library::library_check,
+            crate::library::library_check_all,
             crate::library::library_locate,
             crate::library::library_delete_from_device,
             crate::module_commands::module_rpc::<R>,

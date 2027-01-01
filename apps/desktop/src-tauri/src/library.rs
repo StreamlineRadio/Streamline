@@ -837,6 +837,16 @@ pub async fn library_check(
         .map_err(|_| LibraryError::Busy)
 }
 
+/// Checks the file of every item of the library on the background pool, as "Check all" at startup
+/// does. The Library window asks for it when it shows only the items that can't play, so that a
+/// file that went away is among them without its row having been in view. Does nothing while such
+/// a check runs.
+#[tauri::command]
+pub async fn library_check_all(library: State<'_, Arc<Library>>) -> Result<(), LibraryError> {
+    let library = Arc::clone(&library);
+    blocking(move || library.check_all_files().map_err(|_| LibraryError::Busy)).await
+}
+
 /// "Locate file": gives the item of the entry the file the user just picked, and fixes the other
 /// missing items that moved along with it. Answers with how many items have a new file. The file
 /// must be one of the last pick or the last drops, and an audio file that is not on a network

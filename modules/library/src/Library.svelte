@@ -40,6 +40,7 @@
 		EVERY_ENTRY,
 		type CopyWhat,
 		type DragOver,
+		type FileCheck,
 		type ImportProgress,
 		type LibraryHost,
 		type LibraryItem,
@@ -66,6 +67,8 @@
 		revision: number;
 		/** The adds that run or wait. */
 		imports: ImportProgress[];
+		/** How far a check of all files is, or `null` while none runs. */
+		fileCheck: FileCheck | null;
 		/** The list whose last sort can be undone, if there is one. */
 		undoSortFolderId: string | null;
 		/** The last change of the folders that can be undone. */
@@ -95,6 +98,7 @@
 	const {
 		revision,
 		imports,
+		fileCheck,
 		undoSortFolderId,
 		undoFolders,
 		undoSongs,
@@ -243,7 +247,15 @@
 		const wording = onlyMarked ? m.library_cant_play_count : m.library_song_count;
 		const songCount =
 			pages.total === undefined ? '' : wording({ count: total, total: numbers.format(total) });
-		if (!importShown) return songCount;
+		// While all files are checked the list may not be complete yet, so that stands for the count.
+		const songLine =
+			onlyMarked && fileCheck
+				? m.library_checking_files({
+						done: numbers.format(fileCheck.done),
+						total: numbers.format(fileCheck.total)
+					})
+				: songCount;
+		if (!importShown) return songLine;
 		const progress =
 			importShown.state !== 'adding'
 				? m.library_adding_waiting()
@@ -257,7 +269,7 @@
 			progress,
 			imports.length > 1 ? m.library_more_adds({ count: imports.length - 1 }) : '',
 			// While songs are added the line still says that only some of the songs show.
-			onlyMarked ? songCount : ''
+			onlyMarked ? songLine : ''
 		]
 			.filter(Boolean)
 			.join(' · ');
@@ -600,6 +612,10 @@
 		pages.reopen();
 		if (listElement) listElement.scrollTop = 0;
 		scrollTop = 0;
+		// A file that went away is only known of once its row was in view, or by a check of all files.
+		if (onlyMarked) {
+			host.checkAllFiles().catch((err) => console.warn('could not check all files', err));
+		}
 	}
 
 	/**
@@ -1261,9 +1277,12 @@
 					class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 p-2 text-center"
 				>
 					{#if onlyMarked}
-						<p class="text-xs text-primary-300">
-							{hasSearchText ? m.library_no_cant_play_matches() : m.library_all_can_play()}
-						</p>
+						<!-- An empty list says nothing yet while files are still checked. -->
+						{#if !fileCheck}
+							<p class="text-xs text-primary-300">
+								{hasSearchText ? m.library_no_cant_play_matches() : m.library_all_can_play()}
+							</p>
+						{/if}
 					{:else if hasSearchText}
 						<p class="text-xs text-primary-300">{m.library_no_matches()}</p>
 					{:else if shownFolderId !== ALL_MEDIA}

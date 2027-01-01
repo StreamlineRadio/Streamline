@@ -1345,7 +1345,13 @@ mod tests {
         let mut shown = shop.wait_until_shown("the folders", |library| {
             library["folders"][0]["children"][0].is_object()
         });
-        for name in ["undoSortFolderId", "undoFolders", "undoSongs"] {
+        for name in [
+            "undoSortFolderId",
+            "undoFolders",
+            "undoSongs",
+            "fileCheckDone",
+            "fileCheckTotal",
+        ] {
             shown.remove(name).expect("it is for the app itself");
         }
         let shown: library::State = read_with_the_sdk(Value::Object(shown));

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
@@ -195,6 +195,10 @@ describe('songs that Streamline cannot play, in the app', () => {
 			};`,
 			windowId
 		);
+
+	/** The count is there once the check of all files, which the menu item starts, is done. */
+	const waitForStatus = (windowId: string, status: string) =>
+		waitUntil(`the line ${status}`, async () => (await texts(windowId)).status === status);
 
 	/**
 	 * Where the parts of the Library are that must not move. Of the text of the line under the list
@@ -404,7 +408,7 @@ describe('songs that Streamline cannot play, in the app', () => {
 		await chooseOnlyMarked(windowA);
 
 		await waitForNames(0, inOrder(MARKED));
-		assert.equal((await texts(windowA)).status, "4 songs that can't play");
+		await waitForStatus(windowA, "4 songs that can't play");
 		assert.equal((await texts(windowB)).status, '7 songs');
 		assert.deepEqual(await partPlaces(), places);
 
@@ -478,9 +482,19 @@ describe('songs that Streamline cannot play, in the app', () => {
 /** Long enough to turn the filter on and off while it lasts. */
 const STALL_MS = 8_000;
 
-for (const { language, locale } of [
-	{ language: 'en', locale: 'en_US.UTF-8' },
-	{ language: 'nl', locale: 'nl_NL.UTF-8' }
+for (const { language, locale, checking, found } of [
+	{
+		language: 'en',
+		locale: 'en_US.UTF-8',
+		checking: 'Checking files: 400 of 503',
+		found: "1 song that can't play"
+	},
+	{
+		language: 'nl',
+		locale: 'nl_NL.UTF-8',
+		checking: 'Bestanden controleren: 400 van 503',
+		found: '1 nummer dat niet afspeelt'
+	}
 ]) {
 	describe(`the line under the list of the smallest Library, in ${language}`, () => {
 		const LIBRARY = '[data-window-id="library"]';
@@ -527,6 +541,13 @@ for (const { language, locale } of [
 					isFiltered: status.querySelector(':scope > button') !== null,
 					canStop: status.querySelector(':scope > div button') !== null
 				};`,
+				LIBRARY
+			);
+
+		const emptyText = () =>
+			app.ui.executeScript<string | null>(
+				`return document.querySelector(arguments[0] + ' [data-library-list] > div p')
+					?.textContent.trim() ?? null;`,
 				LIBRARY
 			);
 
@@ -607,6 +628,32 @@ for (const { language, locale } of [
 			assert.deepEqual(await places(), idle);
 			await toggle();
 			assert.deepEqual(await places(), idle);
+		});
+
+		it('lists a song that was deleted outside and was never in view, once the filter is on', async () => {
+			await waitUntil('the add to be done', async () => {
+				const { text, canStop } = await line();
+				return !canStop && text.startsWith('503 ');
+			});
+			const idle = await places();
+			// In the order of the paths it is among the last 100, and in the list far below the view.
+			await rm(path.join(bulk, '500-499.wav'));
+			// The check waits at the write of what it found, so the line can be read in the middle of it.
+			await app.inspect.call('stall_db_writer', { ms: STALL_MS });
+
+			await toggle();
+
+			await waitUntil('the line of the check', async () => (await line()).text === checking);
+			assert.deepEqual(await places(), idle);
+			assert.equal(await emptyText(), null);
+			await waitUntil('the deleted song', async () => (await line()).text === found);
+			assert.deepEqual(await places(), idle);
+			const titles = await app.ui.executeScript<string[]>(
+				`return [...document.querySelectorAll(arguments[0] + ' li button[data-song-row]')]
+					.map((row) => row.title.split('/').at(-1));`,
+				LIBRARY
+			);
+			assert.deepEqual(titles, ['500-499.wav']);
 		});
 	});
 }

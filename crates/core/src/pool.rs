@@ -24,6 +24,14 @@ const INTERACTIVE_QUEUE_LIMIT: usize = 16;
 /// of dozens of folders needs, and far below a job per file.
 const BULK_QUEUE_LIMIT: usize = 256;
 
+/// Runs a job that waits for a thread of the caller's lane, on the thread of the job that calls
+/// this, and returns when it is done, or at once when none waits. A job that takes long calls it
+/// between its steps, so it doesn't hold the others up. It must hold no lock then: the other job
+/// may want it.
+pub fn run_a_waiting_job() {
+    rayon::yield_now();
+}
+
 /// The bulk lane and the runtime each get half the physical cores, so the real-time threads
 /// always have cores left.
 pub fn background_thread_count() -> usize {
@@ -379,10 +387,14 @@ mod tests {
 
     /// Fills every thread of the lane with a job that waits until `release` is dropped.
     fn occupy_all_threads(pool: &BackgroundPool, lane: Lane) -> mpsc::Sender<()> {
+        occupy_threads(pool, lane, pool.thread_count(lane))
+    }
+
+    fn occupy_threads(pool: &BackgroundPool, lane: Lane, count: usize) -> mpsc::Sender<()> {
         let (release, released) = mpsc::channel::<()>();
         let released = Arc::new(Mutex::new(released));
         let (started_sender, started) = mpsc::channel();
-        for _ in 0..pool.thread_count(lane) {
+        for _ in 0..count {
             let released = Arc::clone(&released);
             let started_sender = started_sender.clone();
             let _ = pool
@@ -392,10 +404,35 @@ mod tests {
                 })
                 .unwrap();
         }
-        for _ in 0..pool.thread_count(lane) {
+        for _ in 0..count {
             started.recv_timeout(WAIT).expect("pool thread started");
         }
         release
+    }
+
+    #[test]
+    fn a_long_job_can_let_a_job_that_waits_run_on_its_thread() {
+        let pool = BackgroundPool::new();
+        let _release = occupy_threads(&pool, Lane::Bulk, pool.thread_count(Lane::Bulk) - 1);
+        let (running_sender, running) = mpsc::channel();
+        let (ran_sender, ran) = mpsc::channel();
+        let long = pool
+            .submit(Lane::Bulk, "long", move |_| {
+                running_sender.send(()).unwrap();
+                let deadline = std::time::Instant::now() + WAIT;
+                while ran.try_recv().is_err() {
+                    assert!(std::time::Instant::now() < deadline);
+                    run_a_waiting_job();
+                }
+            })
+            .unwrap();
+        running.recv_timeout(WAIT).unwrap();
+
+        let _waiting = pool
+            .submit(Lane::Bulk, "waiting", move |_| ran_sender.send(()).unwrap())
+            .unwrap();
+
+        assert_eq!(block_on(long.join()), Ok(()));
     }
 
     #[test]

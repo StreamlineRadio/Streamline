@@ -9,8 +9,17 @@ describe('readLibrary', () => {
 			undoSortFolderId: null,
 			undoFolders: null,
 			undoSongs: null,
+			fileCheck: null,
 			folders: undefined
 		});
+	});
+
+	it('reads how far a check of all files is, while one runs', () => {
+		expect(readLibrary({ fileCheckDone: 200, fileCheckTotal: 450 }).fileCheck).toEqual({
+			done: 200,
+			total: 450
+		});
+		expect(readLibrary({ fileCheckDone: null, fileCheckTotal: null }).fileCheck).toBeNull();
 	});
 
 	it('reads the revision and the adds in the order they run', () => {
@@ -27,6 +36,7 @@ describe('readLibrary', () => {
 			undoSortFolderId: null,
 			undoFolders: null,
 			undoSongs: null,
+			fileCheck: null,
 			folders: [],
 			imports: [
 				{ id: 4, state: 'adding', total: 10, done: 4, alreadyThere: 1, unreadable: ['/music/a'] },

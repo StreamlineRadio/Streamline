@@ -14,6 +14,7 @@ import {
 	renderLibrary,
 	row,
 	songList,
+	showToast,
 	type RenderOptions
 } from './library-harness';
 import type { LibraryHost, LibraryItem } from './types';
@@ -410,6 +411,87 @@ describe("Library, with only the songs that can't play", () => {
 		await pause();
 
 		expect(status()).toBe("299 selected · 299 songs that can't play");
+	});
+
+	it('asks for a check of all files when it is turned on, and at no other time', async () => {
+		const { host } = renderWithMarks([gone], { folders: folderTree });
+		await row(/Song 0/);
+		expect(host.checkAllFiles).not.toHaveBeenCalled();
+
+		await toggle();
+		expect(host.checkAllFiles).toHaveBeenCalledTimes(1);
+
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'miles' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Pop' }));
+		await pause();
+		await fireEvent.click(showAll()!);
+		await pause();
+		expect(host.checkAllFiles).toHaveBeenCalledTimes(1);
+
+		await toggle();
+		expect(host.checkAllFiles).toHaveBeenCalledTimes(2);
+	});
+
+	it('says nothing when the host refuses that check', async () => {
+		renderWithMarks([gone], {
+			checkAllFiles: vi.fn<LibraryHost['checkAllFiles']>(async () => {
+				throw new Error('busy');
+			})
+		});
+		await row(/Song 0/);
+
+		await toggle();
+
+		expect(shownTitles()).toEqual(['Gone']);
+		expect(showToast).not.toHaveBeenCalled();
+	});
+
+	it('says on the line that it checks the files, and the number of songs once that is done', async () => {
+		const view = renderWithMarks();
+		await row(/Song 0/);
+		await toggle();
+
+		await view.rerender({ fileCheck: { done: 1200, total: 3000 } });
+		expect(status()).toBe('Checking files: 1,200 of 3,000');
+		await fireEvent.click(await row(/Gone/));
+		expect(status()).toBe('1 selected · Checking files: 1,200 of 3,000');
+
+		await view.rerender({ fileCheck: null });
+		expect(status()).toBe("1 selected · 2 songs that can't play");
+	});
+
+	it('says that it checks the files after how far an add is', async () => {
+		const view = renderWithMarks([gone], { imports: [importing()] });
+		await row(/Song 0/);
+		await toggle();
+
+		await view.rerender({ fileCheck: { done: 500, total: 2000 } });
+
+		expect(status()).toBe('Adding 1,200 of 3,000 · Checking files: 500 of 2,000');
+	});
+
+	it('says nothing of a check while all songs show', async () => {
+		const view = renderWithMarks();
+		await row(/Song 0/);
+
+		await view.rerender({ fileCheck: { done: 1, total: 10 } });
+
+		expect(status()).toBe('10 songs');
+	});
+
+	it('does not say that every song can play while it still checks', async () => {
+		const view = renderWithMarks([]);
+		await row(/Song 0/);
+		await view.rerender({ fileCheck: { done: 0, total: 10 } });
+		await toggle();
+
+		expect(screen.queryByText('Every song here can play.')).toBeNull();
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'miles' } });
+		await pause();
+		expect(screen.queryByText("No song that can't play matches this search.")).toBeNull();
+
+		await view.rerender({ fileCheck: null });
+		expect(screen.getByText("No song that can't play matches this search.")).toBeInTheDocument();
 	});
 
 	it('has its button after the text of the line, which so keeps its place', async () => {

@@ -15,7 +15,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{mem, thread};
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
+use specta::Type;
 use streamline_audio::backend::Backend;
 use streamline_audio::device::DeviceError;
 use streamline_audio::device_list::InputDevice;
@@ -33,6 +35,7 @@ use streamline_plugin_api::interfaces::{self, MICROPHONE};
 pub use crate::microphone::MicrophoneSettings;
 
 use crate::audio::{Publishers, lock_publishers};
+use crate::local_output::DeviceOfWindow;
 use crate::microphone::EngineMicrophone;
 use crate::outputs::Lane;
 use crate::retry::Retry;
@@ -50,9 +53,12 @@ pub struct MicrophoneWindow {
 }
 
 /// Why a microphone doesn't go on air.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TalkError {
+    /// The layout has no such window, or the module is off.
     NoMicrophone,
+    /// No device records: it is gone, or the system keeps the microphone from the app.
     NoDevice,
 }
 
@@ -336,6 +342,17 @@ impl Microphones {
         on_air.map(|microphone| microphone.id.clone()).collect()
     }
 
+    /// The device of this window, also while that is missing. `None` when there is no such window.
+    pub fn device_of(&self, window_id: &str) -> Option<DeviceOfWindow> {
+        let mut desk = self.lock();
+        let microphone = desk.microphone(window_id).ok()?;
+        Some(match &microphone.device_name {
+            Some(name) => DeviceOfWindow::Named(name.clone()),
+            None if microphone.status == Status::Opening => DeviceOfWindow::Opens,
+            None => DeviceOfWindow::NoDevice,
+        })
+    }
+
     fn go_on_air(&self, window_id: &str, talk: fn(Turn) -> Talk) -> Result<Turn, TalkError> {
         let desk = &mut *self.lock();
         desk.turn_count += 1;
@@ -385,7 +402,7 @@ impl Microphones {
 
     /// Lets the windows show what became of their devices, and looks for a device for every window that
     /// is due for it.
-    pub(crate) fn check(self: &Arc<Self>, seen: &SeenDevices, now: Instant) {
+    pub fn check(self: &Arc<Self>, seen: &SeenDevices, now: Instant) {
         let desk = &mut *self.lock();
         for mut microphone in mem::take(&mut desk.microphones) {
             microphone.follow_name(&self.engine.device_names);

@@ -14,6 +14,7 @@ const quitDialog = (overrides: Partial<OpenDialog> = {}): OpenDialog => ({
 	id: 3,
 	titleKey: 'quit_on_air_title',
 	messageKey: 'quit_on_air_message',
+	params: {},
 	buttons: [
 		{ choice: 'quit', labelKey: 'quit_on_air_quit', isDanger: false },
 		{ choice: 'cancel', labelKey: 'quit_on_air_cancel', isDanger: false }
@@ -44,6 +45,16 @@ describe('DialogHost', () => {
 		expect(dialog).toHaveTextContent('You are on air. Quit anyway?');
 		expect(screen.getByRole('button', { name: 'Quit' })).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+	});
+
+	it('fills in what the message takes', () => {
+		const messageKey = 'layout_switch_microphone_message';
+		const params = { microphones: 'Microphone: Studio' };
+		render(DialogHost, { dialogs: [quitDialog({ messageKey, params })] });
+
+		expect(screen.getByRole('dialog')).toHaveTextContent(
+			'A live microphone goes silent as soon as you switch (Microphone: Studio).'
+		);
 	});
 
 	it('sets the message in the light text colour, as the host sits outside the root that sets it', () => {

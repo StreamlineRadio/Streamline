@@ -34,7 +34,7 @@
 			width="24rem"
 		>
 			<p class={current.isWarning ? 'text-danger-300' : 'text-primary-100'}>
-				{translate(current.messageKey)}
+				{translate(current.messageKey, current.params)}
 			</p>
 			{#snippet actions()}
 				{#each current.buttons as button (button.choice)}

@@ -17,12 +17,13 @@
 //!
 //! When another layout takes over, the decks that it has too go along with their songs (see `decks`). All
 //! else that ran in the windows of the old one stops. While the app is on air or records, the user is
-//! asked first when a song would stop.
+//! asked first when a song would stop, or a microphone that is on air.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::local_output::DeviceOfWindow;
 use streamline_broadcast::microphones::{MicrophoneSettings, MicrophoneWindow};
 use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
@@ -39,6 +40,7 @@ use tokio::sync::Mutex;
 
 use crate::decks::Decks;
 use crate::module_commands::popped_out_instance;
+use crate::ui_messages;
 
 /// The choices of the questions.
 const TURN_OFF: &str = "turnOff";
@@ -130,8 +132,8 @@ impl ModuleSwitches {
     }
 
     /// Has this layout take over as the open one, unless it is that already. The streams and recordings go
-    /// on, and so does a song on a deck that the new layout has too. Any other fades out. This asks first
-    /// when that is while the app is on air or records. An encoder whose input isn't in the new layout gets
+    /// on, and so does a song on a deck that the new layout has too. Any other fades out, and a microphone
+    /// on air goes silent at once. This asks first when that is while the app is on air or records. An encoder whose input isn't in the new layout gets
     /// the master. False when the user kept the layout that is open, or when nothing showed the question.
     pub async fn switch_layout<R: Runtime>(
         self: &Arc<Self>,
@@ -193,21 +195,52 @@ impl ModuleSwitches {
             .layouts
             .active()
             .is_some_and(|open| open.id == layout_id);
-        let decks = self.decks.as_ref().filter(|_| is_open != opens.is_some());
-        if !decks.is_some_and(|decks| decks.would_stop(opens.unwrap_or_default())) {
+        if is_open == opens.is_some() {
             return true;
         }
-        let message_key = match (self.on_air.is_on_air(), self.encoders.is_recording()) {
+        let goes_on = match (self.on_air.is_on_air(), self.encoders.is_recording()) {
             (false, false) => return true,
-            (true, false) => "layout_switch_message",
-            (false, true) => "layout_switch_recording_message",
-            (true, true) => "layout_switch_both_message",
+            (true, false) => GoesOn::Stream,
+            (false, true) => GoesOn::Recording,
+            (true, true) => GoesOn::Both,
         };
+        let windows = opens.unwrap_or_default();
+        let decks = self.decks.as_ref();
+        let stops_a_song = decks.is_some_and(|decks| decks.would_stop(windows));
+        let microphones = self.microphones_on_air();
+        if !stops_a_song && microphones.is_empty() {
+            return true;
+        }
+        let message_key = switch_message(goes_on, stops_a_song, !microphones.is_empty());
         let question = Dialog::new("layout_switch_title", message_key, CANCEL)
+            .param("microphones", microphones.join(", "))
             .button(SWITCH, "layout_switch_confirm")
             .button(CANCEL, "layout_switch_cancel")
             .warning();
         self.dialogs.ask(question, SHOWN_WITHIN).await.as_deref() == Some(SWITCH)
+    }
+
+    /// The titles of their windows. They all go with the layout that is open.
+    fn microphones_on_air(&self) -> Vec<String> {
+        let (Some(audio_engine), Some(layout)) = (&self.audio_engine, self.layouts.active()) else {
+            return Vec::new();
+        };
+        let microphones = audio_engine.microphones();
+        let language = ui_messages::language();
+        let name = ui_messages::text(language, "module_microphone");
+        let on_air = microphones.on_air().into_iter();
+        on_air
+            .map(|window_id| {
+                let window = layout.instances.iter().find(|it| it.id == window_id);
+                let own_title = window.map(|window| window.title.clone());
+                let title = own_title.filter(|title| !title.is_empty());
+                let title = title.or_else(|| match microphones.device_of(&window_id)? {
+                    DeviceOfWindow::Named(device) => Some(device),
+                    DeviceOfWindow::Opens | DeviceOfWindow::NoDevice => None,
+                });
+                ui_messages::window_title(language, &name, &title.unwrap_or_default())
+            })
+            .collect()
     }
 
     fn deck_plays(&self) -> bool {
@@ -270,8 +303,9 @@ impl ModuleSwitches {
         self.follow_outputs();
     }
 
-    /// Has the engine play what the active layout has, the microphones too.
-    fn follow_decks(&self) {
+    /// Has the engine play what the active layout has, the microphones too. It blocks like
+    /// [`Decks::follow`].
+    pub fn follow_decks(&self) {
         if let Some(decks) = &self.decks {
             decks.follow();
         }
@@ -306,6 +340,28 @@ impl ModuleSwitches {
         audio_engine
             .outputs()
             .follow(layout.as_ref().map(output_layout), is_on);
+    }
+}
+
+/// What goes on over a layout switch.
+enum GoesOn {
+    Stream,
+    Recording,
+    Both,
+}
+
+/// The message of the question before a switch, by what stops with it.
+fn switch_message(goes_on: GoesOn, song: bool, microphone: bool) -> &'static str {
+    match (goes_on, song, microphone) {
+        (GoesOn::Stream, _, false) => "layout_switch_message",
+        (GoesOn::Recording, _, false) => "layout_switch_recording_message",
+        (GoesOn::Both, _, false) => "layout_switch_both_message",
+        (GoesOn::Stream, false, true) => "layout_switch_microphone_message",
+        (GoesOn::Recording, false, true) => "layout_switch_microphone_recording_message",
+        (GoesOn::Both, false, true) => "layout_switch_microphone_both_message",
+        (GoesOn::Stream, true, true) => "layout_switch_song_microphone_message",
+        (GoesOn::Recording, true, true) => "layout_switch_song_microphone_recording_message",
+        (GoesOn::Both, true, true) => "layout_switch_song_microphone_both_message",
     }
 }
 
@@ -399,11 +455,13 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
     use streamline_audio::device_watch::DeviceWatch;
+    #[cfg(debug_assertions)]
+    use streamline_audio::device_watch::SeenDevices;
     use streamline_broadcast::encoders::StreamConfig;
     use streamline_broadcast::encoders::recording::{RecordingConfig, RecordingFormat};
     use streamline_broadcast::local_output;
     #[cfg(debug_assertions)]
-    use streamline_broadcast::microphones;
+    use streamline_broadcast::microphones::Microphones;
     #[cfg(debug_assertions)]
     use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
@@ -423,6 +481,8 @@ pub(crate) mod tests {
     use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     #[cfg(debug_assertions)]
+    use streamline_plugin_api::interfaces::MICROPHONE;
+    #[cfg(debug_assertions)]
     use streamline_plugin_api::{Connect, PortKind};
     use streamline_plugin_host::{
         Bundled, CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache,
@@ -441,7 +501,7 @@ pub(crate) mod tests {
     use crate::deck::tests::fixture;
     use crate::decks::tests::{Rig, layout};
     use crate::page_watch::OpeningWindows;
-    use crate::ui_messages::{self, MESSAGE_FILES};
+    use crate::ui_messages::MESSAGE_FILES;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -524,14 +584,6 @@ pub(crate) mod tests {
         #[cfg(debug_assertions)]
         fn on(devices: &TestDevices) -> Self {
             Self::of(tempfile::tempdir().unwrap(), host_on(devices))
-        }
-
-        /// The app has the Microphone module.
-        #[cfg(debug_assertions)]
-        fn with_microphones(devices: &TestDevices) -> Self {
-            let built_ins = r#"modules = ["streamline.deck", "streamline.microphone"]"#;
-            let folder = tempfile::tempdir().unwrap();
-            Self::with(folder, host_on(devices), Bundled::parse(built_ins).unwrap())
         }
 
         fn of(folder: tempfile::TempDir, host: Host) -> Self {
@@ -708,12 +760,22 @@ pub(crate) mod tests {
         /// What the store has of the microphone of this window.
         #[cfg(debug_assertions)]
         fn microphone(&self, window_id: &str) -> Value {
-            test_host::snapshot_entry(&self.host.store, window_id, microphones::INTERFACE)
+            test_host::snapshot_entry(&self.host.store, window_id, MICROPHONE)
+        }
+
+        #[cfg(debug_assertions)]
+        fn microphones(&self) -> &Arc<Microphones> {
+            self.host.audio_engine.as_ref().unwrap().microphones()
+        }
+
+        #[cfg(debug_assertions)]
+        fn talk(&self, command: &str, args: Value) {
+            assert_eq!(invoke(&self.window, command, args), Value::Null);
         }
 
         #[cfg(debug_assertions)]
         fn wait_for_microphones(&self, count: usize) {
-            let microphones = self.host.audio_engine.as_ref().unwrap().microphones();
+            let microphones = self.microphones();
             let deadline = Instant::now() + WAIT;
             while microphones.devices().len() != count {
                 assert!(Instant::now() < deadline, "never {count} microphones");
@@ -1340,6 +1402,12 @@ pub(crate) mod tests {
             "layout_switch_message",
             "layout_switch_recording_message",
             "layout_switch_both_message",
+            "layout_switch_microphone_message",
+            "layout_switch_microphone_recording_message",
+            "layout_switch_microphone_both_message",
+            "layout_switch_song_microphone_message",
+            "layout_switch_song_microphone_recording_message",
+            "layout_switch_song_microphone_both_message",
             "layout_switch_confirm",
             "layout_switch_cancel",
         ];
@@ -1643,11 +1711,11 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     fn a_microphone_records_while_its_window_is_there_and_the_module_is_on() {
         let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
-        let fixture = Fixture::with_microphones(&devices);
+        let fixture = Fixture::on(&devices);
 
         let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
         fixture.wait_for_microphones(1);
-        assert_eq!(fixture.microphone(&window_id)["isTalking"], false);
+        assert_eq!(fixture.microphone(&window_id)["isLive"], false);
 
         // What the user picks counts at once.
         let settings = json!({"bufferFrames": 64, "deviceId": devices.id("desk")}).to_string();
@@ -1673,17 +1741,146 @@ pub(crate) mod tests {
         fixture.wait_for_microphones(0);
     }
 
+    /// A second layout with its own microphone. The song and the microphone of the first one don't go
+    /// along.
+    #[cfg(debug_assertions)]
+    fn with_a_microphone_on_air(devices: &TestDevices) -> (Fixture, String) {
+        let fixture = Fixture::on(devices).with_another_layout();
+        let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
+        fixture.wait_until("the device", || {
+            let microphones = fixture.microphones();
+            microphones.check(&SeenDevices::default(), Instant::now());
+            fixture.microphone(&window_id)["status"] == "open"
+        });
+        fixture.talk(
+            "microphone_lock",
+            json!({"windowId": window_id, "locked": true}),
+        );
+        (fixture, window_id)
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_microphone_is_off_air_and_stays_off_after_its_window_its_module_or_its_layout_was_gone() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let (fixture, window_id) = with_a_microphone_on_air(&devices);
+
+        assert_eq!(fixture.switch_to("other"), true, "no question off air");
+        assert_eq!(fixture.microphone(&window_id), Value::Null);
+        assert_eq!(fixture.microphones().on_air(), [""; 0]);
+        assert_eq!(fixture.switch_to("main"), true);
+        assert_eq!(fixture.microphone(&window_id)["isLive"], false);
+
+        fixture.wait_for_microphones(1);
+        fixture.microphones().lock_on_air(&window_id).unwrap();
+        fixture.set_enabled(MICROPHONE_MODULE_ID, false);
+        fixture.set_enabled(MICROPHONE_MODULE_ID, true);
+        assert_eq!(fixture.microphone(&window_id)["isLive"], false);
+
+        fixture.wait_for_microphones(1);
+        for (command, is_live) in [
+            ("microphone_ptt_down", true),
+            ("microphone_ptt_up", false),
+            ("microphone_ptt_down", true),
+        ] {
+            fixture.talk(command, json!({"windowId": window_id}));
+            assert_eq!(fixture.microphone(&window_id)["isLive"], is_live);
+        }
+        fixture.remove_window(&window_id);
+        assert_eq!(fixture.microphones().on_air(), [""; 0]);
+        let of_new_window = fixture.add_window(MICROPHONE_MODULE_ID);
+        assert_eq!(fixture.microphone(&of_new_window)["isLive"], false);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_question_before_a_switch_names_the_microphones_that_are_on_air() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let (fixture, window_id) = with_a_microphone_on_air(&devices);
+        let asks = || {
+            let (reply, question) = fixture.answer(|| fixture.switch_to("other"), CANCEL);
+            assert_eq!(reply, false);
+            assert_eq!(fixture.microphone(&window_id)["isLive"], true, "it goes on");
+            let named = question["params"]["microphones"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (question["messageKey"].as_str().unwrap().to_owned(), named)
+        };
+        let microphone = ui_messages::text(ui_messages::language(), "module_microphone");
+        let device = fixture.microphone(&window_id)["inputDevice"]["name"].clone();
+        let of_device = format!("{microphone}: {}", device.as_str().unwrap());
+
+        fixture.host.on_air.set("main", true);
+        let only_the_microphone = "layout_switch_microphone_message".to_owned();
+        assert_eq!(asks(), (only_the_microphone.clone(), of_device.clone()));
+
+        fixture.decks.play_long_song("deck-a", "on");
+        let both = "layout_switch_song_microphone_message".to_owned();
+        assert_eq!(asks(), (both, of_device));
+        fixture.decks.decks.deck("deck-a").unwrap().pause();
+        fixture.wait_until("the pause", || {
+            fixture.decks.state("deck-a")["isPlaying"] == false
+        });
+
+        let args = json!({"instanceId": window_id, "title": "Studio"});
+        invoke(&fixture.window, "layout_rename_instance", args);
+        assert_eq!(
+            asks(),
+            (only_the_microphone, format!("{microphone}: Studio"))
+        );
+
+        let (reply, _) = fixture.answer(|| fixture.switch_to("other"), SWITCH);
+        assert_eq!(reply, true);
+        assert_eq!(fixture.microphones().on_air(), [""; 0]);
+        assert_eq!(fixture.switch_to("main"), true);
+        fixture.wait_for_microphones(1);
+        assert_eq!(fixture.switch_to("other"), true, "it rests");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_dj_hears_his_microphone_in_the_local_output_that_he_picks_from_then_on() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let fixture = Fixture::on(&devices);
+        let [_, second] = [(); 2].map(|()| fixture.add_window(LOCAL_OUTPUT_MODULE_ID));
+        let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
+        let heard_in = || {
+            // The engine has it when the store does.
+            let store = &fixture.decks.store;
+            let routing = test_host::snapshot_entry(store, routing::INSTANCE, routing::INTERFACE);
+            let mut edges = routing["edges"].as_array().unwrap().iter();
+            let edge = edges.find(|edge| edge["from"]["port"] == routing::SELF_MONITOR);
+            edge.map(|edge| edge["to"]["node"].as_str().unwrap().to_owned())
+        };
+        assert_ne!(heard_in(), Some(second.clone()));
+
+        let settings = json!({"monitorOutput": second}).to_string();
+        let args = json!({"instanceId": window_id, "patch": {"settingsJson": settings}});
+        invoke(&fixture.window, "layout_update_instance", args);
+
+        assert_eq!(heard_in(), Some(second));
+    }
+
     /// A layout can come from an app that has the module.
     #[test]
     #[cfg(debug_assertions)]
     fn a_microphone_window_opens_no_device_in_an_app_without_the_module() {
         let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
-        let fixture = Fixture::on(&devices);
+        let built_ins = Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let fixture = Fixture::with(folder, host_on(&devices), built_ins);
 
         let window_id = fixture.add_window(MICROPHONE_MODULE_ID);
 
         assert_eq!(fixture.microphone(&window_id), Value::Null);
         fixture.wait_for_microphones(0);
+        let refused = invoke(
+            &fixture.window,
+            "microphone_ptt_down",
+            json!({"windowId": window_id}),
+        );
+        assert_eq!(refused, json!({"kind": "noMicrophone"}));
     }
 
     #[test]

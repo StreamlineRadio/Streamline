@@ -12,7 +12,7 @@ use streamline_core::layouts::{
     DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts, MICROPHONE_MODULE_ID, ModuleInstance,
 };
 use streamline_core::onair::OnAir;
-use streamline_core::routing::{Endpoint, NodeId};
+use streamline_core::routing::{Endpoint, NodeId, SELF_MONITOR};
 use streamline_core::toasts::{Toast, Toasts};
 use streamline_plugin_api::HostNode;
 use streamline_plugin_host::ModuleLifecycle;
@@ -78,7 +78,7 @@ struct Names {
     language: &'static str,
     /// Known from when the plugin was first read.
     plugin_name: AskAbout<Option<String>>,
-    /// Of a Local Output window.
+    /// Of a Local Output or a Microphone window.
     device_of: AskAbout<DeviceOfWindow>,
 }
 
@@ -106,11 +106,21 @@ impl ConnectionMessages {
 
     /// Takes the active layout with the ports that the app connects in it. On air it tells which of
     /// them moved since the last time, unless it was another layout then: the user chose that.
+    ///
+    /// In which Local Output the DJ hears his microphone is no news: nobody else hears it, and the
+    /// window of the microphone says it.
     pub fn follow(&self, active: Option<&(Layout, Vec<AutomaticPort>)>) {
-        let now = active.map(|(layout, ports)| (layout.id.clone(), ports.clone()));
+        let active = active.map(|(layout, ports)| {
+            let mut ports = ports.clone();
+            ports.retain(|port| !is_self_monitor(layout, &port.port));
+            (layout, ports)
+        });
+        let now = active
+            .as_ref()
+            .map(|(layout, ports)| (layout.id.clone(), ports.clone()));
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let before = mem::replace(&mut last.active, now);
-        let (Some((layout, ports)), Some((layout_id, before))) = (active, before) else {
+        let (Some((layout, ports)), Some((layout_id, before))) = (&active, before) else {
             return;
         };
         if layout.id != layout_id || !self.on_air.is_on_air() {
@@ -176,10 +186,13 @@ impl Names {
         })
     }
 
-    /// The device of a Local Output without a name of its own.
+    /// The device of a Local Output or a microphone without a name of its own.
     fn device_of(&self, window: &ModuleInstance) -> Option<DeviceOfWindow> {
-        let has_a_device = window.module_id == LOCAL_OUTPUT_MODULE_ID && window.title.is_empty();
-        has_a_device.then(|| (self.device_of)(&window.id))
+        let has_a_device = matches!(
+            window.module_id.as_str(),
+            LOCAL_OUTPUT_MODULE_ID | MICROPHONE_MODULE_ID
+        );
+        (has_a_device && window.title.is_empty()).then(|| (self.device_of)(&window.id))
     }
 
     fn message(&self, layout: &Layout, port: &AutomaticPort) -> Toast {
@@ -220,13 +233,14 @@ impl Names {
             Some(DeviceOfWindow::Named(device)) => device,
             _ => window.map_or(String::new(), |window| window.title.clone()),
         };
-        if title.is_empty() {
-            return name;
-        }
-        text("window_title")
-            .replace("{name}", &name)
-            .replace("{title}", &title)
+        ui_messages::window_title(self.language, &name, &title)
     }
+}
+
+fn is_self_monitor(layout: &Layout, port: &Endpoint) -> bool {
+    let window = window_of(layout, &port.node);
+    window.is_some_and(|window| window.module_id == MICROPHONE_MODULE_ID)
+        && port.port == SELF_MONITOR
 }
 
 fn window_of<'a>(layout: &'a Layout, node: &NodeId) -> Option<&'a ModuleInstance> {
@@ -436,6 +450,26 @@ mod tests {
         assert_eq!(told.follow(&jingles), [(json!(MOVED), gets.to_owned())]);
         let lost = "com.alice.effect isn't connected to anything any more.";
         assert_eq!(told.follow(&nobody), [(json!("warning"), lost.to_owned())]);
+    }
+
+    #[test]
+    fn nobody_is_told_in_which_local_output_a_dj_hears_his_microphone() {
+        let told = Told::in_language("en");
+        let microphone = ("mic", MICROPHONE_MODULE_ID, "");
+        let [booth, phones] = ["booth", PHONES].map(|id| (id, LOCAL_OUTPUT_MODULE_ID, ""));
+        let heard_in = |active: &(Layout, Vec<AutomaticPort>)| {
+            let mut ports = active.1.iter();
+            let port = ports.find(|port| port.port.port == SELF_MONITOR).unwrap();
+            port.connected_to.len()
+        };
+        let all = active(&[microphone, booth, phones]);
+        let one = active(&[microphone, phones]);
+        let none = active(&[microphone]);
+        assert_eq!([&all, &one, &none].map(heard_in), [1, 1, 0]);
+
+        for layout in [&none, &all, &one, &none] {
+            assert_eq!(told.follow(layout), []);
+        }
     }
 
     /// Jingles that go to a Local Output.

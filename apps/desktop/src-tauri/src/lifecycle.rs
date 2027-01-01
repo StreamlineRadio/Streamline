@@ -7,6 +7,7 @@ use crate::plugin_installs::PluginInstalls;
 #[cfg(target_os = "linux")]
 use crate::{module_ui, page_start};
 use crate::{native_quit, navigation, ui_messages, window_place};
+use streamline_broadcast::audio::AudioEngine;
 use streamline_core::dialogs::Dialogs;
 use streamline_core::lifecycle::Lifecycle;
 use streamline_core::paths::AppPaths;
@@ -61,7 +62,7 @@ pub fn start<R: Runtime>(app: &mut App<R>, in_background: bool) -> Result<(), Bo
         window_place::opening(app.handle()).as_ref(),
     )?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    close_dialogs_when_the_web_process_ends(app)?;
+    forget_the_page_when_the_web_process_ends(app)?;
     #[cfg(target_os = "windows")]
     crate::file_drop::listen(
         &app.get_webview_window(MAIN_WINDOW)
@@ -167,50 +168,61 @@ fn build_then_show<R: Runtime, M: Manager<R>>(
     Ok(window)
 }
 
-/// A web process that crashes takes its page, and the dialog on it, with it, and starts no page
-/// load, so the page load event doesn't close the dialog. A crash counts as Cancel, like a
-/// reload. WebKitGTK is hooked here, WebView2 below and macOS in
+/// What the user had under his hand on the main page went with it. The dialogs count as cancelled. Every
+/// microphone goes off air: nobody can let go of its button any more, or see that it is on.
+fn forget_the_page<R: Runtime>(app: &AppHandle<R>) {
+    app.state::<Arc<Dialogs>>().close_all();
+    if let Some(audio_engine) = app.state::<Option<Arc<AudioEngine>>>().inner() {
+        audio_engine.microphones().end_all_turns();
+    }
+}
+
+/// A web process that crashes takes its page with it, and starts no page load, so the page load event
+/// doesn't tell. WebKitGTK is hooked here, WebView2 below and macOS in
 /// `on_web_content_process_terminate`.
 #[cfg(target_os = "linux")]
-fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
+fn forget_the_page_when_the_web_process_ends<R: Runtime>(
+    app: &App<R>,
+) -> Result<(), Box<dyn Error>> {
     use webkit2gtk::WebViewExt;
 
-    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+    let handle = app.handle().clone();
     app.get_webview_window(MAIN_WINDOW)
         .ok_or("the main window is gone")?
         .with_webview(move |platform_webview| {
             platform_webview
                 .inner()
                 .connect_web_process_terminated(move |_, reason| {
-                    tracing::warn!(?reason, "the web process ended, closing the dialogs");
-                    dialogs.close_all();
+                    tracing::warn!(?reason, "the web process ended, and its page with it");
+                    forget_the_page(&handle);
                 });
         })?;
     Ok(())
 }
 
-/// The WebView2 side of the same Cancel on a crash, see `watch_process_failures` for which
-/// failures count.
+/// The WebView2 side of the same crash, see `watch_process_failures` for which failures count.
 #[cfg(target_os = "windows")]
-fn close_dialogs_when_the_web_process_ends<R: Runtime>(app: &App<R>) -> Result<(), Box<dyn Error>> {
-    let dialogs = Arc::clone(&app.state::<Arc<Dialogs>>());
+fn forget_the_page_when_the_web_process_ends<R: Runtime>(
+    app: &App<R>,
+) -> Result<(), Box<dyn Error>> {
+    let handle = app.handle().clone();
     app.get_webview_window(MAIN_WINDOW)
         .ok_or("the main window is gone")?
         .with_webview(move |platform_webview| {
-            if let Err(err) = watch_process_failures(&platform_webview, dialogs) {
-                tracing::error!(%err, "cannot watch the web process, a crash leaves the dialogs open");
+            if let Err(err) = watch_process_failures(&platform_webview, handle) {
+                tracing::error!(%err, "cannot watch the web process, a crash leaves the dialogs open and the microphones on air");
             }
         })?;
     Ok(())
 }
 
 /// WebView2 reports every process it runs, so only the failures that take the main page with
-/// them close the dialogs: a crashed GPU or utility process leaves the page standing.
+/// them count: a crashed GPU or utility process leaves the page standing.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn watch_process_failures(
+fn watch_process_failures<R: Runtime>(
     platform_webview: &tauri::webview::PlatformWebview,
-    dialogs: Arc<Dialogs>,
+    handle: AppHandle<R>,
 ) -> webview2_com::Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
     use webview2_com::ProcessFailedEventHandler;
@@ -224,8 +236,8 @@ fn watch_process_failures(
         // local that outlives the call.
         unsafe { args.ProcessFailedKind(&mut failed_kind) }?;
         if webview2_failure::takes_the_page_with_it(failed_kind.0) {
-            tracing::warn!(?failed_kind, "the web process ended, closing the dialogs");
-            dialogs.close_all();
+            tracing::warn!(?failed_kind, "the web process ended, and its page with it");
+            forget_the_page(&handle);
         }
         Ok(())
     }));
@@ -269,13 +281,13 @@ mod webview2_failure {
 #[cfg(target_os = "macos")]
 pub fn on_web_content_process_terminate<R: Runtime>(webview: &tauri::Webview<R>) {
     if webview.label() == MAIN_WINDOW {
-        webview.state::<Arc<Dialogs>>().close_all();
+        forget_the_page(webview.app_handle());
     }
 }
 
 fn on_main_page_load<R: Runtime>(app: &AppHandle<R>, event: PageLoadEvent) {
     if matches!(event, PageLoadEvent::Started) {
-        app.state::<Arc<Dialogs>>().close_all();
+        forget_the_page(app);
     }
 }
 
@@ -324,7 +336,7 @@ fn on_main_window_event<R: Runtime>(app: &AppHandle<R>, event: WindowEvent) {
                 api.prevent_close();
             }
         }
-        WindowEvent::Destroyed => app.state::<Arc<Dialogs>>().close_all(),
+        WindowEvent::Destroyed => forget_the_page(app),
         _ => {}
     }
 }
@@ -361,10 +373,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread;
     use std::time::Duration;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::microphones::{MicrophoneSettings, MicrophoneWindow};
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::TestDevices;
     use streamline_core::dialogs::{self, Dialog};
     use streamline_core::lifecycle::{Phase, ShutdownStage};
     use streamline_core::onair::OnAir;
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage};
+    #[cfg(debug_assertions)]
+    use streamline_core::toasts::Toasts;
     use tauri::test::MockRuntime;
 
     #[test]
@@ -409,6 +427,7 @@ mod tests {
                     Arc::clone(&dialogs),
                 ))
                 .manage(Arc::clone(&dialogs))
+                .manage(None::<Arc<AudioEngine>>)
                 .build(tauri::test::mock_context(tauri::test::noop_assets()))
                 .expect("mock app builds");
             for label in [MAIN_WINDOW, "module-deck-1"] {
@@ -705,6 +724,46 @@ mod tests {
 
         assert!(!quitting.dialogs.answer(dialog_id, "quit".into()));
         assert!(answer.blocking_recv().is_err());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_page_that_is_gone_leaves_no_microphone_on_air() {
+        let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk", "headset"]);
+        let audio_engine = devices.engine(&store, &toasts);
+        let microphones = audio_engine.microphones();
+        let windows = ["desk", "headset"].map(|name| MicrophoneWindow {
+            id: name.to_owned(),
+            settings: MicrophoneSettings {
+                device_id: Some(devices.id(name)),
+                ..MicrophoneSettings::default()
+            },
+        });
+        microphones.follow(windows.to_vec());
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(Dialogs::new(store)))
+            .manage(Some(Arc::clone(&audio_engine)))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let app = app.handle();
+        // A web process that crashes does the same as these, without an event to fake here.
+        let ends: [fn(&AppHandle<MockRuntime>); 2] = [
+            |app| on_main_page_load(app, PageLoadEvent::Started),
+            |app| on_main_window_event(app, WindowEvent::Destroyed),
+        ];
+
+        for end in ends {
+            microphones.ptt_down("desk").unwrap();
+            microphones.lock_on_air("headset").unwrap();
+            on_main_page_load(app, PageLoadEvent::Finished);
+            assert_eq!(microphones.on_air(), ["desk", "headset"]);
+
+            end(app);
+
+            assert_eq!(microphones.on_air(), [""; 0]);
+        }
     }
 
     #[test]

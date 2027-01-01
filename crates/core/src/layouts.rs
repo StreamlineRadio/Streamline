@@ -118,6 +118,7 @@ pub fn built_in_window_size(module_id: &str) -> Option<WindowSize> {
         LIBRARY_MODULE_ID => (472, 608),
         LOCAL_OUTPUT_MODULE_ID => (480, 168),
         ENCODERS_MODULE_ID => (480, 200),
+        MICROPHONE_MODULE_ID => (320, 368),
         _ => return None,
     };
     Some(WindowSize { width, height })

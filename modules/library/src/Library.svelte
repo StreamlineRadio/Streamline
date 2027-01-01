@@ -630,6 +630,7 @@
 	/** What is wrong with the file of a song. */
 	function markOf(item: LibraryItem) {
 		if (item.missing) return { icon: faCircleExclamation, text: m.library_missing() };
+		if (item.stopsEarly) return { icon: faFileCircleXmark, text: m.library_stops_early() };
 		if (item.unplayable) return { icon: faFileCircleXmark, text: m.library_unplayable() };
 		return undefined;
 	}

@@ -57,8 +57,8 @@ pub(crate) enum AnalyzeError {
 /// Analyses songs: one decode of the file makes its peaks and seek points, which go to the cache
 /// under the song id, and its loudness and cue points, which go in the song row. The cover in its
 /// tags goes to the cache too, as thumbnails. For a file that can't be decoded the row records that
-/// instead, and no pass reads it again until the app is updated. A file that can't be read is tried
-/// again.
+/// instead, and for one that stops before the end of the song it records that too. No pass reads
+/// either again until the app is updated. A file that can't be read is tried again.
 ///
 /// A song with a new file (a changed size or modification time has a new id) needs another pass,
 /// and the cache entries of its old id stay behind for the sweep of the cache.
@@ -74,6 +74,13 @@ pub(crate) struct Analyzer {
     cover_turns: Arc<CoverTurns>,
     pub(crate) analyze_file: AnalyzeFile,
     pub(crate) hang_limit: Duration,
+}
+
+/// What an analysis says about a song in the lists.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Analyzed {
+    pub length: Duration,
+    pub stops_early: bool,
 }
 
 /// What the reads of a song found out.
@@ -102,14 +109,14 @@ impl Analyzer {
         }
     }
 
-    /// Analyses one song on a thread of the pool, and returns how long the song is. `None` for a song
-    /// that needs no analysis: nothing is done then.
+    /// Analyses one song on a thread of the pool. `None` for a song that needs no analysis: nothing is
+    /// done then.
     pub(crate) fn run(
         &self,
         song: &Song,
         lane: Lane,
         cancel: &CancelToken,
-    ) -> Result<Option<Duration>, AnalyzeError> {
+    ) -> Result<Option<Analyzed>, AnalyzeError> {
         if !song.needs_analysis() {
             return Ok(None);
         }
@@ -144,7 +151,10 @@ impl Analyzer {
         let has_cover_art =
             cover_art.is_some_and(|cover_art| self.store_cover_art(song, &cover_art));
         self.record(song, &analysis, has_cover_art, cancel)?;
-        Ok(Some(analysis.duration))
+        Ok(Some(Analyzed {
+            length: analysis.duration,
+            stops_early: analysis.stops_early,
+        }))
     }
 
     /// Everything that reads the file of the song.
@@ -226,12 +236,19 @@ impl Analyzer {
             cue_in_ms: analysis.cue_points.in_ms,
             cue_out_ms: analysis.cue_points.out_ms,
             has_cover_art,
+            stops_early: analysis.stops_early,
         };
         let analyzed_at = now_millis();
         let id = song.id.clone();
-        self.write(cancel, move |conn| {
+        let recorded = self.write(cancel, move |conn| {
             songs::set_analysis(conn, &id, &measured, analyzed_at)
         })?;
+        if recorded && analysis.stops_early {
+            tracing::warn!(
+                path = song.path,
+                "a song is damaged and stops before its end"
+            );
+        }
         Ok(())
     }
 
@@ -377,14 +394,14 @@ mod tests {
         fs::read(fixture("../pictures/progressive.jpg")).unwrap()
     }
 
-    type Analyzed = Result<Option<Duration>, AnalyzeError>;
+    type Outcome = Result<Option<Analyzed>, AnalyzeError>;
 
     fn submit(
         pool: &BackgroundPool,
         analyzer: &Analyzer,
         song: &Song,
         lane: Lane,
-    ) -> JobHandle<Analyzed> {
+    ) -> JobHandle<Outcome> {
         let analyzer = analyzer.clone();
         let song = song.clone();
         pool.submit(lane, &song.id.clone(), move |cancel| {
@@ -512,11 +529,11 @@ mod tests {
             row.analysis_failed_key.as_deref() == Some(row.id.as_str())
         }
 
-        fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Analyzed> {
+        fn analyze(&self, song: &Song, lane: Lane) -> JobHandle<Outcome> {
             submit(&self.pool, &self.analyzer, song, lane)
         }
 
-        fn run(&self, song: &Song, lane: Lane) -> Analyzed {
+        fn run(&self, song: &Song, lane: Lane) -> Outcome {
             block_on(self.analyze(song, lane).join()).unwrap()
         }
 
@@ -620,6 +637,7 @@ mod tests {
                     cue_in_ms: measured.cue_points.in_ms,
                     cue_out_ms: measured.cue_points.out_ms,
                     has_cover_art: false,
+                    stops_early: false,
                 }),
                 "{name}"
             );
@@ -900,6 +918,22 @@ mod tests {
             assert!(setup.marked(&song), "{reason:?}");
             assert!(!setup.song(&song.path).needs_analysis(), "{reason:?}");
         }
+    }
+
+    #[test]
+    fn a_song_that_is_cut_off_is_marked_and_has_the_waveform_of_what_plays() {
+        let setup = Setup::new();
+        let path = setup.music.join("cut-off.flac");
+        let file = fs::read(fixture("flac.flac")).unwrap();
+        fs::write(&path, &file[..file.len() / 2]).unwrap();
+        let song = setup.scan(&path);
+
+        setup.run(&song, Lane::Bulk).unwrap();
+
+        let analyzed = setup.song(&song.path);
+        assert!(analyzed.is_unplayable() && analyzed.stops_early());
+        assert!(!analyzed.needs_analysis());
+        assert!(peaks_path(&setup.cache, &song.id, 0).is_file());
     }
 
     #[test]

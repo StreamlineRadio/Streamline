@@ -331,6 +331,7 @@ mod tests {
                     cue_in_ms: 0,
                     cue_out_ms: 3_000,
                     has_cover_art: true,
+                    stops_early: false,
                 };
                 songs::set_analysis(conn, &song_id, &analysis, 1).map(drop)
             });

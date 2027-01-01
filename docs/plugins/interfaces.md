@@ -128,9 +128,13 @@ A list is `all-media`, which has every song, or a folder. The folders are in the
 
 The user isn't asked before any of these, also not before files or folders are deleted. Ask it yourself when your plugin should.
 
-A song is `{id, title, artist, album, duration, path, missing, unplayable}`. The `id` is the one that `load` of a deck takes. A song gets another id when its file changes, for example when someone edits its tags. The `path` stays the same then, so keep that one when you want to find the song again later. When the file moves, both are new. A folder can have the same song twice. That's why each entry of a page has an `id` of its own next to its `song`.
+A song is `{id, title, artist, album, duration, path, missing, unplayable, stopsEarly}`. The `id` is the one that `load` of a deck takes. A song gets another id when its file changes, for example when someone edits its tags. The `path` stays the same then, so keep that one when you want to find the song again later. When the file moves, both are new. A folder can have the same song twice. That's why each entry of a page has an `id` of its own next to its `song`.
 
-`unplayable` is `true` for a file that Streamline can't play: it is damaged, or of a kind that Streamline doesn't read. Streamline looks at each file in the background, so a new song has `false` until then. A song whose file changes has `false` again until the new file is looked at. It is also `false` while a song is `missing`. A deck still takes an `unplayable` song from you, and then sends `loadFailed`. The field is newer than the others. With an older Streamline, the logic of your plugin gets `None`, and a window doesn't get the field at all, so it is `undefined` there.
+`unplayable` is `true` for a file that Streamline can't play, or not to its end: it is damaged, or of a kind that Streamline doesn't read. Streamline looks at each file in the background, so a new song has `false` until then. A song whose file changes has `false` again until the new file is looked at. It is also `false` while a song is `missing`.
+
+`stopsEarly` tells the two kinds of `unplayable` songs apart. It is `true` when the file is damaged and a part of it still plays, for example because a download was cut off. A deck loads such a song, plays what is there and stops before the end. The `duration` is then often still that of the whole song. It is `false` for a file that doesn't play at all. A deck takes that one from you too, and then sends `loadFailed`.
+
+`unplayable` and `stopsEarly` are newer than the others. With an older Streamline, the logic of your plugin gets `None`, and a window doesn't get the field at all, so it is `undefined` there.
 
 `addFiles` answers before the files are in the library. Look at `imports` in the state for how far it is. A path has to be whole and can't have `..` in it. A refused path has one of these reasons: `relative`, `networkPath`, `notFound` or `unreadable`. `importId` is `null` when every path was refused.
 

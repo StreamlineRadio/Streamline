@@ -157,6 +157,7 @@ struct MoveEntriesRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SongValue {
     id: String,
     title: String,
@@ -166,6 +167,7 @@ struct SongValue {
     path: String,
     missing: bool,
     unplayable: bool,
+    stops_early: bool,
 }
 
 impl From<Song> for SongValue {
@@ -174,6 +176,7 @@ impl From<Song> for SongValue {
         Self {
             title: tag(title_of(&song)),
             unplayable: song.is_unplayable(),
+            stops_early: song.stops_early(),
             id: song.id,
             artist: song.artist.map(tag),
             album: song.album.map(tag),
@@ -720,6 +723,7 @@ mod tests {
 
     use super::*;
     use crate::decks::tests::{Rig, read_with_the_sdk};
+    use crate::library::tests::OF_A_PART;
 
     const LIBRARIAN: &str = "test:librarian@1";
     /// Only for what hangs. Adds run at low priority, so on a busy machine they take a while.
@@ -1252,16 +1256,18 @@ mod tests {
     #[test]
     fn a_plugin_hears_which_songs_cannot_be_played_in_a_list_a_search_and_a_lookup() {
         let shop = Shop::new();
-        let song_ids = shop.seed(["New", "Damaged", "Damaged and gone"].map(str::to_owned));
-        let [_, damaged, gone] = <[String; 3]>::try_from(song_ids.clone()).unwrap();
+        let titles = ["New", "Damaged", "Damaged at its end", "Damaged and gone"];
+        let song_ids = shop.seed(titles.map(str::to_owned));
+        let [_, damaged, cut_off, gone] = <[String; 4]>::try_from(song_ids.clone()).unwrap();
         shop.write(move |conn| {
             songs::set_analysis_failed(conn, &damaged)?;
-            songs::set_analysis_failed(conn, &gone)?;
+            for song_id in [&cut_off, &gone] {
+                songs::set_analysis(conn, song_id, &OF_A_PART, 1)?;
+            }
             songs::set_missing(conn, &gone, true).map(drop)
         });
         let marks = |song: &Value| {
-            let (missing, unplayable) = (&song["missing"], &song["unplayable"]);
-            (missing.as_bool().unwrap(), unplayable.as_bool().unwrap())
+            ["missing", "unplayable", "stopsEarly"].map(|mark| song[mark].as_bool().unwrap())
         };
 
         let all = shop.logic("readList", query(ALL_MEDIA, "", 0)).unwrap();
@@ -1271,12 +1277,18 @@ mod tests {
             .logic("findSongs", json!({"songs": song_refs}))
             .unwrap();
 
-        let in_page = |page: &Value| -> Vec<(bool, bool)> {
+        let in_page = |page: &Value| -> Vec<[bool; 3]> {
             let entries = page["entries"].as_array().unwrap().iter();
             entries.map(|entry| marks(&entry["song"])).collect()
         };
-        // As they are in the list: a new song, a damaged one, and one that is only missing.
-        let expected = [(false, false), (false, true), (true, false)];
+        // As they are in the list: a new song, one that doesn't play, one that plays in part, and one
+        // that is only missing.
+        let expected = [
+            [false, false, false],
+            [false, true, false],
+            [false, true, true],
+            [true, false, false],
+        ];
         assert_eq!(in_page(&all), expected);
         assert_eq!(in_page(&found.unwrap()), expected[1..]);
         let looked_up: Vec<_> = looked_up.as_array().unwrap().iter().map(marks).collect();

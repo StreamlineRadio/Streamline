@@ -3963,23 +3963,30 @@ describe('Library in the compact view', () => {
 
 	describe("songs that can't be played", () => {
 		const CANT_PLAY = "Streamline can't play this file.";
+		const STOPS_EARLY = 'This file is damaged and stops before its end.';
 		const MISSING = "This file can't be found or read.";
 		const iconIn = (songRow: HTMLElement) => songRow.querySelector('[role="img"] svg')!.innerHTML;
 
-		it.each([false, true])(
-			'greys the song out with an icon of its own and its explanation, compact: %s',
-			async (compact) => {
-				const damaged = item(0, { title: 'Damaged', artist: 'Someone', unplayable: true });
+		it.each([
+			{ compact: false, stopsEarly: false, text: CANT_PLAY },
+			{ compact: true, stopsEarly: false, text: CANT_PLAY },
+			{ compact: false, stopsEarly: true, text: STOPS_EARLY },
+			{ compact: true, stopsEarly: true, text: STOPS_EARLY }
+		])(
+			'greys the song out with an icon of its own and its explanation: $text, compact: $compact',
+			async ({ compact, stopsEarly, text }) => {
+				const marks = { unplayable: true, stopsEarly };
+				const damaged = item(0, { title: 'Damaged', artist: 'Someone', ...marks });
 				const gone = item(1, { title: 'Gone', missing: true });
 				renderLibrary({ compact, total: 3, first: [damaged, gone, soWhat] });
 
 				const songRow = await row(/Damaged/);
 
 				const icon = within(songRow).getByRole('img');
-				expect(icon).toHaveAccessibleName(CANT_PLAY);
-				expect(icon).toHaveAttribute('title', CANT_PLAY);
-				expect(songRow).toHaveAccessibleName(expect.stringContaining(CANT_PLAY));
-				expect(songRow).toHaveAttribute('title', `${CANT_PLAY}\n/music/0.mp3`);
+				expect(icon).toHaveAccessibleName(text);
+				expect(icon).toHaveAttribute('title', text);
+				expect(songRow).toHaveAccessibleName(expect.stringContaining(text));
+				expect(songRow).toHaveAttribute('title', `${text}\n/music/0.mp3`);
 				expect(songRow.querySelector('.opacity-50')).toHaveTextContent('Damaged');
 				expect(iconIn(songRow)).not.toBe(iconIn(await row(/Gone/)));
 				expect(within(await row(/So What/)).queryByRole('img')).not.toBeInTheDocument();
@@ -4001,6 +4008,7 @@ describe('Library in the compact view', () => {
 				[{ unplayable: true }, 'file-circle-xmark'],
 				[{ missing: true }, 'circle-exclamation'],
 				[{ unplayable: true }, 'file-circle-xmark'],
+				[{ unplayable: true, stopsEarly: true }, 'file-circle-xmark'],
 				[{}, undefined],
 				[{ missing: true }, 'circle-exclamation'],
 				[{}, undefined]

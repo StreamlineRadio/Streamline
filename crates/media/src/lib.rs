@@ -12,6 +12,7 @@ mod comment_count;
 mod cover_art;
 mod cue_points;
 mod deck;
+mod early_end;
 mod end_tags;
 mod engine_format;
 mod gated_file;

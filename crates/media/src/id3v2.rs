@@ -116,7 +116,7 @@ fn frame_size(version: u8, bytes: [u8; 4]) -> u64 {
 }
 
 /// A size of which each byte holds 7 bits.
-fn synchsafe(bytes: [u8; 4]) -> u64 {
+pub(crate) fn synchsafe(bytes: [u8; 4]) -> u64 {
     bytes
         .iter()
         .fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F))

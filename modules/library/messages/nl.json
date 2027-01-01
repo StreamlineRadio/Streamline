@@ -21,6 +21,7 @@
 	"library_list_failed": "De nummers laadden niet. Scroll of pas het zoeken aan om het opnieuw te proberen.",
 	"library_missing": "Dit bestand is niet te vinden of te lezen.",
 	"library_unplayable": "Streamline kan dit bestand niet afspelen.",
+	"library_stops_early": "Dit bestand is beschadigd en stopt voor het einde.",
 	"library_pick_failed": "Het venster om bestanden te kiezen ging niet open.",
 	"library_not_handed_over": "{path} is niet gekozen of hierheen gesleept, dus het wordt niet toegevoegd.",
 	"library_network_path": "{path} staat op het netwerk. Geef het eerst een stationsletter en voeg dan dat toe.",

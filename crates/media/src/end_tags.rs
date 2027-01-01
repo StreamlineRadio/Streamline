@@ -1,4 +1,5 @@
-//! Many programs write an ID3v1 or an APEv2 tag at the end of a file, and Symphonia reads on into it.
+//! Many programs write an ID3v1 or an APEv2 tag at the end of a file, and some an ID3v2.4 tag.
+//! Symphonia reads on into it.
 //! In a FLAC file it takes the tag for a part of the last frame, whose checksum then doesn't match,
 //! and drops that frame. In an MP3 or a raw AAC file it looks for more packets, and a cover has bytes
 //! that look like some. So such a file is read up to its tags.
@@ -7,6 +8,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use symphonia::core::checksum::Crc16Ansi;
 use symphonia::core::io::{MediaSource, Monitor};
+
+use crate::id3v2::{FOOTER_START, HEADER_BYTES, synchsafe};
 
 const ID3V1_BYTES: usize = 128;
 /// An APE tag ends with a footer, and can start with a header that is as long.
@@ -98,6 +101,8 @@ fn read_before(media: &mut dyn MediaSource, end: u64, count: u64) -> io::Result<
 fn last_tag_length(media: &mut dyn MediaSource, tail: &[u8], end: u64) -> io::Result<Option<u64>> {
     let length = if let Some(footer) = ape_footer(tail) {
         ape_length(footer, end)
+    } else if let Some(id3v2) = id3v2_length(tail).filter(|id3v2| *id3v2 <= end) {
+        id3v2
     } else if let Some(lyrics) = lyrics3_length(tail).filter(|lyrics| *lyrics <= end) {
         lyrics
     } else {
@@ -110,6 +115,14 @@ fn last_tag_length(media: &mut dyn MediaSource, tail: &[u8], end: u64) -> io::Re
     Ok(starts_a_tag(&start).then_some(length))
 }
 
+/// The length of the ID3v2.4 tag that `bytes` end with. Its footer is like its header.
+fn id3v2_length(bytes: &[u8]) -> Option<u64> {
+    let footer: &[u8; HEADER_BYTES as usize] = bytes.last_chunk()?;
+    let [_, _, _, _, _, _, size @ ..] = *footer;
+    let length = HEADER_BYTES + synchsafe(size) + HEADER_BYTES;
+    footer.starts_with(&FOOTER_START).then_some(length)
+}
+
 /// The length of the lyrics that `bytes` end with.
 fn lyrics3_length(bytes: &[u8]) -> Option<u64> {
     let before = bytes.strip_suffix(LYRICS3_END)?;
@@ -118,10 +131,10 @@ fn lyrics3_length(bytes: &[u8]) -> Option<u64> {
     Some(size + (LYRICS3_SIZE_DIGITS + LYRICS3_END.len()) as u64)
 }
 
-/// Whether lyrics or an APE tag can start with these bytes. An APE tag without a header starts with
-/// an item: a size, flags of which most are 0, and a name in ASCII.
+/// Whether lyrics, an ID3v2 or an APE tag can start with these bytes. An APE tag without a header
+/// starts with an item: a size, flags of which most are 0, and a name in ASCII.
 fn starts_a_tag(bytes: &[u8]) -> bool {
-    let starts: [&[u8]; 2] = [b"LYRICSBEGIN", b"APETAGEX"];
+    let starts: [&[u8]; 3] = [b"LYRICSBEGIN", b"APETAGEX", b"ID3"];
     let is_ape_item = matches!(
         bytes,
         [_, _, _, _, _, 0, 0, 0, b' '..=b'~', b' '..=b'~', ..]
@@ -280,7 +293,23 @@ mod tests {
         tag
     }
 
-    fn tagged_endings() -> [(&'static str, Vec<u8>); 9] {
+    /// An ID3v2.4 tag with one frame, whose content is `content`, and with a footer.
+    fn id3v2(content: &[u8]) -> Vec<u8> {
+        let synchsafe = |size: usize| [21, 14, 7, 0].map(|shift| (size >> shift & 0x7F) as u8);
+        let header_or_footer = |start: &[u8]| {
+            let size = synchsafe(HEADER_BYTES as usize + content.len());
+            [start, &[4, 0, 0x10], &size].concat()
+        };
+        let frame = [b"TIT2", &synchsafe(content.len())[..], &[0; 2], content].concat();
+        [
+            header_or_footer(b"ID3"),
+            frame,
+            header_or_footer(&FOOTER_START),
+        ]
+        .concat()
+    }
+
+    fn tagged_endings() -> [(&'static str, Vec<u8>); 12] {
         // The bytes of an ID3v1 tag, 128 bytes before the end of an APE tag.
         let mut looks_like_id3v1 = [b'a'; 200];
         looks_like_id3v1[200 - 96..][..3].copy_from_slice(b"TAG");
@@ -303,6 +332,12 @@ mod tests {
             ("ID3v1 twice", id3v1().repeat(2)),
             ("ID3v1 and APEv2", [id3v1(), ape(b"A", false)].concat()),
             ("APEv2 three times", ape(b"A title", true).repeat(3)),
+            ("ID3v2", id3v2(b"A title")),
+            ("ID3v2 and ID3v1", [id3v2(b"A title"), id3v1()].concat()),
+            (
+                "APEv2, ID3v1 and ID3v2",
+                [ape(b"A title", false), id3v1(), id3v2(b"A title")].concat(),
+            ),
         ]
     }
 
@@ -386,21 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn a_flac_that_is_cut_short_is_truncated_also_with_a_tag_after_the_cut() {
+    fn a_flac_that_is_cut_short_stops_early_also_with_a_tag_after_the_cut() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cut.flac");
-        let cut = &flac()[..flac().len() - 500];
+        let cut = &flac()[..flac().len() / 2];
 
         for (name, tag) in tagged_endings() {
             fs::write(&path, [cut, &tag].concat()).unwrap();
 
             let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false);
 
-            assert_eq!(
-                analysis,
-                Err(AnalysisError::Failed(LoadError::Truncated)),
-                "{name}"
-            );
+            assert!(analysis.unwrap().stops_early, "{name}");
         }
     }
 
@@ -492,6 +523,12 @@ mod tests {
                     "APEv2, lyrics and ID3v1",
                     [ape(&cover, true), lyrics3(), id3v1()].concat(),
                 ),
+                ("ID3v2", id3v2(&cover)),
+                ("ID3v2 and ID3v1", [id3v2(&cover), id3v1()].concat()),
+                (
+                    "ID3v2, APEv2 and ID3v2",
+                    [id3v2(&cover), ape(&cover, false), id3v2(&cover)].concat(),
+                ),
             ] {
                 let path = directory.path().join("tagged").with_extension(extension);
                 fs::write(&path, [song.as_slice(), &tags].concat()).unwrap();
@@ -518,12 +555,20 @@ mod tests {
         let mut lyrics = lyrics3();
         let digits_at = lyrics.len() - LYRICS3_END.len() - LYRICS3_SIZE_DIGITS;
         lyrics[digits_at..][..LYRICS3_SIZE_DIGITS].copy_from_slice(b"005000");
+        let id3v2_of = |size: [u8; 4]| {
+            let mut tag = id3v2(b"A song");
+            let size_at = tag.len() - size.len();
+            tag[size_at..].copy_from_slice(&size);
+            tag
+        };
         for name in ["mp3-vbr-notoc.mp3", "silence/gap.aac"] {
             let whole = read_metadata(&fixtures.join(name), &read_gate, || false).duration_sec;
             for (kind, tags) in [
                 ("APEv2", too_large(ape(b"A song", false))),
                 ("APEv2 with a header", too_large(ape(b"A song", true))),
                 ("lyrics", [lyrics.clone(), id3v1()].concat()),
+                ("ID3v2 that is too large", id3v2_of([0, 0, 39, 8])),
+                ("ID3v2 larger than the file", id3v2_of([127; 4])),
             ] {
                 let song = fs::read(fixtures.join(name)).unwrap();
                 let path = directory.path().join(name.rsplit('/').next().unwrap());

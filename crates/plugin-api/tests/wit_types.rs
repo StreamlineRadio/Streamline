@@ -214,7 +214,10 @@ const LISTS_OF_ITSELF: [(&str, &str, &str, &str); 1] = [(
 
 /// Fields that are newer than their interface, by the type in TypeScript that they are in. An older
 /// app sends no such field, and a window gets what the app sends as it is.
-const CAME_LATER: [(&str, &str); 1] = [("LibrarySong", "unplayable")];
+const CAME_LATER: [(&str, &str); 2] = [
+    ("LibrarySong", "unplayable"),
+    ("LibrarySong", "stops-early"),
+];
 
 /// The name and the documentation of those fields in one record.
 fn lists_of_itself(
@@ -736,6 +739,7 @@ fn a_field_that_came_later_can_be_missing_in_what_an_older_app_sends() {
     let definitions = TypeScript::new(&library.unwrap()).definitions().concat();
 
     assert!(definitions.contains("\tunplayable?: boolean | null;"));
+    assert!(definitions.contains("\tstopsEarly?: boolean | null;"));
     assert!(definitions.contains("\tduration: number | null;"));
 }
 

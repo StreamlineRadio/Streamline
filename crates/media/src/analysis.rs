@@ -20,6 +20,7 @@ use symphonia::core::io::MediaSource;
 use crate::broken_file::BrokenFile;
 use crate::cache_file::write_file;
 use crate::cue_points::CueFinder;
+use crate::early_end::{Decoded, ReadPosition};
 use crate::engine_format::append_stereo;
 use crate::gated_file::GatedFile;
 use crate::loudness::LoudnessMeter;
@@ -38,6 +39,8 @@ pub struct Analysis {
     pub cue_points: CuePoints,
     /// Empty unless the file is an MP3.
     pub seek_points: SeekPoints,
+    /// The file is damaged, and the song stops before its end. The rest is about what plays.
+    pub stops_early: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,22 +110,27 @@ fn decode(
     extension: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, AnalysisError> {
-    let mut source = Source::open_with_offsets(media, extension).map_err(AnalysisError::Failed)?;
+    let position = ReadPosition::default();
+    let mut source = Source::open_with_offsets(position.follow(media), extension)
+        .map_err(AnalysisError::Failed)?;
     let mut peaks = PeaksBuilder::new(source.sample_rate);
     let mut loudness = LoudnessMeter::new(source.sample_rate);
     let mut cue_points = CueFinder::new(source.sample_rate);
     let mut seek_points = SeekPointsBuilder::new(source.sample_rate);
     let mut frames = 0;
+    let mut decoded = Decoded::default();
     let mut stereo = Vec::new();
-    loop {
+    let error = loop {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
         }
-        let packet = source
-            .next_packet()
-            .map_err(|err| AnalysisError::Failed(packet_error(err)))?;
-        let Some(packet) = packet else { break };
+        let packet = match source.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break None,
+            Err(err) => break Some(err),
+        };
         frames += (packet.samples.len() / packet.channels) as u64;
+        decoded.push(&packet, &position);
         stereo.clear();
         append_stereo(packet.samples, packet.channels, &mut stereo);
         peaks.push(&stereo);
@@ -131,17 +139,19 @@ fn decode(
         if let Some((offset, header)) = packet.location {
             seek_points.observe(packet.timestamp, offset, header);
         }
-    }
+    };
     if frames == 0 {
-        return Err(AnalysisError::Failed(LoadError::NoAudio));
+        let reason = error.map_or(LoadError::NoAudio, packet_error);
+        return Err(AnalysisError::Failed(reason));
     }
-    let decoded = Duration::from_secs_f64(frames as f64 / f64::from(source.sample_rate));
+    let played = Duration::from_secs_f64(frames as f64 / f64::from(source.sample_rate));
     Ok(Analysis {
-        duration: source.duration.unwrap_or(decoded),
+        duration: source.duration.unwrap_or(played),
         peaks: peaks.finish(),
         loudness: loudness.finish(),
         cue_points: cue_points.finish(source.duration),
         seek_points: seek_points.finish(),
+        stops_early: decoded.stops_early(source, error.as_ref()),
     })
 }
 

@@ -286,12 +286,18 @@ export interface LibrarySong {
 	/** The app couldn't open the file the last time that it looked. */
 	missing: boolean;
 	/**
-	 * The app can't play the file: it is damaged, or of a kind that the app doesn't read. The app
-	 * finds out in the background, so it is `false` until then, and again when the file changes.
-	 * It is also `false` while the song is `missing`. With an app from before this field, logic gets
-	 * nothing here, and a window gets no such field.
+	 * The app can't play the file, or not to its end: it is damaged, or of a kind that the app
+	 * doesn't read. The app finds out in the background, so it is `false` until then, and again when
+	 * the file changes. It is also `false` while the song is `missing`. With an app from before this
+	 * field, logic gets nothing here, and a window gets no such field.
 	 */
 	unplayable?: boolean | null;
+	/**
+	 * The song is `unplayable` because its file is damaged, but a part of it plays: a deck stops
+	 * before its end. It is `false` for a file that doesn't play at all. With an app from before
+	 * this field, logic gets nothing here, and a window gets no such field.
+	 */
+	stopsEarly?: boolean | null;
 }
 
 /** A song in a list. A folder can have the same song twice, so the place has an id too. */

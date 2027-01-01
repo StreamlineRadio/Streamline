@@ -386,21 +386,17 @@ mod tests {
     }
 
     #[test]
-    fn a_flac_that_is_cut_short_is_truncated_also_with_a_tag_after_the_cut() {
+    fn a_flac_that_is_cut_short_stops_early_also_with_a_tag_after_the_cut() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cut.flac");
-        let cut = &flac()[..flac().len() - 500];
+        let cut = &flac()[..flac().len() / 2];
 
         for (name, tag) in tagged_endings() {
             fs::write(&path, [cut, &tag].concat()).unwrap();
 
             let analysis = analyze(&path, &Arc::new(ReadGate::new()), || false);
 
-            assert_eq!(
-                analysis,
-                Err(AnalysisError::Failed(LoadError::Truncated)),
-                "{name}"
-            );
+            assert!(analysis.unwrap().stops_early, "{name}");
         }
     }
 

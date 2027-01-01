@@ -1149,8 +1149,13 @@ export type LibraryItem_Deserialize = {
 	path: string,
 	/**  The last check of the file could not open it. */
 	missing: boolean,
-	/**  The analysis could not decode the file, so no deck can play it. False when it is missing. */
+	/**
+	 *  The file is damaged, or of a kind that the app doesn't read, so a deck can't play the song, or
+	 *  not to its end. False when it is missing.
+	 */
 	unplayable: boolean,
+	/**  A song that is `unplayable` and still plays in part: a deck stops before its end. */
+	stopsEarly: boolean,
 };
 
 export type LibraryItem_Serialize = {
@@ -1163,8 +1168,13 @@ export type LibraryItem_Serialize = {
 	path: string,
 	/**  The last check of the file could not open it. */
 	missing: boolean,
-	/**  The analysis could not decode the file, so no deck can play it. False when it is missing. */
+	/**
+	 *  The file is damaged, or of a kind that the app doesn't read, so a deck can't play the song, or
+	 *  not to its end. False when it is missing.
+	 */
 	unplayable: boolean,
+	/**  A song that is `unplayable` and still plays in part: a deck stops before its end. */
+	stopsEarly: boolean,
 };
 
 /**  The songs that a folder came back without, as they left the merged folder since. */

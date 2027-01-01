@@ -13,7 +13,7 @@ use crate::hidden_tags::{FLAC_COMMENTS, FLAC_LAST_BLOCK, FLAC_PADDING, FLAC_PICT
 const MARKER: &[u8] = b"OggS";
 const HEADER_BYTES: usize = 27;
 const CHECKSUM: Range<usize> = 22..26;
-const MAX_PAGE_BYTES: usize = HEADER_BYTES + 255 + 255 * 255;
+pub(crate) const MAX_PAGE_BYTES: usize = HEADER_BYTES + 255 + 255 * 255;
 
 /// How much is read to find a page. Most of them are not much longer.
 const PART_BYTES: usize = 4 * 1024;
@@ -84,9 +84,7 @@ impl<'s> WithoutComments<'s> {
     /// Reads the rest of the page that the part starts with, and says how long the page is. `None`
     /// when it is damaged or cut off.
     fn read_page(&mut self) -> Option<usize> {
-        let content_at = HEADER_BYTES + usize::from(self.part.get(26).copied().unwrap_or(0));
-        let lengths = self.part.get(HEADER_BYTES..content_at)?;
-        let length = content_at + lengths.iter().copied().map(usize::from).sum::<usize>();
+        let length = page_length(&self.part)?;
         let _ = self.read_up_to(length);
         let page = self.part.get(..length)?;
         (page[CHECKSUM] == checksum(page)).then_some(length)
@@ -137,6 +135,24 @@ impl<'s> WithoutComments<'s> {
             self.part[CHECKSUM].copy_from_slice(&checksum);
         }
     }
+}
+
+/// How long the page is that `bytes` start with. `None` when they end in its header.
+fn page_length(bytes: &[u8]) -> Option<usize> {
+    let content_at = HEADER_BYTES + usize::from(*bytes.get(HEADER_BYTES - 1)?);
+    let lengths = bytes.get(HEADER_BYTES..content_at)?;
+    Some(content_at + lengths.iter().copied().map(usize::from).sum::<usize>())
+}
+
+/// Whether `bytes`, the last [`MAX_PAGE_BYTES`] of a file or all of it, end with a whole page.
+pub(crate) fn ends_with_a_page(bytes: &[u8]) -> bool {
+    let starts = bytes.windows(MARKER.len()).enumerate();
+    starts
+        .filter(|(_, marker)| *marker == MARKER)
+        .any(|(at, _)| {
+            let page = &bytes[at..];
+            page_length(page) == Some(page.len()) && page[CHECKSUM] == checksum(page)
+        })
 }
 
 /// Turns the block that a packet starts with into padding when it has comments or a picture, and

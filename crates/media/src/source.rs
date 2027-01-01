@@ -9,7 +9,7 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::{Hint, Probe};
-use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4};
+use symphonia::core::formats::well_known::{FORMAT_ID_ADTS, FORMAT_ID_ISOMP4, FORMAT_ID_OGG};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode as SymphoniaSeekMode, SeekTo, TrackType,
 };
@@ -74,6 +74,9 @@ pub(crate) struct Source {
     pub channels: Option<usize>,
     /// `None` when the file doesn't say it.
     pub duration: Option<Duration>,
+    /// What the file says that its packets last, in units of `time_base`. An MP4 always says it, also
+    /// when it has no `duration` because its clock doesn't run at the sample rate.
+    stated_length: Option<i64>,
     /// Where the audio ends, in frames, when the file says so. A reader that starts at a seek
     /// point doesn't know it, so the end is trimmed here.
     exact_end: Option<i64>,
@@ -163,6 +166,11 @@ pub(crate) struct Packet<'a> {
     pub samples: &'a [f32],
     pub channels: usize,
     pub timestamp: i64,
+    /// What the file says that the packet lasts, in seconds. Its samples can last shorter: the decoder
+    /// makes only half of those of an HE-AAC packet.
+    pub seconds: f64,
+    /// How long the packet is in the file.
+    pub bytes: usize,
     /// Where the packet starts in the file, and its first four bytes.
     pub location: Option<(u64, [u8; 4])>,
 }
@@ -252,7 +260,8 @@ impl Source {
             .filter(|_| guessed_mp3_length)
             .and_then(|frames| Timestamp::try_from(frames).ok());
         // Symphonia guesses the length of a raw AAC file from the size of some of its packets.
-        let is_raw_aac = format.format_info().format == FORMAT_ID_ADTS;
+        let format_id = format.format_info().format;
+        let is_raw_aac = format_id == FORMAT_ID_ADTS;
         let exact_frames = track
             .num_frames
             .filter(|_| !guessed_mp3_length && !is_raw_aac)
@@ -260,6 +269,13 @@ impl Source {
         let duration = exact_frames
             .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
         let exact_end = exact_frames.and_then(|frames| i64::try_from(frames).ok());
+        let is_guessed = is_raw_aac || guessed_mp3_length && format_id != FORMAT_ID_ISOMP4;
+        let stated_length = track
+            .duration
+            .filter(|_| !is_guessed)
+            .and_then(|length| i64::try_from(length.get()).ok())
+            .map(|length| length - audio_start)
+            .filter(|length| *length > 0);
         let track_id = track.id;
         let time_base = track
             .time_base
@@ -278,6 +294,7 @@ impl Source {
             sample_rate,
             channels,
             duration,
+            stated_length,
             exact_end,
             guessed_end,
             reading_past_guess: false,
@@ -287,6 +304,21 @@ impl Source {
             next_offset: None,
             decoded: Vec::new(),
         })
+    }
+
+    /// How long the file says that the song is, in seconds. `None` when it doesn't say it.
+    pub fn stated_seconds(&self) -> Option<f64> {
+        self.stated_length
+            .map(|length| self.seconds_at(Timestamp::new(length)))
+    }
+
+    pub fn is_ogg(&self) -> bool {
+        self.format.format_info().format == FORMAT_ID_OGG
+    }
+
+    /// The file itself, for a look at it once the song is decoded. It ends where the audio does.
+    pub fn into_stream(self) -> MediaSourceStream<'static> {
+        self.format.into_inner()
     }
 
     /// The length of what is played and the bytes of its packets, from here to the end of the file.
@@ -579,10 +611,13 @@ impl Source {
                         self.landed = Some(Duration::from_secs_f64(landed.max(0.0)));
                     }
                     let location = offset.zip(packet.data.first_chunk::<4>().copied());
+                    let length = Timestamp::try_from(packet.dur.get()).unwrap_or_default();
                     return Ok(Some(Packet {
                         samples: &self.decoded[skip * channels..],
                         channels,
                         timestamp: packet.pts.get(),
+                        seconds: self.seconds_at(length),
+                        bytes: packet.data.len(),
                         location,
                     }));
                 }

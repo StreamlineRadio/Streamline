@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use streamline_core::pool::{CancelToken, Lane};
 use streamline_core::priority::lower_to_lowest;
-use streamline_db::songs::{self, Song};
+use streamline_db::songs::{self, Damage, Song};
 use streamline_db::{Connection, Error, folder_entries};
 
-use crate::analyzer::{AnalyzeError, Analyzer, fails_until_the_file_changes};
+use crate::analyzer::{AnalyzeError, Analyzed, Analyzer, fails_until_the_file_changes};
 use crate::cache_sweep::{CacheSweep, Swept};
 use crate::song_reads::ReadLeftBehind;
 use crate::{Changed, Library};
@@ -259,27 +259,29 @@ impl Pass {
         true
     }
 
-    fn ended(&self, song: &Song, outcome: Result<Option<Duration>, AnalyzeError>) {
+    fn ended(&self, song: &Song, outcome: Result<Option<Analyzed>, AnalyzeError>) {
         let mut state = self.state();
         state.running.remove(&song.id);
         let changed = matches!(outcome, Err(AnalyzeError::Changed));
         // Not `is_unplayable`: a song can come back while its analysis runs, and the lists then show
         // its old mark.
-        let was_marked = song.is_marked_as_failed();
+        let old_damage = song.damage();
         match outcome {
-            Ok(length) => {
+            Ok(analyzed) => {
                 state.set_aside.remove(&song.path);
-                let shown = song.duration_sec.map(f64::round);
-                let has_other_length =
-                    length.is_some_and(|length| shown != Some(length.as_secs_f64().round()));
-                if has_other_length || was_marked {
+                let has_changed = analyzed.is_some_and(|analyzed| {
+                    let shown = song.duration_sec.map(f64::round);
+                    let damage = analyzed.stops_early.then_some(Damage::StopsEarly);
+                    shown != Some(analyzed.length.as_secs_f64().round()) || damage != old_damage
+                });
+                if has_changed {
                     state.changed_songs.push(song.id.clone());
                 }
             }
             Err(AnalyzeError::Cancelled) => {}
             // Logged where the song was marked.
             Err(AnalyzeError::Decode(reason)) if fails_until_the_file_changes(&reason) => {
-                if !was_marked {
+                if old_damage != Some(Damage::NothingPlays) {
                     state.changed_songs.push(song.id.clone());
                 }
             }
@@ -391,7 +393,7 @@ impl State {
 struct Job {
     pass: Arc<Pass>,
     song: Song,
-    outcome: Result<Option<Duration>, AnalyzeError>,
+    outcome: Result<Option<Analyzed>, AnalyzeError>,
 }
 
 impl Job {
@@ -1153,6 +1155,14 @@ mod tests {
         paths
     }
 
+    fn add_a_song_that_stops_early(test: &TestLibrary) -> String {
+        let path = test.copy_fixture("flac.flac", "a/cut-off.flac");
+        let file = fs::read(&path).unwrap();
+        fs::write(&path, &file[..file.len() / 2]).unwrap();
+        test.import(test.request(ALL_MEDIA, &["a"]));
+        path
+    }
+
     fn is_unplayable(test: &TestLibrary, path: &str) -> bool {
         test.song(path).unwrap().is_unplayable()
     }
@@ -1268,6 +1278,56 @@ mod tests {
         wait_until_analysed(&test, &paths);
         assert!(!is_unplayable(&test, &paths[0]));
         wait_until(|| revision(&test) > before, "the lists were not told");
+    }
+
+    #[test]
+    fn the_lists_hear_of_a_song_that_stops_early_also_when_it_was_marked_as_one_that_cannot_play() {
+        for was_marked in [false, true] {
+            let test = TestLibrary::new();
+            let path = add_a_song_that_stops_early(&test);
+            if was_marked {
+                mark_in_another_version(&test);
+            }
+            let before = revision(&test);
+
+            let _pass = started(&test);
+
+            wait_until(
+                || test.song(&path).unwrap().stops_early(),
+                "it was not marked",
+            );
+            wait_until(|| revision(&test) > before, "the lists were not told");
+        }
+    }
+
+    #[test]
+    fn a_song_that_still_stops_early_after_an_update_leaves_the_lists_as_they_are() {
+        let test = TestLibrary::new();
+        let path = add_a_song_that_stops_early(&test);
+        let song = || test.song(&path).unwrap();
+        let pass = started(&test);
+        wait_until(|| song().stops_early(), "it was not marked");
+        let is_told = || {
+            let state = pass.pass.state();
+            state.running.is_empty() && state.changed_songs.is_empty()
+        };
+        wait_until(is_told, "the lists were not told");
+        drop(pass);
+        test.write(|conn| {
+            conn.execute("UPDATE songs SET analysis_failed_version = '0.0.0'", [])?;
+            Ok(())
+        });
+        let before = revision(&test);
+
+        let _pass = started(&test);
+
+        wait_until(
+            || !song().needs_analysis(),
+            "this version did not look at it",
+        );
+        thread::sleep(A_WHILE);
+        assert!(song().stops_early());
+        assert_eq!(revision(&test), before);
     }
 
     #[test]

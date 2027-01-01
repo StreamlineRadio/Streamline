@@ -253,8 +253,11 @@ pub struct LibraryItem {
     path: String,
     /// The last check of the file could not open it.
     missing: bool,
-    /// The analysis could not decode the file, so no deck can play it. False when it is missing.
+    /// The file is damaged, or of a kind that the app doesn't read, so a deck can't play the song, or
+    /// not to its end. False when it is missing.
     unplayable: bool,
+    /// A song that is `unplayable` and still plays in part: a deck stops before its end.
+    stops_early: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
@@ -1166,6 +1169,7 @@ impl From<Item> for LibraryItem {
             entry_id: LibraryId(item.entry_id),
             title: title_of(&song),
             unplayable: song.is_unplayable(),
+            stops_early: song.stops_early(),
             song_id: song.id,
             artist: song.artist,
             album: song.album,
@@ -1363,7 +1367,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -1372,6 +1376,7 @@ mod tests {
     use streamline_core::store::Store;
     use streamline_db::Writer;
     use streamline_db::folders::ALL_MEDIA;
+    use streamline_db::songs::SongAnalysis;
     use streamline_db::{pending_imports, songs};
     use streamline_library::ReadGate;
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -1383,6 +1388,17 @@ mod tests {
     use super::*;
     use crate::decks::tests::Rig as DecksRig;
     use crate::ipc::WEBVIEW_ORIGIN;
+
+    /// Of a song whose file is damaged and stops before its end.
+    pub(crate) const OF_A_PART: SongAnalysis = SongAnalysis {
+        duration_sec: Some(180.0),
+        loudness_lufs: None,
+        true_peak_dbtp: None,
+        cue_in_ms: 0,
+        cue_out_ms: 90_000,
+        has_cover_art: false,
+        stops_early: true,
+    };
 
     struct TestApp {
         window: WebviewWindow<MockRuntime>,
@@ -3136,26 +3152,32 @@ mod tests {
     #[test]
     fn an_item_shows_that_its_file_cannot_be_played_until_it_is_missing() {
         let app = TestApp::new();
-        let all = library_of(&app, &["damaged", "new"]);
-        let song_id = song_id_of(&all, "damaged").as_str().unwrap().to_owned();
+        let all = library_of(&app, &["damaged", "cut off", "new"]);
+        let [damaged, cut_off] = ["damaged", "cut off"]
+            .map(|title| song_id_of(&all, title).as_str().unwrap().to_owned());
         let mark = |missing: bool| {
-            let song_id = song_id.clone();
+            let (damaged, cut_off) = (damaged.clone(), cut_off.clone());
             let written = app.writer.write(move |conn| {
-                songs::set_analysis_failed(conn, &song_id)?;
-                songs::set_missing(conn, &song_id, missing).map(drop)
+                songs::set_analysis_failed(conn, &damaged)?;
+                songs::set_analysis(conn, &cut_off, &OF_A_PART, 1)?;
+                songs::set_missing(conn, &damaged, missing)?;
+                songs::set_missing(conn, &cut_off, missing).map(drop)
             });
             written.unwrap().blocking_recv().unwrap().unwrap();
             let page = app.page("", 0);
-            let marks = |title: &str| {
+            ["damaged", "cut off", "new"].map(|title| {
                 let item = item_of(&page, title);
-                (item["missing"].clone(), item["unplayable"].clone())
-            };
-            [marks("damaged"), marks("new")]
+                ["missing", "unplayable", "stopsEarly"].map(|mark| item[mark].as_bool().unwrap())
+            })
         };
 
-        let plays = (json!(false), json!(false));
-        assert_eq!(mark(false), [(json!(false), json!(true)), plays.clone()]);
-        assert_eq!(mark(true), [(json!(true), json!(false)), plays]);
+        let plays = [false; 3];
+        assert_eq!(
+            mark(false),
+            [[false, true, false], [false, true, true], plays]
+        );
+        let is_missing = [true, false, false];
+        assert_eq!(mark(true), [is_missing, is_missing, plays]);
     }
 
     /// Whether each item of the page has a file that the last check could open, by title.

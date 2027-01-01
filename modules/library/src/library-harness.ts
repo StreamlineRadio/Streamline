@@ -40,6 +40,7 @@ export const item = (index: number, extra: Partial<LibraryItem> = {}): LibraryIt
 	path: `/music/${index}.mp3`,
 	missing: false,
 	unplayable: false,
+	stopsEarly: false,
 	...extra
 });
 

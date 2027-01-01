@@ -452,6 +452,7 @@ const CHANGES: [(&str, Change); 11] = [
             cue_in_ms: 0,
             cue_out_ms: 1_000,
             has_cover_art: true,
+            stops_early: false,
         };
         songs::set_missing(conn, &song.id, !song.missing).unwrap()
             && songs::set_analysis(conn, &song.id, &analysis, 5).unwrap()

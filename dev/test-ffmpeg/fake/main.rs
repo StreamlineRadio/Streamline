@@ -8,6 +8,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::process;
 use std::thread;
 use std::time::Duration;
@@ -78,7 +79,10 @@ fn write_start() -> usize {
         // The number is taken as long as this file is there, and it stays.
         match File::create_new(format!("start-{start}.new")) {
             Ok(mut file) => {
-                writeln!(file, "{}", process::id()).unwrap();
+                let running = File::create(format!("start-{start}.running")).unwrap();
+                running.try_lock().unwrap();
+                // So the system lets go of the lock when the process ends, and not before.
+                mem::forget(running);
                 writeln!(file, "{}", env::current_dir().unwrap().display()).unwrap();
                 writeln!(file, "{}", open_files().join(" ")).unwrap();
                 let names: Vec<String> = env::vars().map(|(name, _)| name).collect();

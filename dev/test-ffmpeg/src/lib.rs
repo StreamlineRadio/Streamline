@@ -7,9 +7,8 @@
 
 use std::env;
 use std::env::consts::EXE_SUFFIX;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tempfile::TempDir;
 
@@ -44,7 +43,8 @@ pub struct Fake {
 /// What a [`Fake`] was started with.
 #[derive(Debug)]
 pub struct Start {
-    pub process_id: u32,
+    /// The program holds a lock on it for as long as it runs.
+    running: PathBuf,
     pub working_folder: PathBuf,
     /// Besides its three pipes. Only known on Linux.
     pub open_files: Vec<String>,
@@ -87,18 +87,20 @@ impl Fake {
     pub fn starts(&self) -> Vec<Start> {
         (0..)
             .map_while(|start| {
-                fs::read_to_string(self.folder.path().join(format!("start-{start}"))).ok()
+                let file = self.folder.path().join(format!("start-{start}"));
+                let text = fs::read_to_string(&file).ok()?;
+                Some((file.with_extension("running"), text))
             })
-            .map(|text| {
+            .map(|(running, text)| {
                 let lines: Vec<&str> = text.lines().collect();
                 let words =
                     |line: usize| lines[line].split_whitespace().map(str::to_owned).collect();
                 Start {
-                    process_id: lines[0].parse().unwrap(),
-                    working_folder: lines[1].into(),
-                    open_files: words(2),
-                    environment: words(3),
-                    arguments: lines[4].to_owned(),
+                    running,
+                    working_folder: lines[0].into(),
+                    open_files: words(1),
+                    environment: words(2),
+                    arguments: lines[3].to_owned(),
                 }
             })
             .collect()
@@ -106,25 +108,12 @@ impl Fake {
 }
 
 impl Start {
+    /// Doesn't ask for its process id, which another process can have soon after it ended.
     pub fn is_running(&self) -> bool {
-        let process_id = self.process_id.to_string();
-        let mut list = if cfg!(windows) {
-            let mut list = Command::new("tasklist");
-            list.args(["/NH", "/FO", "CSV", "/FI"]);
-            list.arg(format!("PID eq {process_id}"));
-            list
-        } else {
-            let mut list = Command::new("ps");
-            list.args(["-o", "pid=,stat=", "-p", &process_id]);
-            list
-        };
-        let list = list.output().unwrap();
-        let text = String::from_utf8_lossy(&list.stdout);
-        if cfg!(windows) {
-            text.contains(&format!("\"{process_id}\""))
-        } else {
-            // One that ended stays in the list until its parent asks how.
-            !text.trim().is_empty() && !text.contains('Z')
+        match File::open(&self.running).unwrap().try_lock_shared() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(err)) => panic!("{err}"),
         }
     }
 }

@@ -293,7 +293,7 @@ mod tests {
     };
 
     /// The most that closing the app gives the encoders.
-    const QUIT_WAIT: Duration = Duration::from_secs(3);
+    const QUIT_WAIT: Duration = streamline_core::lifecycle::ShutdownStage::Encoders.timeout();
 
     fn recording(folder: &Path, format: RecordingFormat) -> RecordingConfig {
         RecordingConfig {
@@ -522,14 +522,14 @@ mod tests {
         let ffmpeg = Fake::new(&["never-ends"]);
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
         let folder = tempfile::tempdir().unwrap();
-        for number in 0..4 {
+        for number in 0..5 {
             let config = RecordingConfig {
                 encoder_id: format!("recording-{number}"),
                 ..recording(folder.path(), RecordingFormat::Aac)
             };
             start_on(&host, TestDisk::TakesAll, config).unwrap();
         }
-        wait_until("all of them", || ffmpeg.starts().len() == 4);
+        wait_until("all of them", || ffmpeg.starts().len() == 5);
 
         let quitting = Instant::now();
         host.encoders.stop_all();

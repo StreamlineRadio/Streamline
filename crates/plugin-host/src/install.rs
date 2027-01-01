@@ -481,9 +481,11 @@ mod tests {
             streamline_db::open(&self.folder.path().join("streamline.db")).unwrap()
         }
 
+        /// Compiling has the lowest priority, so on a busy computer it can take up to its limit.
         fn can_run(&self, id: &str) -> Result<(), StopReason> {
+            let limit = crate::CompileLimits::default().time + WAIT;
             self.tasks
-                .block_on(async { timeout(WAIT, self.lifecycle.can_run(id)).await })
+                .block_on(async { timeout(limit, self.lifecycle.can_run(id)).await })
                 .expect("it is not known whether it can run")
         }
     }
@@ -775,6 +777,9 @@ mod tests {
         for is_recorded in [false, true] {
             let rig = Rig::new();
             rig.install(logger()).unwrap();
+            // A crash also ends the thread that reads the package. Here it would go on, and could unpack
+            // this version again after the clean-up.
+            rig.can_run(LOGGER).unwrap();
             let plugins = rig.folder.path().join("plugins");
             let old = rig.rows()[0].clone();
             let package = read(&newer);

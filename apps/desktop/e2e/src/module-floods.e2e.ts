@@ -545,15 +545,16 @@ describe(
 
 		after(() => rig?.app.stop());
 
-		it('is stopped with its web process, and the page of the app comes back', async () => {
+		// Mostly in a new web process. But a page that gets a turn between two loops closes the frame
+		// of the module itself, and then the app has nothing to end.
+		it('is stopped, and the page of the app comes back', async () => {
 			const places = await rig.places();
-			await rig.markThePage();
 
 			await rig.openedLongAgo();
 			await rig.flood(FLOODING_WINDOW, 'a loop after every cut');
 			await rig.stops('flooding-1', 'suspected');
 
-			assert.match(await comesBack(rig, FLOODING_WINDOW), SUSPECTED);
+			assert.match(await rig.messageIn(FLOODING_WINDOW), SUSPECTED);
 			assert.deepEqual(await rig.places(), places);
 			await rig.assertThatTheDeckPlaysOn();
 			await rig.loadAgain(FLOODING_WINDOW);

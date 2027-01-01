@@ -275,7 +275,7 @@ mod tests {
 
     use crate::compile_process::CompileLimits;
     use crate::compile_process::test_hooks::compile_program;
-    use crate::compile_process::tests::{running, runs, slow_and_marked, wait_until};
+    use crate::compile_process::tests::{NEVER_READY, running, runs, slow_and_marked, wait_until};
     use crate::greedy_logic;
     use crate::runtime::engine;
 
@@ -334,9 +334,11 @@ mod tests {
             self.load(app, "com.mallory.slow", &slow, Attempt::default())
         }
 
+        /// Compiling has the lowest priority, so on a busy computer it can take up to its limit.
         fn wait<T>(&self, work: impl Future<Output = T>) -> T {
+            let limit = CompileLimits::default().time + WAIT;
             self.tasks
-                .block_on(async { timeout(WAIT, work).await })
+                .block_on(async { timeout(limit, work).await })
                 .expect("it takes too long")
         }
     }
@@ -392,24 +394,19 @@ mod tests {
     #[test]
     fn a_module_with_kept_code_waits_for_no_other_to_compile() {
         let test = Test::new();
-        let first_start = test.start(compile_program());
-        let attempt = Attempt::default();
-        let load = test.load(&first_start, "com.alice.jingles", WASM, attempt);
-        test.wait(load).unwrap().unwrap();
-        let app = test.start(slow_and_marked("--holds-up"));
+        let jingles = "com.alice.jingles".parse().unwrap();
+        let key = CodeKey::new(&engine(), WASM, CompileLimits::default());
+        let code = Saved::Code(engine().precompile_component(WASM).unwrap());
+        test.cache().save(&jingles, &key, &code).unwrap();
+        let app = test.start(slow_and_marked(NEVER_READY));
         let line = Line::default();
 
-        let _slow = test.load(
-            &app,
-            "com.mallory.slow",
-            &greedy_logic::slow(),
-            at(line.place(1)),
-        );
-        wait_until("it never started", || runs("--holds-up"));
+        let other = test.load(&app, "com.mallory.slow", b"", at(line.place(1)));
+        wait_until("it never started", || runs(NEVER_READY));
         let load = test.load(&app, "com.alice.jingles", WASM, at(line.place(2)));
 
         test.wait(load).unwrap().unwrap();
-        assert!(runs("--holds-up"), "it was over already");
+        assert!(!other.is_finished(), "it was over already");
     }
 
     #[test]

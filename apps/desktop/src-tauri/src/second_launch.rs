@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn an_app_that_is_asked_to_stop_gets_time_for_every_stage_of_the_shutdown() {
-        assert_eq!(stops_within(), Duration::from_secs(22) + EXIT_TAKES);
+        assert_eq!(stops_within(), Duration::from_secs(23) + EXIT_TAKES);
     }
 
     #[cfg(target_os = "linux")]

@@ -15,7 +15,7 @@ import { PAGE_SIZE, type ItemPages } from './item-pages.svelte';
 import type { KeyMoves } from './key-moves';
 import { m } from './paraglide/messages.js';
 import type { Questions } from './questions.svelte';
-import type { RowDragHandlers } from './reorder-drag';
+import type { DragKeys, RowDragHandlers } from './reorder-drag';
 import type { Selection } from './selection.svelte';
 import {
 	addSongDropTarget,
@@ -28,6 +28,7 @@ import {
 	type DragOver,
 	type Dropped,
 	type LibraryHost,
+	type LibraryItem,
 	type OutgoingSongs,
 	type Position
 } from './types';
@@ -59,6 +60,12 @@ interface SongsDragged {
 	isFromSearch: boolean;
 }
 
+/** A drag that waits for the songs of its Shift range, with what the pointer did meanwhile. */
+interface AwaitedDrag {
+	moved?: [Position, DragKeys];
+	dropped?: [Position, DragKeys];
+}
+
 /** What the drags use of the Library. */
 interface DragsContext {
 	readonly host: LibraryHost;
@@ -83,6 +90,12 @@ interface DragsContext {
 	questions: Pick<Questions, 'add'>;
 	folderActions: Pick<FolderActions, 'moveFolder'>;
 	keyMoves: Pick<KeyMoves, 'dropWaitingKeyMoves'>;
+	/** Selects what a click on the row selects with these keys. False when it could not. */
+	select(
+		index: number,
+		item: LibraryItem,
+		keys: { range: boolean; additive: boolean }
+	): Promise<boolean>;
 	transfer(
 		fromFolderId: string,
 		entryIds: number[],
@@ -120,6 +133,9 @@ export function createDrags(library: DragsContext) {
 	let folderDragging = $state<{ folderId: string; at: Position }>();
 	/** The click that ends a drag is not a click on a row. */
 	let ignoreClick = false;
+	/** The song that was pressed with Shift, Ctrl or Cmd to drag it. Its row takes no drop. */
+	let heldEntryId: number | undefined;
+	let awaited: AwaitedDrag | undefined;
 
 	/** Where the files from the file manager or the songs of a list are dragged now, if they are. */
 	const pointer = $derived(
@@ -305,6 +321,11 @@ export function createDrags(library: DragsContext) {
 		folderDragging = undefined;
 		hoveredWindow?.hover(null, '');
 		hoveredWindow = undefined;
+		skipClick();
+	}
+
+	/** Takes the click that comes right now for the end of a drag. */
+	function skipClick() {
 		ignoreClick = true;
 		setTimeout(() => (ignoreClick = false), 0);
 	}
@@ -335,25 +356,64 @@ export function createDrags(library: DragsContext) {
 		}
 	}
 
+	/** The row of the list at `y`, which can also be below the last song. */
+	const rowAt = (list: HTMLElement, y: number) =>
+		Math.floor((y - list.getBoundingClientRect().top + list.scrollTop) / library.rowHeight);
+
+	/** Takes hold of the selected songs. */
+	function take(at: Position) {
+		const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
+		dragging = { at, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
+		outgoing = library.host.dragSongs(fromFolderId, entryIds);
+	}
+
+	/** Takes hold once the range is selected, which the host may have to say first. */
+	function takeAfter(selected: Promise<boolean>, origin: Position) {
+		const drag: AwaitedDrag = {};
+		awaited = drag;
+		void selected.then((isSelected) => {
+			if (awaited !== drag) return;
+			awaited = undefined;
+			if (!isSelected) return;
+			take(origin);
+			if (drag.moved) rowDrag.move(...drag.moved);
+			if (drag.dropped) rowDrag.drop(...drag.dropped);
+		});
+	}
+
+	/** Where songs let go at `at` land. After a press with Shift, Ctrl or Cmd its row takes none. */
+	function dropSpot(at: Position, fromFolderId: string) {
+		const spot = targetAt(at, fromFolderId);
+		const isOnHeldRow =
+			heldEntryId !== undefined &&
+			spot?.kind === 'line' &&
+			pages.itemAt(rowAt(library.listElement!, at.y))?.entryId === heldEntryId;
+		return isOnHeldRow ? null : spot;
+	}
+
 	const rowDrag: RowDragHandlers = {
-		begin(origin) {
+		begin(origin, press) {
 			if (!library.listElement) return false;
-			const index = Math.floor(
-				(origin.y -
-					library.listElement.getBoundingClientRect().top +
-					library.listElement.scrollTop) /
-					library.rowHeight
-			);
+			const index = rowAt(library.listElement, origin.y);
 			const item = pages.itemAt(index);
 			if (!item) return false;
+			// A drag that still waited for its range is over.
+			awaited = undefined;
+			heldEntryId = press.shift || press.additive ? item.entryId : undefined;
+			if (press.shift && selection.anchor !== null) {
+				takeAfter(library.select(index, item, { range: true, additive: press.additive }), origin);
+				return true;
+			}
 			library.lastSongId = item.entryId;
-			if (!selection.has(item.entryId)) selection.only(item.entryId);
-			const [entryIds, fromFolderId] = [selection.ids, library.shownFolderId];
-			dragging = { at: origin, entryIds, fromFolderId, isFromSearch: library.hasSearchText };
-			outgoing = library.host.dragSongs(fromFolderId, entryIds);
+			if (!selection.has(item.entryId)) {
+				if (press.additive) selection.toggle(item.entryId);
+				else selection.only(item.entryId);
+			}
+			take(origin);
 			return true;
 		},
 		move(at, { shift, add }) {
+			if (awaited) awaited.moved = [at, { shift, add }];
 			if (!dragging) return;
 			outgoing?.move({ ...at, shift, copy: add });
 			const { fromFolderId, isFromSearch } = dragging;
@@ -365,11 +425,17 @@ export function createDrags(library: DragsContext) {
 			other?.hover(at, fromFolderId);
 		},
 		drop(at, { shift, add }) {
+			if (awaited) {
+				awaited.dropped = [at, { shift, add }];
+				// The click that follows is not meant for a row, also when the songs are not here yet.
+				endDrag();
+				return;
+			}
 			if (!dragging) return;
 			const { fromFolderId, entryIds, isFromSearch } = dragging;
 			const landing = hoveredWindow
 				? hoveredWindow.hover(at, fromFolderId)
-				: landingOf(targetAt(at, fromFolderId));
+				: landingOf(dropSpot(at, fromFolderId));
 			outgoing?.drop({ ...at, shift, copy: add }).catch((err) => {
 				console.warn('cannot drop the songs', err);
 				say([failure(m.library_drag_failed())]);
@@ -377,7 +443,16 @@ export function createDrags(library: DragsContext) {
 			endDrag();
 			if (landing && !isFromSearch) dropSongs(fromFolderId, entryIds, landing, add);
 		},
-		cancel: endDrag
+		cancel() {
+			awaited = undefined;
+			endDrag();
+		},
+		escaped() {
+			// The click of the release would take the song that Ctrl added out of the selection again.
+			if (heldEntryId !== undefined) {
+				window.addEventListener('pointerup', skipClick, { capture: true, once: true });
+			}
+		}
 	};
 
 	const folderDrag: RowDragHandlers = {

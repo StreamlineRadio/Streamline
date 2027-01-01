@@ -13,7 +13,7 @@ vi.mock('interactjs', () => ({ default: interact }));
 const NO_KEYS = { shiftKey: false, ctrlKey: false, altKey: false };
 const NOTHING_HELD = { shift: false, add: false };
 
-type Mocks = { [Name in keyof RowDragHandlers]: Mock<RowDragHandlers[Name]> };
+type Mocks = { [Name in keyof RowDragHandlers]-?: Mock<NonNullable<RowDragHandlers[Name]>> };
 
 function attach(overrides: Partial<Mocks> = {}, allowFrom?: string) {
 	const handlers: Mocks = {
@@ -21,6 +21,7 @@ function attach(overrides: Partial<Mocks> = {}, allowFrom?: string) {
 		move: vi.fn(),
 		drop: vi.fn(),
 		cancel: vi.fn(),
+		escaped: vi.fn(),
 		...overrides
 	};
 	const element = document.createElement('div');
@@ -65,12 +66,33 @@ describe('dragRows', () => {
 		expect(handlers.move).not.toHaveBeenCalled();
 		move(100, 100 + DRAG_THRESHOLD);
 
-		expect(handlers.begin).toHaveBeenCalledExactlyOnceWith({ x: 100, y: 100 });
+		expect(handlers.begin).toHaveBeenCalledExactlyOnceWith(
+			{ x: 100, y: 100 },
+			{ shift: false, additive: false }
+		);
 		expect(handlers.move).toHaveBeenCalledExactlyOnceWith(
 			{ x: 100, y: 100 + DRAG_THRESHOLD },
 			NOTHING_HELD
 		);
 	});
+
+	it.each([
+		['nothing', {}, { shift: false, additive: false }],
+		['Shift', { shiftKey: true }, { shift: true, additive: false }],
+		['Ctrl', { ctrlKey: true }, { shift: false, additive: true }],
+		['Cmd', { metaKey: true }, { shift: false, additive: true }]
+	])(
+		'says that %s was held when the pointer went down, not what is held since',
+		(_name, held, press) => {
+			const { element, handlers, start, move } = attach();
+			element.dispatchEvent(new PointerEvent('pointerdown', held));
+			start(10, 10);
+
+			move(10, 40, { ctrlKey: true, shiftKey: true });
+
+			expect(handlers.begin).toHaveBeenCalledExactlyOnceWith({ x: 10, y: 10 }, press);
+		}
+	);
 
 	it('follows the pointer from then on, and tells where it is let go', () => {
 		const { handlers, start, move, end } = attach();
@@ -168,6 +190,7 @@ describe('dragRows', () => {
 
 		expect(interaction.stop).toHaveBeenCalledOnce();
 		expect(handlers.cancel).toHaveBeenCalledOnce();
+		expect(handlers.escaped).toHaveBeenCalledOnce();
 		expect(handlers.drop).not.toHaveBeenCalled();
 	});
 
@@ -193,7 +216,7 @@ describe('dragRows', () => {
 		move(20, 60);
 
 		expect(handlers.begin).toHaveBeenCalledTimes(2);
-		expect(handlers.begin).toHaveBeenLastCalledWith({ x: 20, y: 20 });
+		expect(handlers.begin).toHaveBeenLastCalledWith({ x: 20, y: 20 }, expect.anything());
 	});
 
 	it('cancels the drag when the element goes, and stops listening', () => {

@@ -393,6 +393,7 @@
 		questions,
 		folderActions,
 		keyMoves,
+		select,
 		transfer,
 		moveSelected,
 		say
@@ -645,25 +646,26 @@
 		}
 	}
 
+	/** False when a range could not be asked for, or came after the user did something else. */
 	async function select(
 		index: number,
 		item: LibraryItem,
 		{ range, additive }: { range: boolean; additive: boolean }
-	) {
+	): Promise<boolean> {
 		const previousSongId = lastSongId;
 		lastSongId = item.entryId;
 		if (range && selection.anchor !== null) {
 			const change = selection.expectChange();
 			const input = inputCount;
 			const found = await rangeTo(index, item, previousSongId);
-			if (found && selection.version === change && input === inputCount) {
-				selection.range(found.entryIds, additive, found.anchorId);
-			}
+			if (!found || selection.version !== change || input !== inputCount) return false;
+			selection.range(found.entryIds, additive, found.anchorId);
 		} else if (additive) {
 			selection.toggle(item.entryId);
 		} else {
 			selection.only(item.entryId);
 		}
+		return true;
 	}
 
 	/**
@@ -1012,7 +1014,8 @@
 	}
 
 	function noteInput() {
-		inputCount++;
+		// The click that ends a drag is no new input: a Shift range the drag waits for still counts.
+		if (!drags.ignoreClick) inputCount++;
 	}
 </script>
 

@@ -16,17 +16,25 @@ const keysOf = (event: { shiftKey: boolean; ctrlKey: boolean; altKey: boolean })
 	add: event.ctrlKey || event.altKey
 });
 
+/** What was held when the pointer went down. `additive` is Ctrl, or Cmd on a Mac, as for a click on a row. */
+export interface PressKeys {
+	shift: boolean;
+	additive: boolean;
+}
+
 export interface RowDragHandlers {
 	/**
-	 * The pointer went `DRAG_THRESHOLD` pixels from `origin`, where it went down. Returns false
-	 * when the row there can't be dragged.
+	 * The pointer went `DRAG_THRESHOLD` pixels from `origin`, where it went down with the keys of
+	 * `press`. Returns false when the row there can't be dragged.
 	 */
-	begin(origin: Position): boolean;
+	begin(origin: Position, press: PressKeys): boolean;
 	move(at: Position, keys: DragKeys): void;
 	/** The pointer was let go at `at`. */
 	drop(at: Position, keys: DragKeys): void;
 	/** The user pressed Escape, the pointer got lost or the rows went away. */
 	cancel(): void;
+	/** Comes after `cancel` when it was Escape, with which the button is still down. */
+	escaped?(): void;
 }
 
 /**
@@ -40,6 +48,8 @@ export function dragRows(
 ): Attachment<HTMLElement> {
 	return (element) => {
 		let origin: Position | undefined;
+		/** interact.js only tells what is held while the pointer moves. */
+		let press: PressKeys = { shift: false, additive: false };
 		let dragging = false;
 		let stopInteraction: (() => void) | undefined;
 
@@ -57,10 +67,16 @@ export function dragRows(
 			handlers.cancel();
 		}
 
+		function notePress({ shiftKey, ctrlKey, metaKey }: PointerEvent) {
+			press = { shift: shiftKey, additive: ctrlKey || metaKey };
+		}
+		element.addEventListener('pointerdown', notePress, true);
+
 		function cancelOnEscape(event: KeyboardEvent) {
 			if (event.key !== 'Escape' || !dragging) return;
 			event.stopPropagation();
 			cancel();
+			handlers.escaped?.();
 		}
 
 		const interactable = interact(element)
@@ -78,7 +94,7 @@ export function dragRows(
 						const at = { x: event.client.x, y: event.client.y };
 						if (!dragging) {
 							if (Math.hypot(at.x - origin.x, at.y - origin.y) < DRAG_THRESHOLD) return;
-							if (!handlers.begin(origin)) {
+							if (!handlers.begin(origin, press)) {
 								event.interaction.stop();
 								finish();
 								return;
@@ -102,6 +118,7 @@ export function dragRows(
 		return () => {
 			if (dragging) cancel();
 			finish();
+			element.removeEventListener('pointerdown', notePress, true);
 			interactable.unset();
 		};
 	};

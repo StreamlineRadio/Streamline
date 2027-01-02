@@ -18,8 +18,8 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::support::{
-    SILENT_AAC_FRAME, SilentAac, Stream, mp3_codec, one_title, shoutcast_config, title,
-    word_of_this_run,
+    ONE_SECOND, Stream, aac_codec, assert_is_the_tone, mp3_codec, one_title, shoutcast_config,
+    stream_of_this_run, title, word_of_this_run,
 };
 
 /// The stream that `dev/shoutcast.conf` limits to 64 kbps.
@@ -109,22 +109,23 @@ async fn listeners_hear_mp3_and_see_the_station() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
+    let stream_id = stream_of_this_run(101);
     let shoutcast_config = ShoutcastConfig {
         stream_name: Some("Café Radio".to_owned()),
         genre: Some("Jazz".to_owned()),
         url: Some("https://radio.example/".to_owned()),
-        ..source_config(&shoutcast, Some(101))
+        ..source_config(&shoutcast, Some(stream_id))
     };
 
     let title = format!("Someone - {}", word_of_this_run());
     let stream = Stream::start(shoutcast_config, mp3_codec(), one_title(&title));
 
     stream.until(StreamState::Live, 1).await;
-    wait_for_stat(&shoutcast, 101, "SONGTITLE", &title).await;
-    wait_for_stat(&shoutcast, 101, "SAMPLERATE", "48000").await;
-    let (head, audio) = listen(&shoutcast, 101, 8_000).await;
+    wait_for_stat(&shoutcast, stream_id, "SONGTITLE", &title).await;
+    wait_for_stat(&shoutcast, stream_id, "SAMPLERATE", "48000").await;
+    let (head, audio) = listen(&shoutcast, stream_id, ONE_SECOND).await;
     assert!(head.contains("content-type:audio/mpeg"), "{head}");
-    assert!(audio.iter().any(|byte| *byte != 0));
+    assert_is_the_tone(&audio, "mp3");
     for (name, expected) in [
         ("SERVERTITLE", "Café Radio"),
         ("SERVERGENRE", "Jazz"),
@@ -132,7 +133,7 @@ async fn listeners_hear_mp3_and_see_the_station() {
         ("BITRATE", "128"),
         ("CONTENT", "audio/mpeg"),
     ] {
-        assert_eq!(stat(&shoutcast, 101, name).await, expected, "{name}");
+        assert_eq!(stat(&shoutcast, stream_id, name).await, expected, "{name}");
     }
     assert_eq!(
         stream.states(),
@@ -145,19 +146,23 @@ async fn listeners_hear_aac() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
+    let Some(codec) = aac_codec() else {
+        return;
+    };
+    let stream_id = stream_of_this_run(102);
     let shoutcast_config = ShoutcastConfig {
         format: ShoutcastFormat::Aac,
-        ..source_config(&shoutcast, Some(102))
+        ..source_config(&shoutcast, Some(stream_id))
     };
 
     let title = format!("Someone - {}", word_of_this_run());
-    let _stream = Stream::start(shoutcast_config, SilentAac::default(), one_title(&title));
+    let _stream = Stream::start(shoutcast_config, codec, one_title(&title));
 
-    wait_for_stat(&shoutcast, 102, "SONGTITLE", &title).await;
-    wait_for_stat(&shoutcast, 102, "SAMPLERATE", "44100").await;
-    let (head, audio) = listen(&shoutcast, 102, 8_000).await;
+    wait_for_stat(&shoutcast, stream_id, "SONGTITLE", &title).await;
+    wait_for_stat(&shoutcast, stream_id, "SAMPLERATE", "48000").await;
+    let (head, audio) = listen(&shoutcast, stream_id, ONE_SECOND).await;
     assert!(head.contains("content-type:audio/aacp"), "{head}");
-    assert_eq!(audio[..SILENT_AAC_FRAME.len()], SILENT_AAC_FRAME);
+    assert_is_the_tone(&audio, "aac");
 }
 
 /// A Shoutcast 1 server has no stream numbers. Without one, version 2 puts the source on stream 1.

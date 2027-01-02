@@ -3,6 +3,8 @@
 mod aac;
 #[path = "../certificates/mod.rs"]
 mod certificates;
+#[path = "../deck/mod.rs"]
+mod deck;
 mod fake_server;
 mod local_icecast;
 mod metadata;

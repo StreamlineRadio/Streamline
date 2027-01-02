@@ -19,7 +19,8 @@ use crate::local_shoutcast::{
     SKIPPED_TITLES, listen, request, source_config, stat, the_server_shows, wait_for_stat,
 };
 use crate::support::{
-    SILENT_AAC_FRAME, SilentAac, Stream, eventually, mp3_codec, one_title, word_of_this_run,
+    ONE_SECOND, Stream, aac_codec, assert_is_the_tone, eventually, mp3_codec, one_title,
+    stream_of_this_run, word_of_this_run,
 };
 use crate::ultravox_server::{Frame, MP3, TITLE, frames_in};
 
@@ -105,11 +106,12 @@ async fn listeners_hear_mp3_and_see_the_station_and_the_title() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
+    let stream_id = stream_of_this_run(121);
     let shoutcast_config = ShoutcastConfig {
         stream_name: Some("Café Radio".to_owned()),
         genre: Some("Jazz".to_owned()),
         url: Some("https://radio.example/".to_owned()),
-        ..source_config(&shoutcast, Some(121))
+        ..source_config(&shoutcast, Some(stream_id))
     };
     let word = word_of_this_run();
     let title = format!("\"100%\" Café 🎵 {word}");
@@ -118,10 +120,10 @@ async fn listeners_hear_mp3_and_see_the_station_and_the_title() {
     let stream = Stream::start_ultravox(shoutcast_config, mp3_codec(), receiver);
 
     stream.until(StreamState::Live, 1).await;
-    wait_for_stat(&shoutcast, 121, "SAMPLERATE", "48000").await;
-    let (head, audio) = listen(&shoutcast, 121, 8_000).await;
+    wait_for_stat(&shoutcast, stream_id, "SAMPLERATE", "48000").await;
+    let (head, audio) = listen(&shoutcast, stream_id, ONE_SECOND).await;
     assert!(head.contains("content-type:audio/mpeg"), "{head}");
-    assert!(audio.iter().any(|byte| *byte != 0));
+    assert_is_the_tone(&audio, "mp3");
     for (name, expected) in [
         ("SERVERTITLE", "Café Radio"),
         ("SERVERGENRE", "Jazz"),
@@ -133,7 +135,7 @@ async fn listeners_hear_mp3_and_see_the_station_and_the_title() {
             &format!("Tom &amp; &lt;Jerry&gt; - &quot;100%&quot; Café 🎵 {word}"),
         ),
     ] {
-        assert_eq!(stat(&shoutcast, 121, name).await, expected, "{name}");
+        assert_eq!(stat(&shoutcast, stream_id, name).await, expected, "{name}");
     }
     assert_eq!(
         stream.states(),
@@ -147,20 +149,24 @@ async fn listeners_hear_aac() {
     let Some(shoutcast) = streamline_test_servers::shoutcast() else {
         return;
     };
+    let Some(codec) = aac_codec() else {
+        return;
+    };
+    let stream_id = stream_of_this_run(122);
     let shoutcast_config = ShoutcastConfig {
         format: ShoutcastFormat::Aac,
-        ..source_config(&shoutcast, Some(122))
+        ..source_config(&shoutcast, Some(stream_id))
     };
 
     let title = format!("Someone - {}", word_of_this_run());
     let titles = one_title(&title);
-    let _stream = Stream::start_ultravox(shoutcast_config, SilentAac::default(), titles);
+    let _stream = Stream::start_ultravox(shoutcast_config, codec, titles);
 
-    wait_for_stat(&shoutcast, 122, "SONGTITLE", &title).await;
-    wait_for_stat(&shoutcast, 122, "SAMPLERATE", "44100").await;
-    let (head, audio) = listen(&shoutcast, 122, 8_000).await;
+    wait_for_stat(&shoutcast, stream_id, "SONGTITLE", &title).await;
+    wait_for_stat(&shoutcast, stream_id, "SAMPLERATE", "48000").await;
+    let (head, audio) = listen(&shoutcast, stream_id, ONE_SECOND).await;
     assert!(head.contains("content-type:audio/aacp"), "{head}");
-    assert_eq!(audio[..SILENT_AAC_FRAME.len()], SILENT_AAC_FRAME);
+    assert_is_the_tone(&audio, "aac");
 }
 
 #[tokio::test]

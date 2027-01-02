@@ -41,7 +41,7 @@ Plays one song at a time.
 | `fadeOut(durationMs)`   | Fades a playing song to silence in 1 to 60000 ms, and then takes it out.                                                                                                                                 |
 | `playAt(frame)`         | Plans that the song plays from exactly this frame of the audio engine on, and gives the id of the plan.                                                                                                  |
 | `stopAt(frame, fadeMs)` | Plans that the song fades to silence in 0 to 60000 ms from exactly this frame on, and is then taken out. Gives the id of the plan.                                                                       |
-| `cancelPlan(plan)`      | Takes one of your plans back. It gives `true` when the plan will never run, and `false` when its frame has come or you have no such plan on this deck.                                                   |
+| `cancelPlan(plan)`      | Takes one of your plans back. It gives `true` when the plan will never run, and `false` when it is over or you have no such plan on this deck.                                                           |
 
 The last three are in [Planning on a frame](#planning-on-a-frame).
 
@@ -76,14 +76,15 @@ const plan = await hostApi.rpc('deck-1', 'streamline:deck@1', 'playAt', { frame 
 
 `endsAt` in the state of a deck is the first frame without its song. Give that one to `playAt` of another deck, and its song follows without a gap. With `endsAt - 3 * 48_000` the two play together for the last 3 seconds. To fade the old one out in that time, send it a `stopAt` with the same frame and a `fadeMs` of 3000.
 
-`endsAt` is there from about 10 seconds before the end, and during a fade-out. It is `null` before that, and while the song doesn't play. It changes when the user seeks or fades the song out, and when the file is read too slowly. So when it changes, cancel your plan and make a new one. When it gets `null` the song has stopped, so cancel your plan then too.
+`endsAt` is there from about 10 seconds before the end of the song or of its fade-out, whichever comes first. It is `null` before that, and while the song doesn't play. It changes when the user seeks or fades the song out, and when the file is read too slowly. So when it changes, cancel your plan and make a new one. When it gets `null` the song has stopped or went back, so cancel your plan then too.
 
 Load the next song early, and wait until `isReady` of its deck is `true`.
 
 - A frame that is over is late. The song then plays from the next block of 256 frames on, and the app counts a late event. Plan 200 ms ahead from a page and 100 ms from Rust, and the command is there in time.
-- When the song is still loading in its frame, it plays once it is ready. That counts as late too. `cancelPlan` gives `false` by then, but `pause` still keeps it from playing.
-- A plan is for the deck and not for the song. It plays what the deck has in that frame, also when the user loaded another song in the meantime. When the deck is empty by then, nothing plays.
-- When something starts the song before its frame, such as the user or `play`, the planned starts of that deck are taken back. They stay over `pause`, `stop` and `eject`.
+- When the song is still loading in its frame, it plays once it is ready. That counts as late too. Until it plays, `cancelPlan`, `pause`, `stop` and `eject` keep it from playing.
+- A planned start is for the deck and not for the song. It plays what the deck has in that frame, also when the user loaded another song in the meantime. When the deck is empty by then, nothing plays. A song that has ended or faded out has left the deck, so it doesn't play again.
+- When something starts the song before its frame, such as the user or `play`, the planned starts of that deck are taken back. Before their frame they stay over `pause`, `stop` and `eject`.
+- A planned stop is for one song: the one that plays when you plan it. When none plays, it is for the newest one on its way, and otherwise for the one that waits in the deck. The stop is taken back as soon as that song leaves the deck, by its end, a fade-out, `eject` or another song. `cancelPlan` gives `false` from then on, as it does for every plan that is gone, and you see another `loadId` in the state. It stays over `pause` and `stop`.
 - When a planned start comes during a fade-out, the fade-out is taken back and the song plays on.
 - Without a fade, `stopAt` cuts the song off right before its frame. It does nothing when the song doesn't play in that frame. After it the deck is empty and you get `ended`, as with `fadeOut`.
 - Another plugin can't cancel your plans. When your plugin stops, crashes or is turned off, its plans are taken back and those of others stay.

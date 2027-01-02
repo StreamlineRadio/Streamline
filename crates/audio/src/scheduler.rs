@@ -9,7 +9,8 @@
 //! scheduled in, whatever they are for. One whose frame has passed runs at the start of the next
 //! block, after the ones with an earlier frame, and still takes its full duration.
 //! `XrunCounters::late_events` counts it, and also an event that finds its song on its way, no song
-//! at all, or its player or crossfader gone.
+//! at all, or its player or crossfader gone. A start whose song is on its way is tried again in each
+//! block until it runs, and it is counted once.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use crate::player::PlayerHandle;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, SAMPLE_RATE};
 
-/// How many events can wait at a time. A transition takes three.
+/// How many events can wait at a time, also for their song. A transition takes three.
 pub const QUEUE_CAPACITY: usize = 64;
 
 /// What a place holds when no event has it, and when its event was cancelled and the render thread
@@ -89,29 +90,55 @@ struct Event {
     frame: u64,
     target: TargetId,
     action: Action,
+    /// What its node gave to `DueEvent::wait`, once its frame has come and its song had not.
+    waits_since: Option<u64>,
 }
 
-/// An event that a node has to run in the block that it renders.
+/// An event that a node has to run in the block that it renders. It can still be cancelled until the
+/// node takes it.
 pub struct DueEvent {
-    target: TargetId,
+    event: Event,
     /// The frame of the block that it runs at.
     pub(crate) offset: usize,
-    pub(crate) action: Action,
-    /// Its frame was in an earlier block.
-    is_late: bool,
-    has_run: Cell<bool>,
+    shared: Arc<Shared>,
+    is_taken: Cell<bool>,
+    /// For the next block.
+    waits_since: Cell<Option<u64>>,
 }
 
 impl DueEvent {
-    /// Says whether the event ran at `offset`. The node that it is for calls this.
-    pub(crate) fn set_has_run(&self, has_run: bool) {
-        self.has_run.set(has_run);
+    pub(crate) fn action(&self) -> Action {
+        self.event.action
+    }
+
+    /// The node that the event is for takes it right before it runs it. False when it was cancelled.
+    pub(crate) fn take(&self) -> bool {
+        let is_taken = self.shared.places[self.event.id.place()]
+            .compare_exchange(self.event.id.0, FREE, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+        self.is_taken.set(is_taken);
+        is_taken
+    }
+
+    /// Has the event come again in the next block, which gets `since` from `waits_since` then.
+    pub(crate) fn wait(&self, since: u64) {
+        self.waits_since.set(Some(since));
+    }
+
+    /// What the node gave to `wait` in the block before, and `None` in the first one.
+    pub(crate) fn waits_since(&self) -> Option<u64> {
+        self.event.waits_since
+    }
+
+    /// The load whose song a `Stop` is for, or 0 while the deck doesn't know of it.
+    pub(crate) fn song(&self) -> u64 {
+        self.shared.songs[self.event.id.place()].load(Ordering::Acquire)
     }
 }
 
 /// Those of `events` that are for `target`, in the order they run in.
 pub(crate) fn events_for(events: &[DueEvent], target: TargetId) -> impl Iterator<Item = &DueEvent> {
-    events.iter().filter(move |event| event.target == target)
+    events.iter().filter(move |due| due.event.target == target)
 }
 
 /// What both sides of the timeline share. Nothing here locks.
@@ -120,6 +147,8 @@ struct Shared {
     /// The `EventId` that has each place, from when it is scheduled until the render thread lets go
     /// of it. Whoever takes the id out decides: the render thread runs the event, or it is cancelled.
     places: [AtomicU64; QUEUE_CAPACITY],
+    /// For a `Stop`, the load whose song it is for. 0 while the deck doesn't know of that load.
+    songs: [AtomicU64; QUEUE_CAPACITY],
 }
 
 /// Both sides of a timeline that starts at frame 0. The engine makes its own, so this is for a
@@ -129,6 +158,7 @@ pub fn timeline(xruns: &XrunCounters) -> (Scheduler, Timeline) {
     let shared = Arc::new(Shared {
         next_frame: AtomicU64::new(0),
         places: [const { AtomicU64::new(FREE) }; QUEUE_CAPACITY],
+        songs: [const { AtomicU64::new(0) }; QUEUE_CAPACITY],
     });
     (
         Scheduler {
@@ -172,27 +202,41 @@ impl Scheduler {
     /// `PlayerHandle::fade_out` that waits for a paused player, the song fades from `frame` on.
     ///
     /// When a load, a seek or a rewind is on its way by then, the song starts at the first block in
-    /// which it is ready, and when the load fails, the one that was there does. A `pause`, a `stop`
-    /// or a `stop_at` before that takes the start back, and `cancel` no longer does. Without a song
-    /// nothing plays, also right after an unload. All of these count as late. A seek that is asked
-    /// for right before `frame`, and that the deck has not taken up yet, is not on its way: the song
-    /// then plays from where it was until the seek is over, like after `PlayerHandle::play`.
+    /// which it is ready, and when the load fails, the one that was there does. Until then `cancel`, a
+    /// `pause`, a `stop` and a `stop_at` whose frame comes take the start back. Without a song nothing
+    /// plays, also right after an unload, and neither does a song that is over: one that has ended, or
+    /// that faded out or was stopped by `stop_at`, and that nobody has played again since. All of these
+    /// count as late. A seek that is asked for right before `frame`, and that the deck has not taken up
+    /// yet, is not on its way: the song then plays from where it was until the seek is over, like after
+    /// `PlayerHandle::play`.
     pub fn play_at(&mut self, player: &PlayerHandle, frame: u64) -> Result<EventId, ScheduleError> {
-        self.schedule(frame, player.target(), Action::Play)
+        self.schedule(frame, player.target(), Action::Play, 0)
     }
 
-    /// Fades the song in `player` out over `fade`, from `frame` on, and then ends it like
-    /// `PlayerHandle::fade_out` does. Without a fade, the frame before `frame` is the last one that
-    /// is heard, at full volume. Of two fades, the one that is over first counts. Does nothing when
-    /// no song plays by then.
+    /// Fades the song of the load `song` in `player` out over `fade`, from `frame` on, and then ends it
+    /// like `PlayerHandle::fade_out` does. Without a fade, the frame before `frame` is the last one that
+    /// is heard, at full volume. Of two fades, the one that is over first counts. Does nothing when that
+    /// song doesn't play by then, such as when another one has taken its place.
+    ///
+    /// `song` is what `Deck::load` gave. It is `None` for a song that the deck doesn't load yet: say which
+    /// one it is with `set_song` once it does.
     pub fn stop_at(
         &mut self,
         player: &PlayerHandle,
+        song: Option<u64>,
         frame: u64,
         fade: Duration,
     ) -> Result<EventId, ScheduleError> {
         let fade_frames = frames_in(fade);
-        self.schedule(frame, player.target(), Action::Stop { fade_frames })
+        let action = Action::Stop { fade_frames };
+        self.schedule(frame, player.target(), action, song.unwrap_or(0))
+    }
+
+    /// Says which song a `stop_at` without one is for.
+    pub fn set_song(&mut self, stop: EventId, song: u64) {
+        if self.is_waiting(stop) {
+            self.shared.songs[stop.place()].store(song, Ordering::Release);
+        }
     }
 
     /// Moves `crossfader` to `position` over `duration`, from where the position is by then. The
@@ -214,18 +258,18 @@ impl Scheduler {
             position: position.clamp(-1.0, 1.0),
             frames: frames_in(duration),
         };
-        self.schedule(frame, crossfader.target(), action)
+        self.schedule(frame, crossfader.target(), action, 0)
     }
 
-    /// Takes back an event that waits. True means that it never runs. False means that it was
-    /// cancelled before, or that its frame has come.
+    /// Takes back an event that waits for its frame, or then for its song. True means that it never runs.
+    /// False means that it was cancelled before, or that it has run or found nothing to do.
     pub fn cancel(&self, event: EventId) -> bool {
         self.shared.places[event.place()]
             .compare_exchange(event.0, CANCELLED, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
 
-    /// Whether the event can still be cancelled: its frame hasn't come, and nobody cancelled it.
+    /// Whether `cancel` can still take the event back.
     pub fn is_waiting(&self, event: EventId) -> bool {
         self.shared.places[event.place()].load(Ordering::Acquire) == event.0
     }
@@ -235,6 +279,7 @@ impl Scheduler {
         frame: u64,
         target: TargetId,
         action: Action,
+        song: u64,
     ) -> Result<EventId, ScheduleError> {
         let places = &self.shared.places;
         let free_place = places
@@ -246,6 +291,7 @@ impl Scheduler {
         };
         self.events_scheduled += 1;
         let id = EventId::new(self.events_scheduled, place);
+        self.shared.songs[place].store(song, Ordering::Release);
         places[place].store(id.0, Ordering::Release);
         // Can't fail: every event in the queue has a place, and there are as many of both.
         let _ = self.queue.push(Event {
@@ -253,6 +299,7 @@ impl Scheduler {
             frame,
             target,
             action,
+            waits_since: None,
         });
         Ok(id)
     }
@@ -283,14 +330,7 @@ impl Timeline {
             .store(self.next_frame, Ordering::Release);
         self.take_due_events(first_frame);
         graph.render_with(first_frame, &self.due);
-        let late_events = self
-            .due
-            .iter()
-            .filter(|event| event.is_late || !event.has_run.get())
-            .count();
-        if late_events > 0 {
-            self.xruns.record_late_events(late_events as u64);
-        }
+        self.let_go_of_due_events(first_frame);
     }
 
     /// Fills `due` with the events of the block that starts at `first_frame`, and lets go of the
@@ -311,24 +351,47 @@ impl Timeline {
             // By id is in the order they were scheduled. An unstable sort doesn't allocate.
             waiting.sort_unstable_by_key(|event| (event.frame, event.id));
         }
-        due.clear();
-        waiting.retain(|event| {
-            let place = &shared.places[event.id.place()];
-            let is_due = event.frame < *next_frame;
-            if !is_due && place.load(Ordering::Acquire) != CANCELLED {
-                return true;
+        let is_cancelled =
+            |event: &Event| shared.places[event.id.place()].load(Ordering::Acquire) == CANCELLED;
+        for event in
+            waiting.extract_if(.., |event| event.frame < *next_frame || is_cancelled(event))
+        {
+            if is_cancelled(&event) {
+                shared.places[event.id.place()].store(FREE, Ordering::Release);
+                continue;
             }
-            if place.swap(FREE, Ordering::AcqRel) != CANCELLED {
-                due.push(DueEvent {
-                    target: event.target,
-                    offset: event.frame.saturating_sub(first_frame) as usize,
-                    action: event.action,
-                    is_late: event.frame < first_frame,
-                    has_run: Cell::new(false),
+            due.push(DueEvent {
+                offset: event.frame.saturating_sub(first_frame) as usize,
+                event,
+                shared: Arc::clone(shared),
+                is_taken: Cell::new(false),
+                waits_since: Cell::new(None),
+            });
+        }
+    }
+
+    /// Frees the places of the events that the nodes are done with, and keeps those that wait.
+    fn let_go_of_due_events(&mut self, first_frame: u64) {
+        let mut late_events = 0;
+        for due in self.due.drain(..) {
+            let counts = due.event.waits_since.is_none();
+            let is_late = if due.is_taken.get() {
+                due.event.frame < first_frame
+            } else if let Some(since) = due.waits_since.get() {
+                self.waiting.push(Event {
+                    waits_since: Some(since),
+                    ..due.event
                 });
-            }
-            false
-        });
+                true
+            } else {
+                let place = &self.shared.places[due.event.id.place()];
+                place.swap(FREE, Ordering::AcqRel) != CANCELLED
+            };
+            late_events += u64::from(counts && is_late);
+        }
+        if late_events > 0 {
+            self.xruns.record_late_events(late_events);
+        }
     }
 }
 
@@ -353,8 +416,8 @@ mod tests {
     use crate::graph::{GraphBuilder, Node, NodeId, swap_channel};
     use crate::offline::{Script, render_on_timeline};
     use crate::test_decks::{
-        new_deck, ramp_sample, ramp_samples, ramp_song, render_until_loaded, soft_start_gain,
-        write_song,
+        new_deck, ramp_sample, ramp_samples, ramp_song, render_until_event, render_until_loaded,
+        soft_start_gain, write_song,
     };
     use crate::test_nodes::constant_graph;
     use crate::utility::Bus;
@@ -383,12 +446,13 @@ mod tests {
             _output: &mut Block,
         ) {
             for event in events_for(events, self.target) {
-                let Action::Stop { fade_frames } = event.action else {
+                let Action::Stop { fade_frames } = event.action() else {
                     unreachable!("the tests only schedule stops for it");
                 };
                 let frame = first_frame + event.offset as u64;
-                self.ran.lock().unwrap().push((frame, fade_frames));
-                event.set_has_run(true);
+                if event.take() {
+                    self.ran.lock().unwrap().push((frame, fade_frames));
+                }
             }
         }
     }
@@ -427,7 +491,7 @@ mod tests {
         /// Schedules an event that `ran` shows as `(frame, name)`.
         fn schedule(&mut self, frame: u64, name: u32) -> Result<EventId, ScheduleError> {
             let action = Action::Stop { fade_frames: name };
-            self.scheduler.schedule(frame, self.target, action)
+            self.scheduler.schedule(frame, self.target, action, 0)
         }
 
         fn render(&mut self, blocks: usize) {
@@ -623,7 +687,7 @@ mod tests {
             let frame = scheduler.next_frame() + u64::from(name % 7) * 100;
             let action = Action::Stop { fade_frames: name };
             let id = loop {
-                match scheduler.schedule(frame, target, action) {
+                match scheduler.schedule(frame, target, action, 0) {
                     Ok(id) => break id,
                     Err(_) => thread::yield_now(),
                 }
@@ -738,10 +802,21 @@ mod tests {
                 .unwrap()
         }
 
+        /// For the first song of the deck.
         fn stop_at(&mut self, player: usize, frame: u64, fade_frames: u64) -> EventId {
+            self.stop_song_at(player, Some(1), frame, fade_frames)
+        }
+
+        fn stop_song_at(
+            &mut self,
+            player: usize,
+            song: Option<u64>,
+            frame: u64,
+            fade_frames: u64,
+        ) -> EventId {
             let fade = length_of(fade_frames);
             self.scheduler
-                .stop_at(&self.players[player], frame, fade)
+                .stop_at(&self.players[player], song, frame, fade)
                 .unwrap()
         }
 
@@ -912,12 +987,10 @@ mod tests {
             |show| *show.graph = graph_of(&show.players, None),
         ];
         // From the first milliseconds of the song too.
-        for (cut_off_at, goes_on_at) in [(1, 2), (1, 255), (200, 256), (200, 455), (300, 500)] {
+        for (rests_at, goes_on_at) in [(1, 1), (1, 255), (200, 256), (200, 455), (300, 500)] {
             for change in changes {
-                let mut show = Show::new(&[&song], None);
-                show.players[0].play();
-                show.stop_at(0, cut_off_at, 0);
-                show.play_at(0, goes_on_at);
+                let mut show = show_at_rest(&song, rests_at);
+                show.play_at(0, show.scheduler.next_frame() + goes_on_at);
 
                 // The block of the start, and then the rest.
                 let blocks = goes_on_at / BLOCK + 1;
@@ -925,12 +998,7 @@ mod tests {
                 change(&mut show);
                 left.extend_from_slice(&show.render(3)[0]);
 
-                let [played, rested] = [cut_off_at as usize, goes_on_at as usize];
-                assert_samples(&left[..played], silence_then_ramp(0));
-                assert_samples(
-                    &left[played..],
-                    silence_then_goes_on(rested - played, cut_off_at),
-                );
+                assert_samples(&left, silence_then_goes_on(goes_on_at as usize, rests_at));
                 assert_eq!((show.players[0].underruns(), show.late_events()), (0, 0));
             }
         }
@@ -939,14 +1007,12 @@ mod tests {
     #[test]
     fn a_song_that_is_paused_during_its_soft_start_comes_in_softly_again() {
         let directory = tempfile::tempdir().unwrap();
-        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
-        show.players[0].play();
-        show.stop_at(0, 10, 0);
-        show.play_at(0, 200);
+        let mut show = show_at_rest(&ramp_song(directory.path(), 4_000), 10);
+        show.play_at(0, show.scheduler.next_frame() + 200);
         show.render(1);
 
         show.players[0].pause();
-        // It played 10 frames, and 56 after the start.
+        // It played 56 frames after the start.
         assert_close(&show.render(1)[0], |frame| {
             ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
         });
@@ -959,19 +1025,26 @@ mod tests {
     #[test]
     fn a_read_that_stalls_during_the_soft_start_goes_down_from_there() {
         let (mut feed, mut show) = Show::fed_by_hand();
-        feed.push(&ramp_samples(0..400));
+        let rests_at = BLOCK + PAUSE_FRAMES as u64;
+        let read_first = rests_at as usize + 390;
+        feed.push(&ramp_samples(0..read_first));
         show.players[0].play();
-        show.stop_at(0, 10, 0);
-        show.play_at(0, 200);
-        assert_samples(&show.render(1)[0][200..], silence_then_goes_on(0, 10));
+        show.render(1);
+        show.players[0].pause();
+        show.render(1);
+        show.play_at(0, 2 * BLOCK + 200);
+        assert_samples(&show.render(1)[0][200..], silence_then_goes_on(0, rests_at));
 
-        // It played 10 frames, and 56 after the start.
+        // It played 56 frames after the start.
+        let stalls_at = rests_at + 56;
         assert_close(&show.render(1)[0], |frame| {
-            ramp_sample(66 + frame as u64) * soft_start_gain(56 + frame) * ramp_down_gain(frame)
+            ramp_sample(stalls_at + frame as u64)
+                * soft_start_gain(56 + frame)
+                * ramp_down_gain(frame)
         });
-        feed.push(&ramp_samples(400..2_000));
+        feed.push(&ramp_samples(read_first..2_500));
 
-        let silent_at = 66 + PAUSE_FRAMES as u64;
+        let silent_at = stalls_at + PAUSE_FRAMES as u64;
         assert_samples(&show.render(2)[0], silence_then_goes_on(0, silent_at));
     }
 
@@ -1009,20 +1082,58 @@ mod tests {
     }
 
     #[test]
-    fn a_start_right_after_a_fade_out_that_is_over_is_soft() {
+    fn a_song_that_is_over_is_not_started_by_a_plan() {
         let directory = tempfile::tempdir().unwrap();
-        let song = ramp_song(directory.path(), 4_000);
-        for fade_frames in [50, 100] {
+        let song = ramp_song(directory.path(), 1_000);
+        for (planned_fade, fade_out, is_over_at) in [
+            (None, None, 1_000),
+            (None, Some(300), 300),
+            (Some(0), None, 100),
+            (Some(50), None, 150),
+            (Some(100), None, 200),
+        ] {
             let mut show = Show::new(&[&song], None);
             show.players[0].play();
-            show.stop_at(0, 100, fade_frames);
-            show.play_at(0, 200);
+            if let Some(frames) = fade_out {
+                show.players[0].fade_out(length_of(frames));
+            }
+            if let Some(frames) = planned_fade {
+                show.stop_at(0, 100, frames);
+            }
+            // In the block that it ends in, and in a later one.
+            show.play_at(0, is_over_at);
+            show.play_at(0, 6 * BLOCK + 9);
 
-            let [left, _] = show.render(3);
+            let [left, _] = show.render(8);
 
-            assert_samples(&left[200..], silence_then_goes_on(0, 200));
-            assert_eq!(show.players[0].faded(), 1);
+            assert_samples(&left[is_over_at as usize..], |_| 0.0);
+            assert!(!show.players[0].is_playing());
+            assert_eq!(show.players[0].planned_starts(), 0);
+            assert_eq!(show.late_events(), 2);
+
+            show.decks[0].load(ramp_song(directory.path(), 4_000));
+            render_until_loaded(&show.decks[0], &mut show.graph);
+            show.play_at(0, 8 * BLOCK + 9);
+            assert_samples(&show.render(4)[0], silence_then_ramp(9));
         }
+    }
+
+    #[test]
+    fn a_song_that_faded_out_and_that_somebody_played_again_can_be_started_by_a_plan() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].play();
+        show.stop_at(0, 100, 0);
+        show.render(1);
+        show.players[0].play();
+        show.render(1);
+        show.players[0].pause();
+        show.render(1);
+
+        show.play_at(0, 3 * BLOCK);
+
+        let rests_at = 100 + BLOCK + PAUSE_FRAMES as u64;
+        assert_samples(&show.render(3)[0], silence_then_goes_on(0, rests_at));
     }
 
     fn fade_gain(index: usize, length: usize) -> f32 {
@@ -1132,23 +1243,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_and_a_start_on_one_frame_run_in_the_order_they_were_scheduled_in() {
+    fn a_song_that_starts_and_stops_on_one_frame_is_silent() {
         let directory = tempfile::tempdir().unwrap();
-        let song = ramp_song(directory.path(), 4_000);
-
-        let mut show = Show::new(&[&song], None);
-        show.players[0].play();
-        show.stop_at(0, 300, 0);
-        show.play_at(0, 300);
-        assert_samples(&show.render(4)[0], silence_then_ramp(0));
-        assert!(show.players[0].is_playing());
-
-        let mut show = Show::new(&[&song], None);
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
         show.play_at(0, 300);
         show.stop_at(0, 300, 0);
+
         assert_samples(&show.render(4)[0], |_| 0.0);
         assert!(!show.players[0].is_playing());
-        assert_eq!(show.late_events(), 0);
+        assert_eq!((show.players[0].faded(), show.late_events()), (1, 0));
     }
 
     #[test]
@@ -1314,6 +1417,25 @@ mod tests {
     }
 
     #[test]
+    fn a_start_right_after_an_unload_does_not_wait_for_the_next_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let mut show = Show::new(&[&song], None);
+        show.decks[0].unload();
+        // The deck is at it by then, and waits for a block to let go of the audio.
+        thread::sleep(Duration::from_millis(50));
+        show.play_at(0, 0);
+        show.render(1);
+
+        show.decks[0].load(&song);
+        render_until_loaded(&show.decks[0], &mut show.graph);
+
+        assert_samples(&show.render(4)[0], |_| 0.0);
+        assert!(!show.players[0].is_playing());
+        assert_eq!(show.late_events(), 1);
+    }
+
+    #[test]
     fn a_start_after_the_song_was_unloaded_plays_and_ends_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
@@ -1396,6 +1518,16 @@ mod tests {
         }
     }
 
+    /// A show whose song has come to rest at the frame `position`.
+    fn show_at_rest(song: &Path, position: u64) -> Show {
+        let mut show = Show::new(&[song], None);
+        show.decks[0].seek(length_of(position), SeekMode::Exact);
+        let event = render_until_event(&show.decks[0], &mut show.graph);
+        assert!(matches!(event, DeckEvent::Seeked { .. }), "{event:?}");
+        assert_eq!(position_of(&show.players[0]), position);
+        show
+    }
+
     /// A show whose song is on its way until `Deck::hold_loads` lets it go, and whose start has
     /// come.
     fn show_that_waits_for_its_song(song: &Path) -> Show {
@@ -1460,6 +1592,95 @@ mod tests {
             show.players[0].play();
             assert_samples(&show.render(4)[0], silence_then_ramp(0));
         }
+    }
+
+    #[test]
+    fn a_start_that_waits_for_its_song_can_be_cancelled_until_it_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let mut show = Show::with_empty_decks(1, None);
+        show.decks[0].hold_loads(true);
+        show.decks[0].load(&song);
+        let start = show.play_at(0, 300);
+        show.render(20);
+
+        assert!(show.scheduler.is_waiting(start));
+        assert!(show.scheduler.cancel(start));
+        assert!(!show.scheduler.is_waiting(start));
+        assert_samples(&render_once_it_is_loaded(&mut show), |_| 0.0);
+
+        show.decks[0].hold_loads(true);
+        show.decks[0].load(&song);
+        let start = show.play_at(0, 0);
+        show.render(20);
+        render_once_it_is_loaded(&mut show);
+        assert!(show.players[0].is_playing());
+        assert!(!show.scheduler.cancel(start));
+        assert_eq!(show.late_events(), 2);
+    }
+
+    #[test]
+    fn a_planned_stop_is_for_its_own_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+
+        // For the song that left the deck.
+        let mut show = Show::new(&[&song], None);
+        show.stop_at(0, 300, 0);
+        let second = show.decks[0].load(&song);
+        render_until_loaded(&show.decks[0], &mut show.graph);
+        show.players[0].play();
+        assert_samples(&show.render(4)[0], silence_then_ramp(0));
+        assert_eq!(show.players[0].faded(), 0);
+        show.stop_song_at(0, Some(second), 4 * BLOCK + 9, 0);
+        assert_samples(&show.render(1)[0][9..], |_| 0.0);
+
+        // For the one on its way: the one before it plays on, and a start that waits goes.
+        let mut show = Show::new(&[&song], None);
+        show.decks[0].hold_loads(true);
+        let second = show.decks[0].load(&song);
+        show.play_at(0, 0);
+        show.render(1);
+        show.players[0].play();
+        show.stop_song_at(0, Some(second), 300, 0);
+        assert_samples(&show.render(2)[0], silence_then_ramp(0));
+        show.players[0].pause();
+        assert_samples(&render_once_it_is_loaded(&mut show)[BLOCK_FRAMES..], |_| {
+            0.0
+        });
+
+        // For the one that is there: a start that waits for the next one stays.
+        let mut show = Show::new(&[&song], None);
+        show.decks[0].hold_loads(true);
+        show.decks[0].load(&song);
+        show.play_at(0, 0);
+        show.stop_at(0, 300, 0);
+        show.render(2);
+        let samples = render_once_it_is_loaded(&mut show);
+        let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+        assert_samples(&samples, silence_then_ramp(first_heard));
+    }
+
+    #[test]
+    fn a_planned_stop_gets_its_song_once_the_deck_knows_of_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let mut show = Show::new(&[&song], None);
+        show.players[0].expect_song(true);
+        let stop = show.stop_song_at(0, None, 300, 0);
+        show.players[0].play();
+        // It isn't for the song that is there.
+        assert_samples(&show.render(2)[0], silence_then_ramp(0));
+        assert!(!show.scheduler.is_waiting(stop));
+
+        let stop = show.stop_song_at(0, None, 6 * BLOCK, 0);
+        let second = show.decks[0].load(&song);
+        show.scheduler.set_song(stop, second);
+        show.players[0].expect_song(false);
+        render_until_loaded(&show.decks[0], &mut show.graph);
+        let played = show.render(5)[0].clone();
+        assert_samples(&played[4 * BLOCK_FRAMES..], |_| 0.0);
+        assert!(played[4 * BLOCK_FRAMES - 1] != 0.0);
     }
 
     #[test]
@@ -1590,7 +1811,7 @@ mod tests {
 
         let mut show = Show::new(&[&song], None);
         show.players[0].play_fading_out(length_of(1_024));
-        show.players[0].pause_unless_planned();
+        show.players[0].pause_unless_planned(1);
         assert_samples(&show.render(4)[0], |_| 0.0);
         show.players[0].play();
         assert_samples(&show.render(4)[0], silence_then_ramp(0));
@@ -1598,14 +1819,37 @@ mod tests {
         let mut show = Show::new(&[&song], None);
         show.play_at(0, 300);
         show.render(2);
-        show.players[0].pause_unless_planned();
+        show.players[0].pause_unless_planned(1);
         assert_samples(&show.render(4)[0], |frame| ramp_sample(frame as u64 + 212));
 
-        let mut show = show_that_waits_for_its_song(&song);
-        show.players[0].pause_unless_planned();
-        let samples = render_once_it_is_loaded(&mut show);
-        let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
-        assert_samples(&samples, silence_then_ramp(first_heard));
+        // The song before it can still play by then, such as in a fade-out.
+        for plays in [false, true] {
+            let mut show = show_that_waits_for_its_song(&song);
+            if plays {
+                show.players[0].play();
+            }
+            show.players[0].pause_unless_planned(1);
+            let samples = render_once_it_is_loaded(&mut show);
+            let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_samples(&samples, silence_then_ramp(first_heard));
+        }
+    }
+
+    #[test]
+    fn a_song_that_comes_in_after_one_that_a_plan_started_rests() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        let mut show = Show::new(&[&song], None);
+        show.play_at(0, 0);
+        show.render(1);
+
+        let second = show.decks[0].load(&song);
+        render_until_loaded(&show.decks[0], &mut show.graph);
+        show.players[0].pause_unless_planned(second);
+
+        show.render(1);
+        assert!(!show.players[0].is_playing());
+        assert_samples(&show.render(2)[0], |_| 0.0);
     }
 
     #[test]
@@ -1672,6 +1916,33 @@ mod tests {
         assert_eq!(show.players[0].ends_at(), Some(6 * BLOCK + 700));
         show.render(3);
         assert_eq!(show.players[0].ends_at(), None);
+    }
+
+    #[test]
+    fn a_fade_out_that_can_be_longer_than_the_rest_of_the_song_says_no_end_yet() {
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..1_000));
+        show.players[0].play();
+        show.players[0].fade_out(length_of(4_000));
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), None);
+
+        // The song ends before the fade does.
+        feed.push(&ramp_samples(1_000..2_000));
+        feed.end();
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), Some(2_000));
+
+        let (mut feed, mut show) = Show::fed_by_hand();
+        feed.push(&ramp_samples(0..1_000));
+        show.players[0].play();
+        show.players[0].fade_out(length_of(1_100));
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), None);
+        // The song goes on for longer than the fade does.
+        feed.push(&ramp_samples(1_000..1_200));
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), Some(1_100));
     }
 
     /// Renders silent blocks up to the one that a song starts in, and returns that one.
@@ -1752,64 +2023,67 @@ mod tests {
                 show.decks[0].load(next_song);
             },
         ];
-        let cuts: [fn(&mut Show); 2] = [
-            |show| {
-                let next_frame = show.scheduler.next_frame();
-                show.stop_at(0, next_frame, 0);
-            },
-            |show| show.players[0].stop(),
-        ];
+        let cut_off: fn(&mut Show) = |show| {
+            let next_frame = show.scheduler.next_frame();
+            for song in [1, 2] {
+                show.stop_song_at(0, Some(song), next_frame, 0);
+            }
+        };
+        let stop: fn(&mut Show) = |show| show.players[0].stop();
         for switch in switches {
-            for cut in cuts {
-                for is_planned in [true, false] {
-                    let mut show = Show::new(&[&song], None);
+            for (cut, is_planned) in [(cut_off, false), (stop, false), (stop, true)] {
+                let mut show = Show::new(&[&song], None);
+                show.players[0].play();
+                show.render(4);
+                switch(&show, &next_song);
+                render_until_switched(&mut show, |_| {});
+
+                cut(&mut show);
+                show.render(1);
+                // The new audio is all there by now.
+                let event = show.decks[0]
+                    .events()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                let position = position_of(&show.players[0]);
+                let underruns = show.players[0].underruns();
+                if is_planned {
+                    let next_frame = show.scheduler.next_frame();
+                    show.play_at(0, next_frame);
+                } else {
                     show.players[0].play();
-                    show.render(4);
-                    switch(&show, &next_song);
-                    render_until_switched(&mut show, |_| {});
-
-                    cut(&mut show);
-                    show.render(1);
-                    // The new audio is all there by now.
-                    let event = show.decks[0]
-                        .events()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
-                    let position = position_of(&show.players[0]);
-                    let underruns = show.players[0].underruns();
-                    if is_planned {
-                        let next_frame = show.scheduler.next_frame();
-                        show.play_at(0, next_frame);
-                    } else {
-                        show.players[0].play();
-                    }
-
-                    let [left, _] = show.render(1);
-                    if position == 0 {
-                        assert_samples(&left, silence_then_ramp(0));
-                    } else {
-                        assert_samples(&left, silence_then_goes_on(0, position));
-                    }
-                    assert_eq!(show.players[0].underruns(), underruns, "{event:?}");
-                    assert_eq!(show.late_events(), 0);
                 }
+
+                let [left, _] = show.render(1);
+                if position == 0 {
+                    assert_samples(&left, silence_then_ramp(0));
+                } else {
+                    assert_samples(&left, silence_then_goes_on(0, position));
+                }
+                assert_eq!(show.players[0].underruns(), underruns, "{event:?}");
+                assert_eq!(show.late_events(), 0);
             }
         }
     }
 
+    fn go_back_to_the_start(deck: &Deck, _next_song: &Path) {
+        deck.seek(Duration::ZERO, SeekMode::Exact);
+    }
+
+    fn load_the_next_song(deck: &Deck, next_song: &Path) {
+        deck.load(next_song);
+    }
+
     /// A fade-out ends in the block in which the deck switches to the start of a song, and `start`
     /// comes before a block without the player.
-    fn assert_starts_sharp_after_a_fade_that_ends_in_a_switch(start: impl Fn(&mut Show)) {
+    fn assert_starts_sharp_after_a_fade_that_ends_in_a_switch(
+        switches: &[fn(&Deck, &Path)],
+        start: impl Fn(&mut Show),
+    ) {
         let directory = tempfile::tempdir().unwrap();
         // Longer than the blocks that render until the switch.
         let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
         let next_song = ramp_song(directory.path(), 4_000);
-        let switches: [fn(&Deck, &Path); 2] = [
-            |deck, _| deck.seek(Duration::ZERO, SeekMode::Exact),
-            |deck, next_song| {
-                deck.load(next_song);
-            },
-        ];
         for switch in switches {
             let mut show = Show::new(&[&song], None);
             show.players[0].play();
@@ -1840,8 +2114,10 @@ mod tests {
     }
 
     #[test]
-    fn a_planned_start_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
-        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| {
+    fn a_planned_start_of_a_song_that_came_in_as_the_one_before_faded_out_has_a_sharp_first_sound()
+    {
+        // After the seek it is the song that faded out, which a plan doesn't start.
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(&[load_the_next_song], |show| {
             let next_frame = show.scheduler.next_frame();
             show.play_at(0, next_frame);
         });
@@ -1849,7 +2125,10 @@ mod tests {
 
     #[test]
     fn a_play_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
-        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(|show| show.players[0].play());
+        assert_starts_sharp_after_a_fade_that_ends_in_a_switch(
+            &[go_back_to_the_start, load_the_next_song],
+            |show| show.players[0].play(),
+        );
     }
 
     #[test]

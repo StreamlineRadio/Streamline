@@ -30,9 +30,9 @@ pub mod deck {
         /// When the deck last started to play, in milliseconds since 1970.
         pub last_started_at: Option<u64>,
         /// The frame of the engine that the song is over at when it plays on: the first one without it, at
-        /// its own end or at that of its fade-out. It is exact, for a `play_at` that follows without a gap.
-        /// It is known from about 10 seconds before the end and during a fade-out. Nothing before that, and
-        /// while the song doesn't play.
+        /// its own end or at that of its fade-out, whichever comes first. It is exact, for a `play_at` that
+        /// follows without a gap. It is known from about 10 seconds before. Nothing before that, and while
+        /// the song doesn't play.
         pub ends_at: Option<u64>,
         /// The load that brought the song that is in the deck.
         pub load_id: Option<u64>,

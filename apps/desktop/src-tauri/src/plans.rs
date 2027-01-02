@@ -1,6 +1,6 @@
 //! What modules planned on the decks: a song that starts or stops on an exact frame of the engine. A
-//! plan is of the module that made it. It goes when that module ends and when the deck goes, and
-//! stays over everything else.
+//! plan is of the module that made it. It goes when that module ends and when the deck goes. A stop is
+//! for one song and goes with that song too, and a start goes when something else starts the song.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -11,8 +11,8 @@ use streamline_audio::scheduler::{EventId, ScheduleError, Scheduler};
 use streamline_broadcast::audio::EngineScheduler;
 use streamline_plugin_host::Sender;
 
-/// The most plans of a module that wait for their frame, so that one module doesn't take every place
-/// in the scheduler of the engine.
+/// The most plans of a module that wait, so that one module doesn't take every place in the scheduler
+/// of the engine.
 pub const MAX_PLANS: usize = 16;
 
 /// How far ahead a plan can be: 24 hours.
@@ -32,8 +32,17 @@ pub enum PlanError {
 struct Plan {
     event: EventId,
     player: Arc<PlayerHandle>,
-    is_start: bool,
+    /// The `loadId` of the song that a stop is for. `None` for a start, which is for the deck.
+    stops: Option<u64>,
     sender: Sender,
+}
+
+/// The song that a stop is for.
+pub struct SongToStop {
+    /// Its `loadId`.
+    pub request_id: u64,
+    /// The id that the deck gave its load. `None` while the song is looked up.
+    pub load_id: Option<u64>,
 }
 
 impl Plan {
@@ -44,7 +53,8 @@ impl Plan {
 
 pub struct Plans {
     scheduler: EngineScheduler,
-    /// Those that wait for their frame, and those that had it since the last `drop_ended`.
+    /// Those that wait for their frame or then for their song, and those that are over since the last
+    /// `drop_ended`.
     plans: Mutex<Vec<Plan>>,
 }
 
@@ -63,21 +73,22 @@ impl Plans {
         frame: u64,
         sender: Sender,
     ) -> Result<u64, PlanError> {
-        self.plan(player, frame, sender, true, |scheduler| {
+        self.plan(player, frame, sender, None, |scheduler| {
             scheduler.play_at(player, frame)
         })
     }
 
-    /// Like `play_at`. The song fades out over `fade` from `frame` on.
+    /// Like `play_at`. `song` fades out over `fade` from `frame` on.
     pub fn stop_at(
         &self,
         player: &Arc<PlayerHandle>,
+        song: SongToStop,
         frame: u64,
         fade: Duration,
         sender: Sender,
     ) -> Result<u64, PlanError> {
-        self.plan(player, frame, sender, false, |scheduler| {
-            scheduler.stop_at(player, frame, fade)
+        self.plan(player, frame, sender, Some(song.request_id), |scheduler| {
+            scheduler.stop_at(player, song.load_id, frame, fade)
         })
     }
 
@@ -86,7 +97,7 @@ impl Plans {
         player: &Arc<PlayerHandle>,
         frame: u64,
         sender: Sender,
-        is_start: bool,
+        stops: Option<u64>,
         schedule: impl FnOnce(&mut Scheduler) -> Result<EventId, ScheduleError>,
     ) -> Result<u64, PlanError> {
         let mut plans = self.lock();
@@ -107,14 +118,14 @@ impl Plans {
         plans.push(Plan {
             event,
             player: Arc::clone(player),
-            is_start,
+            stops,
             sender,
         });
         Ok(event.number())
     }
 
-    /// Takes back a plan of the module of `sender`. False when it had its frame, or when there is no
-    /// such plan on this player.
+    /// Takes back a plan of the module of `sender`. False when it is over, or when there is no such plan
+    /// on this player.
     pub fn cancel(&self, player: &Arc<PlayerHandle>, number: u64, sender: &Sender) -> bool {
         let mut plans = self.lock();
         let found = plans.iter().position(|plan| {
@@ -127,7 +138,27 @@ impl Plans {
 
     /// Takes back the starts of every module, for a song that somebody starts before them.
     pub fn cancel_starts(&self, player: &Arc<PlayerHandle>) {
-        self.cancel_those(|plan| plan.is_on(player) && plan.is_start);
+        self.cancel_those(|plan| plan.is_on(player) && plan.stops.is_none());
+    }
+
+    /// Takes back the stops of songs that are no longer in the deck and not on their way into it.
+    /// `is_there` gets a `loadId`.
+    pub fn cancel_stops_of_gone_songs(
+        &self,
+        player: &Arc<PlayerHandle>,
+        is_there: impl Fn(u64) -> bool,
+    ) {
+        self.cancel_those(|plan| plan.is_on(player) && plan.stops.is_some_and(|id| !is_there(id)));
+    }
+
+    /// The deck has given `load_id` to the load of the song `request_id`, which was looked up until now.
+    pub fn song_found(&self, player: &Arc<PlayerHandle>, request_id: u64, load_id: u64) {
+        for plan in self.lock().iter() {
+            if plan.is_on(player) && plan.stops == Some(request_id) {
+                self.scheduler
+                    .with(|scheduler| scheduler.set_song(plan.event, load_id));
+            }
+        }
     }
 
     /// Takes back every plan, for a player that goes.
@@ -135,7 +166,7 @@ impl Plans {
         self.cancel_those(|plan| plan.is_on(player));
     }
 
-    /// Drops the plans that had their frame, and takes back those of a module that ended.
+    /// Drops the plans that are over, and takes back those of a module that ended.
     pub fn drop_ended(&self) {
         self.drop_ended_in(&mut self.lock());
     }
@@ -320,6 +351,11 @@ mod tests {
             plan.as_u64().unwrap()
         }
 
+        fn stop_at(&self, deck: usize, frame: u64, fade_ms: u64) -> u64 {
+            let stop = json!({"frame": frame, "fadeMs": fade_ms});
+            self.on(deck, "stopAt", stop).unwrap().as_u64().unwrap()
+        }
+
         fn cancel(&self, deck: usize, plan: u64) -> bool {
             let cancelled = self.on(deck, "cancelPlan", json!({"plan": plan})).unwrap();
             cancelled.as_bool().unwrap()
@@ -385,6 +421,20 @@ mod tests {
             }
         }
 
+        /// Waits until the plugin has got `event`, which comes later than the store has it.
+        fn wait_for_event(&self, event: &str) {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let events = self.ask(PLUGIN, "events", Value::Null).unwrap();
+                let events: Vec<String> = serde_json::from_value(events).unwrap();
+                if events.iter().any(|it| it == event) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no {event}: {events:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         /// Renders until the deck shows this, and returns what was heard by then.
         fn render_until(
             &mut self,
@@ -401,15 +451,26 @@ mod tests {
                     self.state(deck)
                 );
                 samples.extend(self.render(1));
-                std::thread::sleep(Duration::from_millis(1));
+                // As long as a block takes, so that the song isn't over before the deck looks.
+                std::thread::sleep(Duration::from_millis(5));
             }
             samples
         }
 
-        /// The frame that the song in the deck is over at, which it shows once it plays.
-        fn ends_at(&self, deck: usize) -> u64 {
-            let state = self.wait_until(deck, "end", |deck| deck["endsAt"].is_u64());
-            state["endsAt"].as_u64().unwrap()
+        /// The frame that the song that plays is over at. When the deck hadn't read all of it in the last
+        /// block, this renders more of them, and adds those to `samples`.
+        fn ends_at(&mut self, deck: usize, samples: &mut Vec<f32>) -> u64 {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                for _ in 0..20 {
+                    if let Some(ends_at) = self.state(deck)["endsAt"].as_u64() {
+                        return ends_at;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(Instant::now() < deadline, "the song has no end");
+                samples.extend(self.render(1));
+            }
         }
 
         /// Renders enough blocks for the pumps of the decks to see them one by one.
@@ -495,7 +556,7 @@ mod tests {
         show.render(2);
 
         let playing = show.wait_until(0, "start", |deck| deck["isPlaying"] == true);
-        assert_eq!(playing["endsAt"], now + 300 + 5_000);
+        assert_eq!(show.ends_at(0, &mut Vec::new()), now + 300 + 5_000);
         assert!(playing["lastStartedAt"].is_u64());
         assert_eq!(playing["currentSong"]["title"], "counting");
         show.on(0, "pause", json!({})).unwrap();
@@ -517,7 +578,7 @@ mod tests {
         show.decks[0].play();
         let mut samples = show.render(3);
 
-        let ends_at = show.ends_at(0);
+        let ends_at = show.ends_at(0, &mut samples);
         show.play_at(1, ends_at);
         samples.extend(show.render(60));
 
@@ -538,7 +599,7 @@ mod tests {
         let now = show.now();
         let mut samples = show.render(5);
 
-        let second_start = show.ends_at(0) - 1_234;
+        let second_start = show.ends_at(0, &mut samples) - 1_234;
         show.play_at(1, second_start);
         samples.extend(show.render(60));
 
@@ -562,8 +623,7 @@ mod tests {
             let start = show.now();
             show.play_at(0, start);
 
-            let stop = json!({"frame": start + 2_001, "fadeMs": fade_frames / 48});
-            show.on(0, "stopAt", stop).unwrap();
+            show.stop_at(0, start + 2_001, fade_frames / 48);
             let samples = show.render(15);
 
             assert_heard(&samples, start, |frame| {
@@ -579,9 +639,7 @@ mod tests {
             });
             let after = show.wait_until(0, "empty deck", |deck| deck["currentSong"].is_null());
             assert_eq!(after["isPlaying"], false);
-            let events = show.ask(PLUGIN, "events", Value::Null).unwrap();
-            let events: Vec<String> = serde_json::from_value(events).unwrap();
-            assert_eq!(events.last().unwrap(), r#"deck-a ended {"loadId":1}"#);
+            show.wait_for_event(r#"deck-a ended {"loadId":1}"#);
         }
     }
 
@@ -715,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_stays_over_a_pause_a_stop_and_an_eject() {
+    fn a_planned_start_stays_over_a_pause_a_stop_and_an_eject() {
         let between: [fn(&mut Show, &str); 3] = [
             |show, _| show.decks[0].pause(),
             |show, _| show.decks[0].stop_song(),
@@ -834,12 +892,253 @@ mod tests {
         let start = show.now();
         show.play_at(0, start);
         show.render(2);
-        assert_eq!(show.ends_at(0), start + 5_000);
+        assert_eq!(show.ends_at(0, &mut Vec::new()), start + 5_000);
 
+        let end = json!(show.now() + 960);
         show.on(0, "fadeOut", json!({"durationMs": 20})).unwrap();
         show.render(1);
 
-        let end = json!(start + 2 * BLOCK_FRAMES as u64 + 960);
         show.wait_until(0, "end of the fade", |deck| deck["endsAt"] == end);
+    }
+
+    /// The song may end before the fade-out does, which nobody knows before the deck has read it that far.
+    #[test]
+    fn the_end_of_a_long_fade_out_is_not_known_before_it_is_certain() {
+        let mut show = Show::new();
+        // The deck reads 10 s ahead.
+        let seconds = 11;
+        let seconds_of_silence = SAMPLE_RATE as usize * seconds;
+        let path = write_song(
+            show.directory.path(),
+            "long",
+            SAMPLE_RATE,
+            &[0],
+            seconds_of_silence,
+        );
+        let song = show.library_song(&path, "long");
+        show.load(0, &song);
+        let start = show.now();
+        show.decks[0].play();
+        show.render(3);
+
+        show.on(0, "fadeOut", json!({"durationMs": 60_000}))
+            .unwrap();
+        show.render(3);
+        show.wait_until(0, "play", |deck| deck["isPlaying"] == true);
+        show.let_the_decks_look();
+        assert_eq!(show.state(0)["endsAt"], Value::Null);
+
+        show.render_until(0, "end", |deck| deck["endsAt"].is_u64());
+        let end = start + u64::from(SAMPLE_RATE) * seconds as u64;
+        assert_eq!(show.state(0)["endsAt"], end);
+    }
+
+    #[test]
+    fn a_song_that_faded_out_does_not_come_back_by_a_plan() {
+        // The plan is from before the fade-out, and from after it while a song that fails is on its way.
+        for is_planned_first in [true, false] {
+            let mut show = Show::new();
+            let song = show.song("counting", &counting(1..=30_000));
+            let missing = show.library_song(Path::new("/missing/song.wav"), "missing");
+            show.load(0, &song);
+            show.decks[0].play();
+            show.render(3);
+            let start = show.now() + 8_000;
+            if is_planned_first {
+                show.play_at(0, start);
+            }
+
+            show.decks[0].fade_out(Duration::from_millis(10));
+            show.render(10);
+            show.wait_until(0, "empty deck", |deck| deck["currentSong"].is_null());
+            if !is_planned_first {
+                let request = show.decks[0].ask(false).unwrap();
+                show.play_at(0, start);
+                request.load_song(&missing).unwrap();
+                show.wait_until(0, "failure", |_| show.decks[0].is_empty());
+            }
+
+            assert!(show.render(50).iter().all(|sample| *sample == 0.0));
+            assert_eq!(show.state(0)["isPlaying"], false);
+            assert_eq!(show.xruns.late_events(), 1);
+        }
+    }
+
+    #[test]
+    fn a_planned_stop_goes_when_its_song_leaves_the_deck() {
+        let leaves: [fn(&mut Show, &str); 4] = [
+            |show, _| show.decks[0].eject(),
+            |show, second| show.load(0, second),
+            |show, _| {
+                show.decks[0].play();
+                show.render_until(0, "end", |deck| deck["currentSong"].is_null());
+            },
+            |show, _| {
+                show.decks[0].play();
+                show.render(2);
+                show.decks[0].fade_out(Duration::from_millis(10));
+                show.render_until(0, "end", |deck| deck["currentSong"].is_null());
+            },
+        ];
+        for leave in leaves {
+            let mut show = Show::new();
+            let first = show.song("first", &counting(1..=5_000));
+            let second = show.song("second", &counting(1..=32_000));
+            show.load(0, &first);
+            let stop = show.now() + 96_001;
+            let plan = show.stop_at(0, stop, 0);
+
+            leave(&mut show, &second);
+            assert!(!show.cancel(0, plan));
+            show.load(0, &second);
+            show.render((stop - show.now()) / BLOCK_FRAMES as u64 - 20);
+            let start = show.now();
+            show.decks[0].play();
+            let samples = show.render(40);
+
+            assert_heard(&samples, start, counting_from(start, 32_000));
+            assert_eq!(show.state(0)["currentSong"]["title"], "second");
+        }
+    }
+
+    #[test]
+    fn a_planned_stop_stays_over_a_pause_and_a_stop_of_its_song() {
+        let between: [fn(&Show); 2] = [
+            |show| show.decks[0].pause(),
+            |show| show.decks[0].stop_song(),
+        ];
+        for between in between {
+            let mut show = Show::new();
+            let song = show.song("counting", &counting(1..=5_000));
+            show.load(0, &song);
+            let stop = show.now() + 3_001;
+            show.stop_at(0, stop, 0);
+
+            between(&show);
+            show.let_the_decks_look();
+            let start = show.now();
+            show.decks[0].play();
+            let samples = show.render(15);
+
+            assert_heard(&samples, start, counting_from(start, stop - start));
+        }
+    }
+
+    /// The song is looked up when the stop is planned, which the deck of the engine doesn't know of yet.
+    #[test]
+    fn a_planned_stop_is_for_the_song_that_plays_or_else_for_the_one_on_its_way() {
+        for first_plays in [false, true] {
+            let mut show = Show::new();
+            let first = show.song("first", &counting(1..=30_000));
+            let second = show.song("second", &counting(1..=32_000));
+            show.load(0, &first);
+            if first_plays {
+                show.decks[0].play();
+                show.render(2);
+            }
+            let request = show.decks[0].ask(first_plays).unwrap();
+            let stop = show.now() + 19_001;
+            let plan = show.stop_at(0, stop, 0);
+
+            request.load_song(&second).unwrap();
+            show.render_until(0, "second song", |deck| {
+                deck["currentSong"]["title"] == "second"
+            });
+            if first_plays {
+                assert!(!show.cancel(0, plan));
+                show.render((stop - show.now()) / BLOCK_FRAMES as u64 + 8);
+                let state = show.state(0);
+                assert_eq!(state["currentSong"]["title"], "second");
+                assert_eq!(state["isPlaying"], true);
+            } else {
+                let start = show.now();
+                show.decks[0].play();
+                let samples = show.render((stop - start) / BLOCK_FRAMES as u64 + 8);
+                assert_heard(&samples, start, counting_from(start, stop - start));
+            }
+        }
+    }
+
+    #[test]
+    fn a_planned_fade_out_does_not_cut_off_the_song_that_plays_in_the_place_of_its_own() {
+        let mut show = Show::new();
+        let first = show.song("first", &counting(1..=30_000));
+        let second = show.song("second", &counting(1..=32_000));
+        show.load(0, &first);
+        show.decks[0].play();
+        let fade_ms = 200;
+        let fade_end = show.now() + 1_000 + 48 * fade_ms;
+        show.stop_at(0, show.now() + 1_000, fade_ms);
+        show.render(5);
+
+        show.decks[0].ask(true).unwrap().load_song(&second).unwrap();
+        show.render_until(0, "second song", |deck| {
+            deck["currentSong"]["title"] == "second"
+        });
+        let blocks = fade_end.saturating_sub(show.now()) / BLOCK_FRAMES as u64 + 2;
+        show.render(blocks);
+
+        let now = show.now();
+        let samples = show.render(8);
+        assert!(samples.iter().all(|sample| *sample > 0.0));
+        let played = (samples[0] * 32_768.0).round() as u64;
+        assert_heard(&samples, now, |frame| {
+            count(frame + played - 1 - (now - LOOKAHEAD_FRAMES as u64))
+        });
+        assert_eq!(show.state(0)["isPlaying"], true);
+    }
+
+    /// The song of a start whose frame has come, which was looked up or held all that time.
+    #[test]
+    fn a_start_that_waits_for_its_song_is_taken_back_by_its_plugin_and_goes_with_it() {
+        for is_cancelled in [true, false] {
+            let mut show = Show::new();
+            let song = show.song("counting", &counting(1..=5_000));
+            let request = show.decks[0].ask(false).unwrap();
+            let plan = show.play_at(0, show.now() + 300);
+            show.render(4);
+
+            if is_cancelled {
+                assert!(show.cancel(0, plan));
+                assert!(!show.cancel(0, plan));
+            } else {
+                show.modules.stop(PLUGIN);
+            }
+            show.let_the_decks_look();
+            request.load_song(&song).unwrap();
+            let samples = show.render_until(0, "song", |deck| deck["isReady"] == true);
+
+            assert!(samples.iter().all(|sample| *sample == 0.0));
+            assert!(show.render(10).iter().all(|sample| *sample == 0.0));
+            assert_eq!(show.state(0)["isPlaying"], false);
+        }
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_a_song_that_was_ejected_while_it_was_looked_up() {
+        let mut show = Show::new();
+        let song = show.song("counting", &counting(1..=5_000));
+        let _request = show.decks[0].ask(false).unwrap();
+        show.play_at(0, show.now() + 300);
+
+        show.decks[0].eject();
+        show.render(4);
+        show.load(0, &song);
+
+        assert!(show.render(10).iter().all(|sample| *sample == 0.0));
+        assert_eq!(show.state(0)["isPlaying"], false);
+    }
+
+    /// The engine still plays what the deck has read while the app quits.
+    #[test]
+    fn a_deck_that_stops_takes_back_its_plans() {
+        let mut show = Show::new();
+        let song = show.song("counting", &counting(1..=5_000));
+        show.load(0, &song);
+        show.play_at(0, show.now() + 1_000);
+
+        show.decks[0].stop();
+
+        assert!(show.render(10).iter().all(|sample| *sample == 0.0));
     }
 }

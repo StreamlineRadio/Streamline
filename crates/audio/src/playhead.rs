@@ -64,7 +64,7 @@ impl Playhead {
     /// Whether the player rests at the start: its song ended or faded out, or it was stopped and is
     /// on its way there. Read after `reading`, which says whether it plays.
     fn at_start(&self) -> bool {
-        self.state.song_over.load(Ordering::Relaxed)
+        self.state.song_over.load(Ordering::Relaxed) != 0
             || self.state.going_back.load(Ordering::Relaxed)
     }
 

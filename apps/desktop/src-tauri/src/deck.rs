@@ -29,7 +29,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::decks::Decks;
 use crate::file_drop::DroppedFiles;
-use crate::plans::{PlanError, Plans};
+use crate::plans::{PlanError, Plans, SongToStop};
 
 /// How often the deck's events and state are looked at: a load that is ready starts playing at
 /// most this late.
@@ -492,6 +492,10 @@ impl LoadRequest {
             None => deck.load(&load.path),
         };
         pending.sent = Some((load_id, load));
+        self.control
+            .shared
+            .plans
+            .song_found(&self.control.player, self.id, load_id);
         if pending.plays {
             deck.hold_loads(false);
         }
@@ -506,7 +510,7 @@ impl Drop for LoadRequest {
         inner
             .loads
             .retain(|load| load.sent.is_some() || load.request_id != self.id);
-        self.control.expect_looked_up_song(&inner);
+        self.control.update_plans(&inner);
         self.control.play_if_loads_failed(&mut inner);
     }
 }
@@ -714,7 +718,7 @@ impl DeckControl {
             sent: None,
             deck_gone: None,
         });
-        self.expect_looked_up_song(inner);
+        self.update_plans(inner);
         Ok(LoadRequest {
             control: Arc::clone(self),
             id,
@@ -772,8 +776,8 @@ impl DeckControl {
         self.player.stop();
         deck.unload();
         inner.loads.clear();
-        self.expect_looked_up_song(&inner);
         inner.song = None;
+        self.update_plans(&inner);
         self.publish_position(&inner, 0.0);
         self.publish_changes(&mut inner);
     }
@@ -827,31 +831,51 @@ impl DeckControl {
     /// song before that takes the plan back. A frame that is over counts as the next one.
     pub fn play_at(&self, frame: u64, sender: Sender) -> Result<u64, PlanError> {
         let inner = self.lock();
-        self.refuse_plan_without_song(&inner)?;
+        self.song_to_plan(&inner)?;
         self.shared.plans.play_at(&self.player, frame, sender)
     }
 
     /// Like `play_at`, for a stop: the song fades out over `fade` from `frame` on, and the deck is empty
-    /// after that. Without a fade, the frame before `frame` is the last one that is heard.
+    /// after that. Without a fade, the frame before `frame` is the last one that is heard. The plan goes
+    /// when the song that it is for leaves the deck.
     pub fn stop_at(&self, frame: u64, fade: Duration, sender: Sender) -> Result<u64, PlanError> {
         let inner = self.lock();
-        self.refuse_plan_without_song(&inner)?;
-        self.shared.plans.stop_at(&self.player, frame, fade, sender)
+        let song = self.song_to_plan(&inner)?;
+        self.shared
+            .plans
+            .stop_at(&self.player, song, frame, fade, sender)
     }
 
-    /// Takes back a plan of the module of `sender`. False when there is none that waits for its frame.
+    /// Takes back a plan of the module of `sender`. False when there is none that waits for its frame or
+    /// its song.
     pub fn cancel_plan(&self, plan: u64, sender: &Sender) -> bool {
         self.shared.plans.cancel(&self.player, plan, sender)
     }
 
-    fn refuse_plan_without_song(&self, inner: &Inner) -> Result<(), PlanError> {
+    /// The song that a stop is for when it is planned now: the one that plays, or else the newest one on
+    /// its way, or else the one that rests in the deck.
+    fn song_to_plan(&self, inner: &Inner) -> Result<SongToStop, PlanError> {
         if inner.deck.is_none() {
             return Err(PlanError::Unavailable);
         }
-        if inner.loads.is_empty() && (inner.song.is_none() || self.is_song_over(inner)) {
-            return Err(PlanError::NoSong);
-        }
-        Ok(())
+        // A planned start that no tick has taken in can play a song that isn't in `song` yet.
+        let plays =
+            self.player.is_playing() && self.player.planned_starts() == inner.planned_starts_seen;
+        let loaded = inner.song.as_ref().filter(|_| !self.is_song_over(inner));
+        let loaded = loaded.map(|song| SongToStop {
+            request_id: song.request_id,
+            load_id: Some(song.load_id),
+        });
+        let on_its_way = inner.loads.back().map(|load| SongToStop {
+            request_id: load.request_id,
+            load_id: load.sent.as_ref().map(|(load_id, _)| *load_id),
+        });
+        let song = if plays {
+            loaded.or(on_its_way)
+        } else {
+            on_its_way.or(loaded)
+        };
+        song.ok_or(PlanError::NoSong)
     }
 
     /// A song that ended or faded out leaves with the next tick, and doesn't play again.
@@ -859,10 +883,18 @@ impl DeckControl {
         !self.player.is_playing() && self.player.ended() + self.player.faded() != inner.endings_seen
     }
 
-    /// A planned start waits for a song that is looked up, as it does for one that the deck loads.
-    fn expect_looked_up_song(&self, inner: &Inner) {
+    /// For when a song came or went, or is on its way. A planned start waits for a song that is looked
+    /// up, as it does for one that the deck loads, and a planned stop goes with its song.
+    fn update_plans(&self, inner: &Inner) {
         let is_looked_up = inner.loads.iter().any(|load| load.sent.is_none());
         self.player.expect_song(is_looked_up);
+        let loads = inner.loads.iter().map(|load| load.request_id);
+        let songs: Vec<u64> = loads
+            .chain(inner.song.as_ref().map(|song| song.request_id))
+            .collect();
+        self.shared
+            .plans
+            .cancel_stops_of_gone_songs(&self.player, |id| songs.contains(&id));
     }
 
     fn start_playing(&self, inner: &mut Inner) {
@@ -911,6 +943,7 @@ impl DeckControl {
         for event in events {
             self.take_in(&mut inner, event);
         }
+        self.update_plans(&inner);
         if !self.player.is_playing()
             && let Some(deck) = &inner.deck
         {
@@ -971,7 +1004,7 @@ impl DeckControl {
                 if !pending.plays {
                     // Only a fade-out that came in as the songs switched leaves it playing, and a
                     // planned start.
-                    self.player.pause_unless_planned();
+                    self.player.pause_unless_planned(load_id);
                 } else if inner.loads.is_empty() || self.player.is_playing() {
                     self.start_playing(inner);
                 }
@@ -1457,13 +1490,27 @@ pub(crate) mod tests {
 
         /// Plays a 30 s song from 10 s, further than a fixture that starts after it can get.
         fn play_long_song_from_ten_seconds(&self) {
+            self.play_long_song_from_ten_seconds_with(|| self.deck.play());
+        }
+
+        fn play_long_song_from_ten_seconds_with(&self, play: impl Fn()) {
             self.drop_file(&long_song(self.directory.path(), "long"), false)
                 .unwrap();
             self.wait_until_loaded("long");
             self.deck.seek(Duration::from_secs(10));
             self.wait_for("the seek", |state| state["position"] == 10.0);
-            self.deck.play();
+            play();
             self.wait_for("play", |state| state["position"].as_f64() > Some(10.05));
+        }
+
+        /// Has the engine start the song of the deck as soon as it can, like the plan of a module does.
+        fn start_by_a_plan(&self) {
+            let player = self.deck.player();
+            let scheduler = self.engine.scheduler();
+            scheduler
+                .with(|scheduler| scheduler.play_at(&player, 0))
+                .unwrap()
+                .unwrap();
         }
 
         /// Stops taking in what the deck answers, until the test calls `tick_until`.
@@ -2227,11 +2274,7 @@ pub(crate) mod tests {
         rig.drop_file(&long_song(rig.directory.path(), "long"), false)
             .unwrap();
         rig.tick_until("the next song", || rig.state()["isReady"] == true);
-        let planned = rig
-            .engine
-            .scheduler()
-            .with(|scheduler| scheduler.play_at(&player, 0));
-        planned.unwrap().unwrap();
+        rig.start_by_a_plan();
 
         rig.tick_until("play", || rig.state()["position"].as_f64() > Some(0.1));
         assert!(player.is_playing());
@@ -3067,18 +3110,54 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fade_out_as_the_songs_switch_makes_the_new_song_wait() {
+        for is_planned in [false, true] {
+            let rig = Rig::new();
+            if is_planned {
+                rig.play_long_song_from_ten_seconds_with(|| rig.start_by_a_plan());
+            } else {
+                rig.play_long_song_from_ten_seconds();
+            }
+            rig.stop_the_pump();
+            rig.drop_file(&fixture("opus.opus"), true).unwrap();
+            rig.wait_for("the switch", |state| state["position"].as_f64() < Some(5.0));
+
+            rig.deck.fade_out(Duration::from_secs(3));
+            rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
+
+            let state = rig.state();
+            assert_eq!(state["currentSong"]["title"], "opus");
+            assert_eq!(state["isPlaying"], false);
+        }
+    }
+
+    /// A store that says that the song before it plays would also put its title on the stream.
+    #[test]
+    fn a_planned_start_shows_only_together_with_the_song_that_it_starts() {
         let rig = Rig::new();
-        rig.play_long_song_from_ten_seconds();
+        rig.drop_file(&long_song(rig.directory.path(), "long"), false)
+            .unwrap();
+        rig.wait_for("the song", |state| state["isReady"] == true);
         rig.stop_the_pump();
-        rig.drop_file(&fixture("opus.opus"), true).unwrap();
-        rig.wait_for("the switch", |state| state["position"].as_f64() < Some(5.0));
+        rig.drop_file(&fixture("opus.opus"), false).unwrap();
+        rig.start_by_a_plan();
+        let deadline = Instant::now() + WAIT;
+        while !rig.deck.is_playing() {
+            assert!(Instant::now() < deadline, "the song does not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
-        rig.deck.fade_out(Duration::from_secs(3));
+        rig.deck.set_volume(0.5);
+        let state = rig.state();
+        assert_eq!(state["currentSong"]["title"], "long");
+        assert_eq!(state["isPlaying"], false);
+
         rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
-
         let state = rig.state();
         assert_eq!(state["currentSong"]["title"], "opus");
-        assert_eq!(state["isPlaying"], false);
+        assert_eq!(
+            (&state["isPlaying"], &state["volume"]),
+            (&json!(true), &json!(0.5))
+        );
     }
 
     #[test]

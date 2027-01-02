@@ -328,6 +328,7 @@ The count of the audio engine is in host API 1.2 too (#211), as `streamline:host
 
 - A plan has a frame of the engine and not a time. Every other clock runs a little faster or slower, and a song that follows another has to start in the frame after its last one.
 - The frame is a `u64` in WIT. A page gets a `number`, because JSON has no other one. That is exact up to 2^53 frames, which is 5,900 years.
+- A planned start is for the deck, and a planned stop is for the song that it was planned on. The user can put another song in the deck before the frame comes, and an old stop must not cut that one off.
 - The plans are commands of the deck and not of the engine. So they need the same `control` in the manifest as `play`, and the deck can refuse a plan when it has no song.
 - The scheduler has 64 places. A module gets 16 of them, so one that goes wrong leaves room for others.
 - When the engine has stopped, `now` gives an error and not the last frame. A plan on that frame would never run.

@@ -42,11 +42,13 @@ interface commands {
 	fade-out: func(duration-ms: u32) -> result<_, call-error>;
 	/// Plans that the song plays from exactly this frame of the engine on, in the count of
 	/// `streamline:host/engine`. A frame that is over is late: the song plays from the next block on. A
-	/// song that is still loading at its frame plays once it is ready. Gives the id of the plan.
+	/// song that is still loading at its frame plays once it is ready, unless `pause`, `stop`, `eject` or
+	/// `cancel-plan` comes before that. Gives the id of the plan.
 	///
 	/// A plan is of the module that made it and goes when that module stops, crashes or is turned off. What
-	/// starts the song before its frame, such as `play`, takes the plan back. It stays over `pause`, `stop`
-	/// and `eject`, and then plays the song that the deck has in that frame.
+	/// starts the song before its frame, such as `play`, takes the plan back. Before its frame it stays over
+	/// `pause`, `stop` and `eject`, and then plays the song that the deck has in that frame. A song that has
+	/// ended or faded out has left the deck, and doesn't play again.
 	///
 	/// Fails with `noSong` when the deck is empty and no song is on its way, and with `tooFarAhead` for a
 	/// frame that is more than 24 hours away. A module can have 16 plans, and the engine has places for 64.
@@ -54,10 +56,14 @@ interface commands {
 	play-at: func(frame: u64) -> result<u64, call-error>;
 	/// Plans that the song fades to silence over 0 to 60,000 ms from exactly this frame on. Without a fade
 	/// the song is cut off right before the frame. The deck is empty after that, as after `fade-out`. Does
-	/// nothing in a frame in which the song doesn't play. The rest is as for `play-at`.
+	/// nothing in a frame in which the song doesn't play.
+	///
+	/// The plan is for one song: the one that plays now, or else the newest one on its way, or else the one
+	/// that waits in the deck. It is taken back when that song leaves the deck, and stays over `pause` and
+	/// `stop`. The rest is as for `play-at`.
 	stop-at: func(frame: u64, fade-ms: u32) -> result<u64, call-error>;
-	/// Takes a plan back. Gives `true` when it will never run, and `false` when its frame has come or when
-	/// the module has no such plan on this deck.
+	/// Takes a plan back. Gives `true` when it will never run, and `false` when it is over or when the
+	/// module has no such plan on this deck. A start that waits for its song can still be taken back.
 	cancel-plan: func(plan: u64) -> result<bool, call-error>;
 }
 
@@ -113,9 +119,9 @@ interface state {
 		/// When the deck last started to play, in milliseconds since 1970.
 		last-started-at: option<u64>,
 		/// The frame of the engine that the song is over at when it plays on: the first one without it, at
-		/// its own end or at that of its fade-out. It is exact, for a `play-at` that follows without a gap.
-		/// It is known from about 10 seconds before the end and during a fade-out. Nothing before that, and
-		/// while the song doesn't play.
+		/// its own end or at that of its fade-out, whichever comes first. It is exact, for a `play-at` that
+		/// follows without a gap. It is known from about 10 seconds before. Nothing before that, and while
+		/// the song doesn't play.
 		ends-at: option<u64>,
 		/// The load that brought the song that is in the deck.
 		load-id: option<u64>,

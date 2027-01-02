@@ -64,7 +64,8 @@ const WINDOWS = [
 
 const TITLE = 'button[data-drag-handle]';
 const NAME_FIELD = 'input[aria-label="Window name"]';
-const BOX = '[role="tooltip"]';
+/** Not the one in the status bar, which is always in the page while something is wrong. */
+const BOX = '[data-window-id] [role="tooltip"]';
 const ADD_WINDOW = '[data-testid="menu-modules-add-window"]';
 const SUBMENU_ITEM = '[role="menu"][aria-label="Add new window"] button';
 const DIALOG = '[data-modal] [role="dialog"]:not([inert])';
@@ -217,10 +218,10 @@ describe('the title of the window of a plugin', () => {
 		);
 	};
 
-	const start = async (language = 'en') => {
+	const start = async (language = 'en', locale = 'en_US.UTF-8') => {
 		app = await startApp({
 			dataDir,
-			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language }
+			environment: { STREAMLINE_AUDIO_BACKEND: 'null', LANGUAGE: language, LC_ALL: locale }
 		});
 		await waitUntil('the windows', () =>
 			run<boolean>(`return document.querySelector('[data-window-id="crashed"]') !== null;`)
@@ -229,10 +230,10 @@ describe('the title of the window of a plugin', () => {
 		await ignoreFocusLossOfTheSystem(app);
 		await pageIsThere('player');
 	};
-	const startAgain = async (language?: string) => {
+	const startAgain = async (language?: string, locale?: string) => {
 		await sleep(LAYOUT_SAVED_MS);
 		await app.stop();
-		await start(language);
+		await start(language, locale);
 	};
 
 	const startWithWindows = async () => {
@@ -483,7 +484,7 @@ describe('the title of the window of a plugin', () => {
 	it('is in the language of the app', async () => {
 		await giveName('');
 
-		await startAgain('nl');
+		await startAgain('nl', 'nl_NL.UTF-8');
 
 		await titleIs('player', 'Jinglespeler: Hoofd');
 		await app.ui.withPointerAt(await middleOf(inWindow('player', TITLE)), async () => {

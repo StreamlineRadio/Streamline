@@ -26,7 +26,7 @@ codegen-units = 1
 strip = true
 ```
 
-The profile only makes the file smaller: the hello-module is 210 KB with it.
+The profile only makes the file smaller: the hello-module is 230 KB with it.
 
 ## The module
 
@@ -52,9 +52,9 @@ impl Module for Hello {
 streamline_sdk::module!(Hello);
 ```
 
-There is one `Hello` for each instance, so for each window. `start` makes it, and can already do everything: follow others, show state and send commands. `receive` gets one message at a time of what you subscribed to. `settings_changed` and `timer_rang` are the other functions that you can write, see below.
+There is one `Hello` for each instance, so for each window. `start` makes it, and can already do everything: follow others, show state and send commands. `receive` gets one message at a time of what you subscribed to. `settings_changed`, `timer_rang`, `background_sent` and `background_ended` are the other functions that you can write, see below.
 
-An instance does one thing at a time. While a command waits for the answer of another module, the next command and the next message wait too.
+An instance does one thing at a time. While a command waits for the answer of another module, the next command and the next message wait too. What takes long can run [in the background](#background-work).
 
 `streamline_sdk::instance_id()` gives the id of the instance: that of its window. A singleton and a plugin without a window have one instance, with the id of the plugin.
 
@@ -285,7 +285,7 @@ std::fs::write(folder.join("requests.new"), text)?;
 std::fs::rename(folder.join("requests.new"), folder.join("requests.txt"))?;
 ```
 
-A network disk or a server can take long to answer. Only your instance waits for it, but its other commands, messages and timers wait too. So keep it short:
+A network disk or a server can take long to answer. Only your instance waits for it, but its other commands, messages and timers wait too. So keep it short, or do it [in the background](#background-work):
 
 - `TcpStream::connect_timeout` and `set_read_timeout` say how long you wait for a server. Without them that can be forever.
 - A command, a message or a timer may compute for 10 seconds. Waiting doesn't count. After that the app stops the instance, and the log says that it took too long.
@@ -377,7 +377,7 @@ let length = stream.read(&mut part)?;
 ```
 
 - The answer has to start within 30 seconds. Looking up the server, connecting, sending the body and all redirects are in that time. After that every `read` waits 30 seconds at most. `timeout` changes both.
-- Your instance waits for the server, and its other commands, messages and timers wait too. Other plugins go on.
+- Your instance waits for the server, and its other commands, messages and timers wait too. Other plugins go on. Read a stream [in the background](#background-work).
 - The app follows 10 redirects at most, also from HTTPS to HTTP. After a 303, and after a 301 or 302 of a `POST`, the next request is a `GET` without the body. After the other ones it is the same request again, with its body.
 - `Authorization`, `Cookie`, `Proxy-Authorization` and `Host` don't go along to another server or port. All other headers do, so also a key in a header with a name of its own.
 - From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`, `Range`, `User-Agent` and the conditions go along. Those are `If-Match`, `If-Modified-Since`, `If-None-Match`, `If-Range` and `If-Unmodified-Since`. A user name and password in the address of the redirect aren't sent. A request that would send its body again fails with `PermissionDenied`. When you do want that, send it to the `http://` address yourself.
@@ -406,6 +406,87 @@ What goes wrong is a `std::io::Error`. Its text says what it was and with which 
 A certificate that you made yourself only works when the system of the user trusts it.
 
 The page of a plugin has no network. It sends a command to the logic, which asks the server.
+
+## Background work
+
+Work that takes long can run next to your plugin. Your plugin still gets its commands, messages and timers then. This one records a stream until someone stops it:
+
+```rust
+use streamline_sdk::background::{self, Background};
+
+struct Recorder {
+    recording: Option<Background>,
+}
+
+impl Recorder {
+    fn record(&mut self, url: String) {
+        self.recording = Some(background::start(record, url));
+    }
+
+    fn stop(&mut self) {
+        self.recording = None;
+    }
+}
+
+fn record(url: String) -> io::Result<()> {
+    let mut stream = http::get(url)?;
+    let mut file = File::create(folders::own().join("recording.mp3"))?;
+    io::copy(&mut stream, &mut file)?;
+    Ok(())
+}
+```
+
+Dropping the `Background` stops the work at once, also while it waits for a server or a file.
+
+The work runs in a second copy of your plugin, with a memory of its own. It doesn't see your variables, also not a `static`. It gets the value that you give to `start`, and it can send you something back:
+
+```rust
+fn measure(folder: PathBuf) -> io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let bytes = entry.metadata()?.len();
+        background::send(&(entry.file_name().to_string_lossy(), bytes)).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+impl Module for Sizes {
+    fn background_sent(&mut self, _work: u32, value: Sent) {
+        let (name, bytes): (String, u64) = value.read().expect("the work sends these");
+        self.sizes.insert(name, bytes);
+    }
+
+    fn background_ended(&mut self, _work: u32, outcome: Result<(), String>) {
+        if let Err(reason) = outcome {
+            log::warn(format_args!("not all sizes are known: {reason}"));
+        }
+    }
+}
+```
+
+All that the work sends arrives, and in that order. `background_ended` comes last, with the error of your function if it gave one. When you drop the work yourself, you hear nothing of it after that. `work` is the `id()` of the `Background`, for when you have more than one.
+
+Both values go over as JSON, so a struct needs `#[derive(Serialize, Deserialize)]`. An open file or a connection can't go along. Open it in the work, and it closes when the work ends. The function can be a closure, but only one that uses nothing except its argument.
+
+The work can do what your plugin can: files, connections, `http`, the log, your settings, show state, and send commands to others. It can also send a command to your plugin itself. A few things end the instance, and the log says why:
+
+- `timers` and `state::subscribe`. Nobody would tell the work that a timer rang. Use `std::thread::sleep`.
+- `background::start`. Work can't start other work.
+- `Recorder::with`. The copy has no `Recorder`. Send what you want to tell it.
+- A panic, as everywhere else in your plugin.
+
+These are the limits:
+
+- An instance can have 8 pieces of work at once. One more doesn't start, and `background_ended` says so. Work counts until you heard that it ended, or until you drop it. In `self.recording = Some(background::start(...))` Rust starts the new one before it drops the old one. So with 8 of them, set it to `None` first.
+- The 128 MiB of memory are for the instance and its work together. Every piece takes what your plugin has when it starts, which is a little over 1 MiB for most plugins. When there is too little left, the work doesn't start and `background_ended` says so.
+- A piece of work gets half a processor core. When it computes more, it waits for its next turn. All plugins share one core, so 8 pieces that compute all the time get less than that.
+- It can go on for as long as you like. But when it computes for 10 seconds without calling the app, the app stops your instance, as it does with a command that takes too long. Reading the clock and printing count as a call too.
+- When your plugin is busy, 64 values or 1 MiB of them wait for it. After that `send` waits until there is room. One value can be 1 MiB. The value for `start` can be 15 MiB, and more ends the instance.
+- What you can have open, write in the log and show is for the instance and its work together.
+
+The work stops when your instance stops: when the user quits, turns your plugin off or closes the window, and when it crashes.
+
+In another programming language you get this from `streamline:host/background` in `crates/plugin-api/wit/host.wit`.
 
 ## Messages to the user
 
@@ -470,7 +551,7 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders` and `http` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders`, `http` and `background` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
@@ -478,7 +559,7 @@ Your logic runs on WASI 0.2. These work differently there:
 
 - `std::env::vars` is empty, so there is no `HOME` either. [`folders`](#folders) has the home folder.
 - `std::env::temp_dir` panics.
-- `std::thread::spawn` panics, and `thread::Builder` gives an error.
+- `std::thread::spawn` panics, and `thread::Builder` gives an error. Use [background work](#background-work).
 - `std::process::exit` ends the instance like a crash.
 - `std::io::stdin` is empty.
 - `std::fs::canonicalize` doesn't work with a path of Windows.

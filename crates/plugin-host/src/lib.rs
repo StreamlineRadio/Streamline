@@ -11,6 +11,7 @@
 
 mod allowance;
 mod arguments;
+mod background;
 #[cfg(test)]
 mod brought_interfaces_tests;
 mod bundled;
@@ -43,11 +44,13 @@ mod modules;
 mod names;
 mod offers;
 mod one_line;
+mod pace;
 mod package;
 mod package_reader;
 mod payload;
 mod runtime;
 mod settings_form;
+mod shared_memory;
 mod storage;
 mod switches;
 #[cfg(test)]

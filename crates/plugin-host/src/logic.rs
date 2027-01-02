@@ -7,17 +7,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use streamline_core::store::Subscription;
 use streamline_plugin_api::ModuleId;
 use tokio::sync::watch;
-use wasmtime::StoreLimits;
 use wasmtime::component::{Component, InstancePre, Linker};
 
 use crate::allowance::Allowance;
+use crate::background::Role;
 use crate::module_log::ModuleLog;
 use crate::module_settings::SettingValues;
 use crate::one_line::one_line;
+use crate::runtime::Limits;
+use crate::shared_memory::SharedMemory;
 use crate::thread_time::ThreadTime;
 use crate::timers::Timers;
 use crate::wasi::Wasi;
-use crate::{http, module_log, module_settings, timers, wasi};
+use crate::{background, http, module_log, module_settings, timers, wasi};
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
 /// 370 MB of memory. A module in Rust is between 50 KB and a few MB. One that brings an interpreter
@@ -52,16 +54,21 @@ pub enum LoadError {
     Stopped,
 }
 
-/// What the host keeps for an instance. A host function gets it with every call.
+/// What the host keeps for an instance, or for a copy of it that does background work. A host function
+/// gets it with every call.
 pub struct InstanceState {
     pub(crate) module: ModuleId,
     pub(crate) key: InstanceKey,
-    pub(crate) limits: StoreLimits,
+    /// Who waits for the answer of a command. Background work waits apart from its instance.
+    pub(crate) waits_as: u64,
+    pub(crate) role: Role,
+    pub(crate) limits: Limits,
+    pub(crate) memory: SharedMemory,
     pub(crate) time: Arc<ThreadTime>,
     /// What it follows of the state of modules.
     pub(crate) subscription: Option<Subscription>,
     /// The bytes of each field that it published, by the interface and the field.
-    pub(crate) published: HashMap<(String, String), usize>,
+    pub(crate) published: Arc<Mutex<HashMap<(String, String), usize>>>,
     /// What it prints goes there too, and that doesn't come through here.
     pub(crate) log: Arc<Mutex<ModuleLog>>,
     pub(crate) wasi: Wasi,
@@ -69,7 +76,7 @@ pub struct InstanceState {
     pub(crate) settings: watch::Receiver<SettingValues>,
     pub(crate) timers: Timers,
     /// How many messages it may show.
-    pub(crate) messages: Allowance,
+    pub(crate) messages: Arc<Mutex<Allowance>>,
 }
 
 /// Which instance it is. The host gives the id, and an instance that comes back later gets the
@@ -94,6 +101,32 @@ impl InstanceState {
     pub(crate) fn log(&self) -> MutexGuard<'_, ModuleLog> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// For a copy of the module that does background work. `number` is one that no instance has.
+    pub(crate) fn for_background_work(
+        &self,
+        memory: SharedMemory,
+        role: Role,
+        number: u64,
+    ) -> Self {
+        let log = Arc::new(Mutex::new(self.log().for_background_work()));
+        InstanceState {
+            module: self.module.clone(),
+            key: self.key.clone(),
+            waits_as: number,
+            role,
+            limits: self.limits,
+            memory,
+            time: Arc::default(),
+            subscription: None,
+            published: Arc::clone(&self.published),
+            wasi: self.wasi.for_background_work(Arc::clone(&log)),
+            log,
+            settings: self.settings.clone(),
+            timers: Timers::default(),
+            messages: Arc::clone(&self.messages),
+        }
+    }
 }
 
 impl Logic {
@@ -107,6 +140,7 @@ impl Logic {
             .and_then(|()| module_log::link(&mut linker))
             .and_then(|()| module_settings::link(&mut linker))
             .and_then(|()| timers::link(&mut linker))
+            .and_then(|()| background::link(&mut linker))
             .and_then(|()| wasi::link(&mut linker))
             .and_then(|()| http::link(&mut linker))
             .and_then(|()| linker.instantiate_pre(&component))

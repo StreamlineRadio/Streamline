@@ -45,10 +45,15 @@ pub const WALL_WASM: &[u8] = include_bytes!(env!("TEST_WALL_WASM"));
 /// What a package with that component has in `interfaces/`.
 pub const WALL_WIT: &str = include_str!("../wall/wit/wall.wit");
 
-/// A WASM component that uses what the host gives a module for itself, such as the log and the timers.
-/// It implements `test:background@1`, has the SDK and imports only the host API. The match in
-/// `background/src/lib.rs` says what its one command does.
+/// A WASM component that uses what the host gives a module for itself, such as the log, the timers and
+/// background work. It implements `test:background@1`, has the SDK and imports only the host API. The
+/// match in `background/src/lib.rs` says what its one command does.
 pub const BACKGROUND_WASM: &[u8] = include_bytes!(env!("TEST_BACKGROUND_WASM"));
+
+/// A WASM component that sends commands to others, itself and in background work. It implements
+/// `test:caller@1` and controls it, has the SDK and imports only the host API. `caller/wit` says what
+/// its commands do.
+pub const CALLER_WASM: &[u8] = include_bytes!(env!("TEST_CALLER_WASM"));
 
 /// The example of the SDK, `sdk/examples/hello-module`.
 pub const HELLO_WASM: &[u8] = include_bytes!(env!("HELLO_MODULE_WASM"));

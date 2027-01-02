@@ -6,32 +6,38 @@
 //! thread back at every tick, so the others wait a tick for it and not until it is done. A module
 //! that waits in a host function doesn't have the thread at all.
 //!
+//! Background work of an instance is a task there too, see `background.rs`. It gets half of the thread
+//! at most.
+//!
 //! Whatever the code of a module does, it can end its own instance and nothing else.
 //!
 //! Nobody waits for this thread without meaning to: a call is in the queue or refused at once,
 //! and the answer is a future.
 
-use std::collections::HashMap;
 use std::future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use streamline_core::store::{LIVE_INTERVAL, StoreUpdate};
+use streamline_core::store::{LIVE_INTERVAL, StoreUpdate, Subscription};
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
-use tokio::time::sleep_until;
+use tokio::time::{sleep, sleep_until};
 use wasmtime::component::{
-    Component, ComponentExportIndex, ComponentNamedList, Linker, Lower, TypedFunc, Val,
+    Component, ComponentExportIndex, ComponentNamedList, Lift, Linker, Lower, TypedFunc, Val,
 };
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
+use wasmtime::{CallHook, Config, Engine, Store, Trap, UpdateDeadline};
 
 use crate::allowance::Allowance;
 use crate::arguments::fits;
+use crate::background::{
+    BACKGROUND_LISTENER, BACKGROUND_WORK, Heard, Inbox, Job, Role, What, Works,
+};
 use crate::compile_cache::CompileCache;
 use crate::compile_process::CompileProgram;
 use crate::compiler::{Attempt, Compiler};
@@ -42,6 +48,8 @@ use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_log::ModuleLog;
 use crate::module_settings::{SETTINGS_LISTENER, SettingValues};
 use crate::one_line::one_line;
+use crate::pace::Pace;
+use crate::shared_memory::SharedMemory;
 use crate::thread_time::ThreadTime;
 use crate::timers::{TIMER_LISTENER, Timers};
 use crate::wasi::SharedWasi;
@@ -57,21 +65,15 @@ const TICK: Duration = Duration::from_millis(10);
 /// The most that a module hands to the host in one call: an answer, or the arguments of a host function.
 const HOST_CALL_BYTES: usize = 16 << 20;
 
-// A module in Rust has one memory, two tables and three parts (core WASM instances). The memory
-// limit is for each memory, so a second one would double it. The others take memory of the host
-// that no limit counts, so there are only as many as other toolchains could need.
-const MEMORIES: usize = 1;
-const TABLES: usize = 10;
-const TABLE_ELEMENTS: usize = 100_000;
-const PARTS: usize = 10;
-
 /// What an instance may use. A call that needs more time ends the instance.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// How long a call may compute. Waiting in a host function doesn't count, and neither does the
-    /// time that something else on the computer had the thread.
+    /// time that something else on the computer had the thread. Background work may compute this long
+    /// without calling the host.
     pub time: Duration,
-    /// The memory of the instance. It gets no more, and may go on without.
+    /// The memory of the instance and its background work together. They get no more, and may go on
+    /// without.
     pub memory_bytes: usize,
 }
 
@@ -141,7 +143,7 @@ pub struct ModuleRuntime {
     refused_calls: Arc<AtomicU64>,
     log_budget: Arc<LogBudget>,
     /// The number of the next instance.
-    next_number: AtomicU64,
+    next_number: Arc<AtomicU64>,
     thread: Mutex<Option<RuntimeThread>>,
 }
 
@@ -192,7 +194,7 @@ impl ModuleRuntime {
             running: is_running,
             refused_calls: Arc::default(),
             log_budget: Arc::default(),
-            next_number: AtomicU64::new(0),
+            next_number: Arc::default(),
             thread: Mutex::new(Some(RuntimeThread { running, thread })),
         }
     }
@@ -273,23 +275,28 @@ impl ModuleRuntime {
         let budget = Arc::clone(&self.log_budget);
         let log = ModuleLog::new(logic.module.clone(), key.id.clone(), budget);
         let log = Arc::new(Mutex::new(log));
+        let messages = Allowance::new(module_messages::AT_ONCE, 1);
+        let (works, inbox) = Works::new(logic.clone(), Arc::clone(&self.next_number));
         let state = InstanceState {
             module: logic.module.clone(),
             wasi: self.wasi.instance(&logic.module, Arc::clone(&log)),
             log,
             key: key.clone(),
-            limits: store_limits(self.limits.memory_bytes),
+            waits_as: key.number,
+            role: Role::Instance(works),
+            limits: self.limits,
+            memory: SharedMemory::new(self.limits.memory_bytes),
             time: Arc::default(),
             subscription: None,
-            published: HashMap::new(),
+            published: Arc::default(),
             settings,
             timers: Timers::default(),
-            messages: Allowance::new(module_messages::AT_ONCE, 1),
+            messages: Arc::new(Mutex::new(messages)),
         };
         let task = self.tasks.spawn(run(
             logic.clone(),
             state,
-            self.limits,
+            inbox,
             started,
             may_go,
             queue,
@@ -514,23 +521,20 @@ enum Work {
     Receive(Vec<Message>),
     SettingsChanged,
     Ring,
+    Hear(Heard),
 }
 
-/// The task of an instance. It takes a call, the state that the module follows, a change of its
-/// settings or a timer, whichever is there. While it is busy that state waits in the queue of the
-/// store, which gives a snapshot once it is full. The others don't pile up: only the latest settings
-/// count, and a timer rings once.
+/// The task of an instance. A crash of its background work ends it too, whatever it is doing.
 async fn run(
     logic: Logic,
     state: InstanceState,
-    limits: Limits,
+    inbox: Inbox,
     started: oneshot::Sender<Result<(), CallError>>,
     may_go: oneshot::Receiver<()>,
-    mut queue: async_mpsc::Receiver<Call>,
+    queue: async_mpsc::Receiver<Call>,
     running: watch::Sender<Option<Crash>>,
 ) {
-    let mut settings = state.settings.clone();
-    let mut guest = match Guest::start(&logic, state, limits).await {
+    let guest = match Guest::start(&logic, state).await {
         Ok(guest) => guest,
         Err(crash) => {
             let _ = started.send(Err(CallError::Crashed(crash)));
@@ -541,21 +545,42 @@ async fn run(
     if may_go.await.is_err() {
         return;
     }
+    let Inbox {
+        queue: heard,
+        mut crashed,
+    } = inbox;
+    let crash = tokio::select! {
+        biased;
+        crash = crashed.recv() => crash,
+        crash = work(guest, queue, heard) => crash,
+    };
+    running.send_replace(crash);
+}
+
+/// What an instance does until it ends. It takes a call, the state that the module follows, a change of
+/// its settings, a timer or what its background work sent, whichever is there. While it is busy that
+/// state waits in the queue of the store, which gives a snapshot once it is full, and the background work
+/// waits itself. The others don't pile up: only the latest settings count, and a timer rings once.
+async fn work(
+    mut guest: Guest,
+    mut queue: async_mpsc::Receiver<Call>,
+    mut heard: async_mpsc::Receiver<Heard>,
+) -> Option<Crash> {
+    let mut settings = guest.store.data().settings.clone();
     let mut next_live = Instant::now();
     loop {
+        let state = guest.store.data();
         let work = tokio::select! {
-            call = queue.recv() => match call {
-                Some(call) => Work::Call(call),
-                None => return,
-            },
-            update = guest.next_update(next_live) => {
+            call = queue.recv() => Work::Call(call?),
+            update = next_update(state.subscription.as_ref(), next_live) => {
                 if !update.live.is_empty() {
                     next_live = Instant::now() + LIVE_INTERVAL;
                 }
                 Work::Receive(module_state::messages(update))
             }
             Ok(()) = settings.changed() => Work::SettingsChanged,
-            () = guest.until_a_timer_is_due() => Work::Ring,
+            () = until_due(state.timers.next_due()) => Work::Ring,
+            Some(heard) = heard.recv() => Work::Hear(heard),
         };
         let done = match work {
             Work::Call(call) => {
@@ -565,8 +590,7 @@ async fn run(
                     // Whoever hears of the crash finds the instance unavailable.
                     drop((guest, queue));
                     let _ = call.reply.send(result);
-                    running.send_replace(Some(crash));
-                    return;
+                    return Some(crash);
                 }
                 let _ = call.reply.send(result);
                 Ok(())
@@ -574,13 +598,37 @@ async fn run(
             Work::Receive(messages) => guest.receive(messages).await,
             Work::SettingsChanged => guest.settings_changed().await,
             Work::Ring => guest.ring().await,
+            Work::Hear(heard) => guest.hear(heard).await,
         };
         if let Err(crash) = done {
-            drop((guest, queue));
-            running.send_replace(Some(crash));
-            return;
+            return Some(crash);
         }
     }
+}
+
+/// What comes next of what the module follows. It never comes when it follows nothing.
+async fn next_update(subscription: Option<&Subscription>, live_from: Instant) -> StoreUpdate {
+    match subscription {
+        Some(subscription) => subscription.next(live_from).await,
+        None => future::pending().await,
+    }
+}
+
+async fn until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => sleep_until(due.into()).await,
+        None => future::pending().await,
+    }
+}
+
+/// Has a new copy of a module do its background work, and then drops the copy.
+pub(crate) async fn run_background_work(
+    logic: &Logic,
+    state: InstanceState,
+    job: Job,
+) -> Result<Result<(), String>, Crash> {
+    let mut guest = Guest::start(logic, state).await?;
+    guest.run(job).await
 }
 
 /// The code of a module with its memory.
@@ -590,18 +638,24 @@ struct Guest {
 }
 
 impl Guest {
-    async fn start(logic: &Logic, state: InstanceState, limits: Limits) -> Result<Self, Crash> {
+    async fn start(logic: &Logic, state: InstanceState) -> Result<Self, Crash> {
+        let time_limit = state.limits.time;
+        let is_background_work = matches!(state.role, Role::BackgroundWork(_));
         let mut store = Store::new(logic.component.engine(), state);
-        store.limiter(|state| &mut state.limits);
+        store.limiter(|state| &mut state.memory);
         // The bytes of one call. This counts nothing that a module computes.
         store.set_hostcall_fuel(HOST_CALL_BYTES);
-        store.epoch_deadline_callback(move |state| {
-            Ok(if state.data().time.spent() > limits.time {
-                UpdateDeadline::Interrupt
-            } else {
-                UpdateDeadline::Yield(1)
-            })
-        });
+        if is_background_work {
+            limit_background_work(&mut store, time_limit);
+        } else {
+            store.epoch_deadline_callback(move |state| {
+                Ok(if state.data().time.spent() > time_limit {
+                    UpdateDeadline::Interrupt
+                } else {
+                    UpdateDeadline::Yield(1)
+                })
+            });
+        }
         let time = begin(&mut store);
         let started = time
             .measure(logic.component.instantiate_async(&mut store))
@@ -619,34 +673,13 @@ impl Guest {
     }
 
     /// A function that the host knows the type of. `None` when the module doesn't have it like that.
-    fn typed_function<Arguments: ComponentNamedList + Lower>(
+    fn typed_function<Arguments: ComponentNamedList + Lower, Results: ComponentNamedList + Lift>(
         &mut self,
         interface: &str,
         function: &str,
-    ) -> Option<TypedFunc<Arguments, ()>> {
+    ) -> Option<TypedFunc<Arguments, Results>> {
         let function = self.function(interface, function)?;
         self.instance.get_typed_func(&mut self.store, function).ok()
-    }
-
-    /// What comes next of what the module follows. It never comes when it follows nothing.
-    fn next_update(&self, live_from: Instant) -> impl Future<Output = StoreUpdate> {
-        let subscription = self.store.data().subscription.as_ref();
-        async move {
-            match subscription {
-                Some(subscription) => subscription.next(live_from).await,
-                None => future::pending().await,
-            }
-        }
-    }
-
-    fn until_a_timer_is_due(&self) -> impl Future<Output = ()> {
-        let due = self.store.data().timers.next_due();
-        async move {
-            match due {
-                Some(due) => sleep_until(due.into()).await,
-                None => future::pending().await,
-            }
-        }
     }
 
     /// Gives the module what it follows, in as many calls as it takes.
@@ -687,6 +720,54 @@ impl Guest {
             return Ok(());
         };
         self.tell(&ring, "ring", (timer,)).await
+    }
+
+    /// Hears of background work, unless the module dropped that.
+    async fn hear(&mut self, heard: Heard) -> Result<(), Crash> {
+        let Role::Instance(works) = &mut self.store.data_mut().role else {
+            return Ok(());
+        };
+        if !works.wants(&heard) {
+            return Ok(());
+        }
+        match heard.what {
+            What::Sent(value) => {
+                if let Some(sent) = self.typed_function(BACKGROUND_LISTENER, "sent") {
+                    return self.tell(&sent, "sent", (heard.work_id, value)).await;
+                }
+            }
+            What::Ended(outcome) => {
+                if let Some(ended) = self.typed_function(BACKGROUND_LISTENER, "ended") {
+                    return self.tell(&ended, "ended", (heard.work_id, outcome)).await;
+                }
+            }
+        }
+        self.store.data().log().warn_once(
+            "a module starts background work and doesn't export the background-listener",
+        );
+        Ok(())
+    }
+
+    /// Does background work. What the module prints is in the log while it goes on.
+    async fn run(&mut self, job: Job) -> Result<Result<(), String>, Crash> {
+        let Some(run) = self.typed_function(BACKGROUND_WORK, "run") else {
+            return Ok(Err("the module doesn't export background-work".to_owned()));
+        };
+        let log = Arc::clone(&self.store.data().log);
+        let ran = {
+            let time = begin(&mut self.store);
+            let mut ran = pin!(time.measure(run.call_async(&mut self.store, job)));
+            future::poll_fn(|context| {
+                let poll = ran.as_mut().poll(context);
+                if poll.is_pending() {
+                    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.write_printed_lines();
+                }
+                poll
+            })
+            .await
+        };
+        finish(&mut self.store, "background work", ran).map(|(outcome,)| outcome)
     }
 
     /// Calls a function that has no answer.
@@ -748,14 +829,26 @@ fn finish<T>(
     }
 }
 
-fn store_limits(memory_bytes: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(memory_bytes)
-        .memories(MEMORIES)
-        .tables(TABLES)
-        .table_elements(TABLE_ELEMENTS)
-        .instances(PARTS)
-        .build()
+/// Looks at every tick how much the work computes, and whether it called the host since the last one.
+fn limit_background_work(store: &mut Store<InstanceState>, time_limit: Duration) {
+    let calls = Arc::new(AtomicU32::new(0));
+    let calls_of_host = Arc::clone(&calls);
+    store.call_hook(move |_, hook| {
+        if matches!(hook, CallHook::CallingHost) {
+            calls_of_host.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let mut pace = Pace::new(time_limit);
+    store.epoch_deadline_callback(move |state| {
+        // The tick is one too.
+        let has_called = calls.swap(0, Ordering::Relaxed) > 1;
+        Ok(match pace.pause(state.data().time.spent(), has_called) {
+            None => UpdateDeadline::Interrupt,
+            Some(Duration::ZERO) => UpdateDeadline::Yield(1),
+            Some(pause) => UpdateDeadline::YieldCustom(1, Box::pin(sleep(pause))),
+        })
+    });
 }
 
 #[cfg(test)]

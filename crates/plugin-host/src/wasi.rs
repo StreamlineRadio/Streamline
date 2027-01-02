@@ -78,22 +78,12 @@ impl SharedWasi {
     }
 
     pub(crate) fn instance(&self, module: &ModuleId, log: Arc<Mutex<ModuleLog>>) -> Wasi {
-        let wasi_ctx = WasiCtx::builder()
-            .stdout(Printer(Arc::clone(&log)))
-            .stderr(Printer(Arc::clone(&log)))
-            .inherit_network()
-            .allow_tcp(true)
-            .allow_udp(true)
-            .allow_ip_name_lookup(true)
-            .build();
-        let mut table = ResourceTable::new();
-        table.set_max_capacity(TABLE_ENTRIES);
         let calls = self.calls.of(module);
         let root = Descriptor::Dir(self.root.clone());
         let root = OpenFile::new(root, PathBuf::new(), None, Arc::clone(&calls));
         Wasi {
-            wasi_ctx,
-            table,
+            wasi_ctx: wasi_ctx(&log),
+            table: table(),
             log,
             calls,
             root: Arc::new(root),
@@ -104,6 +94,23 @@ impl SharedWasi {
             closing: Vec::new(),
         }
     }
+}
+
+fn wasi_ctx(log: &Arc<Mutex<ModuleLog>>) -> WasiCtx {
+    WasiCtx::builder()
+        .stdout(Printer(Arc::clone(log)))
+        .stderr(Printer(Arc::clone(log)))
+        .inherit_network()
+        .allow_tcp(true)
+        .allow_udp(true)
+        .allow_ip_name_lookup(true)
+        .build()
+}
+
+fn table() -> ResourceTable {
+    let mut table = ResourceTable::new();
+    table.set_max_capacity(TABLE_ENTRIES);
+    table
 }
 
 /// What an instance has open.
@@ -145,6 +152,22 @@ impl Closing {
 }
 
 impl Wasi {
+    /// For a copy of the module. What it opens counts with what the instance has open.
+    pub(crate) fn for_background_work(&self, log: Arc<Mutex<ModuleLog>>) -> Self {
+        Wasi {
+            wasi_ctx: wasi_ctx(&log),
+            table: table(),
+            log,
+            calls: Arc::clone(&self.calls),
+            root: Arc::clone(&self.root),
+            open_of_all: Arc::clone(&self.open_of_all),
+            uploads_of_all: Arc::clone(&self.uploads_of_all),
+            open: Arc::clone(&self.open),
+            sockets: HashMap::new(),
+            closing: Vec::new(),
+        }
+    }
+
     pub(crate) fn warn_once(&self, warning: &'static str) {
         self.log().warn_once(warning);
     }

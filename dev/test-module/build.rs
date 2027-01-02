@@ -10,8 +10,9 @@ const HELLO_MODULE: &str = "../../sdk/examples/hello-module";
 const SONG_LIST: &str = "../../sdk/examples/song-list";
 
 /// The folder of each test module, with the variable that says where its component is.
-const MODULES: [(&str, &str); 7] = [
+const MODULES: [(&str, &str); 8] = [
     ("background", "TEST_BACKGROUND_WASM"),
+    ("caller", "TEST_CALLER_WASM"),
     ("guest", "TEST_MODULE_WASM"),
     ("librarian", "TEST_LIBRARIAN_WASM"),
     ("peer", "TEST_PEER_WASM"),

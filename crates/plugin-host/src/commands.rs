@@ -159,6 +159,12 @@ pub type AppCommands = dyn Fn(AppCommand<'_>) -> AppAnswer + Send + Sync;
 
 pub type AppAnswer = Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send>>;
 
+/// Logic that sends a command: an instance, or background work of it, which waits apart.
+struct LogicSender {
+    instance: InstanceKey,
+    waits_as: u64,
+}
+
 /// Who gets a command once it may be sent.
 enum Target {
     Module(ModuleTarget),
@@ -224,7 +230,7 @@ impl Modules {
     /// Sends a command for the logic of an instance, which waits for the result.
     async fn send_from_logic(
         &self,
-        sender: InstanceKey,
+        LogicSender { instance, waits_as }: LogicSender,
         contract: &Contract,
         interface: &str,
         command: &str,
@@ -234,14 +240,14 @@ impl Modules {
         let Some((Val::String(target_id), arguments)) = all_arguments.split_first() else {
             return Err(CommandError::Unsupported);
         };
-        let target = match self.target(&sender.id, contract, target_id, interface, command)? {
+        let target = match self.target(&instance.id, contract, target_id, interface, command)? {
             Target::Module(target) => target,
             Target::App(commands) => {
                 between_modules(signature.check_arguments(all_arguments))?;
                 let sender = self
                     .running()
-                    .get(&sender.id)
-                    .filter(|running| running.instance.key == sender)
+                    .get(&instance.id)
+                    .filter(|running| running.instance.key == instance)
                     .map(Running::sender)
                     .ok_or(CommandError::Unavailable)?;
                 let command = AppCommand {
@@ -258,7 +264,7 @@ impl Modules {
         // take much more memory.
         between_modules(target.command.signature.check_arguments(arguments))?;
         // Until the answer is there, or the sender is gone.
-        let _waiting = self.waits.begin(sender.number, target.number)?;
+        let _waiting = self.waits.begin(waits_as, target.number)?;
         let answer = self.call(target_id, &target, arguments.to_vec())?.await?;
         checked(answer, signature)
     }
@@ -468,7 +474,10 @@ pub(crate) fn link(
                     let signature = Arc::clone(&signature);
                     let (interface, command) = (interface.clone(), command.clone());
                     Box::new(async move {
-                        let sender = caller.data().key.clone();
+                        let sender = LogicSender {
+                            instance: caller.data().key.clone(),
+                            waits_as: caller.data().waits_as,
+                        };
                         let answer = modules
                             .send_from_logic(
                                 sender, &contract, &interface, &command, &signature, arguments,

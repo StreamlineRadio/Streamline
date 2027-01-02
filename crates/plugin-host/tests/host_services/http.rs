@@ -1060,6 +1060,20 @@ fn a_module_that_waits_for_a_server_holds_up_nobody() {
     }
 }
 
+/// Background work reads a stream while the module goes on, until the module drops it.
+#[test]
+fn background_work_reads_an_answer_until_it_is_dropped() {
+    let rig = Rig::headless("com.alice.plays-on");
+    let (endless, is_gone) = endless(Server::http);
+
+    rig.work("measure an answer", &endless.url());
+
+    rig.assert_goes_on(&rig.module_id);
+    assert!(is_gone.recv_timeout(Duration::from_millis(300)).is_err());
+    rig.stop_work();
+    is_gone.recv_timeout(SOON).expect("the connection closes");
+}
+
 /// What can end an instance while it is busy with a server.
 #[test]
 fn the_connection_closes_with_the_instance() {

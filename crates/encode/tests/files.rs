@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use jiff::ToSpan;
 use jiff::civil::{DateTime, date};
+use jiff::tz::TimeZone;
 use streamline_encode::{
     BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderState, EncoderStatus, FlacCodec,
     MakeCodec, Mp3Codec, OpusCodec, PcmFormat, PcmWriter, Rotation, StreamTags, VorbisCodec,
@@ -574,9 +575,9 @@ fn encode_until(
     rotation: Rotation,
     pcm: &[f32],
 ) -> ByteReader {
+    let clock = Box::new(move || now.to_zoned_datetime(TimeZone::UTC).unwrap());
     let (encoder, mut writer, reader) =
-        Encoder::start_files_with_clock(make_codec, rotation, Box::new(move || now), |_| {})
-            .unwrap();
+        Encoder::start_files_with_clock(make_codec, rotation, clock, |_| {}).unwrap();
     writer.push(pcm);
     drop(encoder);
     reader
@@ -762,7 +763,10 @@ impl OnAClock {
         let (encoder, writer, reader) = Encoder::start_files_with_clock(
             make_codec,
             rotation,
-            Box::new(move || *clock.lock().unwrap()),
+            Box::new(move || {
+                let now = *clock.lock().unwrap();
+                now.to_zoned_datetime(TimeZone::UTC).unwrap()
+            }),
             |_| {},
         )
         .unwrap();

@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::ZonedDateTime;
-use jiff::civil::{DateTime, date};
+use jiff::civil::date;
+use jiff::tz::TimeZone;
 use streamline_encode::{
     BitrateMode, Clock, Codec, CodecError, Encoder, EncoderStatus, FlacCodec, MakeCodec, Mp3Codec,
     OpusCodec, PcmFormat, PcmWriter, Rotation, StreamTags, VorbisCodec,
@@ -81,7 +82,7 @@ impl Recording {
         make_codec: MakeCodec,
         rotation: Rotation,
     ) -> Self {
-        let clock = Box::new(|| ZonedDateTime::now().datetime());
+        let clock = Box::new(ZonedDateTime::now);
         Self::begin(make_codec, rotation, clock, |reader, on_status| {
             FileOutput::start(text(template), extension, reader, on_status)
         })
@@ -95,7 +96,7 @@ impl Recording {
     }
 
     fn on(disk: impl Disk, template: &Path, make_codec: MakeCodec) -> Self {
-        let clock = Box::new(|| ZonedDateTime::now().datetime());
+        let clock = Box::new(ZonedDateTime::now);
         Self::begin(
             make_codec,
             Rotation::default(),
@@ -274,8 +275,9 @@ fn the_files_together_are_the_audio_that_went_in() {
     assert!(played == pcm);
 }
 
-fn at(hour: i8, minute: i8, second: i8, millisecond: i32) -> DateTime {
-    date(2027, 1, 2).at(hour, minute, second, 1_000_000 * millisecond)
+fn at(hour: i8, minute: i8, second: i8, millisecond: i32) -> ZonedDateTime {
+    let time = date(2027, 1, 2).at(hour, minute, second, 1_000_000 * millisecond);
+    time.to_zoned_datetime(TimeZone::UTC).unwrap()
 }
 
 fn on_the_clock(seconds: u64) -> Rotation {

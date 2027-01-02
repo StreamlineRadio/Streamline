@@ -2,13 +2,14 @@
 
 use std::ops::Range;
 
-use jiff::SignedDuration;
 use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, ZonedDateTime};
 
 use crate::encoder::INPUT_SAMPLE_RATE;
 
 /// Gives the date and the time where the computer is.
-pub type Clock = Box<dyn FnMut() -> DateTime + Send>;
+pub type Clock = Box<dyn FnMut() -> ZonedDateTime + Send>;
 
 /// A clock that goes this much from one block to the next, on top of the audio, was set to another
 /// time. Less is a clock that is put right, or audio that came late.
@@ -52,7 +53,8 @@ impl RecordingClock {
     /// is audio between them. So it doesn't matter how long the block waited in the ring, and the
     /// sound can go a little faster or slower than the clock.
     pub(crate) fn time_of(&mut self, block: Range<u64>, written: u64) -> BlockTime {
-        let starts = (self.clock)() - length(written - block.start);
+        let now = (self.clock)();
+        let starts = now.datetime() - length(written - block.start);
         let first_frame = starts - length(block.start);
         let before = self.first_frame.replace(first_frame);
         let Some(every) = self.every else {
@@ -61,17 +63,18 @@ impl RecordingClock {
                 next_file: None,
             };
         };
+        let time_zone = now.time_zone();
         match before {
-            None => self.next_mark = mark_after(starts, every),
+            None => self.next_mark = mark_after(starts, every, time_zone),
             Some(before) if first_frame.duration_since(before).abs() > MOST_CORRECTION => {
-                self.next_mark = mark_after(starts - LATEST_START, every);
+                self.next_mark = mark_after(starts - LATEST_START, every, time_zone);
             }
             Some(_) => {}
         }
         let moment = self.next_mark.max(starts);
         let frame = frames(moment.duration_since(starts));
         let next_file = (frame < block.end - block.start).then(|| {
-            self.next_mark = mark_after(moment, every);
+            self.next_mark = mark_after(moment, every, time_zone);
             (frame, moment)
         });
         BlockTime { starts, next_file }
@@ -79,9 +82,15 @@ impl RecordingClock {
 }
 
 /// The first multiple of `every` seconds since midnight that comes after `moment`, or the next
-/// midnight when that is sooner.
-fn mark_after(moment: DateTime, every: i64) -> DateTime {
+/// midnight when that is sooner. When summer time starts at midnight, the day starts at 01:00, and
+/// that is a mark in place of its midnight.
+fn mark_after(moment: DateTime, every: i64, time_zone: &TimeZone) -> DateTime {
     const DAY: i64 = 24 * 3_600;
+    if let Ok(day) = moment.date().to_zoned_datetime(time_zone.clone())
+        && moment < day.datetime()
+    {
+        return day.datetime();
+    }
     let midnight = moment.start_of_day();
     let seconds = moment.duration_since(midnight).as_secs();
     let mark = (seconds / every + 1) * every;
@@ -100,8 +109,8 @@ fn frames(length: SignedDuration) -> u64 {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use jiff::ToSpan;
     use jiff::civil::date;
-    use jiff::{ToSpan, ZonedDateTime};
 
     use super::*;
 
@@ -123,12 +132,16 @@ mod tests {
     impl Computer {
         /// `start` is a time in Amsterdam.
         fn new(start: DateTime, every_minutes: i64) -> Self {
-            let now = Arc::new(Mutex::new(start.in_tz("Europe/Amsterdam").unwrap()));
+            Self::new_in("Europe/Amsterdam", start, every_minutes)
+        }
+
+        fn new_in(time_zone: &str, start: DateTime, every_minutes: i64) -> Self {
+            let now = Arc::new(Mutex::new(start.in_tz(time_zone).unwrap()));
             let clock = Arc::clone(&now);
             Self {
                 now,
                 clock: RecordingClock::new(
-                    Box::new(move || clock.lock().unwrap().datetime()),
+                    Box::new(move || clock.lock().unwrap().clone()),
                     Some(60 * every_minutes),
                 ),
                 taken: 0,
@@ -167,15 +180,19 @@ mod tests {
         /// As somebody does who sets the clock.
         fn set(&self, to: DateTime) {
             let mut now = self.now.lock().unwrap();
-            *now = to.in_tz("Europe/Amsterdam").unwrap();
+            *now = to.to_zoned_datetime(now.time_zone().clone()).unwrap();
         }
 
         /// The moments of the files, in one line.
         fn times(&self) -> String {
+            self.times_as("%H:%M")
+        }
+
+        fn times_as(&self, format: &str) -> String {
             let times = self.files.iter().map(|(_, moment)| {
                 assert_eq!(moment.subsec_nanosecond(), 0, "{moment}");
                 assert_eq!(moment.second(), 0, "{moment}");
-                moment.strftime("%H:%M").to_string()
+                moment.strftime(format).to_string()
             });
             times.collect::<Vec<_>>().join(" ")
         }
@@ -282,24 +299,106 @@ mod tests {
         }
     }
 
+    /// In Cairo it is 01:00 after 23:59 on that day. In Apia, 30 December was not there at all.
+    #[test]
+    fn a_day_without_a_midnight_starts_a_file_with_its_first_moment() {
+        let cairo = ("Africa/Cairo", date(2026, 4, 23).at(20, 0, 0, 0));
+        let apia = ("Pacific/Apia", date(2011, 12, 29).at(20, 0, 0, 0));
+        for ((time_zone, start), every_minutes, hours, files) in [
+            (cairo, 1_440, 52, "24/01:00 25/00:00 26/00:00"),
+            (
+                cairo,
+                420,
+                28,
+                "23/21:00 24/01:00 24/07:00 24/14:00 24/21:00 25/00:00",
+            ),
+            (cairo, 90, 7, "23/21:00 23/22:30 24/01:00 24/01:30 24/03:00"),
+            (cairo, 60, 6, "23/21:00 23/22:00 23/23:00 24/01:00 24/02:00"),
+            (apia, 1_440, 29, "31/00:00 01/00:00"),
+            (apia, 420, 12, "29/21:00 31/00:00 31/07:00"),
+            (apia, 60, 6, "29/21:00 29/22:00 29/23:00 31/00:00 31/01:00"),
+        ] {
+            let mut computer = Computer::new_in(time_zone, start, every_minutes);
+
+            computer.record_in_blocks_of(7 * RATE, hours * 3_600);
+
+            let case = format!("{time_zone}, {every_minutes} minutes");
+            assert_eq!(computer.times_as("%d/%H:%M"), files, "{case}");
+            let start = start.in_tz(time_zone).unwrap();
+            for (frame, moment) in computer.files {
+                let recorded = start.duration_until(&moment.in_tz(time_zone).unwrap());
+                assert_eq!(frame, recorded.as_secs() as u64 * RATE, "{case}: {moment}");
+            }
+        }
+    }
+
+    /// On the Azores it is 00:00 again after 00:59, as the hour that comes twice in Amsterdam. In
+    /// Cairo it is 23:00 again after 23:59, so the clock gets to midnight only once.
+    #[test]
+    fn a_midnight_starts_a_file_every_time_that_the_clock_gets_there() {
+        let azores = ("Atlantic/Azores", date(2026, 10, 24).at(22, 0, 0, 0));
+        let cairo = ("Africa/Cairo", date(2026, 10, 29).at(22, 0, 0, 0));
+        for ((time_zone, start), every_minutes, files) in [
+            (azores, 1_440, "00:00 00:00"),
+            (azores, 60, "23:00 00:00 00:00 01:00 02:00"),
+            (cairo, 1_440, "00:00"),
+            (cairo, 60, "23:00 23:00 00:00 01:00 02:00"),
+        ] {
+            let mut computer = Computer::new_in(time_zone, start, every_minutes);
+
+            computer.record_in_blocks_of(7 * RATE, 5 * 3_600 + 60);
+
+            assert_eq!(
+                computer.times(),
+                files,
+                "{time_zone}, {every_minutes} minutes"
+            );
+        }
+    }
+
     /// The audio of the last moment before the change can come a little after it.
     #[test]
     fn a_file_that_starts_with_the_change_to_summer_time_may_be_a_little_late() {
-        let day = date(2027, 3, 28);
-        for (milliseconds_later, first_file) in [
-            // The block starts 70 ms before the change.
-            (1_030, (BLOCK + 70 * RATE / 1_000, day.at(3, 0, 0, 0))),
-            // And this one 30 ms after it.
-            (1_130, (BLOCK, day.at(3, 0, 0, 30_000_000))),
+        for (time_zone, before, change, every_minutes) in [
+            (
+                "Europe/Amsterdam",
+                date(2027, 3, 28).at(1, 59, 59, 0),
+                date(2027, 3, 28).at(3, 0, 0, 0),
+                60,
+            ),
+            (
+                "Africa/Cairo",
+                date(2026, 4, 23).at(23, 59, 59, 0),
+                date(2026, 4, 24).at(1, 0, 0, 0),
+                1_440,
+            ),
         ] {
-            let mut computer = Computer::new(day.at(1, 59, 59, 0), 60);
-            computer.take(BLOCK);
-            computer.wait(SignedDuration::from_millis(milliseconds_later));
+            for (milliseconds_later, first_file) in [
+                // The block starts 70 ms before the change.
+                (1_030, (BLOCK + 70 * RATE / 1_000, change)),
+                // And this one 30 ms after it.
+                (1_130, (BLOCK, change + 30.milliseconds())),
+            ] {
+                let mut computer = Computer::new_in(time_zone, before, every_minutes);
+                computer.take(BLOCK);
+                computer.wait(SignedDuration::from_millis(milliseconds_later));
 
-            computer.take(BLOCK);
+                computer.take(BLOCK);
 
-            assert_eq!(computer.files, [first_file]);
+                assert_eq!(computer.files, [first_file], "{time_zone}");
+            }
         }
+    }
+
+    #[test]
+    fn a_clock_that_is_set_over_the_first_moment_of_a_day_starts_no_file() {
+        let mut computer = Computer::new_in("Africa/Cairo", date(2026, 4, 23).at(23, 0, 0, 0), 420);
+        computer.record(600);
+
+        computer.set(date(2026, 4, 24).at(1, 20, 30, 0));
+        computer.record_in_blocks_of(7 * RATE, 6 * 3_600);
+
+        assert_eq!(computer.times(), "07:00");
     }
 
     #[test]
@@ -420,7 +519,8 @@ mod tests {
 
     #[test]
     fn without_a_length_on_the_clock_no_file_starts_there() {
-        let mut clock = RecordingClock::new(Box::new(|| january(2, 15, 0, 0)), None);
+        let now = january(2, 15, 0, 0).in_tz("Europe/Amsterdam").unwrap();
+        let mut clock = RecordingClock::new(Box::new(move || now.clone()), None);
 
         let time = clock.time_of(0..2 * RATE, 3 * RATE);
 

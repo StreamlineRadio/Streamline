@@ -160,8 +160,9 @@ pub struct Rotation {
     pub every: Option<Duration>,
     /// Counts [`Rotation::every`] from midnight on the clock of the computer, in whole seconds, in
     /// place of from the start. The first file is shorter when the start is in between, and every
-    /// midnight starts a file. When the clock is set, the next file starts where `every` comes next
-    /// in the new time.
+    /// midnight starts a file. So does 01:00 when summer time starts at midnight, as that day has
+    /// no 00:00. When the clock is set, the next file starts where `every` comes next in the new
+    /// time.
     pub on_the_clock: bool,
     /// The most bytes in a file. It has to leave room for more than a second at the bitrate of the
     /// codec and 3,000 bytes: the encoder ends a file that has less than that left.
@@ -214,7 +215,7 @@ impl Encoder {
         rotation: Rotation,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
     ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
-        let clock = Box::new(|| ZonedDateTime::now().datetime());
+        let clock = Box::new(ZonedDateTime::now);
         Self::start_files_with_clock(make_codec, rotation, clock, on_status)
     }
 

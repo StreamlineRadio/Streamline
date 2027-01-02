@@ -7,8 +7,10 @@ const {
 	layoutActive,
 	layoutSave,
 	layoutAddInstance,
+	layoutList,
 	layoutRemoveInstance,
 	layoutRenameInstance,
+	layoutSwitch,
 	layoutUpdateInstance,
 	settingsSet,
 	windowDefaults,
@@ -17,8 +19,10 @@ const {
 	layoutActive: vi.fn(),
 	layoutSave: vi.fn(),
 	layoutAddInstance: vi.fn(),
+	layoutList: vi.fn(),
 	layoutRemoveInstance: vi.fn(),
 	layoutRenameInstance: vi.fn(),
+	layoutSwitch: vi.fn(),
 	layoutUpdateInstance: vi.fn(),
 	settingsSet: vi.fn(),
 	windowDefaults: vi.fn(),
@@ -30,8 +34,10 @@ vi.mock('../lib/bindings', () => ({
 		layoutActive,
 		layoutSave,
 		layoutAddInstance,
+		layoutList,
 		layoutRemoveInstance,
 		layoutRenameInstance,
+		layoutSwitch,
 		layoutUpdateInstance,
 		settingsSet,
 		windowDefaults,
@@ -105,9 +111,12 @@ describe('WindowModel', () => {
 	beforeEach(() => {
 		layoutActive.mockReset();
 		layoutAddInstance.mockReset();
+		layoutList.mockReset();
+		layoutList.mockResolvedValue([]);
 		layoutRemoveInstance.mockReset();
 		layoutRemoveInstance.mockResolvedValue(null);
 		layoutRenameInstance.mockReset();
+		layoutSwitch.mockReset();
 		layoutUpdateInstance.mockReset();
 		layoutUpdateInstance.mockResolvedValue(undefined);
 		settingsSet.mockReset();
@@ -208,6 +217,116 @@ describe('WindowModel', () => {
 			await model.load();
 
 			expect(model.windows).toEqual([]);
+		});
+	});
+
+	describe('switchLayout', () => {
+		const summary = (id: string, isActive: boolean) => ({
+			id,
+			name: id,
+			isActive,
+			createdAt: 0,
+			updatedAt: 0
+		});
+		const ids = (model: WindowModel) => model.windows.map(({ id }) => id);
+		/** The layout `main` is open with the window `a`, and `other` has the window `b`. */
+		const modelWithTwoLayouts = async () => {
+			layoutList.mockResolvedValue([summary('main', true), summary('other', false)]);
+			const model = await modelWith(instance('a'));
+			layoutActive.mockResolvedValue({ ...layoutOf(instance('b')), id: 'other' });
+			layoutList.mockResolvedValue([summary('main', false), summary('other', true)]);
+			return model;
+		};
+
+		it('keeps the windows until the other layout has taken over, and then has its own', async () => {
+			const model = await modelWithTwoLayouts();
+			let answer: (switched: boolean) => void = () => {};
+			layoutSwitch.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+			const switching = model.switchLayout('other');
+			await Promise.resolve();
+			expect(layoutSwitch).toHaveBeenCalledExactlyOnceWith('other');
+			expect(ids(model)).toEqual(['a']);
+			answer(true);
+			await switching;
+
+			expect(ids(model)).toEqual(['b']);
+			expect(model.layouts.map(({ isActive }) => isActive)).toEqual([false, true]);
+		});
+
+		it('keeps everything as it is when the user says no', async () => {
+			const model = await modelWithTwoLayouts();
+			layoutSwitch.mockResolvedValue(false);
+
+			await model.switchLayout('other');
+
+			expect(ids(model)).toEqual(['a']);
+			expect(model.layouts.map(({ isActive }) => isActive)).toEqual([true, false]);
+		});
+
+		it('shows the layout that is open after a switch that failed, and warns', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const model = await modelWithTwoLayouts();
+			layoutSwitch.mockRejectedValue(new Error('the disk is full'));
+
+			await model.switchLayout('other');
+
+			expect(ids(model)).toEqual(['b']);
+			expect(warn).toHaveBeenCalledOnce();
+		});
+
+		it('adds a window that was asked for meanwhile to the layout that took over', async () => {
+			const model = await modelWithTwoLayouts();
+			let answer: (switched: boolean) => void = () => {};
+			layoutSwitch.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+			layoutAddInstance.mockResolvedValue(instance('c', { zIndex: 2 }));
+
+			const switching = model.switchLayout('other');
+			const adding = model.add('deck', { width: 300, height: 200 });
+			await Promise.resolve();
+			expect(layoutAddInstance).not.toHaveBeenCalled();
+			answer(true);
+			await Promise.all([switching, adding]);
+
+			expect(ids(model)).toEqual(['b', 'c']);
+		});
+
+		it('keeps the place of a window that is still dragged when the other layout takes over', async () => {
+			const model = await modelWithTwoLayouts();
+			let answer: (switched: boolean) => void = () => {};
+			layoutSwitch.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+			const switching = model.switchLayout('other');
+			await Promise.resolve();
+			model.moveBy('a', 30, 10);
+			answer(true);
+			await switching;
+
+			const place = { x: 130, y: 60, width: 300, height: 200 };
+			expect(layoutUpdateInstance).toHaveBeenCalledExactlyOnceWith('a', place);
+			model.moveBy('a', 5, 5);
+			model.endGesture('a');
+			expect(layoutUpdateInstance).toHaveBeenCalledOnce();
+		});
+
+		it('goes to the last of two layouts that were picked quickly', async () => {
+			const model = await modelWithTwoLayouts();
+			layoutSwitch.mockResolvedValue(true);
+
+			await Promise.all([model.switchLayout('other'), model.switchLayout('main')]);
+
+			expect(layoutSwitch.mock.calls).toEqual([['other'], ['main']]);
+		});
+
+		it('still shows the windows, and warns, when the list cannot be loaded', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			layoutList.mockRejectedValue(new Error('no IPC'));
+
+			const model = await loadModel(instance('a'));
+
+			expect(ids(model)).toEqual(['a']);
+			expect(model.layouts).toEqual([]);
+			expect(warn).toHaveBeenCalledOnce();
 		});
 	});
 

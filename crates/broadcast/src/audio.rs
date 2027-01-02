@@ -50,6 +50,8 @@ use crate::wiring::{Heard, Unfinished, Wiring};
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
 
 const STOPPED: &str = "the audio engine has stopped";
+/// How much longer than its length a fade-out may take, for an engine that stalls.
+const FADE_MARGIN: Duration = Duration::from_millis(300);
 /// How long a quit waits for the devices to close.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 /// The toast when a new host is stored while no engine runs.
@@ -360,6 +362,38 @@ impl AudioEngine {
         self.change(&players, &microphones, routing);
     }
 
+    /// Fades out what these players play, over `length`, while everything stays connected as it is. They
+    /// never play again, so `set_players` has to follow without them. It blocks until they are silent,
+    /// which takes a block or so when none of them plays, or for 300 ms more than `length` when the
+    /// engine stalls. Other changes of the players don't wait for it.
+    pub fn fade_out(&self, leaving: &[EnginePlayer], length: Duration) {
+        for left in leaving {
+            left.player.close_over(length);
+        }
+        let deadline = Instant::now() + length + FADE_MARGIN;
+        let is_silent = || leaving.iter().all(|left| left.player.is_closed());
+        while !is_silent() && Instant::now() < deadline && self.lock().is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Runs `switch`, which has the players of another layout come. Until it is over, no encoder is told
+    /// that its input isn't there, as that may be on its way: one that starts meanwhile hears the master
+    /// at once. After it, each one is told what is so. One switch at a time.
+    pub fn while_inputs_come<T>(&self, switch: impl FnOnce() -> T) -> T {
+        self.set_inputs_may_come(true);
+        let switched = switch();
+        self.set_inputs_may_come(false);
+        self.connect_taps();
+        switched
+    }
+
+    fn set_inputs_may_come(&self, inputs_may_come: bool) {
+        if let Some(parts) = self.lock().as_mut() {
+            parts.wiring.set_inputs_may_come(inputs_may_come);
+        }
+    }
+
     /// What the encoder on this tap hears from now on: a port of a node that isn't the monitor. When
     /// that isn't there it hears the master until it is. It fades over, and blocks like `set_players`.
     pub fn set_tap_input(&self, tap_id: u64, input: Endpoint) {
@@ -608,6 +642,7 @@ fn start_fan_out(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
+    use std::slice;
     use std::sync::atomic::AtomicBool;
 
     use serde_json::{Value, json};
@@ -873,6 +908,8 @@ pub(crate) mod tests {
         let audio_engine = start_on(&host, "nul".parse());
 
         assert!(audio_engine.is_none());
+        let has_clock = |entry: &StoreEntry| entry.interface == clock::INTERFACE;
+        assert!(!entries(&host.store).iter().any(has_clock));
         assert_eq!(
             open_toasts(&host.store)[0]["messageKey"],
             "audio_backend_unknown"
@@ -1329,6 +1366,93 @@ pub(crate) mod tests {
                 "{step}"
             );
         }
+    }
+
+    #[test]
+    fn what_plays_fades_out_and_the_encoder_gets_every_block_of_it() {
+        const FADE: Duration = Duration::from_millis(200);
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_on_the_right(directory.path());
+        let (_deck, playing) = playing_player(&audio_engine, "plays", &song);
+        let (_other_deck, paused) = playing_player(&audio_engine, "rests", &song);
+        paused.player.pause();
+        play(&audio_engine, &[&playing, &paused]);
+        let mut recording = Recording::on(&audio_engine);
+        recording.wait_for_blocks(5);
+
+        let started = Instant::now();
+        audio_engine.fade_out(&[playing.clone(), paused], FADE);
+        assert!(started.elapsed() >= FADE - Duration::from_millis(20));
+        // On a busy machine the engine can fall so far behind that the fade isn't waited for.
+        wait_until("the end of the fade", || playing.player.is_closed());
+        play(&audio_engine, &[]);
+
+        recording.take();
+        let right = recording.channel(1);
+        let start = right.iter().rposition(|sample| *sample == 0.25).unwrap();
+        let fade = &right[start + 1..];
+        let frames = FADE.as_secs_f32() * SAMPLE_RATE as f32;
+        for (frame, sample) in fade.iter().enumerate() {
+            let left = (1.0 - (frame + 1) as f32 / frames).max(0.0);
+            let expected = 0.25 * left * left;
+            assert!((sample - expected).abs() < 1e-5, "frame {frame}: {sample}");
+        }
+        assert!(fade.len() as f32 >= frames - 1.0, "{}", fade.len());
+    }
+
+    #[test]
+    fn a_fade_out_waits_for_nothing_that_can_not_be_heard() {
+        const FADE: Duration = Duration::from_secs(60);
+        let host = host();
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_on_the_right(directory.path());
+        let (_deck, paused) = playing_player(&audio_engine, "rests", &song);
+        paused.player.pause();
+        play(&audio_engine, &[&paused]);
+        let started = Instant::now();
+
+        audio_engine.fade_out(&[], FADE);
+        audio_engine.fade_out(&[paused], FADE);
+        let (_deck, playing) = playing_player(&audio_engine, "plays", &song);
+        play(&audio_engine, &[&playing]);
+        thread::scope(|scope| {
+            scope.spawn(|| audio_engine.fade_out(&[playing], FADE));
+            thread::sleep(Duration::from_millis(20));
+            audio_engine.stop();
+        });
+
+        assert!(started.elapsed() < FADE);
+    }
+
+    #[test]
+    fn a_fade_out_gives_up_on_an_engine_that_stalls_and_holds_up_no_encoder_meanwhile() {
+        let host = host();
+        let stall = Arc::new(Stall::default());
+        let audio_engine = stallable_engine(&host, &stall);
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_on_the_right(directory.path());
+        let (_deck, playing) = playing_player(&audio_engine, "plays", &song);
+        play(&audio_engine, &[&playing]);
+        let _tap = audio_engine.add_master_tap(0).unwrap();
+        stall.asked.store(true, Ordering::Relaxed);
+        wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
+
+        audio_engine.fade_out(slice::from_ref(&playing), Duration::from_millis(1));
+        assert!(!playing.player.is_closed(), "the engine stalls no more");
+
+        thread::scope(|scope| {
+            let fading = scope.spawn(|| audio_engine.fade_out(&[playing], Duration::from_secs(60)));
+            // Many times, as the fade may have yet to start at the first ones.
+            for _ in 0..100 {
+                audio_engine.set_tap_input(0, Endpoint::master());
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!fading.is_finished(), "they waited for it");
+            audio_engine.stop();
+        });
     }
 
     #[test]

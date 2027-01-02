@@ -144,10 +144,23 @@ describe('DeckWindow', () => {
 		expect(screen.getByTestId('deck-duration')).toHaveTextContent('0:03.0');
 	});
 
-	it('says there is no engine when the host published no deck', async () => {
+	it('says there is no engine when the host published none', async () => {
 		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore([]), showToast });
 
 		expect(screen.getByText("No audio engine, so the deck can't play")).toBeInTheDocument();
+	});
+
+	it('is an empty deck until the host has published it', async () => {
+		const engine = { instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} };
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore([engine]), showToast });
+		expect(screen.getByText('Drop a song here')).toBeInTheDocument();
+
+		hostSends([
+			sequenced({ kind: 'patch', instance: 'deck-a', interface: DECK, changes: deckState })
+		]);
+		await tick();
+
+		expect(screen.getByText('Fixture')).toBeInTheDocument();
 	});
 
 	it('says that this deck could not start when the host says so of its window', async () => {

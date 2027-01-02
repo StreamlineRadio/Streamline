@@ -9,8 +9,10 @@
 	} from './local-output-state';
 
 	interface Props {
-		/** `undefined` while the app has no audio engine. */
+		/** `undefined` until the host has published the output: the window says nothing of it until then. */
 		output: LocalOutputState | undefined;
+		/** Whether the app has an audio engine. Without one no output is ever published. */
+		hasEngine?: boolean;
 		/** The devices of the audio host. */
 		devices: OutputDevice[];
 		/** Why the last pick failed, until the next one. */
@@ -20,7 +22,14 @@
 		onvolume: (volume: number) => void;
 	}
 
-	const { output, devices, pickFailure = null, onpick, onvolume }: Props = $props();
+	const {
+		output,
+		hasEngine = true,
+		devices,
+		pickFailure = null,
+		onpick,
+		onvolume
+	}: Props = $props();
 
 	/** The value of the entry that stands for no device, or for one that is missing. */
 	const NO_DEVICE = '';
@@ -58,7 +67,9 @@
 	};
 	const statusText = $derived(
 		!output
-			? m.local_output_no_engine()
+			? hasEngine
+				? ''
+				: m.local_output_no_engine()
 			: pickFailure
 				? pickFailureText[pickFailure]()
 				: statusTexts[output.status]()
@@ -137,7 +148,9 @@
 			{:else if list.output?.status === 'open' && !isListed}
 				<option value={list.output.deviceId}>{deviceLabel}</option>
 			{:else if list.output?.status !== 'open'}
-				<option value={NO_DEVICE} disabled>{m.local_output_device_none()}</option>
+				<option value={NO_DEVICE} disabled>
+					{list.output || !hasEngine ? m.local_output_device_none() : '\u00a0'}
+				</option>
 			{/if}
 			{#each list.devices as device (device.id)}
 				<option value={device.id}>

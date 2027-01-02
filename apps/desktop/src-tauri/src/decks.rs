@@ -4,6 +4,7 @@
 use std::io;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
@@ -14,6 +15,9 @@ use tokio::runtime::Handle;
 
 use crate::connections::ConnectionMessages;
 use crate::deck::{self, DeckControl, DeckError, DeckShared, DeckSongs, LoadRequest};
+
+/// How long the songs of a layout fade out when another one takes over.
+pub const LAYOUT_FADE: Duration = Duration::from_secs(1);
 
 /// The letters from A to Z.
 const ALPHABET: usize = 26;
@@ -33,12 +37,15 @@ pub struct Decks {
     open: Mutex<Vec<OpenDeck>>,
 }
 
-#[derive(Default)]
 struct Following {
     /// True once the app quits.
     stopped: bool,
     /// The user turned the Deck off, so its windows are away.
     turned_off: bool,
+    /// The layout that the decks follow.
+    layout_id: Option<String>,
+    /// `LAYOUT_FADE`, except in a test that ends the fade itself.
+    layout_fade: Duration,
     /// The ids of the Deck windows whose deck couldn't start. The store says so.
     not_started: Vec<String>,
 }
@@ -73,7 +80,13 @@ impl Decks {
             runtime,
             new_deck: Box::new(new_deck),
             messages: None,
-            following: Mutex::new(Following::default()),
+            following: Mutex::new(Following {
+                stopped: false,
+                turned_off: false,
+                layout_id: None,
+                layout_fade: LAYOUT_FADE,
+                not_started: Vec::new(),
+            }),
             open: Mutex::new(Vec::new()),
         }
     }
@@ -125,10 +138,11 @@ impl Decks {
 
     /// Gives every Deck window of the active layout a deck, connected as the routing of the layout
     /// says: the decks of the windows that stay play on, a window that comes gets a new, empty one,
-    /// and the deck of one that left stops with a ramp of 5 ms, so it doesn't click. Blocks for a
-    /// block or two, longer when the engine stalls or a device opens, so it runs off the async
-    /// threads. A deck that can't start says so in its window, and gets another try at the next
-    /// change of the layout. The store has the routing from then on.
+    /// and the deck of one that left stops with a ramp of 5 ms, so it doesn't click. When another
+    /// layout took over, what plays fades out first, over `LAYOUT_FADE`, in the wiring that it is in.
+    /// Blocks for a block or two, longer for that fade and when the engine stalls or a device opens,
+    /// so it runs off the async threads. A deck that can't start says so in its window, and gets
+    /// another try at the next change of the layout. The store has the routing from then on.
     pub fn follow(&self) {
         let mut following = lock(&self.following);
         if following.stopped {
@@ -139,6 +153,8 @@ impl Decks {
             messages.follow(active.as_ref());
         }
         let (layout, ports) = active.unzip();
+        let layout_id = layout.as_ref().map(|layout| layout.id.clone());
+        let left_layout = mem::replace(&mut following.layout_id, layout_id.clone());
         let waiting = autoconnect::waiting(&ports.unwrap_or_default());
         // What is connected to a Deck that is off stays, and is silent.
         let routing = layout
@@ -175,6 +191,11 @@ impl Decks {
             *open = staying;
             (leaving, missing)
         };
+        if left_layout != layout_id {
+            let players: Vec<EnginePlayer> =
+                leaving.iter().map(|deck| deck.player.clone()).collect();
+            self.audio_engine.fade_out(&players, following.layout_fade);
+        }
         let mut added = Vec::new();
         for window in missing {
             following.not_started.retain(|id| *id != window.id);
@@ -205,6 +226,12 @@ impl Decks {
         for deck in leaving {
             deck.control.remove();
         }
+    }
+
+    /// Runs `switch`, in which another layout takes over and the decks follow it. An encoder that starts
+    /// meanwhile, with a deck of the new layout as its input, isn't told that the deck isn't there.
+    pub fn while_switching<T>(&self, switch: impl FnOnce() -> T) -> T {
+        self.audio_engine.while_inputs_come(switch)
     }
 
     /// While the Deck is off there are no decks: those there are stop as when their windows leave,
@@ -286,7 +313,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -448,6 +475,11 @@ pub(crate) mod tests {
             let saved = self.layouts.save(layout("main", deck_windows));
             self.decks.follow();
             saved
+        }
+
+        /// From here on what plays when another layout takes over fades out until it is paused.
+        pub(crate) fn hold_layout_fades(&self) {
+            lock(&self.decks.following).layout_fade = Duration::from_secs(3_600);
         }
 
         pub(crate) fn state(&self, instance: &str) -> Map<String, Value> {
@@ -846,6 +878,153 @@ pub(crate) mod tests {
 
         rig.save(&[("deck-a", "A")]).unwrap();
         wait_for_the_master("sound", |block| *block != SILENCE);
+    }
+
+    /// A song of 30 s at one level, in the deck of this window and playing.
+    fn play_loud(rig: &Rig, instance: &str) {
+        let song = long_song(rig.directory.path(), "loud");
+        let mut wav = std::fs::read(&song).unwrap();
+        wav[44..].fill(0x10);
+        std::fs::write(&song, wav).unwrap();
+        rig.drop_file(instance, &song, true).unwrap();
+        rig.wait_for(instance, "play", |state| {
+            state["isPlaying"] == true && state["position"].as_f64() > Some(0.05)
+        });
+    }
+
+    #[test]
+    fn another_layout_fades_out_what_plays_and_then_its_own_decks_are_there() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        play_loud(&rig, "deck-a");
+        let mut encoder = rig.engine.add_master_tap(1).unwrap();
+        rig.layouts
+            .save(layout("other", &[("deck-c", "A")]))
+            .unwrap();
+        let mut heard = Vec::new();
+
+        thread::scope(|scope| {
+            let switch = scope.spawn(|| rig.decks.follow());
+            while !switch.is_finished() {
+                heard.extend(encoder.pop());
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        while let Some(block) = encoder.pop() {
+            heard.push(block);
+        }
+        assert_eq!(encoder.dropped_blocks(), 0);
+        let peak = |block: &Block| block[0].iter().copied().fold(0.0, f32::max);
+        // A late block is silence, so the first one doesn't tell.
+        let full = heard.iter().map(peak).fold(0.0, f32::max);
+        let fading = heard.iter().map(peak).filter(|peak| *peak < full).count();
+        let blocks_of_fade = (LAYOUT_FADE.as_secs_f32() * 48_000.0 / 256.0) as usize;
+        assert!(fading >= blocks_of_fade - 10, "{fading} blocks");
+        assert_eq!(heard.last(), Some(&SILENCE));
+        for left in ["deck-a", "deck-b"] {
+            assert!(rig.state(left).is_empty());
+            assert_eq!(rig.decks.deck(left).err(), Some(DeckError::NoDeck));
+        }
+        assert_eq!(rig.state("deck-c")["currentSong"], Value::Null);
+        rig.play_long_song("deck-c", "next");
+    }
+
+    /// Has a layout fade out for longer than `wait_until` waits, so nothing that waits for it passes.
+    fn fade_for_too_long(rig: &Rig) {
+        lock(&rig.decks.following).layout_fade = 2 * WAIT;
+    }
+
+    fn wait_until(what: &str, reached: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !reached() {
+            assert!(Instant::now() < deadline, "it never {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn only_another_layout_has_a_long_fade_and_only_when_something_plays() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
+        rig.play_long_song("deck-b", "leaves");
+        fade_for_too_long(&rig);
+
+        for (layout_id, deck) in [("main", "deck-a"), ("other", "deck-c")] {
+            rig.layouts.save(layout(layout_id, &[(deck, "A")])).unwrap();
+            thread::scope(|scope| {
+                let following = scope.spawn(|| rig.decks.follow());
+                wait_until("follows without a fade", || following.is_finished());
+            });
+        }
+
+        assert!(rig.decks.deck("deck-c").is_ok());
+    }
+
+    #[test]
+    fn after_two_quick_switches_the_decks_are_those_of_the_last_layout() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A")]).unwrap();
+        play_loud(&rig, "deck-a");
+
+        thread::scope(|scope| {
+            for (id, deck) in [("second", "deck-b"), ("third", "deck-c")] {
+                rig.layouts.save(layout(id, &[(deck, "A")])).unwrap();
+                scope.spawn(|| rig.decks.follow());
+                thread::sleep(LAYOUT_FADE / 4);
+            }
+        });
+
+        for left in ["deck-a", "deck-b"] {
+            assert!(rig.state(left).is_empty());
+            assert_eq!(rig.decks.deck(left).err(), Some(DeckError::NoDeck));
+        }
+        rig.play_long_song("deck-c", "next");
+    }
+
+    #[test]
+    fn a_song_that_fades_out_already_is_over_at_the_end_of_a_switch() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A")]).unwrap();
+        play_loud(&rig, "deck-a");
+        let leaving = rig.decks.deck("deck-a").unwrap();
+        leaving.fade_out(Duration::from_secs(20));
+
+        rig.layouts.save(layout("other", &[])).unwrap();
+        rig.decks.follow();
+
+        assert!(!leaving.is_playing());
+        let mut encoder = rig.engine.add_master_tap(1).unwrap();
+        rig.wait_for("deck-a", "the end", Map::is_empty);
+        thread::sleep(Duration::from_millis(50));
+        while let Some(block) = encoder.pop() {
+            assert_eq!(block, SILENCE);
+        }
+    }
+
+    #[test]
+    fn a_quit_right_after_a_switch_does_not_wait_for_the_fade() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A")]).unwrap();
+        play_loud(&rig, "deck-a");
+        fade_for_too_long(&rig);
+        rig.layouts
+            .save(layout("other", &[("deck-c", "A")]))
+            .unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| rig.decks.follow());
+            wait_until("switches", || rig.decks.deck("deck-a").is_err());
+
+            let quitting = scope.spawn(|| {
+                rig.engine.stop();
+                rig.decks.stop();
+            });
+
+            wait_until("quits without the fade", || quitting.is_finished());
+        });
+
+        assert_eq!(rig.decks.deck("deck-c").err(), Some(DeckError::NoDeck));
     }
 
     #[test]

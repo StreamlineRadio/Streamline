@@ -42,7 +42,7 @@ const PICK_FAILURES: readonly PickFailure[] = [
 	'tooManyDevices'
 ];
 
-/** `undefined` until the host has published the output: the app has no audio engine. */
+/** `undefined` until the host has published the output, which it never does without an audio engine. */
 export function readLocalOutputState(state: Fields | undefined): LocalOutputState | undefined {
 	if (!state) return undefined;
 	const status = STATUSES.find((candidate) => candidate === state.status) ?? 'none';

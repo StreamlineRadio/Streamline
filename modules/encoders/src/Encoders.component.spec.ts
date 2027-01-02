@@ -25,8 +25,15 @@ async function renderWith(...saved: ReturnType<typeof savedEncoder>[]) {
 }
 
 describe('Encoders', () => {
-	it('says there are none yet', async () => {
-		const { findByText } = await renderWith();
+	it('says there are none yet, once the host has said so', async () => {
+		const { host } = fakeHost();
+		let list!: (encoders: SavedEncoder[]) => void;
+		host.list.mockReturnValueOnce(new Promise((resolve) => (list = resolve)));
+		const encodersState = new EncodersState(host);
+		const { findByText, queryByText } = render(Encoders, { encodersState, showToast: noToast });
+		expect(queryByText('No encoders yet')).not.toBeInTheDocument();
+
+		list([]);
 
 		expect(await findByText('No encoders yet')).toBeInTheDocument();
 	});

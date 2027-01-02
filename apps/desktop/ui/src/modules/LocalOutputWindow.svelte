@@ -13,6 +13,7 @@
 		readPickFailure,
 		type PickFailure
 	} from '@streamline/module-local-output';
+	import { hasAudioEngine } from '../lib/audio-clock';
 	import { commands } from '../lib/bindings';
 	import type { HostStore } from '../lib/store.svelte';
 
@@ -21,7 +22,6 @@
 
 	let pickFailure = $state<PickFailure | null>(null);
 
-	/** `undefined` while the app has no audio engine. */
 	const output = $derived(readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)));
 	const devices = $derived(
 		readOutputDevices(store.state('audio-devices', AUDIO_DEVICES_INTERFACE))
@@ -53,4 +53,11 @@
 	}
 </script>
 
-<LocalOutput {output} {devices} {pickFailure} onpick={pick} onvolume={setVolume} />
+<LocalOutput
+	{output}
+	hasEngine={hasAudioEngine(store)}
+	{devices}
+	{pickFailure}
+	onpick={pick}
+	onvolume={setVolume}
+/>

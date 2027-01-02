@@ -83,23 +83,30 @@ pub async fn layout_active<R: Runtime>(webview: Webview<R>) -> Option<Layout> {
 
 /// Saves the layout and replaces its module windows, and its routing when there is one in
 /// `layout`. An active layout becomes the active one.
-/// The modules and the decks follow the layout that is active then, also after a failed save, which
-/// can leave either layout active.
+/// The modules and the decks follow the layout that is active then. After a failed save that is the
+/// one from before. A save that has another layout take over, or the active one close, asks like
+/// `layout_switch`, and answers `false` when nothing was saved.
 #[tauri::command]
 pub async fn layout_save<R: Runtime>(
     app: AppHandle<R>,
-    layouts: State<'_, Layouts>,
     switches: State<'_, Arc<ModuleSwitches>>,
     layout: LayoutToSave,
-) -> Result<(), LayoutError> {
-    let layouts = layouts.inner().clone();
-    let switches = Arc::clone(&switches);
-    blocking(move || {
-        let saved = layout.save(&layouts);
-        switches.follow_layout(&app);
-        saved
-    })
-    .await
+) -> Result<bool, LayoutError> {
+    let (layout_id, is_active) = (layout.id.clone(), layout.is_active);
+    let save = move |layouts: &Layouts| layout.save(layouts);
+    switches.save_layout(app, &layout_id, is_active, save).await
+}
+
+/// Has another layout take over as the active one. What plays fades out first, which takes a second, and
+/// what the new layout has runs by the time that this answers. While the app is on air or records the
+/// user is asked first: `false` when he kept the layout that is open.
+#[tauri::command]
+pub async fn layout_switch<R: Runtime>(
+    app: AppHandle<R>,
+    switches: State<'_, Arc<ModuleSwitches>>,
+    layout_id: String,
+) -> Result<bool, LayoutError> {
+    switches.switch_layout(app, layout_id).await
 }
 
 /// Adds an empty window of a module to the active layout, in front of the others, and returns it.
@@ -123,8 +130,8 @@ pub async fn layout_add_instance<R: Runtime>(
     .await)
 }
 
-/// Gives a window of the active layout another title, which the messages about it and the order of
-/// the decks for the Library follow at once. An empty one takes the title off, and a Deck then gets
+/// Gives a window another title, which the messages about it and the order of the decks for the
+/// Library follow at once. An empty one takes the title off, and a Deck then gets
 /// a letter again. Returns the title the window has now, or `null` when there is no such window.
 #[tauri::command]
 pub async fn layout_rename_instance<R: Runtime>(
@@ -144,7 +151,7 @@ pub async fn layout_rename_instance<R: Runtime>(
     .await)
 }
 
-/// Takes a window out of the active layout. What it ran stops: a deck that plays with a ramp, and
+/// Takes a window out of its layout. What it ran stops: a deck that plays with a ramp, and
 /// with the last Local Output window the sound on this computer.
 #[tauri::command]
 pub async fn layout_remove_instance<R: Runtime>(
@@ -163,8 +170,9 @@ pub async fn layout_remove_instance<R: Runtime>(
     Ok(())
 }
 
-/// Changes one module window of the active layout, such as its position, size or settings, which
-/// the module in it hears of. The database follows once nothing has changed for half a second.
+/// Changes one module window, such as its position, size or settings, which the module in it hears of.
+/// The database follows once nothing has changed for half a second. It can be a window of the layout
+/// that was active before too: the page still shows those while a switch is under way.
 #[tauri::command]
 pub async fn layout_update_instance<R: Runtime>(
     webview: Webview<R>,
@@ -368,7 +376,7 @@ mod tests {
             let Fixture { window, .. } = fixture();
             let save = |layout: &Value| {
                 let saved = invoke(&window, "layout_save", json!({"layout": layout}));
-                assert_eq!(saved, Value::Null);
+                assert_eq!(saved, true);
             };
             let routing = || {
                 let loaded = invoke(&window, "layout_load", json!({"layoutId": "main"}));
@@ -420,7 +428,7 @@ mod tests {
         let listed = invoke(&window, "layout_list", json!({}));
         let active = invoke(&window, "layout_active", json!({}));
 
-        assert_eq!(saved, Value::Null);
+        assert_eq!(saved, true);
         assert_eq!(loaded["instances"], deck_layout(true)["instances"]);
         assert_eq!(loaded["name"], "Main");
         assert_eq!(unknown, Value::Null);
@@ -493,7 +501,7 @@ mod tests {
         let imported = invoke(&window, "layout_import", json!({"json": exported}));
         let saved = invoke(&window, "layout_save", json!({"layout": imported}));
 
-        assert_eq!(saved, Value::Null);
+        assert_eq!(saved, true);
         assert_ne!(imported["id"], "main");
         assert_ne!(imported["instances"][0]["id"], "deck-a");
         assert_eq!(imported["isActive"], false);
@@ -507,12 +515,14 @@ mod tests {
 
         let not_found = invoke(&window, "layout_export", json!({"layoutId": "L1"}));
         let not_a_layout = invoke(&window, "layout_import", json!({"json": "[]"}));
+        let unknown = invoke(&window, "layout_switch", json!({"layoutId": "L1"}));
         invoke(&window, "layout_save", json!({"layout": deck_layout(true)}));
         let mut copy = deck_layout(false);
         copy["id"] = json!("copy");
         let reused_id = invoke(&window, "layout_save", json!({"layout": copy}));
 
         assert_eq!(not_found, json!({"kind": "notFound", "message": "L1"}));
+        assert_eq!(unknown, not_found);
         assert_eq!(not_a_layout["kind"], "invalidJson");
         assert_eq!(
             reused_id,

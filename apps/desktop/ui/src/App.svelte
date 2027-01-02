@@ -236,10 +236,12 @@
 		{backgroundModules}
 		{plugins}
 		{modules}
+		layouts={windowManager?.layouts() ?? []}
 		onbringwindowsintoview={() => windowManager?.bringWindowsIntoView()}
 		onopensettings={(moduleId) => (openModuleId = moduleId)}
 		onremoveplugin={askToRemove}
 		onaddmodule={(module) => windowManager?.addWindow(module)}
+		onswitchlayout={(layoutId) => windowManager?.switchLayout(layoutId)}
 	/>
 	<main class="[container-type:size] relative isolate flex-1">
 		<img

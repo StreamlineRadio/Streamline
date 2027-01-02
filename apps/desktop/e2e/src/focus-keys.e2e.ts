@@ -8,9 +8,16 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 /** The values WebDriver gives these keys. */
-const KEYS = { enter: '\uE007', space: '\uE00D', f5: '\uE035', escape: '\uE00C' };
+const KEYS = {
+	enter: '\uE007',
+	space: '\uE00D',
+	down: '\uE015',
+	f5: '\uE035',
+	escape: '\uE00C'
+};
 const SETTINGS_MODULE = 'com.example.switch';
 const VIEW_MENU = '[data-testid="menu-view"]';
+const LAYOUT_ITEM = '[data-testid="menu-view-layout"]';
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
 const DIALOG_INPUT = '[role="dialog"] input[type="text"]';
 const SWITCH = '[data-dialog-of="settings-1"] input[role="switch"]';
@@ -126,13 +133,15 @@ describe('the keys the app captures', () => {
 	});
 
 	it('keeps Space and F5 from the page, so a menu entry with the focus does not choose and the page does not reload', async () => {
-		await app.ui.click(VIEW_MENU);
-		await waitUntil('the menu entry to have the focus', () =>
+		const hasFocus = (selector: string) =>
 			run<boolean>(
 				`return document.activeElement === document.querySelector(arguments[0]);`,
-				SNAP_ITEM
-			)
-		);
+				selector
+			);
+		await app.ui.click(VIEW_MENU);
+		await waitUntil('the first menu entry to have the focus', () => hasFocus(LAYOUT_ITEM));
+		await app.ui.typeInFocused(KEYS.down);
+		await waitUntil('the menu entry to have the focus', () => hasFocus(SNAP_ITEM));
 		const wasChecked = await run<string>(
 			`return document.querySelector(arguments[0]).getAttribute('aria-checked');`,
 			SNAP_ITEM

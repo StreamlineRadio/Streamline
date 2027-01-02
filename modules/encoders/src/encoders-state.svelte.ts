@@ -16,6 +16,8 @@ import { startErrorText } from './words';
 export class EncodersState {
 	readonly host: EncodersHost;
 	encoders = $state<SavedEncoder[]>([]);
+	/** Whether the host has answered yet. Until then it isn't known that there are no encoders. */
+	hasAnswer = $state(false);
 	/** The text of why an encoder did not start, by encoder id, until it starts or stops. */
 	readonly startErrors = new SvelteMap<string, string>();
 	/** The ids of the encoders that did not start for want of a password, until they start. */
@@ -37,6 +39,8 @@ export class EncodersState {
 			this.encoders = listed;
 		} catch (err) {
 			console.warn('cannot list the encoders', err);
+		} finally {
+			this.hasAnswer = true;
 		}
 	}
 

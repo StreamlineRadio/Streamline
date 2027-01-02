@@ -79,7 +79,13 @@ pub(crate) struct PlayerState {
     stops_seen: AtomicU64,
     /// Asked for by the control side, for good: the next block is the last one that plays.
     closing: AtomicBool,
-    /// Whether that block has rendered. The node is silent from then on and leaves the deck alone.
+    /// The length of the fade that ends in `closed`, and the frames left of it. 0 until the control
+    /// side asks for it, for good. The node writes only `closing_left`, so the fade goes on in the next
+    /// graph.
+    closing_length: AtomicU32,
+    closing_left: AtomicU32,
+    /// Whether the last block that plays has rendered. The node is silent from then on and leaves the
+    /// deck alone.
     closed: AtomicBool,
 }
 
@@ -138,6 +144,8 @@ impl PlayerHandle {
                 stops: AtomicU64::new(0),
                 stops_seen: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                closing_length: AtomicU32::new(0),
+                closing_left: AtomicU32::new(0),
                 closed: AtomicBool::new(false),
             }),
             volume: ParameterHandle::new(1.0),
@@ -195,6 +203,7 @@ impl PlayerHandle {
     pub fn is_playing(&self) -> bool {
         self.state.play.load(Ordering::Acquire) & PLAYS != 0
             && !self.state.closing.load(Ordering::Relaxed)
+            && !self.is_closed()
     }
 
     /// Ramps what plays to silence over 5 ms in the next block, also during a fade-out. The player
@@ -204,8 +213,21 @@ impl PlayerHandle {
         self.state.closing.store(true, Ordering::Relaxed);
     }
 
-    /// Whether the ramp of `close` is over, so the graph can go on without the player. It never is
-    /// while the engine renders no blocks.
+    /// Like `close`, with a fade over `length` in place of the ramp. It comes on top of a fade-out that
+    /// runs. The song plays on meanwhile, and a player that rests is closed at once. Only the first call
+    /// counts.
+    pub fn close_over(&self, length: Duration) {
+        if self.state.closing_length.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        let frames = frames_in(length).max(RAMP_DOWN_FRAMES as u32);
+        self.state.closing_left.store(frames, Ordering::Relaxed);
+        // `Release`, so a block that finds the length finds what is left of it too.
+        self.state.closing_length.store(frames, Ordering::Release);
+    }
+
+    /// Whether the ramp of `close`, or the fade of `close_over`, is over, so the graph can go on without
+    /// the player. It never is while the engine renders no blocks.
     pub fn is_closed(&self) -> bool {
         self.state.closed.load(Ordering::Relaxed)
     }
@@ -321,6 +343,10 @@ impl Node for Player {
         };
         let switches = deck.switches();
         let fade = self.next_fade(fade_request, playing, ramps_down);
+        let last_fade = Fade {
+            length: self.state.closing_length.load(Ordering::Acquire),
+            left: self.state.closing_left.load(Ordering::Relaxed),
+        };
         let fade_returns = self.fade_return.next_block();
 
         let mut run = Run {
@@ -337,6 +363,7 @@ impl Node for Player {
             has_played: false,
             song_over: false,
             fade,
+            last_fade,
             held_gain: 1.0,
         };
         run.look_at_a_planned_start();
@@ -355,6 +382,7 @@ impl Node for Player {
             has_played,
             song_over,
             fade,
+            last_fade,
             held_gain,
             ..
         } = run;
@@ -380,7 +408,13 @@ impl Node for Player {
             .store(deck.position(), Ordering::Relaxed);
         self.state.playing.store(playing, Ordering::Release);
         self.state.deck.store(Some(deck));
-        if closing {
+        // Not when this block had none: one that was asked for since would lose its length.
+        if last_fade.runs() {
+            self.state
+                .closing_left
+                .store(last_fade.left, Ordering::Relaxed);
+        }
+        if closing || last_fade.runs() && (last_fade.left == 0 || !playing) {
             self.state.closed.store(true, Ordering::Relaxed);
         }
     }
@@ -430,6 +464,8 @@ struct Run<'a> {
     has_played: bool,
     song_over: bool,
     fade: Fade,
+    /// The one of `close_over`. Nothing drops it.
+    last_fade: Fade,
     /// The gain that a planned start stopped a fade-out at. The way back starts in the next block.
     held_gain: f32,
 }
@@ -505,7 +541,10 @@ impl Run<'_> {
         let [left, right] = &mut *self.output;
         let samples = self.scratch.as_chunks::<CHANNELS>().0;
         for (index, frame) in frames.enumerate() {
-            let fade_gain = self.fade_returns[frame] * self.held_gain * self.fade.next_gain();
+            let fade_gain = self.fade_returns[frame]
+                * self.held_gain
+                * self.fade.next_gain()
+                * self.last_fade.next_gain();
             if index >= read {
                 continue;
             }
@@ -1719,6 +1758,134 @@ mod tests {
         render(&mut graph, 2);
         assert!(fading.is_closed());
         assert_eq!(fading.faded(), 0);
+    }
+
+    #[test]
+    fn a_player_that_closes_over_a_while_fades_out_and_never_plays_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        graph.render();
+
+        player.close_over(blocks(4));
+        let faded = left_of(&mut graph, 4);
+
+        for (index, sample) in faded.iter().enumerate() {
+            let expected =
+                ramp_sample((BLOCK_FRAMES + index) as u64) * expected_fade_gain(index, 1_024);
+            assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
+        }
+        assert!(player.is_closed());
+        assert!(!player.is_playing());
+        assert_eq!((player.ended(), player.faded()), (0, 0));
+        player.play();
+        assert_eq!(left_of(&mut graph, 3), [0.0; 3 * BLOCK_FRAMES]);
+        assert!(!player.is_playing());
+    }
+
+    #[test]
+    fn a_player_that_closes_over_a_while_goes_on_with_it_in_a_new_graph_and_asks_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        player.close_over(blocks(4));
+        graph.render();
+
+        let mut graph = player_graph(&player);
+        player.close_over(Duration::from_secs(9));
+        let faded = left_of(&mut graph, 3);
+
+        for (index, sample) in faded.iter().enumerate() {
+            let frame = BLOCK_FRAMES + index;
+            let expected = ramp_sample(frame as u64) * expected_fade_gain(frame, 1_024);
+            assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
+        }
+        assert!(player.is_closed());
+    }
+
+    #[test]
+    fn a_song_that_fades_out_already_stays_below_that_while_its_player_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        player.fade_out(blocks(8));
+        graph.render();
+
+        player.close_over(blocks(4));
+        let faded = left_of(&mut graph, 4);
+
+        for (index, sample) in faded.iter().enumerate() {
+            let frame = BLOCK_FRAMES + index;
+            let expected = ramp_sample(frame as u64)
+                * expected_fade_gain(frame, 2_048)
+                * expected_fade_gain(index, 1_024);
+            assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
+        }
+        assert!(player.is_closed());
+        assert_eq!(player.faded(), 0);
+    }
+
+    #[test]
+    fn a_player_that_closes_over_a_while_is_done_as_soon_as_it_rests() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 6_000);
+        let (_deck, paused, mut graph) = loaded(&song);
+        paused.close_over(blocks(4));
+        graph.render();
+        assert!(paused.is_closed());
+
+        let (_deck, player, mut graph) = loaded(&song);
+        player.play();
+        graph.render();
+        player.close_over(blocks(4));
+        graph.render();
+        assert!(!player.is_closed());
+        player.pause();
+        graph.render();
+        assert!(player.is_closed());
+    }
+
+    #[test]
+    fn closing_a_player_while_it_closes_over_a_while_ramps_to_silence_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        player.close_over(blocks(4));
+        graph.render();
+
+        player.close();
+        let ramp = left_of(&mut graph, 1);
+
+        for (index, sample) in ramp.iter().enumerate() {
+            let frame = BLOCK_FRAMES + index;
+            let expected = ramp_sample(frame as u64)
+                * expected_fade_gain(frame, 1_024)
+                * expected_ramp_down_gain(index);
+            assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
+        }
+        assert!(player.is_closed());
+    }
+
+    #[test]
+    fn a_player_never_closes_faster_than_its_ramp() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_deck, player, mut graph) = loaded(&ramp_song(directory.path(), 6_000));
+        player.play();
+        graph.render();
+
+        player.close_over(Duration::ZERO);
+        let faded = left_of(&mut graph, 1);
+
+        for (index, sample) in faded.iter().enumerate() {
+            let gain = if index < RAMP_DOWN_FRAMES {
+                expected_fade_gain(index, RAMP_DOWN_FRAMES)
+            } else {
+                0.0
+            };
+            let expected = ramp_sample((BLOCK_FRAMES + index) as u64) * gain;
+            assert!((sample - expected).abs() < 1e-6, "frame {index}: {sample}");
+        }
+        assert!(player.is_closed());
     }
 
     #[test]

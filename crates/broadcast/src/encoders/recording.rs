@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 
 use super::{
     EncoderError, EncoderFailure, EncoderRunState, Encoders, MAX_ENCODERS, Sink, StartingEncoder,
-    check, encoder_input, failed,
+    check, encoder_input, failed, lock,
 };
 
 const MEGABYTE: u64 = 1024 * 1024;
@@ -243,6 +243,13 @@ impl Encoders {
         )
     }
 
+    /// Whether a recording runs. One that failed takes a moment to stop, and doesn't count.
+    pub fn is_recording(&self) -> bool {
+        lock(&self.runs).values().any(|current| {
+            current.server.is_none() && current.status.state != EncoderRunState::Failed
+        })
+    }
+
     /// Runs on the thread that writes the files. A run that was stopped can still fail, at the last
     /// bytes of its file, and the user has to know that too.
     fn on_file(self: &Arc<Self>, encoder_id: &str, run: u64, status: FileStatus) {
@@ -447,6 +454,42 @@ mod tests {
     }
 
     #[test]
+    fn it_records_from_the_start_of_a_recording_until_that_stops_or_fails() {
+        let host = host();
+        let folder = tempfile::tempdir().unwrap();
+        let config = |encoder_id: &str| RecordingConfig {
+            encoder_id: encoder_id.to_owned(),
+            ..recording(folder.path(), RecordingFormat::Flac)
+        };
+        assert!(!host.encoders.is_recording());
+
+        let (release, disk) = BadDisk::hanging();
+        start_on(&host, disk, config("fails")).unwrap();
+        assert!(host.encoders.is_recording());
+        host.encoders.start_recording(config("stops")).unwrap();
+        host.encoders.report("fails", 0, |current| {
+            current.status.fail(EncoderFailure::DiskFull);
+        });
+        assert!(host.encoders.is_recording());
+        host.encoders.stop("stops");
+
+        assert!(host.encoders.is_running("fails"), "it has yet to stop");
+        assert!(!host.encoders.is_recording());
+        drop(release);
+    }
+
+    #[test]
+    fn a_stream_is_no_recording() {
+        let host = host();
+        host.store_password(host.port, "hackme");
+        host.start_and_wait(config(host.port, "/live"), None)
+            .unwrap();
+        wait_until("on air", || host.on_air.is_on_air());
+
+        assert!(!host.encoders.is_recording());
+    }
+
+    #[test]
     fn every_format_is_recorded() {
         let ffmpeg = Fake::new(&["encode"]);
         let host = host_with_aac(AacProgram::at(ffmpeg.path()));
@@ -518,6 +561,7 @@ mod tests {
         let recovering = status(&host.store, "recording");
         assert_eq!(recovering["lastError"], "aacFailed");
         assert!(!host.on_air.is_on_air());
+        assert!(host.encoders.is_recording());
         wait_for_state(&host, "live");
         assert_eq!(status(&host.store, "recording")["lastError"], Value::Null);
         assert_eq!(ffmpeg.starts().len(), 4);

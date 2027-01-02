@@ -36,10 +36,12 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	backgroundModules: [],
 	plugins: [],
 	modules: [],
+	layouts: [],
 	onbringwindowsintoview: vi.fn(),
 	onopensettings: vi.fn(),
 	onremoveplugin: vi.fn(),
 	onaddmodule: vi.fn(),
+	onswitchlayout: vi.fn(),
 	...overrides
 });
 
@@ -1109,6 +1111,60 @@ describe('HostMenuBar', () => {
 			expect(
 				screen.getByRole('menuitem', { name: 'Vensters in beeld brengen' })
 			).toBeInTheDocument();
+		});
+
+		describe('the Layout submenu', () => {
+			const layout = (id: string, name: string, isActive = false) => ({
+				id,
+				name,
+				isActive,
+				createdAt: 0,
+				updatedAt: 0
+			});
+			const layouts = [layout('b', 'Evening'), layout('a', 'Default', true)];
+			const openLayouts = async () => {
+				await openMenu('View');
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Layout' }));
+				return screen.findByRole('menu', { name: 'Layout' });
+			};
+
+			it('has the layouts in the order it gets them, with the open one marked', async () => {
+				render(HostMenuBar, props({ layouts }));
+
+				const submenu = await openLayouts();
+
+				const radios = within(submenu).getAllByRole('menuitemradio');
+				expect(radios.map((entry) => entry.textContent?.trim())).toEqual(['Evening', 'Default']);
+				expect(within(submenu).getByRole('menuitemradio', { checked: true })).toBe(radios[1]);
+			});
+
+			it('switches to the layout that the user picks, and closes everything', async () => {
+				const onswitchlayout = vi.fn();
+				render(HostMenuBar, props({ layouts, onswitchlayout }));
+				const submenu = await openLayouts();
+
+				await fireEvent.click(within(submenu).getByRole('menuitemradio', { name: 'Evening' }));
+
+				expect(onswitchlayout).toHaveBeenCalledExactlyOnceWith('b');
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			});
+
+			it('is there only when there is another layout to go to', async () => {
+				render(HostMenuBar, props({ layouts: layouts.slice(1) }));
+
+				await openMenu('View');
+
+				expect(screen.queryByRole('menuitem', { name: 'Layout' })).not.toBeInTheDocument();
+			});
+
+			it('speaks Dutch on a Dutch system', async () => {
+				vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+				render(HostMenuBar, props({ layouts }));
+
+				await openMenu('Beeld');
+
+				expect(screen.getByRole('menuitem', { name: 'Indeling' })).toBeInTheDocument();
+			});
 		});
 
 		describe('Bring windows into view', () => {

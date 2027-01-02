@@ -1,6 +1,15 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+	type MockInstance
+} from 'vitest';
 import App from './App.svelte';
 import logoSource from './assets/logo.svg?raw';
 import type {
@@ -16,7 +25,9 @@ const {
 	audioHosts,
 	layoutActive,
 	layoutAddInstance,
+	layoutList,
 	layoutRemoveInstance,
+	layoutSwitch,
 	encoderList,
 	encoderSave,
 	encoderStart,
@@ -42,7 +53,9 @@ const {
 	audioHosts: vi.fn(),
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
+	layoutList: vi.fn(),
 	layoutRemoveInstance: vi.fn(async () => null),
+	layoutSwitch: vi.fn(async () => true),
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
@@ -71,7 +84,9 @@ vi.mock('./lib/bindings', () => ({
 		audioHosts,
 		layoutActive,
 		layoutAddInstance,
+		layoutList,
 		layoutRemoveInstance,
+		layoutSwitch,
 		encoderList,
 		encoderSave,
 		encoderStart,
@@ -144,6 +159,7 @@ describe('App', () => {
 		appVersion.mockResolvedValue('1.2.3');
 		audioHosts.mockResolvedValue(['auto', 'pipewire', 'pulseaudio', 'alsa']);
 		layoutActive.mockResolvedValue(null);
+		layoutList.mockResolvedValue([]);
 		dialogAnswer.mockResolvedValue(true);
 		dialogShown.mockResolvedValue(true);
 		toastClose.mockResolvedValue(undefined);
@@ -543,6 +559,177 @@ describe('App', () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		expect(screen.queryAllByRole('region', { name: /Deck/ })).toHaveLength(0);
+	});
+
+	it('shows the windows of the layout that the user picks in the View menu, and marks that one', async () => {
+		const { id, name, isActive, createdAt, updatedAt } = deckLayout;
+		const main = { id, name, isActive, createdAt, updatedAt };
+		const evening = { ...main, id: 'evening', name: 'Evening', isActive: false };
+		const [deck] = deckLayout.instances;
+		layoutActive.mockResolvedValue(deckLayout);
+		layoutList.mockResolvedValue([main, evening]);
+		render(App);
+		await screen.findByRole('region', { name: 'Deck: A' });
+		const openLayouts = async () => {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
+			return screen.findByRole('menu', { name: 'Layout' });
+		};
+
+		const submenu = await openLayouts();
+		layoutActive.mockResolvedValue({
+			...deckLayout,
+			...evening,
+			instances: [{ ...deck, id: 'deck-b', title: 'B' }]
+		});
+		layoutList.mockResolvedValue([
+			{ ...main, isActive: false },
+			{ ...evening, isActive: true }
+		]);
+		await fireEvent.click(within(submenu).getByRole('menuitemradio', { name: 'Evening' }));
+
+		expect(await screen.findByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
+		expect(layoutSwitch).toHaveBeenCalledExactlyOnceWith('evening');
+		expect(screen.queryByRole('region', { name: 'Deck: A' })).not.toBeInTheDocument();
+		const marked = within(await openLayouts()).getByRole('menuitemradio', { checked: true });
+		expect(marked).toHaveTextContent('Evening');
+	});
+
+	describe('while the state of a new window is on its way', () => {
+		const [deck] = deckLayout.instances;
+		const output = { ...deck, moduleId: 'streamline.local-output', title: '', x: 400 };
+		const encoders = { ...deck, moduleId: 'streamline.encoders', title: '', x: 800 };
+		const evening = {
+			...deckLayout,
+			id: 'evening',
+			name: 'Evening',
+			instances: [
+				{ ...deck, id: 'deck-b', title: 'B' },
+				{ ...output, id: 'output-b' },
+				{ ...encoders, id: 'encoders-b' }
+			]
+		};
+		const windowSize = { width: 480, height: 208 };
+		const modulesThatAre = (enabled: boolean) => ({
+			modules: {
+				'streamline.deck': { builtIn: true, enabled, hidden: false, windowSize, ports: [] },
+				'streamline.local-output': { builtIn: true, enabled, hidden: false }
+			}
+		});
+		const DECK = 'streamline:deck@1';
+		const OUTPUT = 'streamline:local-output@1';
+		const emptyDeck = { currentSong: null, volume: 1, isPlaying: false, startFailed: false };
+		const openOutput = { deviceId: 'pipewire:a', deviceName: 'A', status: 'open', volume: 1 };
+		let seq: number;
+		let answerTheList: (encoders: never[]) => void;
+
+		const patch = (instance: string, storeInterface: string, changes: object) => ({
+			kind: 'patch',
+			epoch: 1,
+			seq: ++seq,
+			instance,
+			interface: storeInterface,
+			changes
+		});
+
+		async function hostSends(...messages: object[]) {
+			subscriptions[0][0].onmessage(messages);
+			await tick();
+		}
+
+		/** The app with an engine. No state of a deck or an output is there but those in `states`. */
+		async function open(layout: object, states: object[] = []) {
+			seq = 0;
+			layoutActive.mockResolvedValue(layout);
+			encoderList.mockReturnValue(new Promise((resolve) => (answerTheList = resolve)));
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			const clock = { instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} };
+			const modules = { ...switches({}), state: modulesThatAre(true) };
+			const entries = [modules, clock, ...states];
+			await hostSends({ kind: 'snapshot', epoch: 1, seq, entries });
+		}
+
+		/** Every text that a Deck and a Local Output show in the place of their messages from now on. */
+		function recordTexts() {
+			const texts = { deck: new Set<string>(), output: new Set<string>() };
+			const all = (selector: string) =>
+				[...document.querySelectorAll(selector)].map((element) => element.textContent!.trim());
+			const observer = new MutationObserver(() => {
+				const messageOfDeck = '[data-deck-window] > div:not(:has([data-testid="deck-title"]))';
+				const textsOfDeck = all(`[data-testid="deck-title"], ${messageOfDeck}`);
+				for (const text of textsOfDeck) texts.deck.add(text);
+				const textsOfOutput = '[data-testid="local-output-status"], [data-local-output] option';
+				for (const text of all(textsOfOutput)) texts.output.add(text);
+			});
+			observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+			onTestFinished(() => observer.disconnect());
+			return texts;
+		}
+
+		it('says nothing of it in the windows of a layout, neither the old one nor the new one', async () => {
+			const { id, name, isActive, createdAt, updatedAt } = deckLayout;
+			const summary = { id, name, isActive, createdAt, updatedAt };
+			const other = { ...summary, id: 'evening', name: 'Evening', isActive: false };
+			layoutList.mockResolvedValue([summary, other]);
+			let endTheSwitch!: (isSwitched: boolean) => void;
+			layoutSwitch.mockReturnValueOnce(new Promise((resolve) => (endTheSwitch = resolve)));
+			await open({ ...deckLayout, instances: [deck, { ...output, id: 'output-a' }] }, [
+				{ instance: 'deck-a', interface: DECK, state: emptyDeck },
+				{ instance: 'output-a', interface: OUTPUT, state: openOutput }
+			]);
+			const texts = recordTexts();
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
+			await fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Evening' }));
+
+			const removed = { kind: 'removed', epoch: 1 };
+			await hostSends(
+				{ ...removed, seq: ++seq, instance: 'deck-a', interface: DECK },
+				{ ...removed, seq: ++seq, instance: 'output-a', interface: OUTPUT }
+			);
+			expect(screen.getByRole('region', { name: 'Deck: A' })).toBeInTheDocument();
+			layoutActive.mockResolvedValue(evening);
+			endTheSwitch(true);
+
+			const encodersWindow = await screen.findByRole('region', { name: 'Encoders' });
+			expect(screen.getByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
+			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
+			expect(within(encodersWindow).queryByText('No encoders yet')).not.toBeInTheDocument();
+
+			await hostSends(patch('deck-b', DECK, emptyDeck), patch('output-b', OUTPUT, openOutput));
+			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
+			answerTheList([]);
+			expect(await within(encodersWindow).findByText('No encoders yet')).toBeInTheDocument();
+		});
+
+		it('says nothing of it in a Deck that the user adds', async () => {
+			await open({ ...deckLayout, instances: [] });
+			const texts = recordTexts();
+			layoutAddInstance.mockResolvedValueOnce(evening.instances[0]);
+
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Modules' }));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Add new window' }));
+			const menu = screen.getByRole('menu', { name: 'Add new window' });
+			await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Deck' }));
+
+			await screen.findByRole('region', { name: 'Deck: B' });
+			expect(texts.deck).toEqual(new Set(['Drop a song here']));
+			await hostSends(patch('deck-b', DECK, emptyDeck));
+			expect(texts.deck).toEqual(new Set(['Drop a song here']));
+		});
+
+		it('says nothing of it when the modules come back on', async () => {
+			await open(evening);
+			await hostSends(patch('host', 'streamline:modules@1', modulesThatAre(false)));
+			expect(screen.queryByRole('region', { name: 'Deck: B' })).not.toBeInTheDocument();
+			const texts = recordTexts();
+
+			await hostSends(patch('host', 'streamline:modules@1', modulesThatAre(true)));
+
+			expect(screen.getByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
+			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['']) });
+		});
 	});
 
 	describe('windows of one module', () => {

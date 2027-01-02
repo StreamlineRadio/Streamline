@@ -152,6 +152,14 @@
 		model.bringIntoView();
 	}
 
+	export function layouts() {
+		return model.layouts;
+	}
+
+	export function switchLayout(layoutId: string) {
+		model.switchLayout(layoutId).catch((err) => console.warn('cannot show the layout', err));
+	}
+
 	/** Opens a window of the module, or brings the one it has to the front, and gives it the focus. */
 	export async function openWindow(moduleId: string, size: Size) {
 		focusedId = await model.open(moduleId, size);

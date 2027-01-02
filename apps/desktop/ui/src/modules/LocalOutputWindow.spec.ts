@@ -155,10 +155,17 @@ describe('LocalOutputWindow', () => {
 		expect(commands.outputSetVolume).toHaveBeenCalledExactlyOnceWith('output-a', 0.25);
 	});
 
-	it('says there is no engine when the host published no output', async () => {
+	it('says there is no engine when the host published none', async () => {
 		renderWindow(await connectedStore([]));
 
 		expect(status()).toHaveTextContent('No audio engine, so nothing plays here.');
+	});
+
+	it('says nothing until the host has published the output', async () => {
+		const engine = { instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} };
+		renderWindow(await connectedStore([engine]));
+
+		expect(status().textContent!.trim()).toBe('');
 	});
 });
 

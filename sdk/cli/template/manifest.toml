@@ -7,4 +7,6 @@ kind = "window"
 implements = ["com.example:my-plugin-counter@1"]
 
 [ui]
+# The title of the window starts with the name of the plugin, unless you choose another text.
+# title = "Player"
 defaultSize = { width = 360, height = 240 }

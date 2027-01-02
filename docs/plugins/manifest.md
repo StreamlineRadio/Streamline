@@ -10,12 +10,14 @@ name = { en = "Jingles", nl = "Deuntjes" }
 version = "1.2.0"
 author = "Alice"
 homepage = "https://example.org/jingles"
-hostApi = "^1.1.0"
+hostApi = "^1.2.0"
 kind = "window"
 singleton = false
 implements = ["com.alice:playlist@1"]
 
 [ui]
+title = { en = "Player", nl = "Speler" }
+windowName = { en = "Main", nl = "Hoofd" }
 defaultSize = { width = 480, height = 320 }
 minimumSize = { width = 320, height = 200 }
 popout = true
@@ -35,7 +37,7 @@ access = "control"
 | `hostApi`        | yes          | [The versions of the host API](#host-api-versions) that it works with |
 | `kind`           | yes          | [A window, or none](#kind-and-singleton)                              |
 | `singleton`      | no           | [One state for all windows](#kind-and-singleton)                      |
-| `[ui]`           | for a window | [The size of the window](#ui)                                         |
+| `[ui]`           | for a window | [The title and the size of the window](#ui)                           |
 | `implements`     | no           | [The interfaces that it has for others](#implements)                  |
 | `[[requires]]`   | no           | [The interfaces that it uses](#requires)                              |
 | `[[settings]]`   | no           | [The settings that the user can change](#settings)                    |
@@ -56,7 +58,7 @@ access = "control"
 
 ## name, author, version and homepage
 
-`name` is what the user sees, such as in the window that installs your plugin and in your [dialogs](./ui.md#dialogs). It is a text for each language, as in the example above, or one text for all of them: `name = "Jingles"`. A language is two or three lowercase letters such as `nl`, with a region after it if you need one, such as `pt-BR`. `en` has to be there, and a user whose language isn't there sees it.
+`name` is what the user sees, such as in the window that installs your plugin and in the list of plugins. It is a text for each language, as in the example above, or one text for all of them: `name = "Jingles"`. A language is two or three lowercase letters such as `nl`, with a region after it if you need one, such as `pt-BR`. `en` has to be there, and a user whose language isn't there sees it.
 
 `name` and `author` are one line of 1 to 100 characters each. Characters that nobody sees, such as those that turn the direction of the text, are refused.
 
@@ -76,11 +78,32 @@ With `singleton = true` all windows of your plugin share one state and one set o
 
 `[ui]` is only for a window plugin.
 
+- `title`: the [first part of the title](#the-title-of-a-window) of your windows. It is the `name` of your plugin when you leave it out.
+- `windowName`: the [second part of the title](#the-title-of-a-window), until the user gives the window a name. There is none when you leave it out.
 - `defaultSize`: the size of a new window. You need it.
 - `minimumSize`: the window can't get smaller than this. It is 200 x 150 when you leave it out.
 - `popout`: whether the window may leave the main window and become a window of its own. It is `true` when you leave it out. Streamline has no way yet for the user to do that.
 
 A size is `{ width = 480, height = 320 }`, in CSS pixels. The frame and the title bar that Streamline draws are in it, so your page gets a bit less. A width is from 200 to 10000 and a height from 150 to 10000. `defaultSize` is not smaller than `minimumSize`.
+
+### The title of a window
+
+The title of a window has two parts, such as "Player: Headphones".
+
+- You choose the first part with `title`, and nobody can change it. It is in the title bar, in the Modules menu and at the start of your [dialogs](./ui.md#dialogs).
+- The second part is the name of the window. The user can edit it with a double click on the title. Until they do, you say what it is.
+
+There are three ways to do that:
+
+- For one fixed text, use `windowName`.
+- For one that changes, such as the device that the window uses, call `set` as often as you want: [`window_name::set`](./rust-sdk.md#the-name-of-your-window) in your logic, or [`hostApi.windowName.set`](./ui.md#the-name-of-your-window) in your page.
+- For a letter or a number that no other window of your plugin has, call `set_first_free` or `setFirstFree` in the same places.
+
+What you `set` comes before `windowName`. A name that the user gave comes before both, and it stays when your plugin gets an update. When the user empties it, yours is back.
+
+`title` and `windowName` follow the same rules as `name`: one text, or one for each language with at least `en`, of 1 to 100 characters on one line. When your plugin gives no name, or stops before it does, the title is only the first part.
+
+When the user points at the title for 2 seconds, they see the `name` of your plugin.
 
 ## implements
 
@@ -242,7 +265,7 @@ Streamline checks the ports, but doesn't connect them yet (#203).
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
 - `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages. So do a `[settingsPage]` and a [dialog](./ui.md#dialogs) of your window.
-- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [folders](./rust-sdk.md#folders), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), for [background work](./rust-sdk.md#background-work), and when it is made with the Rust SDK.
+- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [folders](./rust-sdk.md#folders), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), for [background work](./rust-sdk.md#background-work), and when it is made with the Rust SDK. A `title` or a `windowName`, and a [name that your page gives](./ui.md#the-name-of-your-window), need it too.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

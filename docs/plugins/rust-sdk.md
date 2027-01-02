@@ -515,6 +515,36 @@ messages::show(Kind::Warning, "The playlist is empty.")?;
 
 A plugin with a window gets `HasWindow`. It shows its messages in that window, from its page.
 
+## The name of your window
+
+The title of a window has [two parts](./manifest.md#the-title-of-a-window), such as "Player: Headphones". The first one is in the manifest. Your logic can give the second one:
+
+```rust
+window_name::set(&device.name)?;
+```
+
+It shows until the user gives the window a name of their own, and it is back once they empty that. Call `set` again whenever the name changes. An empty text takes it off, and then the window has the `windowName` of the manifest again.
+
+`set_first_free` gives the window the first name that no other window of your plugin in the layout has:
+
+```rust
+let letter = window_name::set_first_free(('A'..='Z').map(String::from))?;
+```
+
+A window that has one of the names already keeps it, so you can do this in `start`. The names that the user gave count too. So does yours in a window that the user named, because it comes back when they empty theirs.
+
+- Give the name in the [language](#languages) of the user. It is shown on one line, as text.
+- A name over 100 characters is cut off, and characters that nobody sees are left out.
+- Streamline keeps the name with the window. So the title is right as soon as Streamline starts, also when your plugin doesn't.
+- With `singleton = true` the name is for all your windows.
+
+Both fail with a `NameError`:
+
+- `NoWindow`: your plugin has no window.
+- `AllTaken`: the other windows have all of the names. The window keeps the one it has.
+- `Busy`: you can give 10 names at once, and one more every second after that. The same name again doesn't count.
+- `NotRunning`: the user turns your plugin off.
+
 ## Errors
 
 A command gives a `CallError`:
@@ -560,7 +590,7 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders`, `http` and `background` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders`, `http`, `background` and `window_name` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 

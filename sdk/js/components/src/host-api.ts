@@ -185,7 +185,7 @@ export interface HostApi {
 
 export type CoverSize = 64 | 256;
 
-/** The texts show as they are, never as HTML. Streamline puts the name of the module before the title. */
+/** The texts show as they are, never as HTML. Streamline puts the title of the window before the title. */
 export interface ModuleQuestion {
 	title?: string;
 	/** The only one with line breaks. */
@@ -199,7 +199,7 @@ export interface ModuleQuestion {
 }
 
 export interface ModuleDialog {
-	/** Shows after the name of the module. */
+	/** Shows after the title of the window. */
 	title?: string;
 	/** Of the page, in pixels: from 160 to 900. It is narrower in a small window. */
 	width: number;

@@ -575,6 +575,10 @@ impl Run<'_> {
         self.asked = self.state.set_plays(self.asked, true);
         self.playing = true;
         self.song_over = false;
+        let fade_request = self.state.fade_request.swap(0, Ordering::Relaxed);
+        if fade_request > 0 {
+            self.fade = Fade::over(fade_request);
+        }
         true
     }
 

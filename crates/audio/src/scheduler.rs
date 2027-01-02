@@ -163,7 +163,8 @@ impl Scheduler {
 
     /// Plays the song in `player` from where it is, with its first sample in `frame`. It does what
     /// `PlayerHandle::play` does, so a song that plays by then goes on, and one that fades out by
-    /// then comes back. In the middle of the song the start is as soft as that of `play` too.
+    /// then comes back. In the middle of the song the start is as soft as that of `play` too. With a
+    /// `PlayerHandle::fade_out` that waits for a paused player, the song fades from `frame` on.
     ///
     /// When a load, a seek or a rewind is on its way by then, the song starts at the first block in
     /// which it is ready, and when the load fails, the one that was there does. A `pause`, a `stop`
@@ -1048,6 +1049,47 @@ mod tests {
             assert_eq!((player.faded(), player.ended()), (1, 0));
             assert_eq!(show.late_events(), 0);
         }
+    }
+
+    /// What is heard of a ramp song that starts in `first_frame` and fades out over `fade_frames`.
+    fn silence_then_fades(first_frame: usize, fade_frames: usize) -> impl Fn(usize) -> f32 {
+        move |frame| match frame.checked_sub(first_frame) {
+            Some(index) if index < fade_frames => {
+                ramp_sample(index as u64) * fade_gain(index, fade_frames)
+            }
+            _ => 0.0,
+        }
+    }
+
+    #[test]
+    fn a_planned_start_with_a_fade_out_waiting_fades_from_its_first_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+        for (first_frame, fade_frames) in [(0, 700), (1, 700), (300, 700), (300, 100), (511, 256)] {
+            let mut show = Show::new(&[&song], None);
+            show.players[0].fade_out(length_of(fade_frames as u64));
+
+            show.play_at(0, first_frame as u64);
+            let [left, _] = show.render(8);
+
+            assert_close(&left, silence_then_fades(first_frame, fade_frames));
+            let player = &show.players[0];
+            assert!(!player.is_playing());
+            assert_eq!((player.faded(), show.late_events()), (1, 0));
+        }
+    }
+
+    #[test]
+    fn a_start_that_waited_for_its_song_fades_from_its_first_frame_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = show_that_waits_for_its_song(&ramp_song(directory.path(), 4_000));
+        show.players[0].fade_out(length_of(700));
+
+        let samples = render_once_it_is_loaded(&mut show);
+
+        let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+        assert_close(&samples, silence_then_fades(first_heard, 700));
+        assert_eq!(show.players[0].faded(), 1);
     }
 
     #[test]

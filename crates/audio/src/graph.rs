@@ -398,7 +398,8 @@ impl Graph {
             }
             has_unlimited |= !input.is_limited && gains.iter().any(|gain| *gain > 0.0);
         }
-        has_unlimited || gain_sums.iter().any(|sum| *sum > 1.0)
+        // While one gain takes over from another, their sum can round to one step over 1.0.
+        has_unlimited || gain_sums.iter().any(|sum| *sum > 1.0 + f32::EPSILON)
     }
 }
 

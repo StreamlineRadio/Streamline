@@ -1,5 +1,5 @@
-//! The commands of the Local Output windows: they pick a device and set the volume of one window. The
-//! settings of the window keep both. The devices are in the store, see `DeviceWatch`.
+//! The commands of the Local Output windows: they pick a device and set the volume and the delay of one
+//! window. The settings of the window keep all three. The devices are in the store, see `DeviceWatch`.
 
 use std::sync::Arc;
 
@@ -44,6 +44,32 @@ pub async fn output_set_volume(
         .set_volume(&window_id, volume, |volume| {
             layouts.keep_setting(&window_id, OutputSettings::VOLUME, volume.into());
         })
+}
+
+/// How many milliseconds later this window plays than it did without a delay. Nothing else gets later.
+#[tauri::command]
+pub async fn output_set_delay(
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    layouts: State<'_, Layouts>,
+    window_id: String,
+    delay_ms: u32,
+) -> Result<(), OutputError> {
+    let audio_engine = engine(&audio_engine)?;
+    audio_engine.outputs().set_delay(&window_id, delay_ms, || {
+        layouts.keep_setting(&window_id, OutputSettings::DELAY_MS, delay_ms.into());
+    })
+}
+
+/// Plays this window with another delay until `output_set_delay`, or until this gets `null`. Nothing
+/// keeps it.
+#[tauri::command]
+pub async fn output_try_delay(
+    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    window_id: String,
+    delay_ms: Option<u32>,
+) -> Result<(), OutputError> {
+    let audio_engine = engine(&audio_engine)?;
+    audio_engine.outputs().try_delay(&window_id, delay_ms)
 }
 
 fn engine(
@@ -224,6 +250,8 @@ mod tests {
                 json!({"windowId": "a", "deviceId": "pipewire:headphones"}),
             ),
             ("output_set_volume", json!({"windowId": "a", "volume": 0.5})),
+            ("output_set_delay", json!({"windowId": "a", "delayMs": 5})),
+            ("output_try_delay", json!({"windowId": "a", "delayMs": 5})),
         ] {
             assert_eq!(
                 app.invoke(command, args),
@@ -247,6 +275,45 @@ mod tests {
         assert_eq!(app.state(first)["volume"], 1.0);
         assert_eq!(app.state(second)["volume"], 0.5);
         assert_eq!(app.kept(), [(None, 1.0), (None, 0.5)]);
+    }
+
+    #[test]
+    fn a_delay_is_kept_with_the_other_settings_of_its_window_and_one_to_try_out_is_not() {
+        let app = null_engine_app();
+        let [first, second] = &app.outputs;
+        let quieter = json!({"windowId": second, "volume": 0.5});
+        assert_eq!(app.invoke("output_set_volume", quieter), Value::Null);
+
+        for (command, delay_ms) in [
+            ("output_try_delay", json!(45)),
+            ("output_set_delay", json!(20)),
+            ("output_try_delay", json!(30)),
+            ("output_try_delay", Value::Null),
+        ] {
+            let args = json!({"windowId": second, "delayMs": delay_ms});
+            assert_eq!(app.invoke(command, args), Value::Null, "{command}");
+        }
+
+        assert_eq!(app.state(first)["delayMs"], 0);
+        assert_eq!(app.state(second)["delayMs"], 20);
+        assert_eq!(app.kept(), [(None, 1.0), (None, 0.5)]);
+        let layout = output_layout(&app.layouts.active().expect("a layout"));
+        let delays = layout.windows.iter().map(|it| it.settings.delay_ms);
+        assert_eq!(delays.collect::<Vec<_>>(), [0, 20]);
+
+        // A switch takes the windows away. The settings bring the delay back.
+        let outputs = app._audio_engine.as_ref().expect("it runs").outputs();
+        outputs.follow(None, true);
+        assert_eq!(app.state(second), Value::Null);
+        outputs.follow(Some(layout), true);
+        assert_eq!(app.state(second)["delayMs"], 20);
+
+        let too_long = json!({"windowId": second, "delayMs": 501});
+        for command in ["output_set_delay", "output_try_delay"] {
+            let refused = app.invoke(command, too_long.clone());
+            assert_eq!(refused["kind"], "invalid", "{refused}");
+        }
+        assert_eq!(app.state(second)["delayMs"], 20);
     }
 
     /// The window doesn't wait for the answer before it sends the next step.

@@ -48,6 +48,7 @@ const {
 	windowDefaultsMerge,
 	deckSeek,
 	deckLoadFile,
+	outputTryDelay,
 	subscriptions
 } = vi.hoisted(() => ({
 	appVersion: vi.fn(),
@@ -77,6 +78,7 @@ const {
 	windowDefaultsMerge: vi.fn(async () => null),
 	deckSeek: vi.fn(),
 	deckLoadFile: vi.fn(async () => null),
+	outputTryDelay: vi.fn(async () => null),
 	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
 }));
 
@@ -109,8 +111,10 @@ vi.mock('./lib/bindings', () => ({
 		windowDefaultsMerge,
 		deckSeek,
 		deckLoadFile,
+		outputTryDelay,
 		moduleOpening: () => Promise.resolve(null)
-	}
+	},
+	LONGEST_OUTPUT_DELAY_MS: 500
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({
@@ -907,6 +911,38 @@ describe('App', () => {
 			expect(await within(first).findByText(text)).toBeInTheDocument();
 			expect(await within(second).findByText(text)).toBeInTheDocument();
 			expect(within(second).getByText('Main stream')).toBeInTheDocument();
+		});
+
+		it('have the delay of their own output behind the gear of a Local Output window', async () => {
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('output-a', 'streamline.local-output', 'A'),
+					{ ...window('output-b', 'streamline.local-output', 'B'), x: 450 }
+				]
+			});
+			render(App);
+			const second = await screen.findByRole('region', { name: 'Local Output: B' });
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			const entries = ['output-a', 'output-b'].map((instance, index) => ({
+				instance,
+				interface: 'streamline:local-output@1',
+				state: { deviceId: null, deviceName: null, status: 'none', volume: 1, delayMs: index * 20 }
+			}));
+			subscriptions[0][0].onmessage([{ kind: 'snapshot', epoch: 1, seq: 1, entries }]);
+
+			await fireEvent.click(within(second).getByRole('button', { name: 'Settings' }));
+			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			const slider = within(dialog).getByRole<HTMLInputElement>('slider', { name: 'Delay' });
+			expect(slider).toHaveValue('20');
+			await fireEvent.input(slider, { target: { value: '30' } });
+			await vi.waitFor(() => expect(outputTryDelay).toHaveBeenCalledWith('output-b', 30));
+
+			await fireEvent.keyDown(dialog, { key: 'Escape' });
+			const question = screen.getByRole('dialog', { name: 'Not everything is saved' });
+			await fireEvent.click(within(question).getByRole('button', { name: 'Close anyway' }));
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await vi.waitFor(() => expect(outputTryDelay).toHaveBeenLastCalledWith('output-b', null));
 		});
 
 		it('show an output of their own in every Local Output window', async () => {

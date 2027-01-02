@@ -1,9 +1,9 @@
-//! What a Local Output window shows (OUT-01): the device that it plays on, whether that is there, and
-//! its volume. Each window has an instance of `streamline:local-output@1`, under its own id. `outputs`
-//! has the devices themselves.
+//! What a Local Output window shows (OUT-01): the device that it plays on, whether that is there, its
+//! volume and its delay. Each window has an instance of `streamline:local-output@1`, under its own id.
+//! `outputs` has the devices themselves.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -74,6 +74,9 @@ pub(crate) struct LocalOutput {
     /// that device is gone or another one opens.
     host_change_toast: Option<Arc<WindowToast>>,
     volume: f32,
+    delay_ms: u32,
+    /// Another delay that plays for now, while the user tries it out.
+    tried_delay_ms: Option<u32>,
     /// When to look for a device again, while none plays.
     retry: Option<Retry>,
 }
@@ -91,7 +94,8 @@ pub(crate) fn register_interface(store: &Store) {
             .field("deviceId", FieldType::String)
             .field("deviceName", FieldType::String)
             .field("status", FieldType::String)
-            .field("volume", FieldType::Number),
+            .field("volume", FieldType::Number)
+            .field("delayMs", FieldType::Number),
     );
 }
 
@@ -103,6 +107,7 @@ impl LocalOutput {
         device_names: Arc<DeviceNames>,
         window_id: String,
         volume: f32,
+        delay_ms: u32,
     ) -> Self {
         Self {
             store,
@@ -116,6 +121,8 @@ impl LocalOutput {
             toast: None,
             host_change_toast: None,
             volume,
+            delay_ms,
+            tried_delay_ms: None,
             retry: None,
         }
     }
@@ -322,6 +329,24 @@ impl LocalOutput {
         self.publish();
     }
 
+    /// The delay that plays now.
+    pub(crate) fn delay(&self) -> Duration {
+        let delay_ms = self.tried_delay_ms.unwrap_or(self.delay_ms);
+        Duration::from_millis(delay_ms.into())
+    }
+
+    pub(crate) fn set_delay(&mut self, delay_ms: u32) {
+        self.delay_ms = delay_ms;
+        self.tried_delay_ms = None;
+        self.publish();
+    }
+
+    /// Plays another delay for now, and for `None` the one of the window again. The store doesn't show
+    /// it.
+    pub(crate) fn try_delay(&mut self, delay_ms: Option<u32>) {
+        self.tried_delay_ms = delay_ms;
+    }
+
     fn raise_missing_toast(&mut self) {
         let device = self
             .device_name
@@ -343,6 +368,7 @@ impl LocalOutput {
             "deviceName": self.device_name,
             "status": self.status.as_str(),
             "volume": self.volume,
+            "delayMs": self.delay_ms,
         });
         let Value::Object(fields) = state else {
             unreachable!("a JSON object")
@@ -439,6 +465,7 @@ mod tests {
                 device_names,
                 window_id.to_owned(),
                 1.0,
+                0,
             )
         }
 
@@ -473,7 +500,7 @@ mod tests {
         assert_eq!(local_output.device(), DeviceOfWindow::NoDevice);
         assert_eq!(
             host.state(),
-            json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0})
+            json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0, "delayMs": 0})
         );
     }
 
@@ -490,7 +517,8 @@ mod tests {
                 "deviceId": "pipewire:headphones",
                 "deviceName": null,
                 "status": "opening",
-                "volume": 1.0
+                "volume": 1.0,
+                "delayMs": 0
             })
         );
         assert!(!local_output.is_idle());
@@ -518,7 +546,8 @@ mod tests {
                 "deviceId": "pipewire:headphones",
                 "deviceName": "Headphones",
                 "status": "open",
-                "volume": 1.0
+                "volume": 1.0,
+                "delayMs": 0
             })
         );
     }

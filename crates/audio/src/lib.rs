@@ -37,6 +37,7 @@ pub mod meters;
 pub mod microphone;
 pub mod offline;
 mod open_devices;
+pub mod output_delay;
 mod output_latency;
 pub mod parameter;
 pub mod pipe;

@@ -219,7 +219,12 @@ fn popout_window_cannot_drive_the_deck_yet() {
     }
 }
 
-const OUTPUT_COMMANDS: [&str; 2] = ["output_select", "output_set_volume"];
+const OUTPUT_COMMANDS: [&str; 4] = [
+    "output_select",
+    "output_set_volume",
+    "output_set_delay",
+    "output_try_delay",
+];
 
 #[test]
 fn main_window_drives_the_local_output() {

@@ -95,7 +95,8 @@ describe('the local output on the null backend', () => {
 			deviceId: null,
 			deviceName: null,
 			status: 'none',
-			volume: 1
+			volume: 1,
+			delayMs: 0
 		});
 		assert.deepEqual(await deviceList(), { disabled: true, options: ['No output device'] });
 		await waitUntil(

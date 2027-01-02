@@ -1,3 +1,4 @@
+export { default as DelaySettings } from './DelaySettings.svelte';
 export { default as LocalOutput } from './LocalOutput.svelte';
 export {
 	AUDIO_DEVICES_INTERFACE,

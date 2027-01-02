@@ -37,6 +37,8 @@ const APP_COMMANDS: &[&str] = &[
     "window_defaults_merge",
     "output_select",
     "output_set_volume",
+    "output_set_delay",
+    "output_try_delay",
     "library_page",
     "library_add",
     "library_stop_import",

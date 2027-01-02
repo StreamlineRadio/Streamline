@@ -2,9 +2,10 @@
 //!
 //! The player reads frames from the deck a block ahead of the device. What is heard now is the
 //! frames read, less what is still on its way to the speakers: the frames the output sink has
-//! queued in the device's ring, the limiter's lookahead at the end of the master bus, and the
-//! device's own latency, which is where the host's buffer is (ADR 0003). The queue and the
-//! latency are zero on the timer clock, where nothing is played.
+//! queued in the device's ring, the limiter's lookahead at the end of the master bus, the delay
+//! that the user gave the output, and the device's own latency, which is where the host's buffer is
+//! (ADR 0003). The queue, the delay and the latency are zero on the timer clock, where nothing is
+//! played.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -70,8 +71,8 @@ impl Playhead {
 
     fn frames_before_the_speakers(&self) -> u64 {
         let queued = self.clock.queued_frames() + LOOKAHEAD_FRAMES as u64;
-        let latency = self.clock.output_latency().as_nanos() * u128::from(SAMPLE_RATE);
-        queued + (latency / 1_000_000_000) as u64
+        let latency = self.clock.output_latency() + self.clock.output_delay();
+        queued + (latency.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000) as u64
     }
 }
 
@@ -321,6 +322,21 @@ mod tests {
 
         // 30 ms is 1440 frames at 48 kHz.
         assert_eq!(rig.playhead.reading().frames, played_frames(&last) - 1_440);
+    }
+
+    #[test]
+    fn the_position_is_what_is_heard_from_an_output_with_a_delay() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
+        rig.clock.set_output_delay(Duration::from_millis(20));
+        rig.player.play();
+        rig.render(8);
+
+        let last = rig.device_plays(10);
+
+        assert_eq!(rig.playhead.reading().frames, played_frames(&last) - 960);
+        rig.lose_the_device();
+        assert_eq!(rig.clock.output_delay(), Duration::ZERO);
     }
 
     #[test]

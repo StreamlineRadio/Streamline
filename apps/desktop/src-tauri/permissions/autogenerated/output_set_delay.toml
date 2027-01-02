@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-output-set-delay"
+description = "Enables the output_set_delay command without any pre-configured scope."
+commands.allow = ["output_set_delay"]
+
+[[permission]]
+identifier = "deny-output-set-delay"
+description = "Denies the output_set_delay command without any pre-configured scope."
+commands.deny = ["output_set_delay"]

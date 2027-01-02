@@ -147,10 +147,7 @@ mod tests {
         async fn play(&self) {
             let windows = vec![OutputWindow {
                 id: "a".to_owned(),
-                settings: OutputSettings {
-                    device_id: None,
-                    volume: 1.0,
-                },
+                settings: OutputSettings::default(),
             }];
             let id = "main".to_owned();
             self.engine

@@ -160,6 +160,13 @@ export const commands = {
 	outputSelect: (windowId: string, deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_select", { windowId, deviceId }, options),
 	/** Linear gain, from 0 to 1, for what this window plays. The encoders don't get it. */
 	outputSetVolume: (windowId: string, volume: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_volume", { windowId, volume }, options),
+	/** How many milliseconds later this window plays than it did without a delay. Nothing else gets later. */
+	outputSetDelay: (windowId: string, delayMs: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_set_delay", { windowId, delayMs }, options),
+	/**
+	 * Plays this window with another delay until `output_set_delay`, or until this gets `null`. Nothing
+	 * keeps it.
+	 */
+	outputTryDelay: (windowId: string, delayMs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("output_try_delay", { windowId, delayMs }, options),
 	/**
 	 * A page of the list `folder_id` (All media for the whole library), `PAGE_SIZE` items from
 	 * `offset` on. With search text, the items that have every word of it in their title, artist,
@@ -488,6 +495,9 @@ export const tauriEvents = {
 	/** The drag operation left a window or was cancelled. */
 	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
+
+/* Constants */
+export const LONGEST_OUTPUT_DELAY_MS = 500 as const;
 
 /* Types */
 /**  What an add would run into, so the window can ask before it starts. */

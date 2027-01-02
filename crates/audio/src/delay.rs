@@ -25,7 +25,7 @@ const LONGEST_FRAMES: usize = LONGEST_TIME.as_secs() as usize * SAMPLE_RATE as u
 /// are so small that the CPU takes a hundred times as long for them, and stay there.
 const SILENT: f32 = 1e-15;
 
-type Frame = [f32; CHANNELS];
+pub(crate) type Frame = [f32; CHANNELS];
 
 /// The control side of a delay. Setting it never locks. It outlives the graphs: a graph built later
 /// takes its own `Delay` from it, which goes on where the one before it stopped, with all that is
@@ -50,7 +50,7 @@ impl Default for DelayHandle {
             feedback: ParameterHandle::new(0.0),
             shared: Arc::new(Shared {
                 time_frames: AtomicCell::new(frames_in(Duration::from_millis(250))),
-                line: AtomicCell::new(Some(Box::new(Line::new()))),
+                line: AtomicCell::new(Some(Box::new(Line::new(LONGEST_FRAMES, 0)))),
             }),
         }
     }
@@ -82,12 +82,12 @@ impl DelayHandle {
     }
 }
 
-fn frames_in(time: Duration) -> usize {
+pub(crate) fn frames_in(time: Duration) -> usize {
     (time.as_secs_f64() * f64::from(SAMPLE_RATE)).round() as usize
 }
 
-/// What went in last, up to `LONGEST_TIME` of it, with what the feedback put with it.
-struct Line {
+/// What went in last, up to the longest time of its node, with what the feedback put with it.
+pub(crate) struct Line {
     /// The engine frame of the next block, when the node stays in the graph.
     next_block: u64,
     /// A ring, with the oldest frame at `next`.
@@ -103,24 +103,25 @@ struct Line {
 }
 
 impl Line {
-    fn new() -> Self {
+    /// An empty one. What comes out is `time_frames` late, so the first of that is silence.
+    pub(crate) fn new(longest_frames: usize, time_frames: usize) -> Self {
         Self {
             next_block: 0,
             // Written one by one: the kernel only hands out the memory of `vec![0.0; _]` at the
             // first write to it, which would be on the render thread.
-            frames: (0..LONGEST_FRAMES)
+            frames: (0..longest_frames)
                 .map(|_| black_box([0.0; CHANNELS]))
                 .collect(),
             next: 0,
             filled: 0,
-            time_frames: 0,
+            time_frames,
             old_time_frames: 0,
             fade_left: 0,
         }
     }
 
-    /// Starts to go over to another time, when there is one and the fade before it has ended. After
-    /// blocks without the node, what is in the line is from before those: then it starts empty.
+    /// Goes to another time, when there is one: see `go_to`. After blocks without the node, what is in
+    /// the line is from before those: then it starts empty.
     fn start_block(&mut self, first_frame: u64, time_frames: usize) {
         if first_frame != self.next_block {
             self.filled = 0;
@@ -129,28 +130,48 @@ impl Line {
         if self.filled == 0 {
             self.time_frames = time_frames;
             self.fade_left = 0;
-        } else if self.fade_left == 0 && time_frames != self.time_frames {
+        } else {
+            self.go_to(time_frames);
+        }
+    }
+
+    /// Starts to fade over to another time, when the fade before it has ended.
+    pub(crate) fn go_to(&mut self, time_frames: usize) {
+        if self.fade_left == 0 && time_frames != self.time_frames {
             self.old_time_frames = self.time_frames;
             self.time_frames = time_frames;
             self.fade_left = RAMP_FRAMES;
         }
     }
 
-    /// The frame that went in that long ago, and silence from before the first one.
-    fn at(&self, frames_ago: usize) -> Frame {
-        if frames_ago > self.filled {
+    /// Whether it goes back this far.
+    pub(crate) fn reaches(&self, frames_ago: usize) -> bool {
+        frames_ago <= self.filled
+    }
+
+    /// Whether all that comes out is this late.
+    pub(crate) fn is_at(&self, time_frames: usize) -> bool {
+        self.fade_left == 0 && self.time_frames == time_frames
+    }
+
+    /// The frame that went in that long before `input`, and silence from before the first one.
+    fn at(&self, frames_ago: usize, input: Frame) -> Frame {
+        if frames_ago == 0 {
+            return input;
+        }
+        if !self.reaches(frames_ago) {
             return [0.0; CHANNELS];
         }
-        let index = self.next + LONGEST_FRAMES - frames_ago;
-        self.frames[index % LONGEST_FRAMES]
+        let index = self.next.checked_sub(frames_ago);
+        self.frames[index.unwrap_or_else(|| self.next + self.frames.len() - frames_ago)]
     }
 
     /// Takes in a frame, and gives the one that comes out.
-    fn next_frame(&mut self, input: Frame, feedback: f32) -> Frame {
-        let mut delayed = self.at(self.time_frames);
+    pub(crate) fn next_frame(&mut self, input: Frame, feedback: f32) -> Frame {
+        let mut delayed = self.at(self.time_frames, input);
         if self.fade_left > 0 {
             self.fade_left -= 1;
-            let old = self.at(self.old_time_frames);
+            let old = self.at(self.old_time_frames, input);
             let old_share = self.fade_left as f32 / RAMP_FRAMES as f32;
             delayed = array::from_fn(|channel| {
                 delayed[channel] * (1.0 - old_share) + old[channel] * old_share
@@ -171,8 +192,8 @@ impl Line {
                 (sample + again).clamp(f32::MIN, f32::MAX)
             }
         });
-        self.next = (self.next + 1) % LONGEST_FRAMES;
-        self.filled = (self.filled + 1).min(LONGEST_FRAMES);
+        self.next = (self.next + 1) % self.frames.len();
+        self.filled = (self.filled + 1).min(self.frames.len());
         delayed
     }
 }

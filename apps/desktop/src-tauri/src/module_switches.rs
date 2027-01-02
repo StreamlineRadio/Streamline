@@ -1529,6 +1529,14 @@ pub(crate) mod tests {
                 "output_set_volume",
                 json!({"windowId": output, "volume": 0.5}),
             ),
+            (
+                "output_set_delay",
+                json!({"windowId": output, "delayMs": 20}),
+            ),
+            (
+                "output_try_delay",
+                json!({"windowId": output, "delayMs": null}),
+            ),
         ] {
             assert_eq!(at_once(command, args), Value::Null, "{command}");
         }

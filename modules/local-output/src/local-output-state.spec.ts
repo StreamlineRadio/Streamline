@@ -20,13 +20,15 @@ describe('readLocalOutputState', () => {
 				deviceId: 'pipewire:headphones',
 				deviceName: 'Headphones',
 				status: 'missing',
-				volume: 0.5
+				volume: 0.5,
+				delayMs: 20
 			})
 		).toEqual({
 			deviceId: 'pipewire:headphones',
 			deviceName: 'Headphones',
 			status: 'missing',
-			volume: 0.5
+			volume: 0.5,
+			delayMs: 20
 		});
 	});
 
@@ -34,12 +36,15 @@ describe('readLocalOutputState', () => {
 		expect(readLocalOutputState({ status })?.status).toBe(status);
 	});
 
-	it('reads fields that are missing or of the wrong type as no device at full volume', () => {
-		expect(readLocalOutputState({ deviceId: 3, status: 'gone', volume: 'loud' })).toEqual({
+	it('reads fields that are missing or of the wrong type as no device at full volume without a delay', () => {
+		expect(
+			readLocalOutputState({ deviceId: 3, status: 'gone', volume: 'loud', delayMs: '20' })
+		).toEqual({
 			deviceId: null,
 			deviceName: null,
 			status: 'none',
-			volume: 1
+			volume: 1,
+			delayMs: 0
 		});
 	});
 });
@@ -53,9 +58,16 @@ describe('outputTitle', () => {
 		deviceId: 'pipewire:headphones',
 		deviceName: 'Headphones',
 		status: 'open',
-		volume: 1
+		volume: 1,
+		delayMs: 0
 	};
-	const none: LocalOutputState = { deviceId: null, deviceName: null, status: 'none', volume: 1 };
+	const none: LocalOutputState = {
+		deviceId: null,
+		deviceName: null,
+		status: 'none',
+		volume: 1,
+		delayMs: 0
+	};
 
 	it('is the device, also while that opens', () => {
 		expect(outputTitle(open)).toBe('Headphones');

@@ -366,8 +366,6 @@ struct Inner {
     volume: f32,
     /// Milliseconds since the Unix epoch.
     last_started_at: Option<u64>,
-    /// The songs the player has seen end or fade out.
-    endings_seen: u64,
     /// The planned starts of the player that a tick has taken in.
     planned_starts_seen: u64,
     /// The fields as last published, so only changes go out.
@@ -553,7 +551,6 @@ impl DeckControl {
                 song: None,
                 volume: 1.0,
                 last_started_at: None,
-                endings_seen: 0,
                 planned_starts_seen: 0,
                 published: Map::new(),
                 published_source: Map::new(),
@@ -878,9 +875,14 @@ impl DeckControl {
         song.ok_or(PlanError::NoSong)
     }
 
-    /// A song that ended or faded out leaves with the next tick, and doesn't play again.
+    /// A song that ended or faded out leaves with the next tick, and doesn't play again. The fade-out of
+    /// the song before it can be over only after it came in.
     fn is_song_over(&self, inner: &Inner) -> bool {
-        !self.player.is_playing() && self.player.ended() + self.player.faded() != inner.endings_seen
+        let last_song_over = self.player.last_song_over();
+        inner
+            .song
+            .as_ref()
+            .is_some_and(|song| song.load_id == last_song_over)
     }
 
     /// For when a song came or went, or is on its way. A planned start waits for a song that is looked
@@ -898,6 +900,9 @@ impl DeckControl {
     }
 
     fn start_playing(&self, inner: &mut Inner) {
+        if self.is_song_over(inner) {
+            return;
+        }
         self.shared.plans.cancel_starts(&self.player);
         self.player.cancel_fade();
         self.player.play();
@@ -926,12 +931,14 @@ impl DeckControl {
         if planned_starts != mem::replace(&mut inner.planned_starts_seen, planned_starts) {
             inner.last_started_at = Some(now_ms());
         }
-        // Before the events: a song that ended before the next one loaded mustn't empty that one.
-        let endings = self.player.ended() + self.player.faded();
-        // A song that ended as it was ejected is not in the deck any more, and has no `ended`.
-        if endings != mem::replace(&mut inner.endings_seen, endings)
+        // Before the events, so that a song that ended before the next one loaded gets its `ended`.
+        if self.is_song_over(&inner)
             && let Some(song) = inner.song.take()
         {
+            if inner.loads.is_empty() {
+                // A play can have come in just as it ended. No other song can play now.
+                self.player.pause();
+            }
             self.player.forget_fade_out();
             self.publish_position(&inner, 0.0);
             // The queue answers `ended` with the next song, so the deck is empty first.
@@ -1513,6 +1520,24 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
+        /// The same for a stop of the song of the load `song`.
+        fn stop_by_a_plan(&self, song: u64, fade: Duration) {
+            let player = self.deck.player();
+            let scheduler = self.engine.scheduler();
+            scheduler
+                .with(|scheduler| scheduler.stop_at(&player, Some(song), 0, fade))
+                .unwrap()
+                .unwrap();
+        }
+
+        fn wait_until_faded(&self) {
+            let deadline = Instant::now() + WAIT;
+            while self.deck.player().faded() == 0 {
+                assert!(Instant::now() < deadline, "the song does not fade out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         /// Stops taking in what the deck answers, until the test calls `tick_until`.
         fn stop_the_pump(&self) {
             let pump = self.deck.pump.lock().unwrap().take().unwrap();
@@ -1551,11 +1576,7 @@ pub(crate) mod tests {
         fn assert_no_fade_runs(&self) {
             assert_eq!(self.deck.player().faded(), 0);
             self.deck.fade_out(Duration::from_millis(1));
-            let deadline = Instant::now() + WAIT;
-            while self.deck.player().faded() == 0 {
-                assert!(Instant::now() < deadline, "a fade still runs");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            self.wait_until_faded();
         }
 
         fn assert_stays_at_the_start(&self) {
@@ -2835,22 +2856,89 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fade_out_before_the_deck_let_go_of_a_faded_song_does_not_play_it_again() {
+    fn a_song_that_faded_out_does_not_play_again_before_the_deck_lets_go_of_it() {
+        let plays: [fn(&Rig); 2] = [
+            |rig| rig.deck.fade_out(Duration::from_secs(2)),
+            |rig| rig.deck.play(),
+        ];
+        for play in plays {
+            let rig = Rig::new();
+            rig.play_long_song_from_ten_seconds();
+            rig.stop_the_pump();
+            rig.deck.fade_out(Duration::from_millis(1));
+            rig.wait_until_faded();
+
+            play(&rig);
+
+            assert!(!rig.deck.is_playing());
+            rig.tick_until("an empty deck", || rig.state()["currentSong"].is_null());
+            assert_eq!(rig.state()["isPlaying"], false);
+        }
+    }
+
+    /// The song ended between the look at it and the play of `start_playing`.
+    #[test]
+    fn a_song_that_leaves_the_deck_as_it_is_played_again_is_silent() {
         let rig = Rig::new();
         rig.play_long_song_from_ten_seconds();
         rig.stop_the_pump();
         rig.deck.fade_out(Duration::from_millis(1));
-        let deadline = Instant::now() + WAIT;
-        while rig.deck.player().faded() == 0 {
-            assert!(Instant::now() < deadline, "the song never faded out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        rig.wait_until_faded();
+        rig.deck.player().play();
 
-        rig.deck.fade_out(Duration::from_secs(2));
+        rig.deck.tick();
 
+        assert_eq!(rig.state()["currentSong"], Value::Null);
         assert!(!rig.deck.is_playing());
-        rig.tick_until("an empty deck", || rig.state()["currentSong"].is_null());
-        assert_eq!(rig.state()["isPlaying"], false);
+    }
+
+    /// The tick took the new song in just before the fade-out of the one before it was over.
+    #[test]
+    fn a_song_to_play_now_stays_in_the_deck_when_the_one_before_it_fades_out_after_it_came_in() {
+        let length = Duration::from_millis(50);
+        let fades: [fn(&Rig, Duration); 2] = [
+            |rig, length| rig.deck.player().fade_out(length),
+            |rig, length| rig.stop_by_a_plan(1, length),
+        ];
+        for fade in fades {
+            let rig = Rig::new();
+            rig.play_long_song_from_ten_seconds();
+            rig.stop_the_pump();
+            fade(&rig, length);
+            rig.drop_file(&long_song(rig.directory.path(), "new"), true)
+                .unwrap();
+            rig.wait_until_faded();
+            let loaded = rig.next_deck_event();
+            rig.deck.take_in(&mut rig.deck.lock(), loaded);
+
+            rig.deck.tick();
+
+            let state = rig.state();
+            assert_eq!(state["currentSong"]["title"], "new");
+            assert_eq!(state["isPlaying"], true);
+            assert!(rig.events_within(Duration::from_millis(100)).is_empty());
+        }
+    }
+
+    /// The song plays already by then, as the one before it did.
+    #[test]
+    fn a_song_to_play_now_that_a_plan_stopped_before_the_tick_took_it_in_leaves_the_deck() {
+        let rig = Rig::new();
+        rig.play_long_song_from_ten_seconds();
+        rig.stop_the_pump();
+        rig.drop_file(&long_song(rig.directory.path(), "new"), true)
+            .unwrap();
+        rig.wait_for("the switch", |state| state["position"].as_f64() < Some(5.0));
+        rig.stop_by_a_plan(2, Duration::ZERO);
+        rig.wait_until_faded();
+
+        rig.tick_until("the answer", || rig.deck.lock().loads.is_empty());
+        rig.deck.tick();
+
+        assert_eq!(rig.state()["currentSong"], Value::Null);
+        assert!(!rig.deck.is_playing());
+        let ended = ("ended".to_owned(), json!({"loadId": 2}));
+        assert_eq!(rig.events_within(Duration::from_millis(100)), [ended]);
     }
 
     #[test]

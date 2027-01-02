@@ -67,6 +67,8 @@ pub(crate) struct PlayerState {
     /// The load whose song ended or faded out, until the player plays again, and 0 otherwise. Stored
     /// before `playing`, so a reader that sees the stop sees this too.
     pub(crate) song_over: AtomicU64,
+    /// The same, but it stays until another song ends or fades out. Stored before `PLAYS` is cleared.
+    last_song_over: AtomicU64,
     /// Whether `stop` was called, until the audio switches to the start or to where a later seek
     /// goes. Stored before `playing` too.
     pub(crate) going_back: AtomicBool,
@@ -156,6 +158,7 @@ impl PlayerHandle {
                 ended: AtomicU64::new(0),
                 switches_at_end: AtomicU64::new(0),
                 song_over: AtomicU64::new(0),
+                last_song_over: AtomicU64::new(0),
                 going_back: AtomicBool::new(false),
                 underruns: AtomicU64::new(0),
                 fade_request: AtomicU32::new(0),
@@ -310,6 +313,13 @@ impl PlayerHandle {
     pub fn ends_at(&self) -> Option<u64> {
         let ends_at = self.state.ends_at.load(Ordering::Relaxed);
         (ends_at > 0).then_some(ends_at)
+    }
+
+    /// The load whose song last ended or faded out, as `Deck::load` gave it, or 0. That can be the song
+    /// from before the one in the deck. Read it after an `is_playing` that says no, and the end that did
+    /// it is in it.
+    pub fn last_song_over(&self) -> u64 {
+        self.state.last_song_over.load(Ordering::Relaxed)
     }
 
     /// How many fade-outs have ended in a pause. Only goes up.
@@ -576,8 +586,8 @@ impl Run<'_> {
             // song that a seek or a load put at its end ends it, like playing to its end does.
             let switches = self.deck.switches();
             if self.state.switches_at_end.swap(switches, Ordering::Relaxed) != switches {
+                self.song_is_over(self.deck.song());
                 self.state.ended.fetch_add(1, Ordering::Relaxed);
-                self.song_over = self.deck.song();
             }
             self.rest();
         } else if self.fade.runs() && self.fade.left == 0 {
@@ -689,9 +699,14 @@ impl Run<'_> {
     }
 
     fn end_fade(&mut self, song: u64) {
+        self.song_is_over(song);
         self.state.faded.fetch_add(1, Ordering::Relaxed);
-        self.song_over = song;
         self.rest();
+    }
+
+    fn song_is_over(&mut self, song: u64) {
+        self.song_over = song;
+        self.state.last_song_over.store(song, Ordering::Relaxed);
     }
 
     fn rest(&mut self) {

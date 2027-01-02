@@ -2124,6 +2124,33 @@ mod tests {
     }
 
     #[test]
+    fn the_last_song_that_is_over_is_the_one_that_faded_out_and_not_the_one_that_came_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 30 * SAMPLE_RATE);
+        let mut show = Show::new(&[&song], None);
+        assert_eq!(show.players[0].last_song_over(), 0);
+        show.players[0].play();
+        show.render(1);
+        let second = show.decks[0].load(&song);
+        // Longer than the load takes.
+        let fade = Duration::from_secs(1);
+        render_until_switched(&mut show, |player| player.fade_out(fade));
+        assert_eq!(show.players[0].faded(), 0);
+
+        show.render(200);
+        assert_eq!(show.players[0].faded(), 1);
+        assert_eq!(show.players[0].last_song_over(), 1);
+        show.players[0].play();
+        show.render(1);
+        assert_eq!(show.players[0].last_song_over(), 1);
+
+        let next_frame = show.scheduler.next_frame();
+        show.stop_song_at(0, Some(second), next_frame, 0);
+        show.render(1);
+        assert_eq!(show.players[0].last_song_over(), second);
+    }
+
+    #[test]
     fn a_play_right_after_a_fade_that_ended_in_a_switch_has_a_sharp_first_sound() {
         assert_starts_sharp_after_a_fade_that_ends_in_a_switch(
             &[go_back_to_the_start, load_the_next_song],

@@ -2,7 +2,7 @@
 	import { Modal } from '@streamline/components';
 	import { commands } from '../lib/bindings';
 	import { m } from '../paraglide/messages.js';
-	import { dropHeldKey, focusInPlace, isLeftOver } from './question-buttons';
+	import { dropHeldKey, isLeftOver, takeFocus } from './question-buttons';
 	import { listOfNames } from './plugin-names';
 	import type { PluginRemoval } from './plugin-removal.svelte';
 	import PluginFacts from './PluginFacts.svelte';
@@ -34,13 +34,6 @@
 	/** Nothing can cancel a removal, and when it fails the user has to read that. */
 	function close() {
 		if (step !== 'removing') onclose();
-	}
-
-	/** When the question comes from a menu, WebKit still scrolls to the button after this. Only
-	`scrollTo` calls that off, also when the dialog is at its top. */
-	function takeFocus(button: HTMLButtonElement) {
-		focusInPlace(button);
-		requestAnimationFrame(() => button.closest('[role="dialog"]')?.scrollTo(0, 0));
 	}
 
 	const buttonClass =

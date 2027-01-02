@@ -2,10 +2,11 @@
 	import type { ShowToast } from '@streamline/components';
 	import { getWindowDialogs } from '@streamline/components/internal';
 	import { untrack } from 'svelte';
-	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
+	import { commands, type ModuleState } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
+	import { canLoadAgain, stopMessages } from '../plugins/stop-messages';
 	import type { PageSettings } from '../windows/window-settings';
 	import ModuleDialog from './ModuleDialog.svelte';
 	import ModuleFrame from './ModuleFrame.svelte';
@@ -47,36 +48,12 @@
 	);
 	const name = $derived(moduleState?.name && inLanguageOfApp(moduleState.name));
 
-	const stoppedMessages: Record<
-		StopReason,
-		(names: { interface: string; module: string }) => string
-	> = {
-		crashed: m.module_crashed,
-		hung: m.module_hung,
-		flooded: m.module_flooded,
-		suspected: m.module_suspected,
-		changed: m.module_changed,
-		failed: m.module_load_failed,
-		untested: m.module_untested,
-		notInstalled: m.module_not_installed,
-		interfaceMissing: m.module_interface_missing,
-		interfaceClash: m.module_interface_clash,
-		appTooOld: m.module_app_too_old
-	};
-	/** Loading it again is no use then. It starts by itself once this is over. */
-	const placeholderReasons: StopReason[] = [
-		'notInstalled',
-		'interfaceMissing',
-		'interfaceClash',
-		'appTooOld'
-	];
-
 	const stopReason = $derived(
 		moduleState?.status === 'stopped' ? (moduleState.stopReason ?? 'failed') : null
 	);
 	const message = $derived(
 		stopReason &&
-			stoppedMessages[stopReason]({
+			stopMessages[stopReason]({
 				interface: moduleState?.interface ?? '',
 				module: moduleState?.otherModule ?? ''
 			})
@@ -113,7 +90,7 @@
 	</button>
 {/snippet}
 
-{#if stopReason && placeholderReasons.includes(stopReason)}
+{#if stopReason && !canLoadAgain(stopReason)}
 	<!-- In the tab order although it does nothing: the keyboard then brings its window to the front,
 	and scrolls it with the arrows when the window is small. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->

@@ -11,12 +11,9 @@
 		askBeforeClosing,
 		dmabufRenderer,
 		version,
-		backgroundModules,
-		plugins,
 		modules,
 		onbringwindowsintoview,
-		onopensettings,
-		onremoveplugin,
+		onopenplugins,
 		onaddmodule
 	}: {
 		audioHost: AudioHost;
@@ -24,15 +21,10 @@
 		askBeforeClosing: boolean;
 		dmabufRenderer: boolean;
 		version: string;
-		/** The modules without a window that have settings. */
-		backgroundModules: { moduleId: string; name: string }[];
 		/** The modules the user can add a window of. */
 		modules: AddableModule[];
-		/** Those that are installed. */
-		plugins: { moduleId: string; name: string }[];
 		onbringwindowsintoview: () => void;
-		onopensettings: (moduleId: string) => void;
-		onremoveplugin: (moduleId: string) => void;
+		onopenplugins: () => void;
 		onaddmodule: (module: AddableModule) => void;
 	} = $props();
 
@@ -101,35 +93,15 @@
 			.catch((err) => console.warn('cannot save the setting of the close question', err));
 	}
 
-	// Until the global Settings dialog has an Audio section, and the list of plugins the settings of
-	// those without a window (#312). Where there is nothing to pick, the entry stays, greyed out, so
-	// nothing on the bar changes when the list of hosts arrives, or when a module is loaded.
+	// Until the Settings window has an Audio section, and a page for the plugins (#314). Where there is
+	// no host to pick, the entry stays, greyed out, so nothing changes when the list of hosts arrives.
 	const menus = $derived<Menu[]>([
 		{
 			id: 'settings',
 			label: m.menu_settings(),
 			entries: [
+				{ id: 'plugins', label: m.plugins_menu(), onchoose: onopenplugins },
 				{ id: 'install-plugin', label: m.plugin_install_menu(), onchoose: installPlugin },
-				{
-					id: 'remove-plugin',
-					label: m.plugin_remove_menu(),
-					disabled: plugins.length === 0,
-					entries: plugins.map(({ moduleId, name }) => ({
-						id: moduleId,
-						label: name,
-						onchoose: () => onremoveplugin(moduleId)
-					}))
-				},
-				{
-					id: 'background-modules',
-					label: m.settings_background_modules(),
-					disabled: backgroundModules.length === 0,
-					entries: backgroundModules.map(({ moduleId, name }) => ({
-						id: moduleId,
-						label: name,
-						onchoose: () => onopensettings(moduleId)
-					}))
-				},
 				// Graphics has one entry, on the line of its own, so the pointer goes straight into its
 				// submenu. Audio host comes last: an entry under it would close its submenu when the pointer
 				// goes diagonally from Audio host into the submenu.

@@ -209,8 +209,9 @@ pub async fn module_set_hidden<R: Runtime>(
     Ok(())
 }
 
-/// Starts the module in this window again after it stopped. `window_id` can also be the id of a
-/// headless module. A pop-out can only do this for its own window.
+/// Starts the module in this window again after it stopped. `window_id` can also be the id of any
+/// module: then everything of it that is stopped starts again, in all its windows. A pop-out can only
+/// do this for its own window.
 #[tauri::command]
 pub async fn module_load_again<R: Runtime>(
     webview: Webview<R>,

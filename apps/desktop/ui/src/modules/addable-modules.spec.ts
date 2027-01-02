@@ -1,18 +1,23 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ModuleSwitch_Serialize } from '../lib/bindings';
+import type { ListedModule_Serialize } from '../lib/bindings';
 import { overwriteGetLocale } from '../paraglide/runtime.js';
 import { addableModules } from './addable-modules';
 
 const size = { width: 480, height: 208 };
-const module = (overrides: Partial<ModuleSwitch_Serialize> = {}): ModuleSwitch_Serialize => ({
+const module = (overrides: Partial<ListedModule_Serialize> = {}): ListedModule_Serialize => ({
 	builtIn: false,
 	enabled: true,
 	hidden: false,
 	name: null,
 	windowSize: size,
+	version: null,
+	sha256: null,
+	hasWindows: true,
+	status: 'running',
+	stop: null,
 	...overrides
 });
-const names = (modules: Record<string, ModuleSwitch_Serialize>) =>
+const names = (modules: Record<string, ListedModule_Serialize>) =>
 	addableModules(modules).map(({ name }) => name);
 
 describe('the modules to add a window of', () => {

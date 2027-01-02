@@ -108,7 +108,7 @@ There are four ways to install a `.slplugin`:
 - **Install plugin…** in the Settings menu of Streamline
 - dropping the file on the window of Streamline
 - opening the file with Streamline
-- putting the file in the folder `plugins/drop-in` in the data folder of Streamline. At the next start Streamline shows a message about it, once per file, with a button to install it
+- putting the file in the folder `plugins/drop-in` in the data folder of Streamline. At the next start Streamline shows a message about it, once per file, with a button to install it. After that it is under **Plugins…** in the Settings menu, which also has a button that opens the folder
 
 Each one opens the same window. It shows the name, version, maker, website and id from your manifest, and says that installing a plugin is at the user's own risk. The user has to agree. Then Streamline keeps a copy of the package, and the plugin runs at once. The file itself stays where it is.
 
@@ -125,7 +125,19 @@ A user updates a plugin by installing a file of a newer version, and goes back b
 
 To try a new build of your own plugin you don't need a new version: Streamline also asks to replace a plugin with another file of the same version.
 
-**Remove plugin** in the Settings menu lists the installed plugins. A window of a plugin that doesn't run has the same button. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that.
+The user removes a plugin in the list of plugins, under **Plugins…** in the Settings menu, or with the button in a window of a plugin that doesn't run. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that.
+
+## The list of plugins
+
+**Plugins…** in the Settings menu lists the modules of Streamline and the installed plugins, with the name, version and id from your manifest. There the user can:
+
+- turn a plugin off. It stops, and its windows are back when it is turned on again
+- hide its windows, while the plugin runs on
+- read why it doesn't run, and load it again after a crash
+- open its settings, when it has settings and no window
+- remove it
+
+When a plugin without a window crashes or hangs, Streamline shows a message with a button to load it again. One with a window says so in that window, and gets the message too while its windows are hidden.
 
 ## What there isn't yet
 

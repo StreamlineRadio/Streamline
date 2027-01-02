@@ -4,6 +4,7 @@
 	import type { Snippet } from 'svelte';
 	import type { Attachment } from 'svelte/attachments';
 	import type { CommandError } from '../lib/bindings';
+	import Switch from '../lib/Switch.svelte';
 	import { m } from '../paraglide/messages.js';
 	import type { PageInDialog } from './page-in-dialog';
 	import PageDialog from './PageDialog.svelte';
@@ -160,24 +161,13 @@
 						focusOnShow={index === 0 ? focusFirst : undefined}
 					/>
 				{:else}
-					<!-- `relative` keeps the hidden input here, so the dialog scrolls to it when it gets the focus. -->
-					<label
-						class="relative flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-primary-100"
-					>
-						<input
-							type="checkbox"
-							role="switch"
-							class="peer sr-only"
-							checked={setting.value}
-							onchange={(event) => change(setting.key, event.currentTarget)}
-							{@attach index === 0 ? focusFirst : undefined}
-						/>
-						<span
-							class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full bg-primary-400 transition-colors peer-checked:bg-secondary-600 peer-focus-visible:ring-2 peer-focus-visible:ring-secondary-300 after:absolute after:top-0.5 after:left-0.5 after:size-3 after:rounded-full after:bg-primary-950 after:transition-transform peer-checked:after:translate-x-3 peer-checked:after:bg-primary-50"
-							aria-hidden="true"
-						></span>
-						<span class="min-w-0 wrap-anywhere">{setting.label}</span>
-					</label>
+					<Switch
+						class="flex-1"
+						label={setting.label}
+						checked={setting.value}
+						onchange={(event) => change(setting.key, event.currentTarget)}
+						{@attach index === 0 ? focusFirst : undefined}
+					/>
 				{/if}
 				{#if hasRowsOfWindow}
 					<span class="-my-0.5 size-6 shrink-0">

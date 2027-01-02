@@ -38,9 +38,10 @@ interface Declarator extends SvelteNode {
 	init: { type: string; callee?: { name?: string }; arguments?: Expression[] } | null;
 }
 
+/** The rest of the props, as in `...rest`, has neither of the two. */
 interface PropertyPattern {
-	key: { type: string; name?: string };
-	value: { type: string; right?: Expression };
+	key?: { type: string; name?: string };
+	value?: { type: string; right?: Expression };
 }
 
 const userFacingNames = new Set([
@@ -182,8 +183,8 @@ export const noHardcodedText: Rule.RuleModule = {
 				if (node.init.callee?.name === '$derived') return checkDerived(node);
 				if (node.init.callee?.name !== '$props') return;
 				for (const property of node.id.properties ?? []) {
-					const name = property.key.name;
-					if (!name || !userFacingNames.has(name) || property.value.type !== 'AssignmentPattern')
+					const name = property.key?.name;
+					if (!name || !userFacingNames.has(name) || property.value?.type !== 'AssignmentPattern')
 						continue;
 					for (const { node: stringNode, text } of stringsIn(property.value.right)) {
 						report(stringNode, 'prop', text, name);

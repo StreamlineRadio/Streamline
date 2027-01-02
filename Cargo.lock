@@ -5444,6 +5444,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "wat",
  "webkit2gtk",
  "webkit2gtk-sys",
  "webview2-com",

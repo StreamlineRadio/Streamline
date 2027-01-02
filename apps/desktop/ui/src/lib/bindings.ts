@@ -336,8 +336,9 @@ export const commands = {
 	/** Hides the windows of a module, which runs on, or shows them in their place again. */
 	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
 	/**
-	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a
-	 * headless module. A pop-out can only do this for its own window.
+	 * Starts the module in this window again after it stopped. `window_id` can also be the id of any
+	 * module: then everything of it that is stopped starts again, in all its windows. A pop-out can only
+	 * do this for its own window.
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
@@ -345,6 +346,12 @@ export const commands = {
 	 * user closes one or when its time is over.
 	 */
 	moduleMessageClose: (moduleId: string, messageId: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("module_message_close", { moduleId, messageId }, options),
+	/** Looks in the plugin folder for what the user can still install from there. */
+	pluginFolderFiles: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin_folder_files", undefined, options),
+	/** Opens the window that installs this file of the plugin folder. */
+	pluginFolderInstall: (file: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_install", { file }, options),
+	/** Opens the folder that the user puts plugins in. It is made first when it isn't there yet. */
+	pluginFolderOpen: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin_folder_open", undefined, options),
 	/**
 	 * The page tells which of its windows opens the page of its module, before it does, and `None` when
 	 * the last one has loaded. A page that hangs in between can't tell it any more (page_watch.rs).
@@ -1224,6 +1231,76 @@ export type LibraryUndoneSongs_Serialize = {
 	leftFolderId: string | null,
 };
 
+/**
+ *  A module in the list of plugins: what it is, what the user can switch of it, how it does and
+ *  what a new window of it takes.
+ */
+export type ListedModule = ListedModule_Serialize | ListedModule_Deserialize;
+
+/**
+ *  A module in the list of plugins: what it is, what the user can switch of it, how it does and
+ *  what a new window of it takes.
+ */
+export type ListedModule_Deserialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name?: { [key in string]: string } | null,
+	/**  Only of a plugin. A built-in module has that of the app. */
+	version?: string | null,
+	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
+	sha256?: string | null,
+	/**
+	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
+	 *  known.
+	 */
+	hasWindows: boolean,
+	/**  In all its windows together: one that is stopped goes first. */
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stop?: ModuleStop_Deserialize | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize?: WindowSize | null,
+};
+
+/**
+ *  A module in the list of plugins: what it is, what the user can switch of it, how it does and
+ *  what a new window of it takes.
+ */
+export type ListedModule_Serialize = {
+	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
+	builtIn: boolean,
+	enabled: boolean,
+	/**  Its windows are away while it runs on. */
+	hidden: boolean,
+	/**  By language. A built-in module has none: the app has its name. */
+	name: { [key in string]: string } | null,
+	/**  Only of a plugin. A built-in module has that of the app. */
+	version: string | null,
+	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
+	sha256: string | null,
+	/**
+	 *  Whether there are windows to hide. Of a plugin that isn't loaded only those in the layout are
+	 *  known.
+	 */
+	hasWindows: boolean,
+	/**  In all its windows together: one that is stopped goes first. */
+	status: ModuleStatus,
+	/**  Only of one that is stopped. */
+	stop: ModuleStop_Serialize | null,
+	/**
+	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
+	 *  load, so there is no window of it to add.
+	 */
+	windowSize: WindowSize | null,
+};
+
 export type LiveValue = {
 	instance: string,
 	interface: string,
@@ -1343,39 +1420,29 @@ export type ModuleStatus =
 /**  The user turned the module off. */
 "off";
 
-/**  What the user can switch of a module, and what a new window of it takes. */
-export type ModuleSwitch = ModuleSwitch_Serialize | ModuleSwitch_Deserialize;
+/**  Why a module is stopped. */
+export type ModuleStop = ModuleStop_Serialize | ModuleStop_Deserialize;
 
-/**  What the user can switch of a module, and what a new window of it takes. */
-export type ModuleSwitch_Deserialize = {
-	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
-	builtIn: boolean,
-	enabled: boolean,
-	/**  Its windows are away while it runs on. */
-	hidden: boolean,
-	/**  By language. A built-in module has none: the app has its name. */
-	name?: { [key in string]: string } | null,
-	/**
-	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
-	 *  load, so there is no window of it to add.
-	 */
-	windowSize?: WindowSize | null,
+/**  Why a module is stopped. */
+export type ModuleStop_Deserialize = {
+	reason: StopReason,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface?: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule?: string | null,
+	/**  It still runs in another of its windows. */
+	runsOn: boolean,
 };
 
-/**  What the user can switch of a module, and what a new window of it takes. */
-export type ModuleSwitch_Serialize = {
-	/**  It comes with the app: it can be turned off or hidden, and not uninstalled. */
-	builtIn: boolean,
-	enabled: boolean,
-	/**  Its windows are away while it runs on. */
-	hidden: boolean,
-	/**  By language. A built-in module has none: the app has its name. */
-	name: { [key in string]: string } | null,
-	/**
-	 *  Of a new window. A headless module has none, and neither has a plugin that is off or didn't
-	 *  load, so there is no window of it to add.
-	 */
-	windowSize: WindowSize | null,
+/**  Why a module is stopped. */
+export type ModuleStop_Serialize = {
+	reason: StopReason,
+	/**  The interface that `interfaceClash`, `interfaceMissing` or `appTooOld` is about. */
+	interface: string | null,
+	/**  The module that runs, for `interfaceClash`. */
+	otherModule: string | null,
+	/**  It still runs in another of its windows. */
+	runsOn: boolean,
 };
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
-use streamline_plugin_host::{ModuleMessages, ModuleState, ModuleSwitch, SettingsForm};
+use streamline_plugin_host::{ListedModule, ModuleMessages, ModuleState, SettingsForm};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
@@ -112,6 +112,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::module_commands::module_set_hidden::<R>,
             crate::module_commands::module_load_again::<R>,
             crate::module_commands::module_message_close::<R>,
+            crate::plugin_folder::plugin_folder_files,
+            crate::plugin_folder::plugin_folder_install,
+            crate::system::plugin_folder_open,
             crate::module_commands::module_opening::<R>,
             crate::plugin_installs::plugin_install_pick::<R>,
             crate::plugin_installs::plugin_install_confirm,
@@ -145,7 +148,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<OpenToast>()
         .typ::<ModuleMessages>()
         .typ::<ModuleState>()
-        .typ::<ModuleSwitch>()
+        .typ::<ListedModule>()
         .typ::<SettingsForm>()
         .typ::<OpenInstall>()
 }

@@ -126,6 +126,7 @@ impl Rig {
         fs::write(&path, bytes).unwrap();
         InstalledPackage {
             id: id.parse().unwrap(),
+            version: "1.0.0".to_owned(),
             path,
             sha256,
         }
@@ -564,6 +565,44 @@ fn a_plugin_that_is_stopped_stays_so_while_another_one_is_loaded() {
     assert_eq!(rig.about(BOBS_WALL), [json!(PLAYLIST), Value::Null]);
     drop(hung);
     rig.until(BOBS_WALL, "running");
+}
+
+/// The app tells the user about each crash once, so what is known of one can't go for a moment.
+#[cfg(debug_assertions)]
+#[test]
+fn a_crash_is_unseen_while_another_plugin_of_the_same_maker_is_loaded() {
+    const ALICES_QUEUE: &str = "com.alice.queue";
+    let rig = Rig::new();
+    let both = [ALICES_PLAYLIST, ALICES_SETLIST];
+    rig.lifecycle
+        .installed(both.map(|id| rig.playlist(id, PLAYLIST_WIT)));
+    for id in both {
+        rig.until(id, "running");
+    }
+    let unseen = || {
+        let stopped = rig.lifecycle.stopped_runs().into_iter();
+        let mut unseen: Vec<_> = stopped
+            .filter(|it| it.is_unseen)
+            .map(|it| it.module_id)
+            .collect();
+        unseen.sort();
+        unseen
+    };
+    rig.lifecycle.crash(ALICES_PLAYLIST);
+    rig.until(ALICES_PLAYLIST, "crashed");
+    assert_eq!(unseen(), [ALICES_PLAYLIST]);
+
+    let queue = rig.playlist(ALICES_QUEUE, PLAYLIST_WIT);
+    let hung = rig.lifecycle.reader.hang();
+    rig.lifecycle.installed([queue]);
+
+    assert_eq!(unseen(), [ALICES_PLAYLIST], "it crashed before the load");
+    rig.lifecycle.crash(ALICES_SETLIST);
+    rig.until(ALICES_SETLIST, "crashed");
+    assert_eq!(unseen(), both, "one crashed during the load");
+    drop(hung);
+    rig.until(ALICES_QUEUE, "running");
+    assert_eq!(unseen(), both);
 }
 
 #[test]

@@ -68,7 +68,7 @@ access = "control"
 
 With `kind = "window"` your plugin has windows in the layout. It needs `[ui]`, and its package needs a page, `ui/index.js`.
 
-With `kind = "headless"` it has no window and runs in the background. It can't have `[ui]` or `singleton = true`. The user finds its settings in the Settings menu, under "Modules without a window".
+With `kind = "headless"` it has no window and runs in the background. It can't have `[ui]` or `singleton = true`. The user finds its settings behind the gear in the list of plugins, under "Plugins…" in the Settings menu.
 
 With `singleton = true` all windows of your plugin share one state and one set of settings, which belong to the app and not to a layout. The user can still open several windows. It is `false` when you leave it out.
 
@@ -113,7 +113,7 @@ In `implements` and in `requires`, two interfaces can't have the same name in WI
 
 Each `[[settings]]` table is one setting. The app shows them in this order in one dialog, checks what the user enters and keeps the values. A change is saved at once.
 
-The user opens the dialog with the gear in the title bar of your window. For a module without a window it is in the Settings menu, under "Modules without a window".
+The user opens the dialog with the gear in the title bar of your window. For a module without a window it is behind the gear in the list of plugins, under "Plugins…" in the Settings menu.
 
 ```toml
 [[settings]]

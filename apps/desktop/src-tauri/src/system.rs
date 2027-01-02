@@ -1,7 +1,8 @@
-//! System commands: web links, the file manager, the logs folder, OS info and native file
+//! System commands: web links, the file manager, the logs and plugin folders, OS info and native file
 //! pickers. They never run on the main thread. The calls that can block (the file manager, the
 //! OS lookups) go to the blocking pool, so they never hold up a worker of the shared runtime.
 
+use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -46,11 +47,11 @@ pub async fn open_help_link(toasts: State<'_, Arc<Toasts>>, link: HelpLink) -> R
     report_open(&toasts, Toast::warning("help_open_link_failed"), opened)
 }
 
-/// A page or folder that doesn't open gets a toast on top of the error, since the Help menu has
-/// closed by then and nothing else tells the user.
+/// A page or folder that doesn't open gets a toast on top of the error, since nothing else tells the
+/// user.
 fn report_open(toasts: &Toasts, failed: Toast, opened: Result<(), String>) -> Result<(), String> {
     if let Err(err) = &opened {
-        tracing::warn!(%err, "cannot open a page or folder of the Help menu");
+        tracing::warn!(%err, "cannot open a page or folder");
         toasts.raise(failed);
     }
     opened
@@ -112,6 +113,23 @@ pub async fn open_logs_folder(
     })
     .await?;
     report_open(&toasts, Toast::warning("help_open_logs_failed"), opened)
+}
+
+/// Opens the folder that the user puts plugins in. It is made first when it isn't there yet.
+#[tauri::command]
+pub async fn plugin_folder_open(
+    paths: State<'_, AppPaths>,
+    toasts: State<'_, Arc<Toasts>>,
+) -> Result<(), String> {
+    let plugins = paths.plugin_drop_in();
+    let opened = blocking(move || {
+        fs::create_dir_all(&plugins)
+            .map_err(|err| err.to_string())
+            .and_then(|()| open_folder(&plugins))
+            .map_err(|err| format!("cannot open the plugin folder {}: {err}", plugins.display()))
+    })
+    .await?;
+    report_open(&toasts, Toast::warning("plugin_folder_open_failed"), opened)
 }
 
 #[derive(Debug, Serialize, Type)]

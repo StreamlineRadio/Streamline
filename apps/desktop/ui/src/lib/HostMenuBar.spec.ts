@@ -25,12 +25,9 @@ const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => (
 	askBeforeClosing: true,
 	dmabufRenderer: false,
 	version: '1.2.3',
-	backgroundModules: [],
-	plugins: [],
 	modules: [],
 	onbringwindowsintoview: vi.fn(),
-	onopensettings: vi.fn(),
-	onremoveplugin: vi.fn(),
+	onopenplugins: vi.fn(),
 	onaddmodule: vi.fn(),
 	...overrides
 });
@@ -57,6 +54,16 @@ const itemTexts = () =>
 		.map((entry) => entry.textContent?.trim());
 
 describe('HostMenuBar', () => {
+	it('opens the list of plugins from Settings', async () => {
+		const onopenplugins = vi.fn();
+		render(HostMenuBar, props({ onopenplugins }));
+		await openMenu('Settings');
+
+		await fireEvent.click(item('Plugins…'));
+
+		expect(onopenplugins).toHaveBeenCalledOnce();
+	});
+
 	it('lets the user pick a plugin from Settings', async () => {
 		render(HostMenuBar, props());
 		await openMenu('Settings');
@@ -339,67 +346,12 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Install plugin…', 'Remove plugin', 'Modules without a window', 'Audio host']);
+				).toEqual(['Plugins…', 'Install plugin…', 'Audio host']);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
 			}
 		);
-
-		describe('the plugins to remove', () => {
-			const entry = () => screen.getByRole('menuitem', { name: 'Remove plugin' });
-
-			it('are greyed out while none is installed', async () => {
-				render(HostMenuBar, props());
-				await openMenu('Settings');
-
-				expect(entry()).toBeDisabled();
-			});
-
-			it('ask about the one that the user chooses', async () => {
-				const onremoveplugin = vi.fn();
-				const plugins = [
-					{ moduleId: 'com.alice.logger', name: 'Logger' },
-					{ moduleId: 'com.example.hello', name: 'Hello' }
-				];
-				render(HostMenuBar, props({ plugins, onremoveplugin }));
-				await openMenu('Settings');
-
-				await fireEvent.click(entry());
-				const submenu = await screen.findByRole('menu', { name: 'Remove plugin' });
-				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Hello' }));
-
-				expect(onremoveplugin).toHaveBeenCalledExactlyOnceWith('com.example.hello');
-			});
-		});
-
-		describe('the modules without a window', () => {
-			const entry = () => screen.getByRole('menuitem', { name: 'Modules without a window' });
-
-			it('are greyed out while there are none with settings', async () => {
-				render(HostMenuBar, props());
-				await openMenu('Settings');
-
-				expect(entry()).toBeDisabled();
-			});
-
-			it('open their settings', async () => {
-				const onopensettings = vi.fn();
-				const backgroundModules = [
-					{ moduleId: 'com.alice.logger', name: 'Logger' },
-					{ moduleId: 'com.example.hello', name: 'Hello' }
-				];
-				render(HostMenuBar, props({ backgroundModules, onopensettings }));
-				await openMenu('Settings');
-
-				await fireEvent.click(entry());
-				const submenu = await screen.findByRole('menu', { name: 'Modules without a window' });
-				await fireEvent.click(within(submenu).getByRole('menuitem', { name: 'Hello' }));
-
-				expect(onopensettings).toHaveBeenCalledExactlyOnceWith('com.example.hello');
-				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
-			});
-		});
 
 		describe('the Graphics submenu, on Linux', () => {
 			const graphicsItem = () => screen.getByRole('menuitem', { name: 'Graphics' });
@@ -424,13 +376,7 @@ describe('HostMenuBar', () => {
 					within(menu)
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual([
-					'Install plugin…',
-					'Remove plugin',
-					'Modules without a window',
-					'Graphics',
-					'Audio host'
-				]);
+				).toEqual(['Plugins…', 'Install plugin…', 'Graphics', 'Audio host']);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
 				expect(within(menu).queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
@@ -456,6 +402,8 @@ describe('HostMenuBar', () => {
 				render(HostMenuBar, props());
 				await hostsAreKnown();
 				await openMenu('Settings');
+				await waitFor(() => expect(item('Plugins…')).toHaveFocus());
+				await fireEvent.keyDown(item('Plugins…'), { key: 'ArrowDown' });
 				await waitFor(() => expect(item('Install plugin…')).toHaveFocus());
 				await fireEvent.keyDown(item('Install plugin…'), { key: 'ArrowDown' });
 				await waitFor(() => expect(graphicsItem()).toHaveFocus());
@@ -624,6 +572,8 @@ describe('HostMenuBar', () => {
 					render(HostMenuBar, props());
 					await hostsAreKnown();
 					await openMenu('Settings');
+					await waitFor(() => expect(item('Plugins…')).toHaveFocus());
+					await fireEvent.keyDown(item('Plugins…'), { key: 'ArrowDown' });
 					await waitFor(() => expect(item('Install plugin…')).toHaveFocus());
 					await fireEvent.keyDown(item('Install plugin…'), { key: 'ArrowDown' });
 					await waitFor(() => expect(graphicsItem()).toHaveFocus());

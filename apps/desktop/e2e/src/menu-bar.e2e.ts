@@ -27,6 +27,7 @@ const TITLE = {
 	help: '[data-testid="menu-help"]'
 };
 const SNAP_ITEM = '[data-testid="menu-view-snap-windows"]';
+const PLUGINS_ITEM = '[data-testid="menu-settings-plugins"]';
 const INSTALL_ITEM = '[data-testid="menu-settings-install-plugin"]';
 const GRAPHICS_ITEM = '[data-testid="menu-settings-graphics"]';
 const DMABUF_ITEM = '[data-testid="menu-settings-graphics-dmabuf-renderer"]';
@@ -82,9 +83,11 @@ describe('the menu bar of the real app', () => {
 			selector
 		);
 
-	/** From the first entry of Settings. What is between it and Graphics is greyed out. */
+	/** From the first entry of Settings. */
 	const moveToGraphics = async () => {
-		await waitUntil('the first entry to have the focus', () => hasFocus(INSTALL_ITEM));
+		await waitUntil('the first entry to have the focus', () => hasFocus(PLUGINS_ITEM));
+		await app.ui.typeInFocused(KEYS.down);
+		await waitUntil('Install plugin to have the focus', () => hasFocus(INSTALL_ITEM));
 		await app.ui.typeInFocused(KEYS.down);
 		await waitUntil('Graphics to have the focus', () => hasFocus(GRAPHICS_ITEM));
 	};

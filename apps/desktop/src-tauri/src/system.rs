@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_core::paths::AppPaths;
 use streamline_core::toasts::{Toast, Toasts};
+use streamline_plugin_host::ModuleLifecycle;
 use tauri::{AppHandle, Runtime, State, Url, Window};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
+
+use crate::plugin_installs::name_of;
 
 /// Opens an http or https link in the default browser.
 #[tauri::command]
@@ -130,6 +133,66 @@ pub async fn plugin_folder_open(
     })
     .await?;
     report_open(&toasts, Toast::warning("plugin_folder_open_failed"), opened)
+}
+
+/// Opens the folder that a plugin has for its own files. It is made first when it isn't there yet.
+#[tauri::command]
+pub async fn plugin_own_folder_open(
+    lifecycle: State<'_, Arc<ModuleLifecycle>>,
+    toasts: State<'_, Arc<Toasts>>,
+    module_id: String,
+) -> Result<(), String> {
+    let opened = {
+        let (lifecycle, module_id) = (Arc::clone(&lifecycle), module_id.clone());
+        blocking(move || {
+            open_own_folder(&lifecycle, &module_id, |folder| {
+                let is_macos = cfg!(target_os = "macos");
+                show_own_folder(folder, is_macos, open_folder, reveal_folder)
+            })
+        })
+        .await?
+    };
+    let failed = Toast::warning("plugin_own_folder_open_failed")
+        .param("name", name_of(&lifecycle, &module_id));
+    report_open(&toasts, failed, opened)
+}
+
+/// The webview names the plugin, and only the host says where its folder is.
+fn open_own_folder(
+    lifecycle: &ModuleLifecycle,
+    module_id: &str,
+    open: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let folder = lifecycle
+        .make_own_folder(module_id)
+        .map_err(|err| format!("cannot open the folder of the plugin {module_id}: {err}"))?;
+    open(&folder).map_err(|err| {
+        format!(
+            "cannot open the folder {} of the plugin {module_id}: {err}",
+            folder.display()
+        )
+    })
+}
+
+/// A plugin id can end the way the name of an app does, such as `com.alice.app`. A folder name that
+/// macOS takes for an app is shown in Finder, so on macOS every folder of a plugin is.
+fn show_own_folder(
+    folder: &Path,
+    is_macos: bool,
+    open: impl FnOnce(&Path) -> Result<(), String>,
+    reveal: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if is_macos {
+        reveal(folder)
+    } else {
+        open(folder)
+    }
+}
+
+/// Shows a folder selected in the system file manager. On macOS only a folder that isn't there is an
+/// error, because Finder gives no answer.
+fn reveal_folder(path: &Path) -> Result<(), String> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|err| err.to_string())
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -312,8 +375,10 @@ pub fn is_network_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_installs::tests::{JINGLES, Rig};
     use streamline_core::store::{Store, StoreMessage};
     use streamline_core::toasts;
+    use tauri::Manager;
 
     #[test]
     fn web_links_open() {
@@ -424,6 +489,113 @@ mod tests {
         let opened = open_folder(&missing);
 
         assert!(opened.is_err(), "{opened:?}");
+    }
+
+    #[test]
+    fn the_folder_that_opens_for_a_plugin_is_its_own_one() {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+        let mut opened = Vec::new();
+
+        let done = open_own_folder(&rig.lifecycle, JINGLES, |folder| {
+            opened.push(folder.to_owned());
+            Ok(())
+        });
+
+        assert_eq!(done, Ok(()));
+        let own = rig.folder.path().join("plugin-data").join(JINGLES);
+        assert!(own.is_dir());
+        assert_eq!(opened, [own]);
+    }
+
+    #[test]
+    fn nothing_opens_for_an_id_that_is_not_installed() {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+
+        for id in ["com.alice.unknown", "streamline.deck", "../unpacked"] {
+            let refused = open_own_folder(&rig.lifecycle, id, |folder| {
+                panic!("{} opened", folder.display())
+            });
+
+            assert!(refused.is_err(), "{id}: {refused:?}");
+        }
+        assert!(!rig.folder.path().join("plugin-data").exists());
+    }
+
+    #[test]
+    fn a_folder_of_a_plugin_that_the_file_manager_does_not_take_is_an_error_that_names_it() {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+
+        let failed = open_own_folder(&rig.lifecycle, JINGLES, |_| {
+            Err("no file manager".to_owned())
+        });
+
+        let failed = failed.unwrap_err();
+        let own = rig.folder.path().join("plugin-data").join(JINGLES);
+        assert!(failed.contains("no file manager"), "{failed}");
+        assert!(failed.contains(&own.display().to_string()), "{failed}");
+    }
+
+    #[test]
+    fn a_folder_of_a_plugin_that_cannot_open_raises_a_warning_with_the_name_of_the_plugin() {
+        let rig = Rig::new();
+        rig.install("1.0.0");
+        // So it can't be made, and no file manager is asked.
+        fs::write(rig.folder.path().join("plugin-data"), "in the way").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&rig.lifecycle));
+        app.manage(Arc::clone(&rig.toasts));
+
+        let answer = tauri::async_runtime::block_on(plugin_own_folder_open(
+            app.state(),
+            app.state(),
+            JINGLES.to_owned(),
+        ));
+
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(rig.messages(), ["plugin_own_folder_open_failed"]);
+        let message = &rig.field(toasts::INTERFACE)[0];
+        assert_eq!(message["params"]["name"], "\u{2068}Jingles\u{2069}");
+    }
+
+    #[test]
+    fn macos_shows_the_folder_of_a_plugin_in_finder_and_never_opens_it() {
+        let own = Path::new("/data/plugin-data/com.alice.app");
+        let mut shown = Vec::new();
+
+        let done = show_own_folder(
+            own,
+            true,
+            |folder| panic!("{} opened", folder.display()),
+            |folder| {
+                shown.push(folder.to_owned());
+                Err("no Finder".to_owned())
+            },
+        );
+
+        assert_eq!(done, Err("no Finder".to_owned()));
+        assert_eq!(shown, [own]);
+    }
+
+    #[test]
+    fn other_systems_open_the_folder_of_a_plugin() {
+        let own = Path::new("/data/plugin-data/com.alice.app");
+        let mut opened = Vec::new();
+
+        let done = show_own_folder(
+            own,
+            false,
+            |folder| {
+                opened.push(folder.to_owned());
+                Ok(())
+            },
+            |folder| panic!("{} revealed", folder.display()),
+        );
+
+        assert_eq!(done, Ok(()));
+        assert_eq!(opened, [own]);
     }
 
     #[test]

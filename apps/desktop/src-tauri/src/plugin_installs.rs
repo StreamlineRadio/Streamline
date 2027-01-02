@@ -1216,6 +1216,7 @@ pub(crate) mod tests {
                 "plugin_folder_new",
                 "plugin_folder_install",
                 "plugin_folder_open_failed",
+                "plugin_own_folder_open_failed",
                 "plugin_files",
             ] {
                 assert!(

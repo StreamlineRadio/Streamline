@@ -31,7 +31,7 @@ use wasmtime::component::Linker;
 
 use crate::compiler::{Attempt, Line, Place};
 use crate::description::broken_interfaces;
-use crate::folders::DeleteError;
+use crate::folders::{DeleteError, OwnFolderError};
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -694,6 +694,20 @@ impl ModuleLifecycle {
         drop(state);
         self.forget_the_code_of_gone_plugins();
         Ok(())
+    }
+
+    /// The folder that an installed plugin has for its own files, the one that it gets from
+    /// `folders::own()`. It is made first when it isn't there. Waits for the disk.
+    pub fn make_own_folder(&self, module_id: &str) -> Result<PathBuf, OwnFolderError> {
+        // A removal waits, or the folder that it deletes would be back.
+        let _switching = lock(&self.switching);
+        let module_id = self
+            .lock()
+            .package(module_id)
+            .map(|package| package.id.clone())
+            .ok_or(OwnFolderError::NotInstalled)?;
+        self.parts.folders.make_own(&module_id)?;
+        Ok(self.parts.folders.own(&module_id))
     }
 
     /// Deletes the own folder of a plugin that was removed with what it stored. Waits for the disk and

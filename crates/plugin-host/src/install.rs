@@ -360,7 +360,7 @@ mod tests {
     use crate::test_package::{file, package, stored_file};
     use crate::{
         Bundled, CompileCache, Folders, LifecycleParts, MODULE_INTERFACE, MODULES_INTERFACE,
-        ModuleUis, ModuleWindow, Modules, test_hooks,
+        ModuleUis, ModuleWindow, Modules, OwnFolderError, test_hooks,
     };
 
     const LOGGER: &str = "com.alice.logger";
@@ -1129,6 +1129,74 @@ mod tests {
             rig.install(logger()).unwrap();
             assert_is_right(&rig);
         }
+    }
+
+    #[test]
+    fn the_own_folder_of_an_installed_plugin_is_made_when_it_isnt_there() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        // One that is off has its files too.
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        let own = rig.own_file(LOGGER).parent().unwrap().to_owned();
+        assert!(!own.exists(), "nobody asked for it");
+
+        assert_eq!(rig.lifecycle.make_own_folder(LOGGER).unwrap(), own);
+        assert!(own.is_dir());
+
+        rig.write_own_file(LOGGER, "kept");
+        assert_eq!(rig.lifecycle.make_own_folder(LOGGER).unwrap(), own);
+        assert_eq!(fs::read_to_string(rig.own_file(LOGGER)).unwrap(), "kept");
+    }
+
+    #[test]
+    fn only_an_installed_plugin_gets_an_own_folder() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.installer.remove(LOGGER, false).unwrap();
+
+        let outside = ["..", "../outside", "/", ""];
+        for id in [LOGGER, "com.alice.unknown", "streamline.deck"]
+            .into_iter()
+            .chain(outside)
+        {
+            let made = rig.lifecycle.make_own_folder(id);
+
+            assert!(
+                matches!(made, Err(OwnFolderError::NotInstalled)),
+                "{id}: {made:?}"
+            );
+        }
+        assert!(!rig.folder.path().join("plugin-data").exists());
+        assert!(!rig.folder.path().join("outside").exists());
+    }
+
+    /// As when the plugin asks for its folder.
+    #[test]
+    fn a_link_in_the_place_of_the_own_folder_goes_and_what_it_points_to_stays() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        let of_the_user = rig.folder.path().join("Music");
+        fs::create_dir(&of_the_user).unwrap();
+        fs::write(of_the_user.join("a.mp3"), "of the user").unwrap();
+        let own = rig.own_file(LOGGER).parent().unwrap().to_owned();
+        fs::create_dir(own.parent().unwrap()).unwrap();
+        link_to_folder(&of_the_user, &own);
+
+        assert_eq!(rig.lifecycle.make_own_folder(LOGGER).unwrap(), own);
+
+        assert!(own.symlink_metadata().unwrap().is_dir());
+        assert!(of_the_user.join("a.mp3").exists());
+    }
+
+    #[test]
+    fn an_own_folder_that_cannot_be_made_is_an_error() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        fs::write(rig.folder.path().join("plugin-data"), "in the way").unwrap();
+
+        let made = rig.lifecycle.make_own_folder(LOGGER);
+
+        assert!(matches!(made, Err(OwnFolderError::Make(_))), "{made:?}");
     }
 
     /// Somebody else has a file open on Windows, or made one that only they can delete.

@@ -135,6 +135,7 @@ The user removes a plugin in the list of plugins, under **Plugins…** in the Se
 - hide its windows, while the plugin runs on
 - read why it doesn't run, and load it again after a crash
 - open its settings, when it has settings and no window
+- open [its own folder](./rust-sdk.md#folders) in the file manager. Streamline makes it when it isn't there yet
 - remove it
 
 When a plugin without a window crashes or hangs, Streamline shows a message with a button to load it again. One with a window says so in that window, and gets the message too while its windows are hidden.

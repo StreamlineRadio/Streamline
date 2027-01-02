@@ -78,6 +78,8 @@
 	const warn = (what: string) => (err: unknown) => console.warn(what, err);
 	const pickPlugin = () => commands.pluginInstallPick().catch(warn('cannot let the user pick'));
 	const openFolder = () => commands.pluginFolderOpen().catch(warn('cannot open the plugin folder'));
+	const openFolderOf = (moduleId: string) =>
+		commands.pluginOwnFolderOpen(moduleId).catch(warn('cannot open the folder of a plugin'));
 	const installFile = (file: string) =>
 		commands.pluginFolderInstall(file).catch(warn('cannot install a file of the folder'));
 
@@ -118,6 +120,7 @@
 				version={listed.builtIn ? appVersion : listed.version}
 				isInLayout={hasWindowOf(moduleId)}
 				onopensettings={hasSettings(moduleId) ? () => onopensettings(moduleId) : undefined}
+				onopenfolder={listed.builtIn ? undefined : () => openFolderOf(moduleId)}
 				onremove={listed.builtIn ? undefined : () => onremove(moduleId)}
 			/>
 		{/each}

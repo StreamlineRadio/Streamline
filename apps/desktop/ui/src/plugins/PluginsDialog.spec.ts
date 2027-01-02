@@ -14,7 +14,8 @@ const {
 	pluginFolderFiles,
 	pluginFolderInstall,
 	pluginFolderOpen,
-	pluginInstallPick
+	pluginInstallPick,
+	pluginOwnFolderOpen
 } = vi.hoisted(() => ({
 	moduleLoadAgain: vi.fn(async (): Promise<null> => null),
 	moduleSetEnabled: vi.fn(async (): Promise<boolean> => true),
@@ -22,7 +23,8 @@ const {
 	pluginFolderFiles: vi.fn(async (): Promise<string[]> => []),
 	pluginFolderInstall: vi.fn(async (): Promise<null> => null),
 	pluginFolderOpen: vi.fn(async (): Promise<null> => null),
-	pluginInstallPick: vi.fn(async (): Promise<null> => null)
+	pluginInstallPick: vi.fn(async (): Promise<null> => null),
+	pluginOwnFolderOpen: vi.fn<(moduleId: string) => Promise<null>>(async () => null)
 }));
 
 vi.mock('../lib/bindings', () => ({
@@ -33,7 +35,8 @@ vi.mock('../lib/bindings', () => ({
 		pluginFolderFiles,
 		pluginFolderInstall,
 		pluginFolderOpen,
-		pluginInstallPick
+		pluginInstallPick,
+		pluginOwnFolderOpen
 	}
 }));
 vi.mock('@fortawesome/svelte-fontawesome', () => ({ FontAwesomeIcon: vi.fn() }));
@@ -172,6 +175,21 @@ describe('PluginsDialog', () => {
 		await fireEvent.click(button(REMOVE_JINGLES));
 
 		expect(props.onremove).toHaveBeenCalledExactlyOnceWith(JINGLES);
+	});
+
+	it('opens the folder of each installed plugin, also one that is off or could not be read', async () => {
+		pluginOwnFolderOpen.mockRejectedValueOnce(new Error('no file manager'));
+		renderList({
+			[DECK]: deck,
+			[JINGLES]: listed(),
+			'org.bob.wall': listed({ name: null, enabled: false })
+		});
+
+		expect(screen.queryByRole('button', { name: /Deck.*keeps its files/ })).not.toBeInTheDocument();
+		await fireEvent.click(button('Open the folder where \u2068Jingles\u2069 keeps its files'));
+		await fireEvent.click(button('Open the folder where \u2068org.bob.wall\u2069 keeps its files'));
+
+		expect(pluginOwnFolderOpen.mock.calls).toEqual([[JINGLES], ['org.bob.wall']]);
 	});
 
 	it('opens the settings of a plugin that has no window for them', async () => {

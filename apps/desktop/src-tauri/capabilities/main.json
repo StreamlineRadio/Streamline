@@ -78,6 +78,7 @@
 		"allow-plugin-folder-files",
 		"allow-plugin-folder-install",
 		"allow-plugin-folder-open",
+		"allow-plugin-own-folder-open",
 		"allow-module-opening",
 		"allow-plugin-install-pick",
 		"allow-plugin-install-confirm",

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -78,22 +79,12 @@ impl SharedWasi {
     }
 
     pub(crate) fn instance(&self, module: &ModuleId, log: Arc<Mutex<ModuleLog>>) -> Wasi {
-        let wasi_ctx = WasiCtx::builder()
-            .stdout(Printer(Arc::clone(&log)))
-            .stderr(Printer(Arc::clone(&log)))
-            .inherit_network()
-            .allow_tcp(true)
-            .allow_udp(true)
-            .allow_ip_name_lookup(true)
-            .build();
-        let mut table = ResourceTable::new();
-        table.set_max_capacity(TABLE_ENTRIES);
         let calls = self.calls.of(module);
         let root = Descriptor::Dir(self.root.clone());
         let root = OpenFile::new(root, PathBuf::new(), None, Arc::clone(&calls));
         Wasi {
-            wasi_ctx,
-            table,
+            wasi_ctx: wasi_ctx(&log),
+            table: table(),
             log,
             calls,
             root: Arc::new(root),
@@ -101,9 +92,27 @@ impl SharedWasi {
             uploads_of_all: Arc::clone(&self.uploads),
             open: Arc::new(Semaphore::new(OPEN_OF_ONE_INSTANCE)),
             sockets: HashMap::new(),
-            closing: Vec::new(),
+            files: Vec::new(),
+            closing: Arc::default(),
         }
     }
+}
+
+fn wasi_ctx(log: &Arc<Mutex<ModuleLog>>) -> WasiCtx {
+    WasiCtx::builder()
+        .stdout(Printer(Arc::clone(log)))
+        .stderr(Printer(Arc::clone(log)))
+        .inherit_network()
+        .allow_tcp(true)
+        .allow_udp(true)
+        .allow_ip_name_lookup(true)
+        .build()
+}
+
+fn table() -> ResourceTable {
+    let mut table = ResourceTable::new();
+    table.set_max_capacity(TABLE_ENTRIES);
+    table
 }
 
 /// What an instance has open.
@@ -118,33 +127,55 @@ pub(crate) struct Wasi {
     open: Arc<Semaphore>,
     /// The places of its sockets, by their number in the table.
     pub(crate) sockets: HashMap<u32, OpenPlace>,
-    /// Files that it is done with.
-    pub(crate) closing: Vec<Closing>,
+    /// The files that it opened, also the ones that the system is still opening.
+    files: Vec<OpenedFile>,
+    /// The ones that it is done with and that may still be open, together with its background work.
+    closing: Arc<Mutex<Vec<OpenedFile>>>,
 }
 
 /// Counts one open file or connection for as long as it is there, also when its instance ended.
 pub(crate) struct OpenPlace {
     _of_each_limit: Vec<OwnedSemaphorePermit>,
+    /// Says that it is free when it is dropped, so it comes last.
+    closed: watch::Sender<()>,
 }
 
-/// A file that closes.
-pub(crate) struct Closing {
+/// A file that a module opened, for whoever waits until it is closed.
+#[derive(Clone)]
+pub(crate) struct OpenedFile {
     path: PathBuf,
     /// Its sender is gone when the file is closed.
     closed: watch::Receiver<()>,
 }
 
-impl Closing {
+impl OpenedFile {
     pub(crate) fn new(path: PathBuf, closed: watch::Receiver<()>) -> Self {
-        Closing { path, closed }
+        OpenedFile { path, closed }
     }
 
-    pub(crate) fn is_over(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.closed.has_changed().is_err()
     }
 }
 
 impl Wasi {
+    /// For a copy of the module. What it opens counts with what the instance has open.
+    pub(crate) fn for_background_work(&self, log: Arc<Mutex<ModuleLog>>) -> Self {
+        Wasi {
+            wasi_ctx: wasi_ctx(&log),
+            table: table(),
+            log,
+            calls: Arc::clone(&self.calls),
+            root: Arc::clone(&self.root),
+            open_of_all: Arc::clone(&self.open_of_all),
+            uploads_of_all: Arc::clone(&self.uploads_of_all),
+            open: Arc::clone(&self.open),
+            sockets: HashMap::new(),
+            files: Vec::new(),
+            closing: Arc::clone(&self.closing),
+        }
+    }
+
     pub(crate) fn warn_once(&self, warning: &'static str) {
         self.log().warn_once(warning);
     }
@@ -155,6 +186,33 @@ impl Wasi {
 
     fn log(&self) -> MutexGuard<'_, ModuleLog> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn closing(&self) -> MutexGuard<'_, Vec<OpenedFile>> {
+        self.closing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For one more file, which counts as open from now on. `None` when too many are open.
+    pub(crate) async fn place_for_file(&mut self, path: &Path) -> Option<OpenPlace> {
+        let place = self.open_place().await?;
+        self.files.retain(|file| !file.is_closed());
+        let file = OpenedFile::new(path.to_owned(), place.closed.subscribe());
+        self.files.push(file);
+        Some(place)
+    }
+
+    /// The file with this place closes as soon as no stream or call uses it.
+    pub(crate) fn is_done_with(&mut self, place: &OpenPlace) {
+        let closed = place.closed.subscribe();
+        let is_it = |file: &mut OpenedFile| file.closed.same_channel(&closed);
+        let done = self.files.extract_if(.., is_it).collect();
+        self.now_close(done);
+    }
+
+    fn now_close(&self, files: Vec<OpenedFile>) {
+        let mut closing = self.closing();
+        closing.retain(|file| !file.is_closed());
+        closing.extend(files);
     }
 
     /// For one more file or connection. `None` when too many are open.
@@ -173,6 +231,7 @@ impl Wasi {
         }
         place.map(|places| OpenPlace {
             _of_each_limit: places,
+            closed: watch::Sender::new(()),
         })
     }
 
@@ -187,15 +246,26 @@ impl Wasi {
 
     /// Waits until these files are closed, and only once for one that doesn't.
     pub(crate) async fn wait_for_closes(&mut self, is_one: impl Fn(&Path) -> bool) {
+        let mut files = self.closing().clone();
+        files.retain(|file| is_one(&file.path));
         let closed = async {
-            for closing in &mut self.closing {
-                if is_one(&closing.path) {
-                    while closing.closed.changed().await.is_ok() {}
-                }
+            for file in &mut files {
+                while file.closed.changed().await.is_ok() {}
             }
         };
         let _ = timeout(CLOSE_LIMIT, closed).await;
-        self.closing.retain(|closing| !is_one(&closing.path));
+        // Background work can have added others in the meantime.
+        let has_waited =
+            |one: &OpenedFile| files.iter().any(|it| it.closed.same_channel(&one.closed));
+        self.closing().retain(|file| !has_waited(file));
+    }
+}
+
+impl Drop for Wasi {
+    /// Background work can stop while the system opens a file for it or writes one, and that goes on.
+    fn drop(&mut self) {
+        let files = mem::take(&mut self.files);
+        self.now_close(files);
     }
 }
 
@@ -207,6 +277,13 @@ impl Wasi {
         let log = ModuleLog::new(module.clone(), "a".to_owned(), Arc::default());
         let shared = SharedWasi::new(Handle::current()).unwrap();
         shared.instance(&module, Arc::new(Mutex::new(log)))
+    }
+
+    /// Only the tests with a file that closes slowly need it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn work_of_a_test(&self) -> Self {
+        let log = self.log().for_background_work();
+        self.for_background_work(Arc::new(Mutex::new(log)))
     }
 }
 

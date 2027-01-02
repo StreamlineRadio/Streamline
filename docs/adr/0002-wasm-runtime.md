@@ -316,6 +316,33 @@ The folders of the user and of a plugin itself are in host API 1.2 as well (#949
 - The own folder is `plugin-data/<id>` in the data folder of the app. An id can only be one name of a folder. The host makes the folder when the module asks for it, in a file call, or when the user opens it from the list of plugins. A link in its place could point to the folder of another plugin, so that is deleted and a real folder comes there. The log says where it pointed.
 - The transaction that removes a plugin also writes down that its folder has to go. After that the installer deletes it, and only then forgets about it. The app can crash in between, and Windows keeps a folder with an open file in it. So the next start tries what is still written down. Installing the same plugin tries it too, and fails when the old folder can't go. Otherwise the new one would find what the user wanted to be gone, or lose its own files at a later start.
 
+Background work is in host API 1.2 too (#952), as `streamline:host/background`. It runs in a second copy of the module, and ADR 0011 says why.
+
+- The copy is one more store, made from the `InstancePre` that the instance was made from, so nothing is compiled again. It has a task of its own on the thread of the modules. `background::start` gives the host two numbers of functions and a value, and the host only passes them on to `run` in the copy. So another SDK can give them a meaning of its own.
+- The instance has its work in its own state in the host. That is why the work stops with it, whatever ends it. Dropping one in the module waits until the copy is gone. That takes a turn of the thread, and then its memory is free for the next one. A file call that hangs stays behind, as with an instance that stops, and keeps its place among the 16 of the plugin and the 64 of all.
+- Work can stop in the middle of a write, or while the system makes a file for it, and nothing stops the system. So the instance and its copies have one list of the files that are still closing. Whoever opens the same file, deletes or renames something or has no room for another file waits for them first, a second at most. Otherwise the last bytes of a recording could land in the next one with that name.
+- The copy has the id of the instance, so it shows state and sends commands as the instance. For waiting on other modules it has a number of its own, because both can wait at the same time. The limits on the memory, open files, the log, the messages and the shown state are for the instance and its copies together.
+- What the work sends and its end go through one queue for each instance, of 64 values and 1 MiB. The work waits when it is full. Commands have their own queue, so they aren't refused because of it. A crash of the work doesn't go through that queue: it ends the instance at once, also when that waits for something.
+- `start` always gives a handle. When there are 8 already or the memory is full, the end of that handle says so. An error from `start` would be a second place where a plugin has to look. The host forgets work once the module heard its end, and a handle that the module keeps after that costs 32 bytes. wasmtime ends an instance with over 100,000 handles of any kind, which is a song every 3.5 minutes for 8 months. One that starts over 65,536 in one call ends too, because the host has all of that in its memory until the module heard it.
+- A copy starts only when what the module has at its start, the value and 128 KiB more still fit in the memory. Otherwise its start would crash the instance.
+- Each piece gets half a processor core. At every tick the host compares what the work computed since the last one with the time that went by, and has it wait for the rest. Each piece gets that and not all of them together, or one that computes a lot would make the sound of another stutter. The thread of the modules is still one core for everything.
+- The 10 seconds of a call don't fit work that goes on for hours. So for a copy they start again each time that it calls the host. `Store::call_hook` of wasmtime counts those calls. The tick is one of them too, so the host takes that one off.
+- `timers`, a subscription and `start` itself end the instance when background work uses them, with the reason in the log. They have no error that fits, and a new one would change a type that modules know already.
+- What a copy prints is in the log as soon as the line is whole and the copy waits. The instance writes it at the end of a call, and that would be too late here.
+
+Measured in a release build on a desktop with Linux, with the test module of 1.2 MiB of memory at its start:
+
+| What                                                           | Result                              |
+| -------------------------------------------------------------- | ----------------------------------- |
+| Start of a copy, 1,880 times                                   | 0.03 ms, the slowest 1.0 ms         |
+| From the command that starts it until the first value is there | 0.05 ms, the slowest 0.5 ms         |
+| Memory of a piece that sleeps, 80 of them                      | 78 KiB each                         |
+| Memory after 1,600 more starts and stops                       | 0.07 MiB more, and it stays there   |
+| One piece that computes                                        | 50% of a core                       |
+| 8 pieces that compute                                          | 100% of a core                      |
+| A command meanwhile, to the same module or to another          | 7 ms, and 0.2 ms without the work   |
+| A deck that plays for 2 minutes meanwhile, on the null backend | No late blocks, and none without it |
+
 ### What it saves to not count instructions
 
 Measured for #958 in a release build on an idle desktop with Linux, with both versions in turns.

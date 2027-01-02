@@ -41,8 +41,8 @@ pub(crate) fn link(
     let (modules, contract) = (Arc::clone(modules), Arc::clone(contract));
     linker
         .instance(MESSAGES)?
-        .func_wrap("show", move |mut store, (kind, text): (Kind, String)| {
-            Ok((modules.show_message(store.data_mut(), &contract, kind, &text),))
+        .func_wrap("show", move |store, (kind, text): (Kind, String)| {
+            Ok((modules.show_message(store.data(), &contract, kind, &text),))
         })
 }
 
@@ -93,7 +93,7 @@ struct Open {
 impl Modules {
     fn show_message(
         &self,
-        caller: &mut InstanceState,
+        caller: &InstanceState,
         contract: &Contract,
         kind: Kind,
         text: &str,
@@ -101,7 +101,12 @@ impl Modules {
         if contract.has_window {
             return Err(ShowError::HasWindow);
         }
-        if !caller.messages.take(1) {
+        if !caller
+            .messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(1)
+        {
             return Err(ShowError::Busy);
         }
         let text = first_characters(text, MAX_TEXT);

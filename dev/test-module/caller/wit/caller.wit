@@ -1,0 +1,20 @@
+package test:caller@1.0.0;
+
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Waits this long, and then sends this command with the rest of the route to the first instance of
+	/// it. Gives the instances that it came to, itself first.
+	pass: func(milliseconds: u32, route: list<string>) -> result<list<string>, call-error>;
+	/// Has background work do the same.
+	pass-in-background: func(milliseconds: u32, route: list<string>) -> result<_, call-error>;
+	/// What came of that since the last time: the instances, or the error.
+	heard: func() -> result<list<string>, call-error>;
+}
+
+/// The function that it sends to others, with the instance to call as its first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+
+	pass: func(instance: string, milliseconds: u32, route: list<string>) -> result<list<string>, call-error>;
+}

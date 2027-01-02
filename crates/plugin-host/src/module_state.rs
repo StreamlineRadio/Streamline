@@ -2,7 +2,7 @@
 //! `subscriber` of a module.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use serde_json::{Map, Value};
 use streamline_core::store::{
@@ -10,6 +10,7 @@ use streamline_core::store::{
 };
 use wasmtime::component::Linker;
 
+use crate::background::Role;
 use crate::host_api::streamline::host::state::{Entry, Event, Field, Message, Source, StateError};
 use crate::logic::InstanceState;
 use crate::modules::{Contract, Interface, Modules};
@@ -41,12 +42,21 @@ pub(crate) fn link(
         Ok((modules.list(store.data(), &contract),))
     })?;
     let (modules, contract) = shared();
-    state.func_wrap("subscribe", move |mut store, (interfaces,)| {
-        Ok((modules.follow(store.data_mut(), &contract, interfaces),))
-    })?;
+    state.func_wrap(
+        "subscribe",
+        move |mut store, (interfaces,): (Vec<String>,)| {
+            let caller = store.data_mut();
+            // Every copy of a module in Rust asks for nothing when it starts.
+            if interfaces.is_empty() && matches!(caller.role, Role::BackgroundWork(_)) {
+                return Ok((Ok(()),));
+            }
+            caller.must_be_the_instance("background work can't subscribe to state")?;
+            Ok((modules.follow(caller, &contract, interfaces),))
+        },
+    )?;
     let (modules, contract) = shared();
-    state.func_wrap("publish", move |mut store, (interface, changes)| {
-        Ok((modules.publish(store.data_mut(), &contract, interface, changes),))
+    state.func_wrap("publish", move |store, (interface, changes)| {
+        Ok((modules.publish(store.data(), &contract, interface, changes),))
     })?;
     let (modules, contract) = shared();
     state.func_wrap("emit", move |store, (interface, event, payload)| {
@@ -103,13 +113,17 @@ impl Modules {
 
     fn publish(
         &self,
-        caller: &mut InstanceState,
+        caller: &InstanceState,
         contract: &Contract,
         interface: String,
         fields: Vec<Field>,
     ) -> Result<(), StateError> {
         let known = self.own(contract, &interface)?;
-        let mut published = caller.published.clone();
+        let mut published_now = caller
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut published = published_now.clone();
         let mut changes = Map::new();
         for field in &fields {
             published.insert((interface.clone(), field.name.clone()), field.value.len());
@@ -130,7 +144,7 @@ impl Modules {
             store.publish(&caller.key.id, &interface, changes)
         })
         .ok_or(StateError::NotRunning)??;
-        caller.published = published;
+        *published_now = published;
         Ok(())
     }
 

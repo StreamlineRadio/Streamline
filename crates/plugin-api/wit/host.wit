@@ -317,6 +317,57 @@ interface folders {
 	downloads: func() -> option<string>;
 }
 
+/// Work that runs next to the instance. It runs in a second copy of the module: the same code, with a
+/// memory of its own. Meanwhile the instance gets its commands and messages as always.
+///
+/// The start of the module runs in the copy too, and after that only `run` of `background-work`. The copy
+/// has the id of its instance, and can do what the instance can: files, connections, `http`, the log, the
+/// settings, show state and send commands to others. What it opens closes with it.
+///
+/// It can't use `timers` or `start`, or subscribe to an interface, because nothing calls it for those. That
+/// ends the instance. So does anything else that goes wrong in the copy, such as a panic.
+///
+/// The instance and its copies have 128 MiB of memory together, and the limits of an instance on the log,
+/// on open files and on what it shows are for all of them together too.
+interface background {
+	/// One piece of work. Dropping it stops the work at once, also while that waits for a server or a file.
+	/// `background-listener` hears nothing of it after that.
+	resource work {
+		/// No other work of this instance ever has the same one.
+		id: func() -> u32;
+	}
+
+	/// Has a new copy do `run` of `background-work`, with these arguments. What they mean is up to the
+	/// module. The two numbers are there for a language where a function has one, such as Rust: a copy has
+	/// the same functions in the same places.
+	///
+	/// An instance has 8 at most, and work counts until `ended` or until it is dropped. One more doesn't
+	/// start, and work for which there is too little memory doesn't either. `ended` then says so.
+	start: func(entry: u32, function: u32, value: list<u8>) -> work;
+	/// Only for the copy, and it ends an instance that calls it itself. Gives something to `sent` of the
+	/// instance, which gets everything in order.
+	/// When the instance falls behind by 64 of these or by 1 MiB, this waits.
+	///
+	/// Fails when the value is over 1 MiB.
+	send: func(value: list<u8>) -> result;
+}
+
+/// What a module exports when it starts background work. Only a copy gets this call.
+interface background-work {
+	/// Does the work, for as long as that takes. It gets half a processor core, and waits for its next turn
+	/// when it computes more. When it computes for 10 seconds without calling the host it counts as
+	/// hanging, and the instance ends.
+	run: func(entry: u32, function: u32, value: list<u8>) -> result<_, string>;
+}
+
+/// What a module exports to hear of its background work.
+interface background-listener {
+	sent: func(work: u32, value: list<u8>);
+	/// What `run` gave, or why the work didn't start. It comes after all that the work sent, and not when
+	/// the instance dropped the work itself.
+	ended: func(work: u32, outcome: result<_, string>);
+}
+
 /// What every module gets, and what it exports to get the state that it subscribes to. The listeners
 /// are not in here, because a module only exports those that it needs.
 world module {
@@ -329,5 +380,6 @@ world module {
 	import messages;
 	import http;
 	import folders;
+	import background;
 	export subscriber;
 }

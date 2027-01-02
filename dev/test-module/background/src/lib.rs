@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::error::Error;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -11,9 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use exports::test::background::commands;
 use serde_json::{Map, Value, json};
+use streamline_sdk::background::Sent;
 use streamline_sdk::messages::{self, Kind};
 use streamline_sdk::{
-    CallError, Module, folders, http, instance_id, language, log, settings, text, timers,
+    CallError, Module, background, folders, http, instance_id, language, log, settings, state,
+    text, timers,
 };
 
 streamline_sdk::generate!({
@@ -25,6 +28,8 @@ streamline_sdk::generate!({
         }
     ",
 });
+
+const BACKGROUND: &str = "test:background@1";
 
 /// The bytes of one upload that stays open.
 const UPLOAD: usize = 8 << 20;
@@ -38,6 +43,9 @@ struct Background {
     listener: Option<TcpListener>,
     /// An answer of a server that it reads in parts.
     answer: Option<http::Response>,
+    works: Vec<background::Background>,
+    /// What came of them.
+    heard: Vec<String>,
 }
 
 impl Module for Background {
@@ -49,6 +57,8 @@ impl Module for Background {
             open: Vec::new(),
             listener: None,
             answer: None,
+            works: Vec::new(),
+            heard: Vec::new(),
         }
     }
 
@@ -58,6 +68,22 @@ impl Module for Background {
 
     fn timer_rang(&mut self, timer: u32) {
         self.rings.push(timer);
+    }
+
+    fn background_sent(&mut self, work: u32, value: Sent) {
+        let mut value: String = value.read().unwrap();
+        // All that it heard is one answer, and that has a limit.
+        if value.len() > 10_000 {
+            value = format!("{} bytes", value.len());
+        }
+        self.heard.push(format!("{work} sent {value}"));
+    }
+
+    fn background_ended(&mut self, work: u32, outcome: Result<(), String>) {
+        self.heard.push(match outcome {
+            Ok(()) => format!("{work} is done"),
+            Err(reason) => format!("{work} failed: {reason}"),
+        });
     }
 }
 
@@ -224,6 +250,59 @@ impl Background {
                 let megabytes: usize = text.parse().unwrap();
                 return Ok(vec![1_u8; megabytes << 20].len().to_string());
             }
+            "start work" => return Ok(self.start_work(text)),
+            "start work often" => {
+                let (times, text) = text.split_once('\n').unwrap();
+                for _ in 0..number(times) {
+                    self.start_work(text);
+                }
+            }
+            "stop work" => self.works.clear(),
+            "stop work and start" => {
+                self.works.clear();
+                return Ok(self.start_work(text));
+            }
+            "stop work and delete a folder" => {
+                self.works.clear();
+                fs::remove_dir_all(text).map_err(failed)?;
+            }
+            "start work and stop it later" => {
+                let _work = self.start_work(text);
+                thread::sleep(Duration::from_millis(300));
+                self.works.clear();
+            }
+            "heard" => return Ok(json!(std::mem::take(&mut self.heard)).to_string()),
+            // These are for background work.
+            "send each" => {
+                for word in text.split(' ') {
+                    background::send(&word).map_err(failed)?;
+                }
+            }
+            "send bytes" => background::send(&"x".repeat(number(text) as usize)).map_err(failed)?,
+            "print and sleep" => {
+                println!("{text}");
+                thread::sleep(Duration::from_secs(60));
+            }
+            "read a file and log" => {
+                let _ = fs::read_to_string(text);
+                log::info("it went on");
+            }
+            "write and sleep" => {
+                let mut file = File::create(text).map_err(failed)?;
+                file.write_all(b"the first song").map_err(failed)?;
+                background::send(&"it has the file").map_err(failed)?;
+                thread::sleep(Duration::from_secs(60));
+            }
+            "keep memory" => {
+                let megabytes: usize = text.parse().unwrap();
+                let memory = vec![1_u8; megabytes << 20];
+                background::send(&"it has the memory").map_err(failed)?;
+                thread::sleep(Duration::from_secs(60));
+                return Ok(memory.len().to_string());
+            }
+            "use the plugin" => Background::with(|_| ()),
+            "follow" => state::subscribe(&[text])?,
+            "publish" => state::publish(BACKGROUND, &json!({ "title": text }))?,
             "environment" => {
                 let variables: Vec<_> = std::env::vars().collect();
                 let arguments: Vec<_> = std::env::args().collect();
@@ -239,6 +318,15 @@ impl Background {
             _ => return Err(CallError::Unsupported),
         }
         Ok(String::new())
+    }
+
+    /// `text` is what the work does, and the text for that. It gives the id of the work.
+    fn start_work(&mut self, text: &str) -> String {
+        let (what, text) = text.split_once('\n').unwrap();
+        let started = background::start(work, (what.to_owned(), text.to_owned()));
+        let id = started.id().to_string();
+        self.works.push(started);
+        id
     }
 
     /// `text` is what to open and how often. Says how many opened, and why no more did.
@@ -268,6 +356,13 @@ impl Background {
         set(number(id), time).map_err(failed)?;
         Ok(String::new())
     }
+}
+
+/// Does the same as a command, and sends the answer.
+fn work((what, text): (String, String)) -> Result<(), Box<dyn Error>> {
+    let answer = Background::start().act(&what, &text);
+    background::send(&answer.map_err(|err| format!("{err:?}"))?)?;
+    Ok(())
 }
 
 /// `text` is the path and the megabytes. It writes them one by one, and says how many bytes it then

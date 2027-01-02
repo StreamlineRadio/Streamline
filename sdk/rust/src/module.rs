@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 
+use crate::background::{self, Sent};
 use crate::state::{self, Message};
 
 /// The logic of a plugin. There is one value of it for every instance, and [`module!`](crate::module)
 /// says which type it is.
 ///
 /// An instance does one thing at a time: a command, or one of the functions here. While it waits for the
-/// answer of another module, everything else for it waits too.
+/// answer of another module, everything else for it waits too. What takes long can run next to it, with
+/// [`background`].
 ///
 /// A panic ends the instance. The app says that it crashed, its log has the text of the panic, and the
 /// user can load it again. The same goes for `std::process::exit`.
@@ -25,6 +27,14 @@ pub trait Module: Sized + 'static {
 
     /// A timer of [`timers`](crate::timers) rang. The id is the one that the module gave it.
     fn timer_rang(&mut self, _timer: u32) {}
+
+    /// Background work gave something with [`background::send`]. `work` says which:
+    /// [`Background::id`](background::Background::id).
+    fn background_sent(&mut self, _work: u32, _value: Sent) {}
+
+    /// Background work is done, or failed with this error. Work that didn't start comes here too, with the
+    /// reason. Work that the module dropped doesn't.
+    fn background_ended(&mut self, _work: u32, _outcome: Result<(), String>) {}
 }
 
 /// Makes a type that implements [`Module`] the logic of this crate. Use it once.
@@ -75,6 +85,28 @@ macro_rules! module {
                 }
             }
 
+            impl $crate::__private::BackgroundListener for $module {
+                fn sent(work: u32, value: ::std::vec::Vec<u8>) {
+                    RUNNING.with(|running| running.sent(work, value));
+                }
+
+                fn ended(work: u32, outcome: ::std::result::Result<(), ::std::string::String>) {
+                    RUNNING.with(|running| {
+                        running.with(|module| module.background_ended(work, outcome));
+                    });
+                }
+            }
+
+            impl $crate::__private::BackgroundWork for $module {
+                fn run(
+                    entry: u32,
+                    function: u32,
+                    value: ::std::vec::Vec<u8>,
+                ) -> ::std::result::Result<(), ::std::string::String> {
+                    $crate::__private::run(entry, function, value)
+                }
+            }
+
             #[cfg(target_family = "wasm")]
             #[used]
             #[unsafe(link_section = ".init_array")]
@@ -96,6 +128,7 @@ impl<M> Default for Running<M> {
 
 impl<M: Module> Running<M> {
     pub fn with<T>(&self, work: impl FnOnce(&mut M) -> T) -> T {
+        background::assert_is_the_plugin();
         work(self.0.borrow_mut().get_or_insert_with(M::start))
     }
 
@@ -111,6 +144,10 @@ impl<M: Module> Running<M> {
         });
     }
 
+    pub fn sent(&self, work: u32, value: Vec<u8>) {
+        self.with(|module| module.background_sent(work, Sent::new(value)));
+    }
+
     /// One that hasn't started reads the new settings when it does.
     pub fn settings_changed(&self) {
         if let Some(module) = &mut *self.0.borrow_mut() {
@@ -121,7 +158,7 @@ impl<M: Module> Running<M> {
 
 /// Runs when the host makes the instance. The others don't find it yet, so it can't show anything or
 /// send commands. The host always answers a subscription with a snapshot, also this one that is about
-/// nothing, and the instance runs by then.
+/// nothing, and the instance runs by then. In the second copy for background work nothing comes of it.
 pub extern "C" fn ask_for_the_start() {
     #[cfg(target_family = "wasm")]
     std::env::set_current_dir(NOT_A_FULL_PATH).expect("the host has it");

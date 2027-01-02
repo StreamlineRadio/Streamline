@@ -1,7 +1,8 @@
 //! What the host gives a module for itself: the log, its settings, the time, timers, messages, files,
-//! folders, connections and requests. With the real module in `dev/test-module/background`, from its
-//! package on.
+//! folders, connections, requests and background work. With the real module in
+//! `dev/test-module/background`, from its package on.
 
+mod background;
 mod files_and_connections;
 mod folders;
 mod http;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use streamline_core::open_files::raise_open_files_limit;
-use streamline_core::store::{InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
+use streamline_core::store::{FieldType, InterfaceSchema, QUEUE_CAPACITY, Store, StoreMessage};
 use streamline_db::Writer;
 use streamline_plugin_host::{
     Bundled, CommandError, CompileCache, Folders, InstalledPackage, LifecycleParts,
@@ -31,6 +32,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 const BACKGROUND: &str = "test:background@1";
+const CALLER: &str = "test:caller@1";
 /// Without commands, so any module can say that it implements it.
 const NOTES: &str = "test:notes@1";
 
@@ -153,7 +155,18 @@ impl Rig {
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(1));
         let interfaces = [
-            (BACKGROUND, InterfaceSchema::new().command("act")),
+            (
+                BACKGROUND,
+                InterfaceSchema::new()
+                    .command("act")
+                    .field("title", FieldType::String),
+            ),
+            (
+                CALLER,
+                ["pass", "passInBackground", "heard"]
+                    .into_iter()
+                    .fold(InterfaceSchema::new(), InterfaceSchema::command),
+            ),
             (NOTES, InterfaceSchema::new()),
         ]
         .map(|(interface, schema)| (interface.parse().unwrap(), schema));

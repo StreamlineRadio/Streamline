@@ -5,7 +5,7 @@
 
 use std::fmt::Display;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use streamline_core::logging::redact;
 use streamline_plugin_api::ModuleId;
@@ -40,22 +40,29 @@ pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
         })
 }
 
-/// The log of one instance.
+/// The log of one instance, or of a copy of it that does background work.
 pub(crate) struct ModuleLog {
     module: ModuleId,
     instance: String,
-    allowance: Allowance,
     /// Shared with all other instances.
     budget: Arc<LogBudget>,
+    said: Arc<Mutex<Said>>,
+    /// What it printed in this call. When the call crashes, this says why: the text of a panic is what
+    /// a module prints last.
+    printed: Vec<u8>,
+    /// What [`write_printed_lines`](Self::write_printed_lines) wrote last.
+    printed_before: Vec<u8>,
+    /// The line that it is printing was too long, so the rest of it is left out.
+    is_cut_off: bool,
+}
+
+/// What an instance and its background work have together.
+struct Said {
+    allowance: Allowance,
     /// Since the last line that got in.
     left_out: u32,
     /// What the log already said about this instance.
     warnings: Vec<&'static str>,
-    /// What it printed in this call. When the call crashes, this says why: the text of a panic is what
-    /// a module prints last.
-    printed: Vec<u8>,
-    /// The line that it is printing was too long, so the rest of it is left out.
-    is_cut_off: bool,
 }
 
 impl ModuleLog {
@@ -63,29 +70,49 @@ impl ModuleLog {
         ModuleLog {
             module,
             instance,
-            allowance: Allowance::new(LINES_AT_ONCE, 1),
             budget,
-            left_out: 0,
-            warnings: Vec::new(),
+            said: Arc::new(Mutex::new(Said {
+                allowance: Allowance::new(LINES_AT_ONCE, 1),
+                left_out: 0,
+                warnings: Vec::new(),
+            })),
             printed: Vec::new(),
+            printed_before: Vec::new(),
             is_cut_off: false,
         }
     }
 
+    pub(crate) fn for_background_work(&self) -> Self {
+        ModuleLog {
+            module: self.module.clone(),
+            instance: self.instance.clone(),
+            budget: Arc::clone(&self.budget),
+            said: Arc::clone(&self.said),
+            printed: Vec::new(),
+            printed_before: Vec::new(),
+            is_cut_off: false,
+        }
+    }
+
+    fn said(&self) -> MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Says what the module does wrong. Only the first time, because the limits on what it says
     /// itself don't count here, and it can go wrong as often as it likes.
-    pub(crate) fn warn_once(&mut self, warning: &'static str) {
+    pub(crate) fn warn_once(&self, warning: &'static str) {
         self.warn(warning, None);
     }
 
     /// The same for something that isn't up to the module.
-    pub(crate) fn warn_once_because(&mut self, warning: &'static str, reason: impl Display) {
+    pub(crate) fn warn_once_because(&self, warning: &'static str, reason: impl Display) {
         self.warn(warning, Some(one_line(reason)));
     }
 
-    fn warn(&mut self, warning: &'static str, reason: Option<String>) {
-        if !self.warnings.contains(&warning) {
-            self.warnings.push(warning);
+    fn warn(&self, warning: &'static str, reason: Option<String>) {
+        let warnings = &mut self.said().warnings;
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
             tracing::warn!(module = %self.module, instance = self.instance, reason, "{warning}");
         }
     }
@@ -129,7 +156,22 @@ impl ModuleLog {
     /// Every line that was printed becomes one in the log.
     pub(crate) fn write_printed(&mut self) {
         let printed = mem::take(&mut self.printed);
-        for line in String::from_utf8_lossy(&printed).lines() {
+        self.write_lines(&printed);
+    }
+
+    /// For background work, which can go on for hours. It may have crashed just after this, so the
+    /// report still gets these lines.
+    pub(crate) fn write_printed_lines(&mut self) {
+        let Some(end) = self.printed.iter().rposition(|byte| *byte == b'\n') else {
+            return;
+        };
+        let last_line = self.printed.split_off(end + 1);
+        self.printed_before = mem::replace(&mut self.printed, last_line);
+        self.write_lines(&self.printed_before);
+    }
+
+    fn write_lines(&self, printed: &[u8]) {
+        for line in String::from_utf8_lossy(printed).lines() {
             if !line.trim().is_empty() {
                 self.write_line(Level::Info, line);
             }
@@ -138,20 +180,21 @@ impl ModuleLog {
 
     /// What was printed last, for the report of a crash.
     pub(crate) fn take_printed(&mut self) -> Option<String> {
-        let printed = mem::take(&mut self.printed);
+        let mut printed = mem::take(&mut self.printed_before);
+        printed.append(&mut self.printed);
         let printed = String::from_utf8_lossy(&printed);
         let printed = printed.trim();
         (!printed.is_empty()).then(|| redact(printed).into_owned())
     }
 
-    fn write_line(&mut self, level: Level, text: &str) {
+    fn write_line(&self, level: Level, text: &str) {
         // One that nobody sees doesn't count.
         if matches!(level, Level::Debug) && !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
-        if !self.allowance.take(1) {
+        if !self.said().allowance.take(1) {
             self.warn_once("a module logs too much, so lines are left out");
-            self.left_out = self.left_out.saturating_add(1);
+            self.leave_out();
             return;
         }
         let text = &*shortened(text);
@@ -159,19 +202,24 @@ impl ModuleLog {
         let bytes = format!("{text:?}").len() + REST_OF_LINE;
         let bytes = bytes + self.module.as_str().len() + self.instance.len();
         if !self.budget.take(&self.module, bytes) {
-            self.left_out = self.left_out.saturating_add(1);
+            self.leave_out();
             return;
         }
-        let left_out = Some(mem::take(&mut self.left_out)).filter(|lines| *lines > 0);
+        let left_out = Some(mem::take(&mut self.said().left_out)).filter(|lines| *lines > 0);
         let ModuleLog {
             module, instance, ..
-        } = &*self;
+        } = self;
         match level {
             Level::Error => tracing::error!(%module, instance, text, left_out, "a module says"),
             Level::Warn => tracing::warn!(%module, instance, text, left_out, "a module says"),
             Level::Info => tracing::info!(%module, instance, text, left_out, "a module says"),
             Level::Debug => tracing::debug!(%module, instance, text, left_out, "a module says"),
         }
+    }
+
+    fn leave_out(&self) {
+        let left_out = &mut self.said().left_out;
+        *left_out = left_out.saturating_add(1);
     }
 }
 
@@ -252,6 +300,21 @@ mod tests {
         let text = format!("{masked}https://dj:{}@radio.example/", "p".repeat(200));
 
         assert!(!shortened(&text).contains("pp"), "{}", shortened(&text));
+    }
+
+    /// The text of a panic can be in the log just before the crash is known.
+    #[test]
+    fn the_report_of_a_crash_has_the_lines_that_were_written_last() {
+        let module = "com.alice.jingles".parse().unwrap();
+        let mut log = ModuleLog::new(module, "a".to_owned(), Arc::default());
+
+        for text in ["earlier\n", "panicked\nno more", " jingles"] {
+            log.print(text.as_bytes());
+            log.write_printed_lines();
+        }
+
+        assert_eq!(log.take_printed().unwrap(), "panicked\nno more jingles");
+        assert_eq!(log.take_printed(), None);
     }
 
     /// The log masks passwords too, but only finds a whole one.

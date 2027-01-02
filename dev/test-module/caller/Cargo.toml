@@ -1,0 +1,18 @@
+[package]
+name = "streamline-test-caller"
+description = "The logic of a test module that sends commands in background work. Empty unless it is built for WASM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+streamline-sdk = { path = "../../../sdk/rust" }
+
+[lints]
+workspace = true

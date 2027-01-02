@@ -14,18 +14,23 @@ pub(crate) const TIMER_LISTENER: &str = "streamline:host/timer-listener@1.0.0";
 const MAX_TIMERS: usize = 16;
 const SHORTEST: Duration = Duration::from_millis(10);
 
+const NONE_IN_BACKGROUND_WORK: &str = "background work has no timers, but it can sleep";
+
 pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     let mut timers = linker.instance(TIMERS)?;
     timers.func_wrap(
         "set",
         |mut store, (id, milliseconds, repeats): (u32, u32, bool)| {
+            let caller = store.data_mut();
+            caller.must_be_the_instance(NONE_IN_BACKGROUND_WORK)?;
             let time = Duration::from_millis(milliseconds.into());
-            let timers = &mut store.data_mut().timers;
-            Ok((timers.set(id, time, repeats, Instant::now()),))
+            Ok((caller.timers.set(id, time, repeats, Instant::now()),))
         },
     )?;
     timers.func_wrap("cancel", |mut store, (id,): (u32,)| {
-        store.data_mut().timers.0.remove(&id);
+        let caller = store.data_mut();
+        caller.must_be_the_instance(NONE_IN_BACKGROUND_WORK)?;
+        caller.timers.0.remove(&id);
         Ok(())
     })
 }

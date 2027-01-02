@@ -593,11 +593,11 @@ fn a_call_computes_for_10_seconds_at_most() {
 
 /// Named pipes that nobody writes to, so whoever opens one waits like for a disk that doesn't answer.
 #[cfg(unix)]
-struct HungFiles(TempDir);
+pub struct HungFiles(TempDir);
 
 #[cfg(unix)]
 impl HungFiles {
-    fn new(count: usize) -> Self {
+    pub fn new(count: usize) -> Self {
         let files = HungFiles(tempfile::tempdir().unwrap());
         for number in 0..count {
             let made = std::process::Command::new("mkfifo")
@@ -608,20 +608,20 @@ impl HungFiles {
         files
     }
 
-    fn path(&self, number: usize) -> std::path::PathBuf {
+    pub fn path(&self, number: usize) -> std::path::PathBuf {
         self.0.path().join(number.to_string())
     }
 
     /// Waits until somebody opens it, and lets them go on. They can't read it, because a module reads a
     /// file from a place in it, and a pipe has none.
-    fn answer(&self, number: usize) {
+    pub fn answer(&self, number: usize) {
         File::options().write(true).open(self.path(number)).unwrap();
     }
 }
 
 /// How many calls of one plugin run at once.
 #[cfg(unix)]
-const OF_ONE_PLUGIN: usize = 16;
+pub const OF_ONE_PLUGIN: usize = 16;
 
 #[cfg(unix)]
 #[test]
@@ -753,7 +753,7 @@ fn quitting_doesnt_wait_for_a_server_or_a_sleep() {
     assert_eq!(rig.end(sleeping, WAIT), CRASHED);
 }
 
-const OPEN_OF_ONE_INSTANCE: usize = 256;
+pub const OPEN_OF_ONE_INSTANCE: usize = 256;
 
 #[test]
 fn an_instance_has_so_many_files_and_connections_open_at_most() {

@@ -52,6 +52,7 @@ url = "2"
 # component before wasmtime does (see compile_cost.rs).
 wasmtime = { version = "52.0.1", default-features = false, features = [
 	"async",
+	"call-hook",
 	"component-model",
 	"cranelift",
 	"parallel-compilation",

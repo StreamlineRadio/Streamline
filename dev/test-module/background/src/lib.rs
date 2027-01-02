@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use exports::test::background::commands;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use streamline_sdk::messages::{self, Kind};
-use streamline_sdk::{CallError, Module, instance_id, language, log, settings, text, timers};
+use streamline_sdk::{CallError, Module, http, instance_id, language, log, settings, text, timers};
 
 streamline_sdk::generate!({
     path: ["wit/background.wit"],
@@ -24,6 +24,9 @@ streamline_sdk::generate!({
     ",
 });
 
+/// The bytes of one upload that stays open.
+const UPLOAD: usize = 8 << 20;
+
 struct Background {
     started: Instant,
     settings_changes: u32,
@@ -31,6 +34,8 @@ struct Background {
     /// Files and connections that stay open.
     open: Vec<Box<dyn Any>>,
     listener: Option<TcpListener>,
+    /// An answer of a server that it reads in parts.
+    answer: Option<http::Response>,
 }
 
 impl Module for Background {
@@ -41,6 +46,7 @@ impl Module for Background {
             rings: Vec::new(),
             open: Vec::new(),
             listener: None,
+            answer: None,
         }
     }
 
@@ -150,9 +156,50 @@ impl Background {
                 self.listener = Some(listener);
                 return Ok(kept);
             }
+            "get a page" => {
+                return http::get(text)
+                    .and_then(http::Response::text)
+                    .map_err(failed);
+            }
+            "ask a server" => return ask(text).map_err(failed),
+            "start an answer" => {
+                let answer = request(text).send().map_err(failed)?;
+                let status = answer.status().to_string();
+                self.answer = Some(answer);
+                return Ok(status);
+            }
+            // At most this many bytes.
+            "read the answer" => {
+                let mut part = vec![0; number(text) as usize];
+                let answer = self.answer.as_mut().unwrap();
+                let length = answer.read(&mut part).map_err(failed)?;
+                return Ok(String::from_utf8_lossy(&part[..length]).into_owned());
+            }
+            // Without keeping it, so it can be larger than what a command may give.
+            "measure an answer" => {
+                let answer = http::get(text).map_err(failed)?;
+                let mut answer = BufReader::with_capacity(64 << 10, answer);
+                let length = io::copy(&mut answer, &mut io::sink()).map_err(failed)?;
+                return Ok(length.to_string());
+            }
+            "keep answers open" => return Ok(self.keep_open(text, |url| http::get(url))),
+            "keep what was read" => {
+                return Ok(self.keep_open(text, |url| {
+                    let mut answer = http::get(url)?;
+                    answer.read_to_end(&mut Vec::new())?;
+                    Ok(answer)
+                }));
+            }
+            "keep uploads open" => {
+                return Ok(self.keep_open(text, |url| {
+                    let upload = http::request("POST", url).body(vec![0; UPLOAD]);
+                    upload.send()
+                }));
+            }
             "close everything" => {
                 self.open.clear();
                 self.listener = None;
+                self.answer = None;
             }
             "take memory" => {
                 let megabytes: usize = text.parse().unwrap();
@@ -242,6 +289,37 @@ fn talk(address: &str) -> io::Result<String> {
     let mut answer = String::new();
     BufReader::new(server).read_line(&mut answer)?;
     Ok(answer)
+}
+
+/// A request with these fields, such as `{"url": "https://example.org", "timeout": 100}`.
+fn request(asked: &str) -> http::Request {
+    let asked: Value = serde_json::from_str(asked).unwrap();
+    let method = asked["method"].as_str().unwrap_or("GET");
+    let mut request = http::request(method, asked["url"].as_str().unwrap());
+    for header in asked["headers"].as_array().into_iter().flatten() {
+        let part = |index: usize| header[index].as_str().unwrap();
+        request = request.header(part(0), part(1));
+    }
+    if let Some(body) = asked["body"].as_str() {
+        request = request.body(body);
+    }
+    if let Some(length) = asked["bodyLength"].as_u64() {
+        request = request.body(vec![b'x'; length as usize]);
+    }
+    if let Some(timeout) = asked["timeout"].as_u64() {
+        request = request.timeout(Duration::from_millis(timeout));
+    }
+    request
+}
+
+/// The whole answer to such a request, as
+/// `{"url": "", "status": 200, "headers": [["name", "value"]], "text": ""}`.
+fn ask(asked: &str) -> io::Result<String> {
+    let answer = request(asked).send()?;
+    let headers: Vec<_> = answer.headers().collect();
+    let mut told = json!({ "url": answer.url(), "status": answer.status(), "headers": headers });
+    told["text"] = answer.text()?.into();
+    Ok(told.to_string())
 }
 
 /// Such as `a 2, b 1`.

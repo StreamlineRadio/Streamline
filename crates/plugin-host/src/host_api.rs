@@ -3,4 +3,5 @@
 wasmtime::component::bindgen!({
     path: "../plugin-api/wit",
     world: "module",
+    with: { "streamline:host/http.body": crate::http::Body },
 });

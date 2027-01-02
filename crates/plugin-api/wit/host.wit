@@ -210,6 +210,95 @@ interface messages {
 	show: func(kind: kind, text: string) -> result<_, show-error>;
 }
 
+/// Requests over HTTP and HTTPS. The app does them, with the encryption that its streams have and the
+/// certificates that the system trusts. Everything else about the network is in WASI.
+interface http {
+	/// A name counts with small letters and with capitals.
+	record header {
+		name: string,
+		value: string,
+	}
+
+	record request {
+		/// Such as `GET`, in capitals.
+		method: string,
+		/// It starts with `https://` or `http://`, and is 64 KiB at most. A user name and password in
+		/// it go to the server in the header `Authorization`, unless the request has one.
+		url: string,
+		/// 100 at most, and 64 KiB together. The app adds `Host`, `Accept` and `User-Agent` when they
+		/// aren't here. It decides about `Content-Length`, `Transfer-Encoding` and `Connection` itself.
+		headers: list<header>,
+		/// The open requests of a module can have 32 MiB together, and those of all modules 64 MiB. A
+		/// body counts until its connection closes: at the end of the answer, or when that is dropped.
+		body: list<u8>,
+		/// In milliseconds. The answer has to start within this time: looking up the server,
+		/// connecting, sending the body and the redirects are all in it. After that it is how long
+		/// one `read` waits.
+		timeout: u32,
+	}
+
+	enum error-kind {
+		/// The request can't be sent like this. Trying again doesn't help.
+		invalid-request,
+		/// No server has that name, it refuses the connection, or there is no network.
+		unreachable,
+		/// The certificate of the server isn't right, it doesn't do HTTPS, or it redirects a request
+		/// with its body from HTTPS to HTTP.
+		insecure,
+		/// The server took longer than the `timeout` of the request.
+		too-late,
+		/// The connection broke before the end of the answer.
+		broken-off,
+		/// The answer isn't HTTP, its headers are over 64 KiB or more than 100, or it redirects more
+		/// than 10 times or to something else than HTTP.
+		invalid-answer,
+		/// The instance, its module or all modules have too many files and connections open. Or the
+		/// open requests of its module or of all modules have too many bytes in their bodies.
+		no-room,
+	}
+
+	record http-error {
+		kind: error-kind,
+		/// One line in English that says what is wrong and with which server. It has nothing of the
+		/// address but the name and the port of the server, so it can go in a log.
+		reason: string,
+	}
+
+	record response {
+		/// Where the answer came from: the last address when it was redirected, and otherwise the one
+		/// that was asked for. It is written out in full, such as `https://example.org/` for
+		/// `https://example.org`, and has no user name and password.
+		url: string,
+		status: u16,
+		/// Those with the same name are in the order in which they came. A value that isn't UTF-8 is
+		/// read as Latin-1.
+		headers: list<header>,
+		body: body,
+	}
+
+	/// The rest of an answer. It has the connection, which closes with it and at the end of the answer.
+	resource body {
+		/// Waits for the next bytes and gives at most this many of them, and 64 KiB at once. None is
+		/// the end of the answer.
+		///
+		/// After `too-late` the next call goes on where this one was. After another error every call
+		/// gives that error again.
+		read: func(most: u32) -> result<list<u8>, http-error>;
+	}
+
+	/// Sends a request and waits until the answer starts. Every status is an answer, also 404.
+	///
+	/// It follows redirects, 10 at most. `Authorization`, `Cookie`, `Proxy-Authorization` and `Host`
+	/// don't go to another server or another port. After 303, and after 301 and 302 of a `POST`, the
+	/// next request is a `GET` without the body.
+	///
+	/// From HTTPS to HTTP only `Accept`, `Accept-Encoding`, `Accept-Language`, `Icy-MetaData`,
+	/// `If-Match`, `If-Modified-Since`, `If-None-Match`, `If-Range`, `If-Unmodified-Since`, `Range` and
+	/// `User-Agent` go along. A request that would send its body again is `insecure` there. What
+	/// doesn't go along isn't sent after a later redirect either.
+	send: func(request: request) -> result<response, http-error>;
+}
+
 /// What every module gets, and what it exports to get the state that it subscribes to. The listeners
 /// are not in here, because a module only exports those that it needs.
 world module {
@@ -220,5 +309,6 @@ world module {
 	import settings;
 	import timers;
 	import messages;
+	import http;
 	export subscriber;
 }

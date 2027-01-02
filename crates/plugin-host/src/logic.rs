@@ -17,7 +17,7 @@ use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 use crate::timers::Timers;
 use crate::wasi::Wasi;
-use crate::{module_log, module_settings, timers, wasi};
+use crate::{http, module_log, module_settings, timers, wasi};
 
 /// The largest logic that the app compiles. This much takes 3 seconds on 4 threads, 10 on one, and
 /// 370 MB of memory. A module in Rust is between 50 KB and a few MB. One that brings an interpreter
@@ -108,6 +108,7 @@ impl Logic {
             .and_then(|()| module_settings::link(&mut linker))
             .and_then(|()| timers::link(&mut linker))
             .and_then(|()| wasi::link(&mut linker))
+            .and_then(|()| http::link(&mut linker))
             .and_then(|()| linker.instantiate_pre(&component))
             .map_err(|err| LoadError::Unsatisfied(one_line(format_args!("{err:#}"))))?;
         Ok(Logic { module, component })

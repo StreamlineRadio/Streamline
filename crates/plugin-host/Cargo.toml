@@ -14,14 +14,22 @@ publish.workspace = true
 test-hooks = []
 
 [dependencies]
+base64 = "0.23"
 bytes = "1"
 cpu-time = "1"
 # zip reads deflate with flate2 but doesn't pick its backend. This is the one the rest of the app
 # already has: Rust without unsafe code.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 http = "1"
+http-body-util = "0.1"
+# Only the connection of HTTP/1.1: no pool, no redirects and no encryption, which are ours.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
 rayon = "1"
+# As in crates/stream.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,9 +41,11 @@ streamline-db = { path = "../db" }
 streamline-plugin-api = { path = "../plugin-api" }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
+url = "2"
 # Only what ADR 0002 needs. Without `wat` a package can't hold a module as text, and without
 # `threads` no module gets shared memory, which the memory limit doesn't count. wasmparser reads a
 # component before wasmtime does (see compile_cost.rs).
@@ -70,6 +80,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 streamline-plugin-host = { path = ".", features = ["test-hooks"] }
 streamline-test-module = { path = "../../dev/test-module" }
 tracing-subscriber = "0.3"

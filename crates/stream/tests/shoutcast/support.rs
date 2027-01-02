@@ -1,4 +1,5 @@
 use std::f32::consts::TAU;
+use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -17,11 +18,19 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::deck;
+
+/// The tone of [`Playing`].
+const TONE_HZ: f32 = 440.0;
+const TONE_LEVEL: f32 = 0.25;
+
 pub const PASSWORD: &str = "s3cret-pass-1234";
 
 /// Half a second of audio, in bytes. Tests wait for an amount of audio and not for a time, because a slow
 /// computer needs longer for it.
 pub const ENOUGH_AUDIO: usize = 8_000;
+/// For a test that plays the audio.
+pub const ONE_SECOND: usize = 2 * ENOUGH_AUDIO;
 
 /// A source for the port, with nothing filled in that can be left out.
 pub fn shoutcast_config(source_port: u16) -> ShoutcastConfig {
@@ -47,7 +56,6 @@ pub fn title(text: &str) -> StreamTags {
     }
 }
 
-/// For a stream that keeps one title.
 /// A word that no run before this one had in its titles. The server keeps the last sound and titles of a
 /// stream after its source is gone, and a new listener gets those first.
 pub fn word_of_this_run() -> String {
@@ -55,6 +63,12 @@ pub fn word_of_this_run() -> String {
     format!("run{}", since_epoch.as_millis())
 }
 
+/// A stream number that no run before this one had, for a test that plays the sound.
+pub fn stream_of_this_run(stream_id: u32) -> u32 {
+    process::id() % 1_000_000 * 1_000 + stream_id
+}
+
+/// For a stream that keeps one title.
 pub fn one_title(text: &str) -> watch::Receiver<StreamTags> {
     watch::channel(title(text)).1
 }
@@ -88,7 +102,7 @@ pub struct SilentAac {
 
 const AAC_FRAMES: usize = 1_024;
 /// One frame of AAC-LC silence at 44.1 kHz stereo, behind its ADTS header.
-pub const SILENT_AAC_FRAME: [u8; 16] = [
+const SILENT_AAC_FRAME: [u8; 16] = [
     0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80,
 ];
 
@@ -132,8 +146,8 @@ impl Playing {
         // 440 periods fit in a second, so 44 fit in a tenth of it and the tone has no seams.
         let tone: Vec<f32> = (0..INPUT_SAMPLE_RATE / 10)
             .flat_map(|frame| {
-                let phase = TAU * 440.0 * frame as f32 / INPUT_SAMPLE_RATE as f32;
-                [0.25 * phase.sin(); INPUT_CHANNELS]
+                let phase = TAU * TONE_HZ * frame as f32 / INPUT_SAMPLE_RATE as f32;
+                [TONE_LEVEL * phase.sin(); INPUT_CHANNELS]
             })
             .collect();
         thread::spawn(move || {
@@ -154,6 +168,21 @@ impl Drop for Playing {
     fn drop(&mut self) {
         self.keeps_playing.store(false, Ordering::Release);
     }
+}
+
+/// Checks that the sound that a listener got is the tone of [`Playing`]. It may miss a moment, because the
+/// server hangs up on AAC after 6 seconds.
+pub fn assert_is_the_tone(audio: &[u8], extension: &str) {
+    let mut levels: Vec<f32> = deck::play(audio, extension)
+        .as_chunks::<2_400>()
+        .0
+        .iter()
+        .map(|block| deck::tone(block, TONE_HZ).0)
+        .collect();
+    assert!(levels.len() >= 10, "only {} blocks", levels.len());
+    levels.sort_by(f32::total_cmp);
+    let level = levels[levels.len() / 2];
+    assert!((level / TONE_LEVEL - 1.0).abs() < 0.1, "{levels:?}");
 }
 
 /// A running stream with everything it said about itself. Dropping it stops the stream.

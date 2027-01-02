@@ -1,17 +1,23 @@
 //! With the FFmpeg that Streamline ships. The tests skip when it isn't built, and fail when
 //! `STREAMLINE_FFMPEG=required`.
 
+use std::f32::consts::TAU;
 use std::io::Cursor;
+use std::iter;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use streamline_encode::{AacProgram, EncoderState, PcmFormat};
+use streamline_encode::{
+    AacCodec, AacProgram, Encoder, EncoderState, MakeCodec, PcmFormat, Rotation,
+};
 use streamline_test_ffmpeg::split_frames;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use tokio::runtime::Runtime;
 
 use crate::support::{Playing, STEREO_48_KHZ, tone};
 
@@ -105,6 +111,59 @@ fn a_tone_comes_back_at_every_sample_rate_and_channel_count() {
             let error_db = 20.0 * (level(steady) / (0.5 / 2.0_f32.sqrt())).log10();
             assert!(error_db.abs() < 0.5, "{format:?}: {error_db} dB");
         }
+    }
+}
+
+/// Every file has an FFmpeg of its own, which has to give all of its sound before the next one starts.
+#[test]
+fn no_sound_is_lost_between_two_files() {
+    const FILE: usize = 24_000;
+    let Some(program) = program() else {
+        return;
+    };
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let make_codec: MakeCodec = Box::new(move || {
+        let program = AacProgram::at(&program);
+        let codec = AacCodec::new(256, STEREO_48_KHZ, program, handle.clone())?;
+        Ok(Box::new(codec))
+    });
+    let rotation = Rotation {
+        every: Some(Duration::from_millis(500)),
+        max_bytes: None,
+    };
+    // It gets higher all the time, so sound in the wrong place shows.
+    let sweep: Vec<f32> = (0..3 * FILE)
+        .map(|frame| frame as f32 / 48_000.0)
+        .map(|seconds| 0.5 * (TAU * seconds * (300.0 + 400.0 * seconds)).sin())
+        .collect();
+    let (sender, statuses) = mpsc::channel();
+    let (encoder, mut writer, mut reader) =
+        Encoder::start_files(make_codec, rotation, move |status| {
+            let _ = sender.send(status);
+        })
+        .unwrap();
+
+    writer.push(
+        &sweep
+            .iter()
+            .flat_map(|&sample| [sample; 2])
+            .collect::<Vec<_>>(),
+    );
+    drop(encoder);
+
+    let status = statuses.try_iter().last().unwrap();
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.dropouts.pcm, 0);
+    for (index, expected) in sweep.chunks(FILE).enumerate() {
+        let file: Vec<u8> = iter::from_fn(|| reader.pop()).flatten().collect();
+        // Behind the frame that FFmpeg puts in front.
+        let played = &decode(&file, STEREO_48_KHZ)[FRAME..];
+        assert!(played.len() >= FILE, "{index}: {} samples", played.len());
+        let error: Vec<f32> = played.iter().zip(expected).map(|(a, b)| a - b).collect();
+        let error_db = 20.0 * (level(&error) / level(expected)).log10();
+        assert!(error_db < -40.0, "{index}: {error_db} dB");
+        assert_eq!(reader.next_file(), index < 2);
     }
 }
 

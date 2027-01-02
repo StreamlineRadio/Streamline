@@ -4,6 +4,8 @@
 //! only goes to the server it was saved or entered for. The status of each encoder is in the
 //! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
 
+#[cfg(test)]
+mod listener_tests;
 pub mod recording;
 
 use std::collections::HashMap;
@@ -1239,8 +1241,8 @@ fn field_name(field: ConfigField) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
@@ -2601,51 +2603,5 @@ mod tests {
             host.start_and_wait(config(port, "/live"), None),
             Ok(json!(true))
         );
-    }
-
-    /// The mounts the Icecast test server lists with a live source.
-    fn live_mounts(icecast: &streamline_test_servers::Icecast) -> Vec<String> {
-        let mut connection = TcpStream::connect((icecast.host.as_str(), icecast.port)).unwrap();
-        connection
-            .write_all(b"GET /status-json.xsl HTTP/1.0\r\n\r\n")
-            .unwrap();
-        let mut response = String::new();
-        connection.read_to_string(&mut response).unwrap();
-        let (_, body) = response.split_once("\r\n\r\n").unwrap();
-        let stats: Value = serde_json::from_str(body).unwrap();
-        let sources = match &stats["icestats"]["source"] {
-            Value::Array(sources) => sources.clone(),
-            source @ Value::Object(_) => vec![source.clone()],
-            _ => Vec::new(),
-        };
-        sources
-            .iter()
-            .filter_map(|source| {
-                let listen_url = source["listenurl"].as_str()?;
-                let path_start = listen_url.find("://")? + 3;
-                let mount_start = path_start + listen_url[path_start..].find('/')?;
-                Some(listen_url[mount_start..].to_owned())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn with_the_icecast_test_server_the_stream_shows_up_on_the_mount() {
-        let Some(icecast) = streamline_test_servers::icecast() else {
-            return;
-        };
-        let host = host();
-        host.store_password(icecast.port, &icecast.source_password);
-        let mount = format!("/app-wiring-{}", std::process::id());
-
-        host.start(config(icecast.port, &mount)).unwrap();
-        wait_until("the mount to go live", || {
-            live_mounts(&icecast).contains(&mount)
-        });
-        host.encoders.stop("main");
-
-        wait_until("the mount to go away", || {
-            !live_mounts(&icecast).contains(&mount)
-        });
     }
 }

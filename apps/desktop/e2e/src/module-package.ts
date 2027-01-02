@@ -54,8 +54,7 @@ default = "Hello"
  * A `.slplugin` of a module with a window: a zip that stores the files as they are. The module may
  * control the instances of the interfaces in `controls`. It brings those in `brings`, by their name
  * and with their description, which can't have commands because the logic has none. With
- * `isSingleton` one instance is behind all its windows. `settings` goes into the manifest as it is, and
- * `titles` does in its `[ui]`.
+ * `isSingleton` one instance is behind all its windows. `settings` goes into the manifest as it is.
  */
 export const packModule = (
 	moduleId: string,
@@ -74,6 +73,7 @@ export const packModule = (
 		brings?: Record<string, string>;
 		isSingleton?: boolean;
 		settings?: string;
+		/** Goes into the `[ui]` of the manifest as it is. */
 		titles?: string;
 		name?: string;
 		version?: string;

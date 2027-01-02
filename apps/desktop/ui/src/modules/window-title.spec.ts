@@ -27,10 +27,11 @@ describe('windowTitle', () => {
 			'streamline.deck',
 			'streamline.library',
 			'streamline.local-output',
-			'streamline.encoders'
+			'streamline.encoders',
+			'streamline.microphone'
 		].map((moduleId) => windowTitle({ moduleId, title: NO_TITLE }));
 
-		expect(names).toEqual(['Deck', 'Library', 'Local Output', 'Encoders']);
+		expect(names).toEqual(['Deck', 'Library', 'Local Output', 'Encoders', 'Microphone']);
 	});
 
 	it('shows that name in the language of the app', () => {
@@ -40,10 +41,11 @@ describe('windowTitle', () => {
 			'streamline.deck',
 			'streamline.library',
 			'streamline.local-output',
-			'streamline.encoders'
+			'streamline.encoders',
+			'streamline.microphone'
 		].map((moduleId) => windowTitle({ moduleId, title: NO_TITLE }));
 
-		expect(names).toEqual(['Deck', 'Bibliotheek', 'Lokale uitvoer', 'Encoders']);
+		expect(names).toEqual(['Deck', 'Bibliotheek', 'Lokale uitvoer', 'Encoders', 'Microfoon']);
 	});
 
 	it('shows the name of a plugin in the language of the app, or else in English', () => {

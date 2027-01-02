@@ -496,8 +496,9 @@ describe('sound devices with the same name', { skip: !hasSoundServer }, () => {
 		await waitUntil('the Modules menu', () => hasFocus('[role="menu"]'));
 		await app.ui.typeInFocused(KEYS.enter);
 		await waitUntil('the modules', () => hasFocus('[data-level="sub"]'));
-		// Local Output is the last one.
+		// Only Microphone comes after Local Output.
 		await app.ui.typeInFocused(KEYS.end);
+		await app.ui.typeInFocused(KEYS.up);
 		await app.ui.typeInFocused(KEYS.enter);
 		const id = await waitUntil('the new window', async () =>
 			(await windowIds()).find((windowId) => !before.includes(windowId))

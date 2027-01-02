@@ -7,6 +7,13 @@
 		outputTitle,
 		readLocalOutputState
 	} from '@streamline/module-local-output';
+	import {
+		AUDIO_DEVICES_INTERFACE,
+		MICROPHONE_INTERFACE,
+		microphoneTitle,
+		readInputDevices,
+		readMicrophoneState
+	} from '@streamline/module-microphone';
 	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
@@ -36,6 +43,10 @@
 	} from './modules/LocalOutputSettings.svelte';
 	import LocalOutputWindow, { LOCAL_OUTPUT_MODULE_ID } from './modules/LocalOutputWindow.svelte';
 	import LibraryWindow, { LIBRARY_MODULE_ID } from './modules/LibraryWindow.svelte';
+	import MicrophoneSettingsPage, {
+		MICROPHONE_SETTINGS_HEIGHT
+	} from './modules/MicrophoneSettingsPage.svelte';
+	import MicrophoneWindow, { MICROPHONE_MODULE_ID } from './modules/MicrophoneWindow.svelte';
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { pluginSettings } from './modules/plugin-settings';
@@ -154,9 +165,16 @@
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
 	}
 
+	const inputDevices = $derived(
+		readInputDevices(store.state('audio-devices', AUDIO_DEVICES_INTERFACE))
+	);
+
+	const microphoneOf = (windowId: string) =>
+		readMicrophoneState(store.state(windowId, MICROPHONE_INTERFACE));
+
 	/**
 	 * A deck can come with a song from another layout, and its position comes after all else of it. A
-	 * Local Output says which device it has once that is open.
+	 * Local Output and a microphone say which device they have once that is open.
 	 */
 	function isReady({ id, moduleId }: ModuleInstance) {
 		if (!hasAudioEngine(store)) return true;
@@ -168,16 +186,28 @@
 			const output = readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE));
 			return output !== undefined && output.status !== 'opening';
 		}
+		if (moduleId === MICROPHONE_MODULE_ID) {
+			const microphone = microphoneOf(id);
+			return microphone !== undefined && microphone.status !== 'opening';
+		}
 		return true;
 	}
 
 	/**
 	 * What a window is called after the name of its module: the name that the user or the app gave it,
-	 * and otherwise the device of a Local Output. `undefined` while that device isn't known yet.
+	 * and otherwise the device of a Local Output or a microphone. `undefined` while that device isn't
+	 * known yet.
 	 */
 	function ownTitleOf({ id, moduleId, title }: ModuleInstance) {
-		if (title || moduleId !== LOCAL_OUTPUT_MODULE_ID || !hasAudioEngine(store)) return title;
-		return outputTitle(readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE)));
+		if (title || !hasAudioEngine(store)) return title;
+		switch (moduleId) {
+			case LOCAL_OUTPUT_MODULE_ID:
+				return outputTitle(readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE)));
+			case MICROPHONE_MODULE_ID:
+				return microphoneTitle(microphoneOf(id), inputDevices);
+			default:
+				return title;
+		}
 	}
 
 	const pluginState = (windowId: string) =>
@@ -191,11 +221,22 @@
 		return windowTitle({ moduleId, title }, name);
 	}
 
+	const localOutputs = $derived(
+		(windowManager?.windowsOf(LOCAL_OUTPUT_MODULE_ID) ?? []).map((moduleWindow) => ({
+			id: moduleWindow.id,
+			title: titleOf(moduleWindow)
+		}))
+	);
+
 	function isTitleKnown(moduleWindow: ModuleInstance) {
 		const { id, moduleId } = moduleWindow;
 		const nameFrom = moduleSwitches?.[moduleId] ?? pluginState(id);
 		return nameFrom !== undefined && ownTitleOf(moduleWindow) !== undefined;
 	}
+
+	/** Someone is on air over the microphone of this window. */
+	const isLive = ({ id, moduleId }: Pick<ModuleInstance, 'id' | 'moduleId'>) =>
+		moduleId === MICROPHONE_MODULE_ID && microphoneOf(id)?.isLive === true;
 
 	/** The device of an output closes with the last window that plays on it. */
 	function outputClosingNote(windowId: string): ClosingNote {
@@ -222,6 +263,12 @@
 				return isLast
 					? { text: m.window_close_last_output(), applies: true, stops: true }
 					: outputClosingNote(id);
+			case MICROPHONE_MODULE_ID:
+				return {
+					text: m.window_close_microphone_live(),
+					applies: isLive({ moduleId, id }),
+					stops: true
+				};
 			case ENCODERS_MODULE_ID:
 				return {
 					text: m.window_close_on_air(),
@@ -256,6 +303,7 @@
 
 	function settingsPageHeight({ moduleId }: ModuleInstance): number | undefined {
 		if (moduleId === LOCAL_OUTPUT_MODULE_ID) return LOCAL_OUTPUT_SETTINGS_HEIGHT;
+		if (moduleId === MICROPHONE_MODULE_ID) return MICROPHONE_SETTINGS_HEIGHT;
 		return settingsForms[moduleId]?.pageHeight ?? undefined;
 	}
 
@@ -305,6 +353,7 @@
 			{titleOf}
 			{isTitleKnown}
 			{closingNote}
+			{isLive}
 			{isShown}
 			{isReady}
 			{modules}
@@ -322,6 +371,8 @@
 					<LocalOutputWindow windowId={moduleWindow.id} {store} />
 				{:else if moduleWindow.moduleId === LIBRARY_MODULE_ID}
 					<LibraryWindow {store} {moduleWindow} {inFocus} {saves} {showToast} />
+				{:else if moduleWindow.moduleId === MICROPHONE_MODULE_ID}
+					<MicrophoneWindow {store} {moduleWindow} {saves} />
 				{:else}
 					<ModuleWindow
 						windowId={moduleWindow.id}
@@ -333,9 +384,11 @@
 					/>
 				{/if}
 			{/snippet}
-			{#snippet settingsPage(moduleWindow, settings)}
+			{#snippet settingsPage(moduleWindow, settings, saves)}
 				{#if moduleWindow.moduleId === LOCAL_OUTPUT_MODULE_ID}
 					<LocalOutputSettings windowId={moduleWindow.id} {store} {settings} />
+				{:else if moduleWindow.moduleId === MICROPHONE_MODULE_ID}
+					<MicrophoneSettingsPage {store} {moduleWindow} {settings} {saves} {localOutputs} />
 				{:else}
 					{@render pageInSettings(moduleWindow.id, moduleWindow.moduleId, settings)}
 				{/if}

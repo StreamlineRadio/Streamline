@@ -250,6 +250,7 @@
 	"window_close_deck_playing": "Dit deck speelt. Als je het venster sluit, stopt het meteen.",
 	"window_close_last_output": "Dit is het laatste venster van Lokale uitvoer. Als je het sluit, stopt het geluid op deze computer. De uitzending gaat door.",
 	"window_close_last_on_device": "Dit is het enige venster dat op {device} speelt. Als je het sluit, stopt het geluid daar. De uitzending gaat door.",
+	"window_close_microphone_live": "Je bent live op deze microfoon. Als je het venster sluit, wordt die meteen stil.",
 	"window_close_on_air": "Er wordt uitgezonden. De uitzending gaat door zonder dit venster.",
 	"window_close_dont_ask_again": "Niet meer vragen",
 	"window_close_cancel": "Annuleren",

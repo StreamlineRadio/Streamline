@@ -250,6 +250,7 @@
 	"window_close_deck_playing": "This deck is playing. If you close the window, it stops at once.",
 	"window_close_last_output": "This is the last Local Output window. If you close it, the sound on this computer stops. The stream goes on.",
 	"window_close_last_on_device": "This is the only window that plays on {device}. If you close it, the sound there stops. The stream goes on.",
+	"window_close_microphone_live": "You are live on this microphone. If you close the window, it goes silent at once.",
 	"window_close_on_air": "You are on air. The stream goes on without this window.",
 	"window_close_dont_ask_again": "Don't ask again",
 	"window_close_cancel": "Cancel",

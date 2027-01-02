@@ -5,12 +5,14 @@ import { DECK_MODULE_ID } from './DeckWindow.svelte';
 import { ENCODERS_MODULE_ID } from './encoders-host';
 import { LIBRARY_MODULE_ID } from './LibraryWindow.svelte';
 import { LOCAL_OUTPUT_MODULE_ID } from './LocalOutputWindow.svelte';
+import { MICROPHONE_MODULE_ID } from './MicrophoneWindow.svelte';
 
 const MODULE_NAMES: Record<string, () => string> = {
 	[DECK_MODULE_ID]: m.module_deck,
 	[LIBRARY_MODULE_ID]: m.module_library,
 	[LOCAL_OUTPUT_MODULE_ID]: m.module_local_output,
-	[ENCODERS_MODULE_ID]: m.module_encoders
+	[ENCODERS_MODULE_ID]: m.module_encoders,
+	[MICROPHONE_MODULE_ID]: m.module_microphone
 };
 
 /** The name of a plugin by language, as in its manifest. */

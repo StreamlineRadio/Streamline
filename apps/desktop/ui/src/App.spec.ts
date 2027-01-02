@@ -538,6 +538,27 @@ describe('App', () => {
 			expect(within(shares).getByRole('alert').textContent).toBe('');
 		});
 
+		it('warns in red about a Microphone window while someone is live on it', async () => {
+			const windows = ['a', 'b'].map((id) => ({
+				...window(id, 'streamline.microphone'),
+				title: id.toUpperCase()
+			}));
+			await open(
+				windows,
+				entry('a', 'microphone', { status: 'open', isLive: true }),
+				entry('b', 'microphone', { status: 'open', isLive: false })
+			);
+
+			const live = await askToClose('Microphone: A');
+			expect(within(live).getByRole('alert')).toHaveTextContent(
+				'You are live on this microphone. If you close the window, it goes silent at once.'
+			);
+			await fireEvent.click(within(live).getByRole('button', { name: 'Cancel' }));
+
+			const offAir = await askToClose('Microphone: B');
+			expect(within(offAir).getByRole('alert').textContent).toBe('');
+		});
+
 		it.each([
 			[true, 1],
 			[false, 0]
@@ -1130,6 +1151,50 @@ describe('App', () => {
 			await fireEvent.click(within(question).getByRole('button', { name: 'Close anyway' }));
 			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 			await vi.waitFor(() => expect(outputTryDelay).toHaveBeenLastCalledWith('output-b', null));
+		});
+
+		it('have the channels and the Local Outputs of a microphone behind the gear of its window', async () => {
+			layoutActive.mockResolvedValue({
+				...deckLayout,
+				instances: [
+					window('mic-a', 'streamline.microphone', ''),
+					{ ...window('output-a', 'streamline.local-output', 'Booth'), x: 450 }
+				]
+			});
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			const entries = [
+				{ instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} },
+				{
+					instance: 'mic-a',
+					interface: 'streamline:microphone@1',
+					state: { status: 'open', inputDevice: { id: 'a', name: 'Desk' }, channelCount: 2 }
+				},
+				{
+					instance: 'output-a',
+					interface: 'streamline:local-output@1',
+					state: { deviceId: null, deviceName: null, status: 'none', volume: 1, delayMs: 0 }
+				}
+			];
+			subscriptions[0][0].onmessage([{ kind: 'snapshot', epoch: 1, seq: 1, entries }]);
+			const microphone = await screen.findByRole('region', { name: 'Microphone: Desk' });
+
+			await fireEvent.click(within(microphone).getByRole('button', { name: 'Settings' }));
+			const dialog = await screen.findByRole('dialog', { name: 'Settings' });
+			const output = within(dialog).getByLabelText<HTMLSelectElement>('Hear yourself in');
+			expect([...output.options].map(({ text }) => text.trim())).toEqual([
+				'The first Local Output',
+				'Local Output: Booth'
+			]);
+			await fireEvent.change(within(dialog).getByLabelText('Channels'), {
+				target: { value: '0,1' }
+			});
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+			await vi.waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			expect(layoutUpdateInstance).toHaveBeenLastCalledWith('mic-a', {
+				settingsJson: JSON.stringify({ channels: [0, 1] })
+			});
 		});
 
 		it('show an output of their own in every Local Output window', async () => {

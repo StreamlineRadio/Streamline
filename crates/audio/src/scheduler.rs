@@ -45,6 +45,11 @@ impl EventId {
     fn place(self) -> usize {
         (self.0 % QUEUE_CAPACITY as u64) as usize
     }
+
+    /// The id as a number, for what is outside of the engine.
+    pub fn number(self) -> u64 {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -218,6 +223,11 @@ impl Scheduler {
         self.shared.places[event.place()]
             .compare_exchange(event.0, CANCELLED, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
+    }
+
+    /// Whether the event can still be cancelled: its frame hasn't come, and nobody cancelled it.
+    pub fn is_waiting(&self, event: EventId) -> bool {
+        self.shared.places[event.place()].load(Ordering::Acquire) == event.0
     }
 
     fn schedule(
@@ -523,11 +533,15 @@ mod tests {
             let mut recording = Recording::new();
             let ids = [600, 600, 601].map(|frame| recording.schedule(frame, frame as u32).unwrap());
             recording.render(blocks_before);
+            assert_eq!(ids.map(|id| recording.scheduler.is_waiting(id)), [true; 3]);
 
             assert!(recording.scheduler.cancel(ids[1]));
             assert!(!recording.scheduler.cancel(ids[1]), "it is cancelled");
+            let waiting = ids.map(|id| recording.scheduler.is_waiting(id));
+            assert_eq!(waiting, [true, false, true]);
             recording.render(4);
 
+            assert_eq!(ids.map(|id| recording.scheduler.is_waiting(id)), [false; 3]);
             assert_eq!(recording.ran(), [(600, 600), (601, 601)]);
             assert!(!recording.scheduler.cancel(ids[0]), "it has run");
             assert!(!recording.scheduler.cancel(ids[1]));
@@ -1453,27 +1467,37 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let level = directory.path().join("level.wav");
         write_song(&level, 0..4_500, |_| [-16_384, -16_384]);
-        let mut show = Show::new(&[&level], None);
-        show.players[0].play();
-        show.players[0].fade_out(length_of(1_024));
-        show.decks[0].hold_loads(true);
-        show.decks[0].load(ramp_song(directory.path(), 4_000));
+        let starts: [fn(&mut Show); 2] = [
+            |show| show.players[0].play(),
+            |show| {
+                show.play_at(0, 0);
+                show.render(1);
+            },
+        ];
+        for start in starts {
+            let mut show = Show::new(&[&level], None);
+            start(&mut show);
+            let first_frame = show.scheduler.next_frame();
+            show.players[0].fade_out(length_of(1_024));
+            show.decks[0].hold_loads(true);
+            show.decks[0].load(ramp_song(directory.path(), 4_000));
 
-        show.play_at(0, 500);
-        let [left, _] = show.render(6);
+            show.play_at(0, first_frame + 500);
+            let [left, _] = show.render(6);
 
-        assert_close(&left, |frame| {
-            -0.5 * if frame < 1_024 {
-                fade_gain(frame, 1_024)
-            } else {
-                0.0
-            }
-        });
-        assert_eq!((show.players[0].faded(), show.late_events()), (1, 1));
-        let samples = render_once_it_is_loaded(&mut show);
-        let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
-        assert_samples(&samples, silence_then_ramp(first_heard));
-        assert_eq!(show.late_events(), 1);
+            assert_close(&left, |frame| {
+                -0.5 * if frame < 1_024 {
+                    fade_gain(frame, 1_024)
+                } else {
+                    0.0
+                }
+            });
+            assert_eq!((show.players[0].faded(), show.late_events()), (1, 1));
+            let samples = render_once_it_is_loaded(&mut show);
+            let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_samples(&samples, silence_then_ramp(first_heard));
+            assert_eq!(show.late_events(), 1);
+        }
     }
 
     #[test]
@@ -1492,6 +1516,162 @@ mod tests {
 
         assert_samples(&show.render(4)[0], |_| 0.0);
         assert_eq!(show.late_events(), 1);
+    }
+
+    #[test]
+    fn a_start_waits_for_a_song_that_the_deck_does_not_know_of_yet_and_counts_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let level = directory.path().join("level.wav");
+        write_song(&level, 0..4_500, |_| [-16_384, -16_384]);
+        for songs_before in [&[][..], &[level.as_path()]] {
+            let mut show = Show::with_empty_decks(1, None);
+            for song in songs_before {
+                show.decks[0].load(song);
+                render_until_loaded(&show.decks[0], &mut show.graph);
+            }
+            show.players[0].expect_song(true);
+            show.play_at(0, 300);
+            assert_samples(&show.render(6)[0], |_| 0.0);
+
+            show.decks[0].load(ramp_song(directory.path(), 48_000));
+            show.players[0].expect_song(false);
+            let samples = render_once_it_is_loaded(&mut show);
+
+            let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_samples(&samples, silence_then_ramp(first_heard));
+            assert_eq!(show.late_events(), 1);
+            assert_eq!(show.players[0].planned_starts(), 1);
+        }
+    }
+
+    #[test]
+    fn a_start_goes_to_the_song_that_was_there_when_the_expected_one_does_not_come() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].expect_song(true);
+        show.play_at(0, 300);
+        show.render(4);
+
+        show.players[0].expect_song(false);
+        assert_samples(&show.render(4)[0], silence_then_ramp(0));
+
+        let mut show = Show::with_empty_decks(1, None);
+        show.players[0].expect_song(true);
+        show.play_at(0, 300);
+        show.render(4);
+        show.players[0].expect_song(false);
+        show.render(1);
+        show.decks[0].load(ramp_song(directory.path(), 4_000));
+        render_until_loaded(&show.decks[0], &mut show.graph);
+        assert_samples(&show.render(4)[0], |_| 0.0);
+    }
+
+    #[test]
+    fn only_a_planned_start_that_starts_the_song_counts_as_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].play();
+        show.play_at(0, 300);
+        show.render(2);
+        assert_eq!(show.players[0].planned_starts(), 0);
+
+        show.players[0].pause();
+        show.play_at(0, 3 * BLOCK);
+        show.render(4);
+
+        assert_eq!(show.players[0].planned_starts(), 1);
+        assert_eq!(show.late_events(), 0);
+    }
+
+    #[test]
+    fn a_song_that_came_in_rests_unless_a_planned_start_has_started_it_or_waits_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_song(directory.path(), 4_000);
+
+        let mut show = Show::new(&[&song], None);
+        show.players[0].play_fading_out(length_of(1_024));
+        show.players[0].pause_unless_planned();
+        assert_samples(&show.render(4)[0], |_| 0.0);
+        show.players[0].play();
+        assert_samples(&show.render(4)[0], silence_then_ramp(0));
+
+        let mut show = Show::new(&[&song], None);
+        show.play_at(0, 300);
+        show.render(2);
+        show.players[0].pause_unless_planned();
+        assert_samples(&show.render(4)[0], |frame| ramp_sample(frame as u64 + 212));
+
+        let mut show = show_that_waits_for_its_song(&song);
+        show.players[0].pause_unless_planned();
+        let samples = render_once_it_is_loaded(&mut show);
+        let first_heard = samples.iter().position(|sample| *sample != 0.0).unwrap();
+        assert_samples(&samples, silence_then_ramp(first_heard));
+    }
+
+    #[test]
+    fn a_fade_out_that_is_forgotten_does_not_come_with_the_next_song() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].fade_out(length_of(700));
+
+        show.players[0].forget_fade_out();
+        show.play_at(0, 300);
+
+        assert_samples(&show.render(6)[0], silence_then_ramp(300));
+    }
+
+    #[test]
+    fn a_song_says_the_frame_that_it_is_over_at_and_the_next_one_joins_it_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let level = directory.path().join("level.wav");
+        write_song(&level, 0..2_000, |_| [-16_384, 16_384]);
+        let mut show = Show::new(&[&level, &ramp_song(directory.path(), 4_000)], None);
+        assert_eq!(show.players[0].ends_at(), None);
+
+        show.play_at(0, 300);
+        let mut samples = show.render(2)[0].clone();
+        let ends_at = show.players[0].ends_at().unwrap();
+        show.play_at(1, ends_at);
+        while show.players[0].ends_at().is_some() {
+            assert_eq!(show.players[0].ends_at(), Some(ends_at));
+            samples.extend_from_slice(&show.render(1)[0]);
+        }
+        samples.extend_from_slice(&show.render(2)[0]);
+
+        assert_eq!(ends_at, 2_300);
+        assert_samples(&samples, |frame| match frame {
+            0..300 => 0.0,
+            300..2_300 => -0.5,
+            _ => ramp_sample(frame as u64 - 2_300),
+        });
+        assert_eq!(show.late_events(), 0);
+    }
+
+    #[test]
+    fn a_song_is_over_at_another_frame_after_a_pause_and_during_a_fade_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut show = Show::new(&[&ramp_song(directory.path(), 4_000)], None);
+        show.players[0].play();
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), Some(4_000));
+
+        show.players[0].pause();
+        show.render(3);
+        assert_eq!(show.players[0].ends_at(), None);
+        show.players[0].play();
+        show.render(1);
+        // It played on for the ramp down.
+        let played = (BLOCK + PAUSE_FRAMES as u64) as i64;
+        let ends_at = (4 * BLOCK as i64 + 4_000 - played) as u64;
+        assert_eq!(show.players[0].ends_at(), Some(ends_at));
+
+        show.stop_at(0, 6 * BLOCK, 700);
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), Some(ends_at));
+        show.render(1);
+        assert_eq!(show.players[0].ends_at(), Some(6 * BLOCK + 700));
+        show.render(3);
+        assert_eq!(show.players[0].ends_at(), None);
     }
 
     /// Renders silent blocks up to the one that a song starts in, and returns that one.

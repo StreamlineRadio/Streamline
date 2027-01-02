@@ -545,6 +545,15 @@ impl DeckOutput {
             && self.ring.is_empty()
     }
 
+    /// How many frames of the song are still to play, once the deck has read it to its end. That is about
+    /// 10 s before the end, and only then it is exact. `None` before that and while a seek runs.
+    pub fn frames_left(&self) -> Option<u64> {
+        // The ring goes last: all of the song is in it once `at_end` says so.
+        let is_known = self.shared.at_end.load(Ordering::Acquire)
+            && !self.shared.switching.load(Ordering::Acquire);
+        is_known.then(|| self.ring.slots() as u64 / 2)
+    }
+
     /// The audio it has is from before a [`Deck::rewind_song`], so it mustn't play. Call `sync`
     /// instead of `read` until this is over.
     pub fn is_rewinding(&self) -> bool {
@@ -2083,6 +2092,23 @@ mod tests {
             assert_eq!(*frame, [gain; 2], "frame {index}");
         }
         assert_eq!(output.position(), 1_300);
+    }
+
+    #[test]
+    fn the_frames_left_are_known_once_the_song_is_read_to_its_end_and_not_while_it_seeks() {
+        let (mut feed, mut output) = DeckFeed::new();
+        let mut block = [0.0; 2 * 256];
+        feed.push(&[0.5; 2 * 1_000]);
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.frames_left(), None);
+
+        feed.end();
+        assert_eq!(output.frames_left(), Some(744));
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.frames_left(), Some(488));
+
+        feed.shared.switching.store(true, Ordering::Release);
+        assert_eq!(output.frames_left(), None);
     }
 
     #[test]

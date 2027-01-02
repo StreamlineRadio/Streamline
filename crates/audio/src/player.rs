@@ -24,9 +24,11 @@ pub const MAX_VOLUME: f64 = 1.412_537_544_622_754_4;
 /// graph change can't cut it.
 pub(crate) const RAMP_DOWN_FRAMES: usize = 240;
 
-/// The lowest bit of `PlayerState::play`, and one pause or stop in the bits above it.
+/// The two lowest bits of `PlayerState::play`, and one pause or stop in the bits above them.
+/// `PLANNED` says that a planned start set `PLAYS`, and goes with it.
 const PLAYS: u64 = 1;
-const PAUSE: u64 = 2;
+const PLANNED: u64 = 2;
+const PAUSE: u64 = 4;
 
 /// What the control side, the nodes and the playhead share. Nothing here locks.
 pub(crate) struct PlayerState {
@@ -39,10 +41,14 @@ pub(crate) struct PlayerState {
     /// the song has no more to play. The bits above it count the pauses and the stops, so the node
     /// can tell that one came in while it started a song.
     play: AtomicU64,
-    /// What `play` was, with `PLAYS`, when a planned start found its song still on its way. It waits
-    /// for the song, until a pause or a stop has changed `play`. 0 when none waits. Only the node
-    /// uses it.
+    /// What `play` was, with both of its bits set, when a planned start found its song still on its
+    /// way. It waits for the song, until a pause or a stop has changed `play`. 0 when none waits. Only
+    /// the node uses it.
     planned_start: AtomicU64,
+    /// How many times a planned start has set `PLAYS`. Counted before it does.
+    planned_starts: AtomicU64,
+    /// Whether a song will come that the deck doesn't know of yet, which a planned start waits for.
+    song_expected: AtomicBool,
     /// Whether the last block played. Stored after `consumed_frames`, so a reader that sees it
     /// sees at least that many frames.
     pub(crate) playing: AtomicBool,
@@ -52,6 +58,8 @@ pub(crate) struct PlayerState {
     /// or load switch landed while playing. The playhead never reads below it, so a resume or a
     /// seek doesn't step it back while the audio from before is still on its way out.
     pub(crate) run_start_frames: AtomicU64,
+    /// The engine frame that the song is over at when it plays on, or 0 when that isn't known.
+    ends_at: AtomicU64,
     ended: AtomicU64,
     /// The deck's `switches` when the player last found the end of its audio. The same audio
     /// doesn't end twice.
@@ -88,14 +96,18 @@ impl PlayerState {
     fn clear_play(&self) {
         self.play
             .update(Ordering::Release, Ordering::Relaxed, |play| {
-                (play & !PLAYS) + PAUSE
+                (play & !(PLAYS | PLANNED)) + PAUSE
             });
     }
 
-    /// From the node, which read `seen` before. A pause or a stop that came in since goes first.
-    /// Returns what `play` is without one.
+    /// From the node, which read `seen` before: starts or ends what plays. A pause or a stop that came
+    /// in since goes first. Returns what `play` is without one.
     fn set_plays(&self, seen: u64, plays: bool) -> u64 {
-        let wanted = if plays { seen | PLAYS } else { seen & !PLAYS };
+        let wanted = if plays {
+            seen | PLAYS | PLANNED
+        } else {
+            seen & !(PLAYS | PLANNED)
+        };
         // `Release`: an end is counted before `PLAYS` is cleared, so whoever finds it cleared finds
         // the end.
         let _ = self
@@ -121,9 +133,12 @@ impl PlayerHandle {
                 target: TargetId::unique(),
                 play: AtomicU64::new(0),
                 planned_start: AtomicU64::new(0),
+                planned_starts: AtomicU64::new(0),
+                song_expected: AtomicBool::new(false),
                 playing: AtomicBool::new(false),
                 consumed_frames: AtomicU64::new(0),
                 run_start_frames: AtomicU64::new(0),
+                ends_at: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
                 switches_at_end: AtomicU64::new(0),
                 song_over: AtomicBool::new(false),
@@ -171,6 +186,33 @@ impl PlayerHandle {
     pub fn pause(&self) {
         self.state.clear_play();
         self.cancel_fade();
+    }
+
+    /// For a song that has just come in the place of another one, and that nobody has played: a `play` or
+    /// a fade-out was for the one before it, so this is a `pause` then. A planned start is for the new
+    /// song, so this leaves one that has come alone, and one that waits for its song.
+    pub fn pause_unless_planned(&self) {
+        let paused = self
+            .state
+            .play
+            .try_update(Ordering::Release, Ordering::Relaxed, |play| {
+                (play & (PLAYS | PLANNED) == PLAYS).then(|| (play & !PLAYS) + PAUSE)
+            });
+        if paused.is_ok() {
+            self.cancel_fade();
+        }
+    }
+
+    /// Takes back a fade-out that no block has taken, for a song that ended just before it was asked for.
+    pub fn forget_fade_out(&self) {
+        self.state.fade_request.store(0, Ordering::Relaxed);
+    }
+
+    /// Says whether a song will come that the deck doesn't know of yet, such as one that is looked up. A
+    /// planned start waits for it, like for one that the deck loads. Say that it is no longer so after
+    /// `Deck::load`.
+    pub fn expect_song(&self, expected: bool) {
+        self.state.song_expected.store(expected, Ordering::Release);
     }
 
     /// Ramps what plays to silence over 5 ms in the next block, also during a fade-out, which this
@@ -236,6 +278,20 @@ impl PlayerHandle {
         self.state.play.fetch_or(PLAYS, Ordering::Release);
     }
 
+    /// How many planned starts have started the song. Only goes up. Read it after an `is_playing` that
+    /// says yes, and the start that did it is in it.
+    pub fn planned_starts(&self) -> u64 {
+        self.state.planned_starts.load(Ordering::Relaxed)
+    }
+
+    /// The engine frame that the song is over at when it plays on as it does now: the first one without
+    /// it, at its own end or that of its fade-out. It is exact, and known from about 10 s before the end
+    /// of the song and during a fade-out. `None` otherwise, and while it doesn't play.
+    pub fn ends_at(&self) -> Option<u64> {
+        let ends_at = self.state.ends_at.load(Ordering::Relaxed);
+        (ends_at > 0).then_some(ends_at)
+    }
+
     /// How many fade-outs have ended in a pause. Only goes up.
     pub fn faded(&self) -> u64 {
         self.state.faded.load(Ordering::Relaxed)
@@ -281,7 +337,7 @@ impl Node for Player {
 
     fn process_events(
         &mut self,
-        _first_frame: u64,
+        first_frame: u64,
         events: &[DueEvent],
         _inputs: &[Block],
         output: &mut Block,
@@ -375,6 +431,12 @@ impl Node for Player {
         if song_over || playing {
             self.state.song_over.store(song_over, Ordering::Relaxed);
         }
+        let fade_left = fade.runs().then_some(u64::from(fade.left));
+        let frames_left = deck.frames_left().into_iter().chain(fade_left).min();
+        let ends_at = frames_left
+            .filter(|_| playing)
+            .map_or(0, |left| first_frame + BLOCK_FRAMES as u64 + left);
+        self.state.ends_at.store(ends_at, Ordering::Relaxed);
         self.state
             .consumed_frames
             .store(deck.position(), Ordering::Relaxed);
@@ -539,7 +601,7 @@ impl Run<'_> {
         if planned_start == 0 || self.ramps_down {
             return;
         }
-        if planned_start == self.asked | PLAYS {
+        if planned_start == self.asked | PLAYS | PLANNED {
             self.start();
         } else {
             self.state.planned_start.store(0, Ordering::Relaxed);
@@ -553,13 +615,17 @@ impl Run<'_> {
         if self.playing && !self.ramps_down && !self.fade.runs() {
             return true;
         }
+        // Before `is_loading`, which is true by the time that a song is no longer expected.
+        let song_expected = self.state.song_expected.load(Ordering::Acquire);
         // A song that fades out goes on when it seeks, but not when the next one waits for its end.
-        let waits =
-            self.ramps_down || self.deck.is_loading() || !self.playing && self.deck.is_on_its_way();
+        let waits = self.ramps_down
+            || song_expected
+            || self.deck.is_loading()
+            || !self.playing && self.deck.is_on_its_way();
         if waits {
             self.state
                 .planned_start
-                .store(self.asked | PLAYS, Ordering::Relaxed);
+                .store(self.asked | PLAYS | PLANNED, Ordering::Relaxed);
             return false;
         }
         if self.playing {
@@ -572,6 +638,7 @@ impl Run<'_> {
         if !self.deck.has_song() || has_ended {
             return false;
         }
+        self.state.planned_starts.fetch_add(1, Ordering::Relaxed);
         self.asked = self.state.set_plays(self.asked, true);
         self.playing = true;
         self.song_over = false;

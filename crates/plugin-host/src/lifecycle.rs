@@ -7,7 +7,7 @@
 //! They have the same switches as the others, and the app does what turning one off takes.
 //!
 //! Nothing here waits for a module. A stop takes the instance away, whatever it is doing. Only one that
-//! has the key of an action down gets a moment for the release.
+//! still has to do the release of a key gets a moment for it, and the next instance starts after that.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -1602,7 +1602,7 @@ impl ModuleLifecycle {
         }
     }
 
-    /// Takes an instance away that could go on. A key that it has down goes up first.
+    /// Takes an instance away that could go on, after the releases of its keys.
     fn stop_instance(&self, instance_id: &str) {
         let LifecycleParts { modules, tasks, .. } = &self.parts;
         modules.stop_after_releases(tasks, instance_id);
@@ -1746,6 +1746,7 @@ impl ModuleLifecycle {
         settings: watch::Receiver<SettingValues>,
         has_to_wait: Arc<Notify>,
     ) {
+        self.parts.modules.until_stopped(&instance_id).await;
         let starting = loaded
             .module
             .prepare(self.runtime(), &instance_id, settings);
@@ -2472,6 +2473,8 @@ releaseCommand = "pause"
         }
 
         fn actions(&self) -> Value {
+            // They come last in an update, which can still be at work.
+            drop(self.lifecycle.lock());
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[ACTIONS_FIELD].clone()
         }
 
@@ -3906,12 +3909,13 @@ defaultSize = { width = 480, height = 320 }
     }
 
     /// `hold` counts when its key goes down and when it goes up. `wait` counts when its key goes up, and
-    /// `gate` is at the gate then.
+    /// `gate` is at the gate then. `slow` is at the gate both times.
     fn jingles_with_keys(rig: &Rig) -> InstalledPackage {
         let actions = [
             ("count", "command = \"count\""),
             ("gate", "command = \"count\"\nreleaseCommand = \"wait\""),
             ("hold", "command = \"count\"\nreleaseCommand = \"count\""),
+            ("slow", "command = \"wait\"\nreleaseCommand = \"wait\""),
             ("wait", "command = \"wait\"\nreleaseCommand = \"count\""),
             ("trap", "command = \"trap\""),
         ];
@@ -4077,6 +4081,96 @@ defaultSize = { width = 480, height = 320 }
             rig.until("a", RUNNING);
             assert_eq!(counted(&rig, "a"), 0, "{how}: this is the next one");
         }
+    }
+
+    /// Its key was up before the stop, but the module had no time for it yet.
+    #[test]
+    fn an_instance_that_has_to_stop_gets_the_release_that_still_waits() {
+        for (_, end) in ENDS {
+            let rig = run_jingles_with_keys(&["a"]);
+            let _press = rig.lifecycle.press("a", "slow");
+            rig.until_at_gate();
+            rig.release("a", "slow");
+
+            end(&rig);
+            rig.gate.add_permits(1);
+
+            rig.until_at_gate();
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_up_does_not_keep_an_instance() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "hold").unwrap();
+        rig.release("a", "hold");
+        assert_eq!(counted(&rig, "a"), 2);
+
+        rig.follow(&[]);
+
+        assert_eq!(rig.entry("a", NOTES), None);
+    }
+
+    /// Or the two would be there at once, and the one that starts would end the release.
+    #[test]
+    fn the_next_instance_waits_for_the_last_releases() {
+        for (how, end) in ENDS {
+            let rig = run_jingles_with_keys(&["a"]);
+            rig.press("a", "gate").unwrap();
+
+            end(&rig);
+            rig.until_at_gate();
+            rig.until("a", STARTING);
+            rig.assert_that_it_stays("a", STARTING);
+            assert!(
+                rig.entry("a", NOTES).is_some(),
+                "{how}: it is at its release"
+            );
+
+            let before = Instant::now();
+            rig.gate.add_permits(1);
+            rig.until("a", RUNNING);
+            assert!(before.elapsed() < SOON, "{how}: {:?}", before.elapsed());
+            assert_eq!(counted(&rig, "a"), 0, "{how}: this is the next one");
+        }
+    }
+
+    /// The other window of the same plugin goes on at once, and so does whoever turns it off and on.
+    #[test]
+    fn only_the_next_instance_waits_and_for_all_releases_together() {
+        let rig = run_jingles_with_keys(&["a", "b"]);
+        rig.gate.add_permits(1);
+        rig.press("a", "slow").unwrap();
+        rig.until_at_gate();
+        rig.press("a", "gate").unwrap();
+
+        let before = Instant::now();
+        for _ in 0..3 {
+            rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+            rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        }
+        rig.until("b", RUNNING);
+        rig.assert_is("a", STARTING);
+        assert!(before.elapsed() < crate::hotkeys::LAST_RELEASE);
+
+        rig.until("a", RUNNING);
+        let waited = before.elapsed();
+        assert!(waited >= crate::hotkeys::LAST_RELEASE, "{waited:?}");
+        assert!(waited < 2 * crate::hotkeys::LAST_RELEASE, "{waited:?}");
+    }
+
+    #[test]
+    fn the_app_quits_while_an_instance_waits_for_the_last_releases() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "gate").unwrap();
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        rig.until_at_gate();
+
+        let before = Instant::now();
+        rig.lifecycle.shutdown();
+
+        assert!(before.elapsed() < crate::hotkeys::LAST_RELEASE / 2);
     }
 
     /// It has a moment for the release, and no other key gets to it then.
@@ -4274,6 +4368,7 @@ defaultSize = { width = 480, height = 320 }
             action("count", false),
             action("gate", true),
             action("hold", true),
+            action("slow", true),
             action("wait", true),
             action("trap", false),
         ];

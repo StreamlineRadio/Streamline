@@ -307,7 +307,7 @@ For an action with a `releaseCommand` you can count on this:
 
 - After each `command` comes one `releaseCommand`, and never the other way round. That is also so when your module refused the first one.
 - A key that the user holds doesn't repeat the command.
-- The release also comes when your module has to stop while the key is down, because its window is closed, the user turns it off or an update takes its place. You have a second for it at most, and less when the new version starts before that. The next instance doesn't hear of the key.
+- The release also comes when your module has to stop, because its window is closed, the user turns it off or an update takes its place. That is so for a key that is still down, and for a release that still waits because your module is busy. You have a second at most for all of them together. The next instance starts after that, and it doesn't hear of the key.
 - It doesn't come when your module crashed, when the user removes your plugin or when Streamline quits.
 
 Streamline reads the actions, but the user can't give them a key yet (#328).

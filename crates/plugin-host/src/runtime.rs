@@ -412,6 +412,23 @@ pub(crate) struct Place {
     ended: Ended,
 }
 
+/// A call that is in the queue of an instance, or was.
+pub(crate) struct Queued {
+    answer: oneshot::Receiver<Answer>,
+    ended: Ended,
+}
+
+impl Queued {
+    /// Whether it still has to be done.
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.answer.is_empty() && self.ended.is_ahead()
+    }
+
+    pub(crate) async fn answer(self) -> Answer {
+        answer_of(self.answer, self.ended).await
+    }
+}
+
 impl Place {
     /// The call is in the queue when this returns.
     pub(crate) fn call(
@@ -420,7 +437,7 @@ impl Place {
         function: &str,
         arguments: Vec<Val>,
         checked: bool,
-    ) -> impl Future<Output = Answer> + Send + use<> {
+    ) -> Queued {
         let (reply, answer) = oneshot::channel();
         self.place.send(Call {
             interface: interface.to_owned(),
@@ -429,7 +446,10 @@ impl Place {
             checked,
             reply,
         });
-        answer_of(answer, self.ended)
+        Queued {
+            answer,
+            ended: self.ended,
+        }
     }
 }
 
@@ -466,10 +486,10 @@ impl Instance {
         arguments: Vec<Val>,
         checked: bool,
     ) -> impl Future<Output = Answer> + Send + use<> {
-        let answer = self
+        let queued = self
             .place()
             .map(|place| place.call(interface, function, arguments, checked));
-        async move { answer?.await }
+        async move { queued?.answer().await }
     }
 
     /// Takes a place in the queue for a call that may come later.

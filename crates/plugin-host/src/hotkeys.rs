@@ -25,9 +25,9 @@ use crate::logic::LoadError;
 use crate::modules::{Modules, Running, Sender, lock};
 use crate::names::Name;
 use crate::payload::Signature;
-use crate::runtime::{Answer, Crash, Ended, Place};
+use crate::runtime::{Crash, Ended, Place, Queued};
 
-/// How long an instance that has to stop gets for the releases of the keys that it has down.
+/// How long an instance that has to stop gets for the releases that it didn't do yet.
 pub(crate) const LAST_RELEASE: Duration = Duration::from_secs(1);
 
 /// An action as the user sees it in the list of keys.
@@ -72,7 +72,7 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    fn release(self) -> impl Future<Output = Answer> + Send + use<> {
+    fn release(self) -> Queued {
         self.release.call(self.place)
     }
 }
@@ -144,7 +144,7 @@ pub(crate) fn no_arguments(
 }
 
 impl ReadyCommand {
-    fn call(self, place: Place) -> impl Future<Output = Answer> + Send + use<> {
+    fn call(self, place: Place) -> Queued {
         let Command {
             export, function, ..
         } = &*self.command;
@@ -162,10 +162,10 @@ impl Modules {
     ) -> impl Future<Output = Result<(), CommandError>> + Send + use<> {
         let pressed = self.try_to_press(instance_id, action_id);
         async move {
-            let Some((answer, command)) = pressed? else {
+            let Some((queued, command)) = pressed? else {
                 return Ok(());
             };
-            command.result(answer.await?).map(drop)
+            command.result(queued.answer().await?).map(drop)
         }
     }
 
@@ -174,8 +174,7 @@ impl Modules {
         &self,
         instance_id: &str,
         action_id: &str,
-    ) -> Result<Option<(impl Future<Output = Answer> + Send + use<>, Arc<Command>)>, CommandError>
-    {
+    ) -> Result<Option<(Queued, Arc<Command>)>, CommandError> {
         // Until both commands have their place, so a release can't come in between.
         let mut running = self.running();
         let target = running
@@ -201,8 +200,8 @@ impl Modules {
         Ok(Some((press.clone().call(place), command)))
     }
 
-    /// Stops an instance after the releases of the keys that it has down, if it has any. It gets
-    /// [`LAST_RELEASE`] for those, or less when the next instance with this id starts before that.
+    /// Stops an instance after the releases that it didn't do yet, those of the keys that are still down
+    /// too. It gets [`LAST_RELEASE`] for all of them together. Without any it stops at once.
     pub(crate) fn stop_after_releases(self: &Arc<Self>, tasks: &Handle, instance_id: &str) {
         let mut running = self.running();
         let Some(target) = running.get_mut(instance_id) else {
@@ -211,29 +210,37 @@ impl Modules {
         if target.has_to_stop {
             return;
         }
-        let held = mem::take(&mut target.held).into_values();
-        let answers: Vec<_> = held.map(Held::release).collect();
-        if answers.is_empty() {
+        for (_, held) in mem::take(&mut target.held) {
+            target.last_release = Some(held.release());
+        }
+        let Some(last_release) = target.last_release.take().filter(Queued::is_ahead) else {
             self.remove(&mut running, instance_id);
             return;
-        }
+        };
         target.has_to_stop = true;
         let key = target.instance.key.clone();
         drop(running);
         let modules = Arc::clone(self);
         tasks.spawn(async move {
-            let releases = async {
-                for answer in answers {
-                    let _ = answer.await;
-                }
-            };
-            let _ = timeout(LAST_RELEASE, releases).await;
+            let _ = timeout(LAST_RELEASE, last_release.answer()).await;
             let mut running = modules.running();
             let is_same = |target: &Running| target.instance.key == key;
             if running.get(&key.id).is_some_and(is_same) {
                 modules.remove(&mut running, &key.id);
             }
         });
+    }
+
+    /// Waits until an instance that does its last releases is gone, [`LAST_RELEASE`] at most.
+    pub(crate) async fn until_stopped(&self, instance_id: &str) {
+        let stopping = self
+            .running()
+            .get(instance_id)
+            .filter(|instance| instance.has_to_stop)
+            .map(Running::sender);
+        if let Some(stopping) = stopping {
+            stopping.ended().await;
+        }
     }
 
     /// The same as `press`, for an instance that the app has itself. `module_id` is the built-in module
@@ -276,11 +283,10 @@ impl Modules {
     /// answers: there is nothing to do about a key that is up.
     pub(crate) fn release(&self, instance_id: &str, action_id: &str) {
         let mut running = self.running();
-        let held = running
-            .get_mut(instance_id)
-            .and_then(|target| target.held.remove(action_id));
-        if let Some(held) = held {
-            drop(held.release());
+        if let Some(target) = running.get_mut(instance_id)
+            && let Some(held) = target.held.remove(action_id)
+        {
+            target.last_release = Some(held.release());
         }
         drop(running);
 

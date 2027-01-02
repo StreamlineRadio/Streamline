@@ -27,7 +27,7 @@ use crate::module_settings::SettingValues;
 use crate::module_state;
 use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
-use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
+use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared, Queued};
 use crate::{engine, folders, module_texts, window_names};
 
 /// The frame that the audio engine renders next, and `None` once it has stopped.
@@ -95,6 +95,9 @@ pub(crate) struct Running {
     pub(crate) key_commands: Arc<KeyCommands>,
     /// For the keys that are down, by the ids of their actions.
     pub(crate) held: HashMap<String, Held>,
+    /// The release that came last in the queue. An instance does its calls in order, so after this one it
+    /// has done them all.
+    pub(crate) last_release: Option<Queued>,
     /// It only does its last releases, and gets no new keys.
     pub(crate) has_to_stop: bool,
     /// Gone at once when the instance is stopped. The end of its task can come a bit later.
@@ -361,6 +364,7 @@ impl Modules {
             instance,
             key_commands: starting.key_commands,
             held: HashMap::new(),
+            last_release: None,
             has_to_stop: false,
             stopped: watch::channel(()).0,
         };

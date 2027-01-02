@@ -9,6 +9,7 @@ use crossbeam_utils::atomic::AtomicCell;
 use crate::collector::RetireQueue;
 use crate::fade::{self, Fade, FadeCounter, FadeHandle, FadesHandle};
 use crate::levels::{BlockLevel, LevelEntry, MASTER_NODE};
+use crate::parameter::{Parameter, ParameterHandle};
 use crate::scheduler::DueEvent;
 use crate::tap::{TapHandle, TapWriter};
 use crate::{BLOCK_FRAMES, Block, SILENCE};
@@ -86,7 +87,16 @@ pub struct GraphBuilder {
     stable_ids: Vec<Option<u32>>,
     edges: Vec<Edge>,
     taps: Vec<(NodeId, TapWriter)>,
-    monitor: Option<NodeId>,
+    sink_inputs: Vec<SinkInput<NodeId>>,
+}
+
+/// What an output sink plays of a node.
+struct SinkInput<Source> {
+    /// The number of the sink.
+    sink: usize,
+    source: Source,
+    gain: Parameter,
+    is_limited: bool,
 }
 
 impl GraphBuilder {
@@ -155,9 +165,16 @@ impl GraphBuilder {
         self.taps.push((node, tap.writer()));
     }
 
-    /// The output sinks play the output of `node`, in place of that of the output node.
-    pub fn set_monitor(&mut self, node: NodeId) {
-        self.monitor = Some(node);
+    /// The output sink with this number plays the output of `node`, next to what it plays already.
+    /// `is_limited` is for a node that is never louder than a device takes at a gain of 1.0, such as
+    /// the master.
+    pub fn send(&mut self, node: NodeId, sink: usize, gain: &ParameterHandle, is_limited: bool) {
+        self.sink_inputs.push(SinkInput {
+            sink,
+            source: node,
+            gain: gain.attach(),
+            is_limited,
+        });
     }
 
     /// Orders the nodes so every node renders after its inputs, and preallocates the buffers.
@@ -203,7 +220,8 @@ impl GraphBuilder {
         for (index, &node) in order.iter().enumerate() {
             position[node] = index;
         }
-        let fades = FadeCounter::new(self.edges.iter().any(|edge| edge.fade.is_some()));
+        let has_fades = self.edges.iter().any(|edge| edge.fade.is_some());
+        let fades = FadeCounter::new(has_fades || !self.sink_inputs.is_empty());
         let mut sources: Vec<Vec<Source>> = order.iter().map(|_| Vec::new()).collect();
         for edge in self.edges {
             sources[position[edge.to]].push(Source {
@@ -248,7 +266,6 @@ impl GraphBuilder {
             outputs: vec![SILENCE; node_count],
             inputs: vec![SILENCE; most_inputs.unwrap_or_default()],
             output_index: position[output_node.0],
-            monitor_index: position[self.monitor.unwrap_or(output_node).0],
             levels,
             level_sources,
             fades,
@@ -258,6 +275,16 @@ impl GraphBuilder {
                 .map(|(node, writer)| TapPoint {
                     source: position[node.0],
                     writer,
+                })
+                .collect(),
+            sink_inputs: self
+                .sink_inputs
+                .into_iter()
+                .map(|input| SinkInput {
+                    sink: input.sink,
+                    source: position[input.source.0],
+                    gain: input.gain,
+                    is_limited: input.is_limited,
                 })
                 .collect(),
         })
@@ -274,13 +301,14 @@ pub struct Graph {
     /// The inputs of the node that renders: room for those of the node with the most.
     inputs: Vec<Block>,
     output_index: usize,
-    monitor_index: usize,
     /// What the last render measured of the output of the output node and of each metered node.
     levels: Vec<LevelEntry>,
     /// For each of `levels`, the render-order index of the node it measures.
     level_sources: Vec<usize>,
     fades: FadeCounter,
     taps: Vec<TapPoint>,
+    /// By the render-order index of the node.
+    sink_inputs: Vec<SinkInput<usize>>,
 }
 
 struct Source {
@@ -351,9 +379,26 @@ impl Graph {
         &self.outputs[self.output_index]
     }
 
-    /// The last rendered block for the output sinks: see `GraphBuilder::set_monitor`.
-    pub fn monitor(&self) -> &Block {
-        &self.outputs[self.monitor_index]
+    /// Adds up what the output sink with this number plays of the last rendered block: see
+    /// `GraphBuilder::send`. Call it once per block at most, as it moves the gains on. Returns
+    /// whether that can be louder than a device takes.
+    pub fn mix_for(&mut self, sink: usize, mix: &mut Block) -> bool {
+        *mix = SILENCE;
+        let mut gain_sums = [0.0; BLOCK_FRAMES];
+        let mut has_unlimited = false;
+        for input in self.sink_inputs.iter_mut().filter(|it| it.sink == sink) {
+            let gains = input.gain.next_block();
+            for (mixed_channel, channel) in mix.iter_mut().zip(&self.outputs[input.source]) {
+                for ((mixed, sample), gain) in mixed_channel.iter_mut().zip(channel).zip(&gains) {
+                    *mixed += sample * gain;
+                }
+            }
+            for (sum, gain) in gain_sums.iter_mut().zip(&gains) {
+                *sum += gain;
+            }
+            has_unlimited |= !input.is_limited && gains.iter().any(|gain| *gain > 0.0);
+        }
+        has_unlimited || gain_sums.iter().any(|sum| *sum > 1.0)
     }
 }
 
@@ -409,6 +454,7 @@ impl GraphReceiver {
 mod tests {
     use super::*;
     use crate::collector::{retire_queue, uncollected};
+    use crate::parameter::RAMP_FRAMES;
     use crate::tap::{TapHandle, tap_ring};
     use crate::test_nodes::{Constant, Gain, constant_graph, drop_flag_graph, filled};
     use crate::xruns::XrunCounters;
@@ -464,24 +510,85 @@ mod tests {
         assert_eq!(block, filled(0.625));
     }
 
+    fn mix_for(graph: &mut Graph, sink: usize) -> (Block, bool) {
+        let mut mix = filled(9.0);
+        let can_be_too_loud = graph.mix_for(sink, &mut mix);
+        (mix, can_be_too_loud)
+    }
+
     #[test]
-    fn the_monitor_is_the_output_until_another_node_is() {
-        let nodes =
-            |builder: &mut GraphBuilder| (builder.add(Constant(0.25)), builder.add(Constant(0.5)));
-        let mut without_one = GraphBuilder::new();
-        let (output_node, _) = nodes(&mut without_one);
-        let mut without_one = without_one.compile(output_node).unwrap();
-        let mut with_one = GraphBuilder::new();
-        let (output_node, monitor) = nodes(&mut with_one);
-        with_one.set_monitor(monitor);
-        let mut with_one = with_one.compile(output_node).unwrap();
+    fn a_sink_plays_the_sum_of_the_nodes_that_go_to_it_each_at_its_own_gain() {
+        let gains = [0.5, 1.0, 0.25].map(ParameterHandle::new);
+        let mut builder = GraphBuilder::new();
+        let output_node = builder.add(Constant(0.25));
+        let other = builder.add(Constant(0.5));
+        builder.connect(output_node, other);
+        builder.send(output_node, 0, &gains[0], true);
+        builder.send(other, 0, &gains[1], true);
+        builder.send(other, 2, &gains[2], true);
+        let mut graph = builder.compile(output_node).unwrap();
 
-        without_one.render();
-        with_one.render();
+        graph.render();
 
-        assert_eq!(*without_one.monitor(), filled(0.25));
-        assert_eq!(*with_one.output(), filled(0.25));
-        assert_eq!(*with_one.monitor(), filled(0.5));
+        assert_eq!(mix_for(&mut graph, 0).0, filled(0.625));
+        assert_eq!(mix_for(&mut graph, 1), (SILENCE, false));
+        assert_eq!(mix_for(&mut graph, 2), (filled(0.125), false));
+        assert_eq!(*graph.output(), filled(0.25));
+    }
+
+    #[test]
+    fn a_sink_can_be_too_loud_at_a_sum_over_1_or_with_a_node_that_has_no_limiter() {
+        let graph = |gains: &[f32], is_limited: bool| {
+            let mut builder = GraphBuilder::new();
+            let node = builder.add(Constant(0.5));
+            for gain in gains {
+                builder.send(node, 0, &ParameterHandle::new(*gain), is_limited);
+            }
+            let mut graph = builder.compile(node).unwrap();
+            graph.render();
+            graph
+        };
+
+        assert!(!mix_for(&mut graph(&[1.0], true), 0).1);
+        assert!(!mix_for(&mut graph(&[0.25, 0.75], true), 0).1);
+        assert!(mix_for(&mut graph(&[0.5, 0.75], true), 0).1);
+        assert!(mix_for(&mut graph(&[0.25], false), 0).1);
+        assert!(!mix_for(&mut graph(&[0.0], false), 0).1);
+    }
+
+    #[test]
+    fn what_a_sink_plays_from_now_on_ramps_from_silence_over_10_ms_and_goes_on_in_the_next_graph() {
+        let gain = ParameterHandle::fading_in(0.5);
+        let graph = || {
+            let mut builder = GraphBuilder::new();
+            let node = builder.add(Constant(1.0));
+            builder.send(node, 0, &gain, true);
+            builder.compile(node).unwrap()
+        };
+        let mut heard = Vec::new();
+        let mut play = |graph: &mut Graph| {
+            graph.render();
+            let [left, right] = mix_for(graph, 0).0;
+            assert_eq!(left, right);
+            heard.extend(left);
+        };
+
+        let mut first = graph();
+        play(&mut first);
+        let mut second = graph();
+        play(&mut second);
+        gain.set(0.0);
+        play(&mut second);
+        play(&mut second);
+
+        for (frame, sample) in heard.into_iter().enumerate() {
+            let ramped = |from: usize| ((frame + 1 - from) as f32 / RAMP_FRAMES as f32).min(1.0);
+            let expected = match frame {
+                0..512 => 0.5 * ramped(0),
+                _ => 0.5 - 0.5 * ramped(512),
+            };
+            assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+        }
     }
 
     fn sorted_levels(graph: &Graph) -> Vec<LevelEntry> {

@@ -22,6 +22,7 @@ use crate::follow::{InputChannels, InputFollower, InputTrouble};
 use crate::graph::GraphBuilder;
 use crate::input::{ManualInput, find_input};
 use crate::levels::level_ring;
+use crate::parameter::ParameterHandle;
 use crate::realtime::violations;
 use crate::sink::{SinkControl, SinkFeed, SinkWriter, sink_link};
 use crate::tap::tap_ring;
@@ -212,7 +213,7 @@ impl Studio {
         let clock = ClockState::on_time(&self.nanos);
         let xruns = XrunCounters::default();
         let (callback, _) = ManualOutput::new(&clock, &xruns, timing.frames);
-        let (control, feed) = sink_link(uncollected());
+        let (control, feed) = sink_link(0, uncollected());
         self.speakers.push(Speaker {
             timing,
             clock,
@@ -352,7 +353,7 @@ impl Studio {
                     self.late_blocks += blocks - 1;
                     for _ in 1..blocks {
                         for speaker in &mut self.speakers {
-                            speaker.feed.push(&SILENCE);
+                            speaker.feed.play(&SILENCE);
                         }
                         self.pace.pass_late_block();
                     }
@@ -379,7 +380,7 @@ impl Studio {
         block[1] = block[0];
         self.frame += BLOCK_FRAMES;
         for speaker in &mut self.speakers {
-            assert_no_alloc(|| speaker.feed.push(&block));
+            assert_no_alloc(|| speaker.feed.play(&block));
         }
         for input in &mut self.microphones {
             let channels = InputChannels::mono(0);
@@ -987,6 +988,7 @@ fn real_device_follows_an_engine_of_another_speed() {
     builder.tap(microphone, &tap);
     builder.connect(microphone, silent);
     builder.connect(silent, master);
+    builder.send(master, sink.number(), &ParameterHandle::new(1.0), true);
     engine.send_graph(builder.compile(master).unwrap());
     sink.open(AudioHost::Auto, Some(&output_id)).unwrap();
     if let Some(input_id) = input_id {

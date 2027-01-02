@@ -122,6 +122,14 @@ impl ParameterHandle {
         }
     }
 
+    /// Of something that wasn't there yet: it ramps to `target` from 0 in the first graph that has
+    /// it.
+    pub fn fading_in(target: f32) -> Self {
+        let handle = Self::new(target);
+        handle.shared.last_ramp.keep(Ramp::at(0.0));
+        handle
+    }
+
     /// A new render side. The node of a graph built later takes one, and its first block goes on
     /// where the last block of the one before stopped, also in the middle of a ramp. When none
     /// has rendered yet, it starts at the current target. Put it in one graph at a time, once.

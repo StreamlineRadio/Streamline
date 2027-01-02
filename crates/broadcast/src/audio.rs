@@ -1,6 +1,6 @@
-//! The app's audio engine: the players into the master and the monitor on the render thread, as the
-//! routing of the layout says (see `wiring`). The devices of the Local Outputs play the monitor
-//! (see `outputs`). One of those is the engine's clock, unless the user picked another one (see
+//! The app's audio engine: the players into the master and the monitor on the render thread, and what
+//! goes to the devices of the Local Outputs, as the routing of the layout says (see `wiring` and
+//! `outputs`). One of those is the engine's clock, unless the user picked another one (see
 //! `clock`). Players and connections come and go while it runs. Encoders read taps on the master's
 //! out. While there is no clock, the engine runs on the timer and the encoders go on.
 
@@ -8,6 +8,7 @@ use std::io;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
@@ -23,6 +24,7 @@ use streamline_audio::meters::{
 };
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
+use streamline_audio::sink::OutputSinks;
 use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
@@ -33,8 +35,8 @@ use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
 
 use crate::clock::ClockPicker;
-use crate::outputs::{Devices, Outputs};
-use crate::wiring::Wiring;
+use crate::outputs::{Devices, EngineOutputs, Outputs};
+use crate::wiring::{Unfinished, Wiring};
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
 const ENCODER_TAP_BLOCKS: usize = 2 * SAMPLE_RATE as usize / BLOCK_FRAMES;
@@ -52,8 +54,16 @@ pub struct AudioEngine {
     /// The stable id of the next node with a meter.
     next_node: AtomicU32,
     outputs: Arc<Outputs>,
-    parts: Mutex<Option<Parts>>,
+    /// Held for a whole change of the players, also while that waits for the engine. `parts` goes
+    /// under it.
+    changing_players: Mutex<()>,
+    parts: SharedParts,
 }
+
+/// `None` once the engine has stopped. It is never held while something waits for the engine. The Local
+/// Outputs have it too, and take it while they hold their desk, so who has this lock never asks them
+/// for something that takes that one.
+type SharedParts = Arc<Mutex<Option<Parts>>>;
 
 /// The engine as `start` returns it. Dropping it stops the engine, also while others still hold the
 /// `Arc`. A test can't leave its engine running that way, not even when it fails: a mock Tauri app
@@ -222,7 +232,7 @@ impl AudioEngine {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Result<Self, StartFailure> {
-        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
+        let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(store, &publishers)?;
         let timer = ClockState::new();
@@ -230,20 +240,32 @@ impl AudioEngine {
         let clock_choice = engine_clock.choice();
         let engine = Engine::start_without_output_ring(wiring.graph(), engine_clock, levels)?;
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
+        let stats = engine.stats_handle();
         let sinks = engine.output_sinks();
-        let outputs = Outputs::new(backend, devices, host, sinks, clock_picker, store, toasts);
+        let parts = Arc::new(Mutex::new(Some(Parts {
+            engine,
+            _fan_out: fan_out,
+            publishers,
+            wiring,
+        })));
+        let engine_outputs = outputs_of(sinks, &parts);
+        let outputs = Outputs::new(
+            backend,
+            devices,
+            host,
+            engine_outputs,
+            clock_picker,
+            store,
+            toasts,
+        );
         tracing::info!(?backend, "the audio engine runs");
         Ok(Self {
             store: Arc::clone(store),
-            stats: engine.stats_handle(),
+            stats,
             next_node: AtomicU32::new(1),
             outputs,
-            parts: Mutex::new(Some(Parts {
-                engine,
-                _fan_out: fan_out,
-                publishers,
-                wiring,
-            })),
+            changing_players: Mutex::default(),
+            parts,
         })
     }
 
@@ -267,25 +289,44 @@ impl AudioEngine {
         }
     }
 
-    /// Plays these players and no others, each once in the list, connected as `routing` says. What
-    /// stays plays on. What leaves goes silent first, and a player that left never plays again.
-    /// That blocks for two blocks or so, and for 300 ms at most when the engine stalls.
+    /// Plays these players and no others, each once in the list, connected as `routing` says. The
+    /// Local Outputs go by that routing too, from now on. What stays plays on. What leaves goes silent
+    /// first, and a player that left never plays again. That blocks for two blocks or so, and for
+    /// 300 ms at most when the engine stalls. Only another change of the players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
+        let changing = self.changing_players.lock();
+        let _changing = changing.unwrap_or_else(PoisonError::into_inner);
+        let Some(change) = self.start_change(&players, routing) else {
+            return;
+        };
+        loop {
+            thread::sleep(Duration::from_millis(1));
+            let mut parts = self.lock();
+            let Some(parts) = parts.as_mut() else { return };
+            let send = |graph| parts.engine.send_graph(graph);
+            if parts.wiring.finish(&change, || self.next_stable_id(), send) {
+                lock_publishers(&parts.publishers)
+                    .retain(|(node, _)| players.iter().any(|player| player.node == *node));
+                return;
+            }
+        }
+    }
+
+    fn start_change<'a>(
+        &self,
+        players: &'a [EnginePlayer],
+        routing: &'a Routing,
+    ) -> Option<Unfinished<'a>> {
         let mut parts = self.lock();
-        let Some(parts) = parts.as_mut() else { return };
+        let parts = parts.as_mut()?;
         let added = players.iter().filter(|it| !parts.wiring.has_player(it));
         let added: Vec<_> = added
             .map(|player| (player.node, self.player_publisher(player)))
             .collect();
         lock_publishers(&parts.publishers).extend(added);
-        parts.wiring.change(
-            &players,
-            routing,
-            || self.next_stable_id(),
-            |graph| parts.engine.send_graph(graph),
-        );
-        lock_publishers(&parts.publishers)
-            .retain(|(node, _)| players.iter().any(|player| player.node == *node));
+        let send = |graph| parts.engine.send_graph(graph);
+        let next_stable_id = || self.next_stable_id();
+        parts.wiring.change(players, routing, next_stable_id, send)
     }
 
     fn next_stable_id(&self) -> u32 {
@@ -370,11 +411,30 @@ impl AudioEngine {
     /// Closes the devices, then stops the render thread.
     pub fn stop(&self) {
         self.outputs.stop();
-        drop(self.lock().take());
+        let parts = self.lock().take();
+        drop(parts);
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Parts>> {
-        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_parts(&self.parts)
+    }
+}
+
+fn lock_parts(parts: &SharedParts) -> MutexGuard<'_, Option<Parts>> {
+    parts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the Local Outputs get of an engine with these parts.
+fn outputs_of(sinks: OutputSinks, parts: &SharedParts) -> EngineOutputs {
+    let parts = Arc::clone(parts);
+    let play = move |devices| {
+        if let Some(Parts { engine, wiring, .. }) = lock_parts(&parts).as_mut() {
+            wiring.set_devices(devices, |graph| engine.send_graph(graph));
+        }
+    };
+    EngineOutputs {
+        sinks,
+        play: Box::new(play),
     }
 }
 
@@ -409,7 +469,6 @@ fn start_fan_out(
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
-    use std::thread;
 
     use serde_json::{Value, json};
     use streamline_audio::clock::TimerClock;
@@ -419,6 +478,7 @@ pub(crate) mod tests {
     use streamline_audio::graph::Node;
     use streamline_audio::playhead::DECK_INTERFACE;
     use streamline_audio::{Block, SILENCE};
+    use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
     use streamline_core::settings::{SettingKey, SettingValue};
     use streamline_core::store::{FieldType, InterfaceSchema, StoreEntry, StoreMessage};
     use streamline_core::toasts;
@@ -432,7 +492,9 @@ pub(crate) mod tests {
     use crate::outputs::{OutputLayout, OutputSettings, OutputWindow};
     #[cfg(debug_assertions)]
     use crate::test_devices::TestDevices;
-    use crate::test_host::{deck_routing, snapshot_entry};
+    use crate::test_host::{default_routing, snapshot_entry};
+
+    const OUTPUT_WINDOW: &str = "window-1";
 
     struct Host {
         store: Arc<Store>,
@@ -739,7 +801,17 @@ pub(crate) mod tests {
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
-        let wiring = Wiring::new(Buses::new(MasterHandle::default()));
+        stallable_engine_on(Backend::Null, Box::new(Backend::Null), host, stall)
+    }
+
+    /// Its Local Outputs play on these devices.
+    fn stallable_engine_on(
+        backend: Backend,
+        devices: Box<dyn Devices>,
+        host: &Host,
+        stall: &Arc<Stall>,
+    ) -> RunningEngine {
+        let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
         let clock = StallableClock {
@@ -749,26 +821,30 @@ pub(crate) mod tests {
         let engine = Engine::start_without_output_ring(wiring.graph(), clock, levels).unwrap();
         let timer = ClockState::new();
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
+        let stats = engine.stats_handle();
+        let sinks = engine.output_sinks();
+        let parts = Arc::new(Mutex::new(Some(Parts {
+            engine,
+            _fan_out: fan_out,
+            publishers,
+            wiring,
+        })));
         let outputs = Outputs::new(
-            Backend::Null,
-            Box::new(Backend::Null),
+            backend,
+            devices,
             AudioHost::Auto,
-            engine.output_sinks(),
+            outputs_of(sinks, &parts),
             ClockPicker::new(Arc::clone(&host.store), choice, timer),
             &host.store,
             Arc::clone(&host.toasts),
         );
         RunningEngine(Arc::new(AudioEngine {
             store: Arc::clone(&host.store),
-            stats: engine.stats_handle(),
+            stats,
             next_node: AtomicU32::new(1),
             outputs,
-            parts: Mutex::new(Some(Parts {
-                engine,
-                _fan_out: fan_out,
-                publishers,
-                wiring,
-            })),
+            changing_players: Mutex::default(),
+            parts,
         }))
     }
 
@@ -885,10 +961,11 @@ pub(crate) mod tests {
         (deck, player)
     }
 
-    /// Plays these as the decks of a layout.
+    /// Plays these as the decks of a layout, which has the window of `one_window` too.
     fn play(audio_engine: &AudioEngine, players: &[&EnginePlayer]) {
-        let windows = players.iter().map(|player| player.instance.as_str());
-        let routing = deck_routing(windows);
+        let decks = players.iter().map(|player| player.instance.as_str());
+        let windows = decks.map(|deck| (deck, DECK_MODULE_ID));
+        let routing = default_routing(windows.chain([(OUTPUT_WINDOW, LOCAL_OUTPUT_MODULE_ID)]));
         audio_engine.set_players(players.iter().copied().cloned().collect(), &routing);
     }
 
@@ -1109,6 +1186,45 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    fn while_a_player_leaves_an_engine_that_stalls_nothing_else_waits_for_that() {
+        const STEPS: u32 = 20;
+        let host = host();
+        let stall = Arc::new(Stall::default());
+        let devices = Box::new(TestDevices::new(&["speakers"]));
+        let audio_engine = stallable_engine_on(Backend::Device, devices, &host, &stall);
+        let directory = tempfile::tempdir().unwrap();
+        let song = ramp_on_the_left(directory.path());
+        let (_deck, leaving) = playing_player(&audio_engine, "leaves", &song);
+        play(&audio_engine, &[&leaving]);
+        audio_engine.outputs.follow(one_window(), true);
+        wait_until("the device", || {
+            !audio_engine.outputs.windows_and_devices().1.is_empty()
+        });
+        stall.asked.store(true, Ordering::Relaxed);
+        wait_until("the stall", || stall.reached.load(Ordering::Relaxed));
+
+        thread::scope(|scope| {
+            let change = scope.spawn(|| play(&audio_engine, &[]));
+            wait_until("the change to start", || !leaving.player.is_playing());
+            let mut kept = 0.0;
+            for step in 1..=STEPS {
+                let volume = f64::from(step) / f64::from(2 * STEPS);
+                let outputs = &audio_engine.outputs;
+                outputs
+                    .set_volume(OUTPUT_WINDOW, volume, |volume| kept = volume)
+                    .unwrap();
+            }
+            assert!(audio_engine.outputs.check(Instant::now()));
+            assert!(audio_engine.outputs.may_play());
+            let _tap = audio_engine.add_tap(0).unwrap();
+
+            assert!(!change.is_finished(), "they waited for the engine");
+            assert_eq!(kept, 0.5);
+        });
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn a_graph_that_was_replaced_is_freed_also_while_a_device_opens() {
         struct DropFlag(Arc<AtomicBool>);
 
@@ -1158,7 +1274,7 @@ pub(crate) mod tests {
         Some(OutputLayout {
             id: "main".to_owned(),
             windows: vec![OutputWindow {
-                id: "window-1".to_owned(),
+                id: OUTPUT_WINDOW.to_owned(),
                 settings: OutputSettings::default(),
             }],
         })

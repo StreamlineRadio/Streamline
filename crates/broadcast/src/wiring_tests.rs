@@ -15,6 +15,7 @@ use streamline_audio::scheduler::{Timeline, timeline};
 use streamline_audio::tap::tap_ring;
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
+use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
 use streamline_core::routing::{
     Edge, Endpoint, IN, OUT, Origin, Routing, SIDECHAIN, TargetKind, UtilityNode, UtilityParams,
 };
@@ -22,8 +23,8 @@ use streamline_media::{Deck, DeckEvent, ReadGate};
 
 use crate::audio::EnginePlayer;
 use crate::audio::tests::song;
-use crate::test_host::deck_routing;
-use crate::wiring::Wiring;
+use crate::test_host::{deck_routing, default_routing};
+use crate::wiring::{PlayingDevice, Wiring};
 
 const FADE_FRAMES: usize = SAMPLE_RATE as usize / 100;
 /// The blocks that play between two changes: more than a fade takes.
@@ -31,17 +32,27 @@ const BLOCKS: usize = 4;
 /// What the songs here play all the time, on both channels.
 const LEVEL: f32 = 0.25;
 
-/// A wiring and what it plays. Each graph plays `BLOCKS` blocks as soon as it is there.
+/// A Local Output. It plays the monitor when the routing of a test has no Local Output.
+const SPEAKERS: &str = "speakers";
+
 struct Studio {
     directory: tempfile::TempDir,
     wiring: Wiring,
+    next_id: Cell<u32>,
+    playback: Playback,
+}
+
+/// What the engine does with the graphs of the wiring. Each plays `BLOCKS` blocks as soon as it is
+/// there.
+struct Playback {
     timeline: Timeline,
     current: Graph,
     graphs: usize,
-    next_id: Cell<u32>,
-    /// What the encoders get, and what the Local Outputs play.
+    /// What the encoders get.
     stream: Vec<Block>,
+    /// What the device with sink 0 plays, where `SPEAKERS` is, and the one with sink 1.
     outputs: Vec<Block>,
+    phones: Vec<Block>,
 }
 
 struct TestDeck {
@@ -63,32 +74,56 @@ fn buses() -> Buses {
     Buses::new(MasterHandle::default())
 }
 
-fn render(
-    timeline: &mut Timeline,
-    graph: &mut Graph,
-    stream: &mut Vec<Block>,
-    outputs: &mut Vec<Block>,
-) {
-    for _ in 0..BLOCKS {
-        timeline.render(graph);
-        stream.push(*graph.output());
-        outputs.push(*graph.monitor());
+/// What the sink plays of the last block.
+fn heard_on(graph: &mut Graph, sink: usize) -> Block {
+    let mut heard = SILENCE;
+    graph.mix_for(sink, &mut heard);
+    heard
+}
+
+impl Playback {
+    fn start_over(&mut self) {
+        self.stream.clear();
+        self.outputs.clear();
+        self.phones.clear();
+        self.graphs = 0;
+    }
+
+    fn take(&mut self, graph: Graph) {
+        self.current = graph;
+        self.graphs += 1;
+        self.play();
+    }
+
+    fn play(&mut self) {
+        for _ in 0..BLOCKS {
+            self.timeline.render(&mut self.current);
+            self.stream.push(*self.current.output());
+            self.outputs.push(heard_on(&mut self.current, 0));
+            self.phones.push(heard_on(&mut self.current, 1));
+        }
     }
 }
 
 impl Studio {
     fn new() -> Self {
-        let wiring = Wiring::new(buses());
-        Self {
+        let mut wiring = Wiring::new(buses());
+        let mut studio = Self {
             directory: tempfile::tempdir().unwrap(),
-            current: wiring.graph(),
-            wiring,
-            timeline: new_timeline(),
-            graphs: 0,
             next_id: Cell::new(100),
-            stream: Vec::new(),
-            outputs: Vec::new(),
-        }
+            playback: Playback {
+                timeline: new_timeline(),
+                current: wiring.graph(),
+                graphs: 0,
+                stream: Vec::new(),
+                outputs: Vec::new(),
+                phones: Vec::new(),
+            },
+            wiring,
+        };
+        studio.set_devices(vec![device(0, &[(SPEAKERS, 1.0)])]);
+        studio.change(&[], &Routing::default());
+        studio
     }
 
     fn constant_song(&self) -> PathBuf {
@@ -134,37 +169,59 @@ impl Studio {
     /// Plays these decks as `routing` says. The recordings start over, so they have what the change
     /// did.
     fn change(&mut self, decks: &[&TestDeck], routing: &Routing) {
-        let players: Vec<EnginePlayer> = decks.iter().map(|deck| deck.player.clone()).collect();
-        let Studio {
-            wiring,
-            timeline,
-            current,
-            graphs,
-            next_id,
-            stream,
-            outputs,
-            ..
-        } = self;
-        stream.clear();
-        outputs.clear();
-        *graphs = 0;
-        assert_eq!(routing.check(), Ok(()));
-        wiring.change(
-            &players,
-            routing,
-            || next_id.replace(next_id.get() + 1),
-            |graph| {
-                *current = graph;
-                *graphs += 1;
-                render(timeline, current, stream, outputs);
-            },
-        );
-        self.play();
+        self.change_while(decks, routing, |_, _| {});
     }
 
-    fn play(&mut self) {
-        let (stream, outputs) = (&mut self.stream, &mut self.outputs);
-        render(&mut self.timeline, &mut self.current, stream, outputs);
+    /// `meanwhile` comes in between, once what leaves has faded out.
+    fn change_while(
+        &mut self,
+        decks: &[&TestDeck],
+        routing: &Routing,
+        meanwhile: impl FnOnce(&mut Wiring, &mut Playback),
+    ) {
+        let players: Vec<EnginePlayer> = decks.iter().map(|deck| deck.player.clone()).collect();
+        self.playback.start_over();
+        let mut routing = routing.clone();
+        if routing.module_inputs().is_empty() {
+            routing.edges.push(edge("host:monitor", SPEAKERS));
+        }
+        assert_eq!(routing.check(), Ok(()));
+        let Self {
+            wiring, playback, ..
+        } = self;
+        let next_id = || self.next_id.replace(self.next_id.get() + 1);
+        let change = wiring.change(&players, &routing, next_id, |graph| playback.take(graph));
+        if let Some(change) = change {
+            meanwhile(wiring, playback);
+            let is_over = wiring.finish(&change, next_id, |graph| playback.take(graph));
+            assert!(is_over, "what leaves isn't silent yet");
+        }
+        playback.play();
+    }
+
+    /// Plays the Local Outputs on these devices. The recordings start over.
+    fn set_devices(&mut self, devices: Vec<PlayingDevice>) {
+        self.playback.start_over();
+        self.wiring
+            .set_devices(devices, |graph| self.playback.take(graph));
+        self.playback.play();
+    }
+
+    /// Plays on. The recordings start over.
+    fn listen(&mut self) {
+        self.playback.start_over();
+        self.playback.play();
+    }
+}
+
+/// An open device with these Local Outputs on it, each at its volume.
+fn device(sink: usize, windows: &[(&str, f32)]) -> PlayingDevice {
+    let windows = windows.iter();
+    PlayingDevice {
+        sink,
+        windows: windows
+            .map(|(window, volume)| ((*window).to_owned(), *volume))
+            .collect(),
     }
 }
 
@@ -243,6 +300,16 @@ fn assert_stays(blocks: &[Block], level: f32) {
     assert_fades(blocks, level, level);
 }
 
+/// Like `assert_fades`, for a gain after the limiter.
+#[track_caller]
+fn assert_ramps(blocks: &[Block], start: f32, end: f32) {
+    for (frame, sample) in samples(blocks, 0).into_iter().enumerate() {
+        let progress = ((frame + 1) as f32 / FADE_FRAMES as f32).min(1.0);
+        let expected = start + (end - start) * progress;
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+}
+
 /// The steepest step between two frames.
 fn steepest(blocks: &[Block]) -> f32 {
     let left = samples(blocks, 0);
@@ -252,8 +319,12 @@ fn steepest(blocks: &[Block]) -> f32 {
 }
 
 #[test]
-fn the_decks_of_a_layout_sound_as_in_the_graph_that_was_in_the_code() {
+fn a_layout_sounds_as_in_the_graph_that_was_in_the_code() {
     let mut studio = Studio::new();
+    studio.set_devices(vec![
+        device(0, &[(SPEAKERS, 0.3), ("booth", 0.45)]),
+        device(1, &[("phones", 1.0)]),
+    ]);
     // Loud enough together for the limiter.
     let songs = [(7_u32, 30_000_i32), (11, 25_000)].map(|(step, loudest)| {
         song(studio.directory.path(), &format!("{step}.wav"), |frame| {
@@ -265,13 +336,20 @@ fn the_decks_of_a_layout_sound_as_in_the_graph_that_was_in_the_code() {
         [("a", &songs[0]), ("b", &songs[1])].map(|(id, song)| studio.deck(id, song))
     };
     let [a, b] = decks(&studio);
-    studio.change(&[&a, &b], &deck_routing(["a", "b"]));
-    let silent_blocks = studio.stream.len();
+    let decks_and_outputs = [
+        ("a", DECK_MODULE_ID),
+        (SPEAKERS, LOCAL_OUTPUT_MODULE_ID),
+        ("booth", LOCAL_OUTPUT_MODULE_ID),
+        ("b", DECK_MODULE_ID),
+        ("phones", LOCAL_OUTPUT_MODULE_ID),
+    ];
+    studio.change(&[&a, &b], &default_routing(decks_and_outputs));
+    let silent_blocks = studio.playback.stream.len();
     for deck in [&a, &b] {
         deck.play();
     }
     for _ in 0..5 {
-        studio.play();
+        studio.playback.play();
     }
 
     let mut builder = GraphBuilder::new();
@@ -282,24 +360,35 @@ fn the_decks_of_a_layout_sound_as_in_the_graph_that_was_in_the_code() {
         builder.connect(source, nodes.master.input);
         builder.connect(source, nodes.monitor.input);
     }
+    let (tap, mut monitor) = tap_ring(5 * BLOCKS);
+    builder.tap(nodes.monitor.output, &tap);
     let mut graph = builder.compile(nodes.master.output).unwrap();
-    let (mut timeline, mut stream, mut outputs) = (new_timeline(), Vec::new(), Vec::new());
+    let (mut timeline, mut stream) = (new_timeline(), Vec::new());
     for deck in &before {
         deck.play();
     }
-    for _ in 0..5 {
-        render(&mut timeline, &mut graph, &mut stream, &mut outputs);
+    for _ in 0..5 * BLOCKS {
+        timeline.render(&mut graph);
+        stream.push(*graph.output());
     }
+    let monitor: Vec<Block> = std::iter::from_fn(|| monitor.pop()).collect();
+    // Every device played the monitor at the sum of the volumes on it.
+    let volume = 0.3_f32 + 0.45;
+    let outputs: Vec<Block> = monitor
+        .iter()
+        .map(|block| block.map(|channel| channel.map(|sample| sample * volume)))
+        .collect();
 
     let loudest = samples(&stream, 0).into_iter().fold(0.0, f32::max);
     assert!((0.8..1.0).contains(&loudest), "{loudest}");
     assert!(
-        studio.stream[..silent_blocks]
+        studio.playback.stream[..silent_blocks]
             .iter()
             .all(|it| *it == SILENCE)
     );
-    assert!(studio.stream[silent_blocks..] == stream);
-    assert!(studio.outputs[silent_blocks..] == outputs);
+    assert!(studio.playback.stream[silent_blocks..] == stream);
+    assert!(studio.playback.outputs[silent_blocks..] == outputs);
+    assert!(studio.playback.phones[silent_blocks..] == monitor);
 }
 
 #[test]
@@ -307,22 +396,22 @@ fn a_connection_that_goes_fades_out_and_the_sound_on_the_other_one_changes_no_bi
     let mut studio = Studio::new();
     let deck = studio.playing_deck("a");
     studio.change(&[&deck], &deck_routing(["a"]));
-    assert_eq!(studio.graphs, 1);
-    assert_fades(&studio.stream, 0.0, LEVEL);
-    assert_fades(&studio.outputs, 0.0, LEVEL);
+    assert_eq!(studio.playback.graphs, 1);
+    assert_fades(&studio.playback.stream, 0.0, LEVEL);
+    assert_fades(&studio.playback.outputs, 0.0, LEVEL);
 
     studio.change(&[&deck], &routing(vec![], &[("a", "host:monitor")]));
 
-    assert_eq!(studio.graphs, 2);
-    assert_fades(&studio.stream, LEVEL, 0.0);
-    assert_eq!(studio.stream.last(), Some(&SILENCE));
-    let outputs = samples(&studio.outputs, 0);
+    assert_eq!(studio.playback.graphs, 2);
+    assert_fades(&studio.playback.stream, LEVEL, 0.0);
+    assert_eq!(studio.playback.stream.last(), Some(&SILENCE));
+    let outputs = samples(&studio.playback.outputs, 0);
     assert!(outputs.iter().all(|sample| *sample == LEVEL));
 
     studio.change(&[&deck], &deck_routing(["a"]));
 
-    assert_eq!(studio.graphs, 1);
-    assert_fades(&studio.stream, 0.0, LEVEL);
+    assert_eq!(studio.playback.graphs, 1);
+    assert_fades(&studio.playback.stream, 0.0, LEVEL);
 }
 
 #[test]
@@ -337,17 +426,20 @@ fn an_encoder_gets_what_is_on_the_master_and_not_what_is_on_the_monitor() {
     let heard_alone = encoder();
     assert_eq!(heard_alone.len(), 2 * BLOCKS);
     assert!(heard_alone.iter().all(|block| *block == SILENCE));
-    assert_eq!(studio.outputs.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+    assert_eq!(
+        studio.playback.outputs.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
 
     studio.change(&[&deck], &routing(vec![], &[("a", "host:master")]));
     encoder();
-    studio.play();
+    studio.playback.play();
     assert!(
         encoder()
             .iter()
             .all(|block| *block == [[LEVEL; BLOCK_FRAMES]; 2])
     );
-    assert_eq!(studio.outputs.last(), Some(&SILENCE));
+    assert_eq!(studio.playback.outputs.last(), Some(&SILENCE));
 }
 
 #[test]
@@ -362,12 +454,12 @@ fn a_node_that_comes_into_a_connection_or_leaves_it_leaves_the_sound_as_loud_all
     studio.change(&[&deck], &without);
 
     studio.change(&[&deck], &with);
-    assert_eq!(studio.graphs, 2);
-    assert_stays(&studio.stream, LEVEL);
+    assert_eq!(studio.playback.graphs, 2);
+    assert_stays(&studio.playback.stream, LEVEL);
 
     studio.change(&[&deck], &without);
-    assert_eq!(studio.graphs, 2);
-    assert_stays(&studio.stream, LEVEL);
+    assert_eq!(studio.playback.graphs, 2);
+    assert_stays(&studio.playback.stream, LEVEL);
 }
 
 #[test]
@@ -384,8 +476,8 @@ fn a_node_goes_to_its_new_params_with_a_ramp_and_without_a_new_graph() {
 
     studio.change(&[&deck], &at(None));
 
-    assert_eq!(studio.graphs, 0);
-    assert_fades(&studio.stream, LEVEL, 0.0);
+    assert_eq!(studio.playback.graphs, 0);
+    assert_fades(&studio.playback.stream, LEVEL, 0.0);
 }
 
 #[test]
@@ -396,14 +488,14 @@ fn a_node_that_becomes_another_kind_of_node_fades_out_and_in_again() {
     let mut ducked = routing(vec![ducker("x")], &edges);
     ducked.edges.push(sidechain("voice", "node:x"));
     studio.change(&[&song, &voice], &ducked);
-    studio.play();
+    studio.playback.play();
 
     let as_gain = routing(vec![gain("x", Some(0.0))], &edges);
     studio.change(&[&song, &voice], &as_gain);
 
-    assert_eq!(studio.graphs, 2);
-    assert_eq!(studio.stream[BLOCKS - 1], SILENCE);
-    assert_fades(&studio.stream[BLOCKS..], 0.0, LEVEL);
+    assert_eq!(studio.playback.graphs, 2);
+    assert_eq!(studio.playback.stream[BLOCKS - 1], SILENCE);
+    assert_fades(&studio.playback.stream[BLOCKS..], 0.0, LEVEL);
 }
 
 #[test]
@@ -418,11 +510,11 @@ fn a_node_that_comes_back_starts_at_its_own_gain_and_not_at_that_of_before() {
     };
     studio.change(&[&deck], &through(Some(0.0)));
     studio.change(&[&deck], &Routing::default());
-    assert_eq!(studio.stream.last(), Some(&SILENCE));
+    assert_eq!(studio.playback.stream.last(), Some(&SILENCE));
 
     studio.change(&[&deck], &through(None));
 
-    assert!(studio.stream.iter().all(|block| *block == SILENCE));
+    assert!(studio.playback.stream.iter().all(|block| *block == SILENCE));
 }
 
 #[test]
@@ -435,11 +527,11 @@ fn the_same_routing_again_makes_no_graph() {
     );
     same.buses.push("cue".parse().unwrap());
     studio.change(&[&deck], &same);
-    assert_eq!(studio.graphs, 1);
+    assert_eq!(studio.playback.graphs, 1);
 
     studio.change(&[&deck], &same.clone());
 
-    assert_eq!(studio.graphs, 0);
+    assert_eq!(studio.playback.graphs, 0);
 }
 
 #[test]
@@ -455,11 +547,11 @@ fn nodes_that_change_places_go_silent_in_between_and_make_no_loop() {
 
     studio.change(&[&deck], &in_order("node:y", "node:x"));
 
-    assert_eq!(studio.graphs, 2);
-    let stream = samples(&studio.stream, 0);
+    assert_eq!(studio.playback.graphs, 2);
+    let stream = samples(&studio.playback.stream, 0);
     assert!(stream[BLOCKS * BLOCK_FRAMES - 1].abs() < 1e-6);
     assert_eq!(stream.last(), Some(&LEVEL));
-    let steepest = steepest(&studio.stream);
+    let steepest = steepest(&studio.playback.stream);
     // Three connections in a row fade at once.
     assert!(steepest <= 3.0 * LEVEL / FADE_FRAMES as f32, "{steepest}");
 }
@@ -480,18 +572,24 @@ fn the_connections_of_a_module_that_is_not_there_are_silent_until_it_is() {
     everything.edges[3].to.port = "voice".to_owned();
 
     studio.change(&[&deck], &everything);
-    assert_fades(&studio.stream, 0.0, LEVEL);
-    assert!(studio.outputs.iter().all(|block| *block == SILENCE));
+    assert_fades(&studio.playback.stream, 0.0, LEVEL);
+    assert!(
+        studio
+            .playback
+            .outputs
+            .iter()
+            .all(|block| *block == SILENCE)
+    );
 
     let other = studio.playing_deck("b");
     studio.change(&[&deck, &other], &everything);
-    assert_stays(&studio.stream, LEVEL);
-    assert_fades(&studio.outputs, 0.0, LEVEL);
+    assert_stays(&studio.playback.stream, LEVEL);
+    assert_fades(&studio.playback.outputs, 0.0, LEVEL);
 
     // It is off, crashed or its deck failed: the window is still in the layout.
     studio.change(&[&deck], &everything);
-    assert_stays(&studio.stream, LEVEL);
-    assert_eq!(studio.outputs.last(), Some(&SILENCE));
+    assert_stays(&studio.playback.stream, LEVEL);
+    assert_eq!(studio.playback.outputs.last(), Some(&SILENCE));
     assert!(other.player.player.is_closed());
 }
 
@@ -506,12 +604,18 @@ fn another_layout_takes_over_without_a_click_and_the_deck_that_left_never_plays_
 
     studio.change(&[&new], &deck_routing(["b"]));
 
-    assert_eq!(studio.graphs, 2);
+    assert_eq!(studio.playback.graphs, 2);
     // A deck that stops takes 5 ms.
-    let steepest = steepest(&studio.stream);
+    let steepest = steepest(&studio.playback.stream);
     assert!(steepest <= 1.5 * LEVEL / 240.0, "{steepest}");
-    assert_eq!(studio.stream.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
-    assert_eq!(studio.outputs.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+    assert_eq!(
+        studio.playback.stream.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
+    assert_eq!(
+        studio.playback.outputs.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
     assert!(old.player.player.is_closed());
 }
 
@@ -529,13 +633,19 @@ fn a_layout_can_have_all_its_buses_right_after_one_that_had_them_too() {
         routing
     };
     studio.change(&[&deck], &with_buses("first"));
-    assert_eq!(studio.stream.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+    assert_eq!(
+        studio.playback.stream.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
 
     studio.change(&[&deck], &with_buses("second"));
 
-    assert_eq!(studio.graphs, 2);
-    assert_eq!(studio.stream[BLOCKS - 1], SILENCE);
-    assert_eq!(studio.stream.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+    assert_eq!(studio.playback.graphs, 2);
+    assert_eq!(studio.playback.stream[BLOCKS - 1], SILENCE);
+    assert_eq!(
+        studio.playback.stream.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
 }
 
 #[test]
@@ -547,15 +657,18 @@ fn a_ducker_from_the_routing_listens_to_its_sidechain_and_lets_nothing_of_it_thr
         &[("song", "node:duck"), ("node:duck", "host:master")],
     );
     studio.change(&[&song, &voice], &ducked);
-    assert_eq!(studio.stream.last(), Some(&[[LEVEL; BLOCK_FRAMES]; 2]));
+    assert_eq!(
+        studio.playback.stream.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
 
     ducked.edges.push(sidechain("voice", "node:duck"));
     studio.change(&[&song, &voice], &ducked);
     for _ in 0..5 {
-        studio.play();
+        studio.playback.play();
     }
 
-    let level = studio.stream.last().unwrap()[0][BLOCK_FRAMES - 1];
+    let level = studio.playback.stream.last().unwrap()[0][BLOCK_FRAMES - 1];
     assert!((level - LEVEL / 10.0).abs() < 1e-3, "{level}");
 }
 
@@ -570,14 +683,222 @@ fn a_deck_without_a_connection_plays_on_and_is_silent() {
     let mut blocks = 0;
 
     studio.change(&[&deck], &deck_routing(["a"]));
-    blocks += studio.stream.len();
+    blocks += studio.playback.stream.len();
     studio.change(&[&deck], &Routing::default());
-    blocks += studio.stream.len();
-    assert_eq!(studio.stream.last(), Some(&SILENCE));
+    blocks += studio.playback.stream.len();
+    assert_eq!(studio.playback.stream.last(), Some(&SILENCE));
     studio.change(&[&deck], &deck_routing(["a"]));
-    blocks += studio.stream.len();
+    blocks += studio.playback.stream.len();
 
-    let last_sample = studio.stream.last().unwrap()[0][BLOCK_FRAMES - 1];
+    let last_sample = studio.playback.stream.last().unwrap()[0][BLOCK_FRAMES - 1];
     let last_frame = blocks * BLOCK_FRAMES - LOOKAHEAD_FRAMES;
     assert_eq!(last_sample * 32_768.0, last_frame as f32);
+}
+
+/// The deck `a` on the stream and the monitor, `b` on the bus `cue`, and these connections.
+fn with_a_cue(edges: &[(&str, &str)]) -> Routing {
+    let decks = [
+        ("a", "host:master"),
+        ("a", "host:monitor"),
+        ("b", "bus:cue"),
+    ];
+    Routing {
+        buses: vec!["cue".parse().unwrap()],
+        manual_ports: [SPEAKERS, "phones"]
+            .map(|window| Endpoint::new(window.parse().unwrap(), IN))
+            .to_vec(),
+        ..routing(vec![], &[&decks, edges].concat())
+    }
+}
+
+#[test]
+fn a_local_output_plays_what_the_user_connected_to_it_and_nothing_else() {
+    let mut studio = Studio::new();
+    let decks = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let decks = [&decks[0], &decks[1]];
+    studio.set_devices(vec![
+        device(0, &[(SPEAKERS, 1.0)]),
+        device(1, &[("phones", 0.5)]),
+    ]);
+
+    studio.change(
+        &decks,
+        &with_a_cue(&[("host:monitor", SPEAKERS), ("bus:cue", "phones")]),
+    );
+    studio.listen();
+    assert_stays(&studio.playback.stream, LEVEL);
+    assert_stays(&studio.playback.outputs, LEVEL);
+    assert_stays(&studio.playback.phones, 0.5 * LEVEL);
+
+    // All that goes into one is added up, also what comes straight from a deck.
+    let all = [
+        ("bus:cue", "phones"),
+        ("host:master", "phones"),
+        ("a", "phones"),
+    ];
+    studio.change(&decks, &with_a_cue(&all));
+    studio.listen();
+    assert_stays(&studio.playback.stream, LEVEL);
+    assert_stays(&studio.playback.outputs, 0.0);
+    assert_stays(&studio.playback.phones, 1.5 * LEVEL);
+}
+
+#[test]
+fn a_device_is_kept_from_clipping_by_what_has_no_limiter_and_by_more_than_full_scale() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let mut can_clip = |from: &str, volumes: [f32; 2]| {
+        let windows = [(SPEAKERS, volumes[0]), ("phones", volumes[1])];
+        studio.set_devices(vec![device(0, &windows)]);
+        let edges = [(from, SPEAKERS), (from, "phones")];
+        studio.change(&[&deck], &with_a_cue(&edges));
+        let mut heard = SILENCE;
+        studio.playback.current.mix_for(0, &mut heard)
+    };
+
+    for from in ["host:master", "host:monitor"] {
+        assert!(!can_clip(from, [0.5, 0.5]), "{from}");
+        assert!(can_clip(from, [0.5, 0.6]), "{from}");
+    }
+    for from in ["bus:cue", "a"] {
+        assert!(can_clip(from, [0.1, 0.1]), "{from}");
+    }
+}
+
+#[test]
+fn what_goes_into_a_local_output_and_out_of_it_fades_and_the_stream_changes_no_bit() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let mut on = deck_routing(["a"]);
+    on.edges.push(edge("host:monitor", SPEAKERS));
+    let mut off = deck_routing(["a"]);
+    off.manual_ports
+        .push(Endpoint::new(SPEAKERS.parse().unwrap(), IN));
+    studio.change(&[&deck], &on);
+
+    studio.change(&[&deck], &off);
+    assert_ramps(&studio.playback.outputs, LEVEL, 0.0);
+    assert_stays(&studio.playback.stream, LEVEL);
+    assert_eq!(studio.playback.graphs, 0);
+
+    studio.change(&[&deck], &on);
+    assert_ramps(&studio.playback.outputs, 0.0, LEVEL);
+    assert_stays(&studio.playback.stream, LEVEL);
+}
+
+/// The deck `a` on the monitor, which goes to the Local Output through this node with the id `x`.
+fn monitor_through(node: UtilityNode) -> Routing {
+    let mut routing = deck_routing(["a"]);
+    routing.nodes = vec![node];
+    routing.edges.push(edge("host:monitor", "node:x"));
+    routing.edges.push(edge("node:x", SPEAKERS));
+    routing
+}
+
+#[test]
+fn a_volume_that_changes_while_a_node_leaves_never_brings_that_back() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
+
+    // It becomes another kind of node, so the one that leaves has the id of the one that comes.
+    let next = monitor_through(ducker("x"));
+    studio.change_while(&[&deck], &next, |wiring, playback| {
+        let quieter = vec![device(0, &[(SPEAKERS, 0.5)])];
+        wiring.set_devices(quieter, |graph| playback.take(graph));
+        playback.play();
+    });
+
+    assert!(steepest(&studio.playback.outputs) < 0.001, "a click");
+    assert_stays(&studio.playback.stream, LEVEL);
+    studio.listen();
+    assert_stays(&studio.playback.outputs, 0.5 * LEVEL);
+}
+
+#[test]
+fn what_leaves_is_there_until_the_newest_graph_has_faded_it_out() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &with_a_cue(&[("a", SPEAKERS)]));
+    let (wiring, playback) = (&mut studio.wiring, &mut studio.playback);
+    let players = [deck.player.clone()];
+    let routing = deck_routing(["a"]);
+
+    let change = wiring.change(&players, &routing, || 0, |graph| playback.take(graph));
+    let change = change.expect("the bus leaves");
+    // As for an encoder that starts.
+    let newest = wiring.graph();
+
+    assert!(!wiring.finish(&change, || 0, |_| panic!("it is too early")));
+    playback.take(newest);
+    assert!(wiring.finish(&change, || 0, |graph| playback.take(graph)));
+}
+
+#[test]
+fn a_node_before_a_local_output_comes_and_goes_without_a_change_in_loudness() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &deck_routing(["a"]));
+
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
+    assert_stays(&studio.playback.outputs, LEVEL);
+    studio.change(&[&deck], &deck_routing(["a"]));
+    assert_stays(&studio.playback.outputs, LEVEL);
+
+    // One that becomes another kind of node leaves first.
+    studio.change(&[&deck], &monitor_through(gain("x", Some(0.0))));
+    studio.change(&[&deck], &monitor_through(ducker("x")));
+    assert!(steepest(&studio.playback.outputs) < 0.001, "a click");
+    assert_eq!(
+        studio.playback.outputs.last(),
+        Some(&[[LEVEL; BLOCK_FRAMES]; 2])
+    );
+    assert_stays(&studio.playback.stream, LEVEL);
+}
+
+#[test]
+fn a_device_that_two_layouts_share_plays_on_without_a_gap() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let next = ["next", "later"].map(|window| (window, LOCAL_OUTPUT_MODULE_ID));
+    let next = default_routing(next.into_iter().chain([("a", DECK_MODULE_ID)]));
+    studio.change(&[&deck], &deck_routing(["a"]));
+
+    // The Local Outputs of the next layout don't have a device yet.
+    studio.change(&[&deck], &next);
+    assert_eq!(studio.playback.graphs, 0);
+    let bits = samples(&studio.playback.outputs, 0);
+    assert!(bits.iter().all(|sample| *sample == LEVEL));
+
+    studio.set_devices(vec![device(0, &[("next", 1.0)])]);
+    assert_eq!(studio.playback.graphs, 0);
+    let bits = samples(&studio.playback.outputs, 0);
+    assert!(bits.iter().all(|sample| *sample == LEVEL));
+
+    studio.set_devices(vec![device(0, &[("next", 0.25), ("later", 0.25)])]);
+    assert_eq!(studio.playback.graphs, 0);
+    assert_ramps(&studio.playback.outputs, LEVEL, 0.5 * LEVEL);
+
+    // The other device starts, and the first one is closed.
+    studio.set_devices(vec![device(1, &[("later", 1.0)])]);
+    assert_eq!(studio.playback.graphs, 1);
+    assert_stays(&studio.playback.outputs, 0.0);
+    assert_ramps(&studio.playback.phones, 0.0, LEVEL);
+}
+
+#[test]
+fn a_device_that_plays_on_after_a_switch_never_plays_what_its_old_layout_did_not() {
+    let mut studio = Studio::new();
+    let decks = [studio.playing_deck("a"), studio.playing_deck("b")];
+    let decks = [&decks[0], &decks[1]];
+    let next = [("a", DECK_MODULE_ID), ("next", LOCAL_OUTPUT_MODULE_ID)];
+    studio.change(&decks, &with_a_cue(&[("bus:cue", SPEAKERS)]));
+
+    // The bus of the old layout is gone, and nothing takes its place on the device.
+    studio.change(&decks[..1], &default_routing(next));
+    studio.listen();
+    assert_stays(&studio.playback.outputs, 0.0);
+
+    studio.set_devices(vec![device(0, &[("next", 1.0)])]);
+    assert_ramps(&studio.playback.outputs, 0.0, LEVEL);
 }

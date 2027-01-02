@@ -262,7 +262,11 @@ pub(crate) mod tests {
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
+    #[cfg(debug_assertions)]
+    use streamline_core::layouts::WindowPlace;
     use streamline_core::routing;
+    #[cfg(debug_assertions)]
+    use streamline_core::routing::{Endpoint, IN, NodeId};
     use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -277,6 +281,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::deck;
+    #[cfg(debug_assertions)]
+    use crate::deck::tests::fixture;
     use crate::decks::tests::Rig;
     use crate::page_watch::OpeningWindows;
     use crate::ui_messages::{self, MESSAGE_FILES};
@@ -627,6 +633,60 @@ pub(crate) mod tests {
         assert_eq!(are_there(), [false, false]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         assert_eq!(are_there(), [false, true]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_song_sounds_on_the_device_of_a_local_output_unless_nothing_goes_to_it() {
+        let devices = TestDevices::new(&["speakers"]);
+        let (rig, host) = (Rig::on(&devices), host());
+        rig.save(&[("deck-a", "A")]).unwrap();
+        let place = WindowPlace {
+            x: 0.0,
+            y: 0.0,
+            width: 480.0,
+            height: 168.0,
+        };
+        let window = rig
+            .layouts
+            .add_instance(LOCAL_OUTPUT_MODULE_ID, place, "Main");
+        let connected = rig.layouts.active().unwrap();
+        let mut unplugged = connected.clone();
+        let input = Endpoint::new(NodeId::Module(window.id), IN);
+        unplugged.routing.edges.retain(|edge| edge.to != input);
+        unplugged.routing.manual_ports.push(input);
+        rig.layouts.save(unplugged).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let modules = lifecycle(&host.store, folder.path());
+        follow_layout(&modules, &rig.layouts);
+        let switches = ModuleSwitches::new(
+            modules,
+            Some(Arc::clone(&rig.decks)),
+            Arc::clone(&host.encoders),
+            Some(Arc::clone(&rig.engine)),
+            Arc::clone(&host.on_air),
+            Arc::new(Dialogs::new(Arc::clone(&host.store))),
+            rig.layouts.clone(),
+        );
+        let deadline = Instant::now() + WAIT;
+        while rig.engine.outputs().windows_and_devices().1.is_empty() {
+            assert!(Instant::now() < deadline, "the device doesn't open");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        rig.drop_file("deck-a", &fixture("wav.wav"), true).unwrap();
+        rig.wait_for("deck-a", "the song", |state| {
+            state["position"].as_f64() > Some(0.2)
+        });
+        assert_eq!(devices.loudest("speakers"), 0.0);
+
+        rig.layouts.save(connected).unwrap();
+        rig.decks.follow();
+        switches.follow_outputs();
+        while devices.loudest("speakers") == 0.0 {
+            assert!(Instant::now() < deadline, "the song isn't on the device");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// As a sound server that crashed halfway. The user has to be able to go on, and to leave it.

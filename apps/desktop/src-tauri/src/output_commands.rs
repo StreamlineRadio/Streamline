@@ -38,6 +38,7 @@ pub async fn output_set_volume(
     volume: f64,
 ) -> Result<(), OutputError> {
     let audio_engine = engine(&audio_engine)?;
+    // It waits for nothing. On blocking threads the steps of a slider could overtake each other.
     audio_engine
         .outputs()
         .set_volume(&window_id, volume, |volume| {
@@ -60,8 +61,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     #[cfg(debug_assertions)]
     use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
     #[cfg(debug_assertions)]
     use std::thread;
     use std::time::Duration;
@@ -83,7 +86,7 @@ mod tests {
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
-    use tauri::{WebviewWindow, WebviewWindowBuilder};
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
@@ -244,6 +247,20 @@ mod tests {
         assert_eq!(app.state(first)["volume"], 1.0);
         assert_eq!(app.state(second)["volume"], 0.5);
         assert_eq!(app.kept(), [(None, 1.0), (None, 0.5)]);
+    }
+
+    /// The window doesn't wait for the answer before it sends the next step.
+    #[test]
+    fn a_volume_is_set_before_the_next_one_can_come() {
+        let app = null_engine_app();
+        let window_id = app.outputs[0].clone();
+        let (audio_engine, layouts) = (app.window.state(), app.window.state());
+
+        let set = pin!(output_set_volume(audio_engine, layouts, window_id, 0.5));
+        let answer = set.poll(&mut Context::from_waker(Waker::noop()));
+
+        assert!(matches!(answer, Poll::Ready(Ok(()))));
+        assert_eq!(app.kept(), [(None, 0.5), (None, 1.0)]);
     }
 
     #[test]

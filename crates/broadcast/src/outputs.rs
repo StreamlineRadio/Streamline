@@ -1,9 +1,10 @@
-//! The Local Outputs. Every Local Output window plays the monitor on a device of its own choice, at a
-//! volume of its own.
+//! The Local Outputs. Every Local Output window plays on a device of its own choice, at a volume of its
+//! own. What it plays is what the routing of the layout connects to it (see `wiring`): the monitor,
+//! unless the user chose something else.
 //!
-//! A device is open once. The windows on it share its stream, which plays the monitor at the sum
-//! of their volumes, and it closes when none of them is left. Opening or closing one device leaves the
-//! others and the encoders alone.
+//! A device is open once. The windows on it share its stream, which plays the sum of them, and it
+//! closes when none of them is left. Opening or closing one device leaves the others and the encoders
+//! alone.
 //!
 //! The first window of the layout that the app starts with or switches to plays on the default device
 //! of the audio host until the user picks one, and so does one that the user adds to a layout without
@@ -38,6 +39,7 @@ use streamline_core::toasts::{Toast, Toasts};
 
 use crate::clock::ClockPicker;
 use crate::local_output::{self, LocalOutput, OutputError, OutputToasts};
+use crate::wiring::PlayingDevice;
 
 /// The toast when an output doesn't open on a new host, and the old device keeps playing.
 const REOPEN_FAILED: &str = "audio_host_reopen_failed";
@@ -128,17 +130,24 @@ impl Devices for Backend {
     }
 }
 
+/// The part of the engine that plays on devices.
+pub(crate) struct EngineOutputs {
+    pub(crate) sinks: OutputSinks,
+    /// Plays these windows on these devices, and nothing on any other. It waits for nothing.
+    pub(crate) play: Box<dyn Fn(Vec<PlayingDevice>) + Send + Sync>,
+}
+
 pub struct Outputs {
     backend: Backend,
     devices: Box<dyn Devices>,
+    engine: EngineOutputs,
     store: Arc<Store>,
     toasts: OutputToasts,
-    sinks: OutputSinks,
     /// Held while a choice goes into the settings. The locks go in this order: `keeping`, `desk`,
     /// `clock_picker`. The layouts have a lock too: that goes under `keeping`, and never together with
     /// `desk`, in either order.
     keeping: Mutex<()>,
-    /// Never held while something waits for an audio host.
+    /// Never held while something waits for an audio host or for the engine: runtime workers take it.
     desk: Mutex<Desk>,
     clock_picker: Arc<Mutex<ClockPicker>>,
     lane_ended: Condvar,
@@ -157,6 +166,8 @@ struct Desk {
     windows: Vec<Window>,
     /// The devices that are open. A window plays on each of them, except during a handover.
     streams: Vec<OutputSink>,
+    /// What the engine plays on them.
+    playing: Vec<PlayingDevice>,
     /// Until when the devices of the old layout play on. No other device opens before that.
     handover_until: Option<Instant>,
     /// The devices that stopped and have yet to close.
@@ -259,7 +270,7 @@ impl Outputs {
         backend: Backend,
         devices: Box<dyn Devices>,
         host: AudioHost,
-        sinks: OutputSinks,
+        engine: EngineOutputs,
         clock_picker: ClockPicker,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
@@ -268,9 +279,9 @@ impl Outputs {
         Arc::new(Self {
             backend,
             devices,
+            engine,
             store: Arc::clone(store),
             toasts: OutputToasts::new(toasts),
-            sinks,
             keeping: Mutex::default(),
             desk: Mutex::new(Desk {
                 has_stopped: false,
@@ -279,6 +290,7 @@ impl Outputs {
                 default_window: None,
                 windows: Vec::new(),
                 streams: Vec::new(),
+                playing: Vec::new(),
                 handover_until: None,
                 closing: Vec::new(),
                 lanes_at_work: Vec::new(),
@@ -446,7 +458,7 @@ impl Outputs {
         }
     }
 
-    /// After a change: the clock and the volumes go by what plays where now, a stream closes that no
+    /// After a change: the clock and the engine go by what plays where now, a stream closes that no
     /// window plays on any more, and the audio hosts hear what there is for them to do.
     fn settle(self: &Arc<Self>, desk: &mut Desk) {
         desk.end_handover();
@@ -463,8 +475,8 @@ impl Outputs {
             clock_picker.lose(device_id);
         }
         drop(clock_picker);
-        desk.play_volumes();
         desk.release_unused();
+        self.play(desk);
         for lane in desk.waiting_lanes() {
             let outputs = Arc::clone(self);
             let work_lane = lane.clone();
@@ -481,6 +493,15 @@ impl Outputs {
                 // The next look tries it again.
                 Err(err) => tracing::error!(%err, "nothing asks the audio host for a device"),
             }
+        }
+    }
+
+    /// Has the engine play what is on the devices now, when that is something else than before.
+    fn play(&self, desk: &mut Desk) {
+        let playing = desk.playing_devices();
+        if playing != desk.playing {
+            desk.playing.clone_from(&playing);
+            (self.engine.play)(playing);
         }
     }
 
@@ -597,7 +618,7 @@ impl Outputs {
                 self.play_on_found(desk, index, found);
                 return self.settle(desk);
             }
-            match self.sinks.take(self.backend, Arc::clone(&clock)) {
+            match self.engine.sinks.take(self.backend, Arc::clone(&clock)) {
                 Ok(stream) => stream,
                 Err(err) => {
                     let reason = desk.end_search(index);
@@ -617,8 +638,6 @@ impl Outputs {
                 let clocks = desk.output_clocks(Some((index, &clock)));
                 self.lock_clock_picker()
                     .output_opens(&device_id, &clock, clocks);
-                // The volume can have changed while the device opened.
-                stream.gain().set(desk.windows[index].output.volume());
                 stream.start(prepared);
                 desk.streams.push(stream);
                 self.plays(desk, index, &clock, host_fallback, reason);
@@ -702,10 +721,10 @@ impl Outputs {
             });
         }
         {
-            let mut desk = self.lock();
+            let desk = &mut *self.lock();
             let index = desk.index_of(window_id)?;
             desk.windows[index].output.set_volume(volume as f32);
-            desk.play_volumes();
+            self.play(desk);
         }
         let _keeping = lock(&self.keeping);
         if let Some(volume) = self.of_window(window_id, |window| window.output.volume()) {
@@ -958,19 +977,25 @@ impl Desk {
         }
     }
 
-    /// Every device plays at the sum of the volumes of its windows. The limiter of its sink keeps a sum
-    /// over full scale from clipping.
-    fn play_volumes(&self) {
-        for stream in &self.streams {
+    fn playing_devices(&self) -> Vec<PlayingDevice> {
+        let playing_on = |stream: &OutputSink| {
             let windows = self.windows.iter();
-            let volumes = windows
-                .filter(|window| Arc::ptr_eq(&window.clock, stream.clock()))
-                .map(|window| window.output.volume());
-            // One without a window plays on as it did, during a handover.
-            if let Some(volume) = volumes.reduce(|sum, volume| sum + volume) {
-                stream.gain().set(volume);
+            let windows = windows.filter(|window| Arc::ptr_eq(&window.clock, stream.clock()));
+            let device = PlayingDevice {
+                sink: stream.number(),
+                windows: windows
+                    .map(|window| (window.id.clone(), window.output.volume()))
+                    .collect(),
+            };
+            let mut before = self.playing.iter();
+            let before = before.find(|before| before.sink == device.sink);
+            match before {
+                // One without a window plays on as it did, during a handover.
+                Some(before) if device.windows.is_empty() => before.clone(),
+                _ => device,
             }
-        }
+        };
+        self.streams.iter().map(playing_on).collect()
     }
 
     /// The handover is over once the new layout knows which device is the default, or when the old one
@@ -1439,9 +1464,10 @@ mod tests {
 
         use streamline_audio::engine::{Engine, MAX_OUTPUT_SINKS};
         use streamline_audio::fan_out::FanOut;
-        use streamline_audio::graph::{GraphBuilder, Node};
+        use streamline_audio::graph::{Graph, GraphBuilder, Node};
         use streamline_audio::master::{MasterHandle, add_master_bus};
-        use streamline_audio::tap::{TapReader, tap_ring};
+        use streamline_audio::parameter::ParameterHandle;
+        use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
         use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS};
 
         use super::*;
@@ -1455,7 +1481,8 @@ mod tests {
             store: Arc<Store>,
             tap: TapReader,
             now: Instant,
-            _engine: Engine,
+            /// What the engine is asked to play.
+            playing: Arc<Mutex<Vec<PlayingDevice>>>,
             _fan_out: FanOut,
         }
 
@@ -1467,27 +1494,51 @@ mod tests {
             }
         }
 
-        /// With these devices. The first is the default one, and the first on PipeWire.
-        fn studio(names: &[&'static str]) -> Studio {
-            let devices = TestDevices::new(names);
-            let store = Arc::new(Store::new(1));
+        /// The tone, for the encoders and at the volume of the windows on each of these devices.
+        fn tone_on(devices: &[PlayingDevice], on_air: &TapHandle) -> Graph {
             let mut builder = GraphBuilder::new();
             let bus = add_master_bus(&mut builder, &MasterHandle::default());
             let tone = builder.add(Tone);
             builder.connect(tone, bus.input);
+            builder.tap(bus.output, on_air);
+            for device in devices {
+                let gain = ParameterHandle::new(volume_on(device));
+                builder.send(bus.output, device.sink, &gain, true);
+            }
+            builder.compile(bus.output).unwrap()
+        }
+
+        fn volume_on(device: &PlayingDevice) -> f32 {
+            device.windows.iter().map(|(_, volume)| volume).sum()
+        }
+
+        /// With these devices. The first is the default one, and the first on PipeWire.
+        fn studio(names: &[&'static str]) -> Studio {
+            let devices = TestDevices::new(names);
+            let store = Arc::new(Store::new(1));
             let (on_air, tap) = tap_ring(400);
-            builder.tap(bus.output, &on_air);
-            let graph = builder.compile(bus.output).unwrap();
             let timer = ClockState::new();
             let engine_clock = Backend::Device.clock(Arc::clone(&timer));
             let clock_picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
             let (fan_out, levels) = FanOut::start(|_| {}).unwrap();
+            let graph = tone_on(&[], &on_air);
             let engine = Engine::start_without_output_ring(graph, engine_clock, levels).unwrap();
+            let sinks = engine.output_sinks();
+            let playing: Arc<Mutex<Vec<PlayingDevice>>> = Arc::default();
+            let on_devices = Arc::clone(&playing);
+            let engine = Mutex::new(engine);
+            let play = move |devices: Vec<PlayingDevice>| {
+                lock(&engine).send_graph(tone_on(&devices, &on_air));
+                *lock(&on_devices) = devices;
+            };
             let outputs = Outputs::new(
                 Backend::Device,
                 Box::new(devices.clone()),
                 AudioHost::Auto,
-                engine.output_sinks(),
+                EngineOutputs {
+                    sinks,
+                    play: Box::new(play),
+                },
                 clock_picker,
                 &store,
                 Arc::new(Toasts::new(Arc::clone(&store))),
@@ -1498,7 +1549,7 @@ mod tests {
                 store,
                 tap,
                 now: Instant::now(),
-                _engine: engine,
+                playing,
                 _fan_out: fan_out,
             }
         }
@@ -1586,12 +1637,13 @@ mod tests {
                 names.map(Option::unwrap).collect()
             }
 
-            /// The gain of the only device that is open.
+            /// The sum of the volumes on the only device that is open.
             fn gain(&self) -> f32 {
                 let desk = self.outputs.lock();
-                let streams = &desk.streams;
-                assert_eq!(streams.len(), 1);
-                streams[0].gain().target()
+                let playing = lock(&self.playing);
+                assert_eq!((desk.streams.len(), playing.len()), (1, 1));
+                assert_eq!(playing[0].sink, desk.streams[0].number());
+                volume_on(&playing[0])
             }
 
             fn clock_of(&self, name: &str) -> Arc<ClockState> {

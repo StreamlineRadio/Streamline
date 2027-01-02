@@ -21,10 +21,11 @@ use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::{ClockSource, ClockState};
 use streamline_audio::device_list::list_devices;
 use streamline_audio::engine::Engine;
-use streamline_audio::graph::{GraphBuilder, Node};
+use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::levels::level_ring;
 use streamline_audio::limiter::LOOKAHEAD_FRAMES;
 use streamline_audio::master::{MasterHandle, add_master_bus};
+use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
 use streamline_core::settings::AudioHost;
@@ -63,6 +64,12 @@ fn chosen_host() -> AudioHost {
         .map_or(AudioHost::Auto, |host| host.parse().unwrap())
 }
 
+/// The device gets the output node: a new engine hands out the sink with number 0 first.
+fn play_on_the_first_sink(mut builder: GraphBuilder, output_node: NodeId) -> Graph {
+    builder.send(output_node, 0, &ParameterHandle::new(1.0), true);
+    builder.compile(output_node).unwrap()
+}
+
 struct Setup {
     engine: Engine,
     clock: Arc<ClockState>,
@@ -77,7 +84,7 @@ fn start_engine() -> Setup {
     let (writer, encoder_side) = block_ring(64);
     let (levels, _levels_reader) = level_ring(8);
     let engine = Engine::start(
-        builder.compile(output_node).unwrap(),
+        play_on_the_first_sink(builder, output_node),
         Backend::Device.clock(clock.clone()),
         writer,
         levels,
@@ -372,7 +379,7 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
     let (writer, _encoder_side) = block_ring(64);
     let (levels, _levels_reader) = level_ring(8);
     let engine = Engine::start(
-        builder.compile(bus.output).unwrap(),
+        play_on_the_first_sink(builder, bus.output),
         Backend::Device.clock(clock.clone()),
         writer,
         levels,

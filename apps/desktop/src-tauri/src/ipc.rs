@@ -3,7 +3,9 @@ use std::sync::Arc;
 use streamline_core::dialogs::{DialogId, Dialogs, OpenDialog};
 use streamline_core::health::HealthFrame;
 use streamline_core::toasts::{OpenToast, ToastId, Toasts};
-use streamline_plugin_host::{ListedModule, ModuleMessages, ModuleState, SettingsForm};
+use streamline_plugin_host::{
+    ListedAction, ListedModule, ModuleMessages, ModuleState, SettingsForm,
+};
 use tauri::{Manager, Runtime, Webview};
 use tauri_specta::{Builder, collect_commands};
 
@@ -153,6 +155,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<ModuleState>()
         .typ::<ListedModule>()
         .typ::<SettingsForm>()
+        .typ::<ListedAction>()
         .typ::<OpenInstall>()
 }
 

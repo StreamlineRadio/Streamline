@@ -131,9 +131,22 @@ impl From<CallError> for CommandError {
 /// A command that a module has.
 pub(crate) struct Command {
     /// The names that wasmtime knows it by.
-    export: String,
-    function: String,
-    signature: Signature,
+    pub(crate) export: String,
+    pub(crate) function: String,
+    pub(crate) signature: Signature,
+}
+
+impl Command {
+    /// What the one that sent the command gets, in JSON.
+    pub(crate) fn result(&self, answer: Option<Val>) -> Result<Value, CommandError> {
+        match checked(answer, &self.signature)? {
+            Val::Result(Ok(result)) => {
+                Ok(result.map_or(Value::Null, |result| payload::to_json(&result)))
+            }
+            Val::Result(Err(error)) => Err(CommandError::from_call_error(error.as_deref())),
+            _ => Err(CommandError::Unsupported),
+        }
+    }
 }
 
 /// Those of a module, by the names of the interface and the command.
@@ -213,16 +226,9 @@ impl Modules {
             }
         });
         async move {
-            let (answer, command) = match sent? {
-                Sent::Module(answer, command) => (answer, command),
-                Sent::App(answer) => return answer.await,
-            };
-            match checked(answer.await?, &command.signature)? {
-                Val::Result(Ok(result)) => {
-                    Ok(result.map_or(Value::Null, |result| payload::to_json(&result)))
-                }
-                Val::Result(Err(error)) => Err(CommandError::from_call_error(error.as_deref())),
-                _ => Err(CommandError::Unsupported),
+            match sent? {
+                Sent::Module(answer, command) => command.result(answer.await?),
+                Sent::App(answer) => answer.await,
             }
         }
     }

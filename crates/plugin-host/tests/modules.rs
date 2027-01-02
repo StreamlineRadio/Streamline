@@ -1397,6 +1397,41 @@ fn a_result_of_another_type_doesnt_reach_the_module_that_waits_for_it() {
     assert_eq!(host.pass("a", &["even"], ""), Ok(json!("")));
 }
 
+/// The app knows the names of its own commands before, and what they take only now.
+#[test]
+fn a_module_without_the_command_of_an_action_doesnt_load() {
+    let host = Host::new();
+    let with_action = |command: &str| {
+        manifest(&[])
+            + &format!(
+                "[[actions]]\nid = \"go\"\nlabel = \"Go\"\ninterface = \"{RELAY}\"\n\
+                 command = \"{command}\"\n"
+            )
+    };
+    assert!(
+        host.load(PEER_WASM.to_vec(), &with_action("newest"))
+            .is_ok()
+    );
+
+    for (wasm, command, reason) in [
+        (
+            older_peer(),
+            "newest",
+            "the action go: test:relay@1 has no command `newest`",
+        ),
+        (
+            PEER_WASM.to_vec(),
+            "pass",
+            "the action go: `pass` of test:relay@1 needs arguments, and a key gives none",
+        ),
+    ] {
+        let Err(LoadError::NotImplemented(problem)) = host.load(wasm, &with_action(command)) else {
+            panic!("it loads, but {reason}");
+        };
+        assert_eq!(problem, reason);
+    }
+}
+
 #[test]
 fn a_module_without_the_commands_that_it_says_it_has_doesnt_load() {
     let host = Host::new();

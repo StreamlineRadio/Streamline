@@ -6,11 +6,13 @@
 //! The built-in modules have no package yet: the shell has their windows and the app their logic.
 //! They have the same switches as the others, and the app does what turning one off takes.
 //!
-//! Nothing here waits for a module. A stop takes the instance away, whatever it is doing.
+//! Nothing here waits for a module. A stop takes the instance away, whatever it is doing. Only one that
+//! has the key of an action down gets a moment for the release.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ use crate::allowance::Allowance;
 use crate::compiler::{Attempt, Line, Place};
 use crate::description::broken_interfaces;
 use crate::folders::{DeleteError, OwnFolderError};
+use crate::hotkeys::ListedAction;
 use crate::logic::InstanceKey;
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
@@ -44,19 +47,21 @@ use crate::settings_form::SettingsForm;
 use crate::switches::{self, Switch};
 use crate::window_names::{self, NameError, NewWindowName, WindowNames};
 use crate::{
-    Bundled, CallError, CompileCache, CompileProgram, Crash, Description, Folders, InstanceState,
-    Limits, LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles, UnpackCache,
-    folders, module_texts,
+    Bundled, CallError, CommandError, CompileCache, CompileProgram, Crash, Description, Folders,
+    InstanceState, Limits, LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles,
+    UnpackCache, folders, module_texts,
 };
 
 /// Has a [`ModuleState`] for every module window, and for every headless module under its id.
 pub const MODULE_INTERFACE: &str = "streamline:module@1";
-/// Has the [`ListedModule`] of every module there is, by module id, in one field, and in another the
-/// [`SettingsForm`] of every plugin that is loaded and has something to set.
+/// Has three fields with something of each module, by module id: the [`ListedModule`] of every module
+/// there is, the [`SettingsForm`] of every plugin that is loaded and has something to set, and each
+/// [`ListedAction`] of every module that is on.
 pub const MODULES_INTERFACE: &str = "streamline:modules@1";
 pub const MODULES_INSTANCE: &str = "host";
 const MODULES_FIELD: &str = "modules";
 const SETTINGS_FIELD: &str = "settings";
+const ACTIONS_FIELD: &str = "actions";
 
 /// How long a module may take before its window says that it stopped, and has the button.
 #[derive(Clone, Copy)]
@@ -313,6 +318,9 @@ pub struct ModuleLifecycle {
     changes: watch::Sender<()>,
 }
 
+/// What came of a press.
+pub type ActionAnswer = Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send>>;
+
 #[derive(Default)]
 struct State {
     /// That of the app.
@@ -353,6 +361,7 @@ struct State {
     published: HashMap<String, ModuleState>,
     published_list: Value,
     published_forms: Value,
+    published_actions: Value,
     next_run: u32,
     is_quitting: bool,
 }
@@ -385,6 +394,7 @@ struct Loaded {
     is_singleton: bool,
     settings: ModuleSettings,
     form: Option<SettingsForm>,
+    actions: Vec<ListedAction>,
 }
 
 struct Instance {
@@ -582,7 +592,8 @@ impl ModuleLifecycle {
             MODULES_INTERFACE,
             InterfaceSchema::new()
                 .field(MODULES_FIELD, FieldType::Json)
-                .field(SETTINGS_FIELD, FieldType::Json),
+                .field(SETTINGS_FIELD, FieldType::Json)
+                .field(ACTIONS_FIELD, FieldType::Json),
         );
         let lifecycle = Arc::new(ModuleLifecycle {
             reader: PackageReader::new(
@@ -757,9 +768,10 @@ impl ModuleLifecycle {
         keeps_data: bool,
     ) -> Result<(), RemoveError> {
         let _switching = lock(&self.switching);
-        // It stops first, so it stores nothing after this.
+        // It stops first and at once, so it stores nothing after this.
         let removed = {
             let mut state = self.lock();
+            self.parts.modules.stop_all_of(module_id);
             let removed = self.take_out(&mut state, module_id);
             self.update(&mut state);
             removed.ok_or(RemoveError::NotInstalled)?
@@ -989,7 +1001,7 @@ impl ModuleLifecycle {
             if instance.status == InstanceStatus::Running {
                 tracing::warn!(instance_id, ?reason, "the page of a module is closed");
                 instance.status = InstanceStatus::Stopped(reason);
-                self.parts.modules.stop(&instance_id);
+                self.stop_instance(&instance_id);
             }
         }
         self.publish(&mut state);
@@ -1246,7 +1258,7 @@ impl ModuleLifecycle {
         state.instances.retain(|instance_id, instance| {
             let is_of_another = instance.module_id != module_id;
             if !is_of_another {
-                self.parts.modules.stop(instance_id);
+                self.stop_instance(instance_id);
             }
             is_of_another
         });
@@ -1348,6 +1360,47 @@ impl ModuleLifecycle {
             && !self.is_built_in(module_id)
     }
 
+    /// Does an action of an instance, as the user has it in the store: a window, or the module itself
+    /// when it has one instance for all. The module has the command in its queue when this returns, also
+    /// when nobody waits for the answer.
+    ///
+    /// An action that goes on while the key is held needs a [`release`](Self::release) later. Until then
+    /// another press does nothing. An instance that has to stop before that gets its release then, unless
+    /// its plugin is removed. [`CommandError::Unavailable`] is for a module that doesn't run, and
+    /// [`CommandError::Unsupported`] for one without the action.
+    pub fn press(&self, instance_id: &str, action_id: &str) -> ActionAnswer {
+        let modules = &self.parts.modules;
+        let Some(module_id) = self.built_in_of(instance_id) else {
+            return Box::pin(modules.press(instance_id, action_id));
+        };
+        let mut actions = self.parts.built_ins.actions(&module_id).iter();
+        let pressed = if !self.lock().switch(&module_id).enabled {
+            Err(CommandError::Unavailable)
+        } else if let Some(action) = actions.find(|action| action.id == action_id) {
+            modules.press_in_the_app(&module_id, instance_id, action)
+        } else {
+            Err(CommandError::Unsupported)
+        };
+        Box::pin(async move {
+            match pressed? {
+                Some(answer) => answer.await.map(drop),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Ends the action of a key that is held. It does nothing for one that isn't.
+    pub fn release(&self, instance_id: &str, action_id: &str) {
+        self.parts.modules.release(instance_id, action_id);
+    }
+
+    /// The built-in module of a window.
+    fn built_in_of(&self, window_id: &str) -> Option<String> {
+        let state = self.lock();
+        let module_id = &state.window(window_id)?.module_id;
+        self.is_built_in(module_id).then(|| module_id.clone())
+    }
+
     fn is_built_in(&self, module_id: &str) -> bool {
         module_id
             .parse()
@@ -1364,6 +1417,7 @@ impl ModuleLifecycle {
         self.update_instances(state);
         self.publish(state);
         self.publish_forms(state);
+        self.publish_actions(state);
     }
 
     fn update_loads(self: &Arc<Self>, state: &mut State) {
@@ -1507,7 +1561,7 @@ impl ModuleLifecycle {
                 _ => wanted.contains_key(instance_id),
             };
             if !stays {
-                self.parts.modules.stop(instance_id);
+                self.stop_instance(instance_id);
             }
             stays
         });
@@ -1546,6 +1600,12 @@ impl ModuleLifecycle {
                 },
             );
         }
+    }
+
+    /// Takes an instance away that could go on. A key that it has down goes up first.
+    fn stop_instance(&self, instance_id: &str) {
+        let LifecycleParts { modules, tasks, .. } = &self.parts;
+        modules.stop_after_releases(tasks, instance_id);
     }
 
     async fn load(
@@ -1641,6 +1701,7 @@ impl ModuleLifecycle {
             is_singleton: manifest.singleton,
             settings: ModuleSettings::new(&manifest),
             form: SettingsForm::new(&manifest),
+            actions: manifest.actions.iter().map(ListedAction::new).collect(),
         })
     }
 
@@ -1953,6 +2014,35 @@ impl ModuleLifecycle {
         }
     }
 
+    /// Of the modules that are on, because the others do nothing with a key.
+    fn publish_actions(&self, state: &mut State) {
+        let of_plugins = state.loads.iter().filter_map(|(module_id, load)| {
+            let Load::Ready(loaded) = load else {
+                return None;
+            };
+            Some((module_id.clone(), loaded.actions.clone()))
+        });
+        let built_ins = self.parts.built_ins.ids().iter().map(ModuleId::as_str);
+        let of_built_ins = built_ins
+            .filter(|module_id| state.switch(module_id).enabled)
+            .map(|module_id| {
+                let actions = self.parts.built_ins.actions(module_id).iter();
+                (
+                    module_id.to_owned(),
+                    actions.map(ListedAction::new).collect(),
+                )
+            });
+        let actions = of_plugins
+            .chain(of_built_ins)
+            .filter(|(_, actions)| !actions.is_empty())
+            .map(|(module_id, actions)| (module_id, json!(actions)));
+        let actions = Value::Object(actions.collect());
+        if state.published_actions != actions {
+            self.publish_modules(ACTIONS_FIELD, actions.clone());
+            state.published_actions = actions;
+        }
+    }
+
     fn publish_modules(&self, field: &str, by_module: Value) {
         let changes = Map::from_iter([(field.to_owned(), by_module)]);
         self.parts
@@ -2039,6 +2129,17 @@ mod tests {
     const RELAY: &str = "test:relay@1";
     const JINGLES: &str = "com.alice.jingles";
     const DECK: &str = "streamline.deck";
+    /// The Deck can go on for as long as the user holds its key.
+    const BUILT_INS: &str = r#"
+modules = ["streamline.deck"]
+
+[[actions."streamline.deck"]]
+id = "preview"
+label = { en = "Preview", nl = "Voorbeluisteren" }
+interface = "streamline:deck@1"
+command = "play"
+releaseCommand = "pause"
+"#;
     /// Nothing in a test takes this long, unless it hangs.
     const WAIT: Duration = Duration::from_secs(20);
     /// Less than anything here waits for a module, and enough for a busy computer.
@@ -2104,7 +2205,7 @@ mod tests {
                 store: Arc::clone(&store),
                 modules: Arc::clone(&modules),
                 uis: Arc::clone(&uis),
-                built_ins: Bundled::parse(r#"modules = ["streamline.deck"]"#).unwrap(),
+                built_ins: Bundled::parse(BUILT_INS).unwrap(),
                 unpack_cache: Arc::new(UnpackCache::new(folder.path().join("cache"))),
                 compile_program: test_hooks::compile_program().with_limits(compile_limits()),
                 compile_cache: Arc::new(CompileCache::new(folder.path().join("compiled"))),
@@ -2334,6 +2435,17 @@ mod tests {
                 .expect("it hangs")
         }
 
+        fn press(&self, instance_id: &str, action: &str) -> Result<(), CommandError> {
+            let answer = self.lifecycle.press(instance_id, action);
+            self.tasks
+                .block_on(async { timeout(WAIT, answer).await })
+                .expect("it hangs")
+        }
+
+        fn release(&self, instance_id: &str, action: &str) {
+            self.lifecycle.release(instance_id, action);
+        }
+
         fn listed(&self) -> Value {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[MODULES_FIELD].clone()
         }
@@ -2353,6 +2465,10 @@ mod tests {
 
         fn forms(&self) -> Value {
             self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[SETTINGS_FIELD].clone()
+        }
+
+        fn actions(&self) -> Value {
+            self.entry(MODULES_INSTANCE, MODULES_INTERFACE).unwrap()[ACTIONS_FIELD].clone()
         }
 
         fn until_loaded(&self, module_id: &str) {
@@ -3768,5 +3884,387 @@ defaultSize = { width = 480, height = 320 }
 
         rig.until("a", stopped("crashed"));
         rig.assert_that_it_stays("a", stopped("crashed"));
+    }
+
+    /// `hold` counts when its key goes down and when it goes up. `wait` counts when its key goes up, and
+    /// `gate` is at the gate then.
+    fn jingles_with_keys(rig: &Rig) -> InstalledPackage {
+        let actions = [
+            ("count", "command = \"count\""),
+            ("gate", "command = \"count\"\nreleaseCommand = \"wait\""),
+            ("hold", "command = \"count\"\nreleaseCommand = \"count\""),
+            ("wait", "command = \"wait\"\nreleaseCommand = \"count\""),
+            ("trap", "command = \"trap\""),
+        ];
+        let actions = actions.map(|(id, commands)| {
+            format!(
+                "[[actions]]\nid = \"{id}\"\nlabel = {{ en = \"{id}\", nl = \"toets\" }}\n\
+                 interface = \"{NOTES}\"\n{commands}\n"
+            )
+        });
+        rig.package(&window_manifest(&actions.concat()), PEER_WASM)
+    }
+
+    fn run_jingles_with_keys(window_ids: &[&str]) -> Rig {
+        let rig = Rig::new();
+        rig.lifecycle.installed([jingles_with_keys(&rig)]);
+        let windows: Vec<_> = window_ids.iter().map(|id| (*id, JINGLES)).collect();
+        rig.follow(&windows);
+        for window_id in window_ids {
+            rig.until(window_id, RUNNING);
+        }
+        rig
+    }
+
+    /// Of the calls before this one.
+    fn counted(rig: &Rig, instance_id: &str) -> u64 {
+        rig.tell(instance_id, "count").unwrap().as_u64().unwrap() - 1
+    }
+
+    #[test]
+    fn a_key_gives_one_instance_the_command_of_an_action() {
+        let rig = run_jingles_with_keys(&["a", "b"]);
+
+        rig.press("a", "count").unwrap();
+        rig.release("a", "count");
+        rig.press("a", "count").unwrap();
+
+        assert_eq!(counted(&rig, "a"), 2);
+        assert_eq!(counted(&rig, "b"), 0);
+    }
+
+    #[test]
+    fn a_hold_action_gets_its_press_once_and_then_its_release_once() {
+        let rig = run_jingles_with_keys(&["a"]);
+
+        rig.release("a", "hold");
+        assert_eq!(counted(&rig, "a"), 0, "the key was not down");
+
+        // The one of the line above counts too.
+        rig.press("a", "hold").unwrap();
+        rig.press("a", "hold").unwrap();
+        assert_eq!(counted(&rig, "a"), 1 + 1, "the key was down already");
+        rig.release("a", "hold");
+        rig.release("a", "hold");
+        assert_eq!(counted(&rig, "a"), 1 + 2 + 1, "the key was up already");
+
+        rig.press("a", "hold").unwrap();
+        rig.release("a", "hold");
+        assert_eq!(counted(&rig, "a"), 1 + 2 + 1 + 3);
+    }
+
+    #[test]
+    fn a_release_comes_after_its_press_also_when_the_queue_is_full_by_then() {
+        let rig = run_jingles_with_keys(&["a"]);
+        let press = rig.lifecycle.press("a", "wait");
+        rig.until_at_gate();
+        let send = || rig.modules.send("a", "a", NOTES, "count", &Value::Null);
+        let calls: Vec<_> = (0..100).map(|_| send()).collect();
+
+        assert_eq!(rig.press("a", "count"), Err(CommandError::Busy));
+        assert_eq!(rig.press("a", "hold"), Err(CommandError::Busy));
+        rig.release("a", "hold");
+        rig.release("a", "wait");
+        rig.gate.add_permits(1);
+
+        rig.tasks.block_on(press).unwrap();
+        let answers = calls.into_iter().map(|call| rig.tasks.block_on(call));
+        let done = answers.filter(Result::is_ok).count() as u64;
+        assert!(done < 100, "the queue was not full");
+        assert_eq!(counted(&rig, "a"), done + 1, "the release of `wait`");
+    }
+
+    /// Or its module would never hear that the key went up.
+    #[test]
+    fn a_hold_action_needs_room_for_its_release_too() {
+        let rig = run_jingles_with_keys(&["a"]);
+        let _stuck = rig.modules.send("a", "a", NOTES, "wait", &Value::Null);
+        rig.until_at_gate();
+        let _calls: Vec<_> = (1..crate::QUEUE_CAPACITY)
+            .map(|_| rig.modules.send("a", "a", NOTES, "count", &Value::Null))
+            .collect();
+
+        assert_eq!(rig.press("a", "hold"), Err(CommandError::Busy));
+        let last = rig.lifecycle.press("a", "count");
+
+        rig.gate.add_permits(1);
+        assert_eq!(rig.tasks.block_on(last), Ok(()));
+    }
+
+    #[test]
+    fn a_key_that_has_no_module_to_go_to_gets_an_answer() {
+        let rig = run_jingles_with_keys(&["a", "b"]);
+
+        assert_eq!(rig.press("gone", "count"), Err(CommandError::Unavailable));
+        assert_eq!(rig.press("a", "sing"), Err(CommandError::Unsupported));
+        assert_eq!(rig.press("a", "trap"), Err(CommandError::Unavailable));
+        assert_eq!(rig.press("a", "count"), Err(CommandError::Unavailable));
+        assert_eq!(rig.press("b", "count"), Ok(()));
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.press("b", "count"), Err(CommandError::Unavailable));
+        rig.release("b", "count");
+    }
+
+    #[test]
+    fn a_module_that_hangs_does_not_hold_up_the_keys_of_another_one() {
+        let rig = run_jingles_with_keys(&["a", "b"]);
+        let _stuck = rig.lifecycle.press("a", "wait");
+        rig.until_at_gate();
+
+        let before = Instant::now();
+        rig.press("b", "hold").unwrap();
+        rig.release("a", "wait");
+        rig.release("b", "hold");
+        assert_eq!(counted(&rig, "b"), 2);
+
+        assert!(before.elapsed() < SOON, "{:?}", before.elapsed());
+    }
+
+    type End = fn(&Rig);
+
+    /// What ends an instance that could go on, with the same window after it.
+    const ENDS: [(&str, End); 4] = [
+        ("its window is closed", |rig| {
+            rig.follow(&[]);
+            rig.follow(&[("a", JINGLES)]);
+        }),
+        ("it is turned off", |rig| {
+            rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+            rig.lifecycle.set_enabled(JINGLES, true).unwrap();
+        }),
+        ("its page hangs", |rig| {
+            rig.lifecycle.stop(&["a".to_owned()], StopReason::Hung);
+            rig.lifecycle.load_again("a");
+        }),
+        ("it is updated", |rig| {
+            let package = jingles_with_keys(rig);
+            rig.lifecycle.installed([InstalledPackage {
+                version: "1.1.0".to_owned(),
+                ..package
+            }]);
+        }),
+    ];
+
+    #[test]
+    fn an_instance_that_has_to_stop_gets_the_release_of_its_key_first() {
+        for (how, end) in ENDS {
+            let rig = run_jingles_with_keys(&["a"]);
+            rig.press("a", "gate").unwrap();
+            assert_eq!(rig.at_gate.available_permits(), 0);
+
+            end(&rig);
+
+            rig.until_at_gate();
+            rig.until("a", RUNNING);
+            assert_eq!(counted(&rig, "a"), 0, "{how}: this is the next one");
+        }
+    }
+
+    /// It has a moment for the release, and no other key gets to it then.
+    #[test]
+    fn an_instance_that_does_not_do_its_release_is_stopped_too() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "gate").unwrap();
+
+        let before = Instant::now();
+        rig.lifecycle.stop(&["a".to_owned()], StopReason::Hung);
+        rig.follow(&[]);
+        assert!(before.elapsed() < SOON, "{:?}", before.elapsed());
+
+        rig.until_at_gate();
+        assert_eq!(rig.press("a", "count"), Err(CommandError::Unavailable));
+        while rig.entry("a", NOTES).is_some() {
+            assert!(before.elapsed() < WAIT, "it goes on");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(before.elapsed() >= crate::hotkeys::LAST_RELEASE);
+        assert_eq!(rig.tell("a", "count"), Err(CommandError::Unavailable));
+    }
+
+    #[test]
+    fn an_instance_that_did_its_release_is_stopped_right_after_it() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "gate").unwrap();
+        rig.follow(&[]);
+        rig.until_at_gate();
+
+        let before = Instant::now();
+        rig.gate.add_permits(1);
+        while rig.entry("a", NOTES).is_some() {
+            assert!(before.elapsed() < WAIT, "it goes on");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(before.elapsed() < SOON, "{:?}", before.elapsed());
+    }
+
+    /// Or it could store something after everything of it is deleted.
+    #[test]
+    fn a_plugin_that_is_removed_stops_at_once() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "gate").unwrap();
+
+        rig.lifecycle.remove(JINGLES, false).unwrap();
+
+        assert_eq!(rig.entry("a", NOTES), None);
+        assert_eq!(rig.at_gate.available_permits(), 0);
+    }
+
+    /// The next one never had the press, so it may not get the release.
+    #[test]
+    fn a_key_that_is_held_goes_with_the_instance() {
+        let crash: End = |rig| {
+            rig.press("a", "trap").unwrap_err();
+            rig.until("a", stopped("crashed"));
+            rig.lifecycle.load_again("a");
+        };
+        for (how, end) in ENDS.into_iter().chain([("it crashes", crash)]) {
+            let rig = run_jingles_with_keys(&["a"]);
+            rig.press("a", "hold").unwrap();
+
+            end(&rig);
+            rig.until("a", RUNNING);
+            rig.release("a", "hold");
+
+            assert_eq!(counted(&rig, "a"), 0, "{how}");
+            rig.press("a", "hold").unwrap();
+            rig.release("a", "hold");
+            assert_eq!(counted(&rig, "a"), 1 + 2, "{how}");
+        }
+    }
+
+    #[test]
+    fn a_module_hears_that_its_key_goes_up_while_its_windows_are_away() {
+        let rig = run_jingles_with_keys(&["a"]);
+        rig.press("a", "hold").unwrap();
+
+        rig.lifecycle.set_hidden(JINGLES, true).unwrap();
+        rig.release("a", "hold");
+
+        assert_eq!(counted(&rig, "a"), 2);
+        assert_eq!(rig.press("a", "hold"), Ok(()), "it runs on");
+    }
+
+    /// The module id is the instance, so it doesn't matter which window there is when the key goes up.
+    #[test]
+    fn the_windows_of_a_singleton_have_one_key() {
+        let rig = Rig::new();
+        let hold = format!(
+            "singleton = true\n[[actions]]\nid = \"hold\"\nlabel = \"Hold\"\n\
+             interface = \"{NOTES}\"\ncommand = \"count\"\nreleaseCommand = \"count\"\n"
+        );
+        rig.lifecycle
+            .installed([rig.package(&window_manifest(&hold), PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", RUNNING);
+
+        rig.press(JINGLES, "hold").unwrap();
+        rig.follow(&[("b", JINGLES)]);
+        rig.release(JINGLES, "hold");
+
+        assert_eq!(counted(&rig, JINGLES), 2);
+    }
+
+    /// The commands that the app got for its decks.
+    fn sent_to_the_decks(rig: &Rig) -> Arc<Mutex<Vec<(String, String)>>> {
+        let sent: Arc<Mutex<Vec<_>>> = Arc::default();
+        rig.modules.do_commands_of("streamline:deck@1", {
+            let sent = Arc::clone(&sent);
+            move |command| {
+                assert_eq!(command.sender.module_id(), DECK);
+                assert!(command.sender.runs());
+                assert_eq!(command.arguments, json!({}));
+                let instance = command.instance.to_owned();
+                lock(&sent).push((instance, command.name.to_owned()));
+                let reason = "noSong".to_owned();
+                let answer = match command.instance {
+                    "empty" => Err(CommandError::Failed { reason }),
+                    _ => Ok(Value::Null),
+                };
+                Box::pin(async { answer })
+            }
+        });
+        sent
+    }
+
+    #[test]
+    fn the_app_does_the_actions_of_a_built_in_module() {
+        let rig = Rig::new();
+        rig.follow(&[("deck-1", DECK), ("empty", DECK)]);
+        assert_eq!(
+            rig.press("deck-1", "preview"),
+            Err(CommandError::Unavailable),
+            "nothing plays"
+        );
+        rig.release("deck-1", "preview");
+        let sent = sent_to_the_decks(&rig);
+        let take = || std::mem::take(&mut *lock(&sent));
+        let sent_to = |deck: &str, commands: &[&str]| -> Vec<_> {
+            let commands = commands.iter();
+            commands
+                .map(|command| (deck.to_owned(), (*command).to_owned()))
+                .collect()
+        };
+
+        rig.press("deck-1", "preview").unwrap();
+        rig.press("deck-1", "preview").unwrap();
+        assert_eq!(take(), sent_to("deck-1", &["play"]));
+        rig.release("deck-1", "preview");
+        rig.release("deck-1", "preview");
+        assert_eq!(take(), sent_to("deck-1", &["pause"]));
+
+        let reason = "noSong".to_owned();
+        assert_eq!(
+            rig.press("empty", "preview"),
+            Err(CommandError::Failed { reason })
+        );
+        rig.release("empty", "preview");
+        assert_eq!(take(), sent_to("empty", &["play", "pause"]));
+        assert_eq!(rig.press("deck-1", "sing"), Err(CommandError::Unsupported));
+        assert_eq!(
+            rig.press("deck-2", "preview"),
+            Err(CommandError::Unavailable)
+        );
+
+        rig.press("deck-1", "preview").unwrap();
+        rig.lifecycle.set_enabled(DECK, false).unwrap();
+        rig.release("deck-1", "preview");
+        assert_eq!(take(), sent_to("deck-1", &["play", "pause"]));
+        assert_eq!(
+            rig.press("deck-1", "preview"),
+            Err(CommandError::Unavailable)
+        );
+        assert_eq!(take(), []);
+    }
+
+    #[test]
+    fn the_store_has_the_actions_of_every_module_that_is_on() {
+        let rig = Rig::new();
+        let preview = json!({
+            "id": "preview",
+            "label": {"en": "Preview", "nl": "Voorbeluisteren"},
+            "hold": true,
+        });
+        assert_eq!(rig.actions(), json!({DECK: [preview]}));
+
+        rig.lifecycle.installed([jingles_with_keys(&rig)]);
+        rig.until_loaded(JINGLES);
+
+        let action = |id: &str, hold: bool| json!({"id": id, "label": {"en": id, "nl": "toets"}, "hold": hold});
+        let of_jingles = [
+            action("count", false),
+            action("gate", true),
+            action("hold", true),
+            action("wait", true),
+            action("trap", false),
+        ];
+        assert_eq!(rig.actions(), json!({DECK: [preview], JINGLES: of_jingles}));
+        rig.lifecycle.set_enabled(DECK, false).unwrap();
+        assert_eq!(rig.actions(), json!({JINGLES: of_jingles}));
+        rig.lifecycle.set_enabled(JINGLES, false).unwrap();
+        assert_eq!(rig.actions(), json!({}));
+        rig.lifecycle
+            .installed([rig.package(PLAIN_MANIFEST, b"no logic")]);
+        assert_eq!(rig.actions(), json!({}));
     }
 }

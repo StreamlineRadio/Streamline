@@ -1251,6 +1251,15 @@ export type LibraryUndoneSongs_Serialize = {
 	leftFolderId: string | null,
 };
 
+/**  An action as the user sees it in the list of keys. */
+export type ListedAction = {
+	id: string,
+	/**  By language. */
+	label: { [key in string]: string },
+	/**  Whether it goes on for as long as the user holds the key. */
+	hold: boolean,
+};
+
 /**
  *  A module in the list of plugins: what it is, what the user can switch of it, how it does and
  *  what a new window of it takes.

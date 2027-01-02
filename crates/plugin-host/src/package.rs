@@ -19,6 +19,7 @@ use zip::{CompressionMethod, ZipReadOptions};
 
 use crate::Description;
 use crate::description::MAX_DESCRIPTION_BYTES;
+use crate::hotkeys::no_arguments;
 use crate::payload::TypeReader;
 use crate::ui_files::{Content, UiFiles};
 
@@ -137,6 +138,8 @@ impl Package {
             file(SETTINGS_PAGE)?;
         }
         let descriptions = read_descriptions(&bytes, &entries, &manifest)?;
+        check_actions(&manifest, &descriptions)
+            .map_err(|problem| PackageError::Manifest(ManifestError::Invalid(problem)))?;
         let sha256 = Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -467,6 +470,21 @@ fn damaged(err: ZipError) -> PackageError {
     PackageError::Damaged(err.to_string())
 }
 
+/// Checks the actions of the interfaces that the package describes. The app has the others.
+fn check_actions(manifest: &Manifest, descriptions: &[Arc<Description>]) -> Result<(), String> {
+    for action in &manifest.actions {
+        let mut descriptions = descriptions.iter();
+        let Some(description) = descriptions.find(|it| *it.interface() == action.interface) else {
+            continue;
+        };
+        for command in action.commands() {
+            let described = description.commands().json_named(command);
+            no_arguments(action, command, described.map(|it| &it.inside))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +603,44 @@ mod tests {
             refusal(&not_text.collect::<Vec<_>>()),
             PackageError::Interface(_)
         ));
+    }
+
+    /// A key has no arguments to give, and the maker of the plugin hears of a mistake at the install.
+    #[test]
+    fn an_action_has_a_command_of_its_interface_that_needs_no_arguments() {
+        const QUEUE: &str = "package com-alice:queue@1.0.0; interface commands { \
+             use streamline:host/types@1.0.0.{call-error}; \
+             skip-song: func() -> result<_, call-error>; \
+             add-song: func(title: string) -> result<_, call-error>; }";
+        let with_action = |command: &str, release_command: &str| {
+            let manifest = format!(
+                "{HEADLESS_MANIFEST}implements = [\"com.alice:queue@1\"]\n\
+                 [[actions]]\nid = \"skip\"\nlabel = \"Skip\"\n\
+                 interface = \"com.alice:queue@1\"\n\
+                 command = \"{command}\"\nreleaseCommand = \"{release_command}\"\n"
+            );
+            [
+                file("manifest.toml", manifest),
+                file("logic.wasm", "the logic"),
+                file("interfaces/queue.wit", QUEUE),
+            ]
+        };
+        assert_accepted(&with_action("skipSong", "skipSong"));
+        for (command, release_command, expected) in [
+            (
+                "skip",
+                "skipSong",
+                "manifest.toml is refused: the action skip: com.alice:queue@1 has no command `skip`",
+            ),
+            (
+                "skipSong",
+                "addSong",
+                "the action skip: `addSong` of com.alice:queue@1 needs arguments, and a key gives none",
+            ),
+        ] {
+            let problem = refusal(&with_action(command, release_command)).to_string();
+            assert!(problem.contains(expected), "{problem}");
+        }
     }
 
     #[test]

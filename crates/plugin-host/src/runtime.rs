@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use streamline_core::store::{LIVE_INTERVAL, StoreUpdate, Subscription};
 use streamline_plugin_api::ModuleId;
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
@@ -405,6 +406,33 @@ struct Call {
     reply: oneshot::Sender<Answer>,
 }
 
+/// A place in the queue of an instance, which no other call gets.
+pub(crate) struct Place {
+    place: OwnedPermit<Call>,
+    ended: Ended,
+}
+
+impl Place {
+    /// The call is in the queue when this returns.
+    pub(crate) fn call(
+        self,
+        interface: &str,
+        function: &str,
+        arguments: Vec<Val>,
+        checked: bool,
+    ) -> impl Future<Output = Answer> + Send + use<> {
+        let (reply, answer) = oneshot::channel();
+        self.place.send(Call {
+            interface: interface.to_owned(),
+            function: function.to_owned(),
+            arguments,
+            checked,
+            reply,
+        });
+        answer_of(answer, self.ended)
+    }
+}
+
 impl Instance {
     /// Calls a function of an interface that the module exports, such as `load` of
     /// `streamline:deck/commands@1.0.0`. The call is in the queue when this returns, so calls run
@@ -438,28 +466,26 @@ impl Instance {
         arguments: Vec<Val>,
         checked: bool,
     ) -> impl Future<Output = Answer> + Send + use<> {
-        let (reply, answer) = oneshot::channel();
-        let queued = self
-            .calls
-            .try_send(Call {
-                interface: interface.to_owned(),
-                function: function.to_owned(),
-                arguments,
-                checked,
-                reply,
-            })
-            .map_err(|err| match err {
-                TrySendError::Full(_) => {
-                    self.refused_calls.fetch_add(1, Ordering::Relaxed);
-                    CallError::Busy
-                }
-                TrySendError::Closed(_) => CallError::Unavailable,
-            });
-        let ended = self.ended.clone();
-        async move {
-            queued?;
-            answer_of(answer, ended).await
-        }
+        let answer = self
+            .place()
+            .map(|place| place.call(interface, function, arguments, checked));
+        async move { answer?.await }
+    }
+
+    /// Takes a place in the queue for a call that may come later.
+    pub(crate) fn place(&self) -> Result<Place, CallError> {
+        let place = self.calls.clone().try_reserve_owned();
+        let place = place.map_err(|err| match err {
+            TrySendError::Full(_) => {
+                self.refused_calls.fetch_add(1, Ordering::Relaxed);
+                CallError::Busy
+            }
+            TrySendError::Closed(_) => CallError::Unavailable,
+        })?;
+        Ok(Place {
+            place,
+            ended: self.ended(),
+        })
     }
 
     pub(crate) fn ended(&self) -> Ended {
@@ -486,7 +512,7 @@ impl Drop for Instance {
 
 /// The end of an instance.
 #[derive(Clone)]
-pub(crate) struct Ended(watch::Receiver<Option<Crash>>);
+pub(crate) struct Ended(pub(crate) watch::Receiver<Option<Crash>>);
 
 impl Ended {
     /// Whether it is still to come.
@@ -502,7 +528,7 @@ impl Ended {
     }
 }
 
-type Answer = Result<Option<Val>, CallError>;
+pub(crate) type Answer = Result<Option<Val>, CallError>;
 
 /// Waits for the answer of a call, and not longer than its instance lives. A call that went into
 /// the queue just after a crash stays there, and its answer never comes.

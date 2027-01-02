@@ -20,6 +20,7 @@ use crate::Description;
 use crate::commands::{self, AppAnswer, AppCommand, AppCommands, CommandError, Commands, Waits};
 use crate::compiler::Attempt;
 use crate::host_api::streamline::host::state::StateError;
+use crate::hotkeys::{self, Held, KeyCommands, KeysOfTheApp};
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
 use crate::module_settings::SettingValues;
@@ -48,6 +49,7 @@ pub struct Modules {
     /// Locked after `running`.
     pub(crate) messages: OpenMessages,
     pub(crate) waits: Waits,
+    pub(crate) keys_of_the_app: KeysOfTheApp,
 }
 
 /// A module that is loaded, to start instances of.
@@ -55,6 +57,7 @@ pub struct Module {
     logic: Logic,
     contract: Arc<Contract>,
     commands: Arc<Commands>,
+    key_commands: Arc<KeyCommands>,
 }
 
 /// An instance after the start of its module, which the others don't find yet.
@@ -62,6 +65,7 @@ pub(crate) struct Starting {
     instance: Prepared,
     contract: Arc<Contract>,
     commands: Arc<Commands>,
+    key_commands: Arc<KeyCommands>,
 }
 
 /// An interface that is there now.
@@ -71,6 +75,7 @@ pub(crate) enum Interface<'a> {
 }
 
 /// What a module may do with others: the names of the interfaces in its manifest.
+#[derive(Default)]
 pub(crate) struct Contract {
     pub(crate) module_id: String,
     pub(crate) name: Name,
@@ -87,6 +92,11 @@ pub(crate) struct Running {
     pub(crate) contract: Arc<Contract>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) instance: Instance,
+    pub(crate) key_commands: Arc<KeyCommands>,
+    /// For the keys that are down, by the ids of their actions.
+    pub(crate) held: HashMap<String, Held>,
+    /// It only does its last releases, and gets no new keys.
+    pub(crate) has_to_stop: bool,
     /// Gone at once when the instance is stopped. The end of its task can come a bit later.
     stopped: watch::Sender<()>,
 }
@@ -101,7 +111,8 @@ impl Running {
     }
 }
 
-/// The instance that sends a command to the app, or whose UI follows the state.
+/// The instance that sends a command to the app, or whose UI follows the state. For the key of an action
+/// it is the user.
 #[derive(Clone)]
 pub struct Sender {
     pub(crate) contract: Arc<Contract>,
@@ -110,6 +121,19 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// The user, with the key of an action of this module.
+    pub(crate) fn of_the_user(module_id: &str, stopped: watch::Receiver<()>, ended: Ended) -> Self {
+        let contract = Contract {
+            module_id: module_id.to_owned(),
+            ..Contract::default()
+        };
+        Sender {
+            contract: Arc::new(contract),
+            stopped,
+            ended,
+        }
+    }
+
     pub fn module_id(&self) -> &str {
         &self.contract.module_id
     }
@@ -149,6 +173,7 @@ impl Modules {
             running: Mutex::default(),
             messages: OpenMessages::default(),
             waits: Waits::default(),
+            keys_of_the_app: KeysOfTheApp::default(),
         }
     }
 
@@ -269,10 +294,12 @@ impl Modules {
                 )));
             }
         }
+        let key_commands = hotkeys::key_commands(&manifest.actions, &commands)?;
         Ok(Module {
             logic,
             contract,
             commands: Arc::new(commands),
+            key_commands: Arc::new(key_commands),
         })
     }
 
@@ -332,6 +359,9 @@ impl Modules {
             contract: starting.contract,
             commands: starting.commands,
             instance,
+            key_commands: starting.key_commands,
+            held: HashMap::new(),
+            has_to_stop: false,
             stopped: watch::channel(()).0,
         };
         running.insert(instance_id, started);
@@ -343,7 +373,19 @@ impl Modules {
         self.remove(&mut self.running(), instance_id);
     }
 
-    fn remove(&self, running: &mut HashMap<String, Running>, instance_id: &str) {
+    /// The same for every instance of a module.
+    pub(crate) fn stop_all_of(&self, module_id: &str) {
+        let mut running = self.running();
+        let of_module = running
+            .iter()
+            .filter(|(_, instance)| instance.contract.module_id == module_id);
+        let instance_ids: Vec<_> = of_module.map(|(id, _)| id.clone()).collect();
+        for instance_id in instance_ids {
+            self.remove(&mut running, &instance_id);
+        }
+    }
+
+    pub(crate) fn remove(&self, running: &mut HashMap<String, Running>, instance_id: &str) {
         if let Some(stopped) = running.remove(instance_id) {
             for interface in &stopped.contract.implements {
                 self.store.remove(instance_id, interface);
@@ -473,11 +515,12 @@ impl Module {
             instance: instance.await?,
             contract: Arc::clone(&self.contract),
             commands: Arc::clone(&self.commands),
+            key_commands: Arc::clone(&self.key_commands),
         })
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

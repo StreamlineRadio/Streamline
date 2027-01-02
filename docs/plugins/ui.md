@@ -184,7 +184,9 @@ const letter = await hostApi.windowName.setFirstFree(['A', 'B', 'C', 'D']);
 
 It gives the name, or `null` when the others have them all. A window that has one of them already keeps it, so you can do this in `mount`.
 
-Give the name in [the language of the user](#languages). It is shown on one line, as text. Over 100 characters it is cut off, and characters that nobody sees are left out. You can give 10 names at once, and one more every second after that. Then it rejects with a `HostError` of the kind `busy`.
+Give the name in [the language of the user](#languages). It is shown on one line, as text. Over 100 characters it is cut off, and characters that nobody sees are left out.
+
+A window gets 10 names at once, and one more every second after that. When you `set` more, only the last one waits, and the window has it within a second or so. `setFirstFree` doesn't wait. It rejects with a `HostError` of the kind `busy`, and a name that waited is gone then.
 
 Use this when your module has no logic, or when only the page knows the name. [Logic](./rust-sdk.md#the-name-of-your-window) can do the same. Streamline keeps the last name that either of them gave. In a singleton the logic names all windows and the page only its own, which wins there.
 

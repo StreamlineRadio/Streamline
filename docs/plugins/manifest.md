@@ -101,6 +101,8 @@ There are three ways to do that:
 
 What you `set` comes before `windowName`. A name that the user gave comes before both, and it stays when your plugin gets an update. When the user empties it, yours is back.
 
+Streamline keeps the last name that you `set`, also after an update of your plugin. So when a new version only has `windowName`, its windows keep the old name until you `set` an empty text once. Names that you `set` are gone when a new version is a `singleton` and the one before it wasn't, or the other way round.
+
 `title` and `windowName` follow the same rules as `name`: one text, or one for each language with at least `en`, of 1 to 100 characters on one line. When your plugin gives no name, or stops before it does, the title is only the first part.
 
 When the user points at the title for 2 seconds, they see the `name` of your plugin.

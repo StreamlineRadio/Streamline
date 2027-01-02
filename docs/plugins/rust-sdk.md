@@ -537,12 +537,13 @@ A window that has one of the names already keeps it, so you can do this in `star
 - A name over 100 characters is cut off, and characters that nobody sees are left out.
 - Streamline keeps the name with the window. So the title is right as soon as Streamline starts, also when your plugin doesn't.
 - With `singleton = true` the name is for all your windows.
+- A window gets 10 names at once, and one more every second after that. The same name again doesn't count. When you `set` more, only the last one waits, and the window has it within a second or so. That one is gone when you call `set_first_free`, when your plugin stops or when the window is closed.
 
-Both fail with a `NameError`:
+Both can fail with a `NameError`:
 
 - `NoWindow`: your plugin has no window.
-- `AllTaken`: the other windows have all of the names. The window keeps the one it has.
-- `Busy`: you can give 10 names at once, and one more every second after that. The same name again doesn't count.
+- `AllTaken`: only of `set_first_free`. The other windows have all of the names. The window keeps the one it has.
+- `Busy`: only of `set_first_free`. The window had its 10 names, so try again a second later.
 - `NotRunning`: the user turns your plugin off.
 
 ## Errors

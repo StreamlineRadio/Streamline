@@ -320,8 +320,9 @@ The name of a window is in host API 1.2 too (#1053), as `streamline:host/window-
 
 - The module sends the name, and the app doesn't ask for it. So a module that hangs holds up no title, and a name that changes, such as that of a device, needs nothing more.
 - `set-first-free` is a function of its own because only the host knows all names. Two windows that start at the same moment would else both take the A. A name of the module that is behind one of the user counts as taken, because it is back once the user empties theirs.
-- The host keeps the names, in the `settings` table under `windowNames.<module id>`. So a window has its whole title before its module runs, and a letter stays with its window. The first parts are there too, under `moduleTitle.<module id>`, for a window whose module is gone.
-- A name goes through the same rules as one that the user types. An instance has 10 at once and one more each second, because each one is written to the database.
+- The host keeps the names, in the `settings` table under `windowNames.<module id>`. So a window has its whole title before its module runs, and a letter stays with its window. The first parts are there too, under `moduleTitle.<module id>`, and the `windowName` of the manifest under `moduleWindowName.<module id>`, for a window whose module isn't loaded or is gone.
+- The names of a version that is only tried are not written, and the ones from before are back when it doesn't start. When a module becomes a singleton or is none any more, its names are dropped: they are of one window or of all of them.
+- A name goes through the same rules as one that the user types. An instance has 10 at once and one more each second, because each one is written to the database. Of those that come quicker the last one of each window waits, or the title could stay on one that is over, such as that of a device. `set-first-free` is refused instead, because its answer is the name that the window has.
 
 Background work is in host API 1.2 too (#952), as `streamline:host/background`. It runs in a second copy of the module, and ADR 0011 says why.
 

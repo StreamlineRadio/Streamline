@@ -342,6 +342,12 @@ export const commands = {
 	 */
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
+	 * Gives the window `window_id` the name that its module has for it, which shows until the user gives it
+	 * another one. Returns the name that it has now, or null when the other windows of the module have all
+	 * of the names to pick from. A pop-out can only do this for its own window.
+	 */
+	moduleNameWindow: (windowId: string, name: NewWindowName, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("module_name_window", { windowId, name }, options),
+	/**
 	 * Closes a message of a module without a window. The main window shows them, and does this when the
 	 * user closes one or when its time is over.
 	 */
@@ -1254,6 +1260,8 @@ export type ListedModule_Deserialize = {
 	hidden: boolean,
 	/**  By language. A built-in module has none: the app has its name. */
 	name?: { [key in string]: string } | null,
+	/**  The first part of the title of its windows by language, such as "Deck" in "Deck: A". */
+	title?: { [key in string]: string } | null,
 	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
 	author?: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
@@ -1288,6 +1296,8 @@ export type ListedModule_Serialize = {
 	hidden: boolean,
 	/**  By language. A built-in module has none: the app has its name. */
 	name: { [key in string]: string } | null,
+	/**  The first part of the title of its windows by language, such as "Deck" in "Deck: A". */
+	title: { [key in string]: string } | null,
 	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
 	author: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
@@ -1387,6 +1397,13 @@ export type ModuleState_Deserialize = {
 	 *  its name by language.
 	 */
 	name?: { [key in string]: string } | null,
+	/**
+	 *  Of the same modules: the first part of the title of a window by language, such as "Deck" in
+	 *  "Deck: A".
+	 */
+	title?: { [key in string]: string } | null,
+	/**  The second part, until the user gives the window a name. */
+	windowName?: string | null,
 };
 
 /**  How a module does in its window. */
@@ -1416,6 +1433,13 @@ export type ModuleState_Serialize = {
 	 *  its name by language.
 	 */
 	name: { [key in string]: string } | null,
+	/**
+	 *  Of the same modules: the first part of the title of a window by language, such as "Deck" in
+	 *  "Deck: A".
+	 */
+	title: { [key in string]: string } | null,
+	/**  The second part, until the user gives the window a name. */
+	windowName: string | null,
 };
 
 export type ModuleStatus = 
@@ -1453,6 +1477,13 @@ export type ModuleStop_Serialize = {
 	/**  It still runs in another of its windows. */
 	runsOn: boolean,
 };
+
+/**  What a module wants a window to be called. */
+export type NewWindowName = 
+/**  An empty one takes the name off. */
+({ text: string }) & { firstFreeOf?: never } | 
+/**  The first of these that no other window of the module has. */
+({ firstFreeOf: string[] }) & { text?: never };
 
 /**
  *  The folder that a plugin had for itself. The user removed the plugin and what it stored, but this

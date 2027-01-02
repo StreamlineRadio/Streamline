@@ -7,6 +7,7 @@ mod files_and_connections;
 mod folders;
 mod http;
 mod song_list;
+mod window_names;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -218,6 +219,7 @@ impl Rig {
         let windows = windows.iter().map(|(id, settings_json)| ModuleWindow {
             id: (*id).to_owned(),
             module_id: self.module_id.clone(),
+            title: String::new(),
             settings_json: (*settings_json).to_owned(),
         });
         self.lifecycle.follow(|| windows.collect());

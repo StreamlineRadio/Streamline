@@ -116,6 +116,29 @@ export interface HostApi {
 			listener: (message: StateMessage<Name>) => void
 		): () => void;
 	};
+	/**
+	 * The name of this window: the part of its title that comes after the `title` in the manifest, such
+	 * as "A" in "Deck: A". The user can give the window another name, which always wins. Once they empty
+	 * that one, yours is back. Streamline keeps the name with the window, also for the next time that it
+	 * starts.
+	 *
+	 * Both reject with a `HostError`, of the kind `busy` when the window got more than 10 names at once,
+	 * or more than one every second after that.
+	 */
+	readonly windowName: {
+		/**
+		 * Shows this name. Give it in the language of the user. It is one line: over 100 characters it is
+		 * cut off, and characters that nobody sees are left out. An empty text takes the name off, and the
+		 * window has the `windowName` of the manifest again if there is one.
+		 */
+		set(name: string): Promise<void>;
+		/**
+		 * Shows the first of these names that no other window of the module in the layout has, also not one
+		 * that the user gave. Gives that name, or `null` when none is free. A window that has one of them
+		 * already keeps it, so you can do this each time that the page opens. Only the first 1,000 count.
+		 */
+		setFirstFree(names: readonly string[]): Promise<string | null>;
+	};
 	/** Shows a message in this window, and returns the function that closes it. */
 	readonly showToast: ShowToast;
 	/**

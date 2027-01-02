@@ -111,6 +111,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             crate::module_commands::module_set_enabled::<R>,
             crate::module_commands::module_set_hidden::<R>,
             crate::module_commands::module_load_again::<R>,
+            crate::module_commands::module_name_window::<R>,
             crate::module_commands::module_message_close::<R>,
             crate::plugin_folder::plugin_folder_files,
             crate::plugin_folder::plugin_folder_install,

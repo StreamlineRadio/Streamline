@@ -53,6 +53,7 @@ const MOST_SUBSCRIPTIONS = 16;
 const MOST_TOASTS = 20;
 const LONGEST_TOAST = 1000;
 const MOST_SETTING_SAVES = 16;
+const MOST_NAMES = 16;
 /** How long a command can still get its answer after answers may have got lost. */
 const LATE_ANSWER_MS = 5000;
 
@@ -98,6 +99,11 @@ export class ModuleConnection {
 			return null;
 		}
 	);
+	readonly #names = new RequestQueue<RequestOf<'nameWindow'>>(
+		MOST_NAMES,
+		() => '',
+		({ name }) => commands.moduleNameWindow(this.#host.windowId, name)
+	);
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
@@ -124,15 +130,10 @@ export class ModuleConnection {
 	 * have got lost as well (page_watch.rs), so nothing here waits for long for one from before.
 	 */
 	#startOver() {
-		const sentCommands = this.#commands.sent();
-		if (sentCommands.length > 0) {
-			setTimeout(() => this.#commands.refuse(sentCommands), LATE_ANSWER_MS);
+		for (const queue of [this.#commands, this.#settingSaves, this.#names]) {
+			queue.refuseSent(LATE_ANSWER_MS);
 		}
-		const sentSaves = this.#settingSaves.sent();
-		if (sentSaves.length > 0) {
-			setTimeout(() => this.#settingSaves.refuse(sentSaves), LATE_ANSWER_MS);
-		}
-		this.#covers.refuse(this.#covers.sent());
+		this.#covers.refuseSent(0);
 		this.#ending.clear();
 		for (const subscription of this.#subscriptions.values()) subscription.startOver();
 	}
@@ -181,6 +182,7 @@ export class ModuleConnection {
 		this.#port?.close();
 		this.#commands.takeWaiting();
 		this.#covers.takeWaiting();
+		this.#names.takeWaiting();
 		(this.#host.settings ?? this.#host.dialog)?.setUnsaved(false);
 		this.#dialogs?.end();
 		this.#songDrags?.end();
@@ -223,6 +225,8 @@ export class ModuleConnection {
 			case 'moveMeter':
 			case 'hideMeter':
 				return this.#meters?.take(request, tell);
+			case 'nameWindow':
+				return this.#names.add(request, tell);
 			case 'ask':
 			case 'openDialog':
 				return host.dialogs.take(request, tell);
@@ -355,16 +359,17 @@ class RequestQueue<Request extends PageRequest> {
 		return waiting.map(({ request }) => request);
 	}
 
-	/** Those that wait for their answer. */
-	sent(): Waiting<Request>[] {
-		return this.#waiting.filter(({ isSent }) => isSent);
+	/**
+	 * Refuses those that were sent and still have no answer after this time, because it can have got
+	 * lost. They are not sent again, as that could do a command twice, and an answer that still comes is
+	 * ignored.
+	 */
+	refuseSent(afterMs: number) {
+		const sent = this.#waiting.filter(({ isSent }) => isSent);
+		if (sent.length > 0) setTimeout(() => this.#refuse(sent), afterMs);
 	}
 
-	/**
-	 * Refuses the ones that still have no answer, because it can have got lost. They are not sent
-	 * again, as that could do a command twice, and an answer that still comes is ignored.
-	 */
-	refuse(requests: Waiting<Request>[]) {
+	#refuse(requests: Waiting<Request>[]) {
 		const lost = requests.filter((request) => this.#waiting.includes(request));
 		this.#waiting = this.#waiting.filter((waiting) => !lost.includes(waiting));
 		for (const { request, tell } of lost) {

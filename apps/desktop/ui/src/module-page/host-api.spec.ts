@@ -280,6 +280,35 @@ describe('hostApi in the page of a module', () => {
 		expect(end).toEqual({ id: show.id, kind: 'closeToast' });
 	});
 
+	it('names its window, and hears which name was free', async () => {
+		const named = hostApi.windowName.set('Headphones');
+		const free = hostApi.windowName.setFirstFree(['A', 'B']);
+		const none = hostApi.windowName.setFirstFree(['A']);
+		const [set, first, second] = await asked(3);
+		expect(set).toEqual({ id: set.id, kind: 'nameWindow', name: { text: 'Headphones' } });
+		expect(first).toEqual({
+			id: first.id,
+			kind: 'nameWindow',
+			name: { firstFreeOf: ['A', 'B'] }
+		});
+		expect(second).toMatchObject({ name: { firstFreeOf: ['A'] } });
+
+		tell({ kind: 'answered', id: set.id, value: 'Headphones' });
+		tell({ kind: 'answered', id: first.id, value: 'B' });
+		tell({ kind: 'answered', id: second.id, value: null });
+
+		await expect(named).resolves.toBeUndefined();
+		await expect(free).resolves.toBe('B');
+		await expect(none).resolves.toBeNull();
+	});
+
+	it('refuses a name for its window that is not a text', async () => {
+		const set = hostApi.windowName.set as (name: unknown) => Promise<void>;
+
+		await expect(set(new Date())).rejects.toThrow(TypeError);
+		await expect(set(undefined)).rejects.toThrow(TypeError);
+	});
+
 	it('gets the cover of a song as a JPEG, and null without one', async () => {
 		const covers = [hostApi.coverArt('song-1', 64), hostApi.coverArt('song-2', 256)];
 		const [first, second] = await asked(2);

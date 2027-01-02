@@ -48,6 +48,8 @@ export interface FakeHostApi {
 	readonly commands: readonly SentCommand[];
 	/** The messages that `showToast` showed and that are still open. */
 	readonly toasts: readonly ModuleToast[];
+	/** What the window called itself last with `windowName`, and otherwise empty. */
+	readonly windowName: string;
 	/** Sets these fields of an instance, which is there from then on. */
 	setState<Name extends InterfaceName>(
 		instance: string,
@@ -90,7 +92,7 @@ type Change = Exclude<StateMessage, { kind: 'snapshot' }>;
  * call that caused them. So wait, with `await tick()` of Svelte for one, before you look.
  *
  * A command gives `null` until `answer` says otherwise, a question is cancelled and a dialog is
- * closed. There are no songs to drag, no meters and no covers.
+ * closed. There are no songs to drag, no meters and no covers, and no other windows that have a name.
  */
 export function fakeHostApi({
 	instanceId = 'window-1',
@@ -103,6 +105,7 @@ export function fakeHostApi({
 	const subscriptions = new Set<Subscription>();
 	const commands: SentCommand[] = [];
 	const toasts: ModuleToast[] = [];
+	let windowName = '';
 	const answers = new Map<string, (...payload: never[]) => unknown>();
 
 	for (const [name, value] of Object.entries(theme)) {
@@ -172,6 +175,15 @@ export function fakeHostApi({
 				if (place !== -1) toasts.splice(place, 1);
 			};
 		},
+		windowName: {
+			async set(name) {
+				windowName = name;
+			},
+			async setFirstFree(names) {
+				if (names.length === 0) return null;
+				return (windowName = names[0]);
+			}
+		},
 		ask: async () => false,
 		openDialog: async () => undefined,
 		dragSongs: () => () => {},
@@ -184,6 +196,9 @@ export function fakeHostApi({
 		hostApi,
 		commands,
 		toasts,
+		get windowName() {
+			return windowName;
+		},
 		setState(instance, interfaceName: string, changes) {
 			const key = stateKey(instance, interfaceName);
 			const before = states.get(key);

@@ -87,6 +87,7 @@ mod tests {
         let windows = window_ids.iter().map(|id| ModuleWindow {
             id: (*id).to_owned(),
             module_id: JINGLES.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         });
         rig.lifecycle.follow(|| windows.collect());

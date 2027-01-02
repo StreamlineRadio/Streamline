@@ -447,7 +447,7 @@ fn details(manifest: &Manifest) -> PluginDetails {
         version: manifest.version.to_string(),
         author: manifest.author.clone(),
         homepage: manifest.homepage.as_ref().map(ToString::to_string),
-        window_size: manifest.ui.map(|ui| WindowSize {
+        window_size: manifest.ui.as_ref().map(|ui| WindowSize {
             width: ui.default_size.width,
             height: ui.default_size.height,
         }),
@@ -1102,6 +1102,7 @@ pub(crate) mod tests {
             vec![ModuleWindow {
                 id: "window-1".to_owned(),
                 module_id: JINGLES.to_owned(),
+                title: String::new(),
                 settings_json: "{}".to_owned(),
             }]
         });

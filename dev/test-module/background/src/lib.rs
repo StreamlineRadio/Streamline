@@ -16,7 +16,7 @@ use streamline_sdk::background::Sent;
 use streamline_sdk::messages::{self, Kind};
 use streamline_sdk::{
     CallError, Module, background, folders, http, instance_id, language, log, settings, state,
-    text, timers,
+    text, timers, window_name,
 };
 
 streamline_sdk::generate!({
@@ -49,8 +49,9 @@ struct Background {
 }
 
 impl Module for Background {
+    /// Does at once what the setting `atStart` says, such as "name the window: Main".
     fn start() -> Self {
-        Background {
+        let mut background = Background {
             started: Instant::now(),
             settings_changes: 0,
             rings: Vec::new(),
@@ -59,7 +60,13 @@ impl Module for Background {
             answer: None,
             works: Vec::new(),
             heard: Vec::new(),
+        };
+        let settings: Map<String, Value> = settings::read().unwrap_or_default();
+        let at_start = settings.get("atStart").and_then(Value::as_str);
+        if let Some((what, text)) = at_start.and_then(|it| it.split_once(": ")) {
+            background.act(what, text).unwrap();
         }
+        background
     }
 
     fn settings_changed(&mut self) {
@@ -136,6 +143,10 @@ impl Background {
             },
             "show" => messages::show(Kind::Info, text).map_err(failed)?,
             "warn the user" => messages::show(Kind::Warning, text).map_err(failed)?,
+            "name the window" => window_name::set(text).map_err(failed)?,
+            "name it after the first free" => {
+                return window_name::set_first_free(text.lines()).map_err(failed);
+            }
             "read a file" => return fs::read_to_string(text).map_err(failed),
             "write a file" => {
                 let (path, content) = text.split_once('\n').unwrap();

@@ -210,6 +210,34 @@ interface messages {
 	show: func(kind: kind, text: string) -> result<_, show-error>;
 }
 
+/// The name of a window: the part of its title that comes after the `title` of the manifest, such as "A"
+/// in "Deck: A". The user can give the window another name, which always wins. Once they empty that one,
+/// the name of the module is back.
+///
+/// The app keeps the name with the window, also for the next time that Streamline starts. In a singleton
+/// it is the name of all windows.
+interface window-name {
+	enum name-error {
+		/// The module has no window.
+		no-window,
+		/// The other windows of the module have all of these names.
+		all-taken,
+		/// The instance gave 10 names at once, and has one more every second after that.
+		busy,
+		/// The instance hasn't started yet, or it is being stopped.
+		not-running,
+	}
+
+	/// Shows this name. Of a text over 100 characters the rest is left out, and so is every character that
+	/// nobody sees. An empty one takes the name off, and the window has the `windowName` of the manifest
+	/// again when there is one.
+	set: func(name: string) -> result<_, name-error>;
+	/// Shows the first of these names that no other window of the module in the layout has, also not one
+	/// that the user gave, and tells which one that is. A window that has one of them already keeps it. Only
+	/// the first 1,000 count.
+	set-first-free: func(names: list<string>) -> result<string, name-error>;
+}
+
 /// Requests over HTTP and HTTPS. The app does them, with the encryption that its streams have and the
 /// certificates that the system trusts. Everything else about the network is in WASI.
 interface http {
@@ -378,6 +406,7 @@ world module {
 	import settings;
 	import timers;
 	import messages;
+	import window-name;
 	import http;
 	import folders;
 	import background;

@@ -62,6 +62,7 @@ pub mod ui_protocol;
 mod ui_reader;
 mod unpack_cache;
 mod wasi;
+mod window_names;
 
 pub use bundled::{Bundled, BundledError};
 pub use commands::{AppAnswer, AppCommand, AppCommands, CommandError};
@@ -98,3 +99,4 @@ pub use ui_protocol::{Flooding, ModuleUis};
 pub use unpack_cache::UnpackCache;
 /// What goes in and out of a call, and what host functions are put in.
 pub use wasmtime::component::{Linker, Val};
+pub use window_names::{NameError, NewWindowName};

@@ -35,6 +35,17 @@ pub fn all() -> [(InterfaceId, InterfaceSchema); 4] {
     })
 }
 
+/// The commands that need no arguments, by interface.
+const WITHOUT_ARGUMENTS: &[(&str, &[&str])] = &[(DECK, &["play", "pause", "stop", "eject"])];
+
+/// Whether a command of an interface of the app needs arguments.
+pub fn needs_arguments(interface: &InterfaceId, command: &str) -> bool {
+    let interface = interface.to_string();
+    !WITHOUT_ARGUMENTS
+        .iter()
+        .any(|(name, commands)| *name == interface && commands.contains(&command))
+}
+
 pub fn deck() -> InterfaceSchema {
     InterfaceSchema::new()
         .command("load")

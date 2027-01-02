@@ -13,7 +13,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::text::{check_line, shows_every_character};
-use crate::{Access, HOST_API_VERSION, InterfaceId, ModuleId, Text};
+use crate::{Access, HOST_API_VERSION, InterfaceId, ModuleId, Text, interfaces};
 
 /// The most a manifest may hold. Who reads one from a package has to stop there too.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -28,6 +28,7 @@ const MAX_KEY_LENGTH: usize = 100;
 const MAX_PORTS: usize = 50;
 const MAX_SETTINGS: usize = 50;
 const MAX_CHOICES: usize = 50;
+const MAX_ACTIONS: usize = 50;
 /// In characters, and in every language.
 const MAX_UNIT_LENGTH: usize = 16;
 const MAX_TEXT_LENGTH: u32 = 1000;
@@ -82,6 +83,9 @@ pub struct Manifest {
     pub settings: Vec<Setting>,
     /// The part of the settings dialog that the module draws itself, below the settings.
     pub settings_page: Option<SettingsPage>,
+    /// What the user can give a key.
+    #[serde(default)]
+    pub actions: Vec<Action>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -154,6 +158,64 @@ pub enum PortKind {
     /// An input that the module only listens to, as a ducker does to the microphone. Nothing of it
     /// may be in what comes out of the module.
     Sidechain,
+}
+
+/// Something that a module does when the user presses a key. Which key that is, is up to the user: the
+/// module only gets the command.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Action {
+    /// What the key of the user is kept with, so it stays the same in every version.
+    #[serde(deserialize_with = "action_id")]
+    pub id: String,
+    pub label: Text,
+    /// One that the module has for others, with the commands below.
+    pub interface: InterfaceId,
+    /// What the module gets when the key goes down. It takes no arguments.
+    #[serde(deserialize_with = "command_name")]
+    pub command: String,
+    /// What it gets when the key goes up again. An action with one goes on for as long as the user
+    /// holds the key.
+    #[serde(default, deserialize_with = "release_command")]
+    pub release_command: Option<String>,
+}
+
+impl Action {
+    pub fn commands(&self) -> impl Iterator<Item = &str> {
+        let commands = [Some(&self.command), self.release_command.as_ref()];
+        commands.into_iter().flatten().map(String::as_str)
+    }
+}
+
+/// What is wrong with the actions of a module, as far as they can tell on their own.
+pub fn check_actions(actions: &[Action]) -> Result<(), String> {
+    if actions.len() > MAX_ACTIONS {
+        return Err(format!(
+            "`actions` has {}, and {MAX_ACTIONS} is the most",
+            actions.len()
+        ));
+    }
+    check_unique("actions", actions.iter().map(|action| &action.id))?;
+    let of_the_app = interfaces::all();
+    for action in actions {
+        let Action { id, interface, .. } = action;
+        let Some((_, schema)) = of_the_app.iter().find(|(it, _)| it == interface) else {
+            continue;
+        };
+        for command in action.commands() {
+            if !schema.has_command(command) {
+                return Err(format!(
+                    "the action {id}: {interface} has no command `{command}`"
+                ));
+            }
+            if interfaces::needs_arguments(interface, command) {
+                return Err(format!(
+                    "the action {id}: `{command}` of {interface} needs arguments, and a key gives none"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A setting that the app shows in the settings dialog of the module and keeps for it.
@@ -577,6 +639,23 @@ impl Manifest {
         }
         check_unique("settings", self.settings.iter().map(|setting| &setting.key))?;
         self.check_settings_page()?;
+        let mut actions = self.actions.iter();
+        if let Some(action) = actions.find(|it| !self.implements.contains(&it.interface)) {
+            return Err(format!(
+                "the action {}: {} is not in `implements`, and a key only gives the module itself a \
+                 command",
+                action.id, action.interface
+            ));
+        }
+        let app_has = interfaces::all().map(|(interface, _)| interface);
+        let mut of_the_app = (self.actions.iter()).filter(|it| it.interface.is_of_the_app());
+        if let Some(action) = of_the_app.find(|it| !app_has.contains(&it.interface)) {
+            return Err(format!(
+                "the action {}: this version of Streamline has no {}",
+                action.id, action.interface
+            ));
+        }
+        check_actions(&self.actions)?;
         match (self.kind, &self.ui) {
             (Kind::Window, Some(ui)) => ui.check(),
             (Kind::Window, None) => {
@@ -819,6 +898,28 @@ fn port_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Er
 }
 
 fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    key(
+        deserializer,
+        "the key of a setting, such as \"compactView\"",
+    )
+}
+
+fn action_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    key(deserializer, "the id of an action, such as \"stopAll\"")
+}
+
+fn command_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    key(
+        deserializer,
+        "the name of a command, such as \"loadIfIdle\"",
+    )
+}
+
+fn release_command<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    command_name(deserializer).map(Some)
+}
+
+fn key<'de, D: Deserializer<'de>>(deserializer: D, expected: &str) -> Result<String, D::Error> {
     let key = String::deserialize(deserializer)?;
     let is_key = key.len() <= MAX_KEY_LENGTH
         && key.starts_with(|first: char| first.is_ascii_alphabetic())
@@ -827,8 +928,8 @@ fn setting_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::
         Ok(key)
     } else {
         Err(D::Error::custom(format!(
-            "{key:?} is not the key of a setting, such as \"compactView\": letters and digits, a \
-             letter first, {MAX_KEY_LENGTH} characters at most"
+            "{key:?} is not {expected}: letters and digits, a letter first, {MAX_KEY_LENGTH} \
+             characters at most"
         )))
     }
 }
@@ -911,6 +1012,7 @@ kind = "headless"
         assert_eq!(manifest.requires, []);
         assert_eq!(manifest.settings, []);
         assert_eq!(manifest.ports, []);
+        assert_eq!(manifest.actions, []);
     }
 
     #[test]
@@ -1473,6 +1575,151 @@ default = ""
         assert_refused(&settings(51), &["`settings` has 51, and 50 is the most"]);
     }
 
+    const ACTION: &str = "label = \"Talk\"\ninterface = \"com.alice:voice@1\"\ncommand = \"talk\"";
+
+    /// A module that implements `com.alice:voice@1`, with an action for each of these. `fields` are
+    /// those after the id.
+    fn with_actions(actions: &[(&str, &str)]) -> String {
+        let actions = actions.iter().map(|(id, fields)| action(id, fields));
+        let window = with(WINDOW, "implements = [\"com.alice:voice@1\"]");
+        window + &actions.collect::<String>()
+    }
+
+    fn action(id: &str, fields: &str) -> String {
+        format!("\n[[actions]]\nid = \"{id}\"\n{fields}\n")
+    }
+
+    #[test]
+    fn an_action_has_a_command_and_one_for_letting_go_when_the_key_is_held() {
+        let fields = r#"
+label = { en = "Talk", nl = "Praten" }
+interface = "com.alice:voice@1"
+command = "talk"
+releaseCommand = "stopTalking"
+"#;
+        let manifest = with_actions(&[("talk", fields), ("stopAll", ACTION)]);
+
+        let actions = Manifest::parse(&manifest).unwrap().actions;
+
+        let shown = actions.iter().map(|action| {
+            let commands: Vec<_> = action.commands().collect();
+            (action.id.as_str(), action.label.in_language("nl"), commands)
+        });
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                ("talk", "Praten", vec!["talk", "stopTalking"]),
+                ("stopAll", "Talk", vec!["talk"]),
+            ]
+        );
+        assert_eq!(actions[0].interface.to_string(), "com.alice:voice@1");
+        assert_eq!(actions[1].release_command, None);
+    }
+
+    #[test]
+    fn an_action_needs_an_id_a_label_an_interface_and_a_command() {
+        let whole = with_actions(&[("talk", ACTION)]);
+        assert!(Manifest::parse(&whole).is_ok());
+        for field in ["label", "interface", "command"] {
+            assert_refused(
+                &with_actions(&[("talk", &without(ACTION, field))]),
+                &["line 13", "actions", &format!("missing field `{field}`")],
+            );
+        }
+        assert_refused(
+            &whole.replace("id = \"talk\"\n", ""),
+            &["line 13", "actions", "missing field `id`"],
+        );
+        for (field, value, expected) in [
+            ("label", "\"\"", "is not a text the app can show"),
+            ("label", "{ nl = \"Praten\" }", "`en` is missing"),
+            ("interface", "\"voice\"", "\"voice\" is not an interface"),
+            ("hold", "true", "unknown field `hold`"),
+            ("key", "\"Space\"", "unknown field `key`"),
+        ] {
+            assert_refused(
+                &with_actions(&[("talk", &changed(ACTION, field, value))]),
+                &["actions", expected],
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_or_a_command_that_is_not_one_is_refused_in_an_action() {
+        let long = "a".repeat(101);
+        for name in ["", "1", "stop-all", "stop all", "stop.all", "é", &long] {
+            let quoted = format!("{name:?}");
+            assert_refused(
+                &with_actions(&[(name, ACTION)]),
+                &[
+                    "line 14, `actions.id`",
+                    &quoted,
+                    "is not the id of an action",
+                ],
+            );
+            for field in ["command", "releaseCommand"] {
+                assert_refused(
+                    &with_actions(&[("talk", &changed(ACTION, field, &quoted))]),
+                    &["actions", field, &quoted, "is not the name of a command"],
+                );
+            }
+        }
+        let longest = "a".repeat(100);
+        assert!(Manifest::parse(&with_actions(&[(&longest, ACTION)])).is_ok());
+    }
+
+    #[test]
+    fn a_module_has_so_many_actions_at_most_and_each_has_its_own_id() {
+        let ids: Vec<_> = (0..51).map(|index| format!("a{index}")).collect();
+        let actions: Vec<_> = ids.iter().map(|id| (id.as_str(), ACTION)).collect();
+        assert!(Manifest::parse(&with_actions(&actions[..50])).is_ok());
+        assert_refused(
+            &with_actions(&actions),
+            &["`actions` has 51, and 50 is the most"],
+        );
+        assert_refused(
+            &with_actions(&[("talk", ACTION), ("stop", ACTION), ("talk", ACTION)]),
+            &["`actions` has talk twice"],
+        );
+    }
+
+    /// The key of an action gives its own module a command, and no other one.
+    #[test]
+    fn an_action_is_for_an_interface_that_the_module_implements() {
+        let of_another = changed(ACTION, "interface", "\"streamline:deck@1\"");
+
+        assert_refused(
+            &with_actions(&[("talk", &of_another)]),
+            &[
+                "the action talk",
+                "streamline:deck@1 is not in `implements`",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_action_for_an_interface_of_the_app_has_one_of_its_commands() {
+        let deck = |command: &str| {
+            let fields = changed(ACTION, "interface", "\"streamline:deck@1\"");
+            let fields = changed(&fields, "command", command);
+            with(WINDOW, "implements = [\"streamline:deck@1\"]") + &action("go", &fields)
+        };
+
+        assert!(Manifest::parse(&deck("\"play\"")).is_ok());
+        assert_refused(
+            &deck("\"plya\""),
+            &["the action go", "streamline:deck@1 has no command `plya`"],
+        );
+        assert_refused(
+            &deck("\"load\""),
+            &["the action go: `load` of streamline:deck@1 needs arguments, and a key gives none"],
+        );
+        assert_refused(
+            &deck("\"play\"").replace("deck@1", "dekc@1"),
+            &["the action go: this version of Streamline has no streamline:dekc@1"],
+        );
+    }
+
     fn port(name: &str, kind: &str) -> String {
         format!("\n[[ports]]\nname = \"{name}\"\nlabel = \"Port\"\ntype = \"{kind}\"\n")
     }
@@ -1603,16 +1850,11 @@ type = "sidechain"
     }
 
     #[test]
-    fn the_fields_of_later_host_apis_are_refused_by_name() {
-        for (field, tables) in [
-            ("actions", "[[actions]]\nid = \"talk\"\nhold = true"),
-            ("dsp", "[[dsp]]\nname = \"gain\""),
-        ] {
-            assert_refused(
-                &format!("{WINDOW}\n{tables}\n"),
-                &[&format!("unknown field `{field}`")],
-            );
-        }
+    fn a_field_of_a_later_host_api_is_refused_by_name() {
+        assert_refused(
+            &format!("{WINDOW}\n[[dsp]]\nname = \"gain\"\n"),
+            &["unknown field `dsp`"],
+        );
     }
 
     /// The author may have given a range that is too wide, and then the user reads this.
@@ -1620,7 +1862,7 @@ type = "sidechain"
     fn something_unknown_may_need_a_newer_streamline() {
         let hint = "The module may need a newer version of Streamline";
         for text in [
-            format!("{WINDOW}\n[[actions]]\nid = \"talk\"\n"),
+            format!("{WINDOW}\n[[dsp]]\nname = \"gain\"\n"),
             format!("{WINDOW}resizable = true"),
             format!(
                 "{WINDOW}{}",
@@ -1644,7 +1886,7 @@ type = "sidechain"
 
             assert_eq!(Manifest::parse(&manifest), expected);
             assert_eq!(
-                Manifest::parse(&format!("{manifest}\n[[actions]]\nid = \"talk\"\n")),
+                Manifest::parse(&format!("{manifest}\n[[dsp]]\nname = \"gain\"\n")),
                 expected
             );
         }
@@ -1714,7 +1956,7 @@ type = "sidechain"
         let second = Version::new(2, 0, 0);
         let refused = |range: &str| {
             let text = format!(
-                "{}\n[[actions]]\nid = \"talk\"\n",
+                "{}\n[[dsp]]\nname = \"gain\"\n",
                 WINDOW.replace("^1.0.0", range)
             );
             Manifest::parse_for(&text, &second).unwrap_err()
@@ -1723,10 +1965,7 @@ type = "sidechain"
         let err = refused(">=1.0");
         assert!(matches!(err, ManifestError::NeverTested { .. }), "{err:?}");
         let message = err.to_string();
-        for part in [
-            "never tested with host API 2.0.0",
-            "unknown field `actions`",
-        ] {
+        for part in ["never tested with host API 2.0.0", "unknown field `dsp`"] {
             assert!(message.contains(part), "no {part:?} in: {message}");
         }
 

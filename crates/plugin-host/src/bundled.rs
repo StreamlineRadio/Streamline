@@ -1,8 +1,10 @@
 //! `modules/bundled.toml`: the built-in modules that ship with the app. A built-in is not a
-//! package yet (PKG-05), so until it is, the id is all the host knows of it.
+//! package yet (PKG-05), so until it is, its id and its actions are all the host knows of it.
+
+use std::collections::HashMap;
 
 use serde::Deserialize;
-use streamline_plugin_api::ModuleId;
+use streamline_plugin_api::{Action, ModuleId, check_actions};
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum BundledError {
@@ -12,24 +14,31 @@ pub enum BundledError {
     NotReserved(ModuleId),
     #[error("bundled.toml has {0} twice")]
     Twice(ModuleId),
+    #[error("bundled.toml has actions of {0}, which is not in `modules`")]
+    ActionsOfNoModule(String),
 }
 
-/// The ids of the built-in modules, in the order the file has them.
+/// The built-in modules, in the order the file has them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bundled {
     ids: Vec<ModuleId>,
+    /// By module id.
+    actions: HashMap<String, Vec<Action>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     modules: Vec<ModuleId>,
+    /// Those that the manifest of each module would have.
+    #[serde(default)]
+    actions: HashMap<String, Vec<Action>>,
 }
 
 impl Bundled {
     /// Reads the text of `bundled.toml`.
     pub fn parse(text: &str) -> Result<Bundled, BundledError> {
-        let File { modules } =
+        let File { modules, actions } =
             toml::from_str(text).map_err(|err| BundledError::Invalid(err.to_string()))?;
         for (position, id) in modules.iter().enumerate() {
             if !id.is_reserved() {
@@ -39,7 +48,17 @@ impl Bundled {
                 return Err(BundledError::Twice(id.clone()));
             }
         }
-        Ok(Bundled { ids: modules })
+        for (module_id, actions) in &actions {
+            if !modules.iter().any(|id| id.as_str() == module_id) {
+                return Err(BundledError::ActionsOfNoModule(module_id.clone()));
+            }
+            check_actions(actions)
+                .map_err(|problem| BundledError::Invalid(format!("{module_id}: {problem}")))?;
+        }
+        Ok(Bundled {
+            ids: modules,
+            actions,
+        })
     }
 
     pub fn ids(&self) -> &[ModuleId] {
@@ -48,6 +67,11 @@ impl Bundled {
 
     pub fn contains(&self, id: &ModuleId) -> bool {
         self.ids.contains(id)
+    }
+
+    /// What the user can give a key, of this module.
+    pub fn actions(&self, module_id: &str) -> &[Action] {
+        self.actions.get(module_id).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -73,6 +97,61 @@ mod tests {
         );
         assert!(bundled.contains(&id("streamline.deck")));
         assert!(!bundled.contains(&id("streamline.library")));
+    }
+
+    /// As the manifest of the module would have it, with the id of the module in the name of the table.
+    #[test]
+    fn a_built_in_module_has_its_actions_in_the_file() {
+        let bundled = Bundled::parse(
+            r#"
+modules = ["streamline.deck", "streamline.microphone"]
+
+[[actions."streamline.microphone"]]
+id = "talk"
+label = { en = "Talk", nl = "Praten" }
+interface = "streamline:microphone@1"
+command = "pttDown"
+releaseCommand = "pttUp"
+"#,
+        )
+        .unwrap();
+
+        let [talk] = bundled.actions("streamline.microphone") else {
+            panic!("one action");
+        };
+        assert_eq!(talk.label.in_language("nl"), "Praten");
+        assert_eq!(talk.commands().collect::<Vec<_>>(), ["pttDown", "pttUp"]);
+        assert_eq!(bundled.actions("streamline.deck"), []);
+    }
+
+    #[test]
+    fn the_actions_in_the_file_are_checked() {
+        let refusal = |module: &str, command: &str| {
+            let text = format!(
+                "modules = [\"streamline.deck\"]\n\
+                 [[actions.\"{module}\"]]\nid = \"play\"\nlabel = \"Play\"\n\
+                 interface = \"streamline:deck@1\"\ncommand = \"{command}\"\n"
+            );
+            Bundled::parse(&text).map_err(|err| err.to_string())
+        };
+
+        assert!(refusal("streamline.deck", "play").is_ok());
+        for (module, command, expected) in [
+            ("streamline.deck", "plya", "has no command `plya`"),
+            (
+                "streamline.deck",
+                "load",
+                "the action play: `load` of streamline:deck@1 needs arguments",
+            ),
+            (
+                "streamline.queue",
+                "play",
+                "streamline.queue, which is not in `modules`",
+            ),
+        ] {
+            let problem = refusal(module, command).unwrap_err();
+            assert!(problem.contains(expected), "{problem}");
+        }
     }
 
     #[test]

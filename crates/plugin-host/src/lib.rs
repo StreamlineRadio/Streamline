@@ -31,6 +31,7 @@ mod folders;
 #[cfg(test)]
 mod greedy_logic;
 mod host_api;
+mod hotkeys;
 mod http;
 mod install;
 mod lifecycle;
@@ -77,11 +78,12 @@ pub use discovery::{
     Relation, discover, is_package_file,
 };
 pub use folders::{Folders, OwnFolderError, UserFolder};
+pub use hotkeys::ListedAction;
 pub use install::{InstallError, Installer, PluginUpdate, VersionChange};
 pub use lifecycle::{
-    InstalledPackage, LifecycleParts, ListedModule, MODULE_INTERFACE, MODULES_INSTANCE,
-    MODULES_INTERFACE, ModuleLifecycle, ModuleState, ModuleStatus, ModuleStop, ModuleWindow,
-    RemoveError, StopReason, StoppedRun, SwitchError,
+    ActionAnswer, InstalledPackage, LifecycleParts, ListedModule, MODULE_INTERFACE,
+    MODULES_INSTANCE, MODULES_INTERFACE, ModuleLifecycle, ModuleState, ModuleStatus, ModuleStop,
+    ModuleWindow, RemoveError, StopReason, StoppedRun, SwitchError,
 };
 pub use logic::{InstanceState, LoadError, Logic, MAX_LOGIC_BYTES};
 pub use module_messages::{MODULE_MESSAGES_INTERFACE, ModuleMessage, ModuleMessages};

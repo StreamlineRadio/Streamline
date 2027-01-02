@@ -26,7 +26,7 @@ use crate::eq::{Band, EqHandle};
 use crate::fade::FadeHandle;
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
-use crate::input_port::InputPort;
+use crate::input_port::{InputPort, Inputs};
 use crate::levels::level_ring;
 use crate::live_key::LiveKey;
 use crate::master::{MasterHandle, add_master_bus};
@@ -1086,6 +1086,7 @@ struct Studio {
     choice: ClockChoice,
     /// Devices that follow the clock.
     follower: OutputSink,
+    inputs: Inputs,
     input: InputPort,
     master: MasterHandle,
     decks: Vec<(u32, Deck, PlayerHandle)>,
@@ -1109,14 +1110,15 @@ impl Studio {
             .output_sinks()
             .take(Backend::Device, ClockState::new())
             .unwrap();
-        let input = engine.input();
+        let inputs = engine.inputs();
         Self {
             engine,
             sink,
             clock,
             choice,
             follower,
-            input,
+            input: inputs.port(),
+            inputs,
             master: MasterHandle::default(),
             decks: Vec::new(),
             added_decks: 0,
@@ -1132,7 +1134,7 @@ impl Studio {
             let node = builder.add_metered(*stable_id, player.node());
             builder.connect(node, bus.input);
         }
-        let input = builder.add(self.input.node());
+        let input = builder.add(self.input.source().node());
         builder.connect(input, bus.input);
         for sink in [&self.sink, &self.follower] {
             builder.send(bus.output, sink.number(), &ParameterHandle::new(1.0), true);
@@ -1209,12 +1211,13 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
         studio.sink.play_on(silent_device(name));
         studio.wait_for_the_device();
         studio.follower.play_on(silent_device("follower"));
-        studio
-            .input
-            .open(microphone("microphone", 2, 44_100).into())
-            .unwrap();
+        drop(studio.input.stop());
+        let microphone = microphone("microphone", 2, 44_100);
+        let microphone = studio.inputs.open(microphone.into(), 128).unwrap();
+        studio.input.start(microphone);
         studio.wait_for_the_next_blocks();
-        studio.choice.choose(studio.input.clock());
+        let device = studio.input.device().unwrap();
+        studio.choice.choose(device.clock());
         studio.wait_for_the_device();
         studio.wait_for_the_next_blocks();
         studio.choice.choose(&studio.clock);

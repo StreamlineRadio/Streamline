@@ -178,7 +178,7 @@ Two more cases have a short gap:
 ## Consequences
 
 - Each follower is one more ring and one more resampler on the render thread. At most 8 output devices can be open, and the ninth gives an error in its window. Inputs have no limit of their own.
-- The outputs come from `Engine::output_sinks`, each with a `ClockState`. #209 gets a microphone from `Engine::input`: a node for the graph that is silent while its device is missing, and `InputPort::is_missing` to tell the user.
+- The outputs come from `Engine::output_sinks`, each with a `ClockState`. A microphone comes from `Engine::inputs`: a node for the graph that is silent while its device is missing, and `InputPort::is_missing` to tell the user (ADR 0010).
 - Every device that is open is in the menu by itself, through `clock_devices` and `streamline:audio-clock@1`.
 - An output still has to take 48 kHz. An input can have any rate.
 

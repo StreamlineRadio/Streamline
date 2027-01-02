@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
-use streamline_audio::graph::{Graph, GraphBuilder};
+use streamline_audio::graph::{Graph, GraphBuilder, Node};
 use streamline_audio::limiter::LOOKAHEAD_FRAMES;
 use streamline_audio::master::MasterHandle;
 use streamline_audio::player::PlayerHandle;
@@ -15,14 +15,16 @@ use streamline_audio::scheduler::{Timeline, timeline};
 use streamline_audio::tap::tap_ring;
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
-use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
+use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, MICROPHONE_MODULE_ID};
 use streamline_core::routing::{
-    Edge, Endpoint, IN, OUT, Origin, Routing, SIDECHAIN, TargetKind, UtilityNode, UtilityParams,
+    Edge, Endpoint, IN, OUT, Origin, Routing, SELF_MONITOR, SIDECHAIN, TargetKind, UtilityNode,
+    UtilityParams,
 };
 use streamline_media::{Deck, DeckEvent, ReadGate};
 
 use crate::audio::EnginePlayer;
 use crate::audio::tests::song;
+use crate::microphone::EngineMicrophone;
 use crate::test_host::{deck_routing, default_routing};
 use crate::wiring::{PlayingDevice, Wiring};
 
@@ -40,6 +42,7 @@ struct Studio {
     wiring: Wiring,
     next_id: Cell<u32>,
     playback: Playback,
+    microphones: Vec<Arc<EngineMicrophone>>,
 }
 
 /// What the engine does with the graphs of the wiring. Each plays `BLOCKS` blocks as soon as it is
@@ -53,6 +56,15 @@ struct Playback {
     /// What the device with sink 0 plays, where `SPEAKERS` is, and the one with sink 1.
     outputs: Vec<Block>,
     phones: Vec<Block>,
+}
+
+/// What a microphone records here: `LEVEL`, all the time.
+struct Voice;
+
+impl Node for Voice {
+    fn process(&mut self, _inputs: &[Block], output: &mut Block) {
+        *output = [[LEVEL; BLOCK_FRAMES]; 2];
+    }
 }
 
 struct TestDeck {
@@ -111,6 +123,7 @@ impl Studio {
         let mut studio = Self {
             directory: tempfile::tempdir().unwrap(),
             next_id: Cell::new(100),
+            microphones: Vec::new(),
             playback: Playback {
                 timeline: new_timeline(),
                 current: wiring.graph(),
@@ -160,6 +173,12 @@ impl Studio {
         }
     }
 
+    fn microphone(&self, window: &str) -> Arc<EngineMicrophone> {
+        let meter = self.next_id.replace(self.next_id.get() + 1);
+        let add_input = Box::new(|builder: &mut GraphBuilder| builder.add(Voice));
+        Arc::new(EngineMicrophone::new(window.to_owned(), meter, add_input))
+    }
+
     fn playing_deck(&self, window: &str) -> TestDeck {
         let deck = self.deck(window, &self.constant_song());
         deck.play();
@@ -187,10 +206,15 @@ impl Studio {
         }
         assert_eq!(routing.check(), Ok(()));
         let Self {
-            wiring, playback, ..
+            wiring,
+            playback,
+            microphones,
+            ..
         } = self;
         let next_id = || self.next_id.replace(self.next_id.get() + 1);
-        let change = wiring.change(&players, &routing, next_id, |graph| playback.take(graph));
+        let change = wiring.change(&players, microphones, &routing, next_id, |graph| {
+            playback.take(graph)
+        });
         if let Some(change) = change {
             meanwhile(wiring, playback);
             let is_over = wiring.finish(&change, next_id, |graph| playback.take(graph));
@@ -824,7 +848,7 @@ fn what_leaves_is_there_until_the_newest_graph_has_faded_it_out() {
     let players = [deck.player.clone()];
     let routing = deck_routing(["a"]);
 
-    let change = wiring.change(&players, &routing, || 0, |graph| playback.take(graph));
+    let change = wiring.change(&players, &[], &routing, || 0, |graph| playback.take(graph));
     let change = change.expect("the bus leaves");
     // As for an encoder that starts.
     let newest = wiring.graph();
@@ -901,4 +925,384 @@ fn a_device_that_plays_on_after_a_switch_never_plays_what_its_old_layout_did_not
 
     studio.set_devices(vec![device(0, &[("next", 1.0)])]);
     assert_ramps(&studio.playback.outputs, 0.0, LEVEL);
+}
+
+/// A connection by hand from what a DJ hears of the microphone.
+fn from_self_monitor(microphone: &str, to: &str) -> Edge {
+    let mut edge = edge(microphone, to);
+    edge.from.port = SELF_MONITOR.to_owned();
+    edge
+}
+
+#[track_caller]
+fn assert_silent(blocks: &[Block]) {
+    assert!(!blocks.is_empty());
+    let loudest = blocks.iter().flatten().flatten();
+    let loudest = loudest.fold(0.0, |peak: f32, sample| peak.max(sample.abs()));
+    assert_eq!(loudest, 0.0);
+}
+
+#[test]
+fn a_microphone_is_on_the_stream_only_while_its_button_is_down() {
+    let mut studio = Studio::new();
+    let on_air = studio.microphone("mic");
+    studio.microphones = vec![Arc::clone(&on_air)];
+    let windows = [
+        ("mic", MICROPHONE_MODULE_ID),
+        (SPEAKERS, LOCAL_OUTPUT_MODULE_ID),
+    ];
+    let routing = default_routing(windows);
+
+    studio.change(&[], &routing);
+    assert_silent(&studio.playback.stream);
+    assert_silent(&studio.playback.outputs);
+
+    // Its DJ hears it, and nobody else.
+    on_air.set_self_monitor(true);
+    studio.listen();
+    assert_silent(&studio.playback.stream);
+    assert_fades(&studio.playback.outputs, 0.0, LEVEL);
+
+    // A new graph changes nothing about that.
+    let deck = studio.playing_deck("a");
+    studio.change(&[&deck], &routing);
+    assert_eq!(studio.playback.graphs, 1);
+    assert_silent(&studio.playback.stream);
+    assert_stays(&studio.playback.outputs, LEVEL);
+
+    on_air.set_talking(true);
+    studio.listen();
+    assert_fades(&studio.playback.stream, 0.0, LEVEL);
+    assert_stays(&studio.playback.outputs, LEVEL);
+    studio.change(&[], &routing);
+    assert_stays(&studio.playback.stream, LEVEL);
+
+    on_air.set_gain_db(None);
+    studio.listen();
+    assert_fades(&studio.playback.stream, LEVEL, 0.0);
+    assert_fades(&studio.playback.outputs, LEVEL, 0.0);
+    on_air.set_gain_db(Some(0.0));
+    studio.listen();
+
+    on_air.set_talking(false);
+    studio.listen();
+    assert_fades(&studio.playback.stream, LEVEL, 0.0);
+    assert_stays(&studio.playback.outputs, LEVEL);
+}
+
+#[test]
+fn a_microphone_that_leaves_while_it_is_on_air_fades_out_and_one_that_comes_is_silent() {
+    let mut studio = Studio::new();
+    let old = studio.microphone("old");
+    studio.microphones = vec![Arc::clone(&old)];
+    old.set_talking(true);
+    studio.change(&[], &default_routing([("old", MICROPHONE_MODULE_ID)]));
+    studio.listen();
+    assert_stays(&studio.playback.stream, LEVEL);
+
+    studio.microphones = vec![studio.microphone("new")];
+    studio.change(&[], &default_routing([("new", MICROPHONE_MODULE_ID)]));
+
+    assert_fades(&studio.playback.stream, LEVEL, 0.0);
+    studio.listen();
+    assert_silent(&studio.playback.stream);
+}
+
+#[test]
+fn what_a_dj_hears_of_a_microphone_never_gets_to_the_master_by_hand() {
+    let ways: [Vec<Edge>; 5] = [
+        vec![from_self_monitor("mic", "host:master")],
+        vec![
+            from_self_monitor("mic", "node:gain"),
+            edge("node:gain", "host:master"),
+        ],
+        vec![
+            from_self_monitor("mic", "bus:voice"),
+            edge("bus:voice", "node:gain"),
+            edge("node:gain", "host:master"),
+        ],
+        vec![
+            from_self_monitor("mic", "host:monitor"),
+            edge("host:monitor", "host:master"),
+        ],
+        vec![
+            from_self_monitor("mic", "node:gain"),
+            edge("node:gain", "bus:voice"),
+            edge("bus:voice", "host:monitor"),
+            edge("host:monitor", "host:master"),
+        ],
+    ];
+    for edges in ways {
+        let mut studio = Studio::new();
+        let mic = studio.microphone("mic");
+        mic.set_self_monitor(true);
+        studio.microphones = vec![mic];
+        let way = format!("{edges:?}");
+        let mut routing = Routing {
+            nodes: vec![gain("gain", Some(0.0))],
+            buses: vec!["voice".parse().unwrap()],
+            edges,
+            ..Routing::default()
+        };
+
+        studio.change(&[], &routing);
+        assert_silent(&studio.playback.stream);
+
+        // The DJ hears it until the last connection to the master is there.
+        let to_master = routing.edges.pop().unwrap();
+        if to_master.from.node != "mic".parse().unwrap() {
+            let from = to_master.from.node.to_string();
+            routing.edges.push(edge(&from, SPEAKERS));
+            studio.change(&[], &routing);
+            studio.listen();
+            assert_stays(&studio.playback.outputs, LEVEL);
+            assert_silent(&studio.playback.stream);
+        }
+        routing.edges.push(to_master);
+        studio.change(&[], &routing);
+        assert_silent(&studio.playback.stream);
+        studio.listen();
+        assert!(
+            studio.playback.stream.iter().all(|it| *it == SILENCE),
+            "{way}"
+        );
+    }
+}
+
+fn delay(id: &str) -> UtilityNode {
+    UtilityNode {
+        id: id.to_owned(),
+        params: UtilityParams::Delay {
+            time_ms: 100.0,
+            feedback: 0.9,
+        },
+    }
+}
+
+/// A chain of nodes that a sound stays in for seconds, and a bus.
+fn with_delays(edges: &[(&str, &str)]) -> Routing {
+    let eq = UtilityNode {
+        id: "eq".to_owned(),
+        params: UtilityParams::Eq {
+            low_db: 0.0,
+            mid_db: 0.0,
+            high_db: 0.0,
+        },
+    };
+    Routing {
+        buses: vec!["echo".parse().unwrap()],
+        ..routing(vec![delay("first"), eq, delay("second")], edges)
+    }
+}
+
+/// A microphone that its DJ hears, in the first of `with_delays`, and with these other connections.
+/// The delays are full of it.
+fn studio_with_full_delays(edges: &[(&str, &str)]) -> Studio {
+    let mut studio = Studio::new();
+    let mic = studio.microphone("mic");
+    mic.set_self_monitor(true);
+    studio.microphones = vec![mic];
+    let mut routing = with_delays(edges);
+    routing.edges.push(from_self_monitor("mic", "node:first"));
+    studio.change(&[], &routing);
+    studio.play_for_a_while();
+    assert_silent(&studio.playback.stream);
+    assert!(studio.dj_hears_something());
+    studio
+}
+
+impl Studio {
+    /// Longer than the delays here.
+    fn play_for_a_while(&mut self) {
+        for _ in 0..20 {
+            self.playback.play();
+        }
+    }
+
+    fn dj_hears_something(&self) -> bool {
+        let last = samples(&self.playback.outputs, 0).into_iter().last();
+        last.unwrap() > 0.1
+    }
+
+    /// Makes these changes one after the other. Nothing gets on the stream meanwhile or after it.
+    #[track_caller]
+    fn assert_silent_through(&mut self, changes: &[&[(&str, &str)]]) {
+        for edges in changes {
+            self.change(&[], &with_delays(edges));
+            assert_silent(&self.playback.stream);
+        }
+        self.play_for_a_while();
+        assert_silent(&self.playback.stream);
+    }
+}
+
+#[test]
+fn a_delay_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+    let to_speakers = ("node:first", SPEAKERS);
+    let to_master = ("node:first", "host:master");
+    let ways: [&[&[(&str, &str)]]; 5] = [
+        &[&[to_master]],
+        // What the delay still has counts, and not whether a microphone goes into it.
+        &[&[to_speakers], &[to_master]],
+        &[&[to_speakers], &[], &[to_master]],
+        &[
+            &[],
+            &[("node:first", "bus:echo")],
+            &[("node:first", "bus:echo"), ("bus:echo", "host:master")],
+        ],
+        // The bus comes from the delay, and goes to the master in the same change.
+        &[
+            &[("node:first", "bus:echo"), ("bus:echo", SPEAKERS)],
+            &[("bus:echo", "host:master")],
+        ],
+    ];
+    for changes in ways {
+        let mut studio = studio_with_full_delays(&[to_speakers]);
+        studio.assert_silent_through(changes);
+    }
+}
+
+#[test]
+fn a_chain_of_delays_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+    let chain = [
+        ("node:first", "node:eq"),
+        ("node:eq", "bus:echo"),
+        ("bus:echo", "node:second"),
+        ("node:second", SPEAKERS),
+    ];
+    let mut studio = studio_with_full_delays(&chain);
+    studio.assert_silent_through(&[&chain, &[], &[("node:second", "host:master")]]);
+
+    // It gets from one delay into the other after the microphone left.
+    let mut studio = studio_with_full_delays(&[("node:first", SPEAKERS)]);
+    let on = [("node:first", "node:second"), ("node:second", SPEAKERS)];
+    studio.change(&[], &with_delays(&on));
+    studio.play_for_a_while();
+    assert!(studio.dj_hears_something());
+    studio.assert_silent_through(&[&[], &[("node:second", "host:master")]]);
+}
+
+#[test]
+fn a_delay_forgets_what_a_dj_heard_of_a_microphone_whose_window_closed() {
+    let to_speakers = [("node:first", SPEAKERS)];
+    let mut studio = studio_with_full_delays(&to_speakers);
+
+    studio.microphones.clear();
+    let mut routing = with_delays(&to_speakers);
+    routing.edges.push(from_self_monitor("mic", "node:first"));
+    studio.change(&[], &routing);
+    studio.listen();
+    assert!(studio.dj_hears_something());
+
+    studio.assert_silent_through(&[&to_speakers, &[("node:first", "host:master")]]);
+}
+
+/// A new node is a gap in the sound that goes through it, so it only comes when it has to.
+#[test]
+fn a_node_that_only_listens_to_a_microphone_or_is_new_already_stays() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    let mic = studio.microphone("mic");
+    mic.set_self_monitor(true);
+    studio.microphones = vec![mic];
+    let mut listens = routing(
+        vec![ducker("ducker")],
+        &[("a", "node:ducker"), ("node:ducker", "host:master")],
+    );
+    let mut key = sidechain("mic", "node:ducker");
+    key.from.port = SELF_MONITOR.to_owned();
+    listens.edges.push(key);
+    studio.change(&[&deck], &listens);
+    studio.change(&[&deck], &listens);
+    assert_eq!(studio.playback.graphs, 0);
+
+    let mut studio = studio_with_full_delays(&[("node:first", SPEAKERS)]);
+    let to_master = with_delays(&[("node:first", "host:master")]);
+    studio.change(&[], &to_master);
+    studio.change(&[], &to_master);
+    assert_eq!(studio.playback.graphs, 0);
+}
+
+/// As the engine does it: the change is over in the first block in which what leaves is silent.
+#[test]
+fn the_monitor_forgets_what_a_dj_heard_of_a_microphone_before_it_goes_to_the_master() {
+    let mut studio = Studio::new();
+    let mic = studio.microphone("mic");
+    mic.set_self_monitor(true);
+    studio.microphones = vec![mic];
+    let mut routing = routing(vec![], &[("host:monitor", SPEAKERS)]);
+    routing.edges.push(from_self_monitor("mic", "host:monitor"));
+    studio.change(&[], &routing);
+    studio.listen();
+    assert_stays(&studio.playback.outputs, LEVEL);
+
+    routing.edges.push(edge("host:monitor", "host:master"));
+    let (mut timeline, mut stream) = (new_timeline(), Vec::new());
+    let Studio {
+        wiring,
+        microphones,
+        playback,
+        ..
+    } = &mut studio;
+    let current = &mut playback.current;
+    let change = wiring.change(&[], microphones, &routing, || 0, |graph| *current = graph);
+    let change = change.expect("the microphone leaves the monitor");
+    while !wiring.finish(&change, || 0, |graph| *current = graph) {
+        timeline.render(current);
+        stream.push(*current.output());
+    }
+    for _ in 0..BLOCKS {
+        timeline.render(current);
+        stream.push(*current.output());
+    }
+
+    assert_silent(&stream);
+}
+
+/// The engine plays nothing during these changes, so what leaves never fades out.
+#[test]
+fn the_monitor_forgets_what_a_dj_heard_of_a_microphone_while_the_engine_stalls() {
+    let to_speakers = edge("host:monitor", SPEAKERS);
+    let to_master = edge("host:monitor", "host:master");
+    let at_once = vec![vec![to_speakers.clone(), to_master.clone()]];
+    let after_it = vec![
+        vec![to_speakers.clone()],
+        vec![to_speakers.clone(), to_master],
+    ];
+    for changes in [at_once, after_it] {
+        let mut studio = Studio::new();
+        let mic = studio.microphone("mic");
+        mic.set_self_monitor(true);
+        studio.microphones = vec![mic];
+        let mut before = routing(vec![], &[]);
+        before.edges = vec![
+            to_speakers.clone(),
+            from_self_monitor("mic", "host:monitor"),
+        ];
+        studio.change(&[], &before);
+        studio.listen();
+        assert_stays(&studio.playback.outputs, LEVEL);
+
+        let Studio {
+            wiring,
+            microphones,
+            playback,
+            ..
+        } = &mut studio;
+        for edges in changes {
+            let mut routing = before.clone();
+            routing.edges = edges;
+            let current = &mut playback.current;
+            let change = wiring.change(&[], microphones, &routing, || 0, |graph| *current = graph);
+            while change
+                .as_ref()
+                .is_some_and(|change| !wiring.finish(change, || 0, |graph| *current = graph))
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        studio.listen();
+
+        assert_silent(&studio.playback.stream);
+    }
 }

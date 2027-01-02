@@ -4,6 +4,7 @@
 //! of the device and at its own rate. Whoever opens the input reads the ring, picks the channels and
 //! converts the rate. A ring that nobody empties in time drops its oldest frames and counts them.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -32,10 +33,22 @@ use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice};
 use crate::realtime::build_input_stream;
 use crate::xruns::XrunCounters;
 
+/// The buffer sizes that an input can be asked for, in frames of the device. It is a buffer of its
+/// own: that of the outputs stays at 256.
+pub const BUFFER_FRAMES: RangeInclusive<u32> = 64..=256;
+
 /// An input device to open. Finding one can wait on the sound server, like `find_output`.
 pub struct FoundInput(FoundDevice);
 
-#[cfg(all(test, debug_assertions))]
+impl FoundInput {
+    /// As `list_devices` has it. `None` when the host can't give it.
+    pub fn device_id(&self) -> Option<String> {
+        let plugged = self.0.plugged.as_ref()?;
+        Some(plugged.id.to_string())
+    }
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
 impl From<cpal::Device> for FoundInput {
     fn from(device: cpal::Device) -> Self {
         Self(device.into())
@@ -290,12 +303,13 @@ where
 /// The open input device. Dropping it closes the device.
 pub struct DeviceInput {
     stream: cpal::Stream,
-    _open: Option<Arc<OpenDevice>>,
+    open: Option<Arc<OpenDevice>>,
     live: Arc<AtomicBool>,
     clock: Arc<ClockState>,
     dropped_frames: Arc<AtomicU64>,
     device_id: String,
     device_name: String,
+    channels: usize,
     buffer_frames: Option<u32>,
 }
 
@@ -303,10 +317,13 @@ impl DeviceInput {
     /// Opens the device and records from it at once. The system may ask the user first whether the
     /// app may use the microphone, and then the device is silent until the answer.
     ///
+    /// It is asked for `buffer_frames`, or for the nearest of `BUFFER_FRAMES` and of what it offers.
+    ///
     /// `clock` gets the frames the device recorded, counted at the engine's rate, so the device can
     /// be the engine's clock. `xruns` counts what the device reports.
     pub fn open(
         found: FoundInput,
+        buffer_frames: u32,
         clock: Arc<ClockState>,
         xruns: &XrunCounters,
     ) -> Result<(Self, InputReader), DeviceError> {
@@ -335,26 +352,27 @@ impl DeviceInput {
         let channels = usize::from(config.channels());
         let live = Arc::new(AtomicBool::new(false));
         let dropped_frames = Arc::new(AtomicU64::new(0));
-        let ((stream, ring), buffer_size) =
-            build_with_fallback(buffer_attempts(*config.buffer_size()), |buffer_size| {
-                let build = |ring_frames| {
-                    let ring = Ring::new(ring_frames, channels);
-                    let callback = InputCallback {
-                        ring: Arc::clone(&ring),
-                        channels,
-                        sample_rate: config.sample_rate().into(),
-                        recorded_frames: 0,
-                        clock: Arc::clone(&clock),
-                        live: Arc::clone(&live),
-                        dropped_frames: Arc::clone(&dropped_frames),
-                        xruns: xruns.clone(),
-                    };
-                    let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
-                    Ok((stream, ring))
+        let buffer_frames = buffer_frames.clamp(*BUFFER_FRAMES.start(), *BUFFER_FRAMES.end());
+        let attempts = buffer_attempts(buffer_frames, *config.buffer_size());
+        let ((stream, ring), buffer_size) = build_with_fallback(attempts, |buffer_size| {
+            let build = |ring_frames| {
+                let ring = Ring::new(ring_frames, channels);
+                let callback = InputCallback {
+                    ring: Arc::clone(&ring),
+                    channels,
+                    sample_rate: config.sample_rate().into(),
+                    recorded_frames: 0,
+                    clock: Arc::clone(&clock),
+                    live: Arc::clone(&live),
+                    dropped_frames: Arc::clone(&dropped_frames),
+                    xruns: xruns.clone(),
                 };
-                build_with_room(config.sample_rate(), build, |(stream, _ring)| stream)
-            })
-            .map_err(open_error)?;
+                let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
+                Ok((stream, ring))
+            };
+            build_with_room(config.sample_rate(), build, |(stream, _ring)| stream)
+        })
+        .map_err(open_error)?;
 
         let device_name = device_id.as_ref().map_or_else(String::new, |id| {
             device_name(id, device.description().ok().as_ref())
@@ -366,12 +384,13 @@ impl DeviceInput {
         }
         let input = Self {
             stream,
-            _open: open,
+            open,
             live,
             clock,
             dropped_frames,
             device_name,
             device_id: device_id.map_or_else(String::new, |id| id.to_string()),
+            channels,
             buffer_frames: match buffer_size {
                 BufferSize::Fixed(frames) => Some(frames),
                 BufferSize::Default => None,
@@ -404,9 +423,19 @@ impl DeviceInput {
         &self.device_name
     }
 
+    /// How many channels the device has.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.buffer_frames
+    }
+
+    /// The clock of the device, for `ClockChoice::choose`.
+    pub fn clock(&self) -> &Arc<ClockState> {
+        &self.clock
     }
 
     /// Whether the device records nothing now. A device that is gone never comes back on this
@@ -419,13 +448,23 @@ impl DeviceInput {
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
+
+    /// Records nothing any more, without waiting for the audio host. Dropping the input closes the
+    /// device. That can wait for ever on a sound server that hangs, and until then the device can't
+    /// open again.
+    pub fn stop(&self) {
+        self.live.store(false, Ordering::Release);
+        if let Some(open) = &self.open {
+            open.stop();
+        }
+        self.clock.detach();
+    }
 }
 
 impl Drop for DeviceInput {
     fn drop(&mut self) {
         // Before the stream closes: PipeWire then reports a device that is gone.
-        self.live.store(false, Ordering::Release);
-        self.clock.detach();
+        self.stop();
     }
 }
 
@@ -670,7 +709,8 @@ mod tests {
 
     #[cfg(debug_assertions)]
     fn open(device: cpal::Device) -> Result<(DeviceInput, InputReader), DeviceError> {
-        DeviceInput::open(device.into(), ClockState::new(), &XrunCounters::default())
+        let xruns = XrunCounters::default();
+        DeviceInput::open(device.into(), 256, ClockState::new(), &xruns)
     }
 
     /// The next frames the device records.
@@ -741,6 +781,22 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    fn the_buffer_is_the_one_that_was_asked_for_from_64_to_256_frames() {
+        for (asked, gets) in [(64, 64), (100, 100), (256, 256), (16, 64), (4_096, 256)] {
+            let device = microphone("a buffer of its own", 1, 48_000);
+            let clock = ClockState::new();
+            let (input, mut reader) =
+                DeviceInput::open(device.into(), asked, clock, &XrunCounters::default()).unwrap();
+
+            assert_eq!(input.buffer_frames(), Some(gets));
+            assert_records(&mut reader);
+            let (last, ()) = input.clock().last_callback(|| ()).unwrap();
+            assert_eq!(last.burst_frames, u64::from(gets));
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn a_microphone_that_is_open_is_refused_until_it_closes() {
         let microphone = || microphone("wanted by two", 1, 48_000);
         let (first, _reader) = open(microphone()).unwrap();
@@ -760,7 +816,7 @@ mod tests {
         let device = microphone_that_leaves("unplugged while it opens");
 
         let (input, _reader) =
-            DeviceInput::open(device.into(), clock.clone(), &XrunCounters::default()).unwrap();
+            DeviceInput::open(device.into(), 256, clock.clone(), &XrunCounters::default()).unwrap();
 
         assert!(clock.is_gone());
         assert!(input.is_lost());
@@ -773,7 +829,8 @@ mod tests {
         let clock = ClockState::new();
         let device = microphone("checked", 2, 48_000);
 
-        let (input, mut reader) = DeviceInput::open(device.into(), clock.clone(), &xruns).unwrap();
+        let (input, mut reader) =
+            DeviceInput::open(device.into(), 256, clock.clone(), &xruns).unwrap();
         assert_records(&mut reader);
         // Until the ring is full and drops frames.
         for _ in 0..5_000 {

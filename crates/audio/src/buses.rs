@@ -48,6 +48,12 @@ impl Buses {
         self.monitor.set_muted(muted);
     }
 
+    /// Drops the 2 ms of sound that the limiter of the monitor holds, in the graphs that are built
+    /// from now on.
+    pub fn empty_monitor(&mut self) {
+        self.monitor.start_limiter_over();
+    }
+
     pub fn named(&self) -> &[BusName] {
         &self.named
     }

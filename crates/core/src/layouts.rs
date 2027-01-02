@@ -46,6 +46,7 @@ pub const DECK_MODULE_ID: &str = "streamline.deck";
 pub const LIBRARY_MODULE_ID: &str = "streamline.library";
 pub const LOCAL_OUTPUT_MODULE_ID: &str = "streamline.local-output";
 pub const ENCODERS_MODULE_ID: &str = "streamline.encoders";
+pub const MICROPHONE_MODULE_ID: &str = "streamline.microphone";
 
 /// The id a built-in module has now, for the id it had in layouts of older versions. Any other id
 /// is already current.

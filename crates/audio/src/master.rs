@@ -24,12 +24,16 @@ pub struct MasterHandle {
 /// to the next on a swap: the render thread never runs two graphs at once.
 type SharedLimiter = Arc<AtomicCell<Option<Box<Limiter>>>>;
 
+fn new_limiter() -> SharedLimiter {
+    Arc::new(AtomicCell::new(Some(Box::default())))
+}
+
 impl Default for MasterHandle {
     fn default() -> Self {
         Self {
             level: ParameterHandle::new(1.0),
             mute: ParameterHandle::new(0.0),
-            limiter: Arc::new(AtomicCell::new(Some(Box::default()))),
+            limiter: new_limiter(),
         }
     }
 }
@@ -42,6 +46,12 @@ impl MasterHandle {
 
     pub fn set_muted(&self, muted: bool) {
         self.mute.set(if muted { 1.0 } else { 0.0 });
+    }
+
+    /// Gives the graphs that are built from now on an empty limiter. One that still plays keeps the
+    /// old one to itself, so it can't put that back.
+    pub(crate) fn start_limiter_over(&mut self) {
+        self.limiter = new_limiter();
     }
 
     pub fn node(&self) -> Master {

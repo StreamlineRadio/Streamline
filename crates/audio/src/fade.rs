@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Block;
+use crate::limiter::LOOKAHEAD_FRAMES;
 use crate::parameter::{LastRamp, RAMP_FRAMES, Ramp};
 
 const SILENT: f32 = 0.0;
@@ -98,6 +99,9 @@ pub(crate) fn add(source: &Block, sum: &mut Block) {
     }
 }
 
+/// How long a graph fades: what went into the limiter of the monitor at the end has to come out too.
+const GRAPH_FADE_FRAMES: u32 = RAMP_FRAMES + LOOKAHEAD_FRAMES as u32;
+
 /// Whether every fade of a graph is over.
 #[derive(Clone)]
 pub struct FadesHandle {
@@ -121,7 +125,7 @@ impl FadeCounter {
     pub(crate) fn new(has_fades: bool) -> Self {
         Self {
             are_over: Arc::new(AtomicBool::new(!has_fades)),
-            frames_left: if has_fades { RAMP_FRAMES } else { 0 },
+            frames_left: if has_fades { GRAPH_FADE_FRAMES } else { 0 },
         }
     }
 
@@ -213,8 +217,11 @@ mod tests {
         let mut samples = render(&mut graph, 1);
         assert!(!fades.are_over());
         samples.extend(render(&mut graph, 1));
+        // A limiter still has the end of it.
+        assert!(!fades.are_over());
+        samples.extend(render(&mut graph, 1));
         assert!(fades.are_over());
-        samples.extend(render(&mut graph, 2));
+        samples.extend(render(&mut graph, 1));
 
         assert_fades(&samples, LEVEL, 0.0);
     }

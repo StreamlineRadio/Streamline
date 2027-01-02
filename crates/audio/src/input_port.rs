@@ -2,8 +2,12 @@
 //! 48 kHz stereo, in step with the engine (see `follow`).
 //!
 //! The port stays as long as its place in the routing, with a device or without. While nothing is
-//! open, or the device is gone, the node gives silence and `InputPort::is_missing` says so. The device
-//! can be the engine's clock like any other: that is what `InputPort::clock` is for.
+//! open, or the device is gone, the node gives silence and `InputPort::is_missing` says so.
+//!
+//! Opening and closing a device can wait for ever on a sound server that hangs. `Inputs::open` and
+//! dropping what `InputPort::stop` returns are the parts that do. They need no port, so whoever owns
+//! that doesn't have to lock it meanwhile. Each device has a clock of its own, so one that opens too
+//! late, when the port has another device, changes nothing there.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +24,7 @@ use crate::input::{DeviceInput, FoundInput};
 use crate::xruns::XrunCounters;
 use crate::{Block, SILENCE};
 
-/// The followers that the render thread can be done with before `InputPort::open` looks again.
+/// The followers that the render thread can be done with before `InputPort::start` looks again.
 const DONE_CAPACITY: usize = 2;
 
 /// What the port and its nodes share. The render thread never locks or frees anything here.
@@ -40,18 +44,52 @@ struct RenderSide {
     done: Producer<Box<InputFollower>>,
 }
 
+/// Makes the ports of an engine, and opens the devices for them.
+#[derive(Clone)]
+pub struct Inputs {
+    pace: Arc<EnginePace>,
+    xruns: XrunCounters,
+}
+
+/// A device that records, for `InputPort::start`. Dropping it closes the device.
+pub struct OpenedInput {
+    device: DeviceInput,
+    follower: Box<InputFollower>,
+}
+
+impl Inputs {
+    pub(crate) fn new(pace: Arc<EnginePace>, xruns: XrunCounters) -> Self {
+        Self { pace, xruns }
+    }
+
+    /// A port without a device.
+    pub fn port(&self) -> InputPort {
+        InputPort::new(self.xruns.clone())
+    }
+
+    /// Opens the device with about this buffer (see `DeviceInput::open`). It is heard once a port
+    /// starts it.
+    pub fn open(&self, found: FoundInput, buffer_frames: u32) -> Result<OpenedInput, DeviceError> {
+        let clock = ClockState::new();
+        let (device, reader) =
+            DeviceInput::open(found, buffer_frames, Arc::clone(&clock), &self.xruns)?;
+        Ok(OpenedInput {
+            device,
+            follower: Box::new(InputFollower::new(&self.pace, &clock, reader)),
+        })
+    }
+}
+
 /// The control side of an input. Dropping it closes the device.
 pub struct InputPort {
     shared: Arc<Shared>,
     done: Consumer<Box<InputFollower>>,
-    clock: Arc<ClockState>,
-    pace: Arc<EnginePace>,
     xruns: XrunCounters,
     device: Option<DeviceInput>,
 }
 
 impl InputPort {
-    pub(crate) fn new(pace: Arc<EnginePace>, xruns: XrunCounters) -> Self {
+    fn new(xruns: XrunCounters) -> Self {
         let (done, port_done) = RingBuffer::new(DONE_CAPACITY);
         let render_side = RenderSide {
             current: None,
@@ -64,8 +102,6 @@ impl InputPort {
                 channels: AtomicU32::new(0),
             }),
             done: port_done,
-            clock: ClockState::new(),
-            pace,
             xruns,
             device: None,
         };
@@ -73,28 +109,27 @@ impl InputPort {
         port
     }
 
-    /// The node that gives the sound, for the graph being built. Put it in one graph at a time.
-    pub fn node(&self) -> InputNode {
-        InputNode {
+    /// What gives the sound in the graph.
+    pub fn source(&self) -> InputSource {
+        InputSource {
             shared: Arc::clone(&self.shared),
             xruns: self.xruns.clone(),
         }
     }
 
-    /// Records from this device from now on. The one that was open is closed first, so when this
-    /// fails there is none.
-    pub fn open(&mut self, found: FoundInput) -> Result<(), DeviceError> {
-        self.close();
-        let (device, reader) = DeviceInput::open(found, Arc::clone(&self.clock), &self.xruns)?;
-        let follower = InputFollower::new(&self.pace, &self.clock, reader);
+    /// Records from this device from now on, once the sound of the one before it has faded out. That
+    /// one closes, if `stop` didn't take it.
+    pub fn start(&mut self, opened: OpenedInput) {
+        drop(self.stop());
         while self.done.pop().is_ok() {}
-        self.shared.next.store(Some(Box::new(follower)));
-        self.device = Some(device);
-        Ok(())
+        self.shared.next.store(Some(opened.follower));
+        self.device = Some(opened.device);
     }
 
-    pub fn close(&mut self) {
-        self.device = None;
+    /// Stops the device at once, without waiting for the audio host. Dropping what it returns closes
+    /// it.
+    pub fn stop(&mut self) -> Option<DeviceInput> {
+        self.device.take().inspect(DeviceInput::stop)
     }
 
     /// The device that was opened, also when it is gone since.
@@ -108,16 +143,27 @@ impl InputPort {
         self.device.as_ref().is_none_or(DeviceInput::is_lost)
     }
 
-    /// The clock of the device, for `ClockChoice::choose`. It is the same one for every device that
-    /// this port opens.
-    pub fn clock(&self) -> &Arc<ClockState> {
-        &self.clock
-    }
-
     /// Which channels of the device are heard. The first one on both sides, until this is called.
     pub fn set_channels(&self, channels: InputChannels) {
         let packed = u32::from(channels.left) << u16::BITS | u32::from(channels.right);
         self.shared.channels.store(packed, Ordering::Relaxed);
+    }
+}
+
+/// Makes the nodes of an input. A clone is the same input.
+#[derive(Clone)]
+pub struct InputSource {
+    shared: Arc<Shared>,
+    xruns: XrunCounters,
+}
+
+impl InputSource {
+    /// The node that gives the sound, for the graph being built. Put it in one graph at a time.
+    pub fn node(&self) -> InputNode {
+        InputNode {
+            shared: Arc::clone(&self.shared),
+            xruns: self.xruns.clone(),
+        }
     }
 }
 
@@ -133,7 +179,9 @@ impl Node for InputNode {
         let Some(mut render_side) = self.shared.render_side.take() else {
             return;
         };
-        if !render_side.done.is_full()
+        let current = render_side.current.as_ref();
+        if current.is_none_or(|follower| follower.is_silent())
+            && !render_side.done.is_full()
             && let Some(next) = self.shared.next.take()
             && let Some(previous) = render_side.current.replace(next)
         {
@@ -162,8 +210,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::BLOCK_FRAMES;
     use crate::block_ring::{BlockReader, block_ring};
-    use crate::clock::{ClockChoice, EngineClock};
+    use crate::clock::{ClockChoice, ClockSource, EngineClock, now_nanos};
     use crate::engine::Engine;
     use crate::graph::GraphBuilder;
     use crate::levels::level_ring;
@@ -179,24 +228,25 @@ mod tests {
         engine: Engine,
         choice: ClockChoice,
         output: BlockReader,
+        inputs: Inputs,
         port: InputPort,
     }
 
     impl Studio {
         fn new() -> Self {
             let clock = EngineClock::new(ClockState::new());
-            let mut choice = clock.choice();
+            let choice = clock.choice();
             let (writer, output) = block_ring(8);
             let (levels, _) = level_ring(1);
             let silence = crate::test_nodes::constant_graph(0.0);
             let engine = Engine::start(silence, clock, writer, levels).unwrap();
-            let port = engine.input();
-            choice.choose(port.clock());
+            let inputs = engine.inputs();
             let mut studio = Self {
                 engine,
                 choice,
                 output,
-                port,
+                port: inputs.port(),
+                inputs,
             };
             studio.send_graph();
             studio
@@ -204,12 +254,19 @@ mod tests {
 
         fn send_graph(&mut self) {
             let mut builder = GraphBuilder::new();
-            let node = builder.add(self.port.node());
+            let node = builder.add(self.port.source().node());
             self.engine.send_graph(builder.compile(node).unwrap());
         }
 
         fn open(&mut self, device: cpal::Device) {
-            self.port.open(device.into()).unwrap();
+            drop(self.port.stop());
+            let opened = self.inputs.open(device.into(), 256).unwrap();
+            self.choice.choose(opened.device.clock());
+            self.port.start(opened);
+        }
+
+        fn clock(&self) -> &Arc<ClockState> {
+            self.port.device().unwrap().clock()
         }
 
         /// Until a whole block is this on the left and on the right.
@@ -264,7 +321,7 @@ mod tests {
         studio.wait_for(FIRST, FIRST);
 
         // As the error callback does when it is unplugged.
-        studio.port.clock().lose();
+        studio.clock().lose();
         assert!(studio.port.is_missing());
         assert!(studio.port.device().is_some());
         studio.wait_for(0.0, 0.0);
@@ -273,24 +330,59 @@ mod tests {
         assert!(!studio.port.is_missing());
         studio.wait_for(FIRST, FIRST);
 
-        studio.port.close();
+        drop(studio.port.stop());
         assert!(studio.port.is_missing());
         assert!(studio.port.device().is_none());
         studio.wait_for(0.0, 0.0);
     }
 
+    /// The render thread is the test itself, so that it hears every block.
+    #[test]
+    fn another_device_comes_in_after_the_last_one_has_faded_out() {
+        let pace = Arc::<EnginePace>::default();
+        let inputs = Inputs::new(Arc::clone(&pace), XrunCounters::default());
+        let mut port = inputs.port();
+        let mut node = port.source().node();
+        let mut heard = Vec::new();
+        let mut render_until = |is_there: bool| {
+            for _ in 0..2_000 {
+                pace.set(now_nanos() as i64, BLOCK_FRAMES as u64);
+                let mut block = SILENCE;
+                node.process(&[], &mut block);
+                heard.extend(block[0]);
+                if block[0].iter().all(|sample| (*sample > 0.06) == is_there) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("never {is_there}");
+        };
+        for name in ["first in turn", "second in turn", "third in turn"] {
+            let stopped = port.stop();
+            port.start(
+                inputs
+                    .open(microphone(name, 1, 48_000).into(), 256)
+                    .unwrap(),
+            );
+            drop(stopped);
+            render_until(false);
+            render_until(true);
+        }
+
+        let steps = heard.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        let largest = steps.fold(0.0, f32::max);
+        assert!(largest < FIRST / 10.0, "a jump of {largest}");
+    }
+
     #[test]
     fn the_engine_follows_an_input_that_is_the_clock_also_after_it_opened_again() {
         let mut studio = Studio::new();
-        assert!(Arc::ptr_eq(studio.choice.chosen(), studio.port.clock()));
-
-        let clock = Arc::clone(studio.port.clock());
 
         for _ in 0..3 {
-            let last_device = clock.generation();
             studio.open(microphone("clock", 1, 48_000));
+            let clock = Arc::clone(studio.clock());
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !clock.follows_device_attached_after(last_device) {
+            while clock.source() != ClockSource::Device {
                 assert!(Instant::now() < deadline, "it never follows the input");
                 thread::sleep(Duration::from_millis(1));
             }

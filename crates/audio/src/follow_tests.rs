@@ -19,7 +19,7 @@ use crate::collector::uncollected;
 use crate::device::ManualOutput;
 use crate::engine::{Clock, Engine};
 use crate::follow::{InputChannels, InputFollower, InputTrouble};
-use crate::graph::GraphBuilder;
+use crate::graph::{GraphBuilder, Node};
 use crate::input::{ManualInput, find_input};
 use crate::levels::level_ring;
 use crate::parameter::ParameterHandle;
@@ -27,7 +27,7 @@ use crate::realtime::violations;
 use crate::sink::{SinkControl, SinkFeed, SinkWriter, sink_link};
 use crate::tap::tap_ring;
 use crate::test_nodes::{Gain, Sine, Tone, constant_graph};
-use crate::utility::Bus;
+use crate::utility::{self, Bus, GainHandle};
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE, SILENCE};
 
@@ -156,6 +156,12 @@ struct Speaker {
 /// An input device in a room with a sine.
 struct Microphone {
     timing: Timing,
+    /// The room is silent until then.
+    sine_starts_nanos: u64,
+    /// The gain of push-to-talk.
+    talk: GainHandle,
+    talk_node: utility::Gain,
+    picked: InputChannels,
     clock: Arc<ClockState>,
     callback: ManualInput,
     channels: usize,
@@ -180,6 +186,8 @@ struct Studio {
     late_blocks: u32,
     speakers: Vec<Speaker>,
     microphones: Vec<Microphone>,
+    /// The speakers play the first microphone in place of the sine.
+    plays_the_microphone: bool,
 }
 
 impl Studio {
@@ -202,6 +210,7 @@ impl Studio {
             late_blocks: 0,
             speakers: Vec::new(),
             microphones: Vec::new(),
+            plays_the_microphone: false,
         }
     }
 
@@ -254,8 +263,13 @@ impl Studio {
         clock.attach();
         timing.sample_rate = f64::from(sample_rate);
         timing.start(self.now());
+        let talk = GainHandle::default();
         self.microphones.push(Microphone {
             timing,
+            sine_starts_nanos: 0,
+            talk_node: talk.node(),
+            talk,
+            picked: InputChannels::mono(0),
             follower: InputFollower::new(&self.pace, &clock, reader),
             clock,
             callback,
@@ -379,16 +393,24 @@ impl Studio {
         }
         block[1] = block[0];
         self.frame += BLOCK_FRAMES;
-        for speaker in &mut self.speakers {
-            assert_no_alloc(|| speaker.feed.play(&block));
-        }
         for input in &mut self.microphones {
-            let channels = InputChannels::mono(0);
-            let trouble = assert_no_alloc(|| input.follower.fill(channels, &mut block));
+            let mut recorded = SILENCE;
+            let mut heard = SILENCE;
+            let trouble = assert_no_alloc(|| {
+                let trouble = input.follower.fill(input.picked, &mut recorded);
+                input.talk_node.process(&[recorded], &mut heard);
+                trouble
+            });
             input.troubles.extend(trouble);
-            for sample in block[0] {
+            for sample in heard[0] {
                 input.ear.hear(sample);
             }
+            if self.plays_the_microphone {
+                block = heard;
+            }
+        }
+        for speaker in &mut self.speakers {
+            assert_no_alloc(|| speaker.feed.play(&block));
         }
     }
 
@@ -414,10 +436,12 @@ impl Microphone {
     fn record(&mut self) {
         let frames = self.timing.frames;
         let device_rate = self.timing.sample_rate * (1.0 + self.timing.ppm * 1e-6);
+        let sine_starts = (self.sine_starts_nanos as f64 - self.timing.start_nanos) / 1e9;
         let input: Vec<f32> = (0..frames)
             .flat_map(|index| {
                 let time = (self.recorded_frames + index as u64) as f64 / device_rate;
                 let sample = (LEVEL * (TAU * FREQUENCY * time).sin()) as f32;
+                let sample = if time < sine_starts { 0.0 } else { sample };
                 // Only the first channel has the sine.
                 (0..self.channels).map(move |channel| if channel == 0 { sample } else { 9.0 })
             })
@@ -875,6 +899,139 @@ fn a_microphone_of_any_speed_and_rate_records_the_whole_sine() {
 }
 
 #[test]
+fn another_channel_comes_in_after_the_last_one_has_faded_out() {
+    let mut studio = Studio::new();
+    let microphone = studio.add_microphone(2, 48_000, Timing::new(100.0, 128));
+    studio.run(1.0);
+    studio.forget();
+
+    studio.microphones[microphone].picked = InputChannels::mono(1);
+    studio.run(0.1);
+
+    let heard = &studio.microphones[microphone].ear.heard;
+    assert!((heard[heard.len() - 1] - 9.0).abs() < 1e-3);
+    let steps = heard.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+    let largest = steps.fold(0.0, f32::max);
+    assert!(largest < 0.1, "a jump of {largest}");
+}
+
+/// The DJ presses the button and starts to talk at the same moment, wherever the engine and the device
+/// are in their blocks. A microphone without the button is the one to compare with.
+#[test]
+fn the_first_syllable_is_there_and_nothing_before_the_button() {
+    const SYLLABLE: usize = 4_800;
+    for buffer_frames in [64, 128, 256] {
+        for moment in 0..20 {
+            let mut studio = Studio::new();
+            let speaker = studio.add_speaker(Timing::new(100.0, 256));
+            studio.choose_speaker(speaker);
+            let [with_button, without] = [0, 1].map(|_| {
+                let timing = Timing::new(-100.0, buffer_frames).with_jitter(0.5);
+                studio.add_microphone(1, 48_000, timing)
+            });
+            studio.microphones[with_button].talk = GainHandle::silent();
+            studio.microphones[with_button].talk_node = studio.microphones[with_button].talk.node();
+            studio.run(1.0);
+            assert!(
+                studio.microphones[without]
+                    .ear
+                    .heard
+                    .iter()
+                    .any(|it| *it != 0.0)
+            );
+            assert!(
+                studio.microphones[with_button]
+                    .ear
+                    .heard
+                    .iter()
+                    .all(|it| *it == 0.0)
+            );
+            studio
+                .microphones
+                .iter_mut()
+                .for_each(|input| input.sine_starts_nanos = u64::MAX);
+            studio.run(0.1 + f64::from(moment) * 0.0007);
+            studio.forget();
+
+            let now = studio.now();
+            studio
+                .microphones
+                .iter_mut()
+                .for_each(|input| input.sine_starts_nanos = now);
+            studio.microphones[with_button].talk.set_gain_db(0.0);
+            studio.run(0.2);
+
+            let said = &studio.microphones[without].ear.heard;
+            let start = said.iter().position(|sample| sample.abs() > 0.05).unwrap();
+            let said = &said[start..][..SYLLABLE];
+            let heard = &studio.microphones[with_button].ear.heard[start..][..SYLLABLE];
+            let first = heard[0] / said[0];
+            assert!(
+                first > 0.8,
+                "it starts at a gain of {first}, {buffer_frames} frames"
+            );
+            let whole = said.iter().zip(heard).skip(BLOCK_FRAMES);
+            for (index, (said, heard)) in whole.enumerate() {
+                assert_eq!(said, heard, "{index} frames after the first block");
+            }
+        }
+    }
+}
+
+/// From the sound at the microphone until the block with it goes to the encoders, and until the
+/// headphones play it, in ms. The headphones have a buffer of 256 frames that plays while the next one
+/// fills.
+fn delays_ms(buffer_frames: usize, headphones_are_the_clock: bool) -> (f64, f64) {
+    const MOMENTS: u32 = 16;
+    let (mut to_the_stream, mut to_the_ears) = (0.0, 0.0);
+    for moment in 0..MOMENTS {
+        let mut studio = Studio::new();
+        studio.plays_the_microphone = true;
+        let headphones = studio.add_speaker(Timing::new(100.0, 256));
+        if headphones_are_the_clock {
+            studio.choose_speaker(headphones);
+        }
+        let timing = Timing::new(-100.0, buffer_frames).with_jitter(0.5);
+        let microphone = studio.add_microphone(1, 48_000, timing);
+        studio.microphones[microphone].sine_starts_nanos = u64::MAX;
+        studio.run(1.0 + f64::from(moment) * 0.0017);
+        studio.forget();
+        let starts = studio.now();
+        studio.microphones[microphone].sine_starts_nanos = starts;
+
+        let is_heard = |ear: &Ear| ear.heard.iter().position(|sample| sample.abs() > 0.05);
+        let mut in_the_stream = None;
+        let mut in_the_ears = None;
+        while in_the_ears.is_none() {
+            studio.run(0.0005);
+            let since = (studio.now() - starts) as f64 / 1e6;
+            if in_the_stream.is_none() && is_heard(&studio.microphones[microphone].ear).is_some() {
+                in_the_stream = Some(since);
+            }
+            in_the_ears = is_heard(&studio.speakers[headphones].ear).map(|frame| {
+                let after_the_callback = frame % 256 + 256;
+                since + after_the_callback as f64 * 1e3 / RATE
+            });
+        }
+        to_the_stream += in_the_stream.unwrap() / f64::from(MOMENTS);
+        to_the_ears += in_the_ears.unwrap() / f64::from(MOMENTS);
+    }
+    (to_the_stream, to_the_ears)
+}
+
+#[test]
+fn a_smaller_buffer_brings_the_microphone_sooner() {
+    for headphones_are_the_clock in [true, false] {
+        let delays = [64, 128, 256].map(|frames| delays_ms(frames, headphones_are_the_clock));
+        println!("to the stream and to the ears in ms, at 64, 128 and 256 frames: {delays:.1?}");
+        assert!(
+            delays.is_sorted_by(|smaller, larger| smaller.0 < larger.0 && smaller.1 < larger.1)
+        );
+        assert!(delays[2].0 < 25.0 && delays[2].1 < 45.0);
+    }
+}
+
+#[test]
 fn a_microphone_can_be_the_clock_for_the_speakers() {
     let mut studio = Studio::new();
     let speaker = studio.add_speaker(Timing::new(-100.0, 512));
@@ -971,7 +1128,8 @@ fn real_device_follows_an_engine_of_another_speed() {
         .output_sinks()
         .take(Backend::Device, Arc::clone(&clock))
         .unwrap();
-    let mut input = engine.input();
+    let inputs = engine.inputs();
+    let mut input = inputs.port();
 
     let mut builder = GraphBuilder::new();
     let master = builder.add(Bus);
@@ -984,7 +1142,7 @@ fn real_device_follows_an_engine_of_another_speed() {
     builder.connect(quiet, master);
     let silent = builder.add(Gain(0.0));
     let (tap, mut recorded) = tap_ring(1_024);
-    let microphone = builder.add(input.node());
+    let microphone = builder.add(input.source().node());
     builder.tap(microphone, &tap);
     builder.connect(microphone, silent);
     builder.connect(silent, master);
@@ -993,7 +1151,7 @@ fn real_device_follows_an_engine_of_another_speed() {
     sink.open(AudioHost::Auto, Some(&output_id)).unwrap();
     if let Some(input_id) = input_id {
         let found = find_input(Backend::Device, AudioHost::Auto, Some(&input_id)).unwrap();
-        input.open(found).unwrap();
+        input.start(inputs.open(found, 256).unwrap());
     }
 
     for second in 1..=60 {

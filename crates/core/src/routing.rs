@@ -17,7 +17,7 @@ use streamline_db::module_instances::ModuleInstance;
 use streamline_db::routing as stored;
 use streamline_plugin_api::{MAX_NAMED_BUSES, PortKind};
 
-use crate::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
+use crate::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, MICROPHONE_MODULE_ID};
 use crate::node_ranges::{self as ranges, in_ms};
 use crate::store::{FieldType, InterfaceSchema, Store};
 
@@ -38,6 +38,10 @@ pub const MAX_UTILITY_NODES: usize = 64;
 pub const IN: &str = "in";
 pub const OUT: &str = "out";
 pub const SIDECHAIN: &str = "sidechain";
+/// The port of a microphone on which its DJ hears it. The other one, `OUT`, is silent until
+/// push-to-talk, and this one isn't. So the engine doesn't play a connection from here that gets to
+/// the master, also when it was made by hand.
+pub const SELF_MONITOR: &str = "monitor";
 
 /// A port of a built-in module. The manifest of a plugin has its own.
 #[derive(Debug)]
@@ -62,11 +66,27 @@ const LOCAL_OUTPUT_PORTS: &[BuiltInPort] = &[BuiltInPort {
     connects_to: &[HostNode::Monitor],
 }];
 
+/// What a microphone says on air is streamed. The monitor has it from the other port, so that the DJ
+/// doesn't hear it twice.
+const MICROPHONE_PORTS: &[BuiltInPort] = &[
+    BuiltInPort {
+        name: OUT,
+        kind: PortKind::Output,
+        connects_to: &[HostNode::Master],
+    },
+    BuiltInPort {
+        name: SELF_MONITOR,
+        kind: PortKind::Output,
+        connects_to: &[HostNode::Monitor],
+    },
+];
+
 /// Empty for a module that isn't built in.
 pub fn built_in_ports(module_id: &str) -> &'static [BuiltInPort] {
     match module_id {
         DECK_MODULE_ID => DECK_PORTS,
         LOCAL_OUTPUT_MODULE_ID => LOCAL_OUTPUT_PORTS,
+        MICROPHONE_MODULE_ID => MICROPHONE_PORTS,
         _ => &[],
     }
 }
@@ -654,18 +674,38 @@ fn read_node(row: &stored::Node) -> Option<StoredNode> {
 
 /// Whether what comes out of the port gets to the master.
 fn is_on_the_stream(port: &Endpoint, audible: &[stored::Edge]) -> bool {
-    let master = HostNode::Master.to_string();
     let port = port_row(port);
-    let mut to_follow: Vec<&stored::Edge> =
-        audible.iter().filter(|edge| edge.from == port).collect();
+    let connected = audible.iter().filter(|edge| edge.from == port);
+    let connected = connected.map(|edge| &edge.to.node).collect();
+    comes_after(connected, &HostNode::Master.to_string(), |node| {
+        let from_here = audible.iter().filter(|edge| edge.from.node == *node);
+        from_here.map(|edge| &edge.to.node).collect()
+    })
+}
+
+/// Whether the sound that goes into the node gets to `target` over these connections. A sidechain only
+/// listens.
+pub fn leads_to(node: &NodeId, target: &NodeId, edges: &[&Edge]) -> bool {
+    comes_after(vec![node], target, |node| {
+        let from_here = edges.iter().filter(|edge| edge.from.node == *node);
+        let audible = from_here.filter(|edge| edge.target_kind == TargetKind::Input);
+        audible.map(|edge| &edge.to.node).collect()
+    })
+}
+
+/// Whether `target` is one of these nodes, or comes after one of them.
+fn comes_after<'a, T: Eq + std::hash::Hash>(
+    mut nodes: Vec<&'a T>,
+    target: &T,
+    after: impl Fn(&T) -> Vec<&'a T>,
+) -> bool {
     let mut seen = HashSet::new();
-    while let Some(edge) = to_follow.pop() {
-        let node = &edge.to.node;
-        if *node == master {
+    while let Some(node) = nodes.pop() {
+        if node == target {
             return true;
         }
         if seen.insert(node) {
-            to_follow.extend(audible.iter().filter(|next| next.from.node == *node));
+            nodes.extend(after(node));
         }
     }
     false
@@ -925,6 +965,84 @@ mod tests {
                 ("booth", vec![&port("host:monitor")]),
                 ("off", vec![]),
                 ("phones", vec![&port("bus:cue"), &port("a")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_microphone_goes_to_the_master_and_what_its_dj_hears_only_to_the_monitor() {
+        let windows = [
+            window("mic", MICROPHONE_MODULE_ID),
+            window("phones", LOCAL_OUTPUT_MODULE_ID),
+        ];
+
+        let routing = settled(Routing::default(), &windows);
+
+        assert_eq!(
+            routing.edges,
+            [
+                auto("mic", "host:master"),
+                auto("mic#monitor", "host:monitor"),
+                auto("host:monitor", "phones"),
+            ]
+        );
+        assert_eq!(settled(routing.clone(), &windows), routing);
+    }
+
+    #[test]
+    fn sound_gets_to_the_master_over_any_way_but_a_sidechain() {
+        let edges = [
+            manual("mic#monitor", "node:gain"),
+            manual("node:gain", "bus:voice"),
+            manual("bus:voice", "host:monitor"),
+            manual("bus:voice", "node:gain"),
+            manual("node:meter", "node:ducker#sidechain"),
+            manual("node:ducker", "host:master"),
+            manual("host:monitor", "host:master"),
+        ];
+        let edges: Vec<&Edge> = edges.iter().collect();
+        let master = NodeId::Host(HostNode::Master);
+
+        for node in ["node:gain", "bus:voice", "host:monitor", "host:master"] {
+            assert!(leads_to(&port(node).node, &master, &edges), "{node}");
+        }
+        for node in ["node:meter", "bus:other"] {
+            assert!(!leads_to(&port(node).node, &master, &edges), "{node}");
+        }
+        let without_the_last = &edges[..edges.len() - 1];
+        assert!(!leads_to(
+            &port("node:gain").node,
+            &master,
+            without_the_last
+        ));
+    }
+
+    #[test]
+    fn what_the_dj_hears_of_a_microphone_never_gets_on_the_stream_when_a_node_is_lost() {
+        let mut rows = Routing {
+            nodes: vec![gain("lost")],
+            edges: vec![
+                manual("mic#monitor", "node:lost"),
+                manual("node:lost", "host:master"),
+                manual("off#monitor", "node:lost"),
+                manual("off", "host:monitor"),
+            ],
+            manual_ports: ["mic#monitor", "off#monitor", "off"].map(port).to_vec(),
+            ..Routing::default()
+        }
+        .rows();
+        rows.nodes[0].kind = "reverb".to_owned();
+        let windows = ["mic", "off"].map(|id| window(id, MICROPHONE_MODULE_ID));
+
+        let routing = settled(Routing::from_rows(rows), &windows);
+
+        assert_eq!(
+            routing.edges,
+            [
+                manual("off", "host:monitor"),
+                auto("mic", "host:master"),
+                auto("mic#monitor", "host:monitor"),
+                auto("off#monitor", "host:monitor"),
             ]
         );
     }

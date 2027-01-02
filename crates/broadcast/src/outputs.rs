@@ -38,7 +38,8 @@ use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 
 use crate::clock::ClockPicker;
-use crate::local_output::{self, LocalOutput, OutputError, OutputToasts};
+use crate::local_output::{self, LocalOutput, OutputError};
+use crate::window_toasts::WindowToasts;
 use crate::wiring::PlayingDevice;
 
 /// The toast when an output doesn't open on a new host, and the old device keeps playing.
@@ -142,7 +143,7 @@ pub struct Outputs {
     devices: Box<dyn Devices>,
     engine: EngineOutputs,
     store: Arc<Store>,
-    toasts: OutputToasts,
+    toasts: WindowToasts,
     /// Held while a choice goes into the settings. The locks go in this order: `keeping`, `desk`,
     /// `clock_picker`. The layouts have a lock too: that goes under `keeping`, and never together with
     /// `desk`, in either order.
@@ -194,7 +195,7 @@ struct Window {
 /// What waits in line together. Each lane has a thread while there is something to do, so a host that
 /// hangs keeps one thread, and whatever else asks that host.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Lane {
+pub(crate) enum Lane {
     /// The devices of one host, by the name that is in their ids.
     Host(String),
     /// Which device is the default for this setting. Any host can be asked for that.
@@ -202,7 +203,7 @@ enum Lane {
 }
 
 impl Lane {
-    fn of(device_id: &str) -> Self {
+    pub(crate) fn of(device_id: &str) -> Self {
         let host = device_id.split(':').next();
         Self::Host(host.unwrap_or_default().to_owned())
     }
@@ -281,7 +282,7 @@ impl Outputs {
             devices,
             engine,
             store: Arc::clone(store),
-            toasts: OutputToasts::new(toasts),
+            toasts: WindowToasts::new(toasts),
             keeping: Mutex::default(),
             desk: Mutex::new(Desk {
                 has_stopped: false,

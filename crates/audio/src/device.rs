@@ -349,13 +349,13 @@ fn choose_config(
         .map(|(_, range)| range)
 }
 
-/// What to ask the host for, in order: 256 frames, or the nearest size the device offers when
-/// 256 is outside its range, then the host default. The default is only a last resort: it gave
-/// 171 ms on a raw ALSA device and a 2 s buffer on PulseAudio.
-pub(crate) fn buffer_attempts(supported: SupportedBufferSize) -> [BufferSize; 2] {
+/// What to ask the host for, in order: `frames`, or the nearest size the device offers when that is
+/// outside its range, then the host default. The default is only a last resort: it gave 171 ms on a
+/// raw ALSA device and a 2 s buffer on PulseAudio.
+pub(crate) fn buffer_attempts(frames: u32, supported: SupportedBufferSize) -> [BufferSize; 2] {
     let frames = match supported {
-        SupportedBufferSize::Range { min, max } => (BLOCK_FRAMES as u32).max(min).min(max),
-        SupportedBufferSize::Unknown => BLOCK_FRAMES as u32,
+        SupportedBufferSize::Range { min, max } => frames.max(min).min(max),
+        SupportedBufferSize::Unknown => frames,
     };
     [BufferSize::Fixed(frames), BufferSize::Default]
 }
@@ -742,8 +742,9 @@ impl DeviceOutput {
             .transpose()?;
         let range = choose_config(device.supported_output_configs().map_err(open_error)?)
             .ok_or(DeviceError::NoSupportedConfig)?;
-        let ((open_stream, writer), buffer_size) =
-            build_with_fallback(buffer_attempts(*range.buffer_size()), |buffer_size| {
+        let ((open_stream, writer), buffer_size) = build_with_fallback(
+            buffer_attempts(BLOCK_FRAMES as u32, *range.buffer_size()),
+            |buffer_size| {
                 let build = |ring_frames| {
                     open_stream(
                         &device,
@@ -758,8 +759,9 @@ impl DeviceOutput {
                 build_with_room(SAMPLE_RATE, build, |(open_stream, _writer)| {
                     &open_stream.stream
                 })
-            })
-            .map_err(open_error)?;
+            },
+        )
+        .map_err(open_error)?;
 
         open_stream.stream.play().map_err(open_error)?;
         let prepared = PreparedOutput {
@@ -1025,29 +1027,31 @@ mod tests {
     }
 
     #[test]
-    fn the_buffer_is_256_frames_when_the_device_allows_it() {
+    fn the_buffer_is_what_was_asked_for_when_the_device_allows_it() {
         let supported = SupportedBufferSize::Range { min: 32, max: 4096 };
 
-        assert_eq!(
-            buffer_attempts(supported),
-            [BufferSize::Fixed(256), BufferSize::Default]
-        );
-        assert_eq!(
-            buffer_attempts(SupportedBufferSize::Unknown),
-            [BufferSize::Fixed(256), BufferSize::Default]
-        );
+        for frames in [64, 256] {
+            assert_eq!(
+                buffer_attempts(frames, supported),
+                [BufferSize::Fixed(frames), BufferSize::Default]
+            );
+            assert_eq!(
+                buffer_attempts(frames, SupportedBufferSize::Unknown),
+                [BufferSize::Fixed(frames), BufferSize::Default]
+            );
+        }
     }
 
     #[test]
-    fn the_buffer_is_the_nearest_size_the_device_offers_when_256_is_outside_its_range() {
+    fn the_buffer_is_the_nearest_size_the_device_offers_when_that_is_outside_its_range() {
         let too_small = SupportedBufferSize::Range {
             min: 480,
             max: 4800,
         };
         let too_large = SupportedBufferSize::Range { min: 16, max: 128 };
 
-        assert_eq!(buffer_attempts(too_small)[0], BufferSize::Fixed(480));
-        assert_eq!(buffer_attempts(too_large)[0], BufferSize::Fixed(128));
+        assert_eq!(buffer_attempts(256, too_small)[0], BufferSize::Fixed(480));
+        assert_eq!(buffer_attempts(256, too_large)[0], BufferSize::Fixed(128));
     }
 
     fn unsupported() -> cpal::Error {

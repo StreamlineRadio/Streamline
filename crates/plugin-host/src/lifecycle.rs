@@ -785,6 +785,13 @@ impl ModuleLifecycle {
         self.lock().switch(module_id).enabled
     }
 
+    /// Whether the module is on and the app has it. The switch of one that isn't installed can be on.
+    pub fn is_on(&self, module_id: &str) -> bool {
+        let state = self.lock();
+        let is_there = self.is_built_in(module_id) || state.package(module_id).is_some();
+        is_there && state.switch(module_id).enabled
+    }
+
     /// Whether the user sees this window: it is in the layout, and its module is on and not hidden,
     /// or not installed, which the window says whatever the switches were.
     pub fn is_shown(&self, window_id: &str) -> bool {
@@ -1977,10 +1984,12 @@ defaultSize = { width = 480, height = 320 }
         rig.follow(&[("a", JINGLES)]);
         rig.lifecycle.installed([]);
         rig.until("a", stopped("notInstalled"));
+        assert!(!rig.lifecycle.is_on(JINGLES));
 
         rig.lifecycle.installed([rig.jingles()]);
 
         rig.until("a", RUNNING);
+        assert!(rig.lifecycle.is_on(JINGLES));
     }
 
     #[test]
@@ -2423,6 +2432,10 @@ defaultSize = { width = 480, height = 320 }
 
         rig.assert_is("deck", OFF);
         assert!(!rig.lifecycle.is_enabled(DECK));
+        assert_eq!(
+            [DECK, JINGLES].map(|id| rig.lifecycle.is_on(id)),
+            [false, true]
+        );
         assert_eq!(
             rig.switches(),
             json!({DECK: deck(false, false), JINGLES: jingles(true, true)})

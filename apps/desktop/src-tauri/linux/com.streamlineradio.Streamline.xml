@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+	<mime-type type="application/x-streamline-plugin">
+		<comment>Streamline plugin</comment>
+		<comment xml:lang="nl">Streamline-plugin</comment>
+		<icon name="application-x-streamline-plugin"/>
+		<generic-icon name="application-x-streamline-plugin"/>
+		<sub-class-of type="application/zip"/>
+		<glob pattern="*.slplugin"/>
+	</mime-type>
+</mime-info>

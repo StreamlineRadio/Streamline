@@ -53,8 +53,9 @@ Streamline plays through PipeWire when it runs, and through PulseAudio otherwise
 At the start the AppImage makes `.slplugin` files open in it. It writes these files, in `$XDG_DATA_HOME` or else in `~/.local/share`:
 
 - `applications/com.streamlineradio.Streamline.desktop`, which also puts Streamline in the menu
+- `icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png`, the icon of that entry
 - `mime/packages/com.streamlineradio.Streamline.xml`, the file type
-- `icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png`, the icon for both
+- `icons/hicolor/<size>/mimetypes/application-x-streamline-plugin.png`, the icon of a `.slplugin` file, in sizes from 16 to 512 pixels
 
 Then it has your system read them, with `update-mime-database` and `update-desktop-database`. Those two keep their own files in `mime` and `applications`. They come from the packages `shared-mime-info` and `desktop-file-utils`, which a desktop has.
 
@@ -62,11 +63,16 @@ It writes them again only when something changed: you moved the AppImage, you st
 
 A development build never writes them.
 
-To remove them, delete the three files and the AppImage, and then run:
+To remove them, delete the AppImage and then run:
 
 ```bash
-update-mime-database ~/.local/share/mime
-update-desktop-database ~/.local/share/applications
+cd "${XDG_DATA_HOME:-$HOME/.local/share}"
+rm -f applications/com.streamlineradio.Streamline.desktop mime/packages/com.streamlineradio.Streamline.xml \
+  icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png
+rm -f icons/hicolor/{16x16,22x22,24x24,32x32,48x48,64x64,96x96,128x128,256x256,512x512}/mimetypes/application-x-streamline-plugin.png
+touch -c icons/hicolor
+update-mime-database mime
+update-desktop-database applications
 ```
 
 ## Building it

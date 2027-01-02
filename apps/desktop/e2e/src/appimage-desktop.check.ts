@@ -9,6 +9,8 @@ import { packModule } from './module-package.ts';
 import { waitUntil } from './wait.ts';
 
 const PLUGIN_TYPE = 'application/x-streamline-plugin';
+const PLUGIN_ICON = 'application-x-streamline-plugin';
+const ICON_SIZES = [16, 22, 24, 32, 48, 64, 96, 128, 256, 512];
 const ENTRY = 'com.streamlineradio.Streamline.desktop';
 const TOOK_A_FILE = /took the arguments of a launch files=1/;
 /** The Install button does nothing until the user can have read the question. */
@@ -81,8 +83,12 @@ describe('the AppImage on a clean desktop', { timeout: 600_000 }, () => {
 		const file = await plugin('een');
 		assert.equal(await user.run('xdg-mime', ['query', 'filetype', file]), PLUGIN_TYPE);
 		const icon = await user.run('gio', ['info', '--attributes=standard::icon', file]);
-		assert.match(icon, /standard::icon: com\.streamlineradio\.Streamline,/);
+		assert.match(icon, new RegExp(`standard::icon: ${PLUGIN_ICON},`));
 		assert.doesNotMatch(icon, /application-x-generic/);
+		for (const size of ICON_SIZES) {
+			const folder = path.join(user.dataHome, `icons/hicolor/${size}x${size}/mimetypes`);
+			await stat(path.join(folder, `${PLUGIN_ICON}.png`));
+		}
 		assert.equal(await defaultApp(), ENTRY);
 		await user.run('desktop-file-validate', [user.entry]);
 	});

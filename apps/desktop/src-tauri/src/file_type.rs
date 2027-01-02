@@ -1,19 +1,20 @@
 //! Makes plugin files open in the AppImage, and puts the AppImage in the menu of the desktop. An
 //! AppImage has no installer that could do that, so the app does it itself at a start.
 //!
-//! It writes three files, all in the data folder of the user (`XDG_DATA_HOME`): the type of a
-//! `.slplugin` file, the entry of the app, and its icon. It leaves the lists where the user picks
-//! their default programs (`mimeapps.list`) alone, so another program that they chose for plugin
-//! files stays the one.
+//! It writes these files, all in the data folder of the user (`XDG_DATA_HOME`): the type of a
+//! `.slplugin` file and its icons, and the entry of the app and its icon. It leaves the lists where
+//! the user picks their default programs (`mimeapps.list`) alone, so another program that they chose
+//! for plugin files stays the one.
 //!
 //! The entry has a mark of what the app wrote. As long as the app would write the same, it writes
 //! nothing, so what the user changes in the entry stays too.
 
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use streamline_core::appimage::{AppImage, make_unpack_folder};
 use tauri::{App, Manager};
@@ -21,7 +22,27 @@ use tauri::{App, Manager};
 use crate::ui_messages::{self, MESSAGE_FILES};
 
 const PLUGIN_TYPE: &str = "application/x-streamline-plugin";
-const ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
+/// The name that a desktop gives the icon of that type by itself.
+const PLUGIN_ICON: &str = "application-x-streamline-plugin";
+const APP_ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
+/// The icon of a plugin file in the sizes that file managers ask for, each in pixels. They are made
+/// from the drawings next to them by `scripts/plugin-file-icons.ts`, and the packages bring the same
+/// files (`tauri.conf.json`).
+///
+/// There is no scalable one: a desktop would take that for a small size that has no file here, and
+/// the large drawing can't be read at that size.
+const PLUGIN_ICONS: [(u32, &[u8]); 10] = [
+    (16, include_bytes!("../icons/plugin-file/16.png")),
+    (22, include_bytes!("../icons/plugin-file/22.png")),
+    (24, include_bytes!("../icons/plugin-file/24.png")),
+    (32, include_bytes!("../icons/plugin-file/32.png")),
+    (48, include_bytes!("../icons/plugin-file/48.png")),
+    (64, include_bytes!("../icons/plugin-file/64.png")),
+    (96, include_bytes!("../icons/plugin-file/96.png")),
+    (128, include_bytes!("../icons/plugin-file/128.png")),
+    (256, include_bytes!("../icons/plugin-file/256.png")),
+    (512, include_bytes!("../icons/plugin-file/512.png")),
+];
 
 /// Starts an AppImage without FUSE. It gets the AppImage, the folder to unpack into and the files.
 ///
@@ -91,8 +112,9 @@ struct Registration {
     entry: String,
     type_file: PathBuf,
     file_type: String,
-    icon_file: PathBuf,
-    icon: &'static [u8],
+    icons: Vec<(PathBuf, &'static [u8])>,
+    /// The folder that all icons are in.
+    icon_theme: PathBuf,
     applications: PathBuf,
     mime: PathBuf,
 }
@@ -127,14 +149,22 @@ impl Registration {
         );
         let applications = data_folder.join("applications");
         let mime = data_folder.join("mime");
-        let icons = data_folder.join("icons/hicolor/256x256/apps");
+        let icon_theme = data_folder.join("icons/hicolor");
+        let app_icon = icon_theme.join(format!("256x256/apps/{identifier}.png"));
+        let plugin_icons = PLUGIN_ICONS.map(|(size, icon)| {
+            let file = format!("{size}x{size}/mimetypes/{PLUGIN_ICON}.png");
+            (icon_theme.join(file), icon)
+        });
         Ok(Self {
             entry_file: applications.join(format!("{identifier}.desktop")),
             entry,
             type_file: mime.join(format!("packages/{identifier}.xml")),
-            file_type: type_definition(identifier),
-            icon_file: icons.join(format!("{identifier}.png")),
-            icon: ICON,
+            file_type: type_definition(),
+            icons: [(app_icon, APP_ICON)]
+                .into_iter()
+                .chain(plugin_icons)
+                .collect(),
+            icon_theme,
             applications,
             mime,
         })
@@ -144,7 +174,12 @@ impl Registration {
     fn register(&self, update: impl Fn(&str, &Path) -> io::Result<()>) -> io::Result<bool> {
         let is_new = !self.is_written();
         if is_new {
-            write(&self.icon_file, self.icon)?;
+            for (file, icon) in &self.icons {
+                write(file, icon)?;
+            }
+            // A desktop looks for new icons when the folder of the theme changes. GTK also goes by an
+            // `icon-theme.cache` that another program left there, as long as that is newer.
+            File::open(&self.icon_theme)?.set_modified(SystemTime::now())?;
             write(&self.type_file, self.file_type.as_bytes())?;
             let marked_entry = format!("{}{}\n", self.entry, self.mark());
             write(&self.entry_file, marked_entry.as_bytes())?;
@@ -169,14 +204,17 @@ impl Registration {
         fs::read_to_string(&self.entry_file)
             .is_ok_and(|entry| entry.lines().any(|line| line == mark))
             && self.type_file.is_file()
-            && self.icon_file.is_file()
+            && self.icons.iter().all(|(file, _)| file.is_file())
     }
 
     /// The last line of the entry. It changes with everything that the app writes. The version of
     /// the app wouldn't do, because every test build has the same one.
     fn mark(&self) -> String {
         let mut hasher = DefaultHasher::new();
-        (&self.entry, &self.file_type, self.icon).hash(&mut hasher);
+        (&self.entry, &self.file_type).hash(&mut hasher);
+        for (_, icon) in &self.icons {
+            icon.hash(&mut hasher);
+        }
         format!("X-Streamline-Mark={:016x}", hasher.finish())
     }
 }
@@ -198,9 +236,11 @@ fn write(file: &Path, content: &[u8]) -> io::Result<()> {
 /// A `.slplugin` is a zip, and the type says so. Otherwise a program that looks at the content of a
 /// file and not only at its name takes it for any other zip.
 ///
-/// The icon is there twice, because GTK 4 takes the generic icon of the theme of the user before the
-/// icon of an app, which is in no theme. Files in Debian 12 and Ubuntu 24.04 would show a blank page.
-fn type_definition(icon: &str) -> String {
+/// The icon is there twice, because GTK 4 takes the generic icon of the theme of the user before an
+/// icon that the theme doesn't have. Files in Debian 12 and Ubuntu 24.04 would show a blank page.
+///
+/// The packages bring what this gives as a file (`linux/`).
+fn type_definition() -> String {
     let names: String = MESSAGE_FILES
         .iter()
         .map(|(language, _)| {
@@ -218,8 +258,8 @@ fn type_definition(icon: &str) -> String {
          <mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n\
          \t<mime-type type=\"{PLUGIN_TYPE}\">\n\
          {names}\
-         \t\t<icon name=\"{icon}\"/>\n\
-         \t\t<generic-icon name=\"{icon}\"/>\n\
+         \t\t<icon name=\"{PLUGIN_ICON}\"/>\n\
+         \t\t<generic-icon name=\"{PLUGIN_ICON}\"/>\n\
          \t\t<sub-class-of type=\"application/zip\"/>\n\
          \t\t<glob pattern=\"*.slplugin\"/>\n\
          \t</mime-type>\n\
@@ -277,7 +317,9 @@ fn string_value(text: &str) -> String {
 mod tests {
     use std::cell::RefCell;
     use std::ffi::OsStr;
+    use std::fs::File;
     use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, SystemTime};
 
     use tempfile::TempDir;
 
@@ -289,6 +331,13 @@ mod tests {
     const TYPE: &str = "mime/packages/com.streamlineradio.Streamline.xml";
     const UNPACK_FOLDER: &str = "/home/dj/.cache/com.streamlineradio.Streamline/appimage";
     const ICON_FILE: &str = "icons/hicolor/256x256/apps/com.streamlineradio.Streamline.png";
+    const ICON_NAME: &str = "application-x-streamline-plugin";
+    /// The sizes that file managers ask for.
+    const ICON_SIZES: [u32; 10] = [16, 22, 24, 32, 48, 64, 96, 128, 256, 512];
+
+    fn plugin_icon_file(size: u32) -> String {
+        format!("icons/hicolor/{size}x{size}/mimetypes/{ICON_NAME}.png")
+    }
 
     /// The data folder of a user, and what was run on it.
     struct Desktop {
@@ -393,16 +442,18 @@ mod tests {
                 "update-desktop-database applications"
             ]
         );
-        assert_eq!(
-            desktop.files(),
-            [
-                ENTRY,
-                "applications/mimeinfo.cache",
-                ICON_FILE,
-                "mime/globs2",
-                TYPE
-            ]
-        );
+        let mut files: Vec<String> = [
+            ENTRY,
+            "applications/mimeinfo.cache",
+            ICON_FILE,
+            "mime/globs2",
+            TYPE,
+        ]
+        .map(str::to_owned)
+        .into();
+        files.extend(ICON_SIZES.map(plugin_icon_file));
+        files.sort();
+        assert_eq!(desktop.files(), files);
         let entry = desktop.read(ENTRY);
         let (lines, mark) = entry.split_once("X-Streamline-Mark=").unwrap();
         assert_eq!(
@@ -428,10 +479,62 @@ mod tests {
         assert!(file_type.contains("<comment>Streamline plugin</comment>"));
         assert!(file_type.contains(r#"<comment xml:lang="nl">Streamline-plugin</comment>"#));
         // Without this a file manager looks for an icon with the name of the type.
-        assert!(file_type.contains(r#"<icon name="com.streamlineradio.Streamline"/>"#));
-        assert!(file_type.contains(r#"<generic-icon name="com.streamlineradio.Streamline"/>"#));
+        assert!(file_type.contains(r#"<icon name="application-x-streamline-plugin"/>"#));
+        assert!(file_type.contains(r#"<generic-icon name="application-x-streamline-plugin"/>"#));
         let icon = fs::read(desktop.data.path().join(ICON_FILE)).unwrap();
-        assert_eq!(icon, ICON);
+        assert_eq!(icon, include_bytes!("../icons/128x128@2x.png"));
+        for size in ICON_SIZES {
+            let icon = fs::read(desktop.data.path().join(plugin_icon_file(size))).unwrap();
+            let side = size.to_be_bytes();
+            assert_eq!(icon[..8], *b"\x89PNG\r\n\x1a\n", "{size}");
+            assert_eq!(icon[16..24], [side, side].concat(), "{size}");
+        }
+    }
+
+    /// A file manager notices new icons by the time of the folder of the theme. GTK also takes an
+    /// `icon-theme.cache` that is newer than that folder, and finds no icon that is not in it.
+    #[test]
+    fn new_icons_change_the_time_of_the_icon_theme() {
+        let desktop = Desktop::new();
+        let theme = desktop.data.path().join("icons/hicolor");
+        // Folders that other programs made: a new one would change the time by itself.
+        for size in ICON_SIZES {
+            fs::create_dir_all(theme.join(format!("{size}x{size}"))).unwrap();
+        }
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        File::open(&theme).unwrap().set_modified(long_ago).unwrap();
+
+        desktop.start(APP_IMAGE).unwrap();
+
+        assert!(theme.metadata().unwrap().modified().unwrap() > long_ago);
+    }
+
+    /// Tauri writes the entry of an installed app, but neither the type nor its icons.
+    #[test]
+    fn the_packages_bring_the_type_and_the_icons_of_plugin_files() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let desktop = Desktop::new();
+        desktop.start(APP_IMAGE).unwrap();
+        for package in ["deb", "rpm"] {
+            let files = config["bundle"]["linux"][package]["files"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{package} has no files"));
+            let mut wanted: Vec<String> = ICON_SIZES.map(plugin_icon_file).into();
+            wanted.push(TYPE.to_owned());
+            assert_eq!(files.len(), wanted.len(), "{package}");
+            for file in wanted {
+                let source = files[&format!("/usr/share/{file}")].as_str();
+                let source = folder.join(source.unwrap_or_else(|| panic!("{package}: {file}")));
+
+                assert_eq!(
+                    String::from_utf8_lossy(&fs::read(source).unwrap()),
+                    String::from_utf8_lossy(&fs::read(desktop.data.path().join(&file)).unwrap()),
+                    "{package}: {file}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -467,10 +570,13 @@ mod tests {
     /// Every test build has the same version, so what is in the files decides.
     #[test]
     fn an_appimage_with_another_entry_type_or_icon_writes_the_files_again() {
-        let changes: [fn(&mut Registration); 3] = [
+        let changes: [fn(&mut Registration); 5] = [
             |old| old.entry = old.entry.replace("Categories=AudioVideo;", "Categories="),
             |old| old.file_type = old.file_type.replace("Streamline plugin", "Plugin"),
-            |old| old.icon = b"an old icon",
+            |old| old.icons[0].1 = b"an old icon",
+            |old| old.icons[1].1 = b"an old icon",
+            // Before plugin files had an icon of their own.
+            |old| old.icons.truncate(1),
         ];
         for (number, change) in changes.into_iter().enumerate() {
             let desktop = Desktop::new();
@@ -484,8 +590,9 @@ mod tests {
             assert_eq!(desktop.updated().len(), 2);
             assert!(desktop.read(ENTRY).contains("Categories=AudioVideo;Audio;"));
             assert!(desktop.read(TYPE).contains("Streamline plugin"));
-            let icon = fs::read(desktop.data.path().join(ICON_FILE)).unwrap();
-            assert_eq!(icon, ICON);
+            for (file, icon) in desktop.registration(APP_IMAGE, None).unwrap().icons {
+                assert_eq!(fs::read(file).unwrap(), icon, "change {number}");
+            }
             assert!(!desktop.start(APP_IMAGE).unwrap());
         }
     }
@@ -544,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_gone_comes_back() {
-        for file in [ENTRY, TYPE, ICON_FILE] {
+        for file in [ENTRY, TYPE, ICON_FILE, &plugin_icon_file(16)] {
             let desktop = Desktop::new();
             desktop.start(APP_IMAGE).unwrap();
             fs::remove_file(desktop.data.path().join(file)).unwrap();

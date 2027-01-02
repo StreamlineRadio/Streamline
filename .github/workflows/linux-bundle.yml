@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/linux-bundle.yml
       - apps/desktop/e2e/src/appimage*
+      - apps/desktop/src-tauri/icons/plugin-file/**
       - apps/desktop/src-tauri/src/file_type.rs
       - apps/desktop/src-tauri/tauri.conf.json
       - crates/core/src/appimage.rs

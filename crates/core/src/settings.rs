@@ -14,7 +14,6 @@
 //!
 //! Stream passwords never go into settings.
 
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,9 +28,9 @@ use crate::store::{FieldType, InterfaceSchema, Store};
 pub const INTERFACE: &str = "streamline:settings@1";
 pub const INSTANCE: &str = "host";
 
-/// How many frames the engine renders at a time.
-const BUFFER_FRAMES: RangeInclusive<i32> = 64..=1024;
-const DEFAULT_BUFFER_FRAMES: i32 = 256;
+/// The values of `audio.bufferFrames`.
+const BUFFER_FRAMES: [u32; 5] = [64, 128, 256, 512, 1024];
+pub const DEFAULT_BUFFER_FRAMES: u32 = 256;
 /// For `audio.clock`, which holds a device id.
 const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// `audio.clock`: the engine follows the device of the first Local Output that plays, and the timer
@@ -45,7 +44,8 @@ pub enum SettingKey {
     /// `"auto"`, `"timer"`, or the id of the device that paces the engine.
     #[serde(rename = "audio.clock")]
     AudioClock,
-    /// Frames per engine block, 64 to 1024.
+    /// The buffer of the sound devices that play: 64, 128, 256, 512 or 1024 frames. The engine and the
+    /// plugins keep the blocks that they have.
     #[serde(rename = "audio.bufferFrames")]
     AudioBufferFrames,
     /// The audio host on Linux, one of the [`AudioHost`] values.
@@ -157,6 +157,19 @@ impl From<streamline_db::Error> for SettingsError {
     }
 }
 
+/// The frames in a value of `audio.bufferFrames`.
+pub fn buffer_frames_of(value: &SettingValue) -> Result<u32, SettingsError> {
+    let frames = match value {
+        SettingValue::Integer(frames) => u32::try_from(*frames).ok(),
+        _ => None,
+    };
+    let frames = frames.filter(|frames| BUFFER_FRAMES.contains(frames));
+    frames.ok_or_else(|| {
+        let message = "audio.bufferFrames must be 64, 128, 256, 512 or 1024";
+        SettingsError::Invalid(message.to_owned())
+    })
+}
+
 impl SettingKey {
     const ALL: [SettingKey; 10] = [
         SettingKey::AudioClock,
@@ -205,7 +218,9 @@ impl SettingKey {
     fn default_value(self) -> Option<SettingValue> {
         match self {
             SettingKey::AudioClock => Some(SettingValue::Text(AUTOMATIC_CLOCK.to_owned())),
-            SettingKey::AudioBufferFrames => Some(SettingValue::Integer(DEFAULT_BUFFER_FRAMES)),
+            SettingKey::AudioBufferFrames => {
+                Some(SettingValue::Integer(DEFAULT_BUFFER_FRAMES as i32))
+            }
             SettingKey::AudioHost => {
                 Some(SettingValue::Text(AudioHost::default().as_str().to_owned()))
             }
@@ -237,16 +252,7 @@ impl SettingKey {
                 }
             }
             (SettingKey::AudioClock, _) => invalid("text"),
-            (SettingKey::AudioBufferFrames, SettingValue::Integer(frames))
-                if BUFFER_FRAMES.contains(frames) =>
-            {
-                Ok(())
-            }
-            (SettingKey::AudioBufferFrames, _) => invalid(&format!(
-                "a whole number from {} to {}",
-                BUFFER_FRAMES.start(),
-                BUFFER_FRAMES.end()
-            )),
+            (SettingKey::AudioBufferFrames, value) => buffer_frames_of(value).map(drop),
             (SettingKey::AudioHost, SettingValue::Text(host))
                 if host.parse::<AudioHost>().is_ok() =>
             {
@@ -374,6 +380,12 @@ impl Settings {
             Some(SettingValue::Text(clock)) => Ok(clock),
             other => unreachable!("audio.clock is text with a default, not {other:?}"),
         }
+    }
+
+    /// The `audio.bufferFrames` setting, or its default for a stored value that does not fit.
+    pub fn audio_buffer_frames(&self) -> Result<u32, SettingsError> {
+        let value = self.get(SettingKey::AudioBufferFrames)?;
+        value.map_or(Ok(DEFAULT_BUFFER_FRAMES), |value| buffer_frames_of(&value))
     }
 
     /// Stores and publishes the value, and waits for the commit. A full writer queue refuses
@@ -688,7 +700,9 @@ mod tests {
         let too_long = "x".repeat(MAX_DEVICE_ID_LENGTH + 1);
         let refused = [
             (SettingKey::AudioBufferFrames, SettingValue::Integer(63)),
+            (SettingKey::AudioBufferFrames, SettingValue::Integer(300)),
             (SettingKey::AudioBufferFrames, SettingValue::Integer(1025)),
+            (SettingKey::AudioBufferFrames, SettingValue::Integer(-256)),
             (SettingKey::AudioBufferFrames, SettingValue::Real(2.5)),
             (SettingKey::AudioBufferFrames, SettingValue::Real(3e9)),
             (SettingKey::AudioBufferFrames, SettingValue::Bool(true)),
@@ -776,17 +790,36 @@ mod tests {
     }
 
     #[test]
-    fn the_ends_of_the_buffer_range_are_accepted() {
+    fn the_buffer_is_one_of_five_sizes() {
         let Fixture { settings, .. } = Fixture::new();
+        assert_eq!(settings.audio_buffer_frames().unwrap(), 256);
 
-        for frames in [*BUFFER_FRAMES.start(), *BUFFER_FRAMES.end()] {
-            settings
-                .set(SettingKey::AudioBufferFrames, SettingValue::Integer(frames))
-                .unwrap();
-            assert_eq!(
-                settings.get(SettingKey::AudioBufferFrames).unwrap(),
-                Some(SettingValue::Integer(frames))
-            );
+        for frames in [64, 128, 256, 512, 1024] {
+            let value = SettingValue::Integer(frames as i32);
+            settings.set(SettingKey::AudioBufferFrames, value).unwrap();
+            assert_eq!(settings.audio_buffer_frames().unwrap(), frames);
+        }
+    }
+
+    #[test]
+    fn a_stored_buffer_that_does_not_exist_counts_as_256() {
+        for stored in [
+            "",
+            "0",
+            "-64",
+            "63",
+            "300",
+            "1025",
+            "256.0",
+            "5000000000",
+            "many",
+        ] {
+            let fixture = Fixture::new();
+            fixture.write_row("audio.bufferFrames", stored);
+
+            let (_store, settings) = fixture.restart();
+
+            assert_eq!(settings.audio_buffer_frames().unwrap(), 256, "{stored:?}");
         }
     }
 
@@ -916,7 +949,7 @@ mod tests {
                 let fixture = Arc::clone(&fixture);
                 thread::spawn(move || {
                     for step in 0..10 {
-                        let frames = 64 + offset * 10 + step;
+                        let frames = BUFFER_FRAMES[(offset + step) % BUFFER_FRAMES.len()] as i32;
                         fixture
                             .settings
                             .set(SettingKey::AudioBufferFrames, SettingValue::Integer(frames))

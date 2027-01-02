@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_buffer;
 mod clipboard;
 mod connections;
 mod deck;
@@ -94,6 +95,7 @@ use streamline_plugin_host::{
 };
 use tauri::Manager;
 
+use crate::audio_buffer::AudioBuffer;
 use crate::connections::ConnectionMessages;
 use crate::deck::DeckShared;
 use crate::decks::Decks;
@@ -285,6 +287,12 @@ fn main() {
             runtime.handle(),
         );
     }
+    let audio_buffer = AudioBuffer::new(
+        Arc::clone(&settings),
+        audio_engine.clone(),
+        Arc::clone(&on_air),
+        Arc::clone(&dialogs),
+    );
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {
             store: Arc::clone(&store),
@@ -456,6 +464,7 @@ fn main() {
         .manage(dropped_files)
         .manage(launch_requests)
         .manage(Arc::new(system::PickedPaths::default()))
+        .manage(audio_buffer)
         .manage(settings)
         .manage(layouts)
         .manage(window_defaults)

@@ -21,7 +21,7 @@ const LONG_NAME =
 	'A very long name of a monitor with speakers, digital stereo over a very long cable';
 /** The right end of the list, with the arrow, in CSS px. */
 const ARROW_WIDTH = 26;
-const KEYS = { end: '\uE010', right: '\uE014', escape: '\uE00C' };
+const KEYS = { end: '\uE010', up: '\uE013', right: '\uE014', escape: '\uE00C' };
 const SETTINGS = '[data-testid="menu-settings"]';
 const CLOCK_ITEM = '[data-testid="menu-settings-audio-clock"]';
 
@@ -105,6 +105,7 @@ describe('a picked device that is not there when the app starts', { skip: !hasSo
 		await app.ui.click(SETTINGS);
 		await waitUntil('the focus in the Settings menu', async () => !(await hasFocus(SETTINGS)));
 		await app.ui.typeInFocused(KEYS.end);
+		await app.ui.typeInFocused(KEYS.up);
 		await waitUntil('Audio clock to have the focus', () => hasFocus(CLOCK_ITEM));
 		await app.ui.typeInFocused(KEYS.right);
 		const clocks = await waitUntil('the clocks', async () => {

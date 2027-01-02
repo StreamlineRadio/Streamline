@@ -55,6 +55,16 @@ Every Local Output window has a device and a volume of its own. They are in the 
 - A device that is gone concerns its own windows only. The playhead of the decks follows the first output that plays.
 - PipeWire keeps calling a stream whose device is gone for as long as another device plays. Such a callback plays silence and counts nothing.
 
+### The buffer of the outputs
+
+`audio.bufferFrames` is the size that every output device is asked for: 64, 128, 256, 512 or 1024 frames, and 256 by default (#213). A stored value that is none of these counts as 256. The blocks of the engine and of the plugins stay as they are, and so do the rings. A microphone has a size of its own (ADR 0010).
+
+- After another pick the devices that play open again, each on the thread of its audio host. The window keeps its device, its place in the routing and its clock, so only the stream is another one.
+- The new stream is built while the old one plays, so the silence is short. A device that can be open only once, as a card on ALSA, closes first. When the device doesn't open again it is missing, like one that was unplugged, and the app looks for it.
+- A device that can't have the size gets the nearest one in its range. A pick that comes down to the same size for a device doesn't open it again. A device that still waits for its host stays as it is when the next pick is the size that it has.
+- The host has the last word. On PipeWire all programs that play on a device share the smallest size that one of them asks for, and on Windows the period is the one of the device. So `bufferFrames` in `streamline:audio-clock@1` is what the last callback really took, and the menu names the devices that run at another size than the picked one.
+- On air the app asks first, and only when the pick makes a device open again. That is also so when it undoes a pick that the host is busy with, because then the device opens once more. When that device is the clock, the timer takes over in between.
+
 ### Which resampler
 
 rubato 5 was already in the lock file for the files on the decks. Its `Async` resampler has a ratio that may change between two calls, takes or gives a fixed number of frames, and doesn't allocate after it was made. `assert_no_alloc` is on around it in the tests.
@@ -175,6 +185,24 @@ Two more cases have a short gap:
 - An input, when the clock moves to a device that takes much more at once than the last one. The engine then wants more at once than the input has waiting. The gap is at most one burst of the new clock.
 - A device that starts to follow while it has too much waiting, as after a stall.
 
+### Another buffer size
+
+Measured on a private PipeWire server with two null sinks, without real-time priority. The delay is from the play command of a deck to the first sound on the sink, over 60 plays per size.
+
+| Buffer | Delay, median | Underruns in 8 s |
+| ------ | ------------- | ---------------- |
+| 64     | 25 ms         | 0                |
+| 128    | 28 ms         | 0                |
+| 256    | 36 ms         | 0                |
+| 512    | 49 ms         | 0                |
+| 1024   | 62 to 72 ms   | 0                |
+
+The part that stays at the smallest sizes is mostly the 1024 frames of silence (21 ms) that a new ring starts with, and that stay in it for the device that is the clock.
+
+A change is 21 to 64 ms of silence on the device that is the clock, and 25 to 114 ms on another one. A stream to Icecast with a tone in it had no gap, no jump and no late block while the clock went from 256 to 64, 1024 and back to 256 frames (`clock-fault.e2e.ts`).
+
+Through PulseAudio (the one of PipeWire) a device that was asked for 64 or 128 frames took 256.
+
 ## Consequences
 
 - Each follower is one more ring and one more resampler on the render thread. At most 8 output devices can be open, and the ninth gives an error in its window. Inputs have no limit of their own.
@@ -184,6 +212,6 @@ Two more cases have a short gap:
 
 ## Not measured
 
-- Real sound cards, Windows and macOS. The code has no part that is different there. The bursts and the lateness of the callbacks are.
+- Real sound cards, Windows and macOS, also for how long a change of the buffer is silent there. The code has no part that is different there. The bursts and the lateness of the callbacks are.
 - The delay between two real speakers. It isn't aligned: two outputs differ by their reserve and by what their devices have in their own buffers. On the sound server that was 9 ms.
 - Two real crystals side by side.

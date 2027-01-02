@@ -55,6 +55,9 @@
 	const clockDevices = $derived(
 		(store.state('audio-clock', AUDIO_CLOCK_INTERFACE)?.devices ?? []) as ClockDevice[]
 	);
+	const audioBuffer = $derived(
+		(store.state('host', 'streamline:settings@1')?.['audio.bufferFrames'] ?? 256) as number
+	);
 	const audioHost = $derived(
 		(store.state('host', 'streamline:settings@1')?.['audio.host'] ?? 'auto') as AudioHost
 	);
@@ -224,6 +227,7 @@
 	<HostMenuBar
 		{audioClock}
 		{clockDevices}
+		{audioBuffer}
 		{audioHost}
 		{snapWindows}
 		{askBeforeClosing}

@@ -414,7 +414,8 @@ export const commands = {
 	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
 	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
 	 * `audio.host` lists the devices of that host and reopens the output on it once it is stored, and a
-	 * new `audio.clock` paces the engine at once.
+	 * new `audio.clock` paces the engine at once. A new `audio.bufferFrames` can ask the user first, see
+	 * `AudioBuffer`.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last update it got. */
@@ -1755,7 +1756,10 @@ export type SecretStorage = "keychain" | "localFile" |
 export type SettingKey = 
 /**  `"auto"`, `"timer"`, or the id of the device that paces the engine. */
 "audio.clock" | 
-/**  Frames per engine block, 64 to 1024. */
+/**
+ *  The buffer of the sound devices that play: 64, 128, 256, 512 or 1024 frames. The engine and the
+ *  plugins keep the blocks that they have.
+ */
 "audio.bufferFrames" | 
 /**  The audio host on Linux, one of the [`AudioHost`] values. */
 "audio.host" | 

@@ -9,4 +9,6 @@ export interface ClockDevice {
 	isThere: boolean;
 	/** Whether a device that isn't there is plugged in, so a Local Output can play on it. */
 	isPluggedIn: boolean;
+	/** How many frames it takes or brings at once. `null` until it does, and while it isn't there. */
+	bufferFrames: number | null;
 }

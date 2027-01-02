@@ -28,6 +28,8 @@ const HEARD_SECONDS = 2;
 /** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
 const RETURN_TIMEOUT_MS = 20_000;
 const QUIET_TIMEOUT_MS = 20_000;
+/** From the smallest to the largest is the biggest change. The app starts with 256. */
+const BUFFERS = [64, 1024, 256];
 /** A CI runner made 10 in one run. Together they may not be a longer gap than a listener may wait. */
 const MAX_LATE_BLOCKS = (MAX_GAP_MS / 1_000) * (SAMPLE_RATE / BLOCK_FRAMES);
 
@@ -212,10 +214,32 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 			await playsOnDevice();
 		});
 
+		it('plays on when the device opens again with another buffer', async () => {
+			const { app, probe } = streamingRun;
+			for (const frames of BUFFERS) {
+				const args = { key: 'audio.bufferFrames', value: frames };
+				const answered = app.inspect.call('rpc', { command: 'settings_set', args });
+				await waitUntil('the question that comes on air', async () =>
+					app.ui.executeScript<boolean>(
+						`const buttons = [...document.querySelectorAll('[data-modal] button')];
+						const change = buttons.find((button) => button.textContent.trim() === 'Change');
+						change?.click();
+						return change !== undefined;`
+					)
+				);
+				await answered;
+				await waitUntil('the new buffer', async () => {
+					const clock = await probe.call<unknown[]>('store_dump');
+					return JSON.stringify(clock).includes(`"bufferFrames":${frames}`);
+				});
+				await playsOnDevice();
+			}
+		});
+
 		it('gave the listener the tone all the while, without a gap or a jump', async (test) => {
 			const { listener, probe } = streamingRun;
-			assert.equal(marks.length, 3, 'the device did not play before, between and after its losses');
-			const [first, , last] = marks;
+			assert.equal(marks.length, 3 + BUFFERS.length, 'the device did not play each time');
+			const [first, last] = [marks[0], marks[marks.length - 1]];
 			const { health } = await readStats(probe);
 			const longestWaitMs = listener.takeLongestGapMs();
 			const lateBlocks = last.lateBlocks - first.lateBlocks;

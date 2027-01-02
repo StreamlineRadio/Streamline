@@ -1359,7 +1359,7 @@ describe('App', () => {
 		});
 	});
 
-	it('offers the open devices as the audio clock, with the stored one marked', async () => {
+	it('marks the stored audio clock among the open devices, and the stored buffer', async () => {
 		render(App);
 		await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
 		subscriptions[0][0].onmessage([
@@ -1371,7 +1371,7 @@ describe('App', () => {
 					{
 						instance: 'host',
 						interface: 'streamline:settings@1',
-						state: { 'audio.clock': 'host:speakers' }
+						state: { 'audio.clock': 'host:speakers', 'audio.bufferFrames': 128 }
 					},
 					{
 						instance: 'audio-clock',
@@ -1383,7 +1383,8 @@ describe('App', () => {
 									name: 'Speakers',
 									isInput: false,
 									isThere: true,
-									isPluggedIn: true
+									isPluggedIn: true,
+									bufferFrames: 128
 								}
 							]
 						}
@@ -1396,6 +1397,8 @@ describe('App', () => {
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio clock' }));
 
 		expect(screen.getByRole('menuitemradio', { name: 'Speakers' })).toBeChecked();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio buffer' }));
+		expect(screen.getByRole('menuitemradio', { name: '128 frames (2.7 ms)' })).toBeChecked();
 	});
 
 	describe('the audio host', () => {

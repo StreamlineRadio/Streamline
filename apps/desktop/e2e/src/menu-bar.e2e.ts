@@ -792,13 +792,15 @@ describe('the menu bar of the real app', () => {
 			await app.ui.resizeWindow(NORMAL_WINDOW.width, NORMAL_WINDOW.height);
 		});
 
-		for (const name of ['Graphics', 'Audio host', 'Audio clock']) {
+		for (const name of ['Graphics', 'Audio host', 'Audio clock', 'Audio buffer']) {
 			it(`of ${name} stays inside the window, with its entries within reach`, async () => {
 				await app.ui.click(TITLE.settings);
 				await waitUntil('the Settings menu', () => menuIsOpen('Settings'));
 				if (name === 'Audio host') await moveToAudioHost();
-				else if (name === 'Audio clock') await app.ui.typeInFocused(KEYS.end);
-				else await moveToGraphics();
+				else if (name.startsWith('Audio')) {
+					await app.ui.typeInFocused(KEYS.end);
+					if (name === 'Audio clock') await app.ui.typeInFocused(KEYS.up);
+				} else await moveToGraphics();
 				await app.ui.typeInFocused(KEYS.right);
 				await waitUntil('the submenu', () => menuIsOpen(name));
 

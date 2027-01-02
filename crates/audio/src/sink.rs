@@ -17,7 +17,7 @@ use crate::clock::{ClockState, EnginePace};
 use crate::collector::RetireQueue;
 use crate::device::{
     ClosingOutput, DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback,
-    PreparedOutput, find_output,
+    OutputOpener, PreparedOutput, find_output,
 };
 use crate::follow::OutputFollower;
 use crate::graph::Node;
@@ -28,7 +28,7 @@ use crate::{BLOCK_FRAMES, Block, SILENCE};
 /// Writers waiting for the render thread.
 const PENDING_WRITERS: usize = 2;
 /// How long a device that opens waits for the engine to pick up the last change.
-const ENGINE_LIMIT: Duration = Duration::from_millis(200);
+pub const ENGINE_LIMIT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SinkError {
@@ -357,6 +357,23 @@ impl PreparedSink {
     }
 }
 
+/// Builds streams for one `OutputSink`, also while that is locked and plays on.
+pub struct SinkOpener(OutputOpener);
+
+impl SinkOpener {
+    /// Builds a stream on this device for `OutputSink::start`, with a buffer of `buffer_frames` or the
+    /// nearest that the device can have. It waits on the audio host. The device that is open keeps
+    /// playing. It can be the same one, when its host lets it be open twice.
+    pub fn prepare(
+        &self,
+        found: &FoundOutput,
+        buffer_frames: u32,
+    ) -> Result<PreparedSink, DeviceError> {
+        let (output, writer) = self.0.prepare(found, buffer_frames)?;
+        Ok(PreparedSink { output, writer })
+    }
+}
+
 /// Opens the output device that plays what the graph sends to the sink. The device keeps the engine
 /// going when its clock is the chosen one, and follows the engine otherwise. On the null backend it
 /// has no device to open. Dropping it closes the device.
@@ -381,34 +398,43 @@ impl OutputSink {
     }
 
     /// Plays on the device with this id, from `list_devices`, or on the default device of the chosen
-    /// host for `None`. On the null backend this always fails with `DeviceError::NullBackend`: nothing
-    /// opens, and the engine stays on the timer. The device that was open is closed once the new one
-    /// plays, and keeps playing when this fails. Returns the fallback when the chosen host wasn't
-    /// available and the device is on another one.
+    /// host for `None`, with a buffer of a block. On the null backend this always fails with
+    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. The device that was
+    /// open is closed once the new one plays, and keeps playing when this fails. Returns the fallback
+    /// when the chosen host wasn't available and the device is on another one.
     pub fn open(
         &mut self,
         host: AudioHost,
         device_id: Option<&str>,
     ) -> Result<Option<HostFallback>, SinkError> {
         // A sink whose engine stopped never asks the host.
-        self.control().ready()?;
+        self.ready()?;
         let found = find_output(self.device.backend(), host, device_id)?;
-        let prepared = self.prepare(found)?;
+        let prepared = self.prepare(&found, BLOCK_FRAMES as u32)?;
         let host_fallback = prepared.host_fallback();
         self.start(prepared);
         Ok(host_fallback)
     }
 
-    /// Builds the stream on a device that `find_output` found, for `start`. It waits on the audio host.
+    /// Builds the stream on a device that `find_output` found, for `start`, with a buffer of
+    /// `buffer_frames` or the nearest that the device can have. It waits on the audio host.
     /// The device that was open keeps playing, also when this fails. One that the system reported gone
     /// is closed first: a card that is back can't open while its dead stream holds it (ALSA's EBUSY).
-    pub fn prepare(&mut self, found: FoundOutput) -> Result<PreparedSink, SinkError> {
+    pub fn prepare(
+        &mut self,
+        found: &FoundOutput,
+        buffer_frames: u32,
+    ) -> Result<PreparedSink, SinkError> {
         self.wait_for_the_engine()?;
         if self.clock.is_gone() {
             self.device.close();
         }
-        let (output, writer) = self.device.prepare(found)?;
-        Ok(PreparedSink { output, writer })
+        Ok(self.opener().prepare(found, buffer_frames)?)
+    }
+
+    /// For `prepare` without this sink, for `start` once the engine is `ready`.
+    pub fn opener(&self) -> SinkOpener {
+        SinkOpener(self.device.opener())
     }
 
     /// Plays on the prepared device. The one that was open before is closed.
@@ -421,10 +447,10 @@ impl OutputSink {
     }
 
     /// The sink can have been released just now. The engine picks that up at its next block.
-    fn wait_for_the_engine(&mut self) -> Result<(), SinkError> {
+    fn wait_for_the_engine(&self) -> Result<(), SinkError> {
         let deadline = Instant::now() + ENGINE_LIMIT;
         loop {
-            match self.control().ready() {
+            match self.ready() {
                 Err(SinkError::EngineBehind) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -438,18 +464,28 @@ impl OutputSink {
         self.control().send(Some(writer));
     }
 
+    /// Whether the engine will play on another device, as `start` needs.
+    pub fn ready(&self) -> Result<(), SinkError> {
+        let control = self.control.as_ref().expect("it is there until the drop");
+        control.ready()
+    }
+
     /// Closes the device. The engine goes on with the timer when it was the clock.
     pub fn close(&mut self) {
         self.device.close();
-        let control = self.control();
-        if control.ready().is_ok() {
-            control.send(None);
+        if self.ready().is_ok() {
+            self.control().send(None);
         }
     }
 
     /// Stops the sound and makes room for another sink, both at once. Dropping what is left closes the
     /// device, which waits on the audio host. `None` when no device is open.
     pub fn release(mut self) -> Option<ClosingOutput> {
+        self.stop()
+    }
+
+    /// Stops the sound at once, like `release`, for another device on this sink.
+    pub fn stop(&mut self) -> Option<ClosingOutput> {
         self.device.release()
     }
 
@@ -467,6 +503,24 @@ impl OutputSink {
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.device.buffer_frames()
+    }
+
+    /// Whether the open device would get the same buffer again when it is asked for this one. Also
+    /// when that is not the one it runs with, because it can't have it. True while none is open.
+    pub fn has_buffer(&self, frames: u32) -> bool {
+        self.device.has_buffer(frames)
+    }
+
+    /// Whether the device gets the same buffer for both of these, by what it offered when it opened
+    /// last. It can be closed by now.
+    pub fn gets_the_same_buffer(&self, one: u32, other: u32) -> bool {
+        self.device.gets_the_same_buffer(one, other)
+    }
+
+    /// Whether the open device is the default one, on a system that moves its stream along when
+    /// another device becomes the default.
+    pub fn follows_default(&self) -> bool {
+        self.device.follows_default()
     }
 
     /// The id of the open device, as `list_devices` has it.
@@ -490,7 +544,7 @@ impl OutputSink {
 #[cfg(all(test, debug_assertions))]
 impl OutputSink {
     pub(crate) fn play_on(&mut self, device: cpal::Device) {
-        let prepared = self.prepare(device.into()).unwrap();
+        let prepared = self.prepare(&device.into(), 256).unwrap();
         self.start(prepared);
     }
 }
@@ -1338,7 +1392,7 @@ mod tests {
         assert!(!can_be_the_clock());
         let mut next = sinks.take(Backend::Device, ClockState::new()).unwrap();
         next.play_on(silent_device("the next one"));
-        let again = next.prepare(silent_device(NAME).into()).err();
+        let again = next.prepare(&silent_device(NAME).into(), 256).err();
         assert!(matches!(
             again,
             Some(SinkError::Device(DeviceError::AlreadyOpen(_)))

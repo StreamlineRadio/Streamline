@@ -357,6 +357,14 @@ impl ClockState {
         self.frames.load(Ordering::Acquire)
     }
 
+    /// The frames that the device took or brought in its last callback: the buffer that it really runs
+    /// with. `None` until it calls back, and while it is not there.
+    pub fn buffer_frames(&self) -> Option<u32> {
+        let frames = self.last_callback_frames.load(Ordering::Acquire);
+        let is_there = self.attached.load(Ordering::Acquire) && !self.is_lost();
+        (is_there && frames > 0).then_some(frames as u32)
+    }
+
     /// The device is gone: its error callback said so, or its host no longer lists it.
     pub fn lose(&self) {
         self.lost.store(true, Ordering::Release);

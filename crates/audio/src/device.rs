@@ -22,7 +22,7 @@ use crate::backend::Backend;
 use crate::clock::ClockState;
 use crate::device_list::{DEFAULT_OUTPUT_FOLLOWS, FoundDevice, OpenHost};
 use crate::follow::MOST_WAITING_FRAMES;
-use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice};
+use crate::open_devices::{Direction, OPEN_DEVICES, OpenDevice, PluggedDevice};
 use crate::output_latency::LatencyFilter;
 use crate::realtime::build_output_stream;
 use crate::xruns::XrunCounters;
@@ -33,8 +33,8 @@ use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 const MOST_CLOCK_FRAMES: usize = 8192;
 /// The ring holds this many frames, unless the device takes or brings a lot at once itself.
 pub(crate) const RING_FRAMES: usize = 16_384;
-/// A new ring starts with this much silence, so the first callbacks find something to copy. The
-/// engine only renders replacements for what the device takes once it follows the device clock.
+/// A new ring starts with at least this much silence, so the first callbacks find something to copy.
+/// The engine only renders replacements for what the device takes once it follows the device clock.
 const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
 /// On ALSA this is the poll timeout, and `None` would wait forever on a device that stops
 /// answering. On PulseAudio it bounds creating the stream.
@@ -46,7 +46,7 @@ pub(crate) const SAMPLE_FORMATS: [SampleFormat; 3] =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputDevice {
     /// Stable across restarts and the same on every refresh: store it, never the name or the
-    /// position in the list. Hand it to `DeviceOutput::prepare`.
+    /// position in the list. Hand it to `find_output`.
     pub id: String,
     pub name: String,
     pub is_default: bool,
@@ -238,7 +238,7 @@ pub(crate) fn is_default_card(device_id: &DeviceId) -> bool {
 }
 
 /// An output device to open. Finding one can wait on the sound server, so it is apart from
-/// `DeviceOutput::prepare`: a caller can find it before it locks what owns the output.
+/// `OutputSink::prepare`: a caller can find it before it locks what owns the output.
 pub struct FoundOutput {
     device: FoundDevice,
     follows_default: bool,
@@ -349,15 +349,21 @@ fn choose_config(
         .map(|(_, range)| range)
 }
 
-/// What to ask the host for, in order: `frames`, or the nearest size the device offers when that is
-/// outside its range, then the host default. The default is only a last resort: it gave 171 ms on a
-/// raw ALSA device and a 2 s buffer on PulseAudio.
-pub(crate) fn buffer_attempts(frames: u32, supported: SupportedBufferSize) -> [BufferSize; 2] {
-    let frames = match supported {
+/// `frames`, or the nearest size the device offers when that is outside its range.
+fn nearest_buffer(frames: u32, supported: SupportedBufferSize) -> u32 {
+    match supported {
         SupportedBufferSize::Range { min, max } => frames.max(min).min(max),
         SupportedBufferSize::Unknown => frames,
-    };
-    [BufferSize::Fixed(frames), BufferSize::Default]
+    }
+}
+
+/// What to ask the host for, in order: `frames` or the nearest size, then the host default. The
+/// default is only a last resort: it gave 171 ms on a raw ALSA device and a 2 s buffer on PulseAudio.
+pub(crate) fn buffer_attempts(frames: u32, supported: SupportedBufferSize) -> [BufferSize; 2] {
+    [
+        BufferSize::Fixed(nearest_buffer(frames, supported)),
+        BufferSize::Default,
+    ]
 }
 
 /// Builds with each buffer size in turn until the host accepts one. Any error other than an
@@ -419,6 +425,15 @@ pub(crate) fn build_with_room<S>(
     // The device can be open once.
     drop(built);
     build(needed_frames)
+}
+
+/// The silence that the ring of a new stream starts with. The engine replaces what the device took in
+/// whole blocks, so up to a block can be missing when the device takes its whole buffer.
+fn primed_frames(buffer_size: BufferSize) -> usize {
+    match buffer_size {
+        BufferSize::Fixed(frames) => PRIMED_FRAMES.max(frames as usize + BLOCK_FRAMES),
+        BufferSize::Default => PRIMED_FRAMES,
+    }
 }
 
 /// A ring of interleaved stereo f32, from the engine's output to the device callback.
@@ -638,7 +653,7 @@ fn open_stream(
     clock: &Arc<ClockState>,
     xruns: &XrunCounters,
 ) -> Result<(OpenStream, DeviceWriter), cpal::Error> {
-    let (writer, ring) = device_ring(ring_frames, PRIMED_FRAMES);
+    let (writer, ring) = device_ring(ring_frames, primed_frames(buffer_size));
     let live = Arc::new(AtomicBool::new(false));
     let stream_config = StreamConfig {
         channels: range.channels(),
@@ -671,12 +686,21 @@ struct OpenStream {
     open: Option<Arc<OpenDevice>>,
 }
 
+/// The buffer that a device was asked for, and what it offers.
+#[derive(Clone, Copy)]
+struct AskedBuffer {
+    frames: u32,
+    supported: SupportedBufferSize,
+}
+
 /// A stream that is built and playing silence, waiting for `DeviceOutput::start`.
 pub struct PreparedOutput {
     open_stream: OpenStream,
+    asked_buffer: AskedBuffer,
     buffer_frames: Option<u32>,
     device: String,
     device_name: String,
+    follows_default: bool,
     channels: cpal::ChannelCount,
     format: SampleFormat,
     host_fallback: Option<HostFallback>,
@@ -705,7 +729,85 @@ pub struct DeviceOutput {
     /// The id of the device `stream` plays on.
     device_id: String,
     device_name: String,
+    follows_default: bool,
+    asked_buffer: Option<AskedBuffer>,
     buffer_frames: Option<u32>,
+}
+
+/// Builds streams for one `DeviceOutput`, which can play on meanwhile.
+pub(crate) struct OutputOpener {
+    clock: Arc<ClockState>,
+    xruns: XrunCounters,
+}
+
+impl OutputOpener {
+    /// Builds the stream on the device that `find_output` found, with a buffer of `buffer_frames` or
+    /// the nearest that the device can have, and plays it silent. Returns the writer for its ring, and
+    /// the stream to pass to `DeviceOutput::start`. The device that is open keeps playing, and stays
+    /// the clock until then: when this fails, nothing changed. It waits on the audio host.
+    pub(crate) fn prepare(
+        &self,
+        found: &FoundOutput,
+        buffer_frames: u32,
+    ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
+        let FoundDevice { device, plugged } = &found.device;
+        let device_id = plugged.as_ref().map(|plugged| plugged.id.clone());
+        let take = |plugged: &PluggedDevice| {
+            let plugged = plugged.clone();
+            OPEN_DEVICES.take(
+                plugged,
+                Direction::Output,
+                found.follows_default,
+                &self.clock,
+            )
+        };
+        let open = plugged.as_ref().map(take).transpose()?;
+        let range = choose_config(device.supported_output_configs().map_err(open_error)?)
+            .ok_or(DeviceError::NoSupportedConfig)?;
+        let supported = *range.buffer_size();
+        let ((open_stream, writer), buffer_size) =
+            build_with_fallback(buffer_attempts(buffer_frames, supported), |buffer_size| {
+                let build = |ring_frames| {
+                    open_stream(
+                        device,
+                        &range,
+                        buffer_size,
+                        ring_frames,
+                        open.clone(),
+                        &self.clock,
+                        &self.xruns,
+                    )
+                };
+                build_with_room(SAMPLE_RATE, build, |(open_stream, _writer)| {
+                    &open_stream.stream
+                })
+            })
+            .map_err(open_error)?;
+
+        open_stream.stream.play().map_err(open_error)?;
+        let prepared = PreparedOutput {
+            open_stream,
+            asked_buffer: AskedBuffer {
+                frames: nearest_buffer(buffer_frames, supported),
+                supported,
+            },
+            buffer_frames: match buffer_size {
+                BufferSize::Fixed(frames) => Some(frames),
+                BufferSize::Default => None,
+            },
+            device: device_id
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
+            device_name: device_id.map_or_else(String::new, |id| {
+                device_name(&id, device.description().ok().as_ref())
+            }),
+            follows_default: found.follows_default,
+            channels: range.channels(),
+            format: range.sample_format(),
+            host_fallback: found.host_fallback,
+        };
+        Ok((prepared, writer))
+    }
 }
 
 impl DeviceOutput {
@@ -718,69 +820,17 @@ impl DeviceOutput {
             stream: None,
             device_id: String::new(),
             device_name: String::new(),
+            follows_default: false,
+            asked_buffer: None,
             buffer_frames: None,
         }
     }
 
-    /// Builds the stream on the device that `find_output` found, and plays it silent. Returns the
-    /// writer for its ring, and the stream to pass to `start`. The device that is open keeps
-    /// playing, and stays the clock until `start`: when this fails, nothing changed.
-    pub fn prepare(
-        &mut self,
-        found: FoundOutput,
-    ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
-        let FoundOutput {
-            device: FoundDevice { device, plugged },
-            follows_default,
-            host_fallback,
-        } = found;
-        let device_id = plugged.as_ref().map(|plugged| plugged.id.clone());
-        let open = plugged
-            .map(|plugged| {
-                OPEN_DEVICES.take(plugged, Direction::Output, follows_default, &self.clock)
-            })
-            .transpose()?;
-        let range = choose_config(device.supported_output_configs().map_err(open_error)?)
-            .ok_or(DeviceError::NoSupportedConfig)?;
-        let ((open_stream, writer), buffer_size) = build_with_fallback(
-            buffer_attempts(BLOCK_FRAMES as u32, *range.buffer_size()),
-            |buffer_size| {
-                let build = |ring_frames| {
-                    open_stream(
-                        &device,
-                        &range,
-                        buffer_size,
-                        ring_frames,
-                        open.clone(),
-                        &self.clock,
-                        &self.xruns,
-                    )
-                };
-                build_with_room(SAMPLE_RATE, build, |(open_stream, _writer)| {
-                    &open_stream.stream
-                })
-            },
-        )
-        .map_err(open_error)?;
-
-        open_stream.stream.play().map_err(open_error)?;
-        let prepared = PreparedOutput {
-            open_stream,
-            buffer_frames: match buffer_size {
-                BufferSize::Fixed(frames) => Some(frames),
-                BufferSize::Default => None,
-            },
-            device: device_id
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
-            device_name: device_id.map_or_else(String::new, |id| {
-                device_name(&id, device.description().ok().as_ref())
-            }),
-            channels: range.channels(),
-            format: range.sample_format(),
-            host_fallback,
-        };
-        Ok((prepared, writer))
+    pub(crate) fn opener(&self) -> OutputOpener {
+        OutputOpener {
+            clock: Arc::clone(&self.clock),
+            xruns: self.xruns.clone(),
+        }
     }
 
     /// Makes the prepared stream the open device and the engine's clock, and closes the device
@@ -795,7 +845,9 @@ impl DeviceOutput {
         if let Some(open) = &prepared.open_stream.open {
             OPEN_DEVICES.start(open, &prepared.device_name);
         }
+        self.asked_buffer = Some(prepared.asked_buffer);
         self.buffer_frames = prepared.buffer_frames;
+        self.follows_default = prepared.follows_default;
         tracing::info!(
             device = %prepared.device,
             channels = prepared.channels,
@@ -830,6 +882,25 @@ impl DeviceOutput {
     /// The buffer size the host accepted, or `None` when it runs on the host default.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.buffer_frames
+    }
+
+    /// Whether the open device would get the same buffer again when it is asked for this one. Also
+    /// when that is not the one it runs with, because it can't have it. True while none is open.
+    pub(crate) fn has_buffer(&self, frames: u32) -> bool {
+        let asked_buffer = self.asked_buffer.filter(|_| self.stream.is_some());
+        asked_buffer.is_none_or(|asked| nearest_buffer(frames, asked.supported) == asked.frames)
+    }
+
+    /// Whether the device gets the same buffer for both of these, by what it offered when it opened last.
+    pub(crate) fn gets_the_same_buffer(&self, one: u32, other: u32) -> bool {
+        self.asked_buffer.is_none_or(|asked| {
+            nearest_buffer(one, asked.supported) == nearest_buffer(other, asked.supported)
+        })
+    }
+
+    /// Whether the open device is the default one, on a system that moves its stream along.
+    pub(crate) fn follows_default(&self) -> bool {
+        self.stream.is_some() && self.follows_default
     }
 
     pub(crate) fn backend(&self) -> Backend {
@@ -884,6 +955,7 @@ mod tests {
     use cpal::ChannelCount;
 
     use super::*;
+    use crate::clock::{ClockSource, EngineClock, Step, now_nanos};
     #[cfg(debug_assertions)]
     use crate::test_device::{self, silent_device, silent_device_of, silent_device_on};
 
@@ -1557,6 +1629,33 @@ mod tests {
         assert_eq!(callback.xruns.device_underruns(), 0);
     }
 
+    /// Another program on the device can have it call back more often for a while (PipeWire).
+    #[test]
+    fn a_device_that_took_less_for_a_while_finds_its_whole_buffer_again() {
+        for buffer_frames in [64, 128, 256, 512, 1024, 2048] {
+            for small_callbacks in 0..8 {
+                let primed_frames = primed_frames(BufferSize::Fixed(buffer_frames));
+                let (mut writer, mut callback) = callback(CHANNELS, primed_frames);
+                let mut engine_clock = EngineClock::new(Arc::clone(&callback.clock));
+                let small = iter::repeat_n(64, small_callbacks);
+
+                for frames in small.chain([buffer_frames as usize; 4]) {
+                    callback.fill(&mut vec![0.0_f32; CHANNELS * frames]);
+                    while let Step::Due(1) = engine_clock.step(now_nanos()) {
+                        writer.push(&block_of(0.5, 0.5));
+                    }
+                }
+
+                assert_eq!(callback.clock.source(), ClockSource::Device);
+                assert_eq!(
+                    callback.xruns.device_underruns(),
+                    0,
+                    "{buffer_frames} after {small_callbacks} times 64"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_latency_the_host_reports_reaches_the_clock_once_the_device_is_the_clock() {
         let (_writer, mut callback) = callback(2, 0);
@@ -1780,8 +1879,16 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn prepare(
+        output: &DeviceOutput,
+        found: impl Into<FoundOutput>,
+    ) -> Result<(PreparedOutput, DeviceWriter), DeviceError> {
+        output.opener().prepare(&found.into(), 256)
+    }
+
+    #[cfg(debug_assertions)]
     fn plays_on(output: &mut DeviceOutput, name: &'static str) {
-        let (prepared, _writer) = output.prepare(silent_device(name).into()).unwrap();
+        let (prepared, _writer) = prepare(output, silent_device(name)).unwrap();
         output.start(prepared);
     }
 
@@ -1813,13 +1920,42 @@ mod tests {
             let (mut output, clock) = device_output();
             let device = silent_device_of(name, frames);
 
-            let (prepared, writer) = output.prepare(device.into()).unwrap();
+            let (prepared, writer) = prepare(&output, device).unwrap();
 
             assert_eq!(writer.ring.buffer().capacity(), CHANNELS * ring_frames);
             assert_eq!(writer.queued_frames(), PRIMED_FRAMES);
             output.start(prepared);
             wait_for_a_callback(&clock);
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_device_runs_with_the_buffer_that_is_picked_or_the_nearest_that_it_has() {
+        const NAME: &str = "has no buffer under 480";
+        test_device::takes_at_least(NAME, 480);
+        let (mut output, clock) = device_output();
+        assert!(output.has_buffer(64), "nothing is open");
+
+        for (picked, gets, alike, others) in [
+            (64, 480, [64, 480], [512, 1024]),
+            (1024, 1024, [1024; 2], [64, 512]),
+        ] {
+            let found = silent_device(NAME).into();
+            let (prepared, _writer) = output.opener().prepare(&found, picked).unwrap();
+            output.start(prepared);
+            assert_eq!(clock.buffer_frames(), None, "it has yet to call back");
+            wait_for_a_callback(&clock);
+
+            assert_eq!(output.buffer_frames(), Some(gets));
+            assert_eq!(clock.buffer_frames(), Some(gets));
+            assert_eq!(alike.map(|frames| output.has_buffer(frames)), [true; 2]);
+            assert_eq!(others.map(|frames| output.has_buffer(frames)), [false; 2]);
+            assert!(output.gets_the_same_buffer(64, 256));
+            assert!(!output.gets_the_same_buffer(64, 512));
+        }
+        output.close();
+        assert_eq!(clock.buffer_frames(), None);
     }
 
     #[test]
@@ -1849,7 +1985,7 @@ mod tests {
         let (mut second, _second_clock) = device_output();
         plays_on(&mut first, "wanted by two");
 
-        let Err(error) = second.prepare(silent_device("wanted by two").into()) else {
+        let Err(error) = prepare(&second, silent_device("wanted by two")) else {
             panic!("the device opened twice");
         };
         assert!(matches!(error, DeviceError::AlreadyOpen(_)));
@@ -1867,7 +2003,7 @@ mod tests {
         let (mut output, clock) = device_output();
         plays_on(&mut output, "plays until the next one starts");
         let device = silent_device_on(cpal::ALL_HOSTS[0], "unplugged before it starts");
-        let (prepared, _writer) = output.prepare(device.into()).unwrap();
+        let (prepared, _writer) = prepare(&output, device).unwrap();
 
         test_device::leave();
 
@@ -1886,7 +2022,7 @@ mod tests {
             follows_default: true,
             ..device.into()
         };
-        let (prepared, _writer) = output.prepare(follows).unwrap();
+        let (prepared, _writer) = prepare(&output, follows).unwrap();
         output.start(prepared);
 
         test_device::leave();

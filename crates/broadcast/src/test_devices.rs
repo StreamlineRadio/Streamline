@@ -154,6 +154,24 @@ impl TestDevices {
         stand_still(device.own_name, stands_still);
     }
 
+    /// The device has no smaller buffer than this many frames.
+    pub fn takes_at_least(&self, name: &str, frames: u32) {
+        let device = self.device(|device| device.name == name).unwrap();
+        test_device::takes_at_least(device.own_name, frames);
+    }
+
+    /// The device can be open once from here on, as a card on ALSA.
+    pub fn open_once(&self, name: &str) {
+        let device = self.device(|device| device.name == name).unwrap();
+        test_device::open_once(device.own_name);
+    }
+
+    /// The most streams that the device had at the same time.
+    pub fn most_streams(&self, name: &str) -> usize {
+        let device = self.device(|device| device.name == name).unwrap();
+        test_device::most_streams(device.own_name)
+    }
+
     /// The loudest sample that this device got, as a peak without its sign.
     pub fn loudest(&self, name: &str) -> f32 {
         let device = self.device(|device| device.name == name).unwrap();

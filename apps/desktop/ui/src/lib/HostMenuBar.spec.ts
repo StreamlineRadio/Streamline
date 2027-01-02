@@ -19,14 +19,15 @@ vi.mock('./bindings', () => ({
 	commands: { audioHosts, openHelpLink, openLogsFolder, pluginInstallPick, settingsSet }
 }));
 
-const OPEN = { isInput: false, isThere: true, isPluggedIn: true };
+const OPEN = { isInput: false, isThere: true, isPluggedIn: true, bufferFrames: 256 };
 const SPEAKERS = { id: 'host:speakers', name: 'Speakers', ...OPEN };
 const HEADSET = { id: 'host:headset', name: 'Headset', ...OPEN };
-const GONE = { isThere: false, isPluggedIn: false };
+const GONE = { isThere: false, isPluggedIn: false, bufferFrames: null };
 
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
 	audioClock: 'auto',
 	clockDevices: [SPEAKERS],
+	audioBuffer: 256,
 	audioHost: 'auto' as const,
 	snapWindows: true,
 	askBeforeClosing: true,
@@ -351,7 +352,8 @@ describe('HostMenuBar', () => {
 					'Remove plugin',
 					'Modules without a window',
 					'Audio host',
-					'Audio clock'
+					'Audio clock',
+					'Audio buffer'
 				]);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
@@ -443,7 +445,8 @@ describe('HostMenuBar', () => {
 					'Modules without a window',
 					'Graphics',
 					'Audio host',
-					'Audio clock'
+					'Audio clock',
+					'Audio buffer'
 				]);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
@@ -804,6 +807,94 @@ describe('HostMenuBar', () => {
 					.getAllByRole('menuitemradio')
 					.map((entry) => entry.textContent?.trim())
 			).toEqual(['Automatisch', 'PipeWire', 'PulseAudio', 'ALSA']);
+		});
+	});
+
+	describe('the Audio buffer submenu of Settings', () => {
+		const submenu = () => screen.getByRole('menu', { name: 'Audio buffer' });
+		const radio = (name: string) => within(submenu()).getByRole('menuitemradio', { name });
+		const texts = (name: string, role: string) =>
+			within(screen.getByRole('menu', { name }))
+				.getAllByRole(role)
+				.map((entry) => entry.textContent?.trim());
+		const openBuffer = async () => {
+			await openMenu('Settings');
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audio buffer' }));
+			await screen.findByRole('menu', { name: 'Audio buffer' });
+		};
+
+		it('offers five sizes with their time, with the default and the stored one marked', async () => {
+			render(HostMenuBar, props({ audioBuffer: 512 }));
+
+			await openBuffer();
+
+			expect(texts('Audio buffer', 'menuitemradio')).toEqual([
+				'64 frames (1.3 ms)',
+				'128 frames (2.7 ms)',
+				'256 frames (5.3 ms), default',
+				'512 frames (10.7 ms)',
+				'1024 frames (21.3 ms)'
+			]);
+			expect(radio('512 frames (10.7 ms)')).toBeChecked();
+			expect(within(submenu()).getAllByRole('menuitemradio', { checked: true })).toHaveLength(1);
+			expect(
+				within(submenu()).getByText(/Smaller gives less delay, larger is safer against crackling/)
+			).toBeInTheDocument();
+		});
+
+		it('stores the size that the user picks, and closes everything', async () => {
+			render(HostMenuBar, props());
+			await openBuffer();
+
+			await fireEvent.click(radio('64 frames (1.3 ms)'));
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('audio.bufferFrames', 64);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('says which devices run at another size, as it was when the menu opened', async () => {
+			const microphone = { ...HEADSET, id: 'host:microphone', isInput: true, bufferFrames: 64 };
+			const missing = { ...HEADSET, id: 'host:gone', ...GONE };
+			const headset = { ...HEADSET, bufferFrames: 480 };
+			const devices = [SPEAKERS, headset, microphone, missing];
+			const { rerender } = render(HostMenuBar, props({ clockDevices: devices }));
+			await openBuffer();
+
+			const line = 'Headset now runs at 480 frames (10.0 ms).';
+			expect(within(submenu()).getByText(line)).toBeInTheDocument();
+			expect(within(submenu()).getAllByText(/now runs at/)).toHaveLength(1);
+			await rerender(props({ clockDevices: [SPEAKERS] }));
+			expect(within(submenu()).getByText(line)).toBeInTheDocument();
+			await fireEvent.click(title('Settings'));
+			await openBuffer();
+			expect(within(submenu()).queryByText(/now runs at/)).not.toBeInTheDocument();
+		});
+
+		it('warns and carries on when the host does not take the size', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			settingsSet.mockRejectedValue(new Error('no IPC'));
+			render(HostMenuBar, props());
+			await openBuffer();
+
+			await fireEvent.click(radio('1024 frames (21.3 ms)'));
+
+			await waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot store the audio buffer', new Error('no IPC'))
+			);
+		});
+
+		it('speaks Dutch on a Dutch system', async () => {
+			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			render(HostMenuBar, props({ audioBuffer: 64 }));
+
+			await fireEvent.click(title('Instellingen'));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audiobuffer' }));
+
+			expect(texts('Audiobuffer', 'menuitemradio').slice(1, 3)).toEqual([
+				'128 frames (2,7 ms)',
+				'256 frames (5,3 ms), standaard'
+			]);
+			expect(screen.getByText('Speakers draait nu op 256 frames (5,3 ms).')).toBeInTheDocument();
 		});
 	});
 

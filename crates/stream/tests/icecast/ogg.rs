@@ -2,18 +2,16 @@
 //! a listener, and the checks of what it heard.
 
 use std::f32::consts::TAU;
-use std::fs;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use streamline_encode::{INPUT_SAMPLE_RATE, OGG_CONTENT_TYPE, PcmFormat, PcmWriter};
-use streamline_media::{Deck, DeckEvent};
 use streamline_stream::IcecastConfig;
 use streamline_test_servers::Icecast;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
+use crate::deck;
 use crate::local_icecast::source_config;
 
 pub const BITRATE_KBPS: u32 = 320;
@@ -214,32 +212,8 @@ pub fn assert_no_page_is_missing(streams: &[Vec<Page<'_>>]) {
 
 /// Decodes one logical stream like a song on a deck, and returns the left channel.
 pub fn play(stream: &[Page<'_>]) -> Vec<f32> {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("heard.ogg");
     let bytes: Vec<u8> = stream.iter().flat_map(|page| page.bytes).copied().collect();
-    fs::write(&path, bytes).unwrap();
-    let (deck, mut output) = Deck::new(Arc::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    deck.load(&path);
-    loop {
-        output.sync();
-        match deck.events().recv_timeout(Duration::from_millis(1)) {
-            Ok(DeckEvent::Loaded { .. }) => break,
-            Ok(event) => panic!("{event:?}"),
-            Err(_) => assert!(Instant::now() < deadline, "the deck never loaded"),
-        }
-    }
-    let mut left = Vec::new();
-    let mut block = [0.0; 960];
-    while !output.is_finished() {
-        assert!(Instant::now() < deadline, "{} frames in", left.len());
-        let frames = output.read(&mut block);
-        left.extend(block[..2 * frames].iter().step_by(2));
-        if frames == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    left
+    deck::play(&bytes, "ogg")
 }
 
 /// The level of the tone in every tenth of a second, where 0.5 is what went in, and its phase in
@@ -249,18 +223,7 @@ fn tone(samples: &[f32]) -> Vec<(f32, f32)> {
         .as_chunks::<BLOCK_FRAMES>()
         .0
         .iter()
-        .map(|block| {
-            let (mut sine, mut cosine) = (0.0, 0.0);
-            for (frame, sample) in block.iter().enumerate() {
-                let phase = TAU * TONE_HZ * frame as f32 / INPUT_SAMPLE_RATE as f32;
-                sine += sample * phase.sin();
-                cosine += sample * phase.cos();
-            }
-            (
-                2.0 * f32::hypot(sine, cosine) / BLOCK_FRAMES as f32,
-                f32::atan2(cosine, sine).to_degrees(),
-            )
-        })
+        .map(|block| deck::tone(block, TONE_HZ))
         .collect()
 }
 

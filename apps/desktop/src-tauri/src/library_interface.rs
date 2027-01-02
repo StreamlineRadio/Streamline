@@ -1670,8 +1670,8 @@ mod tests {
         );
     }
 
-    /// The logic of a plugin has 16 MiB. It has the tree as text, as values and in the types of the SDK
-    /// while it reads it.
+    /// The logic of a plugin has the tree as text, as values and in the types of the SDK while it reads
+    /// it.
     #[test]
     fn a_plugin_that_follows_the_largest_tree_that_plugins_can_make_goes_on() {
         let shop = Shop::new();

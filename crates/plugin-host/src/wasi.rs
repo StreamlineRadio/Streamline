@@ -1,155 +1,252 @@
-//! There is no WASI for modules (ADR 0002), but the standard library of most languages is written for
-//! it. So a module gets the few functions without which ordinary code ends it: printing, which a panic
-//! does too, the seed of a hash map, and the time. It reads an environment without variables.
+//! What a module gets of the computer: files, connections, the time, and a log for what it prints. These
+//! are the functions of WASI 0.2, which the standard library of most languages is written for.
 //!
-//! A module that has any other function of WASI loads, and crashes when it calls one.
+//! They come from `wasmtime-wasi`. How a module opens a file is in `files.rs`, and what the library
+//! doesn't limit about connections is in `connections.rs`. A module sees none of the environment
+//! variables, and nobody types anything for it.
 
-use std::hash::{BuildHasher, RandomState};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{
-    Component, ComponentType, Linker, LinkerInstance, Lower, Resource, ResourceType,
-};
+use bytes::Bytes;
+use streamline_plugin_api::ModuleId;
+use tokio::io::AsyncWrite;
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::timeout;
+use wasmtime::component::{Linker, ResourceTable};
+use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
+use wasmtime_wasi::filesystem::{Descriptor, Dir};
+use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError, StreamResult};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, async_trait};
 
+use crate::file_calls::{FileCalls, PluginCalls};
+use crate::files::OpenFile;
 use crate::logic::InstanceState;
+use crate::module_log::ModuleLog;
+use crate::{connections, files};
 
 /// How many bytes a module may print in one call, because nothing interrupts the host while it takes
 /// them. In WASI a call with more than the host allows ends the module, and this is the number that the
 /// functions which wait always have.
 const MAX_WRITE: usize = 4_096;
 
-/// Where a module prints. It is the only resource of WASI that a module can get, and there is nothing
-/// behind it, so it doesn't matter how many it holds.
-enum Output {}
+/// How many files and connections all plugins can have open together, one plugin with all its instances,
+/// and one instance. The system has a limit too, for the whole app, and the decks and the streams need
+/// room in it.
+const OPEN: usize = 1_024;
+pub(crate) const OPEN_OF_ONE_PLUGIN: usize = 512;
+const OPEN_OF_ONE_INSTANCE: usize = 256;
 
-#[derive(ComponentType, Lower)]
-#[component(variant)]
-enum StreamError {
-    #[component(name = "last-operation-failed")]
-    #[expect(dead_code, reason = "printing doesn't fail")]
-    LastOperationFailed(Resource<Output>),
-    #[component(name = "closed")]
-    #[expect(dead_code, reason = "printing doesn't fail")]
-    Closed,
+/// How much an instance can have of anything in the host, such as streams and what it waits for. One
+/// that wants more ends.
+const TABLE_ENTRIES: usize = 4_096;
+
+/// How long an instance waits until the files are closed that it is done with. One on a disk that
+/// doesn't answer never is.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
+    wasmtime_wasi::p2::add_to_linker_async(linker)?;
+    files::link(linker)?;
+    connections::link(linker)
 }
 
-#[derive(ComponentType, Lower)]
-#[component(record)]
-struct DateTime {
-    seconds: u64,
-    nanoseconds: u32,
+/// What the instances of all modules share.
+pub(crate) struct SharedWasi {
+    /// The folder that every instance starts in, see `files.rs`.
+    root: Dir,
+    pub(crate) calls: FileCalls,
+    open: Arc<Semaphore>,
 }
 
-pub(crate) fn link(
-    linker: &mut Linker<InstanceState>,
-    component: &Component,
-) -> wasmtime::Result<()> {
-    let engine = linker.engine().clone();
-    for (import, item) in component.component_type().imports(&engine) {
-        let ComponentItem::ComponentInstance(instance) = item.ty else {
-            continue;
-        };
-        let Some(interface) = import.strip_prefix("wasi:") else {
-            continue;
-        };
-        let interface = interface.split('@').next().unwrap_or(interface);
-        let mut host = linker.instance(import)?;
-        for (name, export) in instance.exports(&engine) {
-            match export.ty {
-                ComponentItem::ComponentFunc(_) => {
-                    if !give(&mut host, interface, name)? {
-                        refuse(&mut host, import, name)?;
-                    }
-                }
-                ComponentItem::Resource(_) => {
-                    host.resource(name, ResourceType::host::<Output>(), |_, _| Ok(()))?;
-                }
-                _ => {}
+impl SharedWasi {
+    /// `tasks` runs the instances, and has the threads for [`FileCalls`].
+    pub(crate) fn new(tasks: Handle) -> io::Result<Self> {
+        Ok(SharedWasi {
+            root: files::root()?,
+            calls: FileCalls::new(tasks),
+            open: Arc::new(Semaphore::new(OPEN)),
+        })
+    }
+
+    pub(crate) fn instance(&self, module: &ModuleId, log: Arc<Mutex<ModuleLog>>) -> Wasi {
+        let wasi_ctx = WasiCtx::builder()
+            .stdout(Printer(Arc::clone(&log)))
+            .stderr(Printer(Arc::clone(&log)))
+            .inherit_network()
+            .allow_tcp(true)
+            .allow_udp(true)
+            .allow_ip_name_lookup(true)
+            .build();
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(TABLE_ENTRIES);
+        let calls = self.calls.of(module);
+        let root = Descriptor::Dir(self.root.clone());
+        let root = OpenFile::new(root, PathBuf::new(), None, Arc::clone(&calls));
+        Wasi {
+            wasi_ctx,
+            table,
+            log,
+            calls,
+            root: Arc::new(root),
+            open_of_all: Arc::clone(&self.open),
+            open: Arc::new(Semaphore::new(OPEN_OF_ONE_INSTANCE)),
+            sockets: HashMap::new(),
+            closing: Vec::new(),
+        }
+    }
+}
+
+/// What an instance has open.
+pub(crate) struct Wasi {
+    pub(crate) wasi_ctx: WasiCtx,
+    pub(crate) table: ResourceTable,
+    log: Arc<Mutex<ModuleLog>>,
+    pub(crate) calls: Arc<PluginCalls>,
+    pub(crate) root: Arc<OpenFile>,
+    open_of_all: Arc<Semaphore>,
+    open: Arc<Semaphore>,
+    /// The places of its sockets, by their number in the table.
+    pub(crate) sockets: HashMap<u32, OpenPlace>,
+    /// Files that it is done with.
+    pub(crate) closing: Vec<Closing>,
+}
+
+/// Counts one open file or connection for as long as it is there, also when its instance ended.
+pub(crate) struct OpenPlace {
+    _of_each_limit: Vec<OwnedSemaphorePermit>,
+}
+
+/// A file that closes.
+pub(crate) struct Closing {
+    path: PathBuf,
+    /// Its sender is gone when the file is closed.
+    closed: watch::Receiver<()>,
+}
+
+impl Closing {
+    pub(crate) fn new(path: PathBuf, closed: watch::Receiver<()>) -> Self {
+        Closing { path, closed }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.closed.has_changed().is_err()
+    }
+}
+
+impl Wasi {
+    pub(crate) fn warn_once(&self, warning: &'static str) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.warn_once(warning);
+    }
+
+    /// For one more file or connection. `None` when too many are open.
+    pub(crate) async fn open_place(&mut self) -> Option<OpenPlace> {
+        let is_full = |places: &Arc<Semaphore>| places.available_permits() == 0;
+        if self.open_limits().into_iter().any(is_full) {
+            // The files that the module is done with may still have theirs.
+            self.wait_for_all_closes().await;
+        }
+        let one_of = |places: &Arc<Semaphore>| Arc::clone(places).try_acquire_owned().ok();
+        let place: Option<_> = self.open_limits().into_iter().map(one_of).collect();
+        if place.is_none() {
+            self.warn_once(
+                "a module can't open a file or a connection, because too many are open already",
+            );
+        }
+        place.map(|places| OpenPlace {
+            _of_each_limit: places,
+        })
+    }
+
+    fn open_limits(&self) -> [&Arc<Semaphore>; 3] {
+        [&self.open, &self.calls.open, &self.open_of_all]
+    }
+
+    /// Windows doesn't delete or rename a folder with an open file in it.
+    pub(crate) async fn wait_for_all_closes(&mut self) {
+        self.wait_for_closes(|_| true).await;
+    }
+
+    /// Waits until these files are closed, and only once for one that doesn't.
+    pub(crate) async fn wait_for_closes(&mut self, is_one: impl Fn(&Path) -> bool) {
+        let closing = self.closing.extract_if(.., |closing| is_one(&closing.path));
+        let closing: Vec<_> = closing.collect();
+        let closed = async {
+            for mut closing in closing {
+                while closing.closed.changed().await.is_ok() {}
             }
+        };
+        let _ = timeout(CLOSE_LIMIT, closed).await;
+    }
+}
+
+#[cfg(test)]
+impl Wasi {
+    /// In the runtime of the test.
+    pub(crate) fn of_a_test() -> Self {
+        let module: ModuleId = "com.alice.jingles".parse().unwrap();
+        let log = ModuleLog::new(module.clone(), "a".to_owned(), Arc::default());
+        let shared = SharedWasi::new(Handle::current()).unwrap();
+        shared.instance(&module, Arc::new(Mutex::new(log)))
+    }
+}
+
+impl WasiView for InstanceState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi.wasi_ctx,
+            table: &mut self.wasi.table,
         }
     }
-    Ok(())
 }
 
-/// False when a module doesn't get the function.
-fn give(
-    host: &mut LinkerInstance<'_, InstanceState>,
-    interface: &str,
-    function: &str,
-) -> wasmtime::Result<bool> {
-    match (interface, function) {
-        ("cli/environment", "get-environment") => {
-            host.func_wrap(function, |_, ()| Ok((Vec::<(String, String)>::new(),)))?;
-        }
-        ("cli/environment", "get-arguments") => {
-            host.func_wrap(function, |_, ()| Ok((Vec::<String>::new(),)))?;
-        }
-        ("cli/stdout", "get-stdout") | ("cli/stderr", "get-stderr") => {
-            host.func_wrap(function, |_, ()| Ok((Resource::<Output>::new_own(0),)))?;
-        }
-        // Whoever prints asks whether it is a terminal, to choose when to write the lines.
-        ("cli/terminal-stdout", "get-terminal-stdout")
-        | ("cli/terminal-stderr", "get-terminal-stderr") => {
-            host.func_wrap(function, |_, ()| Ok((None::<Resource<Output>>,)))?;
-        }
-        ("io/streams", "[method]output-stream.check-write") => {
-            host.func_wrap(function, |_, (_,): (Resource<Output>,)| {
-                Ok((Ok::<_, StreamError>(MAX_WRITE as u64),))
-            })?;
-        }
-        (
-            "io/streams",
-            "[method]output-stream.write" | "[method]output-stream.blocking-write-and-flush",
-        ) => host.func_wrap(
-            function,
-            |mut store, (_, bytes): (Resource<Output>, Vec<u8>)| {
-                if bytes.len() > MAX_WRITE {
-                    let problem = format!("the module prints over {MAX_WRITE} bytes in one call");
-                    return Err(wasmtime::Error::msg(problem));
-                }
-                store.data_mut().log.print(&bytes);
-                Ok((Ok::<_, StreamError>(()),))
-            },
-        )?,
-        ("io/streams", "[method]output-stream.flush" | "[method]output-stream.blocking-flush") => {
-            host.func_wrap(function, |_, (_,): (Resource<Output>,)| {
-                Ok((Ok::<_, StreamError>(()),))
-            })?
-        }
-        ("random/insecure-seed", "insecure-seed") => {
-            host.func_wrap(function, |_, ()| Ok(((random(), random()),)))?;
-        }
-        ("clocks/wall-clock", "now") => host.func_wrap(function, |_, ()| {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.unwrap_or_default();
-            Ok((DateTime {
-                seconds: now.as_secs(),
-                nanoseconds: now.subsec_nanos(),
-            },))
-        })?,
-        // From the start of the instance, because from anywhere else it would tell something more.
-        ("clocks/monotonic-clock", "now") => host.func_wrap(function, |store, ()| {
-            let elapsed = store.data().created.elapsed().as_nanos();
-            Ok((u64::try_from(elapsed).unwrap_or(u64::MAX),))
-        })?,
-        _ => return Ok(false),
+/// Where a module prints.
+#[derive(Clone)]
+struct Printer(Arc<Mutex<ModuleLog>>);
+
+impl IsTerminal for Printer {
+    fn is_terminal(&self) -> bool {
+        false
     }
-    Ok(true)
 }
 
-fn refuse(
-    host: &mut LinkerInstance<'_, InstanceState>,
-    import: &str,
-    function: &str,
-) -> wasmtime::Result<()> {
-    let refused = format!("the module calls {import}#{function}, which a module doesn't get");
-    host.func_new(function, move |_, _, _, _| {
-        Err(wasmtime::Error::msg(refused.clone()))
-    })
+impl StdoutStream for Printer {
+    fn p2_stream(&self) -> Box<dyn OutputStream> {
+        Box::new(self.clone())
+    }
+
+    /// Only for later versions of WASI.
+    fn async_stream(&self) -> Box<dyn AsyncWrite + Send + Sync> {
+        Box::new(tokio::io::sink())
+    }
 }
 
-/// The keys of a new `RandomState` come from the system.
-fn random() -> u64 {
-    RandomState::new().hash_one(())
+#[async_trait]
+impl Pollable for Printer {
+    async fn ready(&mut self) {}
+}
+
+impl OutputStream for Printer {
+    fn check_write(&mut self) -> StreamResult<usize> {
+        Ok(MAX_WRITE)
+    }
+
+    fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if bytes.len() > MAX_WRITE {
+            let problem = format!("the module prints over {MAX_WRITE} bytes in one call");
+            return Err(StreamError::trap(&problem));
+        }
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.print(&bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> StreamResult<()> {
+        Ok(())
+    }
 }

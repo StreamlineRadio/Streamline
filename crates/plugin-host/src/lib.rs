@@ -19,8 +19,12 @@ mod compile_cache;
 mod compile_cost;
 mod compile_process;
 mod compiler;
+mod connections;
 mod description;
 mod discovery;
+mod file_calls;
+mod file_streams;
+mod files;
 #[cfg(test)]
 mod greedy_logic;
 mod host_api;

@@ -151,7 +151,7 @@ The name of a folder loses the spaces around it, and is cut to 255 characters. T
 
 The answer of `createFolder` can come before the new folder is in `folders`.
 
-The user has no limit on how deep, how many or how large the folders are. Every change of a folder sends all of `folders`, and your logic has 16 MiB of memory for everything. With `Followed` of [the Rust SDK](./rust-sdk.md#reading-others) that is enough for about 15,000 folders. With more, logic that follows the library crashes when it gets them.
+The user has no limit on how deep, how many or how large the folders are. Every change of a folder sends all of `folders`, and your logic has 128 MiB of memory for everything. With `Followed` of [the Rust SDK](./rust-sdk.md#reading-others) that is enough for about 100,000 folders. With more, logic that follows the library crashes when it gets them.
 
 #### Entries
 

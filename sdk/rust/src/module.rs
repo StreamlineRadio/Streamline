@@ -9,8 +9,7 @@ use crate::state::{self, Message};
 /// answer of another module, everything else for it waits too.
 ///
 /// A panic ends the instance. The app says that it crashed, its log has the text of the panic, and the
-/// user can load it again. The same goes for what a plugin can't do here, such as opening a file or a
-/// connection, `std::thread::sleep` and `std::process::exit`.
+/// user can load it again. The same goes for `std::process::exit`.
 pub trait Module: Sized + 'static {
     /// Makes the instance. This comes before everything else, and the instance can already do
     /// everything here: follow others, show its state and send commands.
@@ -124,8 +123,16 @@ impl<M: Module> Running<M> {
 /// send commands. The host always answers a subscription with a snapshot, also this one that is about
 /// nothing, and the instance runs by then.
 pub extern "C" fn ask_for_the_start() {
+    #[cfg(target_family = "wasm")]
+    std::env::set_current_dir(NOT_A_FULL_PATH).expect("the host has it");
     state::subscribe(&[]).expect("nothing is always allowed");
 }
+
+/// The current folder, which the standard library puts in front of a path that isn't full. With `/`
+/// `list.txt` would be `/list.txt`, and with this one the host sees that it isn't full. It has the same
+/// name in `crates/plugin-host/src/files.rs`.
+#[cfg(target_family = "wasm")]
+const NOT_A_FULL_PATH: &str = "/streamline:not-a-full-path";
 
 #[cfg(test)]
 mod tests {

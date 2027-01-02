@@ -35,6 +35,7 @@ use crate::arguments::fits;
 use crate::compile_cache::CompileCache;
 use crate::compile_process::CompileProgram;
 use crate::compiler::{Attempt, Compiler};
+use crate::file_calls::FILE_CALLS;
 use crate::host_api::streamline::host::state::Message;
 use crate::log_budget::LogBudget;
 use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
@@ -43,6 +44,7 @@ use crate::module_settings::{SETTINGS_LISTENER, SettingValues};
 use crate::one_line::one_line;
 use crate::thread_time::ThreadTime;
 use crate::timers::{TIMER_LISTENER, Timers};
+use crate::wasi::SharedWasi;
 use crate::{module_messages, module_state};
 
 /// How many calls can wait for one instance. When they do, the next call is refused right away
@@ -51,6 +53,9 @@ pub const QUEUE_CAPACITY: usize = 64;
 
 /// How long a module that computes keeps the thread before the others get a turn.
 const TICK: Duration = Duration::from_millis(10);
+
+/// The most that a module hands to the host in one call: an answer, or the arguments of a host function.
+const HOST_CALL_BYTES: usize = 16 << 20;
 
 // A module in Rust has one memory, two tables and three parts (core WASM instances). The memory
 // limit is for each memory, so a second one would double it. The others take memory of the host
@@ -66,20 +71,19 @@ pub struct Limits {
     /// How long a call may compute. Waiting in a host function doesn't count, and neither does the
     /// time that something else on the computer had the thread.
     pub time: Duration,
-    /// How much a call may compute: about one per WASM instruction. Unlike time it doesn't depend
-    /// on the computer, so a module that stays under it does so for every user.
+    /// How much a call may compute: about one per WASM instruction. No computer gets to the default
+    /// before the time is over.
     pub fuel: u64,
-    /// The memory of the instance. It gets no more, and may go on without. An answer or an
-    /// argument that it hands to the host can't take more than this either.
+    /// The memory of the instance. It gets no more, and may go on without.
     pub memory_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            time: Duration::from_secs(1),
-            fuel: 1_000_000_000,
-            memory_bytes: 16 << 20,
+            time: Duration::from_secs(10),
+            fuel: 1_000_000_000_000,
+            memory_bytes: 128 << 20,
         }
     }
 }
@@ -126,7 +130,7 @@ impl Crash {
         };
         let function = one_line(function);
         let trace = one_line(format_args!("{err:#}"));
-        let printed = state.log.take_printed();
+        let printed = state.log().take_printed();
         let InstanceState { module, key, .. } = state;
         tracing::warn!(%module, instance = key.id, printed, function, %crash, "a module crashed: {trace}");
         crash
@@ -137,6 +141,7 @@ impl Crash {
 pub struct ModuleRuntime {
     limits: Limits,
     tasks: Handle,
+    wasi: SharedWasi,
     compiler: Compiler,
     /// Changes when the runtime shuts down.
     running: watch::Receiver<()>,
@@ -168,9 +173,10 @@ impl ModuleRuntime {
             // 0.3 and 0.6 seconds. These make it look every turn.
             .global_queue_interval(1)
             .event_interval(1)
-            .enable_time()
+            .enable_all()
+            .max_blocking_threads(FILE_CALLS)
             .build()
-            .expect("a runtime without I/O starts");
+            .expect("the runtime starts");
         let handle = tasks.handle().clone();
         let (running, is_running) = watch::channel(());
         let mut stopped = is_running.clone();
@@ -179,13 +185,15 @@ impl ModuleRuntime {
             .name("module-runtime".to_owned())
             .spawn(move || {
                 let _ = tasks.block_on(stopped.changed());
-                // This drops the instances, whatever they are doing.
-                drop(tasks);
+                // This drops the instances, whatever they are doing. A file call that hangs is left
+                // behind.
+                tasks.shutdown_background();
                 drop(ticking);
             })
             .expect("the module-runtime thread starts");
         ModuleRuntime {
             limits,
+            wasi: SharedWasi::new(handle.clone()).expect("the system has the folder"),
             tasks: handle,
             compiler: Compiler::start(engine, program, cache, is_running.clone()),
             running: is_running,
@@ -270,15 +278,17 @@ impl ModuleRuntime {
         let (go, may_go) = oneshot::channel();
         let (running, ended) = watch::channel(None);
         let budget = Arc::clone(&self.log_budget);
+        let log = ModuleLog::new(logic.module.clone(), key.id.clone(), budget);
+        let log = Arc::new(Mutex::new(log));
         let state = InstanceState {
             module: logic.module.clone(),
-            log: ModuleLog::new(logic.module.clone(), key.id.clone(), budget),
+            wasi: self.wasi.instance(&logic.module, Arc::clone(&log)),
+            log,
             key: key.clone(),
             limits: store_limits(self.limits.memory_bytes),
             time: Arc::default(),
             subscription: None,
             published: HashMap::new(),
-            created: Instant::now(),
             settings,
             timers: Timers::default(),
             messages: Allowance::new(module_messages::AT_ONCE, 1),
@@ -308,6 +318,11 @@ impl ModuleRuntime {
     /// How many calls were refused with [`CallError::Busy`] since the start.
     pub fn refused_calls(&self) -> u64 {
         self.refused_calls.load(Ordering::Relaxed)
+    }
+
+    /// How many calls for files waited since the start, because too many others did.
+    pub fn waited_file_calls(&self) -> u64 {
+        self.wasi.calls.waited()
     }
 
     /// Ends every instance and then the thread. Calls that run or wait get
@@ -586,7 +601,7 @@ impl Guest {
     async fn start(logic: &Logic, state: InstanceState, limits: Limits) -> Result<Self, Crash> {
         let mut store = Store::new(logic.component.engine(), state);
         store.limiter(|state| &mut state.limits);
-        store.set_hostcall_fuel(limits.memory_bytes);
+        store.set_hostcall_fuel(HOST_CALL_BYTES);
         store.epoch_deadline_callback(move |state| {
             Ok(if state.data().time.spent() > limits.time {
                 UpdateDeadline::Interrupt
@@ -625,17 +640,23 @@ impl Guest {
     }
 
     /// What comes next of what the module follows. It never comes when it follows nothing.
-    async fn next_update(&self, live_from: Instant) -> StoreUpdate {
-        match &self.store.data().subscription {
-            Some(subscription) => subscription.next(live_from).await,
-            None => future::pending().await,
+    fn next_update(&self, live_from: Instant) -> impl Future<Output = StoreUpdate> {
+        let subscription = self.store.data().subscription.as_ref();
+        async move {
+            match subscription {
+                Some(subscription) => subscription.next(live_from).await,
+                None => future::pending().await,
+            }
         }
     }
 
-    async fn until_a_timer_is_due(&self) {
-        match self.store.data().timers.next_due() {
-            Some(due) => sleep_until(due.into()).await,
-            None => future::pending().await,
+    fn until_a_timer_is_due(&self) -> impl Future<Output = ()> {
+        let due = self.store.data().timers.next_due();
+        async move {
+            match due {
+                Some(due) => sleep_until(due.into()).await,
+                None => future::pending().await,
+            }
         }
     }
 
@@ -646,7 +667,7 @@ impl Guest {
             let state = self.store.data_mut();
             state.subscription = None;
             state
-                .log
+                .log()
                 .warn_once("a module subscribes and doesn't export the subscriber");
             return Ok(());
         };
@@ -672,7 +693,7 @@ impl Guest {
             let state = self.store.data_mut();
             state.timers.clear();
             state
-                .log
+                .log()
                 .warn_once("a module sets a timer and doesn't export the timer-listener");
             return Ok(());
         };
@@ -733,7 +754,7 @@ fn finish<T>(
     let state = store.data_mut();
     match result {
         Ok(value) => {
-            state.log.write_printed();
+            state.log().write_printed();
             Ok(value)
         }
         Err(err) => Err(Crash::report(state, function, &err)),

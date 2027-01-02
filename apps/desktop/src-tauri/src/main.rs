@@ -74,6 +74,7 @@ use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
 use streamline_core::logging;
 use streamline_core::media_protocol;
 use streamline_core::onair::OnAir;
+use streamline_core::open_files::raise_open_files_limit;
 use streamline_core::paths::AppPaths;
 use streamline_core::pool::{self, BackgroundPool};
 use streamline_core::quit::QuitConfirmation;
@@ -129,6 +130,7 @@ fn main() {
         .inspect_err(|err| eprintln!("logging is off: {err}"))
         .ok();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Streamline starting");
+    raise_open_files_limit();
 
     let runtime = pool::tokio_runtime().expect("tokio runtime starts");
     tauri::async_runtime::set(runtime.handle().clone());

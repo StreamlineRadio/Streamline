@@ -4,7 +4,7 @@
 //! this app made, and it only comes out for the same component, the same wasmtime and the same
 //! settings, while every byte is still what it was. That is against damage, and against a file
 //! that ends up in the wrong place. Someone who can write here as the user could make a file that
-//! passes, but can change the app itself just as well (ADR 0006). A module can't write any files.
+//! passes, but can change the app itself just as well (ADR 0006).
 //!
 //! When a module went over a limit, that is kept in the place of its code. Otherwise it would take
 //! the same time and memory at every start of the app.
@@ -170,20 +170,28 @@ impl CompileCache {
             let entry = entry?;
             let name = entry.file_name();
             let module = name.to_str().and_then(|name| name.strip_suffix(SUFFIX));
-            if !module.is_some_and(&is_there) {
+            if module.is_some_and(&is_there) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
                 fs::remove_file(entry.path())?;
             }
         }
         Ok(())
     }
 
-    /// Deletes the code that was not used for the longest time, until this much fits in.
+    /// Deletes the code that was not used for the longest time, until this much fits in. A folder
+    /// doesn't belong here, and its size says nothing about what is in it, so that always goes.
     fn make_room(&self, bytes: u64, replaced: &Path) -> io::Result<()> {
         let mut others = Vec::new();
         for entry in fs::read_dir(&self.folder)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
-            if entry.path() != replaced {
+            if metadata.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else if entry.path() != replaced {
                 others.push((metadata.modified()?, metadata.len(), entry.path()));
             }
         }
@@ -461,6 +469,31 @@ mod tests {
         assert!(!test.has("com.alice.jingles", "a"));
         test.save("com.alice.jingles", "a");
         assert!(test.has("com.alice.jingles", "a"));
+    }
+
+    #[test]
+    fn a_folder_in_the_cache_is_not_in_the_way() {
+        let test = Test::new();
+        let make_folder = |name: &str| {
+            let folder = test.cache.folder.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.txt"), [0; 100]).unwrap();
+        };
+
+        make_folder("com.alice.jingles.code");
+        assert!(!test.has("com.alice.jingles", "a"));
+        test.save("com.alice.jingles", "a");
+        assert!(test.has("com.alice.jingles", "a"));
+
+        make_folder("music");
+        test.age("com.alice.jingles", 1);
+        test.cache.keep_only(|_| true).unwrap();
+        assert_eq!(test.files(), ["com.alice.jingles.code"]);
+
+        // Nothing says how much is in it, so it goes even when the cache isn't full.
+        make_folder("com.bob.wall.code");
+        test.save("com.alice.jingles", "b");
+        assert_eq!(test.files(), ["com.alice.jingles.code"]);
     }
 
     #[cfg(unix)]

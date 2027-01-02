@@ -239,6 +239,7 @@ mod tests {
     use crate::decks::tests::{Rig, read_with_the_sdk};
 
     const REMOTE: &str = "test:remote@1";
+    const BACKGROUND: &str = "test:background@1";
     const WAIT: Duration = Duration::from_secs(10);
     /// The instance of the test plugin.
     const PLUGIN: &str = "remote-1";
@@ -273,9 +274,11 @@ mod tests {
             let remote = own_commands
                 .into_iter()
                 .fold(InterfaceSchema::new(), InterfaceSchema::command);
-            let interfaces = interfaces::all()
-                .into_iter()
-                .chain([(REMOTE.parse().unwrap(), remote)]);
+            let act = InterfaceSchema::new().command("act");
+            let interfaces = interfaces::all().into_iter().chain([
+                (REMOTE.parse().unwrap(), remote),
+                (BACKGROUND.parse().unwrap(), act),
+            ]);
             let modules = Arc::new(Modules::new(Arc::clone(&rig.store), interfaces));
             provide(&modules, Arc::clone(&rig.decks));
             let studio = Self {
@@ -966,5 +969,78 @@ mod tests {
             deck.get("currentSong") == Some(&Value::Null)
         });
         assert_eq!(studio.logic("play", play), Ok(Value::Null));
+    }
+
+    /// The files are pipes that nobody writes to, which is like a disk that doesn't answer.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn the_decks_play_on_while_plugins_wait_for_a_file_and_compute() {
+        // All that run at once, each plugin with as many as it may have.
+        const FILE_CALLS: usize = 64;
+        const PLUGINS: usize = 4;
+        const DECKS: [&str; 2] = ["deck-a", "deck-b"];
+        let studio = Studio::new();
+        let runtime = &studio.runtime;
+        let start = |command: &str, text: String, number: usize| {
+            let instance = format!("background-{number}");
+            let act = json!({"what": command, "text": text});
+            let modules = Arc::clone(&studio.modules);
+            studio.rig.runtime.spawn(async move {
+                let answer = modules.send(&instance, &instance, BACKGROUND, "act", &act);
+                answer.await
+            })
+        };
+        studio.rig.runtime.block_on(async {
+            let modules = &studio.modules;
+            for plugin in 0..=PLUGINS {
+                let manifest = Manifest::parse(&format!(
+                    "id = \"com.example.background-{plugin}\"\nname = \"Background\"\n\
+                     version = \"1.0.0\"\nauthor = \"Example\"\nhostApi = \"^1.2.0\"\n\
+                     kind = \"window\"\nimplements = [\"{BACKGROUND}\"]\n\
+                     [ui]\ndefaultSize = {{ width = 300, height = 200 }}\n"
+                ));
+                let wasm = streamline_test_module::BACKGROUND_WASM;
+                let manifest = manifest.unwrap();
+                let module = modules.load(runtime, &manifest, &[], wasm, |_| Ok(()));
+                let module = module.await.unwrap();
+                let first = plugin * FILE_CALLS / PLUGINS;
+                for number in first..first + FILE_CALLS / PLUGINS {
+                    let instance = format!("background-{number}");
+                    let started = modules.start(runtime, &instance, &module);
+                    started.await.unwrap();
+                }
+            }
+        });
+        studio.rig.play_long_song("deck-a", "a");
+        let pipes = tempfile::tempdir().unwrap();
+        let (blocks_before, late_before) = studio.rig.blocks();
+
+        let waiting: Vec<_> = (0..FILE_CALLS)
+            .map(|number| {
+                let pipe = pipes.path().join(number.to_string());
+                let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+                assert!(mkfifo.unwrap().success());
+                start("read a file", pipe.to_str().unwrap().to_owned(), number)
+            })
+            .collect();
+        start("compute", "8000".to_owned(), FILE_CALLS);
+        // The calls are on their way to the modules.
+        std::thread::sleep(Duration::from_millis(200));
+
+        // It loads and starts a song too.
+        studio.rig.play_long_song("deck-b", "b");
+        for deck in DECKS {
+            let position = |state: &Map<String, Value>| state["position"].as_f64().unwrap();
+            let before = position(&studio.rig.state(deck));
+            let plays_on = |state: &Map<String, Value>| position(state) > before + 1.0;
+            studio.rig.wait_for(deck, "the song goes on", plays_on);
+        }
+        assert!(waiting.iter().all(|call| !call.is_finished()));
+        assert_eq!(runtime.waited_file_calls(), 0, "they all have a thread");
+        assert_eq!(DECKS.map(|deck| studio.rig.underruns(deck)), [0, 0]);
+        let (blocks, late) = studio.rig.blocks();
+        let (blocks, late) = (blocks - blocks_before, late - late_before);
+        // A busy computer has some too: background_pool_xruns.rs has the same margin.
+        assert!(late <= blocks / 4, "{late} late blocks of {blocks}");
     }
 }

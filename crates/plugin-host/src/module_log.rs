@@ -32,8 +32,8 @@ const CUT_OFF: &[u8] = b"[cut off]";
 pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
     linker
         .instance(LOG)?
-        .func_wrap("write", |mut store, (level, text): (Level, String)| {
-            store.data_mut().log.write(level, &text);
+        .func_wrap("write", |store, (level, text): (Level, String)| {
+            store.data().log().write(level, &text);
             Ok(())
         })
 }

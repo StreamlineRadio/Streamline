@@ -29,6 +29,7 @@ const WALL: &str = "com.bob:wall@1";
 const ALICES_PLAYLIST: &str = "com.alice.playlist";
 const ALICES_SETLIST: &str = "com.alice.setlist";
 const BOBS_WALL: &str = "com.bob.wall";
+const BOBS_REMOTE: &str = "com.bob.remote";
 
 /// Nothing in a test takes this long, unless it hangs.
 const WAIT: Duration = Duration::from_secs(20);
@@ -298,6 +299,49 @@ fn a_plugin_reads_and_controls_one_of_another_maker() {
         rig.seen(1),
         [format!("live {ALICES_PLAYLIST} position=2.5")]
     );
+}
+
+/// What an earlier version asked for doesn't count any more.
+#[test]
+fn a_page_reads_and_controls_what_the_version_that_runs_asks_for() {
+    let rig = Rig::new();
+    rig.lifecycle
+        .installed([rig.playlist(ALICES_PLAYLIST, PLAYLIST_WIT)]);
+    rig.until(ALICES_PLAYLIST, "running");
+    rig.publish(ALICES_PLAYLIST, "isLocked", "true").unwrap();
+    let read_and_control = || {
+        let read = rig
+            .modules
+            .subscribe(BOBS_REMOTE, vec![PLAYLIST.to_owned()]);
+        let clear = rig.send(BOBS_REMOTE, ALICES_PLAYLIST, PLAYLIST, "clear", Value::Null);
+        (read.map(drop), clear.map(drop))
+    };
+    let requires = |access: &str| {
+        format!("requires = [{{ interface = \"{PLAYLIST}\", access = \"{access}\" }}]")
+    };
+    let no_logic = wat::parse_str("(component)").unwrap();
+    let denied = Err(CommandError::Denied);
+
+    for (contract, expected) in [
+        (requires("control"), (Ok(()), Ok(()))),
+        (requires("read"), (Ok(()), denied.clone())),
+        (String::new(), (denied.clone(), denied)),
+        (requires("control"), (Ok(()), Ok(()))),
+    ] {
+        rig.lifecycle
+            .installed([rig.package(BOBS_REMOTE, &contract, &[], &no_logic)]);
+        rig.until(BOBS_REMOTE, "running");
+
+        assert_eq!(read_and_control(), expected, "{contract:?}");
+    }
+
+    let gone = Err(CommandError::Unavailable);
+    rig.lifecycle.set_enabled(BOBS_REMOTE, false).unwrap();
+    assert_eq!(read_and_control(), (gone.clone(), gone.clone()), "off");
+    rig.lifecycle.set_enabled(BOBS_REMOTE, true).unwrap();
+    rig.until(BOBS_REMOTE, "running");
+    rig.lifecycle.remove(BOBS_REMOTE, true).unwrap();
+    assert_eq!(read_and_control(), (gone.clone(), gone), "removed");
 }
 
 #[test]

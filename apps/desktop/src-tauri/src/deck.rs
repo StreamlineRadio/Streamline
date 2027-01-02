@@ -1156,23 +1156,35 @@ pub(crate) mod tests {
 
     /// Writes 30 s of silence as `{name}.wav`, for the tests in which the song must not end.
     pub(crate) fn long_song(directory: &Path, name: &str) -> PathBuf {
-        const RATE: u32 = 8_000;
-        const DATA_BYTES: u32 = 30 * RATE * 2;
+        write_song(directory, name, 8_000, &[0], 30 * 8_000)
+    }
+
+    /// Writes a mono song as `{name}.wav`, which has these samples so many times.
+    pub(crate) fn write_song(
+        directory: &Path,
+        name: &str,
+        rate: u32,
+        samples: &[i16],
+        times: usize,
+    ) -> PathBuf {
+        let samples: Vec<u8> = samples.iter().flat_map(|it| it.to_le_bytes()).collect();
+        let data = samples.repeat(times);
+        let data_bytes = data.len() as u32;
         let path = directory.join(format!("{name}.wav"));
         let mut wav = Vec::new();
         wav.extend(b"RIFF");
-        wav.extend((36 + DATA_BYTES).to_le_bytes());
+        wav.extend((36 + data_bytes).to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16_u32.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
-        wav.extend(RATE.to_le_bytes());
-        wav.extend((RATE * 2).to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
         wav.extend(2_u16.to_le_bytes());
         wav.extend(16_u16.to_le_bytes());
         wav.extend(b"data");
-        wav.extend(DATA_BYTES.to_le_bytes());
-        wav.resize(wav.len() + DATA_BYTES as usize, 0);
+        wav.extend(data_bytes.to_le_bytes());
+        wav.extend(data);
         std::fs::write(&path, wav).unwrap();
         path
     }

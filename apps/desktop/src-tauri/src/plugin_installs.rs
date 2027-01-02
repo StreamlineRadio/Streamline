@@ -535,13 +535,21 @@ pub async fn plugin_install_close(
 pub(crate) mod tests {
     use std::fs::{self, File};
     use std::io::Write;
+    #[cfg(debug_assertions)]
+    use std::iter;
     use std::path::Path;
+    #[cfg(debug_assertions)]
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    #[cfg(debug_assertions)]
+    use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE};
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
     use streamline_core::toasts;
     use streamline_db::plugins;
+    #[cfg(debug_assertions)]
+    use streamline_plugin_host::ModuleWindow;
     use streamline_plugin_host::UnpackCache;
     use tempfile::TempDir;
 
@@ -571,8 +579,11 @@ pub(crate) mod tests {
 
     impl Rig {
         pub fn new() -> Self {
+            Self::with_store(Arc::new(Store::new(1)))
+        }
+
+        fn with_store(store: Arc<Store>) -> Self {
             let folder = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::new(1));
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
             let lifecycle = lifecycle(&store, folder.path());
             let installer = Installer::new(
@@ -941,6 +952,85 @@ pub(crate) mod tests {
             json!({"kind": "refused", "reason": "doesNotRun", "detail": null, "stopReason": "failed", "installedVersion": "1.2.0"})
         );
         assert_eq!(rig.installed()[0].version, "1.2.0");
+    }
+
+    /// The encoders get every sample of the song once and in order. A block that the engine is too
+    /// late for goes out as silence and the song goes on after it, which happens on a busy machine
+    /// without any plugin too. So there may be some silence, but not much more at once than another
+    /// thread had to wait for its turn.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_song_skips_and_repeats_no_sample_while_a_plugin_comes_changes_and_goes() {
+        const LONGEST_SILENCE: Duration = Duration::from_millis(250);
+        let crashes_at_its_start = wat::parse_str(
+            "(component
+                (core module $module (func $start unreachable) (start $start))
+                (core instance (instantiate $module)))",
+        );
+        let decks = crate::decks::tests::Rig::new();
+        decks.save(&[("deck-a", "A")]).unwrap();
+        let rig = Rig::with_store(Arc::clone(&decks.store));
+        rig.lifecycle.follow(|| {
+            vec![ModuleWindow {
+                id: "window-1".to_owned(),
+                module_id: JINGLES.to_owned(),
+                settings_json: "{}".to_owned(),
+            }]
+        });
+        let broken = rig.folder.path().join("broken.slplugin");
+        write_package_with(&broken, JINGLES, "2.0.0", &crashes_at_its_start.unwrap());
+        let mut tap = decks.play_counting_song("deck-a");
+        let (listens, is_over) = mpsc::channel::<()>();
+        let encoder = thread::spawn(move || {
+            let mut blocks = Vec::new();
+            let mut longest_wait = Duration::ZERO;
+            let mut waited_from = Instant::now();
+            while is_over.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                longest_wait = longest_wait.max(waited_from.elapsed());
+                waited_from = Instant::now();
+                blocks.extend(iter::from_fn(|| tap.pop()));
+            }
+            (blocks, tap.dropped_blocks(), longest_wait)
+        });
+
+        rig.install("1.0.0");
+        rig.install("1.1.0");
+        rig.installs.open(broken, PluginSource::File);
+        rig.installs
+            .confirm(id_of(&rig.until("broken.slplugin", "asking")));
+        let refused = rig.until("broken.slplugin", "refused");
+        assert_eq!(refused["step"]["stopReason"], "crashed");
+        assert_eq!(rig.installed()[0].version, "1.1.0");
+        rig.installs.remove(JINGLES, false).unwrap();
+        let removed_at = decks.state("deck-a")["position"].as_f64().unwrap();
+        decks.wait_for("deck-a", "the song to play on", |state| {
+            state["position"].as_f64() > Some(removed_at + 0.1)
+        });
+
+        drop(listens);
+        let (blocks, dropped, longest_wait) = encoder.join().unwrap();
+        assert_eq!(dropped, 0, "the test was too slow for the tap");
+        let is_silent = |block: &Block| block.as_flattened().iter().all(|sample| *sample == 0.0);
+        let runs = || blocks.chunk_by(|block, next| is_silent(block) == is_silent(next));
+        let silent_blocks = runs().filter(|run| is_silent(&run[0])).map(<[Block]>::len);
+        let late: usize = silent_blocks.clone().sum();
+        assert!(late as u64 <= decks.late_blocks(), "{late} silent blocks");
+        let longest = silent_blocks.max().unwrap_or_default() * BLOCK_FRAMES;
+        let silence = Duration::from_secs_f64(longest as f64 / f64::from(SAMPLE_RATE));
+        assert!(
+            silence <= longest_wait + LONGEST_SILENCE,
+            "{silence:?} of silence, and another thread waited {longest_wait:?} at most"
+        );
+        for channel in 0..2 {
+            let played = blocks.iter().filter(|block| !is_silent(block));
+            let samples: Vec<_> = played.flat_map(|block| block[channel]).collect();
+            assert!(!samples.is_empty());
+            let next = |sample: f32| (sample * 32_768.0) as u32 % 16_384 + 1;
+            let gap = samples
+                .windows(2)
+                .position(|pair| pair[1] * 32_768.0 != next(pair[0]) as f32);
+            assert_eq!(gap, None, "of {} samples", samples.len());
+        }
     }
 
     #[test]

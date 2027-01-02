@@ -720,10 +720,18 @@ mod tests {
             "ui/com1/index.js",
             "ui/LPT9.js",
             "ui/lpt0/",
+            "ui/conin$",
+            "ui/CONOUT$.js",
         ] {
             assert_name_refused(name);
         }
-        for name in ["ui/console.js", "ui/com10.js", "ui/.nul", "ui/com.js"] {
+        for name in [
+            "ui/console.js",
+            "ui/com10.js",
+            "ui/.nul",
+            "ui/com.js",
+            "ui/conin.js",
+        ] {
             assert_accepted(&window_module_with(file(name, "text")));
         }
     }

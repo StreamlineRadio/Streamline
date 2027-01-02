@@ -268,6 +268,8 @@ pub(crate) mod tests {
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Map, Value, json};
+    #[cfg(debug_assertions)]
+    use streamline_audio::tap::TapReader;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::now_playing;
     use streamline_broadcast::test_host::null_engine;
@@ -280,6 +282,8 @@ pub(crate) mod tests {
     use tokio::sync::oneshot::{self, error::RecvError};
 
     use super::*;
+    #[cfg(debug_assertions)]
+    use crate::deck::tests::write_song;
     use crate::deck::tests::{add_song, fixture, long_song};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -472,8 +476,28 @@ pub(crate) mod tests {
 
         /// Loads a song of 30 s named `name` into the deck and plays it.
         pub(crate) fn play_long_song(&self, instance: &str, name: &str) {
-            self.drop_file(instance, &long_song(self.directory.path(), name), false)
-                .unwrap();
+            self.play_file(instance, &long_song(self.directory.path(), name), name);
+        }
+
+        /// Plays 3 minutes in which every sample is one higher than the last one, from 1 to 16,384
+        /// and then again. The tap gets what an encoder would.
+        #[cfg(debug_assertions)]
+        pub(crate) fn play_counting_song(&self, instance: &str) -> TapReader {
+            let samples: Vec<i16> = (1..=16_384).collect();
+            let times = 180 * 48_000 / samples.len();
+            let song = write_song(self.directory.path(), "counting", 48_000, &samples, times);
+            self.play_file(instance, &song, "counting");
+            self.engine.add_tap(0).unwrap()
+        }
+
+        /// The blocks that the engine was too late for. Each is silence in the tap.
+        #[cfg(debug_assertions)]
+        pub(crate) fn late_blocks(&self) -> u64 {
+            self.engine.stats()["lateBlocks"].as_u64().unwrap()
+        }
+
+        fn play_file(&self, instance: &str, song: &Path, name: &str) {
+            self.drop_file(instance, song, false).unwrap();
             self.wait_until_loaded(instance, name);
             self.decks.deck(instance).unwrap().play();
             self.wait_for(instance, "play", |state| {

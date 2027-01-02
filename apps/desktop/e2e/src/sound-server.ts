@@ -36,10 +36,10 @@ context.modules = [
 `;
 
 /** A sink that takes sound at the pace of a sound card and throws it away. */
-const outputProperties = (name: string) => `{
+const outputProperties = (name: string, description: string) => `{
 	factory.name = support.null-audio-sink
 	node.name = ${name}
-	node.description = "${name}"
+	node.description = "${description}"
 	media.class = Audio/Sink
 	audio.position = [ FL FR ]
 	object.linger = true
@@ -132,8 +132,10 @@ export class SoundServer {
 		await this.remove(OUTPUT_NAME);
 	}
 
-	async addOutput(name: string): Promise<void> {
-		await this.#command('pw-cli', ['create-node', 'adapter', outputProperties(name)]);
+	/** The app shows the description as the name of the device. */
+	async addOutput(name: string, description = name): Promise<void> {
+		const properties = outputProperties(name, description);
+		await this.#command('pw-cli', ['create-node', 'adapter', properties]);
 	}
 
 	async addMicrophone(name: string): Promise<void> {

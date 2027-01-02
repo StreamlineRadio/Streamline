@@ -1,6 +1,7 @@
 //! Host core: state store, worker pools, shutdown, health, secrets, settings and the single running
 //! instance.
 
+pub mod device_names;
 pub mod dialogs;
 pub mod health;
 pub mod launch;

@@ -325,6 +325,14 @@ describe('the web UI of a module, in the real app', () => {
 				(await statusOf(WINDOWS.missing.id)).replace(/\s+/g, ' ').trim() ===
 				`${NOT_INSTALLED} ${MISSING}`
 		);
+		await waitUntil('the frames of the other modules', () =>
+			run<boolean>(
+				`return arguments[0].every((id) =>
+					document.querySelector('[data-window-id="' + id + '"] iframe')
+				);`,
+				[WINDOWS.hostile.id, WINDOWS.friendly.id]
+			)
+		);
 
 		for (const { id, x, y, width, height } of Object.values(WINDOWS)) {
 			const section = await rectOf(id);

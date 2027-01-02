@@ -28,6 +28,7 @@ use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::OutputSinks;
 use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
+use streamline_core::device_names::DeviceNames;
 use streamline_core::health::Health;
 use streamline_core::routing::Routing;
 use streamline_core::settings::{AudioHost, Settings};
@@ -157,12 +158,21 @@ pub fn start(
     store: &Arc<Store>,
     toasts: &Arc<Toasts>,
     health: &Health,
+    device_names: Arc<DeviceNames>,
 ) -> Option<RunningEngine> {
     let started = backend.map_err(StartFailure::from).and_then(|backend| {
         let toasts = Arc::clone(toasts);
         let find_input: FindInput =
             Box::new(move |host, device_id| find_input(backend, host, device_id));
-        AudioEngine::start(backend, Box::new(backend), find_input, host, store, toasts)
+        AudioEngine::start(
+            backend,
+            Box::new(backend),
+            find_input,
+            host,
+            store,
+            toasts,
+            device_names,
+        )
     });
     match started {
         Ok(audio_engine) => {
@@ -232,9 +242,17 @@ pub(crate) fn start_with(
     find_input: FindInput,
     store: &Arc<Store>,
     toasts: Arc<Toasts>,
+    device_names: Arc<DeviceNames>,
 ) -> RunningEngine {
-    let host = AudioHost::Auto;
-    let started = AudioEngine::start(Backend::Device, devices, find_input, host, store, toasts);
+    let started = AudioEngine::start(
+        Backend::Device,
+        devices,
+        find_input,
+        AudioHost::Auto,
+        store,
+        toasts,
+        device_names,
+    );
     RunningEngine(Arc::new(started.expect("the engine starts")))
 }
 
@@ -246,6 +264,7 @@ impl AudioEngine {
         host: AudioHost,
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
+        device_names: Arc<DeviceNames>,
     ) -> Result<Self, StartFailure> {
         let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
         let publishers = PlayerPublishers::default();
@@ -254,7 +273,12 @@ impl AudioEngine {
         let engine_clock = backend.clock(Arc::clone(&timer));
         let clock_choice = engine_clock.choice();
         let engine = Engine::start_without_output_ring(wiring.graph(), engine_clock, levels)?;
-        let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
+        let clock_picker = ClockPicker::new(
+            Arc::clone(store),
+            clock_choice,
+            timer,
+            Arc::clone(&device_names),
+        );
         let stats = engine.stats_handle();
         let sinks = engine.output_sinks();
         let next_node = Arc::new(AtomicU32::new(1));
@@ -262,6 +286,7 @@ impl AudioEngine {
             inputs: engine.inputs(),
             find: find_input,
             next_stable_id: stable_ids_of(&next_node),
+            device_names: Arc::clone(&device_names),
         };
         let microphones =
             Microphones::new(backend, host, engine_inputs, store, Arc::clone(&toasts));
@@ -271,7 +296,7 @@ impl AudioEngine {
             publishers,
             wiring,
         })));
-        let engine_outputs = outputs_of(sinks, &parts);
+        let engine_outputs = outputs_of(sinks, &parts, device_names);
         let outputs = Outputs::new(
             backend,
             devices,
@@ -468,7 +493,11 @@ fn stable_ids_of(next_node: &Arc<AtomicU32>) -> Box<dyn Fn() -> u32 + Send + Syn
 }
 
 /// What the Local Outputs get of an engine with these parts.
-fn outputs_of(sinks: OutputSinks, parts: &SharedParts) -> EngineOutputs {
+fn outputs_of(
+    sinks: OutputSinks,
+    parts: &SharedParts,
+    device_names: Arc<DeviceNames>,
+) -> EngineOutputs {
     let parts = Arc::clone(parts);
     let play = move |devices| {
         if let Some(Parts { engine, wiring, .. }) = lock_parts(&parts).as_mut() {
@@ -478,6 +507,7 @@ fn outputs_of(sinks: OutputSinks, parts: &SharedParts) -> EngineOutputs {
     EngineOutputs {
         sinks,
         play: Box::new(play),
+        device_names,
     }
 }
 
@@ -562,6 +592,7 @@ pub(crate) mod tests {
             &host.store,
             &host.toasts,
             &host.health,
+            Arc::default(),
         )
     }
 
@@ -872,6 +903,7 @@ pub(crate) mod tests {
             inputs: engine.inputs(),
             find: Box::new(|_, _| Err(DeviceError::NoDefaultInput)),
             next_stable_id: stable_ids_of(&next_node),
+            device_names: Arc::default(),
         };
         let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
         let microphones = Microphones::new(
@@ -891,8 +923,8 @@ pub(crate) mod tests {
             backend,
             devices,
             AudioHost::Auto,
-            outputs_of(sinks, &parts),
-            ClockPicker::new(Arc::clone(&host.store), choice, timer),
+            outputs_of(sinks, &parts, Arc::default()),
+            ClockPicker::new(Arc::clone(&host.store), choice, timer, Arc::default()),
             &host.store,
             Arc::clone(&host.toasts),
         );

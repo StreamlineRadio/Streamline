@@ -33,6 +33,7 @@ use streamline_audio::device::{
 };
 use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::sink::{OutputSink, OutputSinks, SinkError};
+use streamline_core::device_names::DeviceNames;
 use streamline_core::settings::{AudioHost, Settings, SettingsError};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
@@ -136,6 +137,7 @@ pub(crate) struct EngineOutputs {
     pub(crate) sinks: OutputSinks,
     /// Plays these windows on these devices, and nothing on any other. It waits for nothing.
     pub(crate) play: Box<dyn Fn(Vec<PlayingDevice>) + Send + Sync>,
+    pub(crate) device_names: Arc<DeviceNames>,
 }
 
 pub struct Outputs {
@@ -341,6 +343,7 @@ impl Outputs {
         let output = LocalOutput::new(
             Arc::clone(&self.store),
             self.toasts.clone(),
+            Arc::clone(&self.engine.device_names),
             id.clone(),
             settings.volume,
         );
@@ -1520,7 +1523,13 @@ mod tests {
             let (on_air, tap) = tap_ring(400);
             let timer = ClockState::new();
             let engine_clock = Backend::Device.clock(Arc::clone(&timer));
-            let clock_picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
+            let device_names = Arc::<DeviceNames>::default();
+            let clock_picker = ClockPicker::new(
+                Arc::clone(&store),
+                engine_clock.choice(),
+                timer,
+                Arc::clone(&device_names),
+            );
             let (fan_out, levels) = FanOut::start(|_| {}).unwrap();
             let graph = tone_on(&[], &on_air);
             let engine = Engine::start_without_output_ring(graph, engine_clock, levels).unwrap();
@@ -1539,6 +1548,7 @@ mod tests {
                 EngineOutputs {
                     sinks,
                     play: Box::new(play),
+                    device_names,
                 },
                 clock_picker,
                 &store,
@@ -1664,6 +1674,10 @@ mod tests {
                 self.devices.name(state["deviceId"].as_str()?)
             }
 
+            fn device_name_in(&self, window_id: &str) -> Value {
+                state(&self.store, window_id)["deviceName"].clone()
+            }
+
             /// Whether the engine keeps time with this device, after a look.
             fn is_paced_by(&self, name: &str) -> bool {
                 let listed = |_: &str| Default::default();
@@ -1781,6 +1795,39 @@ mod tests {
             assert_eq!(studio.status("b"), "none");
             assert_eq!(studio.gain(), 1.0);
             assert_eq!(open_message_keys(&studio.store), Vec::<String>::new());
+        }
+
+        /// The windows of a module that starts again know no more than those of an app that does.
+        #[test]
+        fn a_picked_device_that_is_missing_after_a_start_has_its_last_name_once_it_was_there() {
+            let mut studio = studio(&["speakers", "headphones", "monitor"]);
+            for name in ["headphones", "monitor"] {
+                studio
+                    .devices
+                    .change(name, |device| device.is_there = false);
+            }
+            let known = studio.devices.id("headphones");
+            studio.outputs.engine.device_names.see(&known, "Headphones");
+            let windows = [("a", Some("headphones")), ("b", Some("monitor"))];
+
+            studio.follow(&windows);
+            let without_the_devices = [studio.device_name_in("a"), studio.device_name_in("b")];
+            let opened_without = studio.open();
+            studio.plug_in("monitor");
+            studio.wait(3);
+            let name = studio.device_name_in("b");
+            studio.unplug("monitor");
+            studio.restart_module(&windows);
+
+            assert_eq!(without_the_devices, [json!("Headphones"), Value::Null]);
+            assert_eq!(opened_without, Vec::<&str>::new());
+            assert!(name.is_string());
+            assert_eq!(
+                [studio.status("a"), studio.status("b")],
+                ["missing", "missing"]
+            );
+            assert_eq!(studio.device_of("b"), Some("monitor"));
+            assert_eq!(studio.device_name_in("b"), name);
         }
 
         #[test]

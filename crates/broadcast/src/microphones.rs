@@ -22,6 +22,7 @@ use streamline_audio::graph::GraphBuilder;
 use streamline_audio::input::{DeviceInput, FoundInput};
 use streamline_audio::input_port::{InputPort, Inputs};
 use streamline_audio::meters::meter_instance;
+use streamline_core::device_names::DeviceNames;
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, Toasts};
@@ -65,6 +66,7 @@ pub(crate) struct EngineInputs {
     pub(crate) inputs: Inputs,
     pub(crate) find: FindInput,
     pub(crate) next_stable_id: Box<dyn Fn() -> u32 + Send + Sync>,
+    pub(crate) device_names: Arc<DeviceNames>,
 }
 
 pub struct Microphones {
@@ -119,7 +121,7 @@ struct Microphone {
     port: InputPort,
     is_talking: bool,
     status: Status,
-    /// Of the device that is open, or that was open last.
+    /// Of the device that is open, or the last one known of the device that is missing.
     device_name: Option<String>,
     /// Since when the device that is open stands still.
     stalled_since: Option<Instant>,
@@ -271,7 +273,8 @@ impl Microphones {
 
     /// Has the device of the settings open, once its host answers. No device is open now.
     fn open(&self, desk: &mut Desk, microphone: &mut Microphone) {
-        microphone.device_name = None;
+        let device_id = microphone.settings.device_id.as_deref();
+        microphone.device_name = device_id.and_then(|id| self.engine.device_names.get(id));
         microphone.retry = None;
         microphone.toast = None;
         if self.backend == Backend::Null {
@@ -329,7 +332,7 @@ impl Microphones {
             match microphone.port.device() {
                 Some(device) if !device.is_lost() => {
                     if device.clock().frames_consumed() > 0 {
-                        microphone.records();
+                        microphone.records(&self.engine.device_names);
                     }
                 }
                 Some(device) => {
@@ -603,7 +606,7 @@ impl Microphone {
     }
 
     /// The device records, for the first time or again.
-    fn records(&mut self) {
+    fn records(&mut self, device_names: &DeviceNames) {
         if self.status == Status::Open {
             return;
         }
@@ -613,6 +616,7 @@ impl Microphone {
         self.toast = None;
         if let Some(device) = self.port.device() {
             self.device_name = Some(device.device_name().to_owned());
+            device_names.see(device.device_id(), device.device_name());
             tracing::info!(
                 device = device.device_id(),
                 window_id = self.id,
@@ -742,7 +746,8 @@ mod tests {
             }
             found
         });
-        let engine = audio::start_with(Box::new(devices.clone()), find, &store, toasts);
+        let outputs = Box::new(devices.clone());
+        let engine = audio::start_with(outputs, find, &store, toasts, Arc::default());
         Studio {
             stream: engine.add_tap(TAP).unwrap(),
             engine,
@@ -1001,6 +1006,32 @@ mod tests {
         assert!(studio.is_silent());
         studio.talk(true).unwrap();
         studio.wait_to_hear(microphone_sample(0));
+    }
+
+    #[test]
+    fn a_microphone_that_is_missing_after_a_start_has_the_name_from_when_it_was_last_open() {
+        let studio = studio();
+        studio.open(studio.picked("headset"));
+        let name = studio.state("mic")["deviceName"].clone();
+        studio.follow(&[]);
+        for microphone in ["headset", "desk"] {
+            studio
+                .devices
+                .change(microphone, |device| device.is_there = false);
+        }
+
+        studio.follow(&[
+            ("mic", studio.picked("headset")),
+            ("other", studio.picked("desk")),
+        ]);
+        studio.rest();
+
+        assert!(name.is_string());
+        assert_eq!(studio.state("mic")["status"], "missing");
+        assert_eq!(studio.device("mic"), Some("headset"));
+        assert_eq!(studio.state("mic")["deviceName"], name);
+        assert_eq!(studio.state("other")["status"], "missing");
+        assert_eq!(studio.state("other")["deviceName"], Value::Null);
     }
 
     #[test]

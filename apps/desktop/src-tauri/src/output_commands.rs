@@ -344,6 +344,7 @@ mod tests {
                 store,
                 toasts,
                 &Health::new(Arc::clone(store)),
+                Arc::default(),
             )
         });
         let [first, second] = &app.outputs;
